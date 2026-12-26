@@ -1,0 +1,128 @@
+namespace sic.index
+
+priv fn initial(dir: str, budget: u64, suffix: str) -> Snapshot needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store = Store.open(dir)?
+    defer Store.close(move store)
+    let batch = Batch.new()
+    batch.put("{\"id\":\"A\",\"name\":\"$suffix\",\"x\":{\"z\":1}}")
+    batch.put(r#"{"id":1,"y":true}"#)
+    batch.put(r#"{"id":"C","name":"third"}"#)
+    let result = store.write(batch, budget)?
+    assert result.documents == 3 && result.added == 3
+    store.snapshot()?
+}
+
+test "replacements keep numbers and readers keep their old documents and settings" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let suffix: str = "a"
+        for _ in 0..rng.below(3000) { suffix.push("b") }
+        let budget = rng.below(40000)
+        let before = initial("db", budget, suffix)?
+        defer Snapshot.close(move before)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let another = store.share()
+        defer Store.close(move another)
+        let held = store.snapshot()?
+        defer Snapshot.close(move held)
+        let batch = Batch.new()
+        batch.settings = .Some(Settings { searchable: ["name"] })
+        batch.update(r#"{"id":"A","x":{"p":2},"new":null}"#)
+        batch.delete("1")
+        batch.put(r#"{"id":"D"}"#)
+        batch.put(r#"{"id":"C","name":"three"}"#)
+        let result = another.write(batch, budget)?
+        assert result.added == 1 && result.deleted == 1 && result.updated == 2
+        let current = store.snapshot()?
+        defer Snapshot.close(move current)
+        assert current.generation() == 2 && held.generation() == 1
+        assert held.settings().searchable == ["*"] && current.settings().searchable == ["name"]
+        assert current.primary() == .Some("id")
+        assert held.number("1") == .Some(1) && current.number("1") is .None
+        assert current.number("D") == .Some(1) && current.key(2) == .Some("C")
+        assert current.documents(Window.new(0)) == [0u32, 1, 2]
+        assert current.documents(Window.new(1)).len() == 0
+        assert current.document(0)? == .Some("{\"id\":\"A\",\"name\":\"$suffix\",\"x\":{\"p\":2},\"new\":null}")
+        assert current.document(1)? == .Some(r#"{"id":"D"}"#)
+        assert current.document(2)? == .Some(r#"{"id":"C","name":"three"}"#)
+        assert held.document(0)? == before.document(0)?
+        assert held.document(1)? == .Some(r#"{"id":1,"y":true}"#)
+        assert current.distribution() == [("id", 3u64), ("name", 2u64), ("x", 1u64), ("new", 1u64)]
+    }
+}
+
+test "a failed file rolls back its own runs while other files commit together" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let n = rng.below(18) + 2
+        let input: str = ""
+        for i in 0..n { input.push("{\"userId\":$i}\n") }
+        std.sys.write_text("good", "$input$input")?
+        std.sys.write_text("unknown", "{\"key\":1}\n")?
+        std.sys.write_text("bad", "$input{\"id\":1}\n")?
+        std.sys.write_text("skip", "{\"userId\":0,\"n\":1}\n{\"userId\":$n}\n{\"userId\":$n}\n")?
+        let result = {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let batch = Batch.new()
+            batch.load("unknown", false)
+            batch.load("good", false)
+            batch.load("bad", false)
+            batch.load("skip", true, false)
+            store.write(batch, 2048)?
+        }
+        assert result.documents == n
+        assert result.outcomes.len() == 4
+        assert result.outcomes[0].error is .Some(a) && a.code == "index_primary_key_no_candidate_found"
+        assert result.outcomes[1].documents == n
+        assert result.outcomes[2].error is .Some(b) && b.code == "missing_document_id"
+        assert result.outcomes[2].documents == 0 && result.outcomes[3].documents == 2
+        let reopened = Store.open("db")?
+        defer Store.close(move reopened)
+        let s = reopened.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.len() == n && s.number("$n") is .None
+        assert s.document(0)? == .Some(r#"{"userId":0,"n":1}"#)
+        for i in 1..n { assert s.number("$i") == .Some(i.to_u32()) }
+    }
+}
+
+test "power cuts through a write leave all or none of its documents" (seed: u64) {
+    provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let at: u64 = rng.below(25) + 1
+        let committed: bool = provide { std.sys.SimFs } {
+            let before = initial("/db", 65536, "first")?
+            Snapshot.close(move before)
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            let batch = Batch.new()
+            batch.delete("A")
+            batch.put(r#"{"id":"D"}"#)
+            batch.put(r#"{"id":1,"y":"replaced"}"#)
+            batch.put(r#"{"id":"E"}"#)
+            let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 1 })?
+            (try store.write(batch, 512)) is .Ok(_)
+        }
+        let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+        provide { std.sys.SimFs } {
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            let after = store.snapshot()?
+            defer Snapshot.close(move after)
+            assert after.document(2)? == .Some(r#"{"id":"C","name":"third"}"#)
+            if after.generation() == 1 {
+                assert !committed && after.len() == 3
+                assert after.key(0) == .Some("A")
+                assert after.document(1)? == .Some(r#"{"id":1,"y":true}"#)
+                assert after.number("E") is .None
+            } else {
+                assert after.generation() == 2 && after.len() == 4
+                assert after.key(0) == .Some("D")
+                assert after.document(1)? == .Some(r#"{"id":1,"y":"replaced"}"#)
+                assert after.number("E") == .Some(3)
+            }
+        }
+    }
+}
