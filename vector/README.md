@@ -6,9 +6,15 @@ the mapping. For bounded segments, call `writers(embedders_json)?` with
 resolved dimensions, then `writer.add(number, key, doc.root())?` in global
 document order and `writer.finish([], mut out)?`. Store the result under
 `writer.name`. The document must contain each embedder's materialized
-`_vectors` value. Tasks mark generated rows with regenerate set. For a
-generative source this convention cannot distinguish explicit user inputs
-that also carry regenerate. Manual embedders always mark inputs as provided.
+`_vectors` value. For each materialized object tasks set `generated: true` only
+when the source is the embedder, independently of `regenerate`. A supplied
+row with `regenerate: true` matches both userProvided and regenerate until
+generation replaces it. Set `renderingError: true` or `embeddingError: true`
+for a failure even when no rows are present. Omit false flags. Tasks must
+validate client input with `Vectors.parse` first. It rejects all three
+internal names. Only `Writer.add` consumes them. `Part.retrieve` returns
+only embeddings and regenerate. Exclude the internal flags from raw document
+exports as well.
 
 - `Format { dimensions: 384, binary: false }.begin(mut buffer)?` writes the
   header. Call `format.append(Entry { doc, fragment, regenerate }, values, mut buffer)?`
