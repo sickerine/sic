@@ -1,0 +1,302 @@
+namespace sic.index
+
+// All offsets in a cursor are into its segment's word section. A cursor owns no
+// pointers, so a union can keep its place while the caller borrows other columns.
+
+@inline
+priv fn take_place(bytes: [u8], mut at: u64) -> (u16, u32) {
+    let v = read_var(bytes, mut at)
+    let f = if v & 7 == 7 { 7 + read_var(bytes, mut at) } else { v & 7 }
+    (f.to_u16(), (v >> 3).to_u32())
+}
+
+struct Dictionary {
+    bytes: [u8]
+    postings: u64
+    names: u64
+    table: u64
+    count: u64
+}
+
+fn Segment.dictionary(s: Segment) -> Dictionary {
+    let bytes = s.words()
+    let at = bytes.len() - 24
+    let table = std.bytes.load_u64_le(bytes, at + 16)
+    Dictionary { bytes, postings: std.bytes.load_u64_le(bytes, at),
+        names: std.bytes.load_u64_le(bytes, at + 8), table, count: (at - table) / 8 - 1 }
+}
+
+fn Segment.word_count(s: Segment, local: u32, field: u16) -> u32 {
+    let d = s.dictionary()
+    let table = d.postings - (s.docs.to_u64() + 1 - local.to_u64()) * 4
+    let at = load32(d.bytes, table)
+    let end = load32(d.bytes, table + 4)
+    while at < end {
+        let (f, count) = take_place(d.bytes, mut at)
+        if f == field { return count + 1 }
+    }
+    0
+}
+
+@inline
+fn Dictionary.word(d: Dictionary, i: u64) -> [u8] {
+    let at = d.table + i * 8
+    d.bytes[d.names + load32(d.bytes, at)..d.names + load32(d.bytes, at + 8)]
+}
+
+fn Dictionary.lower_bound(d: Dictionary, word: [u8]) -> u64 {
+    let (lo, hi) = (0u64, d.count)
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if std.bytes.cmp(d.word(mid), word) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Dictionary.find(d: Dictionary, word: [u8]) -> Option<u64> {
+    let i = d.lower_bound(word)
+    if i != d.count && std.bytes.eq(d.word(i), word) { .Some(i) } else { .None }
+}
+
+const END_DOC: u64 = 1u64 << 32
+
+@derive(Copy)
+struct Cursor {
+    piece: u64
+    df: u64
+    skips: u64
+    data: u64
+    next: u64 = 0
+    row: u32 = 0
+    doc: u64 = END_DOC
+    at: u64
+    positions: u64 = 0
+}
+
+fn Dictionary.cursor(d: Dictionary, piece: u64, i: u64) -> Cursor {
+    let offset = d.postings + load32(d.bytes, d.table + i * 8 + 4)
+    let df = read_var(d.bytes, mut offset)
+    let blocks = if df > POSTING_BLOCK { (df + POSTING_BLOCK - 1) / POSTING_BLOCK } else { 0u64 }
+    let data = offset + 8 * blocks
+    Cursor { piece, df, skips: offset, data, at: data }
+}
+
+// Binary search only when the current block cannot contain the target.
+priv fn Cursor.jump(mut c: Cursor, b: [u8], min: u32) {
+    let lo = c.next / POSTING_BLOCK
+    if load32(b, c.skips + lo * 8) >= min.to_u64() { return }
+    let hi = (c.df + POSTING_BLOCK - 1) / POSTING_BLOCK
+    lo += 1
+    while lo < hi {
+        let mid = (hi + lo) >> 1
+        if load32(b, c.skips + mid * 8) < min.to_u64() { lo = mid + 1 } else { hi = mid }
+    }
+    c.next = lo * POSTING_BLOCK
+    if c.next < c.df { c.at = c.data + load32(b, c.skips + lo * 8 + 4) }
+}
+
+fn Cursor.seek(mut c: Cursor, s: Segment, min: u32) {
+    if c.next != 0 && c.doc >= min.to_u64() { return }
+    c.doc = END_DOC
+    if c.next >= c.df { return }
+    let target = s.lower_bound(min)
+    if target == s.docs {
+        c.next = c.df
+        return
+    }
+    let b = s.words()
+    if c.df > POSTING_BLOCK { c.jump(b, target) }
+    while c.next < c.df {
+        if c.next % POSTING_BLOCK == 0 { c.row = 0 }
+        c.next += 1
+        let code = read_var(b, mut c.at)
+        c.row += (code >> 1).to_u32()
+        let n = if code & 1 == 0 { 1u64 } else { read_var(b, mut c.at) }
+        c.positions = c.at
+        c.at += n
+        if c.row >= target && s.alive(c.row) {
+            c.doc = s.global(c.row).to_u64()
+            return
+        }
+    }
+}
+
+priv fn Cursor.decode(c: Cursor, s: Segment, mut out: Vec<Position>) {
+    let b = s.words()
+    let i = c.positions
+    while i < c.at {
+        let (field, pos) = take_place(b, mut i)
+        out.push(Position { field, at: pos.to_u16() })
+    }
+}
+
+fn Segment.has_word(s: Segment, i: u64) -> bool {
+    if !s.has_deletions() { return true }
+    let c = s.dictionary().cursor(0, i)
+    c.seek(s, 0)
+    c.doc != END_DOC
+}
+
+/// The number of live documents containing this normalized word.
+pub fn Snapshot.df(s: Snapshot, word: str) -> u64 {
+    let count: u64 = 0
+    for piece in 0..s.segments() {
+        let segment = s.segment(piece)
+        let d = segment.dictionary()
+        let .Some(i) = d.find(word) else { continue }
+        let c = d.cursor(piece, i)
+        if !segment.has_deletions() {
+            count += c.df
+            continue
+        }
+        c.seek(segment, 0)
+        while c.doc != END_DOC {
+            count += 1
+            if c.doc + 1 == END_DOC { break }
+            c.seek(segment, (c.doc + 1).to_u32())
+        }
+    }
+    count
+}
+
+priv fn ordered(mut out: Vec<Position>) {
+    if out.len() < 2 { return }
+    out.sort_unstable_by { a, b => if a.field == b.field { a.at.cmp(b.at) } else { a.field.cmp(b.field) } }
+    let n: u64 = 1
+    for i in 1..out.len() {
+        if out[i] != out[n - 1] {
+            out[n] = out[i]
+            n += 1
+        }
+    }
+    out.truncate(n)
+}
+
+/// All occurrences in one live document, ordered by field then position.
+pub fn Snapshot.positions(s: Snapshot, word: str, doc: u32) -> Vec<Position> {
+    let .Some(p) = s.place(doc) else { return [] }
+    let segment = s.segment(p.piece)
+    let d = segment.dictionary()
+    let .Some(i) = d.find(word) else { return [] }
+    let c = d.cursor(p.piece, i)
+    c.seek(segment, doc)
+    let out: Vec<Position> = []
+    if c.doc == doc.to_u64() {
+        c.decode(segment, mut out)
+        ordered(mut out)
+    }
+    out
+}
+
+/// A forward iterator over the live union of one or more lists. Pass the snapshot that made it.
+pub struct Postings {
+    priv cursors: Vec<Cursor> = []
+    priv started: bool = false
+}
+
+fn Postings.new() -> Postings { Postings {} }
+
+fn Postings.add(mut p: Postings, c: Cursor) { p.cursors.push(c) }
+
+/// Search one normalized spelling.
+pub fn Snapshot.postings(s: Snapshot, word: str) -> Postings {
+    let p = Postings.new()
+    for piece in 0..s.segments() {
+        let d = s.segment(piece).dictionary()
+        if d.find(word) is .Some(i) { p.add(d.cursor(piece, i)) }
+    }
+    p
+}
+
+/// Search a union of normalized spellings. Each matching document occurs once.
+pub fn Snapshot.union(s: Snapshot, words: [str]) -> Postings {
+    let p = Postings.new()
+    for piece in 0..s.segments() {
+        let d = s.segment(piece).dictionary()
+        for word in words {
+            if d.find(word) is .Some(i) { p.add(d.cursor(piece, i)) }
+        }
+    }
+    p
+}
+
+priv fn Postings.down(mut p: Postings, start: u64) {
+    let i = start
+    while 2 * i + 1 < p.cursors.len() {
+        let j = 2 * i + 1
+        if j + 1 < p.cursors.len() && p.cursors[j + 1].doc < p.cursors[j].doc { j += 1 }
+        if p.cursors[i].doc <= p.cursors[j].doc { break }
+        p.cursors.swap(i, j)
+        i = j
+    }
+}
+
+/// Park on the first remaining document numbered at least min.
+pub fn Postings.seek(mut p: Postings, s: Snapshot, min: u32) -> Option<u32> {
+    if p.cursors.len() == 0 { return .None }
+    if !p.started {
+        p.started = true
+        let n = p.cursors.len()
+        while n != 0 {
+            n -= 1
+            let piece = p.cursors[n].piece
+            p.cursors[n].seek(s.segment(piece), min)
+            p.down(n)
+        }
+    }
+    while p.cursors[0].doc < min.to_u64() {
+        let piece = p.cursors[0].piece
+        p.cursors[0].seek(s.segment(piece), min)
+        p.down(0)
+    }
+    if p.cursors[0].doc == END_DOC { .None } else { .Some(p.cursors[0].doc.to_u32()) }
+}
+
+// The heap root and any equal descendants are all the lists on this document.
+priv fn Postings.collect(p: Postings, s: Snapshot, i: u64, mut out: Vec<Position>) {
+    if i >= p.cursors.len() || p.cursors[i].doc != p.cursors[0].doc { return }
+    let c = p.cursors[i]
+    c.decode(s.segment(c.piece), mut out)
+    p.collect(s, 2 * i + 1, mut out)
+    p.collect(s, 2 * i + 2, mut out)
+}
+
+/// Replace out with all occurrences at the current document, in field and position order.
+pub fn Postings.positions(p: Postings, s: Snapshot, mut out: Vec<Position>) {
+    out.clear()
+    if p.cursors.len() == 0 || p.cursors[0].doc == END_DOC { return }
+    p.collect(s, 0, mut out)
+    ordered(mut out)
+}
+
+/// All matches in a window, with the positions of each match.
+pub struct Hits {
+    /// Global document numbers in increasing order.
+    pub docs: Vec<u32> = []
+    priv offsets: Vec<u64> = [0]
+    priv places: Vec<Position> = []
+}
+
+/// Occurrences in the ith matching document in this window.
+pub fn Hits.positions(h: Hits, i: u64) -> [Position] requires i < h.docs.len() {
+    h.places[h.offsets[i]..h.offsets[i + 1]]
+}
+
+/// Read through this window, parking on the first later match if one exists.
+pub fn Postings.window(mut p: Postings, s: Snapshot, w: Window) -> Hits {
+    let h = Hits {}
+    let places: Vec<Position> = []
+    let at = w.start
+    while p.seek(s, at) is .Some(doc) && doc.to_u64() < w.end {
+        h.docs.push(doc)
+        p.positions(s, mut places)
+        h.places.append_copy(places)
+        h.offsets.push(h.places.len())
+        if doc == std.u32.MAX {
+            p.cursors.clear()
+            break
+        }
+        at = doc + 1
+    }
+    h
+}

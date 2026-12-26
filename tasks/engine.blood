@@ -1,0 +1,292 @@
+namespace sic.tasks
+
+// The directory of an engine:
+//
+//   log          the queue and the catalog
+//   indexes/N    an index each
+//   files/N      the documents of tasks that aren't done
+
+/// Everything between the routes and the indexes. Each thread has its own handle.
+pub linear struct Engine {
+    priv options: Options
+    ledger: Ledger
+    shelf: Shared<Mutex<Shelf>>
+    /// The directory number of the index that's being written, and whether to stop.
+    busy: Shared<Mutex<Busy>>
+    /// Numbers the files of documents.
+    priv files: Shared<std.sync.Atomic<u64>>
+}
+
+struct Busy {
+    dir: Option<u32> = .None
+    /// The current batch is to be given up.
+    called_off: bool = false
+    /// The engine is to stop.
+    over: bool = false
+    /// How many tasks of the batch are done.
+    done: u64 = 0
+}
+
+/// Opens the directory, or starts it.
+pub fn Engine.open(options: Options) -> Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    for d in ["${options.dir}/indexes", "${options.dir}/files"] { std.sys.Fs.make_dir_all(d) catch { e => fail from_io(e) } }
+    let e = assembled(options, Ledger.open("${options.dir}/log")?)
+    errdefer Engine.close(move e)
+    if options.master_key is .Some(m) { Shared.with_mutex(e.ledger.catalog) { mut c => c.use_master(m) } }
+    e.add_default_keys()?
+    e.add_features()
+    e.sweep()
+    move e
+}
+
+priv fn assembled(options: Options, move ledger: Ledger) -> Engine needs { std.sys.Clock } {
+    Engine {
+        options: options.clone(), ledger: move ledger, shelf: Shared.new_mutex(Shelf.new("${options.dir}/indexes")), busy: Shared.new_mutex(Busy {})
+        files: Shared.new_atomic<u64>(now().to_u64() / 1000)
+    }
+}
+
+pub fn Engine.share(e: Engine) -> Engine {
+    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), files: e.files.share() }
+}
+
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+    let Engine { ledger, shelf, busy, files, .. } = move e
+    Ledger.close(move ledger)
+    Shared.release_mutex_with(move shelf) { move s => Shelf.close(move s) }
+    Shared.release_mutex_with(move busy) { move _ => () }
+    Shared.release(move files)
+}
+
+/// Lets `work` return. The batch it's at is done again after the next start.
+pub fn Engine.stop(e: Engine) {
+    Shared.with_mutex(e.busy) { mut b => b.over = true }
+    e.call_off()
+    Shared.with_mutex(e.ledger.queue) { mut q => q.tell([]) }
+}
+
+/// Gives up the current batch as soon as possible.
+priv fn Engine.call_off(e: Engine) {
+    let dir: Option<u32> = Shared.with_mutex(e.busy) { mut b =>
+        b.called_off = true
+        b.dir
+    }
+    if dir is .Some(d) { Shared.with_mutex(e.shelf) { mut s => s.interrupt(d) } }
+}
+
+/// Fails if the current batch is to be given up.
+fn Engine.go_on(e: Engine) fails { Error } {
+    let called_off: bool = Shared.with_mutex(e.busy) { mut b => b.called_off }
+    if called_off { fail aborted() }
+}
+
+fn aborted() -> Error { Error.new("aborted", "Aborted task") }
+
+/// Removes what no task and no index needs. A crash can leave such files.
+priv fn Engine.sweep(e: Engine) needs { std.sys.Fs } {
+    let used: Map<str, bool> = Map.new()
+    Shared.with_mutex(e.ledger.queue) { mut q =>
+        for u in q.open {
+            let .Some(i) = q.find(u) else { continue }
+            if (try q.load(q.rows[i])) is .Ok((job, _)) { if job.file() is .Some(f) { used.insert(f, true) } }
+        }
+    }
+    let files: str = "${e.options.dir}/files"
+    for x in std.sys.Fs.list(files) ?? [] { if !used.contains(x.name) { let _ = try std.sys.Fs.remove("$files/${x.name}") } }
+    let dirs: Map<str, bool> = Map.new()
+    Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { dirs.insert("${x.dir}", true) } }
+    let indexes: str = "${e.options.dir}/indexes"
+    for x in std.sys.Fs.list(indexes) ?? [] { if !dirs.contains(x.name) { let _ = try std.sys.Fs.remove_tree("$indexes/${x.name}") } }
+}
+
+/// The name of the file with a task's documents.
+fn Job.file(j: Job) -> Option<str> {
+    match j { .Do { work } => match work { .Add { file, .. } => .Some(file.clone()), _ => .None }, _ => .None }
+}
+
+fn Engine.file_path(e: Engine, name: str) -> str { "${e.options.dir}/files/$name" }
+
+/// A path for the documents of a request, one JSON object a line.
+pub fn Engine.new_file(e: Engine) -> str {
+    let n: u64 = e.files.with { a => a.fetch_add(1, .Relaxed) }
+    e.file_path("$n")
+}
+
+/// The answer to a request that became a task.
+priv fn summary(uid: u32, at: i64, job: Job, metadata: Option<str>) -> str {
+    let out: str = "{\"taskUid\":$uid,\"indexUid\":${text_or_null(job.index()).encode()},\"status\":\"enqueued\",\"type\":\"${job.kind().name()}\",\"enqueuedAt\":\"${format_time(at)}\""
+    if metadata is .Some(m) { out.push(",\"customMetadata\":${text(m).encode()}") }
+    out.push("}")
+    out
+}
+
+/// Makes a task of a request, and gives the body of the answer.
+pub fn Engine.enqueue(e: Engine, w: Work, metadata: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let work: Work = match w {
+        .Add { index, file, count, primary, partial, create, new_index } => .Add {
+            index: index.clone(), file: std.path.file_name(file) ?? "", count, primary: primary.clone(), partial, create, new_index
+        },
+        .Swap { swaps } => {
+            check_swaps(swaps)?
+            w.clone()
+        },
+        _ => w.clone(),
+    }
+    // The documents have to be there after a crash if the task is.
+    if work is .Add { file, .. } { sync_file(e.file_path(file))? }
+    let (uid, at, job) = e.ledger.add(metadata) { _, _ => Job.Do { work: work.clone() } }?
+    summary(uid, at, job, metadata)
+}
+
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadWrite) catch { e => fail from_io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail from_io(e) }
+}
+
+/// An index may be named once in a swap.
+priv fn check_swaps(swaps: [Exchange]) fails { Error } {
+    let seen: Vec<str> = []
+    let twice: Vec<str> = []
+    for s in swaps { for n in [s.a, s.b] { if seen.contains(n) { if !twice.contains(n) { twice.push(n.clone()) } } else { seen.push(n.clone()) } } }
+    if twice.len() == 0 { return }
+    twice.sort()
+    if twice.len() == 1 { fail Error.new("invalid_swap_duplicate_index_found", "Indexes must be declared only once during a swap. `${twice[0]}` was specified several times.") }
+    fail Error.new("invalid_swap_duplicate_index_found", "Indexes must be declared only once during a swap. ${quoted(twice)} were specified several times.")
+}
+
+fn quoted(names: [str]) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+
+/// Cancels the tasks of a query. `text` is the query as it was sent.
+pub fn Engine.cancel(e: Engine, query: Query, text: str, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if query.is_empty() { fail Error.new("missing_task_filters", "Query parameters to filter the tasks to cancel are missing. $PARAMETERS") }
+    let (uid, at, job) = e.ledger.add(.None) { q, _ => Job.Cancel { query: text.clone(), tasks: q.matches(query, a) } }?
+    // If it's about the tasks at hand, there's no use in finishing them.
+    if job is .Cancel { tasks, .. } {
+        let at_hand: bool = Shared.with_mutex(e.ledger.queue) { mut q => q.is_doing(tasks) }
+        if at_hand { e.call_off() }
+    }
+    summary(uid, at, job, .None)
+}
+
+/// Removes the tasks of a query, as far as they are over.
+pub fn Engine.forget(e: Engine, query: Query, text: str, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if query.is_empty() { fail Error.new("missing_task_filters", "Query parameters to filter the tasks to delete are missing. $PARAMETERS") }
+    let (uid, at, job) = e.ledger.add(.None) { q, _ => Job.Forget { query: text.clone(), tasks: q.matches(query, a) } }?
+    summary(uid, at, job, .None)
+}
+
+priv const PARAMETERS: str = "Available query parameters are: `uids`, `indexUids`, `statuses`, `types`, `canceledBy`, `beforeEnqueuedAt`, `afterEnqueuedAt`, `beforeStartedAt`, `afterStartedAt`, `beforeFinishedAt`, `afterFinishedAt`."
+
+/// Whether a query leaves everything in.
+priv fn Query.is_empty(q: Query) -> bool {
+    q.uids is .None && q.batches is .None && q.statuses is .None && q.kinds is .None && q.indexes is .None && q.canceled_by is .None
+        && q.after_enqueued is .None && q.before_enqueued is .None && q.after_started is .None && q.before_started is .None
+        && q.after_finished is .None && q.before_finished is .None
+}
+
+/// The tasks of a query as runs.
+priv fn Queue.matches(q: Queue, query: Query, a: Access) -> Vec<u32> {
+    let all: Query = query.clone()
+    all.reverse = true
+    runs_of(q.find_tasks(all, a).uids)
+}
+
+priv fn Queue.is_doing(q: Queue, tasks: [u32]) -> bool {
+    let .Some(d) = q.doing else { return false }
+    for u in d.uids { if in_runs(tasks, u) { return true } }
+    false
+}
+
+/// A page of tasks.
+pub fn Engine.tasks(e: Engine, query: Query, a: Access) -> str needs { std.sys.Fs } fails { Error } {
+    Shared.with_mutex(e.ledger.queue) { mut q => q.page_of_tasks(query, a)? }
+}
+
+/// The task with a uid, if the request may see it.
+priv fn Queue.the_task(q: Queue, uid: u32, a: Access) -> Row fails { Error } {
+    let one = Query { uids: .Some([uid]) }
+    if q.find(uid) is .Some(i) { if q.find_tasks_in(one, a, i, i + 1).uids.len() == 1 { return q.rows[i] } }
+    fail Error.new("task_not_found", "Task `$uid` not found.")
+}
+
+pub fn Engine.task(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs } fails { Error } {
+    Shared.with_mutex(e.ledger.queue) { mut q => q.show(q.the_task(uid, a)?)? }
+}
+
+/// A page of batches.
+pub fn Engine.batches(e: Engine, query: Query, a: Access) -> str needs { std.sys.Fs } fails { Error } {
+    let progress: str = e.progress()
+    Shared.with_mutex(e.ledger.queue) { mut q => q.page_of_batches(query, a, progress)? }
+}
+
+pub fn Engine.batch(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs } fails { Error } {
+    let progress: str = e.progress()
+    Shared.with_mutex(e.ledger.queue) { mut q =>
+        if q.find_batch(uid) is .Some(i) {
+            if q.find_batches(Query { batches: .Some([uid]) }, a).uids.len() == 1 { return q.show_batch(q.batches[i], progress)? }
+        }
+        fail Error.new("batch_not_found", "Batch `$uid` not found.")
+    }
+}
+
+/// How far the current batch is, as the API shows it.
+priv fn Engine.progress(e: Engine) -> str {
+    let done: u64 = Shared.with_mutex(e.busy) { mut b => b.done }
+    let all: u64 = Shared.with_mutex(e.ledger.queue) { mut q => match q.doing { .Some(d) => d.uids.len(), .None => 0 } }
+    if all == 0 { return "null" }
+    let percentage: f64 = done.to_f64() * 100.0 / all.to_f64()
+    "{\"steps\":[{\"currentStep\":\"processing tasks\",\"finished\":$done,\"total\":$all}],\"percentage\":${std.json.encode(percentage)}}"
+}
+
+/// Where the documents of a task are, as long as it isn't done.
+pub fn Engine.task_file(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs } fails { Error } {
+    let missing: Error = Error.new("task_file_not_found", "Task `$uid` does not contain any documents. Only `documentAdditionOrUpdate` tasks with the statuses `enqueued` or `processing` contain documents")
+    let name: Option<str> = Shared.with_mutex(e.ledger.queue) { mut q =>
+        let r: Row = q.the_task(uid, a)?
+        if r.is_over() { .None } else { q.load(r)?.0.file() }
+    }
+    match name { .Some(n) => e.file_path(n), .None => fail missing }
+}
+
+/// How many tasks there are per status, kind and index.
+pub fn Engine.metrics(e: Engine) -> Metrics {
+    Shared.with_mutex(e.ledger.queue) { mut q =>
+        let kinds: Vec<u64> = Vec.filled<u64>(KINDS.len(), 0)
+        let statuses: Vec<u64> = Vec.filled<u64>(STATUSES.len(), 0)
+        let indexes: Vec<u64> = Vec.filled<u64>(q.names.len(), 0)
+        for r in q.rows {
+            kinds[r.kind.number()] += 1
+            statuses[r.status.number()] += 1
+            for i in [r.index, r.other] { if i != NONE { indexes[i.to_u64()] += 1 } }
+        }
+        let m = Metrics { statuses: [], kinds: [], indexes: [] }
+        for i in 0..STATUSES.len() { m.statuses.push((STATUSES[i].clone(), statuses[i])) }
+        for i in 0..KINDS.len() { m.kinds.push((KINDS[i].clone(), kinds[i])) }
+        for i in 0..indexes.len() { if indexes[i] > 0 { m.indexes.push((q.names[i].clone(), indexes[i])) } }
+        m.indexes.sort_by { a, b => a.0.cmp(b.0) }
+        m
+    }
+}
+
+/// The tasks whose status changed after a point, waiting up to `wait` milliseconds for the first.
+pub fn Engine.changes(e: Engine, after: u64, wait: u64) -> Changes {
+    let bell: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(e.ledger.queue) { mut q => if q.changes > after || wait == 0 { .None } else { .Some(q.bell.share()) } }
+    if move bell is .Some(b) {
+        let _ = b.with { f => f.wait_timeout(wait * 1_000_000) }
+        Shared.release_with(move b) { move f => std.sync.WaitFlag.close(move f) }
+    }
+    Shared.with_mutex(e.ledger.queue) { mut q =>
+        let new: u64 = if q.changes > after { std.num.min(q.changes - after, q.recent.len()) } else { 0 }
+        let out = Changes { at: q.changes, uids: [] }
+        for i in q.recent.len() - new..q.recent.len() { if q.recent.get(i) is .Some(u) { out.uids.push(u.to_owned()) } }
+        out
+    }
+}

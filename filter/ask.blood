@@ -1,0 +1,192 @@
+namespace sic.filter
+
+/// A filter that's allowed and says something about the fields of one index, whatever its segments.
+enum Ask {
+    Nothing
+    All
+    Not { inner: Box<Ask> }
+    And { parts: Vec<Ask> }
+    Or { parts: Vec<Ask> }
+    Field { field: u16, what: What }
+    Circle { lat: u16, lng: u16, center: Place, radius: f64 }
+}
+
+/// Which values of a field.
+enum What {
+    State { state: sic.index.State }
+    /// Any of these, given as keys of texts and as numbers.
+    Values { keys: Vec<std.bytes.Bytes>, numbers: Vec<f64> }
+    /// Texts from `first` on, to `last` if there is one, and numbers between two others.
+    Between { first: Edge, last: Option<Edge>, numbers: Option<(Limit, Limit)> }
+    Containing { part: std.bytes.Bytes }
+    Starting { start: std.bytes.Bytes }
+}
+
+/// Before all values with this key, or `beyond` them.
+struct Edge { key: std.bytes.Bytes, beyond: bool }
+
+@derive(Copy)
+struct Limit { x: f64, beyond: bool }
+
+/// A place on Earth, in degrees.
+@derive(Copy, Eq, Show)
+pub struct Place { pub lat: f64, pub lng: f64 }
+
+fn facet_key(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    sic.text.facet_key(s, mut out)
+    out
+}
+
+/// The word as a number, if it's a finite one.
+fn Word.number(w: Word) -> Option<f64> {
+    let x = std.num.parse_f64(w.text) catch { _ => return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// The first field that may not be filtered on, looking from the end like Meilisearch.
+fn Condition.forbidden(c: Condition, rules: Rules) -> Option<Word> {
+    match c {
+        .Compare { field, .. } | .In { field, .. } => {
+            if field.text == "_vectors" || field.text == "_shard" { return .None }
+            if rules.of(field.text) is .Some(i) && rules.rules[i].filters() { return .None }
+            .Some(field.clone())
+        }
+        .Not(inner) => inner.view().forbidden(rules)
+        .And(parts) | .Or(parts) => {
+            for i in 0..parts.len() { if parts[parts.len() - 1 - i].forbidden(rules) is .Some(w) { return .Some(w) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn Filter.unfilterable(f: Filter, w: Word, name: str, rules: Rules) -> sic.index.Error {
+    let names = rules.names(false)
+    if names.is_empty() { return f.error(w, "Attribute `$name` is not filterable. This index does not have configured filterable attributes.") }
+    f.error(w, "Attribute `$name` is not filterable. Available filterable attribute patterns are: `${std.text.join(names, "`, `")}`.")
+}
+
+/// Checks the filter against an index and its rules.
+fn Filter.check(f: Filter, s: sic.index.Snapshot, rules: Rules) -> Ask fails { sic.index.Error } {
+    if f.condition.forbidden(rules) is .Some(w) { fail f.unfilterable(w, w.text, rules) }
+    f.ask(f.condition, s, rules)?
+}
+
+fn Filter.ask(f: Filter, c: Condition, s: sic.index.Snapshot, rules: Rules) -> Ask fails { sic.index.Error } {
+    match c {
+        .Not(inner) => .Not(Box.new(f.ask(inner.view(), s, rules)?))
+        .Or(parts) => {
+            let all: Vec<Ask> = []
+            for p in parts { all.push(f.ask(p, s, rules)?) }
+            .Or(all)
+        }
+        .And(parts) => {
+            let all: Vec<Ask> = []
+            for p in parts {
+                match try f.ask(p, s, rules) {
+                    .Ok(a) => all.push(a)
+                    // Meilisearch doesn't look further, and so doesn't complain, once nothing is left.
+                    .Err(e) => {
+                        let before = Ask.And(move all)
+                        if before.finds(s) { fail e }
+                        return .Nothing
+                    }
+                }
+            }
+            .And(all)
+        }
+        .Compare { field, asks } => f.compare(field, asks, s, rules)?
+        .In { field, values } => {
+            if field.text == "_shard" && values.len() > 0 { fail no_shard(values[0]) }
+            let .Some(id) = s.field(field.text) else { return .Nothing }
+            let .Some(i) = rules.of(field.text) else { return .Nothing }
+            if values.is_empty() { return .Nothing }
+            if !rules.rules[i].equality { fail not_allowed(field.text, "=", i, rules.rules[i]) }
+            let keys: Vec<std.bytes.Bytes> = []
+            let numbers: Vec<f64> = []
+            for v in values {
+                keys.push(facet_key(v.text))
+                if v.number() is .Some(x) { numbers.push(x) }
+            }
+            .Field { field: id, what: .Values { keys, numbers } }
+        }
+        .Radius { center, radius, resolution } => f.radius(center, radius, resolution, s, rules)?
+        .Rectangle { top_right, bottom_left } => f.rectangle(top_right, bottom_left, s, rules)?
+        _ => .Nothing
+    }
+}
+
+fn no_shard(w: Word) -> sic.index.Error { invalid("Shard `${w.text}` does not exist") }
+
+fn not_allowed(field: str, operator: str, i: u64, r: Rule) -> sic.index.Error {
+    let need = match operator { "=" | "!=" => "equality", "<" | ">" | "<=" | ">=" | "TO" => "comparison", _ => "the appropriate filter operators" }
+    invalid("Filter operator `$operator` is not allowed for the attribute `$field`.\n  - Note: allowed operators: ${r.operators()}.\n  - Note: field `$field` matched rule #$i in `filterableAttributes`\n  - Hint: enable $need in rule #$i by modifying the features.filter object\n  - Hint: prepend another rule matching `$field` with appropriate filter features before rule #$i")
+}
+
+fn Test.operator(t: Test) -> str {
+    match t {
+        .Equal(_) => "="
+        .NotEqual(_) => "!="
+        .Above { same, .. } => if same { ">=" } else { ">" }
+        .Below { same, .. } => if same { "<=" } else { "<" }
+        .Between { .. } => "TO"
+        .Null => "IS NULL"
+        .Empty => "IS EMPTY"
+        .Exists => "EXISTS"
+        .Contains { .. } => "CONTAINS"
+        .Starts(_) => "STARTS WITH"
+    }
+}
+
+fn Filter.compare(f: Filter, field: Word, t: Test, s: sic.index.Snapshot, rules: Rules) -> Ask fails { sic.index.Error } {
+    let operator = t.operator()
+    if field.text == "_shard" {
+        match t {
+            .Equal(v) | .NotEqual(v) => fail no_shard(v)
+            _ => fail invalid("Filter operator `$operator is not allowed for the special attribute `_shard`.\n  - Note: allowed operators: =, !=, IN. \n  - Note: other operators are not allowed for the special attribute `_shard`.")
+        }
+    }
+    let .Some(id) = s.field(field.text) else { return .Nothing }
+    let .Some(i) = rules.of(field.text) else { return .Nothing }
+    let rule = rules.rules[i]
+    match operator {
+        "=" | "!=" => if !rule.equality { fail not_allowed(field.text, operator, i, rule) }
+        "<" | ">" | "<=" | ">=" | "TO" => if !rule.comparison { fail not_allowed(field.text, operator, i, rule) }
+        _ => {}
+    }
+    let what: What = match t {
+        .Null => .State(.Null)
+        .Empty => .State(.Empty)
+        .Exists => .State(.Exists)
+        .Equal(v) | .NotEqual(v) => .Values { keys: [facet_key(v.text)], numbers: if v.number() is .Some(x) { [x] } else { [] } }
+        .Contains { value, .. } => .Containing(facet_key(value.text))
+        .Starts(value) => {
+            let start = facet_key(value.text)
+            if start.is_empty() { .State(.Exists) } else { .Starting(start) }
+        }
+        .Above { value, same } => between(.Some((value.clone(), !same)), .None)
+        .Below { value, same } => between(.None, .Some((value.clone(), same)))
+        .Between { low, high } => between(.Some((low.clone(), false)), .Some((high.clone(), true)))
+    }
+    let ask = Ask.Field { field: id, what }
+    if t is .NotEqual(_) { .Not(Box.new(ask)) } else { ask }
+}
+
+/// The values from `low` to before `high`, each before or beyond the value itself. Numbers count only if both are numbers.
+fn between(low: Option<(Word, bool)>, high: Option<(Word, bool)>) -> What {
+    let least = Limit { x: std.f64.MIN, beyond: false }
+    let most = Limit { x: std.f64.MAX, beyond: true }
+    let first = Edge { key: std.bytes.Bytes.new(), beyond: false }
+    let last: Option<Edge> = .None
+    let numbers = true
+    if low is .Some((w, beyond)) {
+        first = Edge { key: facet_key(w.text), beyond }
+        if w.number() is .Some(x) { least = Limit { x, beyond } } else { numbers = false }
+    }
+    if high is .Some((w, beyond)) {
+        last = .Some(Edge { key: facet_key(w.text), beyond })
+        if w.number() is .Some(x) { most = Limit { x, beyond } } else { numbers = false }
+    }
+    .Between { first, last, numbers: if numbers { .Some((least, most)) } else { .None } }
+}
