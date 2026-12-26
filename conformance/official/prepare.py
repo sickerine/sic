@@ -73,7 +73,8 @@ def main():
     for name in ["app.rs", "external.rs"]:
         shutil.copy(HERE / name, crates / "meilisearch/tests/common" / name)
     for path in (crates / "meilisearch/tests").rglob("*.rs"):
-        path.write_text(limit(path.read_text()))
+        if path.is_file():
+            path.write_text(limit(path.read_text()))
 
     milli, ours = crates / "milli", crates / "milli-over-http"
     shutil.copytree(HERE / "milli", ours)

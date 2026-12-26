@@ -1,0 +1,274 @@
+namespace sic.index
+
+// A cursor owns no buffers. It keeps the offsets of the document block,
+// of the row's positions and of the group of 128 steps containing them.
+const END_DOC: u64 = 1u64 << 32
+
+@derive(Copy)
+struct Cursor {
+    piece: u64
+    list: List
+    tag: u32
+    row: u32 = 0
+    doc: u64 = END_DOC
+    next: u64 = 0
+    at: u64 = 0
+    width: u64 = 0
+    bits: u64 = 0
+    ends: u64 = 0
+    positions: u64 = 0
+    steps: u64 = 0
+    first: u64 = 0
+    end: u64 = 0
+}
+
+@inline
+fn List.cursor(l: List, piece: u64, tag: u32 = 0) -> Cursor {
+    Cursor { piece, list: l, tag }
+}
+
+// The enclosing word section always has a directory and footer after the bits.
+@inline
+priv fn following(b: [u8], at: u64, first: u64) -> u64 {
+    let bit = first & ~7u64
+    let bits = std.bytes.load_u64_le(b, at + (bit >> 3)) & (std.u64.MAX << (first & 7))
+    while bits == 0 {
+        bit += 64
+        bits = std.bytes.load_u64_le(b, at + (bit >> 3))
+    }
+    bit + bits.trailing_zeros()
+}
+
+@inline
+priv fn List.blocks(l: List) -> u64 { (l.df + POSTING_BLOCK - 1) / POSTING_BLOCK }
+
+priv fn List.jump(l: List, b: [u8], first: u64, target: u32) -> u64 {
+    if l.df <= POSTING_BLOCK || load32(b, l.docs + first * SKIP_SIZE) >= target.to_u64() { return first }
+    let lo = first + 1
+    let hi = l.blocks()
+    while lo < hi {
+        let mid = (hi + lo) >> 1
+        if load32(b, l.docs + mid * SKIP_SIZE) < target.to_u64() { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@inline
+priv fn List.offsets(l: List, b: [u8], block: u64) -> (u64, u64, u32) {
+    if l.df <= POSTING_BLOCK { return (l.docs, l.places, 0) }
+    let skip = l.docs + block * SKIP_SIZE
+    let docs = l.docs + l.blocks() * SKIP_SIZE + std.bytes.load_u64_le(b, skip + 4)
+    let positions = l.places + std.bytes.load_u64_le(b, skip + 12)
+    let first = if block == 0 { 0u32 } else { std.bytes.load_u32_le(b, skip - SKIP_SIZE) + 1 }
+    (docs, positions, first)
+}
+
+priv fn Cursor.block(mut c: Cursor, b: [u8]) {
+    let (at, positions, base) = c.list.offsets(b, c.next / POSTING_BLOCK)
+    let n = std.num.min(c.list.df - c.next, POSTING_BLOCK)
+    let flags = b[at]
+    at += 1
+    c.row = base
+    c.positions = positions
+    c.first = 0
+    c.end = 0
+    c.steps = n
+    c.ends = 0
+    if flags & DENSE != 0 {
+        let bytes = read_var(b, mut at)
+        c.width = DENSE.to_u64()
+        c.bits = base.to_u64()
+        c.at = at
+        at += bytes
+    } else {
+        c.width = (flags & 63).to_u64()
+        c.at = at
+        at += (c.width * n + 7) >> 3
+    }
+    if flags & REPEATS != 0 {
+        c.steps += read_var(b, mut at)
+        c.ends = at
+    }
+}
+
+fn Cursor.seek(mut c: Cursor, s: Segment, min: u32) {
+    if c.next != 0 && c.doc >= min.to_u64() { return }
+    c.doc = END_DOC
+    if c.next >= c.list.df { return }
+    let target = s.lower_bound(min)
+    if target == s.docs {
+        c.next = c.list.df
+        return
+    }
+    let b = s.words()
+    if c.list.df > POSTING_BLOCK {
+        let first = c.next / POSTING_BLOCK
+        let block = c.list.jump(b, first, target)
+        if block != first { c.next = block * POSTING_BLOCK }
+    }
+    c.advance(s, b, target)
+}
+
+fn Cursor.advance(mut c: Cursor, s: Segment, b: [u8], target: u32) {
+    while c.next < c.list.df {
+        if c.list.single {
+            let at = c.list.docs
+            c.row = read_var(b, mut at).to_u32()
+        } else {
+            let i = c.next % POSTING_BLOCK
+            if i == 0 { c.block(b) } else { c.row += 1 }
+            if c.width == DENSE.to_u64() {
+                c.row = (c.bits + following(b, c.at, c.row.to_u64() - c.bits)).to_u32()
+            } else {
+                let full = c.list.df - (c.next - i) >= POSTING_BLOCK
+                c.row += packed_value(b, c.at, c.width, full, i)
+            }
+            c.first = c.end
+            c.end = if c.ends == 0 { c.first + 1 } else { following(b, c.ends, c.first) + 1 }
+        }
+        c.next += 1
+        if c.row >= target && s.alive(c.row) {
+            c.doc = s.global(c.row).to_u64()
+            return
+        }
+    }
+    c.doc = END_DOC
+}
+
+fn Cursor.combined(c: Cursor, b: [u8], emit: (u32) -> ()) {
+    if c.list.single {
+        let at = c.list.places
+        emit(read_var(b, mut at).to_u32())
+        return
+    }
+    let at = c.positions
+    let base: u64 = 0
+    while base + POSTING_BLOCK <= c.first {
+        skip_steps(b, mut at, POSTING_BLOCK)
+        base += POSTING_BLOCK
+    }
+    let steps = std.num.min(c.steps - base, POSTING_BLOCK)
+    if c.end == c.first + 1 {
+        emit(packed_value(b, at + 1, b[at].to_u64(), steps == POSTING_BLOCK, c.first - base))
+        return
+    }
+    let value: u32 = 0
+    let buf: [u32; 128] = [0; 128]
+    while base < c.end {
+        let first = std.num.max(base, c.first) - base
+        let end = std.num.min(base + POSTING_BLOCK, c.end) - base
+        steps = std.num.min(c.steps - base, POSTING_BLOCK)
+        read_range(b, at, steps, first, end, mut buf)
+        for i in 0..end - first {
+            value += buf[i]
+            emit(value)
+        }
+        skip_steps(b, mut at, steps)
+        base += POSTING_BLOCK
+    }
+}
+
+fn Cursor.each(c: Cursor, s: Segment, emit: (u16, u16) -> ()) {
+    let counts = s.counts(c.row)
+    let at: u64 = 0
+    let field: u16 = 0
+    let start: u64 = 0
+    let end: u64 = 0
+    c.combined(s.words()) { value =>
+        while value.to_u64() >= end {
+            let (f, _, span) = take_count(counts, mut at)
+            field = f
+            start = end
+            end += span.to_u64()
+        }
+        emit(field, (value.to_u64() - start).to_u16())
+    }
+}
+
+fn Cursor.decode(c: Cursor, s: Segment, mut out: Vec<Position>) {
+    c.each(s) { field, at => out.push(Position { field, at }) }
+}
+
+@inline
+priv fn mask_chunk(mut result: Vec<u64>, start: u64, bits: u64) {
+    let i = start >> 6
+    let shift = start & 63
+    result[i] |= bits << shift
+    if shift != 0 && i + 1 < result.len() { result[i + 1] |= bits >> (64 - shift) }
+}
+
+// Neither the positions nor the occurrence counts are needed for a bitmap.
+// In a dense segment an on-disk bitmap can go straight into the result.
+fn List.bitmap(l: List, s: Segment, start: u32, end: u64, mut result: Vec<u64>) {
+    let b = s.words()
+    let base = start.to_u64()
+    if l.single {
+        let at = l.docs
+        let row = read_var(b, mut at).to_u32()
+        let doc = s.global(row).to_u64()
+        if doc >= base && doc < end && s.alive(row) {
+            let bit = doc - base
+            result[bit >> 6] |= 1u64 << (bit & 63)
+        }
+        return
+    }
+    let first = s.lower_bound(start)
+    let limit = if end == END_DOC { s.docs } else { s.lower_bound(end.to_u32()) }
+    if first >= limit { return }
+    let gaps: [u32; 128] = [0; 128]
+    for block in l.jump(b, 0, first)..l.blocks() {
+        let (at, _, row) = l.offsets(b, block)
+        if row >= limit { return }
+        let n = std.num.min(POSTING_BLOCK, l.df - block * POSTING_BLOCK)
+        let flags = b[at]
+        at += 1
+        if flags & DENSE != 0 {
+            let size = read_var(b, mut at)
+            let bytes = size
+            let offset = row.to_u64()
+            while bytes != 0 {
+                let bits = std.bytes.load_u64_le(b, at)
+                let count = std.num.min(bytes, 8)
+                if count < 8 { bits &= (1u64 << (count * 8)) - 1 }
+                if s.dense() && !s.has_deletions() && offset >= first.to_u64() && offset + 64 <= limit.to_u64() {
+                    mask_chunk(mut result, s.global(offset.to_u32()).to_u64() - base, bits)
+                } else {
+                    while bits != 0 {
+                        let r = (offset + bits.trailing_zeros()).to_u32()
+                        if r >= limit { return }
+                        if r >= first && s.alive(r) {
+                            let bit = s.global(r).to_u64() - base
+                            result[bit >> 6] |= 1u64 << (bit & 63)
+                        }
+                        bits &= bits - 1
+                    }
+                }
+                offset += 64
+                at += count
+                bytes -= count
+            }
+            continue
+        }
+        let width = (flags & 63).to_u64()
+        if width == 0 && s.dense() && !s.has_deletions() {
+            let k = std.num.max(first, row).to_u64()
+            let last = std.num.min(limit.to_u64(), row.to_u64() + n)
+            while k < last {
+                let count = std.num.min(64u64, last - k)
+                mask_chunk(mut result, s.global(k.to_u32()).to_u64() - base, std.u64.MAX >> (64 - count))
+                k += count
+            }
+            continue
+        }
+        read_low(b, at, width, n, 0, n, mut gaps)
+        for i in 0..n {
+            if i != 0 { row += 1 }
+            row += gaps[i]
+            if row >= limit { return }
+            if row >= first && s.alive(row) {
+                let bit = s.global(row).to_u64() - base
+                result[bit >> 6] |= 1u64 << (bit & 63)
+            }
+        }
+    }
+}

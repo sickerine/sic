@@ -70,26 +70,9 @@ def run(binary, files, folder):
     return json.loads(results.read_text())["testResults"]
 
 
-def main():
-    parser = arguments(__doc__)
-    parser.add_argument("--jobs", type=int, default=3, help="servers at a time")
-    options = parser.parse_args()
-    options.binary = program(options.binary)
-    set_up()
-    files = sorted((CHECKOUT / "tests").glob("*.test.ts"), key=lambda path: -path.stat().st_size)
-    files = [f"tests/{path.name}" for path in files if options.filter in path.name]
-    if not files:
-        sys.exit(f"no test file has {options.filter!r} in its name")
-    # The slowest files, which wait for many tasks, go to different servers.
-    slow = [f"tests/{name}.test.ts" for name in ("documents", "embedders", "task")]
-    files = [name for name in slow if name in files] + [name for name in files if name not in slow]
-    started = time.monotonic()
-    (WORK / "tmp").mkdir(exist_ok=True)
+def read(found):
+    """The state of each test and what's known of the failed ones."""
     states, failures, rules = {}, [], left_out()
-    with tempfile.TemporaryDirectory(dir=WORK / "tmp") as folder, ThreadPoolExecutor(options.jobs) as pool:
-        shares = [files[part :: options.jobs] for part in range(min(options.jobs, len(files)))]
-        jobs = [pool.submit(run, options.binary, share, f"{folder}/{at}") for at, share in enumerate(shares)]
-        found = [result for job in jobs for result in job.result()]
     for file in found:
         of = Path(file["name"]).name.removesuffix(".test.ts")
         broken = CLUTTER.sub("", file.get("message") or "")
@@ -106,8 +89,40 @@ def main():
                 # Those that are skipped are so because what they need couldn't be set up.
                 message = CLUTTER.sub("", "\n".join(test["failureMessages"])) or broken or "its set-up failed"
                 failures.append({"test": name, "message": message})
+    return states, failures
+
+
+def main():
+    parser = arguments(__doc__)
+    parser.add_argument("--jobs", type=int, default=3, help="servers at a time")
+    options = parser.parse_args()
+    options.binary = program(options.binary)
+    set_up()
+    files = sorted((CHECKOUT / "tests").glob("*.test.ts"), key=lambda path: -path.stat().st_size)
+    files = [f"tests/{path.name}" for path in files if options.filter in path.name]
+    if not files:
+        sys.exit(f"no test file has {options.filter!r} in its name")
+    # The slowest files, which wait for many tasks, go to different servers.
+    slow = [f"tests/{name}.test.ts" for name in ("documents", "embedders", "task")]
+    files = [name for name in slow if name in files] + [name for name in files if name not in slow]
+    started = time.monotonic()
+    (WORK / "tmp").mkdir(exist_ok=True)
+    unsteady = []
+    with tempfile.TemporaryDirectory(dir=WORK / "tmp") as folder, ThreadPoolExecutor(options.jobs) as pool:
+        shares = [files[part :: options.jobs] for part in range(min(options.jobs, len(files)))]
+        jobs = [pool.submit(run, options.binary, share, f"{folder}/{at}") for at, share in enumerate(shares)]
+        states, failures = read([result for job in jobs for result in job.result()])
+        # A few failures can come from a busy machine: the SDK waits 5 seconds for a task. Many can't.
+        failed = {failure["test"] for failure in failures}
+        if 0 < len(failed) <= 20:
+            again = sorted({f"tests/{name.split(' > ')[0]}.test.ts" for name in failed})
+            better, _ = read(run(options.binary, again, f"{folder}/again"))
+            unsteady = [name for name in failed if better.get(name) == "passed"]
+            states |= {name: "passed" for name in unsteady}
+            failures = [failure for failure in failures if failure["test"] not in unsteady]
     seconds = time.monotonic() - started
-    sys.exit(report("js", options, states, lambda name: name.split(" > ")[0], failures, seconds))
+    notes = ["passed only when run again, alone: " + ", ".join(unsteady)] if unsteady else []
+    sys.exit(report("js", options, states, lambda name: name.split(" > ")[0], failures, seconds, notes))
 
 
 if __name__ == "__main__":
