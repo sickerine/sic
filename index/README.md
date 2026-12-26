@@ -28,8 +28,11 @@ store. A snapshot and its segment views must stay together with any cursors made
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
-  Both insert on a miss. `b.load(path: str, partial: bool)` does the same for a file of JSON lines.
-  `b.delete(key: str)` and `b.clear()` remove one or all. Operations count in order.
+  Both insert on a miss. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
+  `b.delete(key: str)` and `b.clear()` remove one or all. With `create` false, missing keys are counted but skipped.
+- `change.outcomes` has one result per operation. Each file counts distinct keys. A rejected
+  document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
+  cancellation of the current write, which fails with `aborted` before publication.
 - Leave `b.primary` unset to keep the current key or infer it from the first object.
   `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed.
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
@@ -52,7 +55,8 @@ s.segment(i: u64) -> Segment
 s.windows() -> u64
 s.documents(w: Window) -> Vec<u32>
 s.word_count(doc: u32, field: u16) -> u32
-s.values(doc: u32, field: u16) -> Vec<Value>
+s.distribution() -> Vec<(str, u64)>
+s.bytes() -> u64
 ```
 
 Field numbers index `s.fields()` in discovery order. Nested names use dots. Search priority follows
@@ -95,13 +99,15 @@ positions, `window` to get a whole union with positions at once.
 
 ```blood
 segment.documents(w: Window) -> Vec<u32>
-segment.column(field: u16) -> Option<Column>
-column.len() -> u64
-column.value(i: u64) -> Value
-column.documents(i: u64, w: Window) -> Vec<u32>
+segment.docs: u32
+segment.global(local: u32) -> u32
+segment.lower_bound(doc: u32) -> u32
+segment.live(w: Window) -> Vec<u64>
+segment.column_bytes(field: u16) -> Option<[u8]>
 ```
 
-Each segment has its own dictionary of distinct raw values. Documents occur in at most one live
-segment. A value's document numbers are unique and in ascending order. `s.values` looks in the
-other direction, returning the document's values for one column. Absent fields give an empty list.
-Null, an empty string, an empty array and an empty object are distinct.
+Column rows are numbered locally from zero to `segment.docs`, sorted by global number. The lower
+bound is the first row at or after a global number, including deleted rows, or `segment.docs`.
+`segment.live` returns 1,024 words of bits **local** to this segment starting at `w.start`, low
+bit first. The other window methods use global numbers. A document is live in at most one segment.
+The [column reader](../filter/README.md) takes a field's bytes directly.
