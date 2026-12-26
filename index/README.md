@@ -28,7 +28,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
-  Both insert on a miss. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
+  Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
+  or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
   `b.delete(key: str)` and `b.clear()` remove one or all. With `create` false, missing keys are counted but skipped.
 - `change.outcomes` has one result per operation. Each file counts distinct keys. A rejected
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
