@@ -28,36 +28,75 @@ fn store_documents(parts: [Records], mut out: std.bytes.Bytes) {
     out.push_u64_le(table)
 }
 
-fn stored_document(data: [u8], model: sic.documents.Model, local: u32) -> str fails { Error } {
+fn stored_bytes(data: [u8], local: u32) -> [u8] fails { Error } {
     let end = data.len() - 8
     let at = std.bytes.load_u64_le(data, end)
     if at > end { fail damaged("document table") }
     let (from, to) = try { sic.documents.span(data[at..end], local)? } catch { _ => fail damaged("document length") }
     if to > at { fail damaged("document offset") }
-    let out = std.bytes.Bytes.new()
-    try {
-        model.decode(data[from..to], mut out)?
-        out.to_str()?
-    } catch { _ => fail damaged("document record") }
+    data[from..to]
 }
 
-// The first full run provides a bounded sample. A small write needs no
-// training, and new segments keep using the existing model.
+priv const SAMPLE_ROWS: u64 = 20_000
+
+priv fn sample_bytes(budget: u64) -> u64 { std.num.min(32u64 * 1024 * 1024, budget / 2) }
+
+// For an input that fits in a run, spread the sample over the rows we already have.
 fn Generation.train(mut st: Generation, dir: str, rows: [Row], budget: u64, source: u64) needs { std.sys.Fs } fails { Error } {
     if st.prepared is .Some(_) || rows.len() < 512 { return }
-    let max = std.num.min(32u64 * 1024 * 1024, budget / 2)
+    let max = sample_bytes(budget)
     if max < 512 * 1024 { return }
     let bytes: u64 = 0
     let sample: Vec<str> = []
-    for row in rows {
+    let n = std.num.min(rows.len(), SAMPLE_ROWS)
+    for i in 0..n {
+        let row = rows[i * rows.len() / n]
         if row.json.is_empty() || row.json.len() > max - bytes { continue }
         sample.push(row.json.clone())
         bytes += row.json.len()
-        if sample.len() == 20_000 || bytes == max { break }
+        if bytes == max { break }
     }
+    st.learn(dir, sample, bytes, rows.len(), source)?
+}
+
+// Long inputs can be clustered by date or document type. Read short runs of
+// whole lines throughout the file instead of learning only from its beginning.
+fn Generation.train_file(mut st: Generation, store: Store, fd: std.os.Fd, budget: u64, source: u64, stops: u64)
+    needs { std.sys.Fs } fails { Error } {
+    if budget < 4 * 1024 * 1024 { return }
+    let windows = 64u64
+    let size = sample_bytes(budget) / windows
+    let bytes = 0u64
+    let sample: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    for i in 0..windows {
+        store.check(stops)?
+        buf.clear()
+        let start = source / windows * i + (source / windows - size) / 2
+        let n = std.sys.Fs.read_at(fd, start, size, mut buf) catch { e => fail io(e) }
+        let at = buf.view_of().find_byte(0, n, '\n') + 1
+        let limit = sample.len() + SAMPLE_ROWS / windows
+        while sample.len() < limit {
+            let .Some(line) = next_line(buf, mut at) else { break }
+            if at > n { break }
+            let .Ok(row) = try line.to_str() else { return }
+            bytes += row.len()
+            sample.push(move row)
+        }
+    }
+    if sample.len() >= 512 { st.learn(store.dir, sample, bytes, sample.len(), source)? }
+}
+
+priv fn Generation.learn(mut st: Generation, dir: str, sample: [str], bytes: u64, rows: u64, source: u64)
+    needs { std.sys.Fs } fails { Error } {
     if bytes < 512 * 1024 { return }
-    let expected = std.num.max(rows.len(), source / std.num.max(1u64, bytes / sample.len()))
-    let learned = try { sic.documents.learn_for(sample, expected)? } catch { _ => fail damaged("model training") }
+    let mean = std.num.max(1u64, bytes / sample.len())
+    let expected = std.num.max(rows, source / mean)
+    // The writer diagnoses a malformed line in input order.
+    let learned = match try sic.documents.learn_for(sample, expected) {
+        .Ok(model) => move model,
+        .Err(_) => return,
+    }
     st.attach(dir, .None, learned)?
 }
 

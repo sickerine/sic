@@ -68,8 +68,9 @@ def throughput(client, bodies, expected, count, rounds):
 def run(args):
     plan = SETS[args.dataset]
     files = sorted(args.data.glob(plan["files"]), key=lambda f: int(re.sub(r"\D", "", f.name) or 0))
-    sample = questions(plan, list(map(str, files)), args.count)
-    bodies = [json.dumps(q) for kind in KINDS for q in sample[kind]]
+    sample = questions(plan, list(map(str, files[:args.files])), args.count, args.seed)
+    kinds = args.kinds.split(",")
+    bodies = [json.dumps(q) for kind in kinds for q in sample[kind]]
     if not (args.folder / "data").is_dir():
         raise ValueError("Load the index first with bench.py --keep")
     for binary in args.binaries:
@@ -82,7 +83,7 @@ def run(args):
         try:
             times, expected = latency(client, bodies, args.rounds)
             print(binary.name, "one core, median, p95 and worst in ms", flush=True)
-            for i, kind in enumerate(KINDS):
+            for i, kind in enumerate(kinds):
                 group = times[i * args.count:(i + 1) * args.count]
                 p95 = sorted(group)[len(group) * 95 // 100]
                 worst = sample[kind][group.index(max(group))]["q"]
@@ -101,10 +102,13 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", choices=["movies", "hackernews"])
+    parser.add_argument("dataset", choices=SETS)
     parser.add_argument("data", type=Path)
     parser.add_argument("folder", type=Path)
     parser.add_argument("binaries", type=Path, nargs="+")
+    parser.add_argument("--files", type=int, help="same file count as bench.py --files")
+    parser.add_argument("--kinds", default=",".join(KINDS))
+    parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--clients", type=int, default=16)
     parser.add_argument("--count", type=int, default=5)
     parser.add_argument("--rounds", type=int, default=5)

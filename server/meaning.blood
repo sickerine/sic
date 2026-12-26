@@ -1,0 +1,356 @@
+namespace sic.server
+
+// Searches by meaning: they find the documents whose vectors are closest to one, and may mix them with what the words find.
+
+/// What a search goes by.
+@derive(Copy, Eq)
+enum Guide { Words, Meaning, Both }
+
+fn Wish.guide(w: Wish) -> Guide fails { sic.tasks.Error } {
+    let given = w.vector is .Some(_) || w.media is .Some(_)
+    if w.vector is .Some(_) && w.media is .Some(_) { fail sic.tasks.Error.new("invalid_search_media_and_vector", "Invalid request: both `media` and `vector` parameters are present.") }
+    if w.embedder is .None {
+        if given { fail sic.tasks.Error.new("missing_search_hybrid", "Invalid request: missing `hybrid` parameter when `vector` or `media` are present.") }
+        return .Words
+    }
+    let blank = (w.q ?? "").trim() == ""
+    if w.ratio == 0.0 || blank && !given { return .Words }
+    if w.ratio == 1.0 || blank { .Meaning } else { .Both }
+}
+
+/// What a search found, and the vector it went by.
+struct Finding { answer: sic.rank.Answer, vector: Option<Vec<f32>> = .None }
+
+/// What limits a search: the documents it's among, how they are sorted, and the part of the list that's wanted.
+struct Bounds {
+    finder: Option<sic.filter.Finder>
+    sort: sic.filter.Sort
+    distinct: Option<str>
+    threshold: Option<f64>
+    skip: u64
+    take: u64
+    /// Whether the hits come in pages, for which all of them are counted.
+    paged: bool
+}
+
+/// The name of the rule that sorts by closeness. The first detail that has it holds 1 if the document has a vector.
+const CLOSENESS: str = "vectorSort"
+
+fn is_semantic(h: sic.rank.Hit) -> bool { h.details.any({ d => d.rule == CLOSENESS }) }
+
+/// The settings of an embedder.
+fn Subject.embedder(s: Subject, name: str, code: str) -> std.json.Value fails { sic.tasks.Error } {
+    member(s.tuned.settings, "embedders").get(name) ?? fail sic.tasks.Error.new(code, "Cannot find embedder with name `$name`.")
+}
+
+/// Checks the embedder and the vector of a search, and gives the settings of the one.
+fn Subject.check_vector(s: Subject, w: Wish) -> std.json.Value fails { sic.tasks.Error } {
+    let config = s.embedder(w.embedder ?? "", "invalid_search_embedder")?
+    let expected = member(config, "dimensions").as_u64() ?? 0
+    if w.vector is .Some(v) {
+        if v.len() != expected { fail sic.tasks.Error.new("invalid_vector_dimensions", "Invalid vector dimensions: expected: `$expected`, found: `${v.len()}`.") }
+    }
+    config
+}
+
+/// The vector of a search: its own, or what the embedder makes of its words.
+fn Subject.vector_of(s: Subject, w: Wish, config: std.json.Value) -> Vec<f32> needs { http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.tasks.Error } {
+    if w.vector is .Some(v) { return v.clone() }
+    let used = sic.embedders.for_use(config, true)
+    let source = member(used, "source").as_str() ?? ""
+    let q: str = (w.q ?? "").clone()
+    if w.media is .Some(_) && member(config, "source").as_str() != .Some("rest") {
+        fail unembedded("user error: `media` requested but the configuration doesn't have source `rest`")
+    }
+    if source == "userProvided" { fail unembedded("user error: attempt to embed the following text in a configuration where embeddings must be user provided:\n  - `$q`") }
+    let vectors = try {
+        let inputs: Vec<std.json.Value> = if member(used, "searchFragments") is .Object { .. } {
+            let context = std.json.object()
+            if w.q is .Some(_) { context.push("q", .Str { value: q.clone() }) }
+            if w.media is .Some(m) { context.push("media", m) }
+            [f.input.clone() for f in sic.embedders.render_fragments(config, std.json.ObjectBuilder.finish(move context), true)?]
+        } else { [std.json.Value.Str { value: q.clone() }] }
+        let until = std.sys.Clock.now() + (s.tuned.rank.cutoff_ms ?? 1500) * 1_000_000
+        sic.embedders.Endpoint.new(config, true)?.embed(inputs, .Some(until))?
+    } catch { x => fail sic.tasks.Error.new(x.code, x.why) }
+    if vectors.len() == 0 { fail unembedded("runtime error: no embedding was produced") }
+    vectors[0].clone()
+}
+
+priv fn unembedded(why: str) -> sic.tasks.Error { sic.tasks.Error.new("vector_embedding_error", "Error while generating embeddings: $why") }
+
+/// Compares the vectors of all documents that may be found.
+fn Subject.compare_vectors(s: Subject, name: str, finder: sic.filter.Finder, mut search: sic.vector.Search) fails { sic.tasks.Error } {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let room = sic.filter.Room.new()
+    let bits: Vec<u64> = []
+    for n in 0..snapshot.windows() {
+        let w = sic.index.Window.new(n)
+        if !finder.find(snapshot, w, mut room, mut bits) { continue }
+        for i in 0..snapshot.segments() {
+            let segment = snapshot.segment(i)
+            let .Some(bytes) = segment.attachment(name) else { continue }
+            // Numbers of documents that were replaced may be in several segments.
+            let live: Vec<u64> = if segment.removed().len() == 0 { bits.clone() } else {
+                let own: Vec<u64> = Vec.filled<u64>(1024, 0)
+                for d in segment.documents(w) { own[((d & 0xffff) >> 6).to_u64()] |= 1u64 << (d & 63) }
+                for j in 0..1024 { own[j] &= bits[j] }
+                own
+            }
+            try { search.scan(sic.vector.Part.open(bytes)?, w.start, w.end) { d => (live[((d & 0xffff) >> 6).to_u64()] >> (d & 63)) & 1 == 1 }? } catch {
+                x => fail sic.tasks.Error.new(x.code, x.why)
+            }
+        }
+    }
+}
+
+/// The segment with the vectors that a document has from an embedder, if there are any.
+fn segment_with(s: sic.index.Snapshot, number: u32, name: str) -> Option<u64> {
+    for i in 0..s.segments() {
+        let segment = s.segment(i)
+        let .Some(bytes) = segment.attachment(name) else { continue }
+        let part = sic.vector.Part.open(bytes) ?? continue
+        if !part.has(number, .None) { continue }
+        if segment.removed().len() == 0 || segment.documents(sic.index.Window.new((number >> 16).to_u64())).contains(number) { return .Some(i) }
+    }
+    .None
+}
+
+/// The vectors of a document as `_vectors` shows them for one embedder.
+fn stored_vectors(s: sic.index.Snapshot, number: u32, name: str, config: std.json.Value) -> std.json.Value {
+    if segment_with(s, number, name) is .Some(i) {
+        let segment = s.segment(i)
+        if segment.attachment(name) is .Some(bytes) { if (try sic.vector.Part.open(bytes)) is .Ok(p) { return p.retrieve(number) } }
+    }
+    let none: Vec<std.json.Value> = []
+    let out = std.json.object()
+    out.push("embeddings", .List { items: none.items })
+    out.push("regenerate", .Bool { value: member(config, "source").as_str() != .Some("userProvided") })
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// How many documents may be found.
+fn Subject.how_many(s: Subject, finder: Option<sic.filter.Finder>) -> u64 {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let .Some(f) = finder else { return snapshot.len() }
+    let room = sic.filter.Room.new()
+    let bits: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..snapshot.windows() {
+        if f.find(snapshot, sic.index.Window.new(i), mut room, mut bits) { for word in bits { n += word.popcount() } }
+    }
+    n
+}
+
+/// The numbers of all documents that may be found, in order.
+fn Subject.numbers(s: Subject, finder: sic.filter.Finder) -> Vec<u32> {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let room = sic.filter.Room.new()
+    let bits: Vec<u64> = []
+    let out: Vec<u32> = []
+    for n in 0..snapshot.windows() {
+        let w = sic.index.Window.new(n)
+        if finder.find(snapshot, w, mut room, mut bits) { push_numbers(w, bits, mut out) }
+    }
+    out
+}
+
+fn push_numbers(w: sic.index.Window, bits: [u64], mut out: Vec<u32>) {
+    for i in 0..bits.len() {
+        let left = bits[i]
+        while left != 0 {
+            out.push(w.start + (i * 64).to_u32() + left.trailing_zeros().to_u32())
+            left &= left - 1
+        }
+    }
+}
+
+/// The rules that sort before closeness does, whether closeness counts at all, and the rules after it.
+priv fn Subject.rules_around(s: Subject, w: Wish) -> (Vec<str>, bool, Vec<str>) {
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    let close = false
+    let seen: Vec<str> = []
+    for r in s.tuned.rank.rules {
+        if r != "sort" && !r.contains(":") { close = true; continue }
+        let some: Vec<str> = if r != "sort" { [r.clone()] } else if w.sort is .Some(own) { [sic.filter.rule_name(x) for x in own] } else { [] }
+        for x in some {
+            let key: str = if x.starts_with("_geoPoint(") { "_geoPoint" } else { x[0..x.rfind(":") catch { _ => x.len() }].clone() }
+            if seen.contains(key) { continue }
+            seen.push(key)
+            if close { after.push(x.clone()) } else { before.push(x.clone()) }
+        }
+    }
+    (move before, close, move after)
+}
+
+/// The documents closest to a vector. If they're asked for, all that were found go to `some`.
+fn Subject.by_meaning(s: Subject, w: Wish, config: std.json.Value, vector: [f32], b: Bounds, all: bool, mut some: Chosen) -> sic.rank.Answer fails { sic.tasks.Error } {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let finder = b.finder ?? sic.filter.Finder.all(snapshot)
+    let total = s.how_many(b.finder)
+    let (before, close, after) = s.rules_around(w)
+    let need = if b.paged && b.threshold is .Some(_) { s.tuned.rank.maximum } else { b.skip + b.take }
+    // If nothing else counts, only the closest have to be put in order.
+    let plain = before.is_empty() && after.is_empty() && b.distinct is .None
+    let near: Vec<sic.vector.Hit> = []
+    // If nothing is asked for, no vector is looked at, and all documents seem to have none.
+    if close && b.skip + b.take > 0 {
+        let search = sic.vector.Search.new(vector, if plain { need } else { total })
+        s.compare_vectors(w.embedder ?? "", finder, mut search)?
+        for h in search.results(.None) { if !h.missing { near.push(h) } }
+    }
+    // How close each is, and the place of the group of those that are as close.
+    let shift = sic.embedders.distribution(config)
+    let scores: Map<u32, f64> = Map.new()
+    let groups: Map<u32, u64> = Map.new()
+    let group: u64 = 0
+    for i in 0..near.len() {
+        // Meilisearch looks for as many at a time as are wanted, and what comes with the next lot isn't as close, even if it is.
+        if i > 0 && (near[i].score != near[i - 1].score || i % (b.skip + b.take) == 0) { group = i }
+        groups.insert(near[i].doc, group)
+        scores.insert(near[i].doc, match shift { .Some(d) => d.shift(near[i].score.to_f32()).to_f64(), .None => near[i].score })
+    }
+    let rows: Vec<u32> = [h.doc for h in near]
+    let docs: Vec<u32> = if !plain || all || rows.len() < need { s.numbers(finder) } else { [] }
+    for d in docs {
+        if plain && rows.len() >= need { break }
+        if !scores.contains(d) { rows.push(d) }
+    }
+    if !plain {
+        rows.sort_by { x, y =>
+            let how = b.order(snapshot, before, x, y)
+            if how == .Equal { how = compare_groups(groups.lookup(x), groups.lookup(y)) }
+            if how == .Equal { how = b.order(snapshot, after, x, y) }
+            if how == .Equal { x.cmp(y) } else { how }
+        }
+    }
+    let hits: Vec<sic.rank.Hit> = []
+    let out: Set<u32> = Set.new<u32>()
+    let seen: Set<str> = Set.new<str>()
+    let kept: Set<u32> = Set.new<u32>()
+    let cut = false
+    let i: u64 = 0
+    while i < rows.len() && !cut {
+        let d = rows[i]
+        let full = hits.len() >= need
+        // Documents that tie with the last one on the page are looked at together with it.
+        let tied = b.distinct is .Some(_) && i > 0 && b.order(snapshot, before, rows[i - 1], d) == .Equal
+            && compare_groups(groups.lookup(rows[i - 1]), groups.lookup(d)) == .Equal && b.order(snapshot, after, rows[i - 1], d) == .Equal
+        if full && !tied { break }
+        let score = if close { scores.lookup(d) ?? 0.0 } else { 1.0 }
+        if b.threshold is .Some(least) {
+            if score < least {
+                if plain { cut = true; break }
+                // Those after it in the order of the rules before are no closer.
+                let j = i
+                while j < rows.len() && b.order(snapshot, before, d, rows[j]) == .Equal { out.insert(rows[j]); j += 1 }
+                i = j
+                continue
+            }
+        }
+        i += 1
+        if b.distinct is .Some(field) {
+            if !is_new(sic.filter.distinct_keys(snapshot, field, d), mut seen) { out.insert(d); continue }
+            kept.insert(d)
+        }
+        if full { continue }
+        let details: Vec<sic.rank.Detail> = []
+        for r in before { details.push(sic.rank.Detail { rule: r.clone(), rank: 1, maximum: 1 }) }
+        if close { details.push(sic.rank.Detail { rule: CLOSENESS, rank: if scores.contains(d) { 1 } else { 0 }, maximum: 1 }) }
+        for r in after { details.push(sic.rank.Detail { rule: r.clone(), rank: 1, maximum: 1 }) }
+        hits.push(sic.rank.Hit { doc: d, score, details })
+    }
+    let answer = sic.rank.Answer { total: if cut { hits.len() } else { total - out.len() } }
+    if b.distinct is .Some(field) && need > 0 {
+        // Of each value that was seen, the other documents aren't found.
+        for d in docs { if !out.contains(d) && !kept.contains(d) && has_any(sic.filter.distinct_keys(snapshot, field, d), seen) { out.insert(d) } }
+        answer.total = total - out.len()
+    }
+    if all {
+        if cut { for h in hits { some.add(sic.index.Window.new((h.doc >> 16).to_u64()), [h.doc]) } }
+        else { some.add_all(docs, out) }
+    }
+    answer.hits = page_of(hits, b)
+    answer
+}
+
+priv fn has_any(keys: [str], seen: Set<str>) -> bool { keys.any({ k => seen.contains(k) }) }
+
+/// Compares two documents by some rules.
+priv fn Bounds.order(b: Bounds, s: sic.index.Snapshot, rules: [str], x: u32, y: u32) -> Ordering {
+    for r in rules {
+        let how: Ordering = b.sort.order(s, r, x, y)
+        if how != .Equal { return how }
+    }
+    .Equal
+}
+
+/// The closest first, and those without a vector last.
+priv fn compare_groups(a: Option<u64>, b: Option<u64>) -> Ordering {
+    let .Some(x) = a else { return if b is .Some(_) { .Greater } else { .Equal } }
+    let .Some(y) = b else { return .Less }
+    x.cmp(y)
+}
+
+/// Mixes what the words of a search find with what's closest to its vector. The vector isn't needed if the words do well enough.
+fn Subject.by_both(s: Subject, w: Wish, config: std.json.Value, q: sic.rank.Query, b: Bounds, all: bool, mut some: Chosen) -> Finding
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.Log } fails { sic.tasks.Error }
+{
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let source: sic.rank.Reader<Lens> = sic.rank.Reader { snapshot, tokenizer: s.tuned.splitter, columns: Lens { filter: b.finder.clone(), sort: b.sort.clone() } }
+    let count = b.skip + b.take
+    let first: sic.rank.Query = q.clone()
+    first.offset = 0
+    first.limit = count
+    if b.paged { first.page = .Some(1); first.per_page = .Some(count) }
+    let narrowed = b.threshold is .Some(_) || b.distinct is .Some(_)
+    let mine = Chosen {}
+    let words = if all || narrowed { sic.rank.matching(source, s.tuned.rank, first) { x, docs => mine.add(x, docs) } } else { sic.rank.search(source, s.tuned.rank, first) }
+    let scores: Vec<sic.vector.Hit> = [sic.vector.Hit { doc: h.doc, score: h.score } for h in words.hits]
+    let vector: Option<Vec<f32>> = .None
+    if !sic.vector.enough(scores, w.ratio, count) {
+        match try s.vector_of(w, config) {
+            .Ok(v) => { vector = .Some(v) }
+            // The words will have to do.
+            .Err(x) => std.Log.error("Embedding failed: ${x.message}"),
+        }
+    }
+    let .Some(v) = vector else {
+        some.add_chosen(mine)
+        return Finding { answer: sic.rank.Answer { hits: page_of(words.hits, b), total: words.total } }
+    }
+    let near = s.by_meaning(w, config, v, Bounds { finder: b.finder.clone(), sort: b.sort.clone(), distinct: b.distinct.clone(), threshold: b.threshold, skip: 0, take: count, paged: b.paged }, narrowed, mut mine)?
+    let left: Vec<Vec<Mark>> = [marks_of(h, w.ratio.to_f64(), b.sort, snapshot) for h in near.hits]
+    let right: Vec<Vec<Mark>> = [marks_of(h, (1.0f32 - w.ratio).to_f64(), b.sort, snapshot) for h in words.hits]
+    let hits: Vec<sic.rank.Hit> = []
+    let met: Set<u32> = Set.new<u32>()
+    let seen: Set<str> = Set.new<str>()
+    let (i, j) = (0u64, 0u64)
+    while hits.len() < count && (i < left.len() || j < right.len()) {
+        let close = j == right.len() || i < left.len() && compare_mixed(left[i], right[j]) != .Less
+        let h = if close { near.hits[i].clone() } else { words.hits[j].clone() }
+        if close { i += 1 } else { j += 1 }
+        if met.contains(h.doc) { continue }
+        if b.distinct is .Some(field) { if !is_new(sic.filter.distinct_keys(snapshot, field, h.doc), mut seen) { continue } }
+        met.insert(h.doc)
+        hits.push(h)
+    }
+    let page = page_of(hits, b)
+    let total = s.how_many(b.finder)
+    if narrowed {
+        if b.distinct is .Some(field) {
+            // Of documents with the same value only those up to the end of the page count.
+            for d in mine.numbers() { if met.contains(d) || has_any(sic.filter.distinct_keys(snapshot, field, d), seen) { mine.remove(d) } }
+            for h in hits { mine.add(sic.index.Window.new((h.doc >> 16).to_u64()), [h.doc]) }
+        }
+        total = mine.len()
+        some.add_chosen(mine)
+    } else if all { some.add_all(s.numbers(b.finder ?? sic.filter.Finder.all(snapshot)), Set.new<u32>()) }
+    Finding { answer: sic.rank.Answer { hits: page, total }, vector: .Some(v) }
+}
+
+priv fn page_of(hits: [sic.rank.Hit], b: Bounds) -> Vec<sic.rank.Hit> {
+    let from = std.num.min(b.skip, hits.len())
+    hits[from..std.num.min(from + b.take, hits.len())].to_vec()
+}

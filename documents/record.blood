@@ -155,12 +155,29 @@ priv fn Reader.literal(mut r: Reader, b: [u8], data: [u8], n: u64, first: u8, li
     }
 }
 
-@inline
+// Copy whole words when the model has room for the load. Only the requested
+// spelling is visible to later copies.
+@inline(always)
+priv fn emit_bytes(b: [u8], at: u64, n: u64, mut out: std.bytes.Bytes) {
+    if n <= 32 && at + 32 <= b.len() {
+        let end = out.len() + n
+        out.push_u64_le(std.bytes.load_u64_le(b, at))
+        out.push_u64_le(std.bytes.load_u64_le(b, at + 8))
+        if n > 16 {
+            out.push_u64_le(std.bytes.load_u64_le(b, at + 16))
+            out.push_u64_le(std.bytes.load_u64_le(b, at + 24))
+        }
+        out.truncate(end)
+    } else { out.push_bytes(b[at..at + n]) }
+}
+
+@inline(always)
 priv fn append(b: [u8], code: u64, limit: u64, mut out: std.bytes.Bytes) fails { Error } {
     if code < TEXT { fail Error.Record }
-    let raw = spelling(b, code)
-    if raw.len() > limit - out.len() { fail Error.Record }
-    out.push_bytes(raw)
+    let at = code - TEXT
+    let n = word16(b, at)
+    if n > limit - out.len() { fail Error.Record }
+    emit_bytes(b, at + 4, n, mut out)
 }
 
 @inline
@@ -282,7 +299,7 @@ priv fn Reader.value(mut r: Reader, b: [u8], data: [u8], limit: u64, path: u64, 
                 if emit {
                     if at > 1 { punctuation(mut out, ',', limit)? }
                     if n > limit - out.len() { fail Error.Record }
-                    out.push_bytes(raw[at + 4..at + 4 + n])
+                    emit_bytes(b, code - TEXT + 8 + at, n, mut out)
                 }
                 at += 4 + n
                 r.value(b, data, limit, child, depth + 1, emit, need, mut seen, mut out)?
@@ -322,16 +339,14 @@ fn expand(b: [u8], data: [u8], limit: u64, mut out: std.bytes.Bytes) fails { Err
     if b.len() == 0 { fail Error.Record }
     let r = reader(data)?
     let seen = Seen.new(word32(b, 0))
-    out.reserve(std.num.min(limit, 65536))
+    out.reserve(limit + 32)
     r.value(b, data, limit, ROOT, 0, true, b[..0], mut seen, mut out)?
     if out.len() != limit || out.byte(0) != 123 || out.byte(limit - 1) != 125 || r.left != 0 || r.x != 65536 { fail Error.Record }
 }
 
-// Mark just the paths that can supply a copy or lookup to this field.
-priv fn sources(b: [u8], target: u64) -> Vec<u8> {
-    let n = word32(b, 0)
-    let need = Vec.filled<u8>(n, 0)
-    need[target] = 1
+// Include descendants of selected fields and every source of a copy or lookup.
+priv fn sources(b: [u8], mut need: Vec<u8>) {
+    let n = need.len()
     for path in PATHS..n {
         if need[word16(b, directory(path) + 18) & (TRACK - 1)] != 0 { need[path] = 1 }
     }
@@ -346,28 +361,39 @@ priv fn sources(b: [u8], target: u64) -> Vec<u8> {
             if source != 0 && need[source] == 0 { need[source] = 1; work.push(source) }
         }
     }
-    need
 }
 
-fn select_field(b: [u8], data: [u8], limit: u64, name: str, mut out: std.bytes.Bytes) -> bool fails { Error } {
+priv fn Reader.root(mut r: Reader, b: [u8], data: [u8]) -> u64 fails { Error } {
     if b.len() == 0 { fail Error.Record }
-    let r = reader(data)?
     let code = r.take(b, data, ROOT)?
     if code < TEXT { fail Error.Record }
     let shape = spelling(b, code)
     if shape.len() == 0 || shape[0] != '{' { fail Error.Record }
+    code
+}
+
+priv fn key_text(shape: [u8], at: u64, n: u64) -> [u8] from { shape } fails { Error } {
+    if n < 3 { fail Error.Record }
+    shape[at + 5..at + 2 + n]
+}
+
+fn select_field(b: [u8], data: [u8], limit: u64, name: str, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    let r = reader(data)?
+    let code = r.root(b, data)?
+    let shape = spelling(b, code)
     let at: u64 = 1
     while at < shape.len() {
         let n = word16(shape, at + 2)
-        if n < 3 { fail Error.Record }
-        let key = shape[at + 5..at + 2 + n]
+        let key = key_text(shape, at, n)?
         let equal = if key.find_byte(0, key.len(), '\\') == key.len() { key.eq(name) }
             else { try { std.json.key_str(key)? == name } catch { _ => fail Error.Record } }
         if equal { break }
         at += 4 + n
     }
     if at >= shape.len() { return false }
-    let need = sources(b, word16(shape, at))
+    let need = Vec.filled<u8>(word32(b, 0), 0)
+    need[word16(shape, at)] = 1
+    sources(b, mut need)
     let seen = Seen.new(need.len())
     let j: u64 = 1
     while j < at {
@@ -378,4 +404,87 @@ fn select_field(b: [u8], data: [u8], limit: u64, name: str, mut out: std.bytes.B
     r.value(b, data, limit, word16(shape, at), 1, true, need, mut seen, mut out)?
     out.consume(start)
     true
+}
+
+/// A page's requested top-level fields. Reuse across records and models.
+pub struct Selection {
+    priv names: Map<str, bool> = Map.new()
+    priv hash: u64 = 0
+    priv shape: u64 = 0
+    priv offsets: Vec<u64> = []
+    priv need: Vec<u8> = []
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Selects exact names. Missing and duplicate names add no fields.
+pub fn Selection.new(names: [str]) -> Selection {
+    let pick = Selection {}
+    for name in names { pick.names.insert(name.clone(), true) }
+    pick
+}
+
+// A shape stores keys in document order. Cache the matching offsets and
+// dependencies for as long as the shape and model stay the same.
+priv fn Selection.resolve(mut pick: Selection, b: [u8], hash: u64, code: u64, shape: [u8]) fails { Error } {
+    if pick.hash == hash && pick.shape == code { return }
+    pick.shape = 0
+    pick.offsets.clear()
+    pick.need = Vec.filled<u8>(word32(b, 0), 0)
+    let at: u64 = 1
+    while at < shape.len() {
+        let n = word16(shape, at + 2)
+        let key = key_text(shape, at, n)?
+        let wanted = if key.find_byte(0, key.len(), '\\') == key.len() { pick.names.contains_bytes(key) }
+            else { try { pick.names.contains(std.json.key_str(key)?) } catch { _ => fail Error.Record } }
+        if wanted {
+            pick.offsets.push(at)
+            pick.need[word16(shape, at)] = 1
+            if pick.offsets.len() == pick.names.len() { break }
+        }
+        at += 4 + n
+    }
+    sources(b, mut pick.need)
+    pick.hash = hash
+    pick.shape = code
+}
+
+fn Selection.read(mut pick: Selection, b: [u8], hash: u64, data: [u8], limit: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let r = reader(data)?
+    let code = r.root(b, data)?
+    let shape = spelling(b, code)
+    pick.resolve(b, hash, code, shape)?
+    if pick.offsets.is_empty() { return }
+    let seen = Seen.new(pick.need.len())
+    pick.scratch.clear()
+    let at: u64 = 1
+    for pos in pick.offsets {
+        while at < pos {
+            r.value(b, data, limit, word16(shape, at), 1, false, pick.need, mut seen, mut pick.scratch)?
+            at += 4 + word16(shape, at + 2)
+        }
+        let start = pick.scratch.len()
+        r.value(b, data, limit, word16(shape, pos), 1, true, pick.need, mut seen, mut pick.scratch)?
+        if out.len() > 1 { out.push_byte(',') }
+        at = pos + 4 + word16(shape, pos + 2)
+        out.push_bytes(shape[pos + 4..at])
+        out.push_bytes(pick.scratch.view_range(start, pick.scratch.len()))
+    }
+}
+
+fn Selection.raw(pick: Selection, data: [u8], mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let p = std.json.Pull.new(data)
+    p.enter_object()?
+    let scratch = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while count < pick.names.len() {
+        let before = p.offset()
+        let .Some(key) = p.next_field_key_bytes(mut scratch)? else { break }
+        if pick.names.contains_bytes(key) {
+            let start = data.find_byte(before, p.offset(), '"')
+            p.skip_value()?
+            if count != 0 { out.push_byte(',') }
+            out.push_bytes(data[start..p.offset()])
+            count += 1
+        } else { p.skip_value()? }
+    }
 }

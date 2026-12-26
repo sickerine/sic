@@ -27,6 +27,10 @@ store. A snapshot and its segment views must stay together with any cursors made
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
+- Call `store.merge(memory) { => pending() }?` between writes. Each call publishes one
+  group of neighbouring segments and returns true, or returns false if there is no
+  suitable group or new work arrived. The callback must be quick and must not write
+  to the store. Merges keep the same document numbers and leave old snapshots valid.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
   or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
@@ -54,6 +58,8 @@ s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
+Selection.new(names: [str]) -> Selection
+s.selected(doc: u32, mut pick: Selection, mut out: std.bytes.Bytes) -> bool fails { Error }
 s.attachment(name: str) -> Option<[u8]>
 s.segments() -> u64
 s.segment(i: u64) -> Segment
@@ -67,6 +73,9 @@ s.bytes() -> u64
 Field numbers index `s.fields()` in discovery order. Nested names use dots. Search priority follows
 `s.settings().searchable` in order, with `["*"]` for discovery order. Word counts exclude stop words
 and include repeats. Top-level fields follow discovery order. Nested objects retain their input order.
+Reuse a `Selection` across the page to fetch only the requested top-level names, including
+the primary key only when named. A missing document clears the output and returns false.
+A live document with no selected fields returns true and writes `{}`.
 `Window.new(i)` covers the ith group of 65,536 numbers. Iterate `0..s.windows()` for a full scan.
 `s.documents(w)` returns live numbers in ascending order. Holes and empty windows are possible.
 
@@ -87,6 +96,8 @@ p.is_empty() -> bool
 p.df() -> u64
 p.select(tag: u32)
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
+p.field_bitmap(s: Snapshot, w: Window, field: u16) -> Vec<u64>
+p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
 p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
@@ -111,7 +122,9 @@ tag. `is_empty` tests for no live lists and `df` gives the sum of their physical
 as an upper bound. `bitmap` returns all matching documents in a window, low bit first
 relative to its start. Pass bits in the same layout to `filtered` to read only selected
 occurrences. The callback gets document, tag, field and position in any order of traversal.
-Both calls ignore the cursor position and leave it unchanged.
+`field_bitmap` restricts matches to one field. `first_bitmap` checks for position zero in
+one field or any field (`.None`). With `single`, the same field must contain only one word.
+All four calls ignore the cursor position and leave it unchanged.
 
 A cursor moves forward. `seek` parks on the first document at or after the requested number, or
 stays on the current one if already there or beyond. `positions` replaces the output with its

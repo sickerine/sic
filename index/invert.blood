@@ -18,6 +18,8 @@ priv struct FieldWords {
     row: u32 = std.u32.MAX
     place: u32 = 0
     count: u32 = 0
+    base: u32 = 0
+    span: u32 = 0
 }
 
 struct Inverted {
@@ -31,6 +33,7 @@ struct Inverted {
     terms: Vec<Term> = []
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     uses: Vec<Occurrence> = []
+    start: u64 = 0
 }
 
 fn Inverted.new(s: Settings) -> Inverted {
@@ -104,37 +107,16 @@ fn Inverted.value(mut inv: Inverted, m: Manifest, row: u32, field: u16, v: std.j
         let languages = if v.as_str_bytes() is .Some(_) { inv.fields[f].languages } else { sic.text.Languages.none() }
         let number = if v.is_number() && !json_integer(v) { float_text(v)? } else { "" }
         let text: [u8] = if number.is_empty() { v.as_str_bytes() ?? v.raw_bytes() } else { number }
-        let at: u64 = 0
-        while inv.words.next(inv.splitter, text, mut at, text.len(), false, languages) {
+        while inv.words.next(inv.splitter, text, languages) {
             let term = inv.term()
             inv.terms[term.to_u64()].end += 1
             let place = (field.to_u32() << 16) | inv.words.position
             inv.uses.push(Occurrence { term, row, place })
             inv.fields[f].count += 1
+            inv.fields[f].span = inv.words.position + 1
         }
     }
     inv.fields[f].place = inv.words.place()
-}
-
-// Most field numbers and word positions are small. Use one byte for the common
-// combinations and an escape for the rest.
-@inline
-priv fn put_place(mut out: std.bytes.Bytes, field: u64, value: u64) {
-    if field < 7 {
-        push_var(mut out, (value << 3) | field)
-    } else {
-        push_var(mut out, (value << 3) | 7)
-        push_var(mut out, field - 7)
-    }
-}
-
-fn Inverted.end_row(mut inv: Inverted) {
-    for field in inv.seen {
-        let count = inv.fields[field.to_u64()].count
-        if count != 0 { put_place(mut inv.counts, field.to_u64(), count.to_u64() - 1) }
-    }
-    inv.offsets.push(inv.counts.len().to_u32())
-    inv.seen.clear()
 }
 
 priv fn Inverted.scatter(mut inv: Inverted) -> Vec<u64> {
@@ -197,119 +179,37 @@ fn SortedWords.counts(s: SortedWords, row: u32) -> [u8] {
     s.counts.view_of()[s.offsets[i].to_u64()..s.offsets[i + 1].to_u64()]
 }
 
-fn Inverted.finish(mut inv: Inverted, mut out: std.bytes.Bytes) {
-    let s = inv.sort()
-    let w = WordWriter.new()
-    for i in 0..s.offsets.len() - 1 { w.row(s.counts(i.to_u32())) }
-    for i in 0..s.len() { w.add(s.word(i), s.uses(i)) }
-    w.finish(mut out)
-}
-
-// Each list starts with its document frequency. Above one block, the last local
-// row and the byte offset of each block follow. Offsets are relative to block zero.
-// A gap's low bit specifies whether the positions take more than one byte. Only
-// then do we write their length. A seek can skip them without reading a position.
-const POSTING_BLOCK: u64 = 128
-
-priv struct ListWriter {
-    skips: std.bytes.Bytes = std.bytes.Bytes.new()
-    data: std.bytes.Bytes = std.bytes.Bytes.new()
-    positions: std.bytes.Bytes = std.bytes.Bytes.new()
-    df: u64 = 0
-    prev: u64 = 0
-    start: u64 = 0
-}
-
-priv fn ListWriter.skip(mut l: ListWriter) {
-    l.skips.push_u32_le(l.prev.to_u32())
-    l.skips.push_u32_le(l.start.to_u32())
-}
-
-struct WordWriter {
-    counts: std.bytes.Bytes = std.bytes.Bytes.new()
-    rows: Vec<u32> = [0]
-    postings: std.bytes.Bytes = std.bytes.Bytes.new()
-    spellings: std.bytes.Bytes = std.bytes.Bytes.new()
-    offsets: std.bytes.Bytes = std.bytes.Bytes.new()
-    list: ListWriter = ListWriter {}
-}
-
-fn WordWriter.new() -> WordWriter { WordWriter {} }
-
-fn WordWriter.row(mut w: WordWriter, counts: [u8]) {
-    w.counts.push_bytes(counts)
-    w.rows.push(w.counts.len().to_u32())
-}
-
-// Continue the same spelling across runs. Split only between documents.
-fn WordWriter.push(mut w: WordWriter, uses: [u64]) {
-    let at: u64 = 0
-    while at < uses.len() {
-        let row = uses[at] >> 32
-        if w.list.df % POSTING_BLOCK == 0 {
-            w.list.start = w.list.data.len()
-            w.list.prev = 0
-        }
-        w.list.positions.clear()
-        while at < uses.len() && uses[at] >> 32 == row {
-            let place = uses[at]
-            put_place(mut w.list.positions, (place >> 16) & 65535, place & 65535)
-            at += 1
-        }
-        let n = w.list.positions.len()
-        push_var(mut w.list.data, ((row - w.list.prev) << 1) | if n == 1 { 0 } else { 1 })
-        if n > 1 { push_var(mut w.list.data, n) }
-        w.list.data.push_bytes(w.list.positions)
-        w.list.df += 1
-        w.list.prev = row
-        if w.list.df % POSTING_BLOCK == 0 { w.list.skip() }
+// Lay the nonempty fields end to end. A field's span includes holes from
+// punctuation, array boundaries and stop words. Its word count does not.
+fn Inverted.end_row(mut inv: Inverted) {
+    let base: u64 = 0
+    for field in inv.seen {
+        let f = field.to_u64()
+        let n = inv.fields[f].count
+        if n == 0 { continue }
+        let span = inv.fields[f].span
+        inv.fields[f].base = base.to_u32()
+        base += span.to_u64()
+        let code = ((n.to_u64() - 1) << 4) | (std.num.min(f, 7) << 1) | if span == n { 0 } else { 1 }
+        push_var(mut inv.counts, code)
+        if f >= 7 { push_var(mut inv.counts, f - 7) }
+        if span != n { push_var(mut inv.counts, span.to_u64() - 1) }
     }
-}
-
-fn WordWriter.add(mut w: WordWriter, word: [u8], uses: [u64]) {
-    w.push(uses)
-    if w.list.df == 0 { return }
-    w.offsets.push_u32_le(w.spellings.len().to_u32())
-    w.offsets.push_u32_le(w.postings.len().to_u32())
-    w.spellings.push_bytes(word)
-    push_var(mut w.postings, w.list.df)
-    if w.list.df > POSTING_BLOCK {
-        if w.list.df % POSTING_BLOCK != 0 { w.list.skip() }
-        w.postings.push_bytes(w.list.skips)
+    let descending = false
+    let previous: u32 = 0
+    for i in inv.start..inv.uses.len() {
+        let x = inv.uses[i].place
+        let position = inv.fields[(x >> 16).to_u64()].base + (x & 65535)
+        if position < previous { descending = true }
+        inv.uses[i].place = position
+        previous = position
     }
-    w.postings.push_bytes(w.list.data)
-    w.list.skips.clear()
-    w.list.data.clear()
-    w.list.df = 0
-}
-
-// The caller writes rows once and may encode disjoint spelling ranges in parallel.
-fn WordWriter.append(mut w: WordWriter, other: WordWriter) {
-    let a = w.spellings.len()
-    let b = w.postings.len()
-    for i in 0..other.offsets.len() / 8 {
-        w.offsets.push_u32_le((a + load32(other.offsets, i * 8)).to_u32())
-        w.offsets.push_u32_le((b + load32(other.offsets, i * 8 + 4)).to_u32())
+    if descending {
+        let end = inv.uses.len()
+        let row = inv.uses.slice_mut(inv.start, end)
+        row.sort_unstable_by { a, b => a.place.cmp(b.place) }
     }
-    w.spellings.push_bytes(other.spellings)
-    w.postings.push_bytes(other.postings)
-}
-
-// Per-row word counts and u32 offsets, postings, sorted spellings, pairs of u32
-// offsets into spellings and postings, then three u64 section ends.
-fn WordWriter.finish(mut w: WordWriter, mut out: std.bytes.Bytes) {
-    let start = out.len()
-    out.push_bytes(w.counts)
-    for offset in w.rows { out.push_u32_le(offset) }
-    let postings = out.len()
-    out.push_bytes(w.postings)
-    let names = out.len()
-    out.push_bytes(w.spellings)
-    let table = out.len()
-    out.push_bytes(w.offsets)
-    out.push_u32_le(w.spellings.len().to_u32())
-    out.push_u32_le(w.postings.len().to_u32())
-    out.push_u64_le(postings - start)
-    out.push_u64_le(names - start)
-    out.push_u64_le(table - start)
+    inv.start = inv.uses.len()
+    inv.offsets.push(inv.counts.len().to_u32())
+    inv.seen.clear()
 }

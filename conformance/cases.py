@@ -75,9 +75,10 @@ def paths(value, at="", found=None):
 class Maker:
     """Makes one case."""
 
-    def __init__(self, seed, documents=None, whole=False):
+    def __init__(self, seed, documents=None, whole=False, skip=()):
         self.random = random.Random(seed)
         self.given, self.whole = documents, whole
+        self.topics = [topic for topic in WORDS if topic not in skip]
         self.words, self.known, self.used = [], {}, []
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
         self.current, self.other = {}, False
@@ -683,7 +684,7 @@ class Maker:
             self.learn(documents if len(documents) < 1000 else self.random.sample(documents, 1000))
             self.words = [word for text in self.random.sample(self.texts, min(60, len(self.texts))) for word in text.split()][:400] or ["a"]
         else:
-            topics = ["english"] + self.some(WORDS, 0, 3)
+            topics = ["english"] + self.some(self.topics, 0, 3)
             words = [word for topic in topics for word in WORDS[topic].split()]
             self.words = self.random.sample(words, min(len(words), self.pick(6, 15, 40, 100)))
             self.words += [LONG] if self.chance(0.1) else []
@@ -719,5 +720,6 @@ def kebab(name):
     return "".join("-" + letter.lower() if letter.isupper() else letter for letter in name)
 
 
-def make(seed, documents=None, whole=False):
-    return Maker(seed, documents, whole).make()
+def make(seed, documents=None, whole=False, skip=()):
+    """`skip` has names of WORDS to do without."""
+    return Maker(seed, documents, whole, skip).make()
