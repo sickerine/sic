@@ -56,6 +56,11 @@ def config(mode, rules):
     remote = dict(rankingRules=rules, sortableAttributes=["price"], filterableAttributes=["group"])
     if mode == "geo":
         remote.update(sortableAttributes=["_geo", "price"])
+    if mode == "filter":
+        remote.update(filterableAttributes=["price", "group", "id"])
+    if mode == "cutoff":
+        remote.update(searchCutoffMs=0)
+        local.update(cutoff_ms=0)
     if mode == "attribute":
         remote.update(proximityPrecision="byAttribute")
         local.update(by_attribute=True)
@@ -79,16 +84,29 @@ def config(mode, rules):
 def reference(server, query):
     params = dict(query, attributesToRetrieve=["id"])
     params["matchingStrategy"] = params.pop("strategy")
+    if "minimum" in params:
+        params["facets"] = ["id"]
+        params["filter"] = "price >= " + str(params.pop("minimum"))
     if "fields" in params:
         params["attributesToSearchOn"] = [["title", "body"][i] for i in params.pop("fields")]
     for local, remote in [("threshold", "rankingScoreThreshold"), ("per_page", "hitsPerPage")]:
         if local in params:
             params[remote] = params.pop(local)
     result = server.search(**params)
-    return dict(hits=result["hits"], total=result.get("totalHits", result.get("estimatedTotalHits")))
+    out = dict(hits=result["hits"], total=result.get("totalHits", result.get("estimatedTotalHits")))
+    if "facets" in params:
+        out["matches"] = sorted(map(int, result["facetDistribution"].get("id", {})))
+    return out
+
+
+def members(answer):
+    return [[(key, list(value)) for key, value in h["_rankingScoreDetails"].items()]
+            for h in answer["hits"]]
 
 
 def difference(expected, actual):
+    if expected.get("matches") != actual.get("matches"):
+        return "matches"
     if expected["total"] != actual["total"]:
         return "total"
     if len(expected["hits"]) != len(actual["hits"]):
@@ -102,6 +120,8 @@ def difference(expected, actual):
                 return key
         if a["_rankingScore"] != b["_rankingScore"]:
             return "score"
+    if members(expected) != members(actual):
+        return "member order"
     return "other"
 
 
@@ -139,14 +159,21 @@ def run(args):
                                 q["sort"] = [rng.choice(["_geoPoint(0, 0):asc", "_geoPoint(0, 0):desc"]), "price:asc"]
                         data = dict(settings=settings, queries=queries,
                                     records=[{("point" if k == "_geo" else k): v for k, v in d.items() if k != "id"} for d in records])
+                        if mode == "filter":
+                            data["minimum"] = 2
+                            if "sort" in rules:
+                                for q in queries[::5]:
+                                    q.update(sort=["price:desc"], distinct="group", threshold=.3)
                         run = subprocess.run([args.binary], input=json.dumps(data), text=True,
                                              stdout=subprocess.PIPE, check=True)
                         answers = [json.loads(line) for line in run.stdout.splitlines()]
                         assert len(answers) == len(queries)
                         for q, actual in zip(queries, answers):
+                            if mode == "filter":
+                                q["minimum"] = 2
                             expected = reference(server, q)
                             totals[mode] += 1
-                            if actual != expected:
+                            if actual != expected or members(actual) != members(expected):
                                 kind = difference(expected, actual)
                                 errors[(mode, kind)] += 1
                                 print(json.dumps(dict(kind=kind, mode=mode, records=records,
@@ -171,5 +198,5 @@ if __name__ == "__main__":
     parser.add_argument("--orders", type=int, default=0, help="5760 tests every ordering of both lists")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--simple", action="store_true")
-    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact,geo,unicode")
+    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact,geo,unicode,cutoff,filter")
     sys.exit(run(parser.parse_args()))

@@ -1,0 +1,50 @@
+# Comparing keyword searches
+
+Use a disposable Meilisearch 1.60.1 on loopback. Each script creates a new index with a
+random name and deletes it on exit. Supply an empty scratch directory outside this checkout
+and the port of the running server.
+
+```sh
+conformance/rank/build.sh "$tmp/random"
+python3 -B conformance/rank/compare.py "$tmp/random/compare" "$port" "$tmp/failures"
+python3 -B conformance/rank/compare.py "$tmp/random/compare" "$port" "$tmp/orders" \
+  --modes default --orders 5760 --queries 5 --size 14
+python3 -B conformance/rank/compare.py "$tmp/random/compare" "$port" "$tmp/more" \
+  --seed 81 --datasets 3 --queries 100 --size 38
+conformance/rank/build.sh "$tmp/movies" movies
+python3 -B conformance/rank/movies.py "$tmp/movies/compare" "$port" movies.json "$tmp/movie-errors"
+python3 -B conformance/rank/measure.py "$port" "$tmp/random/compare"
+```
+
+The random test compares the complete ordered list of IDs, every global and per-rule score,
+and the total for each query. Its small collections have many ties and related spellings.
+The rule permutations cover both the unified attribute rule (6!) and the separate rules
+(7!). The ten modes vary proximity precision, stop words, synonyms, typo and prefix
+settings, geo sorting, Unicode, filtering and a zero search cutoff. The test uses real index snapshots with columns supplied
+from the generated records. Filter queries use sic.filter and compare the exact matching
+IDs with a facet of the same name. The test also checks score detail member order. Geo points lie along the equator, with the target at (0, 0).
+The movie test uses the public plain search function and includes all fields by default.
+
+The timing test verifies answers before timing. It builds a fresh on-disk index with
+300,000 short titles, warms each query once and reports the median of five runs. The
+Meilisearch number includes local HTTP and JSON. The Blood number measures the query
+inside the process, excluding serialization. Pass several release binaries to compare
+them on the same input.
+
+For a release sweep of the benchmark's six keyword categories, set `data` to the
+directory containing movies.json and hackernews/*.ndjson. Use a separate scratch
+directory for each dataset. Loading and serialization are outside the measured
+interval. Each question gets one warmup and five timed searches. Each line shows
+the median and worst of those per-question medians. A second binary on the
+same command line must give identical IDs, totals, scores and score details.
+
+```sh
+conformance/rank/build.sh "$tmp/sweep" sweep
+for name in movies hackernews; do
+    python3 -B conformance/rank/sweep.py "$name" "$data" "$tmp/$name" "$tmp/sweep/compare" --load
+    python3 -B conformance/rank/sweep.py "$name" "$data" "$tmp/$name" "$tmp/sweep/compare"
+done
+```
+
+Use `--count` to vary the number of questions in each category, or
+`--kinds probe` for the same short prefixes and movie searches on both indexes.

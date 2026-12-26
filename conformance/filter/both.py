@@ -12,7 +12,7 @@ def batches(r, count):
 
 
 class Both:
-    def __init__(self, tool, meilisearch, dir, settings, batches, rebuilt=False):
+    def __init__(self, tool, meilisearch, dir, settings, batches, at_once=False):
         self.tool, self.m, self.dir = tool, meilisearch, dir
         self.m.call("PATCH", "/experimental-features", {f: True for f in ("containsFilter", "foreignKeys", "network", "multimodal")})
         self.m.write("POST", "/indexes", {"uid": "i", "primaryKey": "id"})
@@ -22,13 +22,14 @@ class Both:
             files.append(f"{dir}/{i}.ndjson")
             with open(files[-1], "w") as f:
                 f.writelines(json.dumps(d) + "\n" for d in b)
-            self.m.write("POST", "/indexes/i/documents", json.dumps(b))
-        if len(batches) > 1 and rebuilt:
-            # How Meilisearch orders values with the same count depends on which came later, so make it start over.
-            self.m.write("PATCH", "/indexes/i/settings", {"filterableAttributes": []})
-            self.m.write("PATCH", "/indexes/i/settings", settings)
-        subprocess.run([tool, "load", dir + "/index", dir + "/settings.json", *files], check=True)
         self.newest = {str(d["id"]): d for b in batches for d in b}
+        for b in batches:
+            self.m.write("POST", "/indexes/i/documents", json.dumps(b))
+        if at_once and len(batches) > 1:
+            # How Meilisearch orders values with the same count depends on which came later, so let none be.
+            self.m.write("DELETE", "/indexes/i/documents")
+            self.m.write("POST", "/indexes/i/documents", json.dumps([self.newest[str(d["id"])] for d in batches[0]]))
+        subprocess.run([tool, "load", dir + "/index", dir + "/settings.json", *files], check=True)
 
     def change(self, settings):
         """Changes settings. Those that need indexing are only for the start."""

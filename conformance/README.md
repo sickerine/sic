@@ -1,0 +1,45 @@
+# Conformance
+
+Three ways to find out how close a program is to Meilisearch 1.60.1. All take the path of a server program that understands Meilisearch's command line, and start it themselves, with folders and ports of their own. [not-tested.md](not-tested.md) says what they don't check.
+
+| Command | What it does | Meilisearch itself |
+|---|---|---|
+| `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1153 of 1153, 2 minutes |
+| `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
+| `./compare.py BINARY` | the same random questions to Meilisearch and the program | no differences |
+
+They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `js.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`.
+
+| Variable | For |
+|---|---|
+| `SIC_CONFORMANCE_DIR` | where sources, builds and results go, instead of `~/.cache/sic-conformance` |
+| `MEILISEARCH_SOURCE`, `MEILISEARCH_JS_SOURCE` | a folder with a clone to fetch from, instead of GitHub |
+| `MEILISEARCH_BINARY` | the Meilisearch 1.60.1 that `compare.py` compares with |
+| `SIC_START_SECONDS`, `SIC_REQUEST_SECONDS`, `SIC_TASK_SECONDS`, `SIC_TEST_SECONDS` | how long `run.sh` waits: 20, 60, 60 and 120. Lower ones save time while much is missing. |
+
+## The tests of others
+
+`run.sh` and `js.py` print the score per area, what the failures have in common, and what's newly broken since the last full run of the same program, or since `--against RUN`. The folder they name at the end has:
+
+- `failures.jsonl`: for each failure the last request, what was expected and what came;
+- `logs/TEST.txt` (`run.sh`): all requests and answers of the test;
+- `results.json`: the state of every test.
+
+`--jobs N` says how many tests run at a time, 4 if it isn't given.
+
+How it works: [official/prepare.py](official/prepare.py) takes a checkout of Meilisearch, applies [a patch](official/meilisearch.patch) and adds [app.rs](official/app.rs) and [external.rs](official/external.rs), which send to a process what the tests used to send to a library. The folder [official/milli](official/milli) is a stand-in for Meilisearch's search library that does its work over HTTP, and milli's tests are translated to it.
+
+## Random comparison
+
+    ./compare.py BINARY --seconds 60
+    ./compare.py BINARY --documents movies.json
+    ./compare.py BINARY --documents movies.json --whole --cases 1
+    ./compare.py BINARY --replay FAILURE.json
+
+Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different.
+
+## Checking the checks
+
+`faulty.py` is Meilisearch with a known fault. All three have to find it:
+
+    FAULTY_ENGINE=$MEILISEARCH_BINARY FAULT=score ./compare.py ./faulty.py
