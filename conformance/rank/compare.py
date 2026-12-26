@@ -81,6 +81,9 @@ def config(mode, rules):
     if mode == "cutoff":
         remote.update(searchCutoffMs=0)
         local.update(cutoff_ms=0)
+    if mode == "position":
+        remote.update(wordPosition={"enabled": False})
+        local.update(position=False)
     if mode == "attribute":
         remote.update(proximityPrecision="byAttribute")
         local.update(by_attribute=True)
@@ -220,5 +223,5 @@ if __name__ == "__main__":
     parser.add_argument("--orders", type=int, default=0, help="5760 tests every ordering of both lists")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--simple", action="store_true")
-    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact,geo,unicode,cutoff,filter,columns")
+    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact,geo,unicode,cutoff,filter,columns,position")
     sys.exit(run(parser.parse_args()))
