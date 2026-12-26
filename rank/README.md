@@ -1,5 +1,11 @@
 # Keyword ranking
 
+For default keyword or placeholder search without sort or distinct, call
+`sic.rank.plain(snapshot, query)`. Read each hit with `snapshot.document(hit.doc)`.
+`sic.rank.Settings.of(snapshot)` resolves searchable attributes and the index text settings.
+The wildcard gives all fields equal priority. A named parent gives all its descendants
+the same priority.
+
 Call `sic.rank.search(source, settings, query)` with a validated query. The source borrows
 one snapshot. Field numbers in `Settings.fields` are in searchable priority order.
 `Query.fields` restricts matching without renumbering fields. Sort rules use the validated
@@ -40,3 +46,12 @@ Build the splitter once with `settings.splitter()` and return a view from `Sourc
 Document indexing and queries must use the same dictionary, stop words and separators.
 For settings supplied as strings, use `Synonym.new(splitter, key, replacements)` to get
 normalized word sequences. `Query.locales` accepts language codes checked by the caller.
+
+For a snapshot, `Reader<C>` implements `Source`. Implement `Columns` on C for the sort
+order, distance and distinct keys. The reader borrows the snapshot, splitter and C.
+Use the same snapshot when interpreting the internal document numbers.
+
+```blood
+let reader: sic.rank.Reader<MyColumns> = sic.rank.Reader { snapshot, tokenizer, columns }
+let answer = sic.rank.search(reader, settings, query)
+```
