@@ -2,12 +2,13 @@
 """Gives Meilisearch and sic the same random tasks and compares everything that comes of them.
 
     both.py MEILISEARCH SIC [--rounds N] [--seed N] [--kill] [--dumps] [--keep FOLDER]
+    both.py MEILISEARCH SIC --from DUMP...
 
 Every round has a slow task first, so that both have the rest of the round in their queue before they
 look at it and have to group it alike. Then the tasks, batches, indexes, settings and documents of
 both are compared, and the answers to random questions about tasks. With --kill, sic is killed and
 started again at random moments. With --dumps, each round ends with a dump of each that a new server
-of the other kind starts from.
+of the other kind starts from. With --from, only servers started from those dumps are compared.
 """
 
 import argparse
@@ -188,23 +189,25 @@ def request(r, uids, edits, side):
 
 
 MOMENT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z")
+DUMP = re.compile(r"\d{8}-\d{9}")
 
 
-def plain(x):
-    """What has to be the same: all but moments, durations and what's about LMDB."""
+def plain(x, since=""):
+    """What has to be the same: all but durations, moments later than `since` and what's about LMDB."""
     if isinstance(x, dict):
         out = {}
         for k, v in x.items():
             if k in ("progressTrace", "writeChannelCongestion", "internalDatabaseSizes"):
                 continue
-            if k in ("duration", "preCompactionSize", "postCompactionSize"):
+            if k in ("preCompactionSize", "postCompactionSize") or k == "duration" and (x.get("startedAt") or "") >= since:
                 v = v and "some"
-            out[k] = plain(v)
+            out[k] = plain(v, since)
         return out
     if isinstance(x, list):
-        return [plain(v) for v in x]
+        return [plain(v, since) for v in x]
     if isinstance(x, str):
-        return MOMENT.sub("moment", x)
+        x = DUMP.sub(lambda m: "dump" if m[0] >= re.sub("[:-]", "", since).replace("T", "-") else m[0], x)
+        return MOMENT.sub(lambda m: "moment" if m[0] >= since else m[0], x)
     return x
 
 
@@ -233,11 +236,15 @@ class Both:
     def __init__(self, options, folder):
         self.options, self.folder = options, Path(folder)
         self.compared = self.failed = 0
-        self.real = Server(options.meilisearch, self.folder / "real")
-        self.ours = Server(options.sic, self.folder / "ours")
-        for s in (self.real, self.ours):
+        self.since = ""
+        self.servers = []
+
+    def start(self):
+        self.real = Server(self.options.meilisearch, self.folder / "real")
+        self.ours = Server(self.options.sic, self.folder / "ours")
+        self.servers = [self.real, self.ours]
+        for s in self.servers:
             s.ask("PATCH", "/experimental-features", {"editDocumentsByFunction": True})
-        self.history = []
 
     def compare(self, real, ours, method, path, body=None):
         a, b = real.ask(method, path, body), ours.ask(method, path, body)
@@ -246,7 +253,7 @@ class Both:
 
     def same(self, title, a, b):
         self.compared += 1
-        found = list(differences(plain(a), plain(b)))
+        found = list(differences(plain(a, self.since), plain(b, self.since)))
         if found:
             self.failed += 1
             print(title)
@@ -277,7 +284,7 @@ class Both:
                 good = False
                 self.failed += 1
                 print(f"documents of {name}\n      real {sorted(set(map(key, p)) - set(map(key, q)))[:5]}\n      ours {sorted(set(map(key, q)) - set(map(key, p)))[:5]}")
-        uids = real.ask("GET", "/tasks?limit=1")[1]["from"]
+        uids = real.ask("GET", "/tasks?limit=1")[1]["from"] or 0
         for _ in range(20):
             more = r.choice(["", "&limit=3", f"&from={r.randrange(uids + 1)}&limit=5", "&reverse=true&limit=4", f"&reverse=true&from={r.randrange(uids + 1)}"])
             good &= self.compare(real, ours, "GET", f"/{'tasks' if imported else r.choice(['tasks', 'batches'])}?{query(r, uids)}{more}")
@@ -334,20 +341,30 @@ class Both:
                 self.failed += 1
                 print(f"no dump of {name}: {source.ask('GET', f'/tasks/{task}')}")
                 continue
-            path = source.folder / "dumps" / f"{uid}.dump"
-            pair = [Server(program, self.folder / f"{kind}-from-{name}", "--import-dump", str(path))
-                    for kind, program in (("real", self.options.meilisearch), ("ours", self.options.sic))]
-            print(f"from the dump of {name}")
-            for s in pair:
-                s.settle()
-            self.outcomes(*pair, r, imported=True)
-            for what in ("/keys?limit=100", "/experimental-features", "/webhooks", "/dynamic-search-rules"):
-                self.compare(*pair, "GET", what)
-            for s in pair:
-                s.stop()
+            self.started_from(source.folder / "dumps" / f"{uid}.dump", name, r)
+
+    def started_from(self, path, name, r):
+        """Compares a server of each kind that starts from a dump."""
+        print(f"from the dump {name}")
+        self.since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        self.servers += [Server(program, self.folder / f"{kind}-from-{name}", "--import-dump", str(path))
+                         for kind, program in (("real", self.options.meilisearch), ("ours", self.options.sic))]
+        pair = self.servers[-2:]
+        for s in pair:
+            s.settle()
+        self.outcomes(*pair, r, imported=True)
+        # Keys from before they had names and uids get new uids.
+        keys = [[{k: v for k, v in x.items() if x["name"] or k not in ("uid", "key")} for x in s.ask("GET", "/keys?limit=100")[1]["results"]] for s in pair]
+        self.same("/keys", *keys)
+        for what in ("/experimental-features", "/webhooks", "/dynamic-search-rules"):
+            self.compare(*pair, "GET", what)
+        for s in pair:
+            s.stop()
+        del self.servers[-2:]
+        self.since = ""
 
     def stop(self):
-        for s in (self.real, self.ours):
+        for s in self.servers:
             with contextlib.suppress(OSError):
                 s.stop()
 
@@ -362,6 +379,7 @@ def main():
     parser.add_argument("--slow", type=int, default=200, help="words in each, of which sic gets twelve times as many")
     parser.add_argument("--kill", action="store_true")
     parser.add_argument("--dumps", action="store_true")
+    parser.add_argument("--from", dest="files", nargs="+", type=lambda p: Path(p).expanduser().resolve(), default=[])
     parser.add_argument("--no-edits", action="store_true")
     parser.add_argument("--keep", help="a folder for the servers' files")
     options = parser.parse_args()
@@ -369,14 +387,18 @@ def main():
     both = Both(options, folder)
     bad = 0
     try:
-        for i in range(options.rounds):
+        for path in options.files:
+            both.started_from(path, path.name, random.Random(options.seed))
+        if not options.files:
+            both.start()
+        for i in range(0 if options.files else options.rounds):
             r = random.Random(options.seed * 1000 + i)
             if not both.round(r):
                 bad += 1
                 print(f"round {i} of seed {options.seed} differs\n")
                 if bad == 3:
                     break
-        if options.dumps:
+        if options.dumps and not options.files:
             both.dumps(random.Random(options.seed))
     finally:
         both.stop()
