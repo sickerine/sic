@@ -96,3 +96,9 @@ of retrievable manual vectors and the path for small live sets.
   giving 80 bytes plus 8. Each list adds one 8-byte offset. Each group and
   leaf center adds dimensions + 4 bytes. No original vectors are retained
   in this mode.
+
+For explicit disk reads, issue the ranges from `lists.spans` together.
+`lists.scan_read(route, spans, blocks, mut search) { doc => live(doc) }?`
+takes one response per range in request order. Submit subsets of the ranges
+to bound the number of outstanding reads. The release fixture uses up to
+16 concurrent range requests and enables F_NOCACHE on macOS.
