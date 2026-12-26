@@ -184,12 +184,17 @@ def main():
         took = []
         try:
             for body in bodies:
+                if sum(took) > 20_000:
+                    print(f"{kind}: stopped after {len(took)} of {len(bodies)} questions")
+                    break
                 body = json.dumps(body)
                 began = time.perf_counter()
                 client.ask("POST", "/indexes/docs/search", body)
                 took.append((time.perf_counter() - began) * 1000)
         except SystemExit as refusal:
             print(f"{kind}: left out, {refusal}")
+            continue
+        if not took:
             continue
         first, took = took[0], sorted(took)
         result["searches"][kind] = {"first": round(first, 3), "p50": round(took[len(took) // 2], 3),
@@ -207,4 +212,5 @@ def main():
         json.dump(result, open(a.out, "w"), indent=1)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -51,6 +51,7 @@ s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
+s.attachment(name: str) -> Option<[u8]>
 s.segments() -> u64
 s.segment(i: u64) -> Segment
 s.windows() -> u64
@@ -70,6 +71,7 @@ and include repeats. Top-level fields follow discovery order. Nested objects ret
 
 ```blood
 s.df(word: str) -> u64
+s.adjacent(left: str, right: str, by_attribute: bool) -> u64
 s.prefix(word: str) -> Vec<str>
 s.typos(word: str, prefix: bool, max: u8) -> Typos
 s.postings(word: str) -> Postings
@@ -80,12 +82,18 @@ s.positions(word: str, doc: u32) -> Vec<Position>
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
+p.visit(s: Snapshot, w: Window, emit: (u32, u16, u16) -> ())
+p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 ```
 
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
 in byte order, up to 1,000 other words except for indexed prefixes (up to four bytes with at
 least 100 words). `prefix_postings` includes the exact word and avoids allocating the list of
-spellings. Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
+spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
+live documents containing the two words in order one position apart. In attribute mode
+it only requires both words to occur in one field.
+
+Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
 derivations survive, in byte order across all live words in the snapshot.
 
@@ -94,7 +102,9 @@ stays on the current one if already there or beyond. `positions` replaces the ou
 occurrences, ordered by field then position, once each. `window` reads all remaining matches in
 the window, parking at the next match. `hits.docs: Vec<u32>` is in ascending order and
 `hits.positions(i: u64) -> [Position]` is for `hits.docs[i]`. Use `seek` to skip without decoding
-positions, `window` to get a whole union with positions at once.
+positions, `window` to get a whole union with positions at once. For a stream of
+(document, field, position) use `visit`. For distinct input words, `tagged` streams
+(document, input word index, field, position) in document order. Both advance as for `window`.
 
 ## Columns
 
@@ -112,3 +122,31 @@ bound is the first row at or after a global number, including deleted rows, or `
 `segment.live` returns 1,024 words of bits **local** to this segment starting at `w.start`, low
 bit first. The other window methods use global numbers. A document is live in at most one segment.
 The [column reader](../filter/README.md) takes a field's bytes directly.
+
+## Embeddings
+
+Give `settings.embedders` as a JSON object of effective settings keyed by embedder name,
+with dimensions resolved and secrets omitted. For stored vectors alone use `store.write`.
+To generate vectors from merged documents call
+`store.write_with(batch, memory) { rows => try complete(rows) }?`. The function takes a
+slice of `Pending { key, old, new }` and returns a `Result<Vec<Option<str>>, Error>`.
+Each answer is the complete JSON object for `_vectors`, or none to omit that field.
+Errors leave the whole batch unpublished.
+
+The old document includes stored vectors. The merged document includes any vectors
+the user supplied. On an embedder settings change the existing documents are passed
+through with identical old and new versions. Each `segment.attachment(name)` borrows
+a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
+are global. Apply the same live-row checks as for column data.
+
+## Stored documents and shared tables
+
+Each row can be read on its own. A compact list of lengths locates it in the
+segment. On the first substantial write the index learns a document model
+from a bounded sample. Smaller writes use the codec without a learned model.
+The immutable model file belongs to the generation and all its segments.
+
+Use `b.attach(name, bytes)` for an embedder's shared table. Replacing the table
+or removing it with empty bytes rebuilds the affected index in the same commit.
+`s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
+those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.

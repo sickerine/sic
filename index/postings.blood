@@ -68,17 +68,18 @@ struct Cursor {
     data: u64
     next: u64 = 0
     row: u32 = 0
+    tag: u32 = 0
     doc: u64 = END_DOC
     at: u64
     positions: u64 = 0
 }
 
-fn Dictionary.cursor(d: Dictionary, piece: u64, i: u64) -> Cursor {
+fn Dictionary.cursor(d: Dictionary, piece: u64, i: u64, tag: u32 = 0) -> Cursor {
     let offset = d.postings + load32(d.bytes, d.table + i * 8 + 4)
     let df = read_var(d.bytes, mut offset)
     let blocks = if df > POSTING_BLOCK { (df + POSTING_BLOCK - 1) / POSTING_BLOCK } else { 0u64 }
     let data = offset + 8 * blocks
-    Cursor { piece, df, skips: offset, data, at: data }
+    Cursor { piece, df, skips: offset, data, at: data, tag }
 }
 
 // Binary search only when the current block cannot contain the target.
@@ -106,6 +107,11 @@ fn Cursor.seek(mut c: Cursor, s: Segment, min: u32) {
     }
     let b = s.words()
     if c.df > POSTING_BLOCK { c.jump(b, target) }
+    c.advance(s, b, target)
+}
+
+@inline
+priv fn Cursor.advance(mut c: Cursor, s: Segment, b: [u8], target: u32) {
     while c.next < c.df {
         if c.next % POSTING_BLOCK == 0 { c.row = 0 }
         c.next += 1
@@ -119,10 +125,10 @@ fn Cursor.seek(mut c: Cursor, s: Segment, min: u32) {
             return
         }
     }
+    c.doc = END_DOC
 }
 
-priv fn Cursor.decode(c: Cursor, s: Segment, mut out: Vec<Position>) {
-    let b = s.words()
+priv fn Cursor.decode(c: Cursor, b: [u8], mut out: Vec<Position>) {
     let i = c.positions
     while i < c.at {
         let (field, pos) = take_place(b, mut i)
@@ -182,7 +188,7 @@ pub fn Snapshot.positions(s: Snapshot, word: str, doc: u32) -> Vec<Position> {
     c.seek(segment, doc)
     let out: Vec<Position> = []
     if c.doc == doc.to_u64() {
-        c.decode(segment, mut out)
+        c.decode(segment.words(), mut out)
         ordered(mut out)
     }
     out
@@ -213,8 +219,8 @@ pub fn Snapshot.union(s: Snapshot, words: [str]) -> Postings {
     let p = Postings.new()
     for piece in 0..s.segments() {
         let d = s.segment(piece).dictionary()
-        for word in words {
-            if d.find(word) is .Some(i) { p.add(d.cursor(piece, i)) }
+        for tag in 0..words.len() {
+            if d.find(words[tag]) is .Some(i) { p.add(d.cursor(piece, i, tag.to_u32())) }
         }
     }
     p
@@ -256,7 +262,7 @@ pub fn Postings.seek(mut p: Postings, s: Snapshot, min: u32) -> Option<u32> {
 priv fn Postings.collect(p: Postings, s: Snapshot, i: u64, mut out: Vec<Position>) {
     if i >= p.cursors.len() || p.cursors[i].doc != p.cursors[0].doc { return }
     let c = p.cursors[i]
-    c.decode(s.segment(c.piece), mut out)
+    c.decode(s.segment(c.piece).words(), mut out)
     p.collect(s, 2 * i + 1, mut out)
     p.collect(s, 2 * i + 2, mut out)
 }
@@ -273,7 +279,7 @@ pub fn Postings.positions(p: Postings, s: Snapshot, mut out: Vec<Position>) {
 pub struct Hits {
     /// Global document numbers in increasing order.
     pub docs: Vec<u32> = []
-    priv offsets: Vec<u64> = [0]
+    priv offsets: Vec<u64> = []
     priv places: Vec<Position> = []
 }
 
@@ -282,21 +288,184 @@ pub fn Hits.positions(h: Hits, i: u64) -> [Position] requires i < h.docs.len() {
     h.places[h.offsets[i]..h.offsets[i + 1]]
 }
 
+// Until the smaller child catches up, only the root can contribute a match.
+priv fn Postings.limit(p: Postings, end: u64) -> u64 {
+    let stop = end
+    if p.cursors.len() > 1 { stop = std.num.min(stop, p.cursors[1].doc) }
+    if p.cursors.len() > 2 { stop = std.num.min(stop, p.cursors[2].doc) }
+    stop
+}
+
+/// Visit each remaining occurrence in document, field and position order, parking on the next match.
+pub fn Postings.visit(mut p: Postings, s: Snapshot, w: Window, emit: (u32, u16, u16) -> ()) {
+    let places: Vec<Position> = []
+    if p.seek(s, w.start) is .None { return }
+    let end = std.num.min(w.end, END_DOC)
+    while p.cursors[0].doc < end {
+        let stop = p.limit(end)
+        let c = p.cursors[0]
+        if c.doc == stop {
+            p.positions(s, mut places)
+            for place in places { emit(c.doc.to_u32(), place.field, place.at) }
+            while p.cursors[0].doc == c.doc {
+                let segment = s.segment(p.cursors[0].piece)
+                p.cursors[0].advance(segment, segment.words(), 0)
+                p.down(0)
+            }
+            continue
+        }
+        let segment = s.segment(c.piece)
+        let b = segment.words()
+        while c.doc < stop {
+            let doc = c.doc.to_u32()
+            if c.at - c.positions == 1 {
+                let i = c.positions
+                let (field, pos) = take_place(b, mut i)
+                emit(doc, field, pos.to_u16())
+            } else {
+                places.clear()
+                c.decode(b, mut places)
+                ordered(mut places)
+                for place in places { emit(doc, place.field, place.at) }
+            }
+            c.advance(segment, b, 0)
+        }
+        p.cursors[0] = c
+        p.down(0)
+    }
+}
+
 /// Read through this window, parking on the first later match if one exists.
 pub fn Postings.window(mut p: Postings, s: Snapshot, w: Window) -> Hits {
     let h = Hits {}
-    let places: Vec<Position> = []
-    let at = w.start
-    while p.seek(s, at) is .Some(doc) && doc.to_u64() < w.end {
-        h.docs.push(doc)
-        p.positions(s, mut places)
-        h.places.append_copy(places)
-        h.offsets.push(h.places.len())
-        if doc == std.u32.MAX {
-            p.cursors.clear()
-            break
+    let last = END_DOC
+    p.visit(s, w) { doc, field, at =>
+        if doc.to_u64() != last {
+            h.docs.push(doc)
+            h.offsets.push(h.places.len())
+            last = doc.to_u64()
         }
-        at = doc + 1
+        h.places.push(Position { field, at })
     }
+    h.offsets.push(h.places.len())
     h
+}
+
+// A spelling is in exactly one bucket, the next row it will match. After
+// visiting a bucket all its lists have moved to later rows. Memory depends
+// on the width of the window and the number of lists, never on their lengths.
+priv struct Buckets {
+    first: u64
+    end: u64
+    bits: Vec<u64>
+    heads: Vec<u32>
+    next: Vec<u32>
+}
+
+@inline
+priv fn Buckets.add(mut q: Buckets, doc: u64, i: u64) {
+    if doc >= q.end { return }
+    let row = doc - q.first
+    q.bits[row >> 6] |= 1u64 << (row & 63)
+    q.next[i] = q.heads[row]
+    q.heads[row] = (i + 1).to_u32()
+}
+
+/// Visit a union in increasing document order, reporting the input word's
+/// zero-based index along with each occurrence. Words should be distinct.
+/// The order within a document is unspecified. The cursor advances as for visit.
+pub fn Postings.tagged(mut p: Postings, s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ()) {
+    let .Some(first) = p.seek(s, w.start) else { return }
+    let base = first.to_u64()
+    let limit = std.num.min(w.end, END_DOC)
+    while base < limit {
+        let end = std.num.min(limit, base + 65536)
+        let q = Buckets {
+            first: base, end, bits: Vec.filled<u64>((end - base + 63) >> 6, 0)
+            heads: Vec.filled<u32>(end - base, 0), next: Vec.filled<u32>(p.cursors.len(), 0)
+        }
+        for i in 0..p.cursors.len() { q.add(p.cursors[i].doc, i) }
+        for block in 0..q.bits.len() {
+            while q.bits[block] != 0 {
+                let bits = q.bits[block]
+                let row = (block << 6) + bits.trailing_zeros()
+                q.bits[block] = bits & (bits - 1)
+                let head = q.heads[row]
+                while head != 0 {
+                    let i = head.to_u64() - 1
+                    head = q.next[i]
+                    let c = p.cursors[i]
+                    let segment = s.segment(c.piece)
+                    let b = segment.words()
+                    let at = c.positions
+                    while at < c.at {
+                        let (field, pos) = take_place(b, mut at)
+                        emit(c.doc.to_u32(), c.tag, field, pos.to_u16())
+                    }
+                    p.cursors[i].advance(segment, b, 0)
+                    q.add(p.cursors[i].doc, i)
+                }
+            }
+        }
+        base = end
+    }
+    let i = p.cursors.len() / 2
+    while i > 0 {
+        i -= 1
+        p.down(i)
+    }
+}
+
+// The dictionary lookup for a split is done once per segment. Only rows
+// that survived both posting cursors need their positions decoded.
+priv fn adjacent_in_row(a: Cursor, b: Cursor, words: [u8], by_attribute: bool,
+    mut left: Vec<Position>, mut right: Vec<Position>) -> bool {
+    if a.at - a.positions == 1 && b.at - b.positions == 1 {
+        let i = a.positions
+        let j = b.positions
+        let (f, x) = take_place(words, mut i)
+        let (g, y) = take_place(words, mut j)
+        return f == g && (by_attribute || x + 1 == y)
+    }
+    left.clear()
+    right.clear()
+    a.decode(words, mut left)
+    b.decode(words, mut right)
+    ordered(mut left)
+    ordered(mut right)
+    let (i, j) = (0u64, 0u64)
+    while i < left.len() && j < right.len() {
+        let x = left[i]
+        let y = right[j]
+        if x.field == y.field && (by_attribute || x.at.to_u32() + 1 == y.at.to_u32()) { return true }
+        if x.field < y.field || (x.field == y.field && x.at < y.at) { i += 1 } else { j += 1 }
+    }
+    false
+}
+
+/// Count live documents where right immediately follows left in a field.
+/// In attribute mode only a common field is required.
+pub fn Snapshot.adjacent(s: Snapshot, left: str, right: str, by_attribute: bool) -> u64 {
+    let count: u64 = 0
+    let x: Vec<Position> = []
+    let y: Vec<Position> = []
+    for piece in 0..s.segments() {
+        let seg = s.segment(piece)
+        let d = seg.dictionary()
+        let .Some(i) = d.find(left) else { continue }
+        let .Some(j) = d.find(right) else { continue }
+        let a = d.cursor(piece, i)
+        let b = d.cursor(piece, j)
+        let bytes = seg.words()
+        a.advance(seg, bytes, 0)
+        b.advance(seg, bytes, 0)
+        while a.doc != END_DOC && b.doc != END_DOC {
+            if a.doc < b.doc { a.seek(seg, b.doc.to_u32()); continue }
+            if b.doc < a.doc { b.seek(seg, a.doc.to_u32()); continue }
+            if adjacent_in_row(a, b, bytes, by_attribute, mut x, mut y) { count += 1 }
+            a.advance(seg, bytes, 0)
+            b.advance(seg, bytes, 0)
+        }
+    }
+    count
 }

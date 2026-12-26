@@ -21,6 +21,8 @@ priv struct Writer {
     origin: u64 = 0
     limit: u64 = 0
     hole: u64 = END_DOC
+    fill: bool = false
+    abort: bool = false
 }
 
 priv fn Writer.check(w: Writer, s: Store) fails { Error } {
@@ -70,7 +72,7 @@ priv fn Writer.remember(mut w: Writer, a: Assignment, move key: str, move json: 
 }
 
 priv fn Generation.retire(mut st: Generation, p: Place, fields: Fields) -> str fails { Error } {
-    let before = st.segment(p.piece).record(p.local)?
+    let before = st.segment(p.piece).record(p.local, st.model()?)?
     let doc = std.json.Doc.new()
     parse_object(mut doc, before)?
     fields.count(mut st.info, doc.root(), false)?
@@ -108,8 +110,12 @@ priv fn Writer.put(mut w: Writer, mut st: Generation, doc: std.json.DocNode, par
     } else if partial && a.pending is .Some(i) {
         before = w.pending.rows[i].json.clone()
     }
-    let text = w.fields.object(st.info, doc, ordered, if partial { before } else { "" })?
+    let text = w.fields.object(st.info, doc, ordered, if partial { before } else { "" }, w.fill && a.disk is .Some(_))?
     w.remember(a, move key, move text)
+    if w.fill && a.live && a.disk is .Some(_) {
+        w.pending.size += before.len()
+        w.pending.rows[w.pending.rows.len() - 1].previous = .Some(move before)
+    }
     first
 }
 
@@ -120,6 +126,7 @@ priv fn Writer.delete(mut w: Writer, mut st: Generation, key: str) -> u64 fails 
         st.info.docs -= 1
     }
     w.remember(a, key.clone(), "")
+    if a.pending is .Some(i) { w.pending.rows[i].previous = .None }
     if a.live { 1 } else { 0 }
 }
 
@@ -143,14 +150,49 @@ priv fn Writer.clear(mut w: Writer, mut st: Generation) -> u64 {
     removed
 }
 
-priv fn Writer.flush(mut w: Writer, mut st: Generation, store: Store, last: bool = false) needs { std.sys.Fs } fails { Error } {
+// Embedding a chunk is part of the transaction. An error cancels the entire
+// write, even when the offending chunk belongs to only one input file.
+priv fn Writer.materialize(mut w: Writer, mut m: Manifest, mut rows: Vec<Row>,
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) fails { Error } {
+    let start: u64 = 0
+    while start < rows.len() {
+        let chunk: Vec<Pending> = []
+        let ids: Vec<u64> = []
+        let bytes: u64 = 0
+        while start < rows.len() && chunk.len() < 1024 && bytes < 4 * 1024 * 1024 {
+            let i = start
+            start += 1
+            if rows[i].json.is_empty() { continue }
+            let old = std.mem.replace(mut rows[i].previous, Option<str>.None)
+            let next = std.mem.replace(mut rows[i].json, "")
+            bytes += next.len()
+            if old is .Some(before) { bytes += before.len() }
+            chunk.push(Pending { key: rows[i].key.clone(), old, new: next })
+            ids.push(i)
+        }
+        if chunk.is_empty() { continue }
+        let answers = complete(chunk)?
+        if answers.len() != chunk.len() { fail damaged("embedding count") }
+        for i in 0..chunk.len() {
+            rows[ids[i]].json = w.fields.with_vectors(mut m, chunk[i].new, answers[i])?
+        }
+    }
+}
+
+priv fn Writer.flush(mut w: Writer, mut st: Generation, store: Store, complete: [Pending] -> Result<Vec<Option<str>>, Error>, last: bool = false) needs { std.sys.Fs } fails { Error } {
     w.check(store)?
     let Run { rows, .. } = std.mem.replace(mut w.pending, Run.new())
     if last { rows.retain { row => !row.json.is_empty() } }
     if rows.len() == 0 { return }
     rows.sort_unstable_by { a, b => a.number.cmp(b.number) }
+    if w.fill {
+        w.abort = true
+        w.materialize(mut st.info, mut rows, complete)?
+        w.abort = false
+    }
+    st.train(store.dir, rows, w.budget)?
     let doc = std.json.Doc.new()
-    let x = Extract.new(st.info.settings)
+    let x = Extract.new(st.info.settings)?
     for i in 0..rows.len() {
         if i % 256 == 0 { w.check(store)? }
         if rows[i].json.is_empty() {
@@ -158,10 +200,10 @@ priv fn Writer.flush(mut w: Writer, mut st: Generation, store: Store, last: bool
             continue
         }
         parse_object(mut doc, rows[i].json)?
-        x.row(mut w.fields, mut st.info, i.to_u32(), rows[i].key, doc.root())?
+        x.row(mut w.fields, mut st.info, i.to_u32(), rows[i].number, rows[i].key, doc.root())?
     }
     let bytes = std.bytes.Bytes.new()
-    let piece = Piece.encode(st.info.next, rows, mut x, mut bytes)?
+    let piece = Piece.encode(st.info.next, rows, st, mut x, mut bytes)?
     for i in 0..rows.len() { if rows[i].json.is_empty() { piece.remove(i.to_u32()) } }
     st.info.next += 1
     let path = segment_path(store.dir, piece.id)
@@ -181,7 +223,8 @@ priv fn next_line(src: [u8], mut at: u64) -> Option<[u8]> from { src } {
     .None
 }
 
-priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, src: [u8], partial: bool, create: bool)
+priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, src: [u8], partial: bool, create: bool,
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>)
     -> u64 needs { std.sys.Fs } fails { Error } {
     let first_piece = st.info.pieces.len()
     let doc = std.json.Doc.new()
@@ -193,7 +236,7 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, src: [u8],
         lines += 1
         input_object(mut doc, line)?
         if w.put(mut st, doc.root(), partial, create, first_piece)? { count += 1 }
-        if w.pending.size >= w.budget { w.flush(mut st, store)? }
+        if w.pending.size >= w.budget { w.flush(mut st, store, complete)? }
     }
     count
 }
@@ -202,9 +245,10 @@ priv fn rejected(e: Error) -> Outcome { Outcome { documents: 0, error: .Some(e.c
 priv fn counted(n: u64) -> Outcome { Outcome { documents: n, error: .None } }
 priv fn fatal(e: Error) -> bool { e.code == "io_error" || e.code == "internal" || e.code == "aborted" }
 
-priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, partial: bool, create: bool)
+priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, partial: bool, create: bool,
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>)
     -> Outcome needs { std.sys.Fs } fails { Error } {
-    w.flush(mut st, store)?
+    w.flush(mut st, store, complete)?
     let map = map_file(path)?
     defer unmap(move map)
     let at: u64 = 0
@@ -214,15 +258,23 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
         if (try w.infer(mut st, doc.root())) is .Err(e) { return rejected(e) }
     }
     let saved = st.info.clone()
+    let prepared = st.prepared
     let hole = w.hole
-    match try w.lines(mut st, store, map.view_of(), partial, create) {
+    match try w.lines(mut st, store, map.view_of(), partial, create, complete) {
         .Ok(n) => counted(n),
         .Err(e) => {
-            if fatal(e) { fail e }
+            if w.abort || fatal(e) { fail e }
             w.pending = Run.new()
             w.hole = hole
             st.truncate(saved.pieces.len())
-            for id in saved.next..st.info.next { let _ = try std.sys.Fs.remove(segment_path(store.dir, id)) }
+            while st.assets.len() > saved.assets.len() {
+                if (try st.assets.pop_linear()) is .Ok(asset) { unmap(move asset) }
+            }
+            st.prepared = prepared
+            for id in saved.next..st.info.next {
+                let _ = try std.sys.Fs.remove(segment_path(store.dir, id))
+                let _ = try std.sys.Fs.remove(asset_path(store.dir, id))
+            }
             st.info = move saved
             w.fields = Fields.new(st.info.names)
             rejected(e)
@@ -239,7 +291,7 @@ priv fn Writer.single(mut w: Writer, mut st: Generation, json: str, partial: boo
         let _ = w.put(mut st, doc.root(), partial, true, st.info.pieces.len())?
         counted(1)
     } catch { e => {
-        if fatal(e) { fail e }
+        if w.abort || fatal(e) { fail e }
         if names != st.info.names.len() {
             st.info.names.truncate(names)
             st.info.counts.truncate(names)
@@ -260,7 +312,8 @@ priv fn Generation.evict(mut st: Generation) {
     }
 }
 
-priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch) needs { std.sys.Fs } fails { Error } {
+priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { std.sys.Fs } fails { Error } {
     let primary_before = st.info.primary.clone()
     let fields_before = st.info.names.len()
     let conflict: Option<Error> = .None
@@ -273,10 +326,17 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch) 
             if !primary.contains(".") { let _ = w.fields.id(mut st.info, primary)? }
         }
     }
+    let filling = w.fill
+    let reindex = b.tables().len() != 0
+    for table in b.tables() { st.attach(store.dir, .Some(table.name.clone()), table.bytes)? }
+    w.fill = false
     if b.settings is .Some(settings) && settings != st.info.settings {
+        w.fill = filling && st.info.settings.embedders != settings.embedders
         st.info.settings = settings.clone()
-        if st.info.docs != 0 { w.rebuild(mut st, store)? }
+        reindex = true
     }
+    if reindex && st.info.docs != 0 { w.rebuild(mut st, store, complete)? }
+    w.fill = filling && st.info.settings.embedders != "{}"
     w.origin = st.info.pieces.len()
     for p in st.info.pieces { w.limit = std.num.max(w.limit, p.last.to_u64() + 1) }
     let accepted = b.operations.is_empty()
@@ -286,13 +346,13 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch) 
             (.Clear, _) => counted(w.clear(mut st)),
             (_, .Some(e)) => rejected(e),
             (.Put { json, partial }, _) => w.single(mut st, json, partial)?,
-            (.File { path, partial, create }, _) => w.file(mut st, store, path, partial, create)?,
+            (.File { path, partial, create }, _) => w.file(mut st, store, path, partial, create, complete)?,
         }
         if outcome.error is .None { accepted = true }
         w.change.outcomes.push(move outcome)
-        if w.pending.size >= w.budget { w.flush(mut st, store)? }
+        if w.pending.size >= w.budget { w.flush(mut st, store, complete)? }
     }
-    w.flush(mut st, store, true)?
+    w.flush(mut st, store, complete, true)?
     st.info.free = std.num.min(st.info.free, w.hole)
     if !accepted {
         st.info.primary = primary_before
@@ -304,57 +364,76 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch) 
     st.info.generation += 1
     w.change.generation = st.info.generation
     w.change.documents = st.info.docs
-    st.info.save(store.dir)?
 }
 
-priv fn Store.commit(s: Store, batch: Batch, memory: u64) -> Change needs { std.sys.Fs } fails { Error } {
+priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool,
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { std.sys.Fs } fails { Error } {
     let stops = s.stopped()
     let st = s.acquire()?
     let w = Writer {
+        fill
         fields: Fields.new(st.info.names), pending: Run.new()
         change: Change { generation: 0, documents: 0, outcomes: [] }
         budget: std.num.clamp(memory / 8, 1, 128 * 1024 * 1024), stops
     }
-    match try w.apply(mut st, s, batch) {
-        .Ok(_) => {
-            let committed = st.info.clone()
-            s.publish(move st)
-            committed.collect(s.dir)
-            w.change
-        },
-        .Err(e) => {
-            Generation.close(move st)
-            fail e
-        },
+    if (try w.apply(mut st, s, batch, complete)) is .Err(e) {
+        Generation.close(move st)
+        fail e
     }
+    let result = try st.info.save(s.dir)
+    if result is .Err(e) {
+        Generation.close(move st)
+        fail e.clone()
+    }
+    let committed = st.info.clone()
+    s.publish(move st)
+    if result is .Ok(.Some(e)) { fail e.clone() }
+    committed.collect(s.dir)
+    w.change
 }
 
 /// Commits the accepted operations together. Memory is the working budget in bytes.
 pub fn Store.write(s: Store, batch: Batch, memory: u64) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    s.transaction(batch, memory, false) { _ => .Ok([]) }?
+}
+
+/// Complete blocks of merged documents before indexing when embedders are configured.
+/// Return one JSON object of vectors per input, or None to remove the field.
+/// An error leaves the current generation unchanged.
+pub fn Store.write_with(s: Store, batch: Batch, memory: u64, complete: [Pending] -> Result<Vec<Option<str>>, Error>)
+    -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    s.transaction(batch, memory, true, complete)?
+}
+
+priv fn Store.transaction(s: Store, batch: Batch, memory: u64, fill: bool,
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let result = Shared.with_mutex(s.writer) { mut unused =>
         let _ = unused
-        try s.commit(batch, memory)
+        try s.commit(batch, memory, fill, complete)
     }
     result?
 }
 
-priv fn Writer.rebuild(mut w: Writer, mut st: Generation, store: Store) needs { std.sys.Fs } fails { Error } {
-    let dest = Generation { info: st.info.clone(), files: [] }
+priv fn Writer.rebuild(mut w: Writer, mut st: Generation, store: Store,
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { std.sys.Fs } fails { Error } {
+    let info = st.info.clone()
+    info.pieces.clear()
+    let dest = Generation.open(store.dir, move info)?
     defer Generation.close(move dest)
-    dest.info.pieces.clear()
     dest.info.counts = Vec.filled<u64>(dest.info.names.len(), 0)
     for i in 0..st.files.len() {
         let s = st.segment(i)
         for local in 0..s.docs {
             if !s.alive(local) { continue }
             if local % 256 == 0 { w.check(store)? }
-            let json = s.record(local)?
+            let json = s.record(local, st.model()?)?
             let key = std.text.from_utf8_lossy(s.key_bytes(local))
             w.pending.size += json.len() + key.len() + 160
-            w.pending.rows.push(Row { number: s.global(local), key, json })
-            if w.pending.size >= w.budget { w.flush(mut dest, store)? }
+            let previous: Option<str> = if w.fill { .Some(json.clone()) } else { Option<str>.None }
+            w.pending.rows.push(Row { number: s.global(local), key, json, previous })
+            if w.pending.size >= w.budget { w.flush(mut dest, store, complete)? }
         }
     }
-    w.flush(mut dest, store)?
+    w.flush(mut dest, store, complete)?
     std.mem.swap(mut st, mut dest)
 }
