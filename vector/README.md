@@ -11,8 +11,11 @@ when the source is the embedder, independently of `regenerate`. A supplied
 row with `regenerate: true` matches both userProvided and regenerate until
 generation replaces it. Set `renderingError: true` or `embeddingError: true`
 for a failure even when no rows are present. Omit false flags. Tasks must
-validate client input with `Vectors.parse` first. It rejects all three
-internal names. Only `Writer.add` consumes them. `Part.retrieve` returns
+include `slots` on generated rows when earlier indexing fragments are
+absent. Its indices use byte order of the configured fragment names.
+Validate client input with `Vectors.parse` or `writer.check(key, root)?`.
+Both reject these private fields. Use `check(key, root, true)?` only for
+materialized tasks and trusted dump input. `Part.retrieve` returns
 only embeddings and regenerate. Exclude the internal flags from raw document
 exports as well.
 
@@ -91,14 +94,17 @@ of retrievable manual vectors and the path for small live sets.
   chunks of about one MiB. The live predicate takes the run number and global
   document number and must select only the winning version. Newly indexed
   documents can be searched as a small exact segment before compaction.
-- At 256 dimensions a two-bit direction takes 64 bytes plus a global number
-  and reciprocal norm (8 bytes). At 384 the last 128 dimensions use signs,
+- At 256 dimensions use two bits and at 512 use one. Both encode 64 bytes
+  plus a document number and two 16-bit correction factors (8 bytes).
+  At 384 the last 128 dimensions use signs,
   giving 80 bytes plus 8. Each list adds one 8-byte offset. Each group and
-  leaf center adds dimensions + 4 bytes. No original vectors are retained
+  leaf center adds dimensions + 4 bytes. A 256- or 512-dimensional table
+  adds four bytes per leaf for the mean projection. No original vectors are retained
   in this mode.
 
 To opt in, pass the trained table to the index's `batch.attach(name, table)`.
-The segment writer uses two-bit codes only for generated, nonempty,
+The segment writer uses one bit for a calibrated 512-dimensional table
+and two bits otherwise. It compresses only generated, nonempty,
 single-vector documents without failure flags. It keeps the whole segment
 exact if any row is manual, binary, missing, zero, a fragment or carries
 failure state. Use `clustered(bytes)` before opening an attachment. For
@@ -129,3 +135,21 @@ a span. The spans exclude unselected rows, so an unchanged filter needs
 no second membership check. This removes routing loss for small filters.
 It still scores compressed codes. Use `Search.list` on exact parts for
 full-precision scoring.
+
+
+### Residual codes
+
+At 256 and 512 dimensions a newly trained table includes the mean of each
+leaf projected onto its routing direction. A signed Walsh-Hadamard rotation
+spreads the remaining variation over the coordinates. For two bits the
+encoder checks every transition between magnitudes one and three, keeping
+the direction with the largest cosine to the residual. For one bit only
+the sign remains.
+
+For unit row x, mean c, residual r = x − c and signed code z in rotated
+coordinates, store s = (r·r)/(r·z) and b = c·r − s(c·z) as rounded bfloat16
+values. Use zero for a zero residual. The estimated cosine is q·c + b +
+s(q·z). The first term is shared across segments and computed once per
+list. Clamp to the cosine range before mapping to the public score.
+An old table without mean lengths still uses the original direction codes.
+Neither lookup nor compaction may mix layouts in a single list file.
