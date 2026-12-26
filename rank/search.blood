@@ -1,0 +1,178 @@
+namespace sic.rank
+
+struct Page {
+    offset: u64
+    limit: u64
+    exhaustive: bool
+    seen: Set<str>
+    pairs: Pairs = Pairs { used: Set.new<u64>() }
+    visited: u64 = 0
+    answer: Answer = Answer {}
+}
+
+fn Page.new(q: Query, maximum: u64) -> Page {
+    let exhaustive = q.page.is_some() || q.per_page.is_some()
+    let offset = q.offset
+    let limit = q.limit
+    if exhaustive {
+        limit = q.per_page ?? 20
+        let page: u64 = q.page ?? 1
+        offset = 0
+        if page == 0 { limit = 0 }
+        else if limit != 0 {
+            offset = if page - 1 > maximum / limit { maximum } else { (page - 1) * limit }
+        }
+    }
+    offset = std.num.min(maximum, offset)
+    Page { offset, limit: std.num.min(limit, maximum - offset), exhaustive, seen: Set.new<str>() }
+}
+
+fn Page.full(page: Page, q: Query) -> bool {
+    page.answer.hits.len() == page.limit && !(page.exhaustive && (q.threshold.is_some() || q.distinct.is_some()))
+}
+
+@derive(Copy)
+struct Place {
+    row: u64
+    win: Winner = Winner {}
+}
+
+fn Page.duplicate<S: Source>(page: Page, s: S, q: Query, id: u32) -> bool {
+    if q.distinct is .Some(field) {
+        for key in Source.groups(s, field, id) { if page.seen.contains(key) { return true } }
+    }
+    false
+}
+
+fn Page.take<S: Source>(mut page: Page, s: S, q: Query, id: u32, details: Vec<Detail>) {
+    if page.duplicate(s, q, id) {
+        page.answer.total -= 1
+        return
+    }
+    if q.distinct is .Some(field) {
+        for key in Source.groups(s, field, id) { let _ = page.seen.insert(key.clone()) }
+    }
+    if page.visited >= page.offset && page.answer.hits.len() < page.limit {
+        page.answer.hits.push(Hit { doc: id, score: score(details), details: details.clone() })
+    }
+    page.visited += 1
+}
+
+// Keep just the first successful path per document. The next rule receives
+// those paths in traversal order, independent of document numbers.
+fn survivors(rows: [Place]) -> Graph {
+    let winners: Vec<Winner> = []
+    for row in rows {
+        let seen = false
+        for w in winners {
+            if w.path == row.win.path {
+                seen = true
+                break
+            }
+        }
+        if !seen { winners.push(row.win) }
+    }
+    winners.sort_by { a, b =>
+        if a.index == b.index { a.path.modes.cmp(b.path.modes) } else { a.index.cmp(b.index) }
+    }
+    let g = Graph {}
+    for win in winners { g.paths.push(win.path) }
+    g
+}
+
+fn Page.refine<S: Source>(mut page: Page, s: S, settings: Settings, q: Query, p: Plan, order: [str], graph: Graph, docs: [Document], rows: [Place], mut details: Vec<Detail>) {
+    let depth = details.len()
+    if page.full(q) {
+        if q.distinct.is_some() {
+            for row in rows { if page.duplicate(s, q, docs[row.row].id) { page.answer.total -= 1 } }
+        }
+        return
+    }
+    if depth == order.len {
+        for row in rows {
+            let id = docs[row.row].id
+            if order.len == 0 && page.full(q) {
+                if page.duplicate(s, q, id) { page.answer.total -= 1 }
+            } else { page.take(s, q, id, details) }
+        }
+        return
+    }
+    let rule = order[depth].clone()
+    let sort = rule.contains(":")
+    let max = graph.maximum(p, settings, rule)
+    let literal = if rule == "exactness" { graph.literal(p) } else { Literal {} }
+    let ranked: Vec<Place> = []
+    for row in rows {
+        if page.duplicate(s, q, docs[row.row].id) {
+            page.answer.total -= 1
+            continue
+        }
+        let win = if sort { Winner { cost: 0 } }
+            else if rule == "exactness" { Winner { cost: exact_cost(s, docs[row.row], literal, settings, q) } }
+            else { docs[row.row].winner(graph, p, settings, q, rule, page.pairs) }
+        if win.cost < max { ranked.push(Place { row: row.row, win }) }
+    }
+    if rule == "proximity" && settings.by_attribute { page.pairs.remember(p, graph) }
+    // Stable sorting retains increasing internal numbers on every tie.
+    if sort {
+        ranked.sort_by { a, b => Source.order(s, rule, docs[a.row].id, docs[b.row].id) }
+    } else {
+        ranked.sort_by { a, b => a.win.cost.cmp(b.win.cost) }
+    }
+    let start: u64 = 0
+    while start < ranked.len() {
+        if page.full(q) {
+            if q.distinct.is_some() {
+                for i in start..ranked.len() {
+                    if page.duplicate(s, q, docs[ranked[i].row].id) { page.answer.total -= 1 }
+                }
+            }
+            break
+        }
+        let end = start + 1
+        while end < ranked.len() && ranked[end].win.cost == ranked[start].win.cost {
+            if sort && Source.order(s, rule, docs[ranked[start].row].id, docs[ranked[end].row].id) != .Equal { break }
+            end += 1
+        }
+        details.push(Detail { rule: rule.clone(), rank: max - ranked[start].win.cost, maximum: max })
+        let group: Vec<Place> = []
+        for i in start..end {
+            if page.duplicate(s, q, docs[ranked[i].row].id) { page.answer.total -= 1 }
+            else { group.push(ranked[i]) }
+        }
+        if score(details) < (q.threshold ?? 0.0) {
+            page.answer.total -= group.len()
+        } else if q.threshold.is_none() && page.visited + group.len() < page.offset {
+            for row in group { page.take(s, q, docs[row.row].id, details) }
+        } else if sort || rule == "exactness" || depth + 1 == order.len {
+            page.refine(s, settings, q, p, order, graph, docs, group, mut details)
+        } else {
+            page.refine(s, settings, q, p, order, survivors(group), docs, group, mut details)
+        }
+        let _ = try details.pop()
+        start = end
+    }
+}
+
+/// Evaluate a keyword or placeholder query in internal document order.
+pub fn search<S: Source>(s: S, settings: Settings, q: Query) -> Answer {
+    let plan = prepare(s, settings, q)
+    let graph = initial(s, plan, settings, q)
+    let order = rules(settings, q, plan.count == 0)
+    let page = Page.new(q, settings.maximum)
+    let details: Vec<Detail> = []
+    for w in 0..Source.windows(s) {
+        let docs: Vec<Document> = []
+        let rows: Vec<Place> = []
+        for id in Source.documents(s, sic.index.Window.new(w)) {
+            let doc = read_document(s, plan, settings, q, id)
+            if doc.excluded(plan, settings, q) || !doc.candidate(graph, plan) { continue }
+            rows.push(Place { row: docs.len() })
+            docs.push(doc)
+        }
+        page.answer.total += docs.len()
+        page.refine(s, settings, q, plan, order, graph, docs, rows, mut details)
+    }
+    page.answer.total = std.num.min(page.answer.total, settings.maximum)
+    page.answer
+}
