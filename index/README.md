@@ -51,6 +51,7 @@ s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
+s.attachment(name: str) -> Option<[u8]>
 s.segments() -> u64
 s.segment(i: u64) -> Segment
 s.windows() -> u64
@@ -132,3 +133,15 @@ the user supplied. On an embedder settings change the existing documents are pas
 through with identical old and new versions. Each `segment.attachment(name)` borrows
 a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
 are global. Apply the same live-row checks as for column data.
+
+## Stored documents and shared tables
+
+Each row can be read on its own. A compact list of lengths locates it in the
+segment. On the first substantial write the index learns a document model
+from a bounded sample. Smaller writes use the codec without a learned model.
+The immutable model file belongs to the generation and all its segments.
+
+Use `b.attach(name, bytes)` for an embedder's shared table. Replacing the table
+or removing it with empty bytes rebuilds the affected index in the same commit.
+`s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
+those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.
