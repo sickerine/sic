@@ -6,9 +6,15 @@ the mapping. For bounded segments, call `writers(embedders_json)?` with
 resolved dimensions, then `writer.add(number, key, doc.root())?` in global
 document order and `writer.finish([], mut out)?`. Store the result under
 `writer.name`. The document must contain each embedder's materialized
-`_vectors` value. Tasks mark generated rows with regenerate set. For a
-generative source this convention cannot distinguish explicit user inputs
-that also carry regenerate. Manual embedders always mark inputs as provided.
+`_vectors` value. For each materialized object tasks set `generated: true` only
+when the source is the embedder, independently of `regenerate`. A supplied
+row with `regenerate: true` matches both userProvided and regenerate until
+generation replaces it. Set `renderingError: true` or `embeddingError: true`
+for a failure even when no rows are present. Omit false flags. Tasks must
+validate client input with `Vectors.parse` first. It rejects all three
+internal names. Only `Writer.add` consumes them. `Part.retrieve` returns
+only embeddings and regenerate. Exclude the internal flags from raw document
+exports as well.
 
 - `Format { dimensions: 384, binary: false }.begin(mut buffer)?` writes the
   header. Call `format.append(Entry { doc, fragment, regenerate }, values, mut buffer)?`
@@ -35,19 +41,6 @@ that also carry regenerate. Manual embedders always mark inputs as provided.
   Count hits with `semantic` on the returned page. Pin placement and comparisons
   involving interleaved sort rules belong with the other rules in rank.
 
-## Tasks and settings
-
-Call `settings(name, previous, patch, features.composite, features.multimodal)?`
-with the JSON of one embedder. Pass null for a new embedder. The result holds
-the full private `config`, a `quantize` flag for the one-way transition to
-binary, and a `change` decision. Keep the secret in storage. The tasks package
-owns redaction on output. The caller handles deletion of an embedder and the
-map of embedder names. Errors carry `code` and `why`, before any index prefix.
-
-- `.All` means recompute generated vectors. For `.Prompts`, compare old and
-  new renderings and regenerate where different. For `.Fragments`, compare
-  the named indexing fragments. Changes to secrets, search fragments and
-  score distributions alone leave indexing alone.
 - Parse a supplied value with `Vectors.parse(external_id, name, raw, dimensions)?`.
   A present null opts out, an object without embeddings leaves `supplied`
   false. Keep existing vectors on partial writes when appropriate. A missing
@@ -55,23 +48,8 @@ map of embedder names. Errors carry `code` and `why`, before any index prefix.
   `vectors.write(format, doc, slots, mut out)?` appends the rows. Pass an
   empty list of slots for positional vectors. `part.retrieve(doc)` gives the
   corresponding JSON for retrieveVectors.
-- For text, pass the indexing child's documentTemplate and documentTemplateMaxBytes
-  to `Prompt.parse` once per batch, then call `prompt.document(doc) { key =>
-  searchable(key) }?`. For multimodal data use `render_fragments(config,
-  context, search)?` with a doc object in the context for indexing, or q
-  and media for search. Each result pairs a settings name with a JSON input.
-- `Endpoint.new(config, search)?` selects the correct child. Call
-  `endpoint.discover()?` before using an endpoint without explicit dimensions.
-  Use `check_composite(config)?` when activating a pair of HTTP providers.
-  The caller supplies Env at construction and http.Client, Clock and Tasks
-  at embedding time. The HTTP provider decides which addresses are allowed.
-  `endpoint.embed(inputs, deadline)?` accepts JSON values, one per prompt or
-  fragment. The deadline is an optional absolute monotonic time in nanoseconds.
-  Batches contain up to ten inputs for repeated templates, one otherwise.
-  Up to forty requests share a rate limit decision per indexing call.
-  Store the returned rows with regenerate true.
-- `distribution(config)` returns an explicit distribution or the appropriate
-  model default. Pass it to `search.results` only after combining live rows.
+
+See [embedders](../embedders/README.md) for settings, templates and HTTP.
 
 ## Search projections
 
@@ -85,21 +63,3 @@ directly. Binary parts need neither projections nor original vectors.
 
 See the [comparison and reproduction steps](../conformance/vector/README.md)
 for the size of each part and the limitations of the scan.
-
-## Local models
-
-Hugging Face settings have a model, revision, pooling and distribution. There
-is no local inference yet. Start with the default English BGE model and a
-pinned local tokenizer, model config and safetensors. Compare WordPiece ids,
-attention masks, intermediate tensors, pooling and final vectors against
-fixed examples. Implement the encoder with the official pure Blood BLAS
-provider and SIMD, loading weights from a read-only mapping. Reuse the
-activation buffers across layers. Reject unsupported architectures explicitly.
-
-For a 12-layer, 768-wide BERT with 3,072-wide feed-forward layers and a 30,522
-token vocabulary, the main weights are roughly 109 million parameters, about
-436 MB in float32 or 218 MB in float16. A batch of eight 128-token inputs
-needs about 3 MiB for one float32 hidden buffer, 12 MiB for one expanded
-buffer and 6 MiB for 12 attention heads. Allow 64–100 MiB for working
-buffers plus weights. Estimate two to four engineer weeks for this first
-encoder and parity tests, before other tokenizers, ModernBERT or XLM-R.

@@ -28,7 +28,8 @@ Each folder is a package of the workspace, and each may use only those above it.
 | `index` | One index on disk: segments, the dictionary of words, postings with positions, columns for filtering and sorting, stored documents, writing, merging, snapshots. |
 | `filter` | The filter language, facet counts, facet search, sorting by value and by distance, distinct. |
 | `embed` | Turns text into vectors on the processor. |
-| `vector` | Vectors: storage, quantization, nearest neighbours, embedders and their templates. |
+| `vector` | Vector storage, quantization, nearest neighbours and hybrid ranking. |
+| `embedders` | Embedder settings, templates, fragments and calls to embedding services. |
 | `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
 | `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
 | `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
@@ -38,7 +39,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 ## Documents and numbers
 
-- Every document has an internal number, a `u32`, that it keeps when it's replaced. New documents take the lowest free numbers in the order they arrive. Meilisearch orders otherwise equal results this way, so we need it too.
+- Every document has an internal number, a `u32`, that it keeps when it's replaced. The first mention of each missing key reserves the lowest number free at the start of the batch. Even a missing delete or skipped create reserves a number. Only the next batch can reuse these holes. Meilisearch orders otherwise equal results this way, so we need it too.
 - Fields have a number each, a `u16`, given in the order they're first seen. Nested fields are flattened with dots.
 - A word's position is its place in its field, at most 65,535, where a hard separator (a full stop, the next element of a list) counts for 8. Distances of 8 or more are all the same to the ranking rules.
 

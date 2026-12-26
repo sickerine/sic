@@ -182,11 +182,15 @@ def main():
     result["searches"] = {}
     for kind, bodies in questions(plan, files, a.searches).items():
         took = []
-        for body in bodies:
-            body = json.dumps(body)
-            began = time.perf_counter()
-            client.ask("POST", "/indexes/docs/search", body)
-            took.append((time.perf_counter() - began) * 1000)
+        try:
+            for body in bodies:
+                body = json.dumps(body)
+                began = time.perf_counter()
+                client.ask("POST", "/indexes/docs/search", body)
+                took.append((time.perf_counter() - began) * 1000)
+        except SystemExit as refusal:
+            print(f"{kind}: left out, {refusal}")
+            continue
         first, took = took[0], sorted(took)
         result["searches"][kind] = {"first": round(first, 3), "p50": round(took[len(took) // 2], 3),
                                     "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3)}
