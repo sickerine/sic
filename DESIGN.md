@@ -65,3 +65,16 @@ What matches at all has to be exactly the same too, including the limits Meilise
 - **Meilisearch's own integration tests**, run against our binary over HTTP. Their pass rate is the score of the project.
 - **Random comparison**: the same documents, settings and queries go to a real Meilisearch and to sic, and every part of the answers has to agree.
 - **Our own tests** compare each part to the plainest possible implementation of the same thing on random input.
+
+## Reading through a write
+
+A search borrows one immutable set of mapped files for its whole lifetime. Blood's read-only
+mappings can move between threads but cannot be held directly in a shared handle. The store
+therefore keeps a pool of open sets behind a mutex. Taking or returning one needs a short lock.
+Reading a word or a document needs none. A writer prepares the next set independently and
+exchanges the pool at publication. A reader still using the previous set can finish on it.
+
+A word's alternatives are chosen from the live dictionary of the **whole snapshot**. Taking
+the first 150 or 50 in each segment, or counting a word whose last document was removed, would
+change answers after a merge. See [the index interface](index/README.md) for the limits and
+the two ways to read matches, by skipping to a document or by taking a window.
