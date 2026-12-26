@@ -35,6 +35,13 @@ sic.documents.write_lengths(lengths, mut table)
   returns the JSON value of a top-level key, including null. Absence empties
   the buffer and returns false. This decodes the whole record first.
 
+Before field discovery or key extraction, call
+`normalize(root: std.json.DocNode, mut out: std.bytes.Bytes) -> bool`. True
+means to reparse out. False leaves out empty and the existing root usable.
+Repeated keys at any depth take the last value in the first position.
+The index supplies top-level fields in field number order. Encoding preserves
+that order and the input order of nested keys.
+
 Inputs are limited to 32 MiB per object and the nesting limit of Blood's JSON
-parser. Duplicate keys in one object and unpaired surrogate escapes are errors.
+parser. Unpaired surrogate escapes are errors.
 Checksums detect accidental damage. They do not authenticate files.
