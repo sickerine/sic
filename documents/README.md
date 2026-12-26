@@ -26,6 +26,8 @@ sic.documents.write_lengths(lengths, mut table)
 - `model.encode(json: [u8], mut out: std.bytes.Bytes)` appends one record.
   Concatenate workers' bytes and lengths in the same order. Records can move
   between segments unchanged as long as they use the same model.
+- `model.encode_clean(json: [u8], mut out: std.bytes.Bytes)` skips validation and
+  duplicate detection for objects the index has already checked and normalized.
 - `write_lengths(lengths: [u32], mut out: std.bytes.Bytes)` appends the table.
   `span(table: [u8], local: u32) -> (u64, u64)` gives the start and exclusive
   end in the concatenation. Check the end against its length before slicing.
