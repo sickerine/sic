@@ -1,0 +1,218 @@
+namespace sic.index
+
+// Never rewrite a large segment just for a small edit. Each group needs room
+// for its new rows, the parallel word and column writers and the finished file.
+priv fn Manifest.group(m: Manifest, memory: u64) -> Option<(u64, u64)> {
+    if m.settings.embedders != "{}" || m.settings.geojson() { return .None }
+    let limit = std.num.min(working_memory(memory), 4u64 << 30)
+    for start in 0..m.pieces.len() {
+        let size = 0u64
+        let largest = 0u64
+        let end = start
+        let stop = start
+        while end < m.pieces.len() && end - start < 32 {
+            let p = m.pieces[end]
+            let cost = p.bytes * 4 + p.docs.to_u64() * 128
+            if cost > limit - size { break }
+            size += cost
+            largest = std.num.max(largest, cost)
+            end += 1
+            if largest <= (size - largest) * 4 { stop = end }
+        }
+        if stop > start { return .Some((start, stop)) }
+    }
+    .None
+}
+
+/// Merges one group of neighbouring segments while the caller is idle.
+/// Returns false when there is no work or a pending task interrupted it.
+pub fn Store.merge(s: Store, memory: u64, pending: || -> bool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let result = Shared.with_mutex(s.writer) { mut unused =>
+        let _ = unused
+        try s.merge_one(memory, pending)
+    }
+    result?
+}
+
+priv fn Store.merge_one(s: Store, memory: u64, pending: || -> bool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let stops = s.stopped()
+    let group = Shared.with_mutex(s.pool) { mut p => p.info.group(memory) }
+    let .Some((start, end)) = group else { return false }
+    if pending() { return false }
+    let st = s.acquire()?
+    match try st.combine(s, start, end, pending) {
+        .Err(e) => { Generation.close(move st); fail e },
+        .Ok(done) => if !done || pending() || stops != s.stopped() {
+            Generation.close(move st)
+            return false
+        },
+    }
+    st.info.generation += 1
+    if s.save(move st)? is .Some(e) { fail e }
+    true
+}
+
+priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u64, pending: || -> bool)
+    -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let live = 0u64
+    let encoded = 0u64
+    let size = 0u64
+    let numbers: Vec<std.bytes.Bytes> = []
+    for i in start..end {
+        let p = st.info.pieces[i]
+        live += (p.docs - p.removed).to_u64()
+        size += p.bytes
+        encoded += st.segment(i).record_size()
+        numbers.push(std.bytes.Bytes.with_capacity(p.docs.to_u64() * 4))
+    }
+    let rows = Vec.with_capacity<Row>(live)
+    let records = Records { data: std.bytes.Bytes.with_capacity(encoded), lengths: Vec.with_capacity<u32>(live) }
+    let parts = Parts {}
+    let next = Vec.filled<u32>(end - start, 0)
+    let model = st.model()?
+    loop {
+        let best = END_DOC
+        let second = END_DOC
+        let which = 0u64
+        for i in 0..next.len() {
+            let s = st.segment(start + i)
+            while next[i] < s.docs && !s.alive(next[i]) {
+                numbers[i].push_u32_le(std.u32.MAX)
+                next[i] += 1
+            }
+            if next[i] < s.docs {
+                let doc = s.global(next[i]).to_u64()
+                if doc < best { second = best; best = doc; which = i }
+                else if doc < second { second = doc }
+            }
+        }
+        if best == END_DOC { break }
+        // Take the whole run before the next competing document number.
+        let s = st.segment(start + which)
+        while next[which] < s.docs {
+            let local = next[which]
+            if local % 1024 == 0 && pending() { return false }
+            let number = s.global(local)
+            if number.to_u64() >= second { break }
+            next[which] += 1
+            if !s.alive(local) { numbers[which].push_u32_le(std.u32.MAX); continue }
+            numbers[which].push_u32_le(rows.len().to_u32())
+            rows.push(Row { number, key: s.key(local), json: "" })
+            parts.words.row(s.counts(local))
+            if !s.trained && st.prepared is .Some(_) {
+                records.add(model, s.record(local, model)?)?
+            } else {
+                let (_, bytes) = s.stored(local, model)?
+                records.data.push_bytes(bytes)
+                records.lengths.push(bytes.len().to_u32())
+            }
+        }
+    }
+    parts.records.push(move records)
+    let docs = rows.len().to_u32()
+    parts.columns = st.combine_columns(start, numbers, docs)
+    if pending() { return false }
+    st.combine_words(start, numbers, mut parts.words)
+    if pending() { return false }
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let piece = Piece.encode(st.info.next, rows, st, mut parts, mut bytes)?
+    if pending() { return false }
+    st.install(store.dir, move piece, bytes)?
+    let i = end
+    while i > start {
+        i -= 1
+        let _ = try st.info.pieces.remove(i)
+        if (try st.files.remove(i)) is .Ok(file) { unmap(move file) }
+    }
+    true
+}
+
+priv fn Generation.combine_columns(st: Generation, start: u64, numbers: [std.bytes.Bytes], docs: u32)
+    -> Vec<EncodedColumn> needs { std.tasks.Tasks } {
+    let fields: Vec<u16> = []
+    for f in 0..st.info.names.len() {
+        for i in 0..numbers.len() {
+            if st.segment(start + i).column_bytes(f.to_u16()) is .Some(_) { fields.push(f.to_u16()); break }
+        }
+    }
+    std.tasks.par_map_dynamic(fields, 1, { field =>
+        let parts: Vec<Part> = []
+        for i in 0..numbers.len() {
+            if st.segment(start + i).column_bytes(field) is .Some(bytes) {
+                parts.push(Part { column: Column.open(bytes), numbers: numbers[i].view_of() })
+            }
+        }
+        let col = EncodedColumn { field }
+        merge_columns(parts, docs, mut col.bytes)
+        col
+    })
+}
+
+priv fn Generation.combine_words(st: Generation, start: u64, numbers: [std.bytes.Bytes], mut out: WordWriter)
+    needs { std.tasks.Tasks } {
+    let largest = start
+    for i in start + 1..start + numbers.len() {
+        if st.info.pieces[i].bytes > st.info.pieces[largest].bytes { largest = i }
+    }
+    let n = std.num.min(std.tasks.Tasks.width() * 2, 1 + st.info.pieces[largest].bytes / 131072)
+    let cuts: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
+    for i in 1..n {
+        let key = st.segment(largest).sample_word(i, n)
+        if std.bytes.cmp(key, cuts[cuts.len() - 1]) is .Greater { cuts.push(move key) }
+    }
+    let done = std.tasks.run_workers(cuts.len()) { i =>
+        let stop: [u8] = if i + 1 == cuts.len() { [] } else { cuts[i + 1].view_of() }
+        st.combine_range(start, numbers, cuts[i], stop)
+    }
+    for range in done { out.append(range) }
+}
+
+priv fn comes_first(v: [VocabularyReader], a: u64, b: u64) -> bool {
+    match std.bytes.cmp(v[a].word(), v[b].word()) {
+        .Less => true, .Equal => a < b, .Greater => false,
+    }
+}
+
+priv fn Generation.combine_range(st: Generation, start: u64, numbers: [std.bytes.Bytes], lower: [u8], upper: [u8])
+    -> WordWriter {
+    let v: Vec<VocabularyReader> = []
+    let heap: Vec<u64> = []
+    for i in 0..numbers.len() {
+        let reader = VocabularyReader.new()
+        let s = st.segment(start + i)
+        reader.seek(s, lower)
+        if reader.next(s) { heap.push(i) }
+        v.push(move reader)
+    }
+    let h = heap.len() / 2
+    while h > 0 { h -= 1; sift(mut heap, h) { a, b => comes_first(v, a, b) } }
+    let word = std.bytes.Bytes.new()
+    let uses: Vec<u64> = []
+    let out = WordWriter.new()
+    while !heap.is_empty() {
+        word.clear()
+        word.push_bytes(v[heap[0]].word())
+        if !upper.is_empty() && !(std.bytes.cmp(word, upper) is .Less) { break }
+        uses.clear()
+        let ordered = true
+        while !heap.is_empty() && std.bytes.eq(v[heap[0]].word(), word) {
+            let i = heap[0]
+            let s = st.segment(start + i)
+            v[i].visit(s) { local, pos =>
+                let row = load32(numbers[i], local.to_u64() * 4)
+                if !uses.is_empty() && uses[uses.len() - 1] >> 32 > row { ordered = false }
+                uses.push((row << 32) | pos.to_u64())
+            }
+            if !v[i].next(s) {
+                heap[0] = heap[heap.len() - 1]
+                heap.truncate(heap.len() - 1)
+            }
+            if !heap.is_empty() { sift(mut heap, 0) { a, b => comes_first(v, a, b) } }
+        }
+        if !ordered { uses.sort_by { a, b => (a >> 32).cmp(b >> 32) } }
+        out.add(word, uses)
+    }
+    out
+}
