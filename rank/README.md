@@ -80,3 +80,9 @@ For facet counts use `sic.rank.matching(reader, settings, q) { w, docs => ... }`
 the matching global document numbers in order, before pagination and the maxTotalHits cap.
 The matching set reflects threshold and distinct exclusions made by ranking. With those
 options the scorer reads the candidates again after ranking to recover this set.
+
+For highlighting and cropping, `terms(source, settings, q)` returns positive query
+terms and overlapping two- and three-word joins. Positions include the last word.
+A missing word inside a phrase marks a stop word. The formatter tries phrases
+first and then gives complete words priority over prefixes. Dropping terms while
+ranking does not remove them from the formatter's input.
