@@ -61,11 +61,6 @@ carries the preceding query's derivations forward for unchanged words and joins.
 the final word again when it becomes a completed word. Attribute precision disables reuse
 because the pairs examined while splitting words affect later proximity costs.
 
-With the task pool available, `parallel(reader, settings, query)` divides a broad, independent
-single term across workers. Each worker returns its best offset + limit candidates. Merge
-the results in window order so equal costs retain internal document order. The ordinary
-`search` and `plain` entry points need no task pool.
-
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
@@ -94,8 +89,6 @@ five bit planes add the edit counts for 64 documents at a time. Competing paths
 stay together because the next rule needs all their winners. Only buckets
 through the end of the page need positions, except for verifying splits. If a
 tie exceeds the bounded pool the regular bucket evaluator can read it again.
-For several windows `parallel` also distributes the dictionary walks for terms
-and their joins. The serial `search` uses the same bucket selection.
 
 `Settings.languages(query)` resolves the languages for query text and synonym
 replacements. An explicit list, including an empty one, wins. Otherwise each

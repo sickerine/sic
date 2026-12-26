@@ -67,7 +67,7 @@ def sweep(args):
                 offset += 1
             worst = max(medians)
             print(f"{binary} {kind}  median {statistics.median(medians):.3f} ms  "
-                  f"max {worst:.3f} ms  {group[medians.index(worst)]!r}", flush=True)
+                  f"p95 {sorted(medians)[len(medians) * 95 // 100]:.3f} ms  max {worst:.3f} ms  {group[medians.index(worst)]!r}", flush=True)
         previous = answers
 
 
