@@ -87,8 +87,13 @@ per spelling class. In each 65,536-document window, a union per term and an
 intersection per path give the word buckets. On paths with no competing joins
 five bit planes add the edit counts for 64 documents at a time. Competing paths
 stay together because the next rule needs all their winners. Only buckets
-through the end of the page need positions, except for verifying splits. If a
-tie exceeds the bounded pool the regular bucket evaluator can read it again.
+through the end of the page need positions, except for verifying splits.
+For a broad union the reader scans the lists once and decodes positions
+only where the selection bitmap has a bit set. If the tie is too large
+for the pool, a full page with zero edits has a single surviving path.
+The scorer can keep just its best hits from each window while preserving
+the typo maximum from all paths that won on words. Other ties go back to
+the regular bucket evaluator.
 
 `Settings.languages(query)` resolves the languages for query text and synonym
 replacements. An explicit list, including an empty one, wins. Otherwise each
