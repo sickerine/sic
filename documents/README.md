@@ -19,7 +19,10 @@ let table = std.bytes.Bytes.new()
 sic.documents.write_lengths(lengths, mut table)
 ```
 
-- `learn(sample: [str]) -> std.bytes.Bytes` takes JSON objects.
+- `learn(sample: [str]) -> std.bytes.Bytes` takes a complete collection of JSON objects.
+- `learn_for(sample: [str], expected_rows: u64) -> std.bytes.Bytes` uses the
+  estimated collection size to decide which dictionaries and lookups earn
+  space. An underestimate affects compression only.
 - `Model.open(bytes: [u8]) -> Model` checks the model and borrows it. For a
   mapping use `Prepared.read(bytes: [u8]) -> Prepared` once, then
   `prepared.model(bytes: [u8]) -> Model` with the same immutable bytes on each read.
