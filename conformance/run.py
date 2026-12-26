@@ -74,18 +74,22 @@ def build():
     subprocess.run([sys.executable, str(OFFICIAL / "prepare.py"), str(CHECKOUT)], check=True)
     print("building the tests", file=sys.stderr)
     (WORK / "bin").mkdir(exist_ok=True)
+    wanted = {(package, target) for package, target, _ in PROGRAMS}
     for package in dict.fromkeys(package for package, _, _ in PROGRAMS):
         # Apart, because together they'd get each other's features of shared libraries.
         command = ["cargo", "test", "--locked", "-p", package, "--no-run", "--message-format=json"]
         environment = {**os.environ, "CARGO_TARGET_DIR": str(WORK / "target")}
         environment.setdefault("CARGO_BUILD_JOBS", "6")
+        environment |= {"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_INCREMENTAL": "0"}
         done = subprocess.run(command, cwd=CHECKOUT, env=environment, stdout=subprocess.PIPE, text=True)
         messages = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
         if done.returncode:
             sys.exit("".join(m["message"]["rendered"] or "" for m in messages if m["reason"] == "compiler-message"))
         for message in messages:
-            if message.get("executable") and message["profile"]["test"]:
+            if message.get("executable") and (package, message["target"]["name"]) in wanted:
                 shutil.copy2(message["executable"], WORK / "bin" / f"{package}-{message['target']['name']}")
+    # Many gigabytes, and of no use until the patch changes.
+    shutil.rmtree(WORK / "target")
 
 
 def left_out():
