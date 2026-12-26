@@ -1,5 +1,8 @@
 """Compare a mapped list index with exact cosine on float32 unit vectors."""
 import argparse
+import os
+import sys
+import tempfile
 from pathlib import Path
 import subprocess
 import numpy as np
@@ -85,11 +88,37 @@ def build(binary, folder, d, groups, leaves, bits):
           'seconds',ns/1e9,'training',train/1e9,'bytes/row',(table+size)/n,flush=True)
 
 
+def evicted(command, folder, rounds, mask):
+    # POSIX_FADV_DONTNEED acts on the list file alone. Leave the shared
+    # machine's other data alone. Starting a new reader also releases the
+    # previous query's mapping. The fixture times only the search itself.
+    with tempfile.TemporaryDirectory(dir=folder) as tmp, open(folder/'lists','rb') as index:
+        target = Path(tmp)
+        for name in ['centers','lists'] + ([] if mask=='all' else [mask]):
+            (target/name).symlink_to((folder/name).resolve())
+        os.fsync(index.fileno())
+        d = int.from_bytes(index.read(8)[4:], 'little')
+        rows = vectors(folder/'queries', d)
+        out = []
+        for r in range(rounds):
+            for i,row in enumerate(rows):
+                row.tofile(target/'queries')
+                os.posix_fadvise(index.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                line = subprocess.check_output([*command[:2],target,*command[3:6],'1'],text=True)
+                out.append(f'{r} {i} '+line.split(maxsplit=2)[2])
+        return ''.join(out)
+
+
 def query(binary, folder, probes, mask='all', k=10, rounds=5, cold=False, filtered=False):
     command = [binary,'cold' if cold else 'query',folder,str(probes),str(k),mask,str(rounds)]
     if filtered:
         command.append('filtered')
-    result = subprocess.check_output(command,text=True)
+    if cold and sys.platform == 'linux':
+        if filtered:
+            raise ValueError('Building a filter lookup reads the whole file before search')
+        result = evicted(command, folder, rounds, mask)
+    else:
+        result = subprocess.check_output(command,text=True)
     ids, scores, stats = [], [], []
     for line in result.splitlines():
         r,i,ns,pages,size,*hits = line.split()

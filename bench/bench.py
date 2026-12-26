@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measures a server that speaks Meilisearch's API: load time, memory, disk and search times.
 
-    bench.py SERVER SET DATA [--keep DIR] [--files N] [--searches N] [--out FILE]
+    bench.py SERVER SET DATA [--keep DIR] [--files N] [--searches N] [--seed N] [--out FILE]
 
 SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the folder with its files.
 The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
@@ -112,9 +112,9 @@ def titles(files, field):
     return found
 
 
-def questions(plan, files, count):
-    """Kinds of searches, each with as many questions as asked for."""
-    chance = random.Random(1)
+def questions(plan, files, count, seed=1):
+    """Kinds of searches, each with as many questions as asked for. Another seed gives other questions."""
+    chance = random.Random(seed)
     texts = [re.findall(r"\w+", t) for t in titles(files, plan["text"])]
     texts = [t for t in texts if len(t) > 2]
 
@@ -155,6 +155,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("server"), p.add_argument("set", choices=SETS), p.add_argument("data")
     p.add_argument("--keep"), p.add_argument("--searches", type=int, default=200), p.add_argument("--out")
+    p.add_argument("--seed", type=int, default=1)
     p.add_argument("--files", type=int, help="load only the first of the files")
     a = p.parse_args()
     plan = SETS[a.set]
@@ -180,7 +181,7 @@ def main():
     result["documents"] = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
     result["disk_bytes"] = disk(folder)
     result["searches"] = {}
-    for kind, bodies in questions(plan, files, a.searches).items():
+    for kind, bodies in questions(plan, files, a.searches, a.seed).items():
         took = []
         try:
             for body in bodies:

@@ -7,10 +7,31 @@ import numpy as np
 from scale import build, normalize, sweep, truth, vectors
 
 
+class Source:
+    """Release each input mapping after the block or strided sample is copied."""
+    def __init__(self,file,n):
+        self.file = file
+        self.n = n
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self,key):
+        rows, columns = key if isinstance(key,tuple) else (key,slice(None))
+        if isinstance(rows,slice):
+            first,end,_ = rows.indices(self.n)
+            take = slice(None)
+        else:
+            first,end = int(rows[0]),int(rows[-1])+1
+            take = rows-first
+        chunk = np.memmap(self.file,dtype='<f2',mode='r',offset=first*1024,shape=(end-first,512))
+        return np.array(chunk[take,columns],copy=True)
+
+
 def main(args):
     src,folder,d,n = args.input,args.output,args.dims,args.rows
     folder.mkdir(exist_ok=True)
-    data = np.memmap(src/'data.f16',dtype='<f2',mode='r',shape=(n,512))
+    data = Source(src/'data.f16',n)
     normalize(vectors(src/'queries',512)[:,:d]).tofile(folder/'queries')
     truth(folder,d,data)
     sample = min(n,24*args.groups*args.leaves)
@@ -19,7 +40,7 @@ def main(args):
     with open(folder/'data','wb') as out:
         for i in range(0,sample,4096):
             normalize(data[ids[i:i+4096],:d].astype('f4')).tofile(out)
-    bits = 512//d
+    bits = 1 if d==512 else 2
     build(args.binary,folder,d,args.groups,args.leaves,bits)
     (folder/'lists').unlink()
     runs = []
@@ -48,7 +69,7 @@ if __name__=='__main__':
     p.add_argument('output',type=Path)
     p.add_argument('--rows',type=int,default=10000000)
     p.add_argument('--chunk',type=int,default=500000)
-    p.add_argument('--dims',type=int,choices=[256,512],default=256)
+    p.add_argument('--dims',type=int,choices=[256,384,512],default=256)
     p.add_argument('--groups',type=int,default=64)
     p.add_argument('--leaves',type=int,default=64)
     p.add_argument('--probes',nargs='+',type=int,default=[1,4,16,64,256])
