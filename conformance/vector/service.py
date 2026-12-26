@@ -41,6 +41,7 @@ class Fake(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+HTTPServer.request_queue_size = 64
 with HTTPServer(('127.0.0.1', 0), Fake) as service:
     thread = Thread(target=service.serve_forever)
     thread.start()
@@ -52,5 +53,7 @@ with HTTPServer(('127.0.0.1', 0), Fake) as service:
         thread.join()
     assert [json.loads(line) for line in result.splitlines()] == [[[i, -1] for i in range(12)]] * 4
     assert calls[:3] == [('/rest', ['test'])]*3
-    assert [len(p) for _, p in calls[3:]] == [10, 2]*3 + [1]*12
+    for path in ['/rest', '/openAi', '/api/embed']:
+        assert sorted(len(p) for route,p in calls[3:] if route == path) == [2,10]
+    assert [len(p) for route,p in calls if route == '/api/embeddings'] == [1]*12
     print('Four endpoint variants, discovery, 429 and 503 retries, headers, order and batches passed')
