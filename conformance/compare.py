@@ -210,7 +210,7 @@ class Pair:
     """Meilisearch and the other program, side by side."""
 
     def __init__(self, real, other, folder, tolerance, order):
-        self.tolerance, self.order, self.panics = tolerance, order, 0
+        self.tolerance, self.order, self.panics, self.made = tolerance, order, 0, []
         self.pool = ThreadPoolExecutor(2)
         self.sides = list(self.pool.map(lambda side: Side(*side), [(real, f"{folder}/real"), (other, f"{folder}/other")]))
 
@@ -218,6 +218,7 @@ class Pair:
         return list(self.pool.map(act, self.sides))
 
     def fresh(self):
+        self.made = []
         self.both(Side.start)
 
     def stop(self):
@@ -241,13 +242,16 @@ class Pair:
                     raise Ended(step, side, differences(real, other), real, other)
         return real, other, found
 
-    def empty(self):
-        for name in "ab":
+    def empty(self, steps):
+        """Deletes what the last case made, and notes what this one will."""
+        for name in self.made:
             self.both(lambda side: side.ask({"method": "DELETE", "path": f"/indexes/{name}"}))
+        text = json.dumps(steps)
+        self.made = [name for name in "ab" if f"/indexes/{name}/" in text or f'"{name}"' in text]
 
     def run(self, steps):
         """Yields the place and differences of each step that has any."""
-        self.empty()
+        self.empty(steps)
         for place, step in enumerate(steps):
             try:
                 real, other, found = self.ask(step)
@@ -403,6 +407,8 @@ def is_question(step):
 
 
 def candidates(steps):
+    for at in range(len(steps) - 1):
+        yield steps[:at] + steps[at + 1 :]
     last = steps[-1]
     for name in ("body", "query"):
         if isinstance(last.get(name), dict):
@@ -470,8 +476,8 @@ class Search:
                 self.panics += pair.panics
 
     def one(self, pair, case):
-        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole)
         skip = set(filter(None, self.options.skip.split(",")))
+        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip)
         if skip:
             paths = {cases.kebab(name) for name in skip}
             steps = [
@@ -540,7 +546,7 @@ def main():
     parser.add_argument("--cases", type=int, help="how many cases, instead of a time")
     parser.add_argument("--documents", type=Path, help="take documents from this file")
     parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
-    parser.add_argument("--skip", default="", help="settings and parameters to leave out, such as embedders,hybrid")
+    parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
     parser.add_argument("--shrink", type=float, default=30, help="seconds for making a case small")
