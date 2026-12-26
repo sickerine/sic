@@ -47,7 +47,7 @@ def main():
             server.write("POST", "/documents", [dict(r, id=i) for i, r in
                          enumerate(records[start:start + 50000], start)])
         settings = dict(fields=[0, 1], rules=server.call("GET", server.index + "/settings")["rankingRules"])
-        job = dict(settings=settings, records=records, queries=queries)
+        job = dict(settings=settings, queries=queries, documents=[json.dumps(dict(id=i, **d)) for i, d in enumerate(records)])
         expected = []
         samples = {}
         for q in QUERIES:
