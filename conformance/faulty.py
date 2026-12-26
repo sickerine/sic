@@ -10,11 +10,11 @@ binary is asked for.
 import http.client
 import json
 import os
-import socket
-import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from engine import free_port, spawn
 
 
 def change_hits(answer, change):
@@ -56,13 +56,9 @@ def main():
     options = sys.argv[1:]
     at = options.index("--http-addr") + 1
     host, port = options[at].split(":")
-    with socket.socket() as free:
-        free.bind(("127.0.0.1", 0))
-        inner = free.getsockname()[1]
+    inner = free_port()
     options[at] = f"127.0.0.1:{inner}"
-    # The engine ends when our end of the pipe closes, however we end.
-    watched = 'exec 3<&0; (exec >/dev/null 2>&1; read x <&3; kill -9 $$) & exec "$@" 3<&- </dev/null'
-    child = subprocess.Popen(["/bin/sh", "-c", watched, "sh", engine, *options], stdin=subprocess.PIPE)
+    child = spawn([engine, *options])
     threading.Thread(target=lambda: os._exit(child.wait() or 1), daemon=True).start()
 
     class Proxy(BaseHTTPRequestHandler):
@@ -74,7 +70,8 @@ def main():
             try:
                 connection.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
                 for name, value in self.headers.items():
-                    connection.putheader(name, value)
+                    if name.lower() != "accept-encoding":
+                        connection.putheader(name, value)
                 connection.endheaders(body)
                 response = connection.getresponse()
                 answer = response.read()
