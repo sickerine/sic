@@ -19,23 +19,38 @@ QUERIES = ["sun flower ", "sunflower ", "flower sun", '"sun flower"', "sun fl",
            'blue "red blue"', "apple green sunny flower ", "su", "xyz", "x sun"]
 
 
+# Numbers and texts, some of them the same but for how they're spelled, and nothing.
+MIXED = [1, 1.0, 2.5, -3, 1e300, "1", "a", "A", " a", "Été", "ete", "b", True, "true", False, None, [], {}, ["b", 2], [[7, "c"]]]
+SORTS = ["price", "mixed", "in.tags", "group", "missing", "_geoPoint(48.8, 2.35)", "_geoPoint(-12.5,-90)"]
+
+
 def corpus(rng, size):
     def words():
         return " ".join(rng.choices(WORDS, k=rng.randrange(7)))
     pairs = [("sunflower", "sun flower"), ("sunflower", ""), ("flower sun", "apple pie"),
              ("sun", "flower"), ("sun flower", "sun"), ("sun", "sun"), ("sun", "sun"),
              ("red blue green", "the hot apple"), ("applepie", "blue red")]
-    return [dict(id=i, title=a, body=b, group=str(rng.randrange(7)), price=rng.randrange(5))
+    docs = [dict(id=i, title=a, body=b, group=str(rng.randrange(7)), price=rng.randrange(5))
             for i, (a, b) in enumerate(pairs + [(words(), words()) for _ in range(size)])]
+    for doc in docs:
+        if rng.randrange(4):
+            doc["mixed"] = rng.choice(MIXED)
+        if rng.randrange(3):
+            doc["in"] = dict(tags=[rng.choice(MIXED) for _ in range(rng.randrange(4))])
+        if rng.randrange(3):
+            doc["_geo"] = dict(lat=rng.choice([0, 48.8, -90, 12.5]), lng=rng.choice([0, 2.35, 2.350003, -180, 180, 90]))
+    return docs
 
 
-def questions(rng, n, rules, varied):
+def questions(rng, n, rules, varied, columns=False):
     queries = []
     for i in range(n):
         q = rng.choice(QUERIES) if i % 3 else " ".join(rng.choices(WORDS, k=rng.randrange(1, 5)))
         params = dict(q=q, strategy=rng.choice(["last", "frequency", "all"]))
         if "sort" in rules and rng.randrange(4) == 0:
             params["sort"] = [rng.choice(["price:asc", "price:desc"])]
+        if columns and "sort" in rules:
+            params["sort"] = [s + rng.choice([":asc", ":desc"]) for s in rng.choices(SORTS, k=rng.randrange(4))]
         if varied:
             if rng.randrange(5) == 0:
                 params["fields"] = [rng.randrange(2)]
@@ -43,6 +58,8 @@ def questions(rng, n, rules, varied):
                 params["threshold"] = rng.choice([.3, .6, .9, 1.0])
             if rng.randrange(5) == 0:
                 params["distinct"] = "group"
+            if columns and rng.randrange(2):
+                params["distinct"] = rng.choice(["group", "mixed", "in.tags", "price", "missing"])
             if rng.randrange(4) == 0:
                 params.update(page=rng.randrange(4), per_page=rng.randrange(1, 6))
             elif rng.randrange(4) == 0:
@@ -56,6 +73,9 @@ def config(mode, rules):
     remote = dict(rankingRules=rules, sortableAttributes=["price"], filterableAttributes=["group"])
     if mode == "geo":
         remote.update(sortableAttributes=["_geo", "price"])
+    if mode == "columns":
+        remote.update(sortableAttributes=["_geo", "price", "mixed", "in", "group", "missing"],
+                      filterableAttributes=["group", "mixed", "in.tags", "price", "missing"])
     if mode == "filter":
         remote.update(filterableAttributes=["price", "group", "id"])
     if mode == "cutoff":
@@ -149,16 +169,18 @@ def run(args):
                     server.write("POST", "/documents", records)
                     for i, rules in enumerate(orders):
                         settings, patch = config(mode, rules)
+                        if not i:
+                            shared = patch
                         server.write("PATCH", "/settings", patch if not i else {"rankingRules": rules})
-                        queries = questions(rng, args.queries, rules, not args.simple)
+                        queries = questions(rng, args.queries, rules, not args.simple, mode == "columns")
                         if mode == "unicode":
                             for q in queries:
                                 q["q"] = rng.choice(["Café ", "cafe", "résumé", "ÉCOLE", "été", "éT", "Афины", "море", "Αθήνα", "العمل", "red, café", "sun -café", "café. école", "CafÉ -море", "red école", "résumè", "ÉCOLÈ "])
                         if mode == "geo" and "sort" in rules:
                             for q in queries:
                                 q["sort"] = [rng.choice(["_geoPoint(0, 0):asc", "_geoPoint(0, 0):desc"]), "price:asc"]
-                        data = dict(settings=settings, queries=queries,
-                                    records=[{("point" if k == "_geo" else k): v for k, v in d.items() if k != "id"} for d in records])
+                        data = dict(settings=settings, queries=queries, documents=[json.dumps(d) for d in records],
+                                    sortable=shared["sortableAttributes"], filterable=shared["filterableAttributes"])
                         if mode == "filter":
                             data["minimum"] = 2
                             if "sort" in rules:
@@ -198,5 +220,5 @@ if __name__ == "__main__":
     parser.add_argument("--orders", type=int, default=0, help="5760 tests every ordering of both lists")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--simple", action="store_true")
-    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact,geo,unicode,cutoff,filter")
+    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact,geo,unicode,cutoff,filter,columns")
     sys.exit(run(parser.parse_args()))
