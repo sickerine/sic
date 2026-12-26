@@ -19,6 +19,12 @@ materialized tasks and trusted dump input. `Part.retrieve` returns
 only embeddings and regenerate. Exclude the internal flags from raw document
 exports as well.
 
+The segment writer puts the document number, fragment slot, flags and
+presence byte of every exact row together before the norms and vectors.
+An existence filter can read just this eight-byte column. Streaming
+`Format.append` still emits complete rows for bounded flushes. `Part.open`
+accepts both layouts and `copy_document` emits complete rows from either.
+
 - `Format { dimensions: 384, binary: false }.begin(mut buffer)?` writes the
   header. Call `format.append(Entry { doc, fragment, regenerate }, values, mut buffer)?`
   in increasing global document order. Number the vectors of a document from
