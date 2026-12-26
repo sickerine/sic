@@ -76,6 +76,11 @@ each chunk of JSON strings. Read the same rows in the same order again with
 have exactly n rows. The caller is responsible for replaying the same data.
 Discard the trainer on error.
 
+When reading back records from a model, pass the decoded bytes directly to
+`trainer.add_clean(bytes)?` and `trainer.replay_clean(bytes)?`, one object
+per call. Both expect validated objects with duplicate keys resolved. Reuse
+the decode buffer between calls.
+
 When the sample already fits in memory, `learn_for` handles both passes. It
 checks all input rows and trains on a prefix. Its target is 5% of the expected
 collection, clamped to 20,000–200,000 rows or the available sample if smaller.
