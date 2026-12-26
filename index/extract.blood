@@ -1,0 +1,155 @@
+namespace sic.index
+
+/// Whether a field name equals a configured field or names one of its descendants.
+pub fn matches_field(name: str, field: str) -> bool {
+    std.text.starts_with(name, field) && (name.len() == field.len() || name.byte(field.len()) == '.')
+}
+
+/// Whether a name matches an attribute pattern, with a wildcard at either end or both.
+pub fn matches_pattern(name: str, pattern: str) -> bool {
+    if pattern == "*" { return true }
+    if (try std.text.strip_prefix(pattern, "*")) is .Ok(rest) {
+        if (try std.text.strip_suffix(rest, "*")) is .Ok(inner) { return std.text.contains(name, inner) }
+        return std.text.ends_with(name, rest)
+    }
+    if (try std.text.strip_suffix(pattern, "*")) is .Ok(prefix) { return std.text.starts_with(name, prefix) }
+    name == pattern
+}
+
+fn matches_any(name: str, fields: [str]) -> bool {
+    for f in fields { if matches_field(name, f) { return true } }
+    false
+}
+
+fn matches_rule(name: str, patterns: [str]) -> bool {
+    for p in patterns { if matches_pattern(name, p) { return true } }
+    false
+}
+
+fn Settings.column(s: Settings, name: str) -> bool {
+    matches_any(name, s.filterable) || matches_any(name, s.sortable) || matches_rule(name, s.patterns) ||
+        (s.distinct is .Some(f) && matches_field(name, f))
+}
+
+struct Extract {
+    columns: Vec<ColumnWriter>
+    numbers: Vec<u16>
+    by_field: Vec<Option<u64>>
+    last: Vec<u32>
+}
+
+fn Extract.new() -> Extract { Extract { columns: [], numbers: [], by_field: [], last: [] } }
+
+// A dotted name and a nested path can visit the same field several times in a document.
+// Open the column's row only once, however deeply arrays are nested.
+fn Extract.begin(mut x: Extract, m: Manifest, field: u16, local: u32) -> Option<u64> {
+    let i = field.to_u64()
+    while x.by_field.len() <= i {
+        let n = x.by_field.len()
+        if m.settings.column(m.names[n]) {
+            x.by_field.push(.Some(x.columns.len()))
+            x.numbers.push(n.to_u16())
+            x.last.push(std.u32.MAX)
+            x.columns.push(ColumnWriter.new())
+        } else {
+            x.by_field.push(.None)
+        }
+    }
+    let .Some(c) = x.by_field[i] else { return .None }
+    if x.last[c] != local {
+        x.columns[c].begin(local)
+        x.last[c] = local
+    }
+    .Some(c)
+}
+
+priv fn add_value(mut c: ColumnWriter, value: std.json.DocNode, direct: bool) {
+    if value.is_null() {
+        if direct { c.null() }
+    } else if value.as_bool() is .Some(b) {
+        c.text(if b { "true" } else { "false" })
+    } else if value.as_f64() is .Some(n) {
+        c.number(n)
+    } else if value.as_str() is .Some(s) {
+        if s.is_empty() {
+            if direct { c.empty() }
+        } else { c.text(s) }
+    } else if direct && value.len() == 0 {
+        c.empty()
+    }
+}
+
+priv fn Extract.visit(mut x: Extract, mut fields: Fields, mut m: Manifest, local: u32, name: str,
+    field: u16, value: std.json.DocNode, direct: bool) fails { Error } {
+    if x.begin(m, field, local) is .Some(c) { add_value(mut x.columns[c], value, direct) }
+    if value.is_array() {
+        let items = value.elems()
+        while items.next(value) is .Some(item) { x.visit(mut fields, mut m, local, name, field, item, false)? }
+    } else if value.is_object() {
+        let it = value.fields()
+        while it.next(value) is .Some(f) {
+            let child = if name.is_empty() { f.key_str() } else { "$name.${f.key_str()}" }
+            let nested = fields.id(mut m, child)?
+            x.visit(mut fields, mut m, local, child, nested, f.value, true)?
+        }
+    }
+}
+
+fn Extract.row(mut x: Extract, mut fields: Fields, mut m: Manifest, local: u32, key: str,
+    root: std.json.DocNode) fails { Error } {
+    fields.count(mut m, root, true)?
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let name = f.key_str()
+        if name == "_geo" {
+            if m.settings.column(name) && !f.value.is_null() {
+                let (lat, lng) = coordinates(key, f.value)?
+                let a = fields.id(mut m, "_geo.lat")?
+                let b = fields.id(mut m, "_geo.lng")?
+                if x.begin(m, a, local) is .Some(c) { x.columns[c].number(lat) }
+                if x.begin(m, b, local) is .Some(c) { x.columns[c].number(lng) }
+            }
+            continue
+        }
+        if name == "_vectors" || name == "_geojson" { continue }
+        let field = fields.id(mut m, name)?
+        x.visit(mut fields, mut m, local, name, field, f.value, true)?
+    }
+}
+
+// Columns in field number order, followed by (field: u16, start: u64) pairs, the end and count.
+// File offsets are relative to the start of the section.
+fn Extract.finish(mut x: Extract, docs: u32, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    let offsets = std.bytes.Bytes.new()
+    for c in 0..x.columns.len() {
+        if x.last[c] == std.u32.MAX { continue }
+        offsets.push_u16_le(x.numbers[c])
+        offsets.push_u64_le(out.len() - start)
+        let bytes = std.bytes.Bytes.new()
+        x.columns[c].finish(docs, mut bytes)
+        out.push_bytes(bytes)
+    }
+    let n = offsets.len() / 10
+    offsets.push_u64_le(out.len() - start)
+    offsets.push_u32_le(n.to_u32())
+    out.push_bytes(offsets)
+}
+
+fn find_column(bytes: [u8], field: u16) -> Option<[u8]> {
+    let n = load32(bytes, bytes.len() - 4)
+    let at = bytes.len() - 12 - n * 10
+    let (lo, hi) = (0u64, n)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let entry = at + mid * 10
+        let id = std.bytes.load_u16_le(bytes, entry)
+        if id == field {
+            let start = std.bytes.load_u64_le(bytes, entry + 2)
+            let end = std.bytes.load_u64_le(bytes, entry + if mid + 1 == n { 10 } else { 12 })
+            return .Some(bytes[start..end])
+        }
+        if id < field { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
