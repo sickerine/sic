@@ -22,7 +22,7 @@ python3 -B conformance/vector/corpus.py "$crowd" "$model" "$works"/*.ndjson "$mo
 python3 -B conformance/vector/distractors.py "$crowd/bm25.npz" scifact "$crowd/titles.jsonl"
 python3 -B conformance/vector/judged.py "$binary" "$saved" "$out" scifact --extra "$crowd" --words "$crowd/bm25.npz" --probes 16 64 256 1024
 python3 -B conformance/vector/distractors.py "$crowd/api.npz" scifact "$crowd/titles.jsonl" --meili "$meili"
-python3 -B conformance/vector/semantic.py "$binary" scifact "$crowd/api.npz" "$out"
+python3 -B conformance/vector/semantic.py "$binary" scifact "$crowd/api.npz" "$out" --ratios .4 .45 .5 .55 .6 .7 .8
 ```
 
 Use separate output directories for each corpus. For the bare-title
@@ -90,3 +90,34 @@ lists, separately from measuring an end-to-end HTTP hybrid request.
 On SciFact alone the keyword ranking reached 37.671 nDCG@10. At ratio .5,
 the exact merge reached 62.523 and the full corrected scan reached 62.183
 (−.340 ± 1.152). At ratio .6, the results were 61.534 and 60.866.
+
+With one million additional titles and abstracts, use the same 300
+SciFact questions and the same 1,005,183 rows for both sources on the
+Linux PC. The keyword reference indexed the first 565,248 records in
+batches of 8,192 and the remainder in batches of up to 49,152. The
+current driver uses the larger size throughout. It checks the final
+document count before collecting scores.
+
+Meilisearch keywords alone reached 24.968 nDCG@10 and 44.422 recall@100.
+Exact Lattice 256 alone reached 43.232 and 75.511. The table reports
+merged nDCG@10. The last column counts questions with the same ordered
+top ten as exact vector search alone when merging with exact vectors.
+
+| semanticRatio | Exact | 16 lists | 64 lists | 256 lists | 1024 lists | Same top ten |
+|---:|---:|---:|---:|---:|---:|---:|
+| .40 | 39.156 | 37.955 | 38.559 | 38.751 | 38.737 | 149 |
+| .45 | 41.200 | 39.710 | 40.441 | 40.631 | 40.616 | 189 |
+| .50 | 43.360 | 41.795 | 42.936 | 43.126 | 43.111 | 228 |
+| .55 | 43.598 | 41.309 | 43.110 | 43.299 | 43.285 | 278 |
+| .60, .70, .80 | 43.232 | 40.910 | 42.823 | 43.013 | 42.998 | 300 |
+
+At .50, adding keywords to exact vectors changed nDCG by +.129 ± 1.716.
+Relative to the exact merge, using 64 lists changed it by −.424 ± 1.157,
+and scanning every code by −.249 ± 1.045. Recall@100 was 75.456 for
+exact, 72.900 at 64 lists and 74.567 for all codes. At .55 the exact
+gain over dense alone was +.366 ± .832. At .60, .70 and .80 the exact
+merge reproduced the entire ordered top 100 for every query. The scores
+give little evidence of a gain from this merge on this corpus. The BM25
+experiment used a different keyword ranking, candidate depth and
+normalization, so the difference from its 56.750 cannot be attributed
+to any one of those choices.
