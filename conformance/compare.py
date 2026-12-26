@@ -46,7 +46,10 @@ SLOW = 60
 def hide(value, names):
     """Replaces the values of some names by their type."""
     if isinstance(value, dict):
-        return {k: f"<{type(v).__name__}>" if k in names else v for k, v in value.items()}
+        value = {k: f"<{type(v).__name__}>" if k in names else v for k, v in value.items()}
+        # Meilisearch has none when the clock was set back meanwhile.
+        if "duration" in names and "duration" in value:
+            value["duration"] = "<time>"
     return value
 
 
