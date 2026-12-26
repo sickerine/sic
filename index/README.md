@@ -80,6 +80,8 @@ s.positions(word: str, doc: u32) -> Vec<Position>
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
+p.visit(s: Snapshot, w: Window, emit: (u32, u16, u16) -> ())
+p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 ```
 
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
@@ -94,7 +96,9 @@ stays on the current one if already there or beyond. `positions` replaces the ou
 occurrences, ordered by field then position, once each. `window` reads all remaining matches in
 the window, parking at the next match. `hits.docs: Vec<u32>` is in ascending order and
 `hits.positions(i: u64) -> [Position]` is for `hits.docs[i]`. Use `seek` to skip without decoding
-positions, `window` to get a whole union with positions at once.
+positions, `window` to get a whole union with positions at once. For a stream of
+(document, field, position) use `visit`. For distinct input words, `tagged` streams
+(document, input word index, field, position) in document order. Both advance as for `window`.
 
 ## Columns
 
