@@ -1,0 +1,233 @@
+namespace sic.index
+
+// Group occurrences by word in two linear passes. Within each group the rows stay
+// sorted. Only the vocabulary needs a comparison sort.
+
+priv struct Term {
+    key: sic.text.Key
+    start: u32
+    end: u32 = 0
+}
+
+@derive(Copy)
+priv struct Occurrence { term: u32, row: u32, place: u32 }
+
+priv struct FieldWords {
+    enabled: bool
+    languages: sic.text.Languages
+    row: u32 = std.u32.MAX
+    place: u32 = 0
+    count: u32 = 0
+}
+
+struct Inverted {
+    splitter: sic.text.Splitter
+    words: sic.text.Words
+    fields: Vec<FieldWords> = []
+    seen: Vec<u16> = []
+    counts: std.bytes.Bytes = std.bytes.Bytes.new()
+    offsets: Vec<u32> = [0]
+    slots: Vec<u32> = Vec.filled<u32>(64, 0)
+    terms: Vec<Term> = []
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    uses: Vec<Occurrence> = []
+}
+
+fn Inverted.new(s: Settings) -> Inverted {
+    Inverted {
+        splitter: sic.text.Splitter.new(sic.text.Settings {
+            stop_words: s.stop_words.clone(), separators: s.separators.clone(),
+            non_separators: s.non_separators.clone(), dictionary: s.dictionary.clone()
+        })
+        words: sic.text.Words.new()
+    }
+}
+
+priv fn Inverted.grow(mut inv: Inverted) {
+    let n = inv.slots.len() * 2
+    inv.slots = Vec.filled<u32>(n, 0)
+    for i in 0..inv.terms.len() {
+        let p = inv.terms[i].key.spread() & (n - 1)
+        while inv.slots[p] != 0 { p = (p + 1) & (n - 1) }
+        inv.slots[p] = (i + 1).to_u32()
+    }
+}
+
+priv fn Inverted.spelling(inv: Inverted, i: u64) -> [u8] {
+    let start = inv.terms[i].start.to_u64()
+    inv.bytes.view_of()[start..start + inv.terms[i].key.len]
+}
+
+priv fn Inverted.term(mut inv: Inverted) -> u32 {
+    let key = inv.words.key
+    let mask = inv.slots.len() - 1
+    let slot = key.spread() & mask
+    while inv.slots[slot] != 0 {
+        let i = inv.slots[slot] - 1
+        if inv.terms[i.to_u64()].key == key && (key.len <= 16 || std.bytes.eq(inv.spelling(i.to_u64()), inv.words.long())) {
+            return i
+        }
+        slot = (slot + 1) & mask
+    }
+    let i = inv.terms.len().to_u32()
+    inv.terms.push(Term { key, start: inv.bytes.len().to_u32() })
+    key.push_to(inv.words.long(), mut inv.bytes)
+    inv.slots[slot] = i + 1
+    if inv.terms.len() * 3 > mask * 2 { inv.grow() }
+    i
+}
+
+fn Inverted.value(mut inv: Inverted, m: Manifest, row: u32, field: u16, v: std.json.DocNode) {
+    let f = field.to_u64()
+    while inv.fields.len() <= f {
+        let enabled = m.settings.searchable.contains("*") || matches_any(m.names[inv.fields.len()], m.settings.searchable)
+        let languages = sic.text.Languages.none()
+        for rule in m.settings.localized {
+            if matches_rule(m.names[inv.fields.len()], rule.patterns) {
+                languages = sic.text.Languages.of(rule.locales) ?? sic.text.Languages.none()
+                break
+            }
+        }
+        inv.fields.push(FieldWords { enabled, languages })
+    }
+    if !inv.fields[f].enabled { return }
+    if inv.fields[f].row != row {
+        inv.fields[f].row = row
+        inv.fields[f].place = 0
+        inv.fields[f].count = 0
+        inv.seen.push(field)
+    }
+    if inv.fields[f].place >= sic.text.MAX_POSITIONS { return }
+    inv.words.start(inv.fields[f].place)
+    if !v.is_null() && !v.is_object() && !v.is_array() {
+        let languages = if v.as_str_bytes() is .Some(_) { inv.fields[f].languages } else { sic.text.Languages.none() }
+        let text: [u8] = v.as_str_bytes() ?? v.raw_bytes()
+        let at: u64 = 0
+        while inv.words.next(inv.splitter, text, mut at, text.len(), false, languages) {
+            let term = inv.term()
+            inv.terms[term.to_u64()].end += 1
+            let place = (field.to_u32() << 16) | inv.words.position
+            inv.uses.push(Occurrence { term, row, place })
+            inv.fields[f].count += 1
+        }
+    }
+    inv.fields[f].place = inv.words.place()
+}
+
+// Most field numbers and word positions are small. Use one byte for the common
+// combinations and an escape for the rest.
+@inline
+priv fn put_place(mut out: std.bytes.Bytes, field: u64, value: u64) {
+    if field < 7 {
+        push_var(mut out, (value << 3) | field)
+    } else {
+        push_var(mut out, (value << 3) | 7)
+        push_var(mut out, field - 7)
+    }
+}
+
+fn Inverted.end_row(mut inv: Inverted) {
+    for field in inv.seen {
+        let count = inv.fields[field.to_u64()].count
+        if count != 0 { put_place(mut inv.counts, field.to_u64(), count.to_u64() - 1) }
+    }
+    inv.offsets.push(inv.counts.len().to_u32())
+    inv.seen.clear()
+}
+
+priv fn Inverted.scatter(mut inv: Inverted) -> Vec<u64> {
+    let next: u32 = 0
+    for i in 0..inv.terms.len() {
+        let n = inv.terms[i].end
+        inv.terms[i].end = next
+        next += n
+    }
+    let result = Vec.filled<u64>(inv.uses.len(), 0)
+    for item in inv.uses {
+        let i = item.term.to_u64()
+        result[inv.terms[i].end.to_u64()] = (item.row.to_u64() << 32) | item.place.to_u64()
+        inv.terms[i].end += 1
+    }
+    inv.uses = []
+    result
+}
+
+// Each list starts with its document frequency. Above one block, the last local
+// row and the byte offset of each block follow. Offsets are relative to block zero.
+// A gap's low bit specifies whether the positions take more than one byte. Only
+// then do we write their length. A seek can skip them without reading a position.
+const POSTING_BLOCK: u64 = 128
+
+priv struct ListWriter {
+    skips: std.bytes.Bytes = std.bytes.Bytes.new()
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    positions: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn ListWriter.write(mut w: ListWriter, uses: [u64], mut out: std.bytes.Bytes) {
+    let df: u64 = 0
+    let prev: u64 = 0
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < uses.len() {
+        let row = uses[at] >> 32
+        if df % POSTING_BLOCK == 0 {
+            start = w.data.len()
+            prev = 0
+        }
+        w.positions.clear()
+        while at < uses.len() && uses[at] >> 32 == row {
+            let place = uses[at]
+            put_place(mut w.positions, (place >> 16) & 65535, place & 65535)
+            at += 1
+        }
+        let n = w.positions.len()
+        push_var(mut w.data, ((row - prev) << 1) | if n == 1 { 0 } else { 1 })
+        if n > 1 { push_var(mut w.data, n) }
+        w.data.push_bytes(w.positions)
+        df += 1
+        prev = row
+        if df % POSTING_BLOCK == 0 || at == uses.len() {
+            w.skips.push_u32_le(row.to_u32())
+            w.skips.push_u32_le(start.to_u32())
+        }
+    }
+    push_var(mut out, df)
+    if df > POSTING_BLOCK { out.push_bytes(w.skips) }
+    out.push_bytes(w.data)
+    w.skips.clear()
+    w.data.clear()
+}
+
+// Per-row word counts and u32 offsets, postings, sorted spellings, pairs of u32
+// offsets into spellings and postings, then three u64 section ends.
+fn Inverted.finish(mut inv: Inverted, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_bytes(inv.counts)
+    for offset in inv.offsets { out.push_u32_le(offset) }
+    let postings = out.len()
+    let uses = inv.scatter()
+    let order: Vec<u32> = []
+    for i in 0..inv.terms.len() { order.push(i.to_u32()) }
+    order.sort_unstable_by { a, b => std.bytes.cmp(inv.spelling(a.to_u64()), inv.spelling(b.to_u64())) }
+    let writer = ListWriter {}
+    let offsets = std.bytes.Bytes.new()
+    let spellings = std.bytes.Bytes.new()
+    for id in order {
+        let i = id.to_u64()
+        offsets.push_u32_le(spellings.len().to_u32())
+        offsets.push_u32_le((out.len() - postings).to_u32())
+        spellings.push_bytes(inv.spelling(i))
+        let lo = if i == 0 { 0u64 } else { inv.terms[i - 1].end.to_u64() }
+        writer.write(uses[lo..inv.terms[i].end.to_u64()], mut out)
+    }
+    offsets.push_u32_le(spellings.len().to_u32())
+    offsets.push_u32_le((out.len() - postings).to_u32())
+    let names = out.len()
+    out.push_bytes(spellings)
+    let table = out.len()
+    out.push_bytes(offsets)
+    out.push_u64_le(postings - start)
+    out.push_u64_le(names - start)
+    out.push_u64_le(table - start)
+}
