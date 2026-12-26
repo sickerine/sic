@@ -18,7 +18,7 @@ class Reference:
             self.port = s.getsockname()[1]
         self.process = subprocess.Popen(
             [binary, "--db-path", self.dir + "/data", "--dump-dir", self.dir + "/dumps", "--snapshot-dir", self.dir + "/snapshots",
-             "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--master-key", KEY, "--max-indexing-threads", str(threads)],
+             "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--master-key", KEY, "--max-indexing-threads", str(threads), "--experimental-allowed-ip-networks", "any"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.http = http.client.HTTPConnection("127.0.0.1", self.port, timeout=600)
         for _ in range(200):
