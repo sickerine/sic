@@ -81,8 +81,11 @@ def build(binary, folder, d, groups, leaves, bits):
           'seconds',ns/1e9,'training',train/1e9,'bytes/row',(table+size)/n,flush=True)
 
 
-def query(binary, folder, probes, mask='all', k=10, rounds=5, cold=False):
-    result = subprocess.check_output([binary,'cold' if cold else 'query',folder,str(probes),str(k),mask,str(rounds)],text=True)
+def query(binary, folder, probes, mask='all', k=10, rounds=5, cold=False, filtered=False):
+    command = [binary,'cold' if cold else 'query',folder,str(probes),str(k),mask,str(rounds)]
+    if filtered:
+        command.append('filtered')
+    result = subprocess.check_output(command,text=True)
     ids, scores, stats = [], [], []
     for line in result.splitlines():
         r,i,ns,pages,size,*hits = line.split()
@@ -93,14 +96,16 @@ def query(binary, folder, probes, mask='all', k=10, rounds=5, cold=False):
     return ids, scores, np.asarray(stats)
 
 
-def sweep(binary, folder, probes, filters, cold=False):
+def sweep(binary, folder, probes, filters, cold=False, filtered=False):
     with np.load(folder/'truth.npz') as wanted:
         for m in (list(wanted) if filters else ['all']):
+            if filtered and m == "all":
+                continue
             rows = []
             for count in probes:
-                ids,_,stats = query(binary, folder, count, m, cold=cold)
+                ids,_,stats = query(binary, folder, count, m, cold=cold, filtered=filtered)
                 if cold:
-                    check,_,_ = query(binary, folder, count, m, rounds=1)
+                    check,_,_ = query(binary, folder, count, m, rounds=1, filtered=filtered)
                     assert check == ids
                 per_run = stats.reshape(-1,len(ids),3)
                 ms,pages,size = np.median(np.median(per_run,axis=1),axis=0)
@@ -121,6 +126,7 @@ if __name__ == '__main__':
     p.add_argument('--build', nargs=3, type=int, metavar=('GROUPS','LEAVES','BITS'))
     p.add_argument('--probes', nargs='+', type=int)
     p.add_argument('--filters', action='store_true')
+    p.add_argument('--allowed', action='store_true',help='Count allowed rows instead of lists')
     p.add_argument('--cold', action='store_true')
     a = p.parse_args()
     if a.source:
@@ -129,4 +135,4 @@ if __name__ == '__main__':
     if a.build:
         build(a.binary,a.folder,a.dims,*a.build)
     if a.probes:
-        sweep(a.binary,a.folder,a.probes,a.filters,a.cold)
+        sweep(a.binary,a.folder,a.probes,a.filters or a.allowed,a.cold,a.allowed)
