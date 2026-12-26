@@ -1,0 +1,56 @@
+"""Run the release binary on loopback with a fresh disposable database."""
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+import urllib.error
+
+
+@contextmanager
+def server(binary, work):
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            addr = "127.0.0.1:%d" % sock.getsockname()[1]
+        with open(Path(tmp)/"log", "w") as log:
+            proc = subprocess.Popen([binary, "--http-addr", addr, "--no-analytics",
+                                     "--db-path", "db", "--max-indexing-threads", "4",
+                                     "--max-indexing-memory", "2GiB"], cwd=tmp, stdout=log, stderr=log)
+            def call(route, body=None, method=None):
+                req = urllib.request.Request("http://"+addr+route,
+                    body if isinstance(body, bytes) else None if body is None else json.dumps(body).encode(),
+                    {"Content-Type": "application/json"}, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        return json.load(resp)
+                except urllib.error.HTTPError as error:
+                    return json.load(error)
+            def task(*args):
+                result = call(*args)
+                if "taskUid" not in result:
+                    return result
+                route = "/tasks/%d" % result["taskUid"]
+                while True:
+                    result = call(route)
+                    if result["status"] not in ("enqueued", "processing"):
+                        return result
+                    time.sleep(.01)
+            try:
+                for _ in range(200):
+                    if proc.poll() is not None:
+                        raise RuntimeError((Path(tmp)/"log").read_text())
+                    try:
+                        call("/health")
+                        break
+                    except OSError:
+                        time.sleep(.05)
+                assert call("/version")["pkgVersion"] == "1.60.1"
+                yield call, task, Path(tmp)/"db"
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait()
