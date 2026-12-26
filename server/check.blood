@@ -1,0 +1,338 @@
+namespace sic.server
+
+// Requests are described by tables (see forms.blood) and checked against them in one walk, in the
+// order Meilisearch does it: the fields as they come, then the ones that are missing. The first thing
+// that's wrong is the answer. What passes can be read without looking back.
+
+/// What a value may be.
+pub enum Kind {
+    Any
+    Text
+    Flag
+    Whole { max: u64 }
+    NonZero
+    Number
+    List { of: Vec<Kind> }
+    /// An object with any keys. Its values may be null if `null` says so.
+    Map { key: Rule, of: Vec<Kind>, null: bool }
+    Object { form: Form }
+    /// Either text or an object.
+    TextOr { form: Form }
+    Choice { names: Vec<str> }
+    /// Text that has to follow a rule.
+    Word { rule: Rule }
+    /// Text with such words between commas.
+    Words { rule: Rule }
+    /// A number within bounds.
+    Within { rule: Rule }
+    /// A number of bytes, or text such as `50 MiB`.
+    Size
+}
+
+/// A member of an object, or a parameter of a query. Without a code of its own it has the one around it.
+pub struct Field {
+    pub name: str
+    pub kind: Kind
+    pub code: str = ""
+    /// The code if it's missing, `=` for the object's own, or nothing if it may be missing.
+    pub missing: str = ""
+    /// Whether it may not be null.
+    pub solid: bool = false
+}
+
+/// What an object may have in it.
+pub struct Form {
+    /// The code of what's wrong with the object itself.
+    pub code: str = ""
+    pub fields: Vec<Field>
+    /// Whether other members are ignored.
+    pub open: bool = false
+    pub rule: Rule = .Free
+}
+
+/// What's wrong with a request.
+struct Flaw {
+    code: str
+    fault: Fault
+    /// Where it is, such as `.queries[0].limit`.
+    place: str = ""
+}
+
+enum Fault {
+    Type { expected: str, found: str }
+    Missing { name: str }
+    Stranger { name: str, hint: str }
+    Value { text: str, hint: str }
+    Invalid { message: str }
+    /// A message that doesn't tell the place.
+    Plain { message: str }
+}
+
+priv fn Flaw.inside(move f: Flaw, step: str) -> Flaw {
+    f.place = "$step${f.place}"
+    f
+}
+
+/// The error to answer with. Parameters of a query are worded differently from JSON.
+priv fn Flaw.error(f: Flaw, params: bool) -> sic.tasks.Error {
+    let place = if params && f.place.starts_with(".") { f.place[1..f.place.len()] } else { f.place }
+    let field = if params { "parameter" } else { "field" }
+    let message = match f.fault {
+        .Type { expected, found } => "Invalid value type${at(place, if params { "for parameter" } else { "at" })}: expected $expected, but found $found",
+        .Missing { name } => "Missing $field `$name`${at(place, "inside")}",
+        .Stranger { name, hint } => "Unknown $field `$name`${at(place, "inside")}: $hint",
+        .Value { text, hint } => "Unknown value `$text`${at(place, if params { "for parameter" } else { "at" })}: $hint",
+        .Invalid { message } => "Invalid value${at(place, if params { "in parameter" } else { "at" })}: $message",
+        .Plain { message } => message,
+    }
+    sic.tasks.Error.new(f.code, message)
+}
+
+priv fn at(place: str, word: str) -> str { if place == "" { "" } else { " $word `$place`" } }
+
+/// Checks the body of a request, or the parameters of a query as an object of texts.
+fn check(doc: std.json.Doc, form: Form, params: bool) fails { sic.tasks.Error } {
+    try { check_object(doc.root(), form, "bad_request")? } catch {
+        f => {
+            // Of members with the same name the last one counts, in the place of the first.
+            let whole = doc.to_value()
+            let text = single(whole).encode()
+            if text == whole.encode() { fail f.error(params) }
+            let again = std.json.Doc.parse(text) ?? fail f.error(params)
+            try { check_object(again.root(), form, "bad_request")? } catch { f => fail f.error(params) }
+        }
+    }
+}
+
+/// A value whose objects have every name once.
+fn single(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let places: Map<str, u64> = Map.new()
+            let names: Vec<str> = []
+            let kept: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if places.lookup(keys[i]) is .Some(at) { kept[at] = single(values[i]); continue }
+                places.insert(keys[i].clone(), names.len())
+                names.push(keys[i].clone())
+                kept.push(single(values[i]))
+            }
+            let o = std.json.object()
+            for i in 0..names.len() { o.push(names[i], kept[i].clone()) }
+            std.json.ObjectBuilder.finish(move o)
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(single(items[i])) }
+            .List { items: out.items }
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn check_object(n: std.json.DocNode, form: Form, outer: str) fails { Flaw } {
+    let code = if form.code == "" { outer.clone() } else { form.code.clone() }
+    if !n.is_object() { fail wrong_type(n, "an object", code) }
+    let seen: u64 = 0
+    let it = n.fields()
+    while it.next(n) is .Some(member) {
+        let i: u64 = 0
+        while i < form.fields.len() && !member.key_eq(form.fields[i].name) { i += 1 }
+        if i == form.fields.len() {
+            if form.open { continue }
+            fail stranger(member.key_str(), form, code)
+        }
+        let f = form.fields[i]
+        seen = seen | (1u64 << i)
+        if !f.solid && member.value.is_null() { continue }
+        try { check_value(member.value, f.kind, if f.code == "" { code.clone() } else { f.code.clone() })? } catch { e => fail e.inside(".${f.name}") }
+    }
+    if seen != 0 && twice(n) { fail Flaw { code, fault: .Plain { message: "" } } }
+    for i in 0..form.fields.len() {
+        let f = form.fields[i]
+        if f.missing != "" && (seen >> i) & 1 == 0 { fail Flaw { code: if f.missing == "=" { code.clone() } else { f.missing.clone() }, fault: .Missing { name: f.name.clone() } }
+        }
+    }
+    if form.rule != .Free { check_whole(n, form.rule, code)? }
+}
+
+/// Whether an object has two members with the same name.
+priv fn twice(n: std.json.DocNode) -> bool {
+    let it = n.fields()
+    let at: u64 = 0
+    while it.next(n) is .Some(a) {
+        let other = n.fields()
+        for _ in 0..at {
+            let .Some(b) = other.next(n) else { break }
+            if a.key() == b.key() { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn check_value(n: std.json.DocNode, kind: Kind, code: str) fails { Flaw } {
+    match kind {
+        .Any => {}
+        .Text => if !n.is_str() { fail wrong_type(n, "a string", code) },
+        .Flag => if !n.is_bool() { fail wrong_type(n, "a boolean", code) },
+        .Whole { max } => {
+            let x = n.as_u64() ?? fail wrong_type(n, "a positive integer", code)
+            if x > max { fail invalid("value: `$x` is too large to be deserialized, maximum value authorized is `$max`", code) }
+        }
+        .NonZero => {
+            let x = n.as_u64() ?? fail wrong_type(n, "a positive integer", code)
+            if x == 0 { fail invalid("a non-zero integer value lower than `18446744073709551615` was expected, but found a zero", code) }
+        }
+        .Number => if !n.is_number() { fail wrong_type(n, "a number", code) },
+        .Within { rule } => {
+            let x = n.as_f64() ?? fail wrong_type(n, "a number", code)
+            if rule.outside(x) is .Some(message) { fail invalid(message, code) }
+        }
+        .Size => {
+            if n.as_u64().is_some() { return }
+            let text = n.as_str() ?? fail wrong_type(n, "a positive integer or a string", code)
+            try { let _ = parse_size(text)? } catch { w => fail invalid(w.message, code) }
+        }
+        .Choice { names } => {
+            let text = n.as_str() ?? fail wrong_type(n, "a string", code)
+            for name in names { if name == text { return } }
+            fail Flaw { code: code.clone(), fault: .Value { text, hint: hint(text, names) } }
+        }
+        .Word { rule } => {
+            let text = n.as_str() ?? fail wrong_type(n, "a string", code)
+            if rule.complaint(text) is .Some(message) { fail invalid(message, code) }
+        }
+        .Words { rule } => {
+            let text = n.as_str() ?? fail wrong_type(n, "a string", code)
+            check_words(text, rule, code)?
+        }
+        .List { of } => {
+            if !n.is_array() { fail wrong_type(n, "an array", code) }
+            let it = n.elems()
+            let i: u64 = 0
+            while it.next(n) is .Some(x) {
+                try { check_value(x, of[0], code)? } catch { e => fail e.inside("[$i]") }
+                i += 1
+            }
+        }
+        .Map { key, of, null } => {
+            if !n.is_object() { fail wrong_type(n, "an object", code) }
+            let it = n.fields()
+            while it.next(n) is .Some(member) {
+                if key.complaint(member.key_str()) is .Some(_) {
+                    fail invalid("the key \"${member.key_str()}\" could not be deserialized into the key type `${key.type_name()}`", code)
+                }
+                if null && member.value.is_null() { continue }
+                try { check_value(member.value, of[0], code)? } catch { e => fail e.inside(".${member.key_str()}") }
+            }
+        }
+        .Object { form } => check_object(n, form, code)?,
+        .TextOr { form } => if n.is_object() { check_object(n, form, code)? } else if !n.is_str() { fail wrong_type(n, "a string", code) },
+    }
+}
+
+/// Checks the words between commas. Empty ones don't count, and a lone word has no number.
+priv fn check_words(text: str, rule: Rule, code: str) fails { Flaw } {
+    let words = split_words(text)
+    for i in 0..words.len() {
+        if rule.starred() && words[i] == "*" { continue }
+        if rule.complaint(words[i]) is .Some(message) {
+            let f = invalid(message, code)
+            fail if rule.starred() && words.len() > 1 { f.inside("[$i]") } else { f }
+        }
+    }
+}
+
+fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.split(",") { if w != "" { out.push(w.clone()) } }
+    out
+}
+
+priv fn invalid(message: str, code: str) -> Flaw { Flaw { code: code.clone(), fault: .Invalid { message: message.clone() } } }
+
+priv fn wrong_type(n: std.json.DocNode, expected: str, code: str) -> Flaw {
+    let found = match n.kind() {
+        .Null => "null",
+        .Bool => "a boolean",
+        .Number => if n.as_u64().is_some() { "a positive integer" } else if n.as_i64().is_some() { "a negative integer" } else { "a number" },
+        .Str => "a string",
+        .Array => "an array",
+        .Object => "an object",
+    }
+    let shown = if n.is_null() { found.clone() } else { "$found: `${single(n.to_value()).encode()}`" }
+    Flaw { code: code.clone(), fault: .Type { expected: expected.clone(), found: shown } }
+}
+
+/// The error for a member that the form doesn't have.
+priv fn stranger(name: str, form: Form, code: str) -> Flaw {
+    let names: Vec<str> = []
+    for f in form.fields { names.push(f.name.clone()) }
+    if form.rule.fixed(name) is .Some(own) {
+        return Flaw { code: own, fault: .Plain { message: "Immutable field `$name`: expected one of ${listed(names)}" } }
+    }
+    Flaw { code: code.clone(), fault: .Stranger { name: name.clone(), hint: hint(name, names) } }
+}
+
+priv fn hint(text: str, names: [str]) -> str {
+    "${nearest(text, names)}expected one of ${listed(names)}"
+}
+
+priv fn listed(names: [str]) -> str {
+    let out: Vec<str> = []
+    for n in names { out.push("`$n`") }
+    std.text.join(out, ", ")
+}
+
+/// The first of the names that's closest to what was written, if it's close.
+priv fn nearest(text: str, names: [str]) -> str {
+    let n = text.len()
+    if n < 4 { return "" }
+    let allowed: u64 = if n < 8 { 1 } else if n < 13 { 2 } else if n < 18 { 3 } else if n < 25 { 4 } else { 5 }
+    let best: Option<str> = .None
+    let least = allowed + 1
+    for name in names {
+        let d = distance(text, name)
+        if d < least {
+            least = d
+            best = .Some(name.clone())
+        }
+    }
+    match best { .Some(name) => "did you mean `$name`? ", .None => "" }
+}
+
+/// How many letters have to be added, removed, changed or swapped with the next to get from one text to
+/// the other. Unlike the simpler kind it may edit again what it swapped.
+fn distance(a: str, b: str) -> u64 {
+    let x = letters(a)
+    let y = letters(b)
+    let wide = y.len() + 2
+    let far = x.len() + y.len()
+    let d = Vec.filled(wide * (x.len() + 2), 0u64)
+    d[0] = far
+    for i in 0..x.len() + 1 { d[(i + 1) * wide] = far; d[(i + 1) * wide + 1] = i }
+    for j in 0..y.len() + 1 { d[j + 1] = far; d[wide + j + 1] = j }
+    let last: Map<u32, u64> = Map.new()
+    for i in 1..x.len() + 1 {
+        let same: u64 = 0
+        for j in 1..y.len() + 1 {
+            let k = last.lookup(y[j - 1]) ?? 0
+            let l = same
+            let cost: u64 = if x[i - 1] == y[j - 1] { 0 } else { 1 }
+            if cost == 0 { same = j }
+            let least = std.num.min(d[i * wide + j] + cost, std.num.min(d[(i + 1) * wide + j] + 1, d[i * wide + j + 1] + 1))
+            if k > 0 && l > 0 { least = std.num.min(least, d[k * wide + l] + (i - k - 1) + 1 + (j - l - 1)) }
+            else { least = std.num.min(least, far + (i - k - 1) + 1) }
+            d[(i + 1) * wide + j + 1] = least
+        }
+        last.insert(x[i - 1], i)
+    }
+    d[(x.len() + 1) * wide + y.len() + 1]
+}
+
+priv fn letters(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() { out.push(c + 0) }
+    out
+}
