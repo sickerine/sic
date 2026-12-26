@@ -27,7 +27,7 @@ place = words.place()                                    // for the field's next
 
 ## For queries
 
-`splitter.tokens(text, languages)` gives all tokens in order: what each is (`Word`, `Stop`, `Soft` or `Hard` separator), its normalized word and where it is in the text.
+`splitter.tokens(text, languages)` gives all tokens in order: what each is (`Word`, `Stop`, `Soft` or `Hard` separator), its normalized word and where it is in the text. `Tokens` gives the same one at a time into the same buffers, and says how many characters of the text a part of a normalized word stands for.
 
 ## For filters and facets
 
