@@ -65,9 +65,14 @@ The table and directory are already open. Page counts are distinct logical
 pages covered by the requested list ranges, computed from file offsets.
 They do not count filesystem readahead or hardware operations. On macOS,
 `--cold` reads these ranges explicitly with F_NOCACHE, in batches of at
-most 16, and verifies identical ids against mapped reads. This measures
-cache-bypass requests with a resident router. It does not flush the system
-cache or prove every request reached the SSD.
+most 16. On Linux the driver starts a fresh reader for each query after
+syncing the list file once and requesting POSIX_FADV_DONTNEED on that
+file before every query. Loading the routing table and opening the list
+directory are outside the timer. Opening the directory can bring a few
+adjacent records into cache. Both paths check identical ids against mapped
+reads. Neither procedure flushes the system cache or proves every request
+reached the SSD. Use ordinary filter masks for these runs. Preparing a
+physical lookup for `--allowed` would read the index first.
 
 For a same-input comparison with the default Meilisearch index, FAISS IVF
 and FAISS HNSW, pass `--corpus "$work/titles" --methods meili ivf graph

@@ -12,12 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'embed'))
 from sets import load, texts
 
 
-def batches(args,dataset):
+def batches(args,dataset,size=8192):
     with open(args.input) as f:
         extra = (json.loads(line) for line in islice(f,args.limit))
         stream = chain(texts(dataset), extra)
         n = 0
-        while batch := list(islice(stream,8192)):
+        while batch := list(islice(stream,size)):
             yield n,batch
             n += len(batch)
     assert n == len(dataset['title']) + args.limit
@@ -27,19 +27,24 @@ def keyword(args,dataset):
     import orjson
     with server(args.meili,args.output.parent) as (call,task,_):
         route = '/indexes/records'
-        for start,batch in batches(args,dataset):
+        for start,batch in batches(args,dataset,49152):
             data = [{'id':start+i,'text':text} for i,text in enumerate(batch)]
             result = task(route+'/documents?primaryKey=id',orjson.dumps(data))
             assert result['status']=='succeeded',result
-            if start%81920 == 0:
-                print(start,flush=True)
-        ids = np.full((len(dataset['query']),100),-1,dtype='i4')
-        scores = np.full(ids.shape,-1e9,dtype='f8')
-        for i,text in enumerate(dataset['query']):
-            result = call(route+'/search',dict(q=text,limit=101,showRankingScore=True,attributesToRetrieve=['id']))
-            hits = [h for h in result['hits'] if h['id']!=dataset['skip'][i]]
-            for j,hit in enumerate(hits[:100]):
-                ids[i,j],scores[i,j] = hit['id'],hit['_rankingScore']
+            print(start+len(data),flush=True)
+        return search(call,dataset,args.limit)
+
+
+def search(call,dataset,extra):
+    route = '/indexes/records'
+    assert call(route+'/stats')['numberOfDocuments']==len(dataset['title'])+extra
+    ids = np.full((len(dataset['query']),100),-1,dtype='i4')
+    scores = np.full(ids.shape,-1e9,dtype='f8')
+    for i,text in enumerate(dataset['query']):
+        result = call(route+'/search',dict(q=text,limit=101,showRankingScore=True,attributesToRetrieve=['id']))
+        hits = [h for h in result['hits'] if h['id']!=dataset['skip'][i]]
+        for j,hit in enumerate(hits[:100]):
+            ids[i,j],scores[i,j] = hit['id'],hit['_rankingScore']
     return ids,scores
 
 
