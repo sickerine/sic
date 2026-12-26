@@ -40,6 +40,13 @@ sic.documents.write_lengths(lengths, mut table)
   returns the JSON value of a top-level key, including null. Absence empties
   the buffer and returns false. For a known object layout the reader skips
   unrelated values and stops when it has the requested field.
+- For a page of hits, build `let pick = sic.documents.Selection.new(names)`
+  from the exact top-level names once. Call
+  `model.fields(record, mut pick, mut out)?` for each hit. The result is an
+  object in stored order with no extra fields. Empty selections and misses
+  produce `{}`. The reader caches offsets and copy sources for the last
+  object layout. A selection can be reused with different models or with
+  untrained records. Resolve dotted paths above this layer.
 
 Before field discovery or key extraction, call
 `normalize(root: std.json.DocNode, mut out: std.bytes.Bytes) -> bool`. True
