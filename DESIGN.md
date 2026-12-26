@@ -51,6 +51,7 @@ An index is a few immutable files, plus a manifest that says which of them count
 - **Postings**: each block of up to 128 documents stores packed gaps or a bitmap, whichever takes less room. A skip gives the last row and the offsets of the block and its positions. A count or an intersection can leave positions unread. Positions count from the start of the document, with fields laid end to end. Field lengths include holes left by punctuation, stop words and arrays, so the index keeps the word count separately when it differs. Common prefixes and pairs of very common words may get lists of their own where measurements show they're worth their space.
 - **Columns**: per filterable or sortable field, the distinct values in order and which documents have them.
 - **Documents**: compressed, and readable one at a time.
+- **Keys**: a segment of consecutive decimal keys needs only the first number, the count and any shared prefix. Otherwise the index stores sorted numbers in Elias–Fano form and a permutation relating the sorted order to the rows. Sparse links let a lookup follow that permutation backwards. Keys with leading zeros, mixed prefixes or longer numbers keep their exact text. Small segments use the shorter representation.
 
 ## Ranking
 
