@@ -12,6 +12,6 @@ cp documents/*.blood "$out/documents/"
 cp text/*.blood "$out/text/"
 cp index/*.blood "$out/index/"
 cp vector/*.blood "$out/vector/"
-printf '%s\n' 'Workspace { members: ["index", "rank", "text", "documents", "filter", "vector"], toolchain: "0.0.23" }' > "$out/workspace.blood"
+printf '%s\n' 'Workspace { members: ["index", "rank", "text", "documents", "filter", "vector"], toolchain: "0.0.24" }' > "$out/workspace.blood"
 cd "$out"
 blood build --release sic.rank.main -o ./compare

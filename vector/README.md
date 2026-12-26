@@ -110,3 +110,22 @@ For explicit disk reads, issue the ranges from `lists.spans` together.
 takes one response per range in request order. Submit subsets of the ranges
 to bound the number of outstanding reads. The release fixture uses up to
 16 concurrent range requests and enables F_NOCACHE on macOS.
+
+### Searching a live filter
+
+Prepare the physical row lookup with `lists.positions()?` once outside
+query processing. This reads the segment and sorts eight bytes per row.
+Use `lists.select(positions, sorted_live_ids)?` to intersect a filter
+with that segment. Each selection stores four bytes per matching row
+and eight bytes per list boundary. Reuse it while the filter and segment
+are unchanged. Rebuild both structures after a merge. Neither changes
+the on-disk record.
+
+Pass `lists.filtered(route, selection, target)?` to either scan method.
+The target counts selected rows. If the selection fits, the spans cover
+all its rows. Otherwise the nearest populated lists contribute all their
+selected rows until at least the target is reached. Adjacent rows share
+a span. The spans exclude unselected rows, so an unchanged filter needs
+no second membership check. This removes routing loss for small filters.
+It still scores compressed codes. Use `Search.list` on exact parts for
+full-precision scoring.
