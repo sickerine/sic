@@ -12,7 +12,8 @@ def batches(r, count):
 
 
 class Both:
-    def __init__(self, tool, meilisearch, dir, settings, batches, at_once=False):
+    def __init__(self, tool, meilisearch, dir, settings, batches, at_once=False, ours=lambda d: d):
+        """`ours` gives the document as sic is to store it."""
         self.tool, self.m, self.dir = tool, meilisearch, dir
         self.m.call("PATCH", "/experimental-features", {f: True for f in ("containsFilter", "foreignKeys", "network", "multimodal")})
         self.m.write("POST", "/indexes", {"uid": "i", "primaryKey": "id"})
@@ -21,7 +22,7 @@ class Both:
         for i, b in enumerate(batches):
             files.append(f"{dir}/{i}.ndjson")
             with open(files[-1], "w") as f:
-                f.writelines(json.dumps(d) + "\n" for d in b)
+                f.writelines(json.dumps(ours(d)) + "\n" for d in b)
         self.newest = {str(d["id"]): d for b in batches for d in b}
         for b in batches:
             self.m.write("POST", "/indexes/i/documents", json.dumps(b))

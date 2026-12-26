@@ -4,14 +4,42 @@ priv const USAGE: str = """
     usage:
       filter read [plain]              read filters, one JSON value per line, and print what's wrong with each; with `plain`, no experimental feature is on
       filter load DIR SETTINGS FILE..  make an index from files with a document per line, each file a batch
-      filter ask DIR SETTINGS          answer questions, one JSON object per line
+      filter ask DIR SETTINGS [DIR SETTINGS]  answer questions, one JSON object per line; the second index is `j` to filters, the first `i`
     """
 
 /// The settings of an index that matter here, as Meilisearch has them.
 @derive(std.Json)
 priv struct Settings {
+    localizedAttributes: Vec<Languages> = []
+    displayedAttributes: Vec<str> = ["*"]
+    typoTolerance: Tolerance = Tolerance {}
     sortableAttributes: Vec<str> = []
     distinctAttribute: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Languages { attributePatterns: Vec<str>, locales: Vec<str> }
+
+@derive(std.Json)
+priv struct Tolerance {
+    enabled: bool = true
+    minWordSizeForTypos: Sizes = Sizes {}
+    disableOnWords: Vec<str> = []
+    disableOnAttributes: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct Sizes { oneTypo: u64 = 5, twoTypos: u64 = 9 }
+
+@derive(std.Json)
+priv struct ForeignKey { foreignIndexUid: str, fieldName: str }
+
+/// What's asked of the values of a field.
+@derive(std.Json)
+priv struct Searched {
+    facetName: str
+    facetQuery: Option<str> = .None
+    locales: Option<Vec<str>> = .None
 }
 
 /// For comparing with Meilisearch: see `conformance/filter`.
@@ -27,8 +55,8 @@ pub fn main() -> u8 {
                 load(a[1], a[2], a.slice(3, a.len()))?
                 return 0
             }
-            if a.len() == 3 && a[0] == "ask" {
-                answer(a[1], a[2])?
+            if (a.len() == 3 || a.len() == 5) && a[0] == "ask" {
+                answer(a[1], a[2], a.slice(3, a.len()))?
                 return 0
             }
             std.sys.Stdio.eprintln(USAGE)
@@ -73,6 +101,9 @@ priv fn load(dir: str, settings: str, files: Vec<str>) needs { std.sys.Fs, std.t
         let b = sic.index.Batch.new()
         if i == 0 {
             let s = sic.index.Settings { searchable: [], sortable: some.sortableAttributes.clone(), distinct: some.distinctAttribute.clone() }
+            for l in some.localizedAttributes { s.localized.push(sic.index.Localized { patterns: l.attributePatterns.clone(), locales: l.locales.clone() }) }
+            let embedders = setting(json, "embedders")?
+            if embedders != "null" { s.embedders = embedders }
             Rules.read(setting(json, "filterableAttributes")?)?.apply(mut s)
             b.settings = .Some(s)
             b.primary = .Some("id")
@@ -86,20 +117,26 @@ priv fn setting(settings: str, name: str) -> str fails { std.json.Bad } {
     if std.json.Cursor.new(settings).opt_field(name)? is .Some(c) { std.text.from_utf8_lossy(c.raw()?) } else { "null" }
 }
 
-priv fn answer(dir: str, settings: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, sic.index.Error } {
+priv fn answer(dir: str, settings: str, other: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, sic.index.Error } {
     let json = std.text.from_utf8_lossy(std.sys.Fs.read(settings)?)
     let rules = Rules.read(setting(json, "filterableAttributes")?)?
     let faceting = Faceting.read(setting(json, "faceting")?)?
+    let some = std.json.decode<Settings>(json)?
     let input: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
     let store = sic.index.Store.open(dir)?
     defer sic.index.Store.close(move store)
     let s = store.snapshot()?
     defer sic.index.Snapshot.close(move s)
+    let other_store = sic.index.Store.open(if other.is_empty() { dir } else { other[0] })?
+    defer sic.index.Store.close(move other_store)
+    let t = other_store.snapshot()?
+    defer sic.index.Snapshot.close(move t)
+    let other_rules = Rules.read(setting(if other.is_empty() { json } else { std.text.from_utf8_lossy(std.sys.Fs.read(other[1])?) }, "filterableAttributes")?)?
     let at: u64 = 0
     while at < input.len() {
         let from: u64 = at
         let to: u64 = std.bytes.next_line(input, mut at)
-        let out = one_answer(s, rules, faceting, std.text.from_utf8_lossy(input.view_of()[from..to])) catch {
+        let out = one_answer(s, rules, t, other_rules, faceting, some, std.text.from_utf8_lossy(input.view_of()[from..to])) catch {
             sic.index.Error { code, message, .. } => "{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}"
             _ => ?
         }
@@ -155,14 +192,43 @@ priv fn sorted_answer(s: sic.index.Snapshot, rules: Rules, finder: Finder, q: So
     "{\"keys\":[${std.text.join(keys, ",")}],\"total\":${count_found(s, finder)},\"details\":[${std.text.join(details, ",")}]}"
 }
 
+/// Answers the joins with the index `uid`.
+priv fn find_joined(s: sic.index.Snapshot, rules: Rules, uid: str, joins: [Join], mut found: [Vec<str>]) fails { sic.index.Error } {
+    let finders: Vec<Finder> = []
+    for j in joins {
+        if j.index != uid { continue }
+        finders.push(j.filter.prepare(s, rules) catch { e => fail sic.index.Error { code: e.code.clone(), message: "Index `$uid`: ${e.message}" } })
+    }
+    let some = joined_keys(s, finders)?
+    let next = 0u64
+    for i in 0..joins.len() { if joins[i].index == uid { found[i] = some[next].clone(); next += 1 } }
+}
+
 /// The keys of the documents that fit `filter`, or the values of the fields in `facets` or what's asked with `sort`.
-priv fn one_answer(s: sic.index.Snapshot, rules: Rules, faceting: Faceting, question: str) -> str needs { std.tasks.Tasks } fails { sic.index.Error, std.json.Bad } {
+priv fn one_answer(s: sic.index.Snapshot, rules: Rules, other: sic.index.Snapshot, other_rules: Rules, faceting: Faceting, some: Settings, question: str) -> str needs { std.tasks.Tasks } fails { sic.index.Error, std.json.Bad } {
     let q = std.json.Cursor.new(question)
     let json = if q.opt_field("filter")? is .Some(c) { std.text.from_utf8_lossy(c.raw()?) } else { "null" }
-    let finder = if Filter.read(json, Features { contains: true, foreign: true, network: true, multimodal: true })? is .Some(f) { f.prepare(s, rules)? } else { Finder.all(s) }
+    let filter = Filter.read(json, Features { contains: true, foreign: true, network: true, multimodal: true })?
+    if filter is .Some(f) && q.opt_field("foreignKeys")? is .Some(c) {
+        let keys: Vec<(str, str)> = [(k.foreignIndexUid.clone(), k.fieldName.clone()) for k in std.json.decode<Vec<ForeignKey>>(std.text.from_utf8_lossy(c.raw()?))?]
+        let joins = f.joins("i", keys)?
+        let found: Vec<Vec<str>> = [[] for _ in joins]
+        find_joined(other, other_rules, "j", joins, mut found)?
+        find_joined(s, rules, "i", joins, mut found)?
+        filter = .Some(f.with_joins(joins, found))
+    }
+    let finder = if filter is .Some(f) { f.prepare(s, rules)? } else { Finder.all(s) }
     if q.opt_field("facets")? is .Some(c) {
         let facets = rules.count(s, faceting, std.json.decode<Vec<str>>(std.text.from_utf8_lossy(c.raw()?))?, finder)?
         return "{\"facetDistribution\":${distribution_json(facets)},\"facetStats\":${stats_json(facets)}}"
+    }
+    if q.opt_field("facetName")? is .Some(_) {
+        let w = std.json.decode<Searched>(question)?
+        rules.check_facet_search(w.facetName, if some.displayedAttributes.contains("*") { .None } else { .Some(some.displayedAttributes.clone()) })?
+        let t = some.typoTolerance
+        let typing = Typing { on: t.enabled, one: t.minWordSizeForTypos.oneTypo, two: t.minWordSizeForTypos.twoTypos, words: t.disableOnWords.clone(), fields: t.disableOnAttributes.clone() }
+        let hits: Vec<str> = ["[${std.json.encode<str>(h.0)},${h.1}]" for h in find_values(s, w.facetName, w.facetQuery, w.locales, typing, faceting, finder)]
+        return "[${std.text.join(hits, ",")}]"
     }
     if q.opt_field("sort")? is .Some(_) { return sorted_answer(s, rules, finder, std.json.decode<Sorted>(question)?)? }
     let bits: Vec<u64> = []
@@ -171,23 +237,11 @@ priv fn one_answer(s: sic.index.Snapshot, rules: Rules, faceting: Faceting, ques
     for i in 0..s.windows() {
         let w = sic.index.Window.new(i)
         if !finder.find(s, w, mut room, mut bits) { continue }
-        for d in bits_of(bits, w) {
+        for d in documents_of(bits, w) {
             if out.byte(out.len() - 1) != '[' { out.push(",") }
             out.push(std.json.encode<str>(s.key(d) ?? "?"))
         }
     }
     out.push("]}")
-    out
-}
-
-priv fn bits_of(bits: [u64], w: sic.index.Window) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for i in 0..bits.len() {
-        let x = bits[i]
-        while x != 0 {
-            out.push(w.start + (i * 64 + x.trailing_zeros()).to_u32())
-            x &= x - 1
-        }
-    }
     out
 }
