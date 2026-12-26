@@ -7,7 +7,7 @@ standard library. The reference process always binds a fresh loopback port
 and uses a disposable database. Run measurements through the lab scheduler.
 
 ```sh
-blood build --release sic.vector.main -o "$work/sic-vector"
+blood build --release sic.embedders.main -o "$work/sic-vector"
 python3 -B conformance/vector/cases.py "$work/sic-vector" "$meili" "$work"
 python3 -B conformance/vector/service.py "$work/sic-vector"
 python3 -B conformance/vector/compare.py "$work/sic-vector" "$meili" "$work" 10000 384 --methods sic meili ivf graph rescore

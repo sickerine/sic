@@ -28,7 +28,8 @@ Each folder is a package of the workspace, and each may use only those above it.
 | `index` | One index on disk: segments, the dictionary of words, postings with positions, columns for filtering and sorting, stored documents, writing, merging, snapshots. |
 | `filter` | The filter language, facet counts, facet search, sorting by value and by distance, distinct. |
 | `embed` | Turns text into vectors on the processor. |
-| `vector` | Vectors: storage, quantization, nearest neighbours, embedders and their templates. |
+| `vector` | Vector storage, quantization, nearest neighbours and hybrid ranking. |
+| `embedders` | Embedder settings, templates, fragments and calls to embedding services. |
 | `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
 | `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
 | `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
