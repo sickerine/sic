@@ -68,7 +68,7 @@ def throughput(client, bodies, expected, count, rounds):
 def run(args):
     plan = SETS[args.dataset]
     files = sorted(args.data.glob(plan["files"]), key=lambda f: int(re.sub(r"\D", "", f.name) or 0))
-    sample = questions(plan, list(map(str, files[:args.files])), args.count)
+    sample = questions(plan, list(map(str, files[:args.files])), args.count, args.seed)
     kinds = args.kinds.split(",")
     bodies = [json.dumps(q) for kind in kinds for q in sample[kind]]
     if not (args.folder / "data").is_dir():
@@ -108,6 +108,7 @@ if __name__ == "__main__":
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--files", type=int, help="same file count as bench.py --files")
     parser.add_argument("--kinds", default=",".join(KINDS))
+    parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--clients", type=int, default=16)
     parser.add_argument("--count", type=int, default=5)
     parser.add_argument("--rounds", type=int, default=5)

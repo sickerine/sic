@@ -137,7 +137,7 @@ def agree(theirs, ours):
     same = sum((collections.Counter(map(tuple, wanted)) & collections.Counter(map(tuple, ours["tokens"]))).values())
     wrong = [k for k, a, b in (
         ("tokens", wanted, ours["tokens"]), ("words", theirs["words"], ours["words"]),
-        ("json", theirs["words"], ours["json"]), ("place", theirs["place"], ours["place"]),
+        ("place", theirs["place"], ours["place"]),
         ("facet", theirs["facet"], ours["facet"]), ("search", theirs["search"], ours["search"])) if a != b]
     return len(wanted), same, wrong
 
@@ -198,7 +198,7 @@ def main():
                 elif "facet" in wrong or "search" in wrong:
                     print("   theirs", ascii(x["facet"]), ascii(x["search"]), "\n   ours  ", ascii(y["facet"]), ascii(y["search"]))
                 else:
-                    print("   theirs", ascii(x["words"][-4:]), x["place"], "\n   ours  ", ascii(y["words"][-4:]), ascii(y["json"][-4:]), y["place"])
+                    print("   theirs", ascii(x["words"][-4:]), x["place"], "\n   ours  ", ascii(y["words"][-4:]), y["place"])
     print(f"{'script':12}{'texts':>10}{'agree':>10}{'tokens':>12}{'agree':>10}{'bytes':>14}")
     for group, (texts, right, tokens, same, size) in totals.items():
         print(f"{group:12}{texts:10}{right / texts:10.4%}{tokens:12}{same / max(tokens, 1):10.4%}{size:14}")

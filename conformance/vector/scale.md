@@ -340,3 +340,200 @@ median of 367 logical pages for topic and 989 for random. It recovers all
 ten results of the corresponding compressed scan. The .663 float recall
 for topic is still below the unfiltered .778. Keeping a float part is
 necessary if a selective filter must be scored against the originals.
+
+## One million titles from the shared half-precision matrix
+
+These runs use the Linux PC and the first million Lattice rows of the
+512-wide half-precision matrix. Hold out 100 float32 title queries and
+normalize after cutting both inputs to the desired width. Each width
+has its own exact cosine oracle. Use `stream.py` with `--rows 1000000
+--groups 32 --leaves 32 --chunk 250000 --probes 1 4 16 64 256 1024`.
+Each of the four runs uses the same 24,576-row sample for its width.
+One build and merge took 12.38 s at 384 dimensions and 14.86 s at 512.
+The merged files took 72.422 and 72.557 bytes per row, respectively.
+The 384-dimensional run used one core. The 512-dimensional run used
+the shared timing pool. Both search one query at a time.
+
+| Lists | 384 recall | Mapped ms | Evicted ms | Pages | 512 recall | Mapped ms | Pages |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | .566 | .218 | 3.058 | 36 | .525 | .234 | 34 |
+| 4 | .708 | .559 | 5.943 | 150 | .694 | .555 | 124 |
+| 16 | .765 | 1.323 | 9.304 | 460 | .749 | 1.467 | 410.5 |
+| 64 | .779 | 4.459 | | 1624.5 | .775 | 5.008 | 1566.5 |
+| 256 | .785 | 15.013 | | 5364 | .792 | 15.790 | 5306 |
+| 1024 | .782 | 51.094 | | 17579 | .797 | 49.419 | 17579 |
+
+The mixed code uses two bits for 128 rotated coordinates and one for
+each of the remaining 256. The 512-dimensional code uses signs throughout.
+At 384 dimensions the last increase in probes allowed approximate scores
+to displace three correct hits out of 1,000. Rerunning the first three
+budgets with `scale.py --cold` returned the same ids. The p95 latencies
+under eviction were 8.28, 33.83 and 37.09 ms on the shared Linux host.
+
+### Linux baselines
+
+Rebuild the first 10,000 original float32 Lattice title rows at 384
+dimensions and query the same 100 held-out titles. This is a separate
+run on the Linux PC with 8 groups and 8 leaves for the mixed code, FAISS
+1.16.1 and Meilisearch 1.60.1. Build times are single observations on
+a shared machine. The size for Meilisearch is growth in allocated
+index database blocks. HTTP timings include serialization and transport.
+FAISS and the list search start with an in-memory query vector.
+
+| Method | Build s | B/row | Median ms | Recall@10 |
+|---|---:|---:|---:|---:|
+| Meilisearch | 15.88 | 4364.3 | 2.413 | .987 |
+| FAISS IVF | .060 | 1559.4 | .041 | .867 |
+| FAISS HNSW | .375 | 1680.0 | .085 | .984 |
+| 4 lists | .185 | 74.9 | .071 | .635 |
+| 16 lists | | | .151 | .713 |
+| 64 lists | | | .582 | .781 |
+
+## Ten million OpenAlex titles
+
+On one core of the Linux PC, extend the same title sample with additional
+works from the same snapshot. Keep the original 100 held-out queries. Cut
+the shared 512-wide float16 rows and float32 queries to 256 dimensions,
+normalize in float32 and compute the exhaustive cosine neighbors in blocks.
+Train 64 groups of 64 leaves on 98,304 evenly spaced sample rows. Write
+twenty runs of 500,000 vectors and merge. This produced 721,130,792 bytes
+including the table, directory, document numbers and factors, or 72.113
+bytes per row. No source vectors, refinement or optional filter lookup
+are in that total. The timed build including source conversion and
+compaction took 413.3 seconds once on a busy disk. This run wrote the
+expanded chunks to disk. Use `TMPDIR` on tmpfs to avoid those writes.
+A 10,000-row control produced byte-identical lists, centers and queries
+from seven such chunks and from a single disk-backed chunk.
+
+```sh
+python3 -B conformance/vector/scale.py "$work/large" 256 --binary "$work/vector" --probes 0 1 4 16 64 256 --ceiling
+python3 -B conformance/vector/scale.py "$work/large" 256 --binary "$work/vector" --probes 1 4 16 --cold
+```
+
+With `--ceiling` the driver measures overlap against one separate
+exhaustive scan of all codes. That scan recovered 829 of 1,000 exact
+neighbors. Zero probes includes the query preparation and leaf ordering
+without reading any list rows. The table reports the five-pass sweep
+with this comparison enabled.
+
+| Lists | Recall@10 | Overlap with full codes | Median ms | p95 ms | Pages | Bytes |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | | | .466 | .602 | 0 | 0 |
+| 1 | .533 | .558 | .634 | 1.094 | 79.5 | 321336 |
+| 4 | .697 | .787 | 1.013 | 2.190 | 344.5 | 1397448 |
+| 16 | .770 | .901 | 2.155 | 5.360 | 1099 | 4435308 |
+| 64 | .803 | .955 | 6.497 | 14.911 | 4054 | 16395372 |
+| 256 | .816 | .975 | 21.830 | 34.884 | 14158.5 | 57351780 |
+
+At 64 probes the search already recovers 95.5% of the full code ranking
+but only 80.3% of the exact neighbors. Larger probe budgets alone did
+not reach .95 exact recall. Only the one-list search came in under one
+millisecond and even that read 79.5 logical pages at the median.
+At 465 million rows, extrapolating the records alone gives
+465,000,000 × 72 = 33.48 GB. Add the chosen routing table, list offsets
+and any optional filter lookup (465,000,000 × 8 = 3.72 GB in memory).
+No latency or recall at 465 million was measured.
+
+Requesting file eviction before each query returned identical ids at
+one, four and sixteen probes. Median latencies were 2.768, 5.455 and
+38.643 ms, and p95 latencies were 18.491, 35.752 and 98.296 ms. These
+are measurements with other jobs using the disk. The explicit-read
+fixture used up to two workers on a single physical core in this run.
+
+### Scaling the same title queries
+
+Pair the first million rows of the shared matrix with all ten million.
+Train on 24 rows per leaf, using 1,024 and 4,096 leaves respectively.
+Both searches use the same 100 queries, Lattice 256, unit vectors,
+cosine and a single Linux PC core. Alternate corpus order on each of
+five passes for each probe count. Start a fresh reader per pass with
+warm filesystem cache. As above, time routing through selection.
+These are medians of per-pass medians. Values in the last column are
+ratios of the unrounded timings.
+
+| Lists | 1M recall | 10M recall | 1M ms | 10M ms | Ratio |
+|---:|---:|---:|---:|---:|---:|
+| 0 | | | .119 | .509 | 4.27 |
+| 1 | .494 | .533 | .190 | .660 | 3.48 |
+| 4 | .731 | .697 | .385 | 1.186 | 3.09 |
+| 16 | .794 | .770 | .937 | 2.717 | 2.90 |
+| 64 | .832 | .803 | 2.644 | 8.155 | 3.08 |
+| 256 | .849 | .816 | 9.126 | 25.055 | 2.75 |
+
+Routing ranks every leaf. It grew by 4.27× when the number of leaves
+quadrupled. Average list length grew 2.5×. At 16 probes the median
+requested bytes grew from 1.62 to 4.44 MB, or 2.74×. Total search
+times at 16 and 64 probes grew close to √10. Two sizes do not establish
+a scaling law, and recall also changed.
+
+To prepare the million-row prefix, use
+`scale.py "$work/paired" 256 --source "$work/shared" --width 512 --n 1000000`.
+Build with `--build 32 32 2`. In one separate Linux PC run, this took
+9.07 seconds at 72.287 bytes per row. Scanning all 1,024 lists took
+28.304 ms median at .849 recall. On the same rows and queries FAISS IVF
+with 1,000 lists and 100 probes took 5.68 seconds to build at 1,033
+bytes per row, 4.601 ms median at .896 recall. See the timing scopes
+above. This comparison does not establish a speedup.
+
+### Filtered rankings on that prefix
+
+Use `--allowed --probes 1024 16384 65536 --ceiling` on the 256-dimensional
+million-row prefix. The three budgets count matching rows. The full
+column is recall against exact cosine after scoring every matching code.
+The last column compares the 65,536-row budget with that full code ranking.
+
+| Mask | Share | 1024 | 16384 | 65536 | Full | Overlap |
+|---|---:|---:|---:|---:|---:|---:|
+| Random | 0.1% | .857 | .857 | .857 | .857 | 1 |
+| Random | 1% | .818 | .848 | .848 | .848 | 1 |
+| Random | 10% | .679 | .850 | .867 | .868 | .997 |
+| Random | 50% | .573 | .807 | .829 | .842 | .969 |
+| Topic | 0.1% | .673 | .673 | .673 | .673 | 1 |
+| Topic | 1% | .517 | .712 | .712 | .712 | 1 |
+| Topic | 10% | .600 | .771 | .792 | .782 | .954 |
+| Topic | 50% | .584 | .778 | .812 | .829 | .965 |
+
+At the two smallest shares 16,384 matching rows cover everything, yet
+topic recall stays lower than random recall. The original vectors are
+still necessary to guarantee exact results for those filters.
+
+### Scheduling cold reads
+
+The earlier reader issued parallel positional reads for up to 16
+coalesced ranges in file order, then scored the whole batch. The new
+reader orders ranges by their nearest leaf, asks Linux to fetch each
+range with WillNeed, and marks the individual reading descriptors Random.
+Workers score their range as soon as it returns. Only local top hits
+need to be combined. Reuse the same lists, table and 100 queries at 10M
+on the Linux PC. Build the old reader from commit dd2b354 and the new
+one from e3153e1. Run [disk.py](disk.py) on the same pool of eight
+physical cores with two hardware threads each.
+
+```sh
+python3 -B conformance/vector/disk.py "$work/large" "$before" "$after" --queries 100 --probes 1 16
+```
+
+Alternate reader and worker order across five passes. Every query runs
+after requesting eviction of the list file, with a fresh mapping. Check
+every returned id and score against the mapped search. Input MB is the
+median of five mean Linux child process input counts (ru_inblock × 512
+per query), including directory reads and process startup. Requested MB
+is the mean of the actual spans. The timing scope starts after startup
+and directory validation. Zero probes on a 20-query control charged
+131,072 input bytes.
+
+| Lists | Workers | Requested MB | Earlier input MB | New input MB | Earlier ms | New ms | Earlier p95 | New p95 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2 | .505 | .808 | .640 | 7.133 | 3.692 | 19.370 | 11.093 |
+| 1 | 16 | .505 | .808 | .640 | 7.144 | 3.646 | 18.478 | 14.431 |
+| 16 | 2 | 5.945 | 8.168 | 6.130 | 51.253 | 5.588 | 106.309 | 65.224 |
+| 16 | 16 | 5.945 | 8.165 | 6.130 | 17.537 | 10.449 | 48.479 | 66.304 |
+
+At 16 probes with two workers the earlier reader charged 2.09 MB above
+the requested ranges and directory. With explicit prefetch and automatic
+read-ahead disabled, about 55 kB remained, consistent with page rounding.
+These counts show excess reads in the guest. They cannot identify which
+requests reached physical media or quantify caching below Linux. The
+timings include contention with other disk users. Adding workers improved
+the earlier median while worsening the new one. At 16 workers the new
+p95 was higher than the earlier p95.

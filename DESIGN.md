@@ -31,6 +31,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 | `vector` | Vector storage, quantization, nearest neighbours and hybrid ranking. |
 | `embedders` | Embedder settings, templates, fragments and calls to embedding services. |
 | `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
+| `rhai` | Reads and runs scripts in Rhai, the language in which a function edits documents. |
 | `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
 | `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
 | `bm25` | The first engine, which ranks like Lucene. Its scanner, encoder, columns and store are the starting point for `index`; what's still useful moves there. It stays for an Elasticsearch-style API later on. |
@@ -51,6 +52,7 @@ An index is a few immutable files, plus a manifest that says which of them count
 - **Postings**: each block of up to 128 documents stores packed gaps or a bitmap, whichever takes less room. A skip gives the last row and the offsets of the block and its positions. A count or an intersection can leave positions unread. Positions count from the start of the document, with fields laid end to end. Field lengths include holes left by punctuation, stop words and arrays, so the index keeps the word count separately when it differs. Common prefixes and pairs of very common words may get lists of their own where measurements show they're worth their space.
 - **Columns**: per filterable or sortable field, the distinct values in order and which documents have them.
 - **Documents**: compressed, and readable one at a time.
+- **Keys**: a segment of consecutive decimal keys needs only the first number, the count and any shared prefix. Otherwise the index stores sorted numbers in Elias–Fano form and a permutation relating the sorted order to the rows. Sparse links let a lookup follow that permutation backwards. Keys with leading zeros, mixed prefixes or longer numbers keep their exact text. Small segments use the shorter representation.
 
 ## Ranking
 

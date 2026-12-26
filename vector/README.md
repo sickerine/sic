@@ -115,11 +115,19 @@ failure state. Use `clustered(bytes)` before opening an attachment. For
 compressed data call `Lists.open` with the snapshot's table. Open everything
 else with `Part.open`. An empty shared table keeps all writes exact.
 
-For explicit disk reads, issue the ranges from `lists.spans` together.
-`lists.scan_read(route, spans, blocks, mut search) { doc => live(doc) }?`
-takes one response per range in request order. Submit subsets of the ranges
-to bound the number of outstanding reads. The release fixture uses up to
-16 concurrent range requests and enables F_NOCACHE on macOS.
+For explicit disk reads, pass the sorted ranges from `lists.spans` or
+`lists.filtered` to `lists.nearest(route, spans)?`. A range covering
+several leaves goes out with the closest one. Issue a batch together.
+As each response arrives a worker can call
+`lists.scan_read(route, spans, blocks, mut local) { doc => live(doc) }?`
+on just its own range. Keep the requested number of hits in each worker.
+Combine those disjoint results with `search.include(local.results(.None))`
+and shift scores only on the final result.
+
+The release fixture issues up to 16 ranges at once. Linux receives
+WillNeed for the whole batch before any worker waits for bytes, and
+Random on the readers to avoid fetching adjacent ranges. On macOS
+the readers use F_NOCACHE for the disk measurement.
 
 ### Searching a live filter
 
