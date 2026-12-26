@@ -17,14 +17,17 @@ def prepare(src, dst, width, d, n):
     if src.resolve() == dst.resolve():
         raise ValueError('Use a separate directory for the benchmark files')
     dst.mkdir(exist_ok=True)
-    data = vectors(src/'data', width)
+    if (src/'data').exists():
+        data = vectors(src/'data', width)
+    else:
+        data = np.memmap(src/'data.f16', mode='r', dtype='<f2').reshape(-1, width)
     assert n <= len(data) and d <= width
     q = normalize(vectors(src/'queries', width)[:, :d])
     q.tofile(dst/'queries')
     similarity = np.empty(n, dtype='f4')
     with open(dst/'data', 'wb') as out:
         for start in range(0, n, 8192):
-            chunk = normalize(data[start:min(n,start+8192), :d])
+            chunk = normalize(data[start:min(n,start+8192), :d].astype("f4", copy=False))
             chunk.tofile(out)
             similarity[start:start+len(chunk)] = chunk @ q[0]
     for label, ids in [('random', np.random.default_rng(1234).permutation(n)),
@@ -129,7 +132,7 @@ def query(binary, folder, probes, mask='all', k=10, rounds=5, cold=False, filter
     return ids, scores, np.asarray(stats)
 
 
-def sweep(binary, folder, probes, filters, cold=False, filtered=False):
+def sweep(binary, folder, probes, filters, cold=False, filtered=False, ceiling=False):
     with np.load(folder/'truth.npz') as wanted:
         for m in (list(wanted) if filters else ['all']):
             if filtered and m == "all":
@@ -143,8 +146,14 @@ def sweep(binary, folder, probes, filters, cold=False, filtered=False):
                 per_run = stats.reshape(-1,len(ids),3)
                 ms,pages,size = np.median(np.median(per_run,axis=1),axis=0)
                 rows.append((count,ids,round(ms,5),round(np.percentile(stats[:,0],95),5),pages,size))
+            reference = rows[-1][1]
+            if ceiling:
+                with open(folder/'lists','rb') as f:
+                    lists = int.from_bytes(f.read(16)[12:16],'little')
+                reference,_,_ = query(binary, folder, lists, m, rounds=1)
+                print(m,'full',lists,round(recall(reference,wanted[m]),4),flush=True)
             for count,ids,*numbers in rows:
-                print(m,count,round(recall(ids,wanted[m]),4),round(recall(ids,rows[-1][1]),4),
+                print(m,count,round(recall(ids,wanted[m]),4),round(recall(ids,reference),4),
                       *numbers,flush=True)
 
 
@@ -161,6 +170,7 @@ if __name__ == '__main__':
     p.add_argument('--filters', action='store_true')
     p.add_argument('--allowed', action='store_true',help='Count allowed rows instead of lists')
     p.add_argument('--cold', action='store_true')
+    p.add_argument('--ceiling',action='store_true',help='Compare with one exhaustive code scan')
     a = p.parse_args()
     if a.source:
         prepare(a.source,a.folder,a.width or a.dims,a.dims,a.n)
@@ -168,4 +178,4 @@ if __name__ == '__main__':
     if a.build:
         build(a.binary,a.folder,a.dims,*a.build)
     if a.probes:
-        sweep(a.binary,a.folder,a.probes,a.filters or a.allowed,a.cold,a.allowed)
+        sweep(a.binary,a.folder,a.probes,a.filters or a.allowed,a.cold,a.allowed,a.ceiling)
