@@ -26,6 +26,10 @@ directions, among mixed numbers, texts, lists and nothing, with distinct by any 
 the exact matching IDs with a facet of the same name. The test also checks score detail member order. Geo points lie along the equator, with the target at (0, 0).
 The movie test uses the public plain search function and includes all fields by default.
 
+After deletions leave fewer than 100 distinct spellings for a prefix, sic scores reversed
+matches like a fresh Meilisearch 1.60.1 dump import, while the running Meilisearch index
+can retain the old proximity scores.
+
 The timing test verifies answers before timing. It builds a fresh on-disk index with
 300,000 short titles, warms each query once and reports the median of five runs. The
 Meilisearch number includes local HTTP and JSON. The Blood number measures the query
