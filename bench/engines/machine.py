@@ -5,6 +5,7 @@ Needs root and control groups of version 2. Which cores it gets is up to `taskse
 import ctypes, os, re, threading, time
 
 MEMORY = int(os.environ.get("MEMORY", 8 << 30))
+PARENT = os.environ.get("CGROUP", "/sys/fs/cgroup")  # a group that isn't managed by anyone else, or the top one
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 
@@ -13,7 +14,9 @@ class Group:
     """Holds a process and everything it starts: at most MEMORY, cached files included, and nothing swapped out."""
 
     def __init__(self, name):
-        self.path = f"/sys/fs/cgroup/engines-{name}"
+        self.path = f"{PARENT}/engines-{name}"
+        with open(PARENT + "/cgroup.subtree_control", "w") as f:
+            f.write("+memory +io")
         os.makedirs(self.path, exist_ok=True)
         self.write("memory.max", MEMORY), self.write("memory.swap.max", 0)
         self.peak, self.over = 0, False
