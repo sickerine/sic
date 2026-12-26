@@ -185,3 +185,153 @@ missed 205 out of 1,000 neighbors. One list met the page budget but missed
 was reached. No ten-million-row measurement is implied. At 465 million
 rows the 88-byte records alone would occupy 40.92 GB in decimal units,
 before centers, offsets, filesystem overhead or any refinement data.
+
+## Residual precision
+
+These experiments use the Linux PC (16 Zen 5 cores, 30 GiB for Linux).
+All comparisons within this section use 100 held-out OpenAlex titles, 384
+dimensions, exact float32 cosine and the same list assignments within each
+corpus. [precision.py](precision.py) reads a completed list build, estimates
+a mean for each leaf from all of its members and scores every code in blocks.
+It is a quality simulation. No latency, disk throughput or packed SIMD
+implementation is inferred from it.
+
+For one or two bits, store signs or signed odd integers of magnitude 1 or 3.
+For two bits test every possible transition threshold in descending order
+of residual magnitude, maximizing cosine. The other mixed or wider widths
+use a grid search followed by three scale updates. A mixed width gives the
+extra bits to the first coordinates after the rotation. The rotation uses a
+fixed-seed Gaussian QR decomposition. The per-row factors are rounded to
+IEEE float16. See the [estimator](https://vectordb-ntu.github.io/RaBitQ-Library/rabitq/estimator/)
+and [scaling search](https://vectordb-ntu.github.io/RaBitQ-Library/rabitq/quantizer/).
+
+| 10,000 titles, two bits throughout | Keep norm | Correct projection | Correct squared distance |
+|---|---:|---:|---:|
+| Raw, fixed threshold | .820 | .823 | .823 |
+| Raw, all thresholds | .824 | .825 | .825 |
+| Rotated, all thresholds | .814 | .816 | .816 |
+| Residual, fixed threshold | .828 | .831 | .865 |
+| Residual, all thresholds | .828 | .832 | .865 |
+| Rotated residual, fixed threshold | .824 | .830 | .867 |
+| Rotated residual, all thresholds | .836 | .844 | .868 |
+
+Code bytes in this table exclude the four-byte id, two 16-bit factors and
+shared routing data. Each split column uses the high bits of the same
+code to select 100 candidates. It then ranks those candidates by their
+full-code scores. This costs another pair of 16-bit factors. The prefix
+and refinement occupy separate arrays in list order. Page counts use
+the byte offsets of the 100 fine records in a 4 KiB page model. The
+simulation computes all full scores to compare the two rankings.
+
+| Code B | 10k full | 10k scan 48 | 10k scan 64 | 1M full | 1M scan 48 | 1M scan 64 | 1M extra pages 48 / 64 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 48 | .753 | | | .691 | | | |
+| 64 | .783 | .783 | | .728 | .727 | | 54 / — |
+| 96 | .868 | .866 | .867 | .802 | .803 | .807 | 71.5 / 65 |
+| 128 | .904 | .902 | .905 | .834 | .831 | .836 | 81 / 78 |
+| 160 | .934 | .930 | .932 | .866 | .863 | .865 | 85 / 82.5 |
+
+A 48-byte scan followed by 160-byte refinement gains .172 recall over
+scanning 48 bytes alone at one million rows, at the cost of 116 extra bytes
+per stored row and 85 additional pages per query. Scanning all 160 bytes
+gains another .003. Gains over the full-code scan at some widths are
+possible when truncation excludes a false positive. The 48-byte shortlist
+contains .969 of the true ten, so better refinement is still possible.
+These split representations are experiments. The engine does not retain
+a second file of fine bits.
+
+### Overlapping lists
+
+For 10,000 titles, reuse the first assignment and rank the normalized means
+of all 64 lists. Assign a second list to the fraction with the smallest
+difference in squared distance between their assigned and alternate means.
+Compare the nearest alternative with a [SOAR](https://arxiv.org/abs/2404.00774)
+penalty of 1.5 times the squared projection of the alternate residual on
+the primary residual direction. The table counts coverage of exact neighbors
+before quantization, with duplicate ids counted once.
+
+| Second assignment | 4 lists | Median unique rows | 16 lists | Median unique rows |
+|---|---:|---:|---:|---:|
+| None | .739 | 841 | .890 | 2826 |
+| Nearest, 10% | .800 | 868 | .919 | 2969 |
+| Penalized, 10% | .799 | 872 | .918 | 2987 |
+| Nearest, 25% | .832 | 972 | .936 | 3162 |
+| Penalized, 25% | .823 | 962 | .933 | 3191 |
+| Nearest, all | .869 | 1179 | .962 | 4113 |
+| Penalized, all | .867 | 1276 | .963 | 4296 |
+
+The extra copies improve coverage at a fixed list count. This comparison
+does not hold bytes read constant. No second assignment is stored by the
+production writer.
+
+### Repeating the measurements
+
+```sh
+python3 -B conformance/vector/precision.py "$work/oa10k"
+python3 -B conformance/vector/precision.py "$work/oa384"
+python3 -B conformance/vector/corpus.py "$work/shared" "$model_dir" "$works"/*.ndjson "$more"/*.gz --width 512 --half
+python3 -B conformance/vector/stream.py "$work/vector" "$work/shared" "$work/large" --rows 10000000 --dims 256
+```
+
+[stream.py](stream.py) expands and normalizes only the current block of
+the 512-dimensional half-precision source. It computes exhaustive cosine
+in blocks, trains once on a deterministic sample, then sends at most
+500,000 rows per run through the Blood writer. It merges the mapped runs
+through the same compaction primitive as the engine. The elapsed total
+includes converting the source and the sample build, excluding the oracle.
+The sample build also encodes the sample rows and discards those codes.
+The working directory holds the input chunk and temporarily both the
+source runs and the merged codes. Use a separate output folder per run.
+
+## The 64-byte engine on Linux
+
+On the same PC, one million OpenAlex titles, Lattice 256, 100 held-out
+queries, 32 groups and 32 leaves. These are separate runs of the Blood
+fixture against the same normalized float32 inputs and exact answers.
+The original build used 72.2828 B per row and took 9.91 s including 4.09 s
+training. The corrected build used 72.2869 B and took 21.89 s including
+11.82 s training. Training includes a final sample pass for the mean
+projection. Build times are single observations on a shared host.
+
+| Lists | Original recall | Corrected recall | Original ms | Corrected ms | Corrected p95 ms | Pages |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | .496 | .536 | .199 | .154 | .325 | 39 |
+| 4 | .654 | .711 | .338 | .305 | .804 | 122.5 |
+| 16 | .732 | .805 | .830 | .853 | 2.336 | 407.5 |
+| 64 | .764 | .838 | 2.548 | 2.273 | 4.213 | 1454.5 |
+| 256 | .773 | .853 | 8.224 | 7.536 | 10.532 | 5244 |
+| 1024 | .778 | .856 | 28.587 | 25.854 | 32.920 | 17579 |
+
+The original 384-wide layout on the same machine used 88.418 B per row.
+It reached .493, .678, .749, .784, .795 and .795 recall at the same
+budgets. The measured median milliseconds were .244, .480, 1.290, 3.835,
+11.951 and 41.089. The 256-dimensional corrected engine uses sample
+means, a signed Walsh-Hadamard transform and an eight-bit query. It has
+a different oracle from the 384-dimensional precision study.
+
+### Filter budgets
+
+Use `--allowed --probes 1024 16384 65536 1000000` to ask for matching
+rows instead of lists. The following PC measurements use the original
+256-dimensional codes and one million title rows. The fixture prepares
+the segment lookup and the live filter before the timed queries. It
+reports both costs on stderr. A changing filter must pay for each new
+selection. At 1,000 rows the lookup and filter in one run took 52.76 ms
+and .371 ms respectively. A wide mask can be much more expensive.
+
+| Mask | Share | 1024 | 16384 | 65536 | Full | Overlap with full at 65536 |
+|---|---:|---:|---:|---:|---:|---:|
+| Random | 0.1% | .805 | .805 | .805 | .805 | 1 |
+| Random | 1% | .727 | .760 | .760 | .760 | 1 |
+| Random | 10% | .648 | .767 | .781 | .782 | .995 |
+| Random | 50% | .532 | .714 | .758 | .765 | .966 |
+| Topic | 0.1% | .663 | .663 | .663 | .663 | 1 |
+| Topic | 1% | .568 | .747 | .747 | .747 | 1 |
+| Topic | 10% | .571 | .712 | .734 | .733 | .986 |
+| Topic | 50% | .528 | .686 | .729 | .750 | .966 |
+
+At 0.1% the planner touches 72,000 code bytes in either mask, covering a
+median of 367 logical pages for topic and 989 for random. It recovers all
+ten results of the corresponding compressed scan. The .663 float recall
+for topic is still below the unfiltered .778. Keeping a float part is
+necessary if a selective filter must be scored against the originals.
