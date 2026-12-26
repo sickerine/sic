@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measures a server that speaks Meilisearch's API: load time, memory, disk and search times.
 
-    bench.py SERVER SET DATA [--keep DIR] [--files N] [--searches N] [--out FILE]
+    bench.py SERVER SET DATA [--keep DIR] [--files N] [--searches N] [--seed N] [--out FILE]
 
 SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the folder with its files.
 The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
@@ -112,9 +112,9 @@ def titles(files, field):
     return found
 
 
-def questions(plan, files, count):
-    """Kinds of searches, each with as many questions as asked for."""
-    chance = random.Random(1)
+def questions(plan, files, count, seed=1):
+    """Kinds of searches, each with as many questions as asked for. Another seed gives other questions."""
+    chance = random.Random(seed)
     texts = [re.findall(r"\w+", t) for t in titles(files, plan["text"])]
     texts = [t for t in texts if len(t) > 2]
 
@@ -155,6 +155,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("server"), p.add_argument("set", choices=SETS), p.add_argument("data")
     p.add_argument("--keep"), p.add_argument("--searches", type=int, default=200), p.add_argument("--out")
+    p.add_argument("--seed", type=int, default=1)
     p.add_argument("--files", type=int, help="load only the first of the files")
     a = p.parse_args()
     plan = SETS[a.set]
@@ -180,34 +181,34 @@ def main():
     result["documents"] = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
     result["disk_bytes"] = disk(folder)
     result["searches"] = {}
-    for kind, bodies in questions(plan, files, a.searches).items():
+    for kind, bodies in questions(plan, files, a.searches, a.seed).items():
         took = []
         try:
             for body in bodies:
-                if sum(took) > 20_000:
+                if sum(t for t, _ in took) > 20_000:
                     print(f"{kind}: stopped after {len(took)} of {len(bodies)} questions")
                     break
                 body = json.dumps(body)
                 began = time.perf_counter()
                 client.ask("POST", "/indexes/docs/search", body)
-                took.append((time.perf_counter() - began) * 1000)
+                took.append(((time.perf_counter() - began) * 1000, body))
         except SystemExit as refusal:
             print(f"{kind}: left out, {refusal}")
             continue
         if not took:
             continue
-        first, took = took[0], sorted(took)
+        slowest, first, took = max(took)[1], took[0][0], sorted(t for t, _ in took)
         result["searches"][kind] = {"first": round(first, 3), "p50": round(took[len(took) // 2], 3),
-                                    "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3)}
+                                    "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3), "slowest": slowest}
     result["search_cpu_seconds"], result["search_memory_bytes"] = stop(process)
     if not a.keep:
         shutil.rmtree(folder)
     for name, value in result.items():
         if name != "searches":
             print(f"{name:20} {value / 1e6:.1f} MB" if name.endswith("bytes") else f"{name:20} {value}")
-    print(f"{'milliseconds':20} {'first':>9} {'p50':>9} {'p95':>9} {'max':>9}")
+    print(f"{'milliseconds':20} {'first':>9} {'p50':>9} {'p95':>9} {'max':>9}  slowest")
     for kind, t in result["searches"].items():
-        print(f"{kind:20} {t['first']:9.2f} {t['p50']:9.2f} {t['p95']:9.2f} {t['max']:9.2f}")
+        print(f"{kind:20} {t['first']:9.2f} {t['p50']:9.2f} {t['p95']:9.2f} {t['max']:9.2f}  {t['slowest']}")
     if a.out:
         json.dump(result, open(a.out, "w"), indent=1)
 
