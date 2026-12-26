@@ -9,7 +9,6 @@ first run fetches Meilisearch from $MEILISEARCH_SOURCE, a URL or a folder, and b
 which takes some minutes. Any number of runs can go on at once.
 """
 
-import argparse
 import collections
 import fcntl
 import hashlib
@@ -23,9 +22,10 @@ import tempfile
 import time
 from pathlib import Path
 
+from score import WORK, arguments, program, report
+
 HERE = Path(__file__).resolve().parent
 OFFICIAL = HERE / "official"
-WORK = Path(os.environ.get("SIC_CONFORMANCE_DIR", "~/.cache/sic-conformance")).expanduser().resolve()
 SOURCE = os.environ.get("MEILISEARCH_SOURCE", "https://github.com/meilisearch/meilisearch")
 CHECKOUT = WORK / "meilisearch"
 
@@ -172,38 +172,18 @@ def explain(name, output):
     return failure
 
 
-def cause(failure):
-    """Failures with the same cause are likely to have this in common."""
-    request = failure.get("request")
-    where = ""
-    if request:
-        path = re.sub(r"\?.*", "", request["path"])
-        path = re.sub(r"^/indexes/[^/]+", "/indexes/*", path)
-        path = re.sub(r"^/(tasks|batches|keys|webhooks|dynamic-search-rules)/[^/]+", r"/\1/*", path)
-        status = failure.get("response", {}).get("status", "no answer")
-        where = f"{request['method']} {path} -> {status}: "
-    message = re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27}|\d+", "*", failure["message"].split("\n")[0])
-    return where + message[:120]
-
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("binary", type=Path)
-    parser.add_argument("filter", nargs="?", default="")
+    parser = arguments(__doc__)
     parser.add_argument("--jobs", type=int, default=4, help="tests at a time, each with at most a server of its own")
-    parser.add_argument("--against", type=Path, help="an earlier run; otherwise the last one of the same binary")
-    parser.add_argument("--out", type=Path, help="where to write the results")
     parser.add_argument("--left-out", action="store_true", help="also run what left-out.txt leaves out")
     options = parser.parse_args()
-    binary = options.binary.resolve()
-    if not os.access(binary, os.X_OK):
-        sys.exit(f"{binary} isn't a program")
+    options.binary = program(options.binary)
     lock = set_up()
 
     rules = {} if options.left_out else left_out()
     results, selected = {}, []
-    for program in PROGRAMS:
-        package, target, prefix = program
+    for tests in PROGRAMS:
+        package, target, prefix = tests
         listing = [str(WORK / "bin" / f"{package}-{target}"), "--list", "--format", "terse"]
         listing = subprocess.run(listing, check=True, capture_output=True, text=True).stdout
         names = [prefix + line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
@@ -211,7 +191,7 @@ def main():
         for name in names:
             if any(name.startswith(start) for start in rules):
                 results[name] = ("skipped", "")
-        selected.append((program, [name for name in names if name not in results]))
+        selected.append((tests, [name for name in names if name not in results]))
     if not any(names for _, names in selected) and not results:
         sys.exit(f"no test has {options.filter!r} in its name")
 
@@ -219,73 +199,27 @@ def main():
     (WORK / "tmp").mkdir(exist_ok=True)
     unsteady = []
     with tempfile.TemporaryDirectory(dir=WORK / "tmp") as folder:
-        for program, names in selected:
+        for tests, names in selected:
             if not names:
                 continue
-            found = run_program(program, names, binary, options.jobs, folder)
+            found = run_program(tests, names, options.binary, options.jobs, folder)
             failed = [name for name in names if found[name][0] == "failed"]
             # A few failures can come from a busy machine. Many can't.
             if 0 < len(failed) <= 20:
-                again = run_program(program, failed, binary, 1, folder)
+                again = run_program(tests, failed, options.binary, 1, folder)
                 unsteady += [name for name in failed if again[name][0] == "passed"]
                 found |= again
             results |= found
     lock.close()
     seconds = time.monotonic() - started
 
-    runs = WORK / "runs"
-    out = options.out or runs / f"{time.strftime('%m%d-%H%M%S')}-{os.getpid()}"
-    out.mkdir(parents=True, exist_ok=True)
-    failures = [explain(name, output) for name, (state, output) in results.items() if state == "failed"]
-    shutil.rmtree(out / "logs", ignore_errors=True)
-    (out / "logs").mkdir()
-    for name, (state, output) in results.items():
-        if state == "failed":
-            (out / "logs" / (name.replace("::", ".") + ".txt")).write_text(output)
-    (out / "failures.jsonl").write_text("".join(json.dumps(f, ensure_ascii=False) + "\n" for f in failures))
     states = {name: state for name, (state, _) in results.items()}
-    summary = {"binary": str(binary), "filter": options.filter, "seconds": round(seconds), "unsteady": unsteady, "tests": states}
-    (out / "results.json").write_text(json.dumps(summary, indent=1))
-
-    counts = collections.defaultdict(collections.Counter)
-    for name, state in states.items():
-        counts[area(name)][state] += 1
-        counts["all"][state] += 1
-    print(f"{'':24}{'passed':>8}{'failed':>8}{'skipped':>8}")
-    for name in [*sorted(counts.keys() - {"all"}), "all"]:
-        count = counts[name]
-        ran = count["passed"] + count["failed"]
-        share = f"{100 * count['passed'] / ran:7.1f}%" if ran else ""
-        print(f"{name:24}{count['passed']:8}{count['failed']:8}{count['skipped']:8}{share}")
-    print(f"\n{seconds:.0f} seconds, results in {out}")
-    if unsteady:
-        print("passed only when run again, alone: " + ", ".join(unsteady))
+    logs = {name: output for name, (state, output) in results.items() if state == "failed"}
+    failures = [explain(name, output) for name, output in logs.items()]
+    notes = ["passed only when run again, alone: " + ", ".join(unsteady)] if unsteady else []
     if failures:
-        print("\nWhat failures have in common (one of them in brackets):")
-        groups = collections.defaultdict(list)
-        for failure in failures:
-            groups[cause(failure)].append(failure["test"])
-        for what, tests in sorted(groups.items(), key=lambda group: -len(group[1]))[:15]:
-            print(f"{len(tests):5}  {what}  [{tests[0]}]")
-        print(f"\nfailures.jsonl has the request, what was expected and what came; logs/ has all requests of each test.")
-
-    pointer = runs / ("last-" + hashlib.sha256(str(binary).encode()).hexdigest()[:12])
-    before = options.against or (Path(pointer.read_text()) if pointer.exists() else None)
-    if before:
-        before = before / "results.json" if before.is_dir() else before
-    if before and before.exists():
-        old = json.loads(before.read_text())["tests"]
-        broken = [name for name, state in states.items() if state == "failed" and old.get(name) == "passed"]
-        fixed = [name for name, state in states.items() if state == "passed" and old.get(name) == "failed"]
-        print(f"\nCompared with {before.parent}: {len(broken)} newly broken, {len(fixed)} newly passing")
-        for name in broken:
-            print(f"  broken: {name}")
-        for name in fixed:
-            print(f"  fixed:  {name}")
-    if not options.filter:
-        runs.mkdir(exist_ok=True)
-        pointer.write_text(str(out.resolve()))
-    sys.exit(1 if failures else 0)
+        notes.append("logs/ has all requests of each failed test")
+    sys.exit(report("official", options, states, area, failures, seconds, notes, logs))
 
 
 if __name__ == "__main__":

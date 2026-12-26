@@ -112,3 +112,19 @@ bound is the first row at or after a global number, including deleted rows, or `
 `segment.live` returns 1,024 words of bits **local** to this segment starting at `w.start`, low
 bit first. The other window methods use global numbers. A document is live in at most one segment.
 The [column reader](../filter/README.md) takes a field's bytes directly.
+
+## Embeddings
+
+Give `settings.embedders` as a JSON object of effective settings keyed by embedder name,
+with dimensions resolved and secrets omitted. For stored vectors alone use `store.write`.
+To generate vectors from merged documents call
+`store.write_with(batch, memory) { rows => try complete(rows) }?`. The function takes a
+slice of `Pending { key, old, new }` and returns a `Result<Vec<Option<str>>, Error>`.
+Each answer is the complete JSON object for `_vectors`, or none to omit that field.
+Errors leave the whole batch unpublished.
+
+The old document includes stored vectors. The merged document includes any vectors
+the user supplied. On an embedder settings change the existing documents are passed
+through with identical old and new versions. Each `segment.attachment(name)` borrows
+a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
+are global. Apply the same live-row checks as for column data.
