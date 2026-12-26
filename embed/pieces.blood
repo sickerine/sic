@@ -1,0 +1,323 @@
+namespace sic.embed
+
+// Cuts text into the word pieces a model knows, as the tokenizer it was trained with does: the
+// WordPiece of BERT, uncased. Text is lowered and loses its accents, is split at white space and
+// around each punctuation mark and Chinese character, and every word becomes the longest piece
+// the vocabulary has for its start, then the longest that continues it, and so on.
+
+/// A model file that can't be used, and why.
+pub struct Error { pub why: str }
+
+// Kinds of character, as in `CHARS`.
+priv const SAME: u32 = 0
+priv const HANGUL: u32 = 1
+priv const DROP: u32 = 2
+priv const SPACE: u32 = 3
+priv const ALONE: u32 = 4
+
+/// A word with more characters than this is unknown.
+priv const LONGEST: u64 = 100
+priv const NONE: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+priv struct Slot { key: sic.text.Key, id: u32 }
+
+/// A state while a piece is read. The one after the byte `b` is at `base + b`, if its `from` is this one.
+@derive(Copy)
+priv struct Node { base: u32, from: u32, id: u32 }
+
+// Where reading starts, for a piece that starts a word and for one that continues it.
+priv const START: u32 = 0
+priv const CONTINUE: u32 = 1
+
+/// What a model's `tokenizer.json` says. Shared by all threads.
+pub struct Tokenizer {
+    /// The pieces of up to 16 bytes that start a word, to find whole words at once.
+    priv slots: Vec<Slot>
+    priv nodes: Vec<Node>
+    /// The pieces of single ASCII characters.
+    priv marks: [u32; 128]
+    /// Strings like `[SEP]`, which stand for themselves wherever they are in a text.
+    priv special: Vec<(Vec<u8>, u32)>
+    priv size: u32
+    /// The piece for words that can't be put together.
+    pub unknown: u32
+}
+
+/// The pieces of a text, reused from one text to the next.
+pub struct Pieces {
+    /// The numbers of the pieces.
+    pub ids: Vec<u32>
+    /// The word being read, when it isn't plain ASCII.
+    priv word: std.bytes.Bytes
+    priv chars: u64
+}
+
+pub fn Pieces.new() -> Pieces { Pieces { ids: [], word: std.bytes.Bytes.new(), chars: 0 } }
+
+priv fn bad(why: str) -> Error { Error { why: "tokenizer.json: $why" } }
+
+/// Reads a `tokenizer.json`. Anything but uncased WordPiece is refused.
+pub fn Tokenizer.open(json: [u8]) -> Tokenizer fails { Error } {
+    try { read_tokenizer(json)? } catch {
+        std.json.Bad { .. } => fail bad("not the JSON of a tokenizer"),
+        _ => ?,
+    }
+}
+
+priv fn read_tokenizer(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
+    let file = std.json.Cursor.new(json)
+    let model = file.field("model")?
+    if model.str_or("type", "WordPiece")? != "WordPiece" { fail bad("only WordPiece is supported") }
+    if model.str_or("continuing_subword_prefix", "##")? != "##" || model.u64_or("max_input_chars_per_word", LONGEST)? != LONGEST {
+        fail bad("not the WordPiece of BERT")
+    }
+    let normal = file.field("normalizer")?
+    let split = file.field("pre_tokenizer")?
+    if normal.str_or("type", "")? != "BertNormalizer" || !normal.bool_or("lowercase", true)? || !normal.bool_or("strip_accents", true)?
+        || !normal.bool_or("clean_text", true)? || !normal.bool_or("handle_chinese_chars", true)? || split.str_or("type", "")? != "BertPreTokenizer" {
+        fail bad("only the uncased text of BERT is supported")
+    }
+    let pieces: Vec<(Vec<u8>, u32)> = []
+    let vocab = model.field("vocab")?
+    while vocab.next_field()? is .Some(f) { pieces.push((std.bytes.of_str(f.key_str()?), f.value.as_u64()?.to_u32())) }
+    let special: Vec<(Vec<u8>, u32)> = []
+    if file.opt_field("added_tokens")? is .Some(found) {
+        let added = found
+        while added.next_elem()? is .Some(a) { special.push((std.bytes.of_str(a.field("content")?.as_str()?), a.field("id")?.as_u64()?.to_u32())) }
+    }
+    let name = std.bytes.of_str(model.str_or("unk_token", "[UNK]")?)
+    let .Some(at) = pieces.find_index({ p => p.0 == name }) else { fail bad("the piece for unknown words is missing") }
+    let unknown: u32 = pieces[at].1
+    Tokenizer.build(move pieces, move special, unknown)?
+}
+
+priv fn Tokenizer.build(move pieces: Vec<(Vec<u8>, u32)>, move special: Vec<(Vec<u8>, u32)>, unknown: u32) -> Tokenizer fails { Error } {
+    let n: u64 = 1024
+    while n < pieces.len() * 2 { n *= 2 }
+    let t = Tokenizer {
+        slots: Vec.filled<Slot>(n, Slot { key: sic.text.Key.of(b""), id: 0 }), nodes: [], marks: [unknown; 128], special: move special, size: 0, unknown,
+    }
+    // Without their `##`, those that continue a word come after all that start one.
+    let sorted: Vec<(Vec<u8>, u32)> = []
+    let more: Vec<(Vec<u8>, u32)> = []
+    for (piece, id) in move pieces {
+        if id == NONE { fail bad("a piece has too high a number") }
+        t.size = std.num.max(t.size, id + 1)
+        if piece.len() > 2 && piece[0] == '#' && piece[1] == '#' {
+            more.push((piece[2..].to_vec(), id))
+            continue
+        }
+        if piece.len() == 1 && piece[0] < 128 { t.marks[piece[0].to_u64()] = id }
+        if piece.len() > 0 && piece.len() <= 16 { t.learn(sic.text.Key.of(piece), id) }
+        sorted.push((move piece, id))
+    }
+    let first: u64 = sorted.len()
+    sorted.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    more.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    for x in move more { sorted.push(move x) }
+    let free = Node { base: 0, from: NONE, id: NONE }
+    t.nodes = Vec.filled<Node>(1024, free)
+    // Nodes still to be given their next bytes: the node, its pieces in `sorted`, and its depth.
+    let open: Vec<(u32, u64, u64, u64)> = [(START, 0, first, 0), (CONTINUE, first, sorted.len(), 0)]
+    let low: u64 = 2
+    while open.len() > 0 {
+        let (node, from, to, depth) = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let i: u64 = from
+        while i < to && sorted[i].0.len() == depth {
+            t.nodes[node.to_u64()].id = sorted[i].1
+            i += 1
+        }
+        if i == to { continue }
+        let next: Vec<(u8, u64)> = []
+        for j in i..to { if j == i || sorted[j].0[depth] != sorted[j - 1].0[depth] { next.push((sorted[j].0[depth], j)) } }
+        while t.nodes[low].from != NONE { low += 1 }
+        let base: u64 = std.num.max(low, next[0].0.to_u64() + 2) - next[0].0.to_u64()
+        while true {
+            if base + 512 > t.nodes.len() { for _ in 0..t.nodes.len() { t.nodes.push(free) } }
+            let fits: bool = true
+            for x in next { if t.nodes[base + x.0.to_u64()].from != NONE { fits = false } }
+            if fits { break }
+            base += 1
+        }
+        t.nodes[node.to_u64()].base = base.to_u32()
+        for k in 0..next.len() {
+            let child: u64 = base + next[k].0.to_u64()
+            t.nodes[child].from = node
+            open.push((child.to_u32(), next[k].1, if k + 1 < next.len() { next[k + 1].1 } else { to }, depth + 1))
+        }
+    }
+    t
+}
+
+priv fn Tokenizer.learn(mut t: Tokenizer, key: sic.text.Key, id: u32) {
+    let i: u64 = key.spread() & (t.slots.len() - 1)
+    while t.slots[i].key.len != 0 { i = (i + 1) & (t.slots.len() - 1) }
+    t.slots[i] = Slot { key, id }
+}
+
+/// How many pieces there are: one more than the highest number.
+pub fn Tokenizer.len(t: Tokenizer) -> u64 { t.size.to_u64() }
+
+// What an ASCII byte is.
+priv const LETTER: u8 = 0
+priv const MARK: u8 = 1
+priv const BLANK: u8 = 2
+/// A control character, which is dropped, or part of a longer character.
+priv const OTHER: u8 = 3
+
+priv const BYTES: [u8; 256] = byte_kinds()
+
+priv fn byte_kinds() -> [u8; 256] {
+    let t: [u8; 256] = [OTHER; 256]
+    for c in 33..127 {
+        t[c] = if (c >= 48 && c < 58) || (c >= 65 && c < 91) || (c >= 97 && c < 123) { LETTER } else { MARK }
+    }
+    for c in [9u64, 10, 13, 32] { t[c] = BLANK }
+    t
+}
+
+/// Replaces `ids` with the pieces of `text`. Bytes that aren't UTF-8 are left out.
+pub fn Pieces.read(mut p: Pieces, t: Tokenizer, text: [u8]) {
+    p.ids.clear()
+    let at: u64 = 0
+    while at < text.len() {
+        let kind: u8 = BYTES[text[at].to_u64()]
+        if kind == BLANK {
+            at += 1
+            continue
+        }
+        if kind == MARK {
+            if text[at] == '[' && t.special_at(text, at) is .Some((id, n)) {
+                p.ids.push(id)
+                at += n
+                continue
+            }
+            p.ids.push(t.marks[text[at].to_u64()])
+            at += 1
+            continue
+        }
+        if kind == LETTER {
+            let v = if at + 16 <= text.len() { std.simd.u8x16.load(text, at) } else { std.simd.u8x16.load_tail(text, at, ' ') }
+            let low = std.simd.u8x16.to_ascii_lower(v)
+            let letters: u32 = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(low, 'a', 'z')) | std.simd.boolx16.bitmask(std.simd.u8x16.in_range(low, '0', '9'))
+            let n: u64 = (letters ^ 0xFFFF_FFFF).trailing_zeros().to_u64()
+            if n < 16 && (at + n >= text.len() || BYTES[text[at + n].to_u64()] != OTHER) {
+                let word: [u8; 16] = std.simd.u8x16.to_array(low)
+                let key: sic.text.Key = short_key(word, n)
+                if t.whole(key) is .Some(id) { p.ids.push(id) } else { t.cut(word[0..n], mut p.ids) }
+                at += n
+                continue
+            }
+        }
+        at = p.slow(t, text, at)
+    }
+}
+
+@inline
+priv fn short_key(word: [u8; 16], n: u64) -> sic.text.Key requires n < 16 {
+    let k0: u64 = std.bytes.load_u64_le(word, 0)
+    let k1: u64 = std.bytes.load_u64_le(word, 8)
+    if n <= 8 {
+        sic.text.Key { k0: if n == 8 { k0 } else { k0 & ((1u64 << (n * 8)) - 1) }, k1: 0, len: n }
+    } else {
+        sic.text.Key { k0, k1: k1 & ((1u64 << (n * 8 - 64)) - 1), len: n }
+    }
+}
+
+/// Reads the word at `at` one character at a time, and returns where it ends.
+priv fn Pieces.slow(mut p: Pieces, t: Tokenizer, text: [u8], at: u64) -> u64 {
+    p.word.clear()
+    p.chars = 0
+    let i: u64 = at
+    while i < text.len() {
+        let .Ok(d) = try std.bytes.decode_utf8_at(text, i) else {
+            i += 1
+            continue
+        }
+        let c: u32 = d.c
+        let n: u64 = d.len
+        let v: u32 = CHARS[CHARS_AT[(c >> 7).to_u64()].to_u64() * 128 + (c & 127).to_u64()]
+        let kind: u32 = v & 7
+        // An ASCII mark is left to `read`, since it may start a special string.
+        if kind == ALONE && (p.word.len() > 0 || c < 128) { break }
+        i += n
+        if kind == SPACE { break }
+        if kind == HANGUL {
+            p.hangul(c - 0xAC00)
+        } else if kind != DROP {
+            let len: u64 = ((v >> 3) & 31).to_u64()
+            let from: u64 = (v >> 8).to_u64()
+            let new: [u8] = if len == 0 { text[i - n..i] } else { REPLACED[from..from + len] }
+            p.word.push_bytes(new)
+            for b in new { if b & 0xC0 != 0x80 { p.chars += 1 } }
+        }
+        if kind == ALONE { break }
+    }
+    if p.word.len() > 0 {
+        if p.chars > LONGEST { p.ids.push(t.unknown) } else { t.cut(p.word, mut p.ids) }
+    }
+    i
+}
+
+/// Adds the two or three letters of a Hangul syllable.
+priv fn Pieces.hangul(mut p: Pieces, s: u32) {
+    p.letter(0x1100 + s / 588)
+    p.letter(0x1161 + s % 588 / 28)
+    if s % 28 != 0 { p.letter(0x11A7 + s % 28) }
+}
+
+priv fn Pieces.letter(mut p: Pieces, c: u32) {
+    p.word.push_byte((0xE0 | (c >> 12)).to_u8())
+    p.word.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+    p.word.push_byte((0x80 | (c & 63)).to_u8())
+    p.chars += 1
+}
+
+/// The number of a piece that is a whole word.
+@inline
+priv fn Tokenizer.whole(t: Tokenizer, key: sic.text.Key) -> Option<u32> {
+    let mask: u64 = t.slots.len() - 1
+    let i: u64 = key.spread() & mask
+    while t.slots[i].key.len != 0 {
+        if t.slots[i].key == key { return .Some(t.slots[i].id) }
+        i = (i + 1) & mask
+    }
+    .None
+}
+
+/// Adds the pieces of a word that is ready, or the unknown piece if it has no others.
+priv fn Tokenizer.cut(t: Tokenizer, word: [u8], mut ids: Vec<u32>) {
+    let before: u64 = ids.len()
+    let at: u64 = 0
+    while at < word.len() {
+        let node: u32 = if at == 0 { START } else { CONTINUE }
+        let found: u32 = NONE
+        let end: u64 = at
+        for i in at..word.len() {
+            let next: u32 = t.nodes[node.to_u64()].base + word[i].to_u32()
+            let x: Node = t.nodes[next.to_u64()]
+            if x.from != node { break }
+            node = next
+            if x.id != NONE {
+                found = x.id
+                end = i + 1
+            }
+        }
+        if found == NONE {
+            ids.truncate(before)
+            ids.push(t.unknown)
+            return
+        }
+        ids.push(found)
+        at = end
+    }
+}
+
+/// The special string at `at`, and its length.
+@cold
+priv fn Tokenizer.special_at(t: Tokenizer, text: [u8], at: u64) -> Option<(u32, u64)> {
+    for (s, id) in t.special { if text.len() - at >= s.len() && text[at..at + s.len()] == s { return .Some((id, s.len())) } }
+    .None
+}
