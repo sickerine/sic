@@ -27,7 +27,8 @@ scope {
 - `e.work()` needs `Net` as well, for webhooks and exports. Call it once.
 - `e.stop()` lets the current batch be done again after the next start.
 
-No call waits for a task. Reads take a lock only long enough to find the index or the task.
+No call waits for a task, and none but `work` and `Engine.open` needs `Tasks`. Reads take a lock only long
+enough to find the index or the task. `authorize` looks a key up in memory.
 
 ## Requests that become tasks
 
@@ -49,6 +50,10 @@ No call waits for a task. Reads take a lock only long enough to find the index o
 - `e.task_file(uid: u32, a: Access) -> str`: the path of a task's documents, for
   `GET /tasks/{uid}/documents`
 - `e.metrics() -> Metrics`: tasks per status, kind and index, for `/metrics`
+- `e.changes(after: u64, wait: u64) -> Changes { at: u64, uids: Vec<u32> }`: the tasks whose status changed
+  after a point, waiting up to `wait` milliseconds for the first. Start from `at` of the last answer, or
+  from `e.changes(0xffff_ffff_ffff_ffff, 0).at`.
+- `e.compact() -> str` for `POST /tasks/compact`
 
 ## Indexes
 
