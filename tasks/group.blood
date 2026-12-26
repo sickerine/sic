@@ -1,0 +1,194 @@
+namespace sic.tasks
+
+// Which tasks are done together. The order of enqueueing decides within an index; tasks about
+// everything go first, in the order of `next_group`.
+
+/// What the tasks of a batch come down to.
+@derive(Copy, Eq, Show)
+enum Step {
+    Clear, Write, Edit, Delete, ClearAndConfigure, Configure, DropIndex, CreateIndex, UpdateIndex, Swap, Rule, ClearRules, Cancel, Forget
+    Compact, Export, Snapshot, Dump
+}
+
+struct Group {
+    step: Step
+    index: str = ""
+    uids: Vec<u32> = []
+    jobs: Vec<Job> = []
+    /// Why there aren't more of them.
+    reason: str = ""
+    /// Whether the index is made if it doesn't exist.
+    makes: bool = false
+    /// Whether tasks that create an index may be among them, if that matters.
+    may_create: Option<bool> = .None
+    /// The primary key asked for, once a task that adds documents is there.
+    key: Option<Option<str>> = .None
+    /// Whether documents are deleted by a filter.
+    filtered: bool = false
+}
+
+/// Whether a task joins a group, and whether one after it could.
+enum Join {
+    Yes
+    Last { reason: str }
+    No { reason: str }
+}
+
+/// The step a task takes on its own.
+priv fn step_of(j: Job) -> Step {
+    match j {
+        .Cancel { .. } => .Cancel,
+        .Forget { .. } => .Forget,
+        .Past { .. } => .Dump,
+        .Do { work } => match work {
+            .Add { .. } => .Write, .Delete { .. } => .Delete, .DeleteBy { .. } => .Delete, .Edit { .. } => .Edit, .Clear { .. } => .Clear
+            .Configure { .. } => .Configure, .CreateIndex { .. } => .CreateIndex, .UpdateIndex { .. } => .UpdateIndex
+            .DropIndex { .. } => .DropIndex, .CompactIndex { .. } => .Compact, .Swap { .. } => .Swap, .Dump => .Dump
+            .Snapshot => .Snapshot, .Export { .. } => .Export, .Rule { .. } => .Rule, .ClearRules => .ClearRules
+        },
+    }
+}
+
+priv fn may_create(j: Job) -> Option<bool> {
+    match j {
+        .Do { work } => match work { .Add { new_index, .. } => .Some(new_index), .Configure { new_index, reset, .. } => .Some(new_index && !reset), _ => .None },
+        _ => .None,
+    }
+}
+
+priv fn key_of(j: Job) -> Option<Option<str>> {
+    match j { .Do { work } => match work { .Add { primary, .. } => .Some(primary.clone()), _ => .None }, _ => .None }
+}
+
+priv fn is_filtered(j: Job) -> bool { match j { .Do { work } => work is .DeleteBy { .. }, _ => false } }
+
+priv fn alone(uid: u32, kind: Kind) -> str {
+    "created batch containing only task with id $uid of type `${kind.name()}` that cannot be batched with any other task."
+}
+
+priv fn same_kind(kind: Kind) -> str {
+    "stopped after the last task of type `${kind.name()}` because they cannot be batched with tasks of any other type."
+}
+
+/// Starts a group with its first task. `key` is the primary key of the index.
+priv fn Group.start(uid: u32, job: Job, key: Option<str>) -> (Group, Join) {
+    let g = Group { step: step_of(job), index: job.index() ?? "", uids: [uid], jobs: [job.clone()], may_create: may_create(job), key: key_of(job), filtered: is_filtered(job) }
+    let join: Join = match g.step {
+        .DropIndex => .Last { reason: "stopped after task with id $uid because it deletes the index" },
+        .Clear | .Delete | .Configure | .ClearRules => .Yes,
+        .Rule => {
+            g.makes = true
+            .Yes
+        },
+        .Write => match (key, g.key ?? .None) {
+            (.Some(old), .Some(new)) => if old == new { .Yes } else { .Last { reason: "stopped batching before task with id $uid because its primary key `$new` is different from the primary key of the index `$old`" } },
+            _ => .Yes,
+        },
+        .CreateIndex => {
+            g.makes = true
+            .Last { reason: alone(uid, job.kind()) }
+        },
+        _ => .Last { reason: alone(uid, job.kind()) },
+    }
+    if g.may_create ?? false { g.makes = true }
+    (g, join)
+}
+
+/// Whether the primary key a task asks for goes with the group, or why it doesn't.
+priv fn Group.clash(g: Group, uid: u32, job: Job, index_key: Option<str>) -> Option<str> {
+    let .Some(.Some(wanted)) = key_of(job) else { return .None }
+    let start: str = "stopped batching before task with id $uid because"
+    if index_key is .Some(k) {
+        return if wanted == k { .None } else { .Some("$start its primary key `$wanted` is different from the primary key of the index `$k`") }
+    }
+    match g.key {
+        .Some(.Some(k)) => if wanted == k { .None } else { .Some("$start its primary key `$wanted` is different from the primary key of the batch `$k`") },
+        .Some(.None) => .Some("$start it is setting the `$wanted` primary key and it would interfere with primary key guessing of the batch"),
+        .None => .None,
+    }
+}
+
+/// Adds the next task of the index, if it can be done with those that are there.
+priv fn Group.join(mut g: Group, uid: u32, job: Job, exists: bool, index_key: Option<str>) -> Join {
+    if g.clash(uid, job, index_key) is .Some(reason) { return .No { reason } }
+    let next: Step = step_of(job)
+    if next is .CreateIndex | .UpdateIndex | .Swap | .Edit { return .No { reason: alone(uid, job.kind()) } }
+    let rules_differ: str = "stopped batching before task with id $uid because its index creation rules differ from the ones from the batch"
+    if !exists && g.may_create == .Some(false) && may_create(job) == .Some(true) { return .No { reason: rules_differ } }
+    let before: str = "stopped before task with id $uid because it is a"
+    let settings_after_documents: str = "$before settings change which cannot be batched with document operations"
+    let documents_after_settings: str = "$before document operation which cannot be batched with settings changes"
+    let step: Step = match (g.step, next) {
+        (.Rule, .Rule) => .Rule,
+        (.Rule | .ClearRules, .ClearRules) => .ClearRules,
+        (.Rule, _) => return .No { reason: same_kind(.RuleUpdate) },
+        (.ClearRules, _) => return .No { reason: same_kind(.RuleClear) },
+        (_, .DropIndex) => .DropIndex,
+        (.Configure | .ClearAndConfigure, .Rule | .ClearRules) => return .No { reason: "$before dynamic search rule update or clear, which cannot be batched with settings changes" },
+        (_, .Rule | .ClearRules) => return .No { reason: "$before dynamic search rule update or clear, which cannot be batched with document operations" },
+        (.Clear, .Clear | .Delete) => .Clear,
+        (.Clear, _) => return .No { reason: settings_after_documents },
+        (.Write | .Delete, .Clear) => .Clear,
+        (.Write | .Delete, .Configure) => return .No { reason: settings_after_documents },
+        (.Write, .Write) => .Write,
+        (.Write, _) => if is_filtered(job) { return .No { reason: "$before deletion by filter which cannot be batched with document operations" } } else { .Write },
+        (.Delete, .Delete) => .Delete,
+        (.Delete, _) => if g.filtered || exists || !(may_create(job) ?? false) { .Write } else { return .No { reason: rules_differ } },
+        (.Configure, .Configure) => .Configure,
+        (.Configure, .Clear) => .ClearAndConfigure,
+        (.ClearAndConfigure, .Clear | .Delete | .Configure) => .ClearAndConfigure,
+        _ => return .No { reason: documents_after_settings },
+    }
+    if g.step == .Delete && step == .Write {
+        g.may_create = may_create(job)
+        g.key = key_of(job)
+    } else if step == .Write { if key_of(job) is .Some(.Some(k)) { g.key = .Some(.Some(k)) } }
+    if step is .Clear | .DropIndex { g.may_create = .None }
+    if step != .Write { g.key = .None }
+    g.step = step
+    g.filtered = g.filtered || is_filtered(job)
+    g.uids.push(uid)
+    g.jobs.push(job.clone())
+    if step == .DropIndex { .Last { reason: "stopped after task with id $uid because it deletes the index" } } else { .Yes }
+}
+
+/// How large groups may get.
+struct Limits {
+    tasks: u64
+    bytes: u64
+}
+
+/// Groups the first of some tasks about one index. `next` gives them one after the other, with the
+/// size of their documents. `all` is how many tasks are waiting for any index.
+fn group(index: str, exists: bool, key: Option<str>, limits: Limits, all: u64, next: || -> Option<(u32, Job, u64)> fails E) -> Option<Group> fails E {
+    let .Some((uid, job, bytes)) = next()? else { return .None }
+    let (g, first) = Group.start(uid, job, key)
+    if first is .Last { reason } {
+        g.reason = reason
+        return .Some(g)
+    }
+    let there: bool = exists || g.makes
+    loop {
+        if g.uids.len() >= limits.tasks {
+            // The limit is only noticed if there's another task.
+            if next()? is .None { break }
+            g.reason = "batched up to configured batch limit of ${limits.tasks} tasks"
+            return .Some(g)
+        }
+        let .Some((uid, job, more)) = next()? else { break }
+        bytes += more
+        if bytes > limits.bytes {
+            g.reason = "batched up to configured batch size limit of ${limits.bytes}B with a total of ${bytes}B"
+            return .Some(g)
+        }
+        match g.join(uid, job, there, key) {
+            .Yes => (),
+            .Last { reason } | .No { reason } => {
+                g.reason = reason
+                return .Some(g)
+            },
+        }
+    }
+    g.reason = if g.uids.len() == all { "batched all enqueued tasks" } else { "batched all enqueued tasks for index `$index`" }
+    .Some(g)
+}

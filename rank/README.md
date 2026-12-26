@@ -1,5 +1,11 @@
 # Keyword ranking
 
+For default keyword or placeholder search without sort or distinct, call
+`sic.rank.plain(snapshot, query)`. Read each hit with `snapshot.document(hit.doc)`.
+`sic.rank.Settings.of(snapshot)` resolves searchable attributes and the index text settings.
+The wildcard gives all fields equal priority. A named parent gives all its descendants
+the same priority.
+
 Call `sic.rank.search(source, settings, query)` with a validated query. The source borrows
 one snapshot. Field numbers in `Settings.fields` are in searchable priority order.
 `Query.fields` restricts matching without renumbering fields. Sort rules use the validated
@@ -22,3 +28,30 @@ A document with title “sunflower” and body “sun flower” scores 2/3 alone
 only “sunflower” in its title. The joined spelling now wins for that document and both can use
 it for attributeRank. The first document now scores 289/324. This happens in Meilisearch 1.60.1
 even though its dictionary and the first document have not changed.
+
+`Source.union(words, window)` supplies the live document numbers of the union, in
+ascending order. Use `snapshot.union(words).window(snapshot, window).docs` with a cursor
+reused for consecutive windows. Frequency and split decisions are made before ranking.
+The scorer chooses a necessary spelling list for each path and reads their union. Small
+ties stay in memory. For larger ties it keeps one successful path per distinct condition
+sequence and reads the postings again, using the earlier costs to recognize the tie.
+
+Call `hit.details_json(settings) { rule, representative => ... }` to obtain the score detail object. The
+callback returns the JSON fields after `order` for a sort rule, e.g. `"value":42`. A geo
+rule also needs `distance`. Use the representative document for its value and distance.
+`Source.distance` returns metres to millimetre precision, or None for a missing point. A rule's key is the supplied expression, so pass the canonical
+spelling when validating the sort.
+
+Build the splitter once with `settings.splitter()` and return a view from `Source.splitter`.
+Document indexing and queries must use the same dictionary, stop words and separators.
+For settings supplied as strings, use `Synonym.new(splitter, key, replacements)` to get
+normalized word sequences. `Query.locales` accepts language codes checked by the caller.
+
+For a snapshot, `Reader<C>` implements `Source`. Implement `Columns` on C for the sort
+order, distance and distinct keys. The reader borrows the snapshot, splitter and C.
+Use the same snapshot when interpreting the internal document numbers.
+
+```blood
+let reader: sic.rank.Reader<MyColumns> = sic.rank.Reader { snapshot, tokenizer, columns }
+let answer = sic.rank.search(reader, settings, query)
+```

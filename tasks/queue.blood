@@ -1,0 +1,616 @@
+namespace sic.tasks
+
+// The queue holds a short row per task and per batch in memory, enough to filter them, and leaves
+// the rest in the log. Three records are its own:
+//
+//   TASK     u32 uid, u8 kind, i64 enqueued, text index, text new name, u8 whether there's metadata,
+//            text metadata, text job as JSON
+//   PAST     what TASK has, then u8 status, u32 canceled by, i64 started, i64 finished, text details,
+//            text error: a task that was done elsewhere, or that no batch has
+//   BATCH    u32 uid, i64 started, i64 finished, i64 first and last enqueued, u32 kinds, u8 statuses,
+//            u32 how many indexes, their texts, text effects as JSON, text shown, u32 how many
+//            entries, the entries
+//   entry    u32 uid, u8 status, u32 canceled by, text details, text error
+//
+// The tasks of a batch start and end with it. An entry with `AMENDED` added to its status only gives a
+// task that was already done other details.
+
+const TASK: u8 = 1
+const BATCH: u8 = 2
+const PAST: u8 = 4
+const NONE: u32 = 0xffff_ffff
+priv const AMENDED: u8 = 128
+
+/// What there is to know about a task without reading the log.
+@derive(Copy)
+struct Row {
+    uid: u32
+    batch: u32 = NONE
+    canceled_by: u32 = NONE
+    /// Which index, by its place in `Queue.names`, and the name it's to get.
+    index: u32 = NONE
+    other: u32 = NONE
+    kind: Kind
+    status: Status = .Enqueued
+    noted: bool = false
+    enqueued: i64
+    started: i64 = 0
+    finished: i64 = 0
+    /// Where the log has the task, and how it ended: its details and error.
+    at: u64 = 0
+    size: u32 = 0
+    done_size: u32 = 0
+    done: u64 = 0
+}
+
+fn Row.is_over(r: Row) -> bool { r.status is .Succeeded | .Failed | .Canceled }
+
+struct BatchRow {
+    uid: u32
+    started: i64
+    /// Zero while it's being processed.
+    finished: i64 = 0
+    /// When its first and its last task were enqueued.
+    first: i64
+    last: i64
+    /// A bit per kind and per status of its tasks.
+    kinds: u32
+    statuses: u8 = 0
+    indexes: Vec<u32>
+    at: u64 = 0
+    size: u32 = 0
+}
+
+/// How a task ended.
+struct Ending {
+    uid: u32
+    status: Status
+    canceled_by: Option<u32> = .None
+    details: Option<std.json.Value> = .None
+    error: Option<Error> = .None
+}
+
+/// What a batch changes besides its own tasks.
+@derive(std.Json)
+struct Effects {
+    changes: Vec<Change> = []
+    /// Indexes that changed names; tasks before `before` go along.
+    swaps: Vec<Exchange> = []
+    before: u32 = 0
+    /// Tasks that are gone, as runs.
+    forgotten: Vec<u32> = []
+}
+
+/// A batch that's being processed.
+struct Doing {
+    uid: u32
+    started: i64
+    uids: Vec<u32>
+    strategy: str
+}
+
+linear struct Queue {
+    log: Log
+    rows: Vec<Row>
+    batches: Vec<BatchRow>
+    names: Vec<str>
+    places: Map<str, u32>
+    /// Uids of the tasks that aren't over, in order.
+    open: Vec<u32>
+    /// How many of them there are of each kind.
+    waiting: Vec<u64>
+    doing: Option<Doing>
+    /// Counts changes of tasks' status, and the last of them.
+    changes: u64
+    recent: std.VecDeque<u32>
+    /// How many records were written, for `Flusher`.
+    written: u64
+    /// Set at the next change, then replaced.
+    bell: Shared<std.sync.WaitFlag>
+}
+
+priv const RECENT: u64 = 100_000
+
+fn Queue.new(move log: Log) -> Queue {
+    Queue {
+        log: move log, rows: [], batches: [], names: [], places: Map.new(), open: [], waiting: Vec.filled<u64>(KINDS.len(), 0), doing: .None, changes: 0, recent: std.VecDeque.new(), written: 0
+        bell: Shared.new(std.sync.WaitFlag.new())
+    }
+}
+
+fn Queue.close(move q: Queue) needs { std.sys.Fs } {
+    let Queue { log, bell, .. } = move q
+    Log.close(move log)
+    ring(move bell)
+}
+
+priv fn ring(move bell: Shared<std.sync.WaitFlag>) {
+    bell.with { f => f.notify_all() }
+    Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+/// Wakes everyone who waits for tasks to change, after telling which did.
+fn Queue.tell(mut q: Queue, uids: [u32]) {
+    for u in uids {
+        if q.recent.len() == RECENT { let _ = q.recent.pop_front() }
+        q.recent.push_back(u)
+    }
+    q.changes += uids.len()
+    ring(std.mem.replace(mut q.bell, Shared.new(std.sync.WaitFlag.new())))
+}
+
+/// The place of a name, which it gets now if it's new.
+fn Queue.place(mut q: Queue, name: str) -> u32 {
+    if q.places.lookup(name) is .Some(i) { return i }
+    let i: u32 = q.names.len().to_u32()
+    q.names.push(name.clone())
+    q.places.insert(name.clone(), i)
+    i
+}
+
+fn Queue.find(q: Queue, uid: u32) -> Option<u64> {
+    let (lo, hi): (u64, u64) = (0, q.rows.len())
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if q.rows[mid].uid < uid { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < q.rows.len() && q.rows[lo].uid == uid { .Some(lo) } else { .None }
+}
+
+fn Queue.find_batch(q: Queue, uid: u32) -> Option<u64> {
+    let (lo, hi): (u64, u64) = (0, q.batches.len())
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if q.batches[mid].uid < uid { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < q.batches.len() && q.batches[lo].uid == uid { .Some(lo) } else { .None }
+}
+
+fn Queue.next_uid(q: Queue) -> u32 { if q.rows.len() == 0 { 0 } else { q.rows[q.rows.len() - 1].uid + 1 } }
+
+fn Queue.next_batch(q: Queue) -> u32 { if q.batches.len() == 0 { 0 } else { q.batches[q.batches.len() - 1].uid + 1 } }
+
+/// Adds a task. It counts as enqueued at once, and survives a crash after the next sync.
+fn Queue.add(mut q: Queue, uid: u32, job: Job, metadata: Option<str>, enqueued: i64) needs { std.sys.Fs } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    push_task(mut b, TASK, Row { uid, kind: job.kind(), enqueued, noted: metadata is .Some(_) }, job.index() ?? "", job.new_name() ?? "", metadata ?? "", std.json.encode(job))
+    let at: u64 = q.append(b)?
+    q.take_task(b, at)
+    q.open.push(uid)
+    q.waiting[job.kind().number()] += 1
+    q.tell([uid])
+}
+
+/// Adds a task that was done elsewhere. `row` has all but the places of its names and in the log.
+fn Queue.add_past(mut q: Queue, row: Row, job: Job, metadata: Option<str>, details: Option<std.json.Value>, error: Option<Error>) needs { std.sys.Fs } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    push_task(mut b, PAST, row, job.index() ?? "", job.new_name() ?? "", metadata ?? "", std.json.encode(job))
+    push_past(mut b, row, encoded(details), encoded_error(error))
+    let at: u64 = q.append(b)?
+    q.take_task(b, at)
+}
+
+fn Queue.append(mut q: Queue, record: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let at: u64 = q.log.append(record)?
+    q.written += 1
+    at
+}
+
+priv fn push_task(mut b: std.bytes.Bytes, tag: u8, r: Row, index: str, other: str, metadata: str, job: str) {
+    b.push_byte(tag)
+    b.push_u32_le(r.uid)
+    b.push_byte(r.kind.number().to_u8())
+    b.push_u64_le(r.enqueued.to_u64())
+    push_text(mut b, index)
+    push_text(mut b, other)
+    b.push_byte(if r.noted { 1 } else { 0 })
+    push_text(mut b, metadata)
+    push_text(mut b, job)
+}
+
+priv fn push_past(mut b: std.bytes.Bytes, r: Row, details: str, error: str) {
+    b.push_byte(r.status.number().to_u8())
+    b.push_u32_le(r.canceled_by)
+    b.push_u64_le(r.started.to_u64())
+    b.push_u64_le(r.finished.to_u64())
+    push_text(mut b, details)
+    push_text(mut b, error)
+}
+
+/// Takes in a `TASK` or `PAST` record that the log has at `at`.
+fn Queue.take_task(mut q: Queue, record: [u8], at: u64) {
+    let f = Fields.new(record)
+    let past: bool = f.byte() == PAST
+    let row = Row { uid: f.small(), kind: Kind.of(f.byte().to_u64()), enqueued: f.moment(), at }
+    let index: str = f.text()
+    let other: str = f.text()
+    if index != "" { row.index = q.place(index) }
+    if other != "" { row.other = q.place(other) }
+    row.noted = f.byte() == 1
+    f.skip_text()
+    f.skip_text()
+    row.size = f.r.pos().to_u32()
+    if past {
+        row.status = Status.of(f.byte().to_u64())
+        row.canceled_by = f.small()
+        row.started = f.moment()
+        row.finished = f.moment()
+        row.done = at + f.r.pos()
+        row.done_size = (record.len() - f.r.pos()).to_u32()
+    }
+    q.rows.push(row)
+}
+
+/// Marks tasks as being processed. `swapped` are the indexes that aren't in their rows. Nothing of
+/// that is written, for after a crash they start again.
+fn Queue.begin(mut q: Queue, uids: [u32], swapped: [str], started: i64, strategy: str) -> u32 {
+    let uid: u32 = q.next_batch()
+    let b = BatchRow { uid, started, first: std.i64.MAX, last: std.i64.MIN, kinds: 0, indexes: [] }
+    for n in swapped { b.touch(q.place(n)) }
+    for u in uids {
+        let .Some(i) = q.find(u) else { continue }
+        q.rows[i].status = .Processing
+        q.rows[i].batch = uid
+        q.rows[i].started = started
+        b.include(q.rows[i])
+    }
+    q.batches.push(b)
+    q.doing = .Some(Doing { uid, started, uids: uids.to_vec(), strategy: strategy.clone() })
+    q.tell(uids)
+    uid
+}
+
+priv fn BatchRow.include(mut b: BatchRow, r: Row) {
+    b.first = std.num.min(b.first, r.enqueued)
+    b.last = std.num.max(b.last, r.enqueued)
+    b.kinds = b.kinds | (1u32 << r.kind.number().to_u32())
+    for i in [r.index, r.other] { if i != NONE { b.touch(i) } }
+}
+
+priv fn BatchRow.touch(mut b: BatchRow, index: u32) { if !b.indexes.contains(index) { b.indexes.push(index) } }
+
+/// Goes on with the batch another queue is at.
+fn Queue.resume(mut q: Queue, from: Queue) {
+    let .Some(d) = from.doing else { return }
+    let names: Vec<str> = []
+    for i in from.batches[from.batches.len() - 1].indexes { names.push(from.names[i.to_u64()].clone()) }
+    let _ = q.begin(d.uids, names, d.started, d.strategy)
+}
+
+/// Puts the tasks of the batch back into the queue.
+fn Queue.abandon(mut q: Queue) {
+    let .Some(d) = std.mem.take(mut q.doing) else { return }
+    for u in d.uids {
+        let .Some(i) = q.find(u) else { continue }
+        q.rows[i].status = .Enqueued
+        q.rows[i].batch = NONE
+        q.rows[i].started = 0
+    }
+    q.batches.truncate(q.batches.len() - 1)
+}
+
+/// Writes how a batch ended, together with everything it changed, as one record. That's returned
+/// with its place, for `publish`, because nobody may see it before it's safe.
+fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64) -> (std.bytes.Bytes, u64) needs { std.sys.Fs } fails { Error } {
+    let .Some(d) = q.doing.clone() else { fail internal("There's no batch to finish.") }
+    let batch: BatchRow = q.batches[q.batches.len() - 1]
+    let rows: Vec<Row> = []
+    let details: Vec<Option<std.json.Value>> = []
+    batch.finished = finished
+    for e in endings {
+        let .Some(r) = q.find(e.uid) else { continue }
+        let row: Row = q.rows[r]
+        // Canceled tasks join the batch of their cancelation.
+        batch.include(row)
+        row.status = e.status
+        rows.push(row)
+        details.push(e.details.clone())
+        batch.statuses = batch.statuses | (1u8 << e.status.number().to_u8())
+    }
+    let trace: std.json.Value = object_of([("processing tasks", text(format_trace(finished - d.started)))])
+    let amended: Vec<Ending> = q.amended(effects)?
+    let b = std.bytes.Bytes.new()
+    q.push_batch(mut b, batch, std.json.encode(effects), q.shown(rows, details, d.strategy, true, trace))
+    b.push_u32_le((endings.len() + amended.len()).to_u32())
+    for e in endings { push_entry(mut b, e, 0) }
+    for e in amended { push_entry(mut b, e, AMENDED) }
+    let at: u64 = q.append(b)?
+    (b, at)
+}
+
+/// Shows what `finish` wrote.
+fn Queue.publish(mut q: Queue, record: [u8], at: u64) -> Effects {
+    q.doing = .None
+    q.batches.truncate(q.batches.len() - 1)
+    let (effects, over) = q.take_batch(record, at)
+    if effects.forgotten.len() > 0 { q.prune() }
+    over.sort()
+    let i: u64 = 0
+    q.open.retain { u =>
+        while i < over.len() && over[i] < u { i += 1 }
+        i == over.len() || over[i] != u
+    }
+    for u in over { if q.find(u) is .Some(i) { q.waiting[q.rows[i].kind.number()] -= 1 } }
+    q.tell(over)
+    effects
+}
+
+/// Lists the tasks that aren't over.
+fn Queue.reopen(mut q: Queue) {
+    q.open.clear()
+    q.waiting = Vec.filled<u64>(KINDS.len(), 0)
+    for r in q.rows {
+        if r.is_over() { continue }
+        q.open.push(r.uid)
+        q.waiting[r.kind.number()] += 1
+    }
+}
+
+/// Drops the batches that have no tasks left.
+fn Queue.prune(mut q: Queue) {
+    let used: Map<u32, bool> = Map.new()
+    let last: u32 = NONE
+    for r in q.rows { if r.batch != last { used.insert(r.batch, true); last = r.batch } }
+    q.batches.retain { b => used.contains(b.uid) }
+}
+
+/// Earlier swaps, with the names their indexes have after the swaps in `effects`.
+priv fn Queue.amended(q: Queue, effects: Effects) -> Vec<Ending> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Ending> = []
+    if effects.swaps.len() == 0 { return out }
+    for r in q.rows {
+        if r.uid >= effects.before { break }
+        if r.kind != .IndexSwap || !r.is_over() { continue }
+        let (details, error) = q.ending(r)?
+        let swaps: Vec<std.json.Value> = []
+        let changed: bool = false
+        for v in items_of(value_of(details ?? std.json.Value.Null, "swaps") ?? std.json.Value.Null) {
+            let names: Vec<str> = texts_of(value_of(v, "indexes") ?? std.json.Value.Null)
+            for n in mut names {
+                for s in effects.swaps { if n == s.a { n = s.b.clone(); changed = true } else if n == s.b { n = s.a.clone(); changed = true } }
+            }
+            swaps.push(with_member(v, "indexes", texts(names)))
+        }
+        if changed { out.push(Ending { uid: r.uid, status: r.status, details: .Some(object_of([("swaps", list(move swaps))])), error }) }
+    }
+    out
+}
+
+/// The details and the error a task ended with.
+fn Queue.ending(q: Queue, r: Row) -> (Option<std.json.Value>, Option<Error>) needs { std.sys.Fs } fails { Error } {
+    let f = Fields.new(q.log.read(r.done, r.done_size.to_u64())?)
+    let details: str = f.text()
+    let error: str = f.text()
+    (if details == "" { .None } else { Option.Some(std.json.Value.parse(details) ?? std.json.Value.Null) }, if error == "" { .None } else { Option.Some(Error.from_value(std.json.Value.parse(error) ?? std.json.Value.Null)) })
+}
+
+priv fn Queue.push_batch(q: Queue, mut b: std.bytes.Bytes, row: BatchRow, effects: str, shown: str) {
+    b.push_byte(BATCH)
+    b.push_u32_le(row.uid)
+    for t in [row.started, row.finished, row.first, row.last] { b.push_u64_le(t.to_u64()) }
+    b.push_u32_le(row.kinds)
+    b.push_byte(row.statuses)
+    b.push_u32_le(row.indexes.len().to_u32())
+    for n in row.indexes { push_text(mut b, q.names[n.to_u64()]) }
+    push_text(mut b, effects)
+    push_text(mut b, shown)
+}
+
+priv fn push_entry(mut b: std.bytes.Bytes, e: Ending, extra: u8) {
+    b.push_u32_le(e.uid)
+    b.push_byte(e.status.number().to_u8() | extra)
+    b.push_u32_le(e.canceled_by ?? NONE)
+    push_text(mut b, encoded(e.details))
+    push_text(mut b, encoded_error(e.error))
+}
+
+priv fn encoded(v: Option<std.json.Value>) -> str { match v { .Some(x) => x.encode(), .None => "" } }
+
+priv fn encoded_error(e: Option<Error>) -> str { match e { .Some(x) => x.json(), .None => "" } }
+
+/// Takes in a `BATCH` record that the log has at `at`, and returns its effects, of which those on
+/// the queue are done, and the tasks that ended.
+fn Queue.take_batch(mut q: Queue, record: [u8], at: u64) -> (Effects, Vec<u32>) {
+    let f = Fields.new(record)
+    let _ = f.byte()
+    let row = BatchRow { uid: f.small(), started: f.moment(), finished: f.moment(), first: f.moment(), last: f.moment(), kinds: f.small(), indexes: [] }
+    row.statuses = f.byte()
+    for _ in 0..f.small() { row.indexes.push(q.place(f.text())) }
+    let told: str = f.text()
+    let effects: Effects = if told == "" { Effects {} } else { std.json.decode<Effects>(told) ?? Effects {} }
+    row.size = f.small()
+    row.at = at + f.r.pos()
+    let _ = f.r.skip(row.size.to_u64())
+    let over: Vec<u32> = []
+    for _ in 0..f.small() {
+        let uid: u32 = f.small()
+        let status: u8 = f.byte()
+        let canceled_by: u32 = f.small()
+        let from: u64 = f.r.pos()
+        f.skip_text()
+        f.skip_text()
+        let .Some(i) = q.find(uid) else { continue }
+        q.rows[i].done = at + from
+        q.rows[i].done_size = (f.r.pos() - from).to_u32()
+        if status >= AMENDED { continue }
+        q.rows[i].status = Status.of(status.to_u64())
+        q.rows[i].canceled_by = canceled_by
+        q.rows[i].started = row.started
+        q.rows[i].finished = row.finished
+        q.rows[i].batch = row.uid
+        over.push(uid)
+    }
+    q.batches.push(row)
+    for s in effects.swaps { q.rename(s, effects.before) }
+    if effects.forgotten.len() > 0 { q.rows.retain { r => !in_runs(effects.forgotten, r.uid) } }
+    (effects, over)
+}
+
+/// Gives the tasks of an index its new name, and those of the other index the old one.
+priv fn Queue.rename(mut q: Queue, s: Exchange, before: u32) {
+    let a: u32 = q.place(s.a)
+    let b: u32 = q.place(s.b)
+    for r in mut q.rows {
+        if r.uid >= before { break }
+        if r.index == a { r.index = b } else if r.index == b { r.index = a }
+        if r.other == a { r.other = b } else if r.other == b { r.other = a }
+    }
+}
+
+/// Bytes of the log that rows point to.
+fn Queue.living(q: Queue) -> u64 {
+    let n: u64 = 0
+    for r in q.rows { n += (r.size + r.done_size).to_u64() }
+    for b in q.batches { n += b.size.to_u64() }
+    n
+}
+
+/// Writes what still counts to another log.
+fn Queue.write_to(q: Queue, mut log: Log) needs { std.sys.Fs } fails { Error } {
+    let members: Map<u32, Vec<u64>> = Map.new()
+    for i in 0..q.rows.len() {
+        let r: Row = q.rows[i]
+        let f = Fields.new(q.log.read(r.at, r.size.to_u64())?)
+        let _ = f.r.skip(14)
+        f.skip_text()
+        f.skip_text()
+        let _ = f.byte()
+        let b = std.bytes.Bytes.new()
+        let alone: bool = r.is_over() && r.batch == NONE
+        push_task(mut b, if alone { PAST } else { TASK }, r, q.name(r.index) ?? "", q.name(r.other) ?? "", f.text(), f.text())
+        if alone {
+            let e = Fields.new(q.log.read(r.done, r.done_size.to_u64())?)
+            push_past(mut b, r, e.text(), e.text())
+        } else if r.is_over() {
+            let all: Vec<u64> = members.lookup(r.batch) ?? []
+            all.push(i)
+            members.insert(r.batch, all)
+        }
+        let _ = log.append(b)?
+    }
+    for row in q.batches {
+        let b = std.bytes.Bytes.new()
+        q.push_batch(mut b, row, "", q.log.read(row.at, row.size.to_u64())?.to_str() ?? "")
+        let all: Vec<u64> = members.lookup(row.uid) ?? []
+        b.push_u32_le(all.len().to_u32())
+        for i in all {
+            let r: Row = q.rows[i]
+            b.push_u32_le(r.uid)
+            b.push_byte(r.status.number().to_u8())
+            b.push_u32_le(r.canceled_by)
+            b.push_bytes(q.log.read(r.done, r.done_size.to_u64())?)
+        }
+        let _ = log.append(b)?
+    }
+}
+
+/// A task as it was enqueued, with the name its index has now.
+fn Queue.load(q: Queue, r: Row) -> (Job, Option<str>) needs { std.sys.Fs } fails { Error } {
+    let b: std.bytes.Bytes = q.log.read(r.at, r.size.to_u64())?
+    let f = Fields.new(b)
+    let _ = f.r.skip(14)
+    f.skip_text()
+    f.skip_text()
+    let noted: bool = f.byte() == 1
+    let metadata: str = f.text()
+    let job: Job = try { std.json.decode<Job>(f.text())? } catch { _ => fail internal("Task `${r.uid}` is damaged.") }
+    (job, if noted { .Some(metadata) } else { .None })
+}
+
+fn Queue.name(q: Queue, i: u32) -> Option<str> { if i == NONE { .None } else { .Some(q.names[i.to_u64()].clone()) } }
+
+/// Everything the API tells about a task.
+fn Queue.show(q: Queue, r: Row) -> str needs { std.sys.Fs } fails { Error } {
+    let (details, error, metadata): (Option<str>, Option<str>, Option<str>) = if r.done_size > 0 {
+        let b: std.bytes.Bytes = q.log.read(r.done, r.done_size.to_u64())?
+        let f = Fields.new(b)
+        let details: str = f.text()
+        let error: str = f.text()
+        let metadata: Option<str> = if r.noted { q.load(r)?.1 } else { .None }
+        (if details == "" { .None } else { .Some(details) }, if error == "" { .None } else { .Some(error) }, metadata)
+    } else {
+        let (job, metadata) = q.load(r)?
+        (match job.details() { .Some(d) => .Some(d.encode()), .None => .None }, .None, metadata)
+    }
+    let out: str = "{\"uid\":${r.uid},\"batchUid\":"
+    if r.batch == NONE { out.push("null") } else { out.push("${r.batch}") }
+    out.push(",\"indexUid\":${text_or_null(q.name(r.index)).encode()},\"status\":\"${r.status.name()}\",\"type\":\"${r.kind.name()}\",\"canceledBy\":")
+    if r.canceled_by == NONE { out.push("null") } else { out.push("${r.canceled_by}") }
+    if details is .Some(d) { out.push(",\"details\":$d") }
+    out.push(",\"error\":${error ?? "null"},\"duration\":")
+    push_times(mut out, r.started, r.finished)
+    out.push(",\"enqueuedAt\":\"${format_time(r.enqueued)}\",\"startedAt\":")
+    push_moment(mut out, r.started)
+    out.push(",\"finishedAt\":")
+    push_moment(mut out, r.finished)
+    if metadata is .Some(m) { out.push(",\"customMetadata\":${text(m).encode()}") }
+    out.push("}")
+    out
+}
+
+priv fn push_moment(mut out: str, t: i64) { if t == 0 { out.push("null") } else { out.push("\"${format_time(t)}\"") } }
+
+priv fn push_times(mut out: str, started: i64, finished: i64) {
+    if started == 0 || finished == 0 || finished < started { out.push("null") } else { out.push("\"${format_duration(finished - started)}\"") }
+}
+
+/// Everything the API tells about a batch.
+fn Queue.show_batch(q: Queue, b: BatchRow, progress: str) -> str needs { std.sys.Fs } fails { Error } {
+    let shown: str = if b.finished != 0 { q.log.read(b.at, b.size.to_u64())?.to_str() ?? "" } else { q.shown_now()? }
+    let shape: std.json.Value = std.json.Value.parse(shown) ?? std.json.Value.Null
+    let out: str = "{\"uid\":${b.uid},\"progress\":${if b.finished == 0 { progress } else { "null" }}"
+    for key in ["details", "stats"] { out.push(",\"$key\":${(value_of(shape, key) ?? std.json.Value.Null).encode()}") }
+    out.push(",\"duration\":")
+    push_times(mut out, b.started, b.finished)
+    out.push(",\"startedAt\":\"${format_time(b.started)}\",\"finishedAt\":")
+    push_moment(mut out, b.finished)
+    out.push(",\"batchStrategy\":${(value_of(shape, "batchStrategy") ?? std.json.Value.Null).encode()}}")
+    out
+}
+
+/// What the API tells about the batch that's being processed.
+priv fn Queue.shown_now(q: Queue) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(d) = q.doing else { return "{}" }
+    let rows: Vec<Row> = []
+    let details: Vec<Option<std.json.Value>> = []
+    for u in d.uids {
+        let .Some(i) = q.find(u) else { continue }
+        rows.push(q.rows[i])
+        details.push(q.load(q.rows[i])?.0.details())
+    }
+    q.shown(rows, details, d.strategy, false, std.json.Value.Null)
+}
+
+/// Details, statistics and strategy of a batch as JSON. What's unknown isn't told once it's over.
+fn Queue.shown(q: Queue, rows: [Row], details: [Option<std.json.Value>], strategy: str, over: bool, trace: std.json.Value) -> str {
+    let kinds: Vec<u64> = Vec.filled<u64>(KINDS.len(), 0)
+    let statuses: Vec<u64> = Vec.filled<u64>(STATUSES.len(), 0)
+    let indexes: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    for r in rows {
+        kinds[r.kind.number()] += 1
+        statuses[r.status.number()] += 1
+        if q.name(r.index) is .Some(n) { indexes.insert(n.clone(), (indexes.get_cloned(n) ?? 0) + 1) }
+    }
+    let stats = std.json.object()
+    stats.push("totalNbTasks", number(rows.len()))
+    stats.push("status", counted(STATUSES, statuses))
+    stats.push("types", counted(KINDS, kinds))
+    let names: Vec<(str, std.json.Value)> = []
+    indexes.for_each { n, c => names.push((n.clone(), number(c))) }
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    stats.push("indexUids", object_of(move names))
+    if !trace.is_null() { stats.push("progressTrace", trace.clone()) }
+    let sum: std.json.Value = sum_details(details)
+    if over {
+        let known: Vec<(str, std.json.Value)> = members(sum)
+        known.retain { m => !m.1.is_null() || is_setting(m.0) }
+        sum = object_of(move known)
+    }
+    object_of([("details", sum), ("stats", std.json.ObjectBuilder.finish(move stats)), ("batchStrategy", text(strategy))]).encode()
+}
+
+priv fn counted(names: [str], counts: [u64]) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0..names.len() { if counts[i] > 0 { o.push(names[i], number(counts[i])) } }
+    std.json.ObjectBuilder.finish(move o)
+}

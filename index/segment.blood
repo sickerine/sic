@@ -1,0 +1,207 @@
+namespace sic.index
+
+// One file per segment, little-endian. Rows are sorted by global document number.
+//   numbers   u32 per row, absent if consecutive
+//   keys      external keys in row order, their u32 offsets and the end, then u32 rows in key order
+//   documents see documents.blood
+//   columns   one per faceted field and a directory, see extract.blood
+//   words     see invert.blood
+//   footer    where documents, columns and words start, then MAGIC, all u64
+
+priv const MAGIC: u64 = 0x3347_4553_2e43_4953
+priv const FOOTER: u64 = 32
+
+struct Row {
+    number: u32
+    key: str
+    json: str
+}
+
+/// A segment's entry in the manifest. Dead bits belong to the snapshot, never to the file.
+@derive(std.Json)
+struct Piece {
+    id: u64
+    bytes: u64
+    docs: u32
+    first: u32
+    last: u32
+    removed: u32
+    dead: Vec<u64>
+}
+
+/// An immutable view into a snapshot. Local rows include deletions.
+pub struct Segment {
+    pub docs: u32
+    priv first: u32
+    priv last: u32
+    priv dead: [u64]
+    priv file: [u8]
+}
+
+@inline
+fn load32(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+fn damaged(what: str) -> Error { Error { code: "internal", message: "Invalid index $what." } }
+
+fn Piece.encode(id: u64, rows: [Row], mut x: Extract, mut out: std.bytes.Bytes) -> Piece fails { Error } {
+    let first: u32 = rows[0].number
+    let last: u32 = rows[rows.len() - 1].number
+    if last.to_u64() + 1 - first.to_u64() != rows.len() {
+        for r in rows { out.push_u32_le(r.number) }
+    }
+    let start = out.len()
+    let order: Vec<u32> = Vec.with_capacity<u32>(rows.len())
+    for i in 0..rows.len() {
+        order.push(i.to_u32())
+        out.push_str(rows[i].key)
+    }
+    order.sort_unstable_by { a, b => rows[a.to_u64()].key.cmp(rows[b.to_u64()].key) }
+    let offset: u64 = 0
+    for r in rows {
+        out.push_u32_le(offset.to_u32())
+        offset += r.key.len()
+    }
+    if out.len() - start > std.u32.MAX.to_u64() { fail damaged("key lengths") }
+    out.push_u32_le(offset.to_u32())
+    for local in order { out.push_u32_le(local) }
+    let documents = out.len()
+    store_documents(rows, mut out)
+    let columns = out.len()
+    x.finish(rows.len().to_u32(), mut out)
+    let words = out.len()
+    x.inverted.finish(mut out)
+    out.push_u64_le(documents)
+    out.push_u64_le(columns)
+    out.push_u64_le(words)
+    out.push_u64_le(MAGIC)
+    Piece { id, bytes: out.len(), docs: rows.len().to_u32(), first, last, removed: 0, dead: [] }
+}
+
+fn Piece.check(p: Piece, file: [u8]) fails { Error } {
+    let n: u64 = file.len()
+    if p.docs == 0 || p.first > p.last || p.last.to_u64() + 1 - p.first.to_u64() < p.docs.to_u64() ||
+        p.removed > p.docs || (p.dead.len() != 0 && p.dead.len() != (p.docs.to_u64() + 63) / 64) ||
+        n != p.bytes || n < FOOTER || std.bytes.load_u64_le(file, n - 8) != MAGIC {
+        fail damaged("segment")
+    }
+    let documents: u64 = std.bytes.load_u64_le(file, n - FOOTER)
+    let columns = std.bytes.load_u64_le(file, n - FOOTER + 8)
+    let words = std.bytes.load_u64_le(file, n - FOOTER + 16)
+    if words > n - FOOTER || n - FOOTER - words < 32 || columns > words || documents > columns || columns - documents < p.docs.to_u64() * 8 ||
+        documents < p.docs.to_u64() * 8 + 4 + p.view(file).key_start() {
+        fail damaged("segment offsets")
+    }
+}
+
+fn Piece.view(p: Piece, file: [u8]) -> Segment {
+    Segment { docs: p.docs, first: p.first, last: p.last, dead: p.dead, file }
+}
+
+fn Piece.remove(mut p: Piece, local: u32) {
+    if p.dead.len() == 0 { p.dead = Vec.filled<u64>((p.docs.to_u64() + 63) / 64, 0) }
+    p.dead[local.to_u64() >> 6] |= 1u64 << (local & 63).to_u64()
+    p.removed += 1
+}
+
+@inline
+fn Segment.alive(s: Segment, local: u32) -> bool {
+    s.dead.len() == 0 || s.dead[local.to_u64() >> 6] & (1u64 << (local & 63).to_u64()) == 0
+}
+
+/// Live bits for up to 65,536 local rows, beginning at a window boundary.
+pub fn Segment.live(s: Segment, w: Window) -> Vec<u64> requires w.start % 65536 == 0 {
+    let bits: Vec<u64> = Vec.filled<u64>(1024, 0)
+    let end: u64 = std.num.min(s.docs.to_u64(), w.end)
+    let start: u64 = w.start.to_u64()
+    if end <= start { return bits }
+    let count = end - start
+    for i in 0..(count + 63) / 64 {
+        bits[i] = if s.dead.len() == 0 { std.u64.MAX } else { ~s.dead[(start >> 6) + i] }
+    }
+    if count % 64 != 0 { bits[count >> 6] &= (1u64 << (count % 64)) - 1 }
+    bits
+}
+
+@inline
+priv fn Segment.dense(s: Segment) -> bool { s.last - s.first == s.docs - 1 }
+
+/// The removed rows as bits, lowest first, or nothing if none is removed.
+pub fn Segment.removed(s: Segment) -> [u64] { s.dead }
+
+/// The global document number of a local row, even if since removed.
+@inline
+pub fn Segment.global(s: Segment, local: u32) -> u32 requires local < s.docs {
+    if s.dense() { s.first + local } else { std.bytes.load_u32_le(s.file, local.to_u64() * 4) }
+}
+
+/// The first local row at or after a global number, or the row count.
+pub fn Segment.lower_bound(s: Segment, doc: u32) -> u32 {
+    if doc <= s.first { return 0 }
+    if doc > s.last { return s.docs }
+    if s.dense() { return doc - s.first }
+    let (lo, hi) = (0u32, s.docs)
+    while lo < hi {
+        let mid: u32 = lo + (hi - lo) / 2
+        if s.global(mid) < doc { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Segment.local(s: Segment, doc: u32) -> Option<u32> {
+    if doc < s.first || doc > s.last { return .None }
+    let i = s.lower_bound(doc)
+    if s.global(i) == doc && s.alive(i) { .Some(i) } else { .None }
+}
+
+/// Live global numbers belonging to this segment and window.
+pub fn Segment.documents(s: Segment, w: Window) -> Vec<u32> {
+    let from = s.lower_bound(w.start)
+    let end = if w.end > s.last.to_u64() { s.docs } else { s.lower_bound(w.end.to_u32()) }
+    let out: Vec<u32> = []
+    for d in from..end { if s.alive(d) { out.push(s.global(d)) } }
+    out
+}
+
+@inline
+priv fn Segment.key_start(s: Segment) -> u64 { if s.dense() { 0 } else { s.docs.to_u64() * 4 } }
+
+@inline
+priv fn Segment.docs_start(s: Segment) -> u64 { std.bytes.load_u64_le(s.file, s.file.len() - FOOTER) }
+
+fn Segment.key_bytes(s: Segment, local: u32) -> [u8] {
+    let at: u64 = s.docs_start() - (s.docs.to_u64() * 2 + 1 - local.to_u64()) * 4
+    let start = s.key_start()
+    s.file[start + load32(s.file, at)..start + load32(s.file, at + 4)]
+}
+
+fn Segment.lookup(s: Segment, key: [u8]) -> Option<u32> {
+    let (lo, hi) = (0u64, s.docs.to_u64())
+    let start = s.docs_start() - hi * 4
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = std.bytes.load_u32_le(s.file, start + mid * 4)
+        match std.bytes.cmp(s.key_bytes(row), key) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return if s.alive(row) { .Some(row) } else { .None },
+        }
+    }
+    .None
+}
+
+fn Segment.record(s: Segment, local: u32) -> str fails { Error } {
+    stored_document(s.file[s.docs_start()..s.columns_start()], s.docs, local)?
+}
+
+priv fn Segment.columns_start(s: Segment) -> u64 { std.bytes.load_u64_le(s.file, s.file.len() - FOOTER + 8) }
+
+/// Borrows the encoded column, if present. Pass its bytes to Column.open.
+pub fn Segment.column_bytes(s: Segment, field: u16) -> Option<[u8]> {
+    find_column(s.file[s.columns_start()..s.words_start()], field)
+}
+
+priv fn Segment.words_start(s: Segment) -> u64 { std.bytes.load_u64_le(s.file, s.file.len() - FOOTER + 16) }
+
+fn Segment.words(s: Segment) -> [u8] { s.file[s.words_start()..s.file.len() - FOOTER] }
+
+fn Segment.has_deletions(s: Segment) -> bool { s.dead.len() != 0 }

@@ -1,0 +1,213 @@
+namespace sic.rank
+
+struct Page {
+    offset: u64
+    limit: u64
+    exhaustive: bool
+    seen: Set<str>
+    pairs: Pairs = Pairs { used: Set.new<u64>() }
+    visited: u64 = 0
+    unranked: Vec<u32> = []
+    answer: Answer = Answer {}
+}
+
+fn Page.new(q: Query, maximum: u64) -> Page {
+    let exhaustive = q.page.is_some() || q.per_page.is_some()
+    let offset = q.offset
+    let limit = q.limit
+    if exhaustive {
+        limit = q.per_page ?? 20
+        let page: u64 = q.page ?? 1
+        offset = 0
+        if page == 0 { limit = 0 }
+        else if limit != 0 {
+            offset = if page - 1 > maximum / limit { maximum } else { (page - 1) * limit }
+        }
+    }
+    offset = std.num.min(maximum, offset)
+    Page { offset, limit: std.num.min(limit, maximum - offset), exhaustive, seen: Set.new<str>() }
+}
+
+fn Page.full(page: Page, q: Query) -> bool {
+    page.answer.hits.len() == page.limit && !(page.exhaustive && (q.threshold.is_some() || q.distinct.is_some()))
+}
+
+@derive(Copy)
+struct Place {
+    row: u64
+    win: Winner = Winner {}
+}
+
+fn Page.duplicate<S: ?Discard + Source>(page: Page, s: S, q: Query, id: u32) -> bool {
+    if q.distinct is .Some(field) {
+        for key in Source.groups(s, field, id) { if page.seen.contains(key) { return true } }
+    }
+    false
+}
+
+fn Page.take<S: ?Discard + Source>(mut page: Page, s: S, q: Query, id: u32, details: Vec<Detail>) {
+    if page.duplicate(s, q, id) {
+        page.answer.total -= 1
+        return
+    }
+    if q.distinct is .Some(field) {
+        for key in Source.groups(s, field, id) { let _ = page.seen.insert(key.clone()) }
+    }
+    if page.visited >= page.offset && page.answer.hits.len() < page.limit {
+        page.answer.hits.push(Hit { doc: id, score: score(details), details: details.clone() })
+    }
+    page.visited += 1
+}
+
+// Keep just the first successful path per document. The next rule receives
+// those paths in traversal order, independent of document numbers.
+fn survivors(rows: [Place]) -> Graph {
+    let winners: Vec<Winner> = []
+    for row in rows { collect(mut winners, row.win) }
+    reduce(move winners)
+}
+
+fn collect(mut winners: Vec<Winner>, win: Winner) {
+    for w in winners { if w.path == win.path { return } }
+    winners.push(win)
+}
+
+fn reduce(move selected: Vec<Winner>) -> Graph {
+    let winners = selected
+    winners.sort_by { a, b =>
+        if a.index == b.index { traversal(a.path, b.path) } else { a.index.cmp(b.index) }
+    }
+    let g = Graph {}
+    for win in winners { g.paths.push(win.path) }
+    g
+}
+
+fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: Query, p: Plan, order: [str], graph: Graph, docs: [Document], rows: [Place], mut details: Vec<Detail>) {
+    let depth = details.len()
+    if page.full(q) {
+        if q.distinct.is_some() {
+            for row in rows { if page.duplicate(s, q, docs[row.row].id) { page.answer.total -= 1 } }
+        }
+        return
+    }
+    if depth == order.len {
+        for row in rows {
+            let id = docs[row.row].id
+            if order.len == 0 && page.full(q) {
+                if page.duplicate(s, q, id) { page.answer.total -= 1 }
+            } else { page.take(s, q, id, details) }
+        }
+        return
+    }
+    let rule = order[depth].clone()
+    let sort = rule.contains(":")
+    let max = graph.maximum(p, settings, rule)
+    let literal = if rule == "exactness" { graph.literal(p) } else { Literal {} }
+    let ranked: Vec<Place> = []
+    for row in rows {
+        if page.duplicate(s, q, docs[row.row].id) {
+            page.answer.total -= 1
+            continue
+        }
+        let win = evaluate(s, settings, q, p, graph, docs[row.row], rule, literal, page.pairs)
+        if win.cost < max { ranked.push(Place { row: row.row, win }) }
+        else if q.distinct.is_some() { page.unranked.push(docs[row.row].id) }
+    }
+    if rule == "proximity" && settings.by_attribute {
+        let backward: u64 = 0
+        for r in ranked { backward |= r.win.backward }
+        page.pairs.remember(p, graph, backward)
+    }
+    // Stable sorting retains increasing internal numbers on every tie.
+    if sort {
+        ranked.sort_by { a, b => Source.order(s, rule, docs[a.row].id, docs[b.row].id) }
+    } else {
+        ranked.sort_by { a, b => a.win.cost.cmp(b.win.cost) }
+    }
+    let start: u64 = 0
+    while start < ranked.len() {
+        if page.full(q) {
+            if q.distinct.is_some() {
+                for i in start..ranked.len() {
+                    if page.duplicate(s, q, docs[ranked[i].row].id) { page.answer.total -= 1 }
+                }
+            }
+            break
+        }
+        if rule.starts_with("_geoPoint(") && page.duplicate(s, q, docs[ranked[start].row].id) {
+            page.answer.total -= 1
+            start += 1
+            continue
+        }
+        let end = start + 1
+        while end < ranked.len() && ranked[end].win.cost == ranked[start].win.cost {
+            if sort && !same_sort(s, rule, docs[ranked[start].row].id, docs[ranked[end].row].id, end - start) { break }
+            end += 1
+        }
+        let geo = rule.starts_with("_geoPoint(")
+        let representative: Option<u32> = if geo { .Some(docs[ranked[start].row].id) } else { .None }
+        details.push(Detail { rule: rule.clone(), rank: max - ranked[start].win.cost, maximum: max, representative })
+        let group: Vec<Place> = []
+        for i in start..end {
+            if page.duplicate(s, q, docs[ranked[i].row].id) { page.answer.total -= 1 }
+            else { group.push(ranked[i]) }
+        }
+        if geo { group.sort_by { a, b => a.row.cmp(b.row) } }
+        if score(details) < (q.threshold ?? 0.0) {
+            page.answer.total -= group.len()
+
+        } else if sort || rule == "exactness" || depth + 1 == order.len {
+            page.refine(s, settings, q, p, order, graph, docs, group, mut details)
+        } else {
+            page.refine(s, settings, q, p, order, survivors(group), docs, group, mut details)
+        }
+        let _ = try details.pop()
+        start = end
+    }
+}
+
+/// Evaluate a keyword or placeholder query in internal document order.
+pub fn search<S: ?Discard + Source>(s: S, settings: Settings, q: Query) -> Answer {
+    run(s, settings, q, 4096)
+}
+
+fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) -> Answer {
+    let plan = prepare(s, settings, q)
+    let graph = initial(s, plan, settings, q)
+    let order = rules(settings, q, plan.count == 0)
+    let words = anchors(s, plan, graph)
+    let job = Search { anchors: words, plan, initial: graph, order, capacity }
+    let page = Page.new(q, settings.maximum)
+    if job.independent(settings, q) { return job.direct(s, settings, q, page) }
+    let details: Vec<Detail> = []
+    let pool = Pool {}
+    for w in 0..Source.windows(s) {
+        for id in job.ids(s, w) {
+            let doc = read_document(s, job.plan, settings, q, id)
+            if !job.inside(s, settings, q, doc, []) { continue }
+            pool.add(move doc, capacity)
+        }
+    }
+    page.answer.total = pool.count
+    if pool.count <= capacity {
+        page.refine(s, settings, q, job.plan, job.order, job.initial, pool.docs, pool.rows, mut details)
+    } else {
+        let cuts: Vec<Cut> = []
+        job.large(s, settings, q, job.initial, mut page, mut cuts, mut details)
+    }
+    for id in page.unranked {
+        if page.duplicate(s, q, id) { page.answer.total -= 1 }
+    }
+    page.answer.total = std.num.min(page.answer.total, settings.maximum)
+    page.answer
+}
+
+fn same_sort<S: ?Discard + Source>(s: S, rule: str, a: u32, b: u32, size: u64) -> bool {
+    if rule.starts_with("_geoPoint(") {
+        let x = Source.distance(s, rule, a)
+        let y = Source.distance(s, rule, b)
+        if x.is_none() || y.is_none() { return x == y }
+        return size < 1000 && ((x ?? 0.0) - (y ?? 0.0)).abs() <= 1.0
+    }
+    Source.order(s, rule, a, b) == .Equal
+}

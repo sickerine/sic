@@ -1,0 +1,204 @@
+namespace sic.index
+
+// Each simultaneous reader uses one set of mappings. Idle sets of the current generation
+// go back in the pool. The mutex never covers opening, closing or reading files.
+
+linear struct Pool {
+    info: Manifest
+    idle: Vec<Generation>
+}
+
+/// Shared access to one directory, with one writer at a time and any number of readers.
+pub linear struct Store {
+    priv dir: str
+    priv pool: Shared<Mutex<Pool>>
+    priv writer: Shared<Mutex<u64>>
+    priv stops: Shared<std.sync.Atomic<u64>>
+}
+
+/// A stable view of a whole generation, including its settings and deletions.
+pub linear struct Snapshot {
+    priv pool: Shared<Mutex<Pool>>
+    priv state: Generation
+}
+
+priv fn drain(move idle: Vec<Generation>) { idle.drain_with { move state => Generation.close(move state) } }
+
+priv fn release(move pool: Shared<Mutex<Pool>>) {
+    Shared.release_mutex_with(move pool) { move p =>
+        let Pool { idle, .. } = move p
+        drain(move idle)
+    }
+}
+
+/// Opens an existing index or starts an empty one. Share this handle between workers.
+pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { Error } {
+    let exists = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.exists("$dir/manifest")?
+    } catch { e => fail io(e) }
+    let info = if exists { Manifest.read(dir)? } else { Manifest.new() }
+    if !exists { info.save(dir)? }
+    let state = Generation.open(dir, info.clone())?
+    if exists { info.collect(dir) }
+    let idle: Vec<Generation> = []
+    idle.push_linear(move state)
+    Store {
+        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle })
+        writer: Shared.new_mutex(0u64), stops: Shared.new_atomic<u64>(0)
+    }
+}
+
+/// Gives another worker a handle on the same index.
+pub fn Store.share(s: Store) -> Store {
+    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), stops: s.stops.share() }
+}
+
+/// Releases this handle. Readers can finish on their own snapshots.
+pub fn Store.close(move s: Store) {
+    let Store { pool, writer, stops, .. } = move s
+    release(move pool)
+    Shared.release_mutex(move writer)
+    Shared.release_atomic(move stops)
+}
+
+/// Requests cancellation of a write in progress. A later write starts at the new counter.
+pub fn Store.stop(s: Store) {
+    Shared.with(s.stops) { word => let _ = word.fetch_add(1, .Release) }
+}
+
+fn Store.stopped(s: Store) -> u64 { Shared.with(s.stops) { word => word.load(.Acquire) } }
+
+fn Store.acquire(s: Store) -> Generation needs { std.sys.Fs } fails { Error } {
+    loop {
+        let pick: Result<Generation, Manifest> = Shared.with_mutex(s.pool) { mut p =>
+            match try p.idle.pop_linear() {
+                .Ok(state) => Result<Generation, Manifest>.Ok(move state),
+                .Err(_) => Result<Generation, Manifest>.Err(p.info.clone()),
+            }
+        }
+        match move pick {
+            .Ok(state) => return move state,
+            .Err(info) => {
+                let generation = info.generation
+                match try Generation.open(s.dir, move info) {
+                    .Ok(state) => return move state,
+                    .Err(e) => {
+                        // Publication may have unlinked a file before we got to map it.
+                        if (Shared.with_mutex(s.pool) { mut p => p.info.generation }) == generation { fail e }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Holds the current view until Snapshot.close, without stopping writes.
+pub fn Store.snapshot(s: Store) -> Snapshot needs { std.sys.Fs } fails { Error } {
+    let state = s.acquire()?
+    Snapshot { pool: s.pool.share(), state }
+}
+
+/// Returns current mappings to the pool or closes retired ones.
+pub fn Snapshot.close(move s: Snapshot) {
+    let Snapshot { pool, state } = move s
+    let generation = state.info.generation
+    let spare: Option<Generation> = .Some(move state)
+    Shared.with_mutex(pool) { mut p =>
+        if generation == p.info.generation {
+            if std.mem.replace(mut spare, .None) is .Some(ready) { p.idle.push_linear(move ready) }
+        }
+    }
+    if move spare is .Some(old) { Generation.close(move old) }
+    release(move pool)
+}
+
+fn Store.publish(s: Store, move state: Generation) {
+    let next = Pool { info: state.info.clone(), idle: [] }
+    next.idle.push_linear(move state)
+    Shared.with_mutex(s.pool) { mut p => std.mem.swap(mut p, mut next) }
+    let Pool { idle, .. } = move next
+    drain(move idle)
+}
+
+/// Number of the committed batch this snapshot sees.
+pub fn Snapshot.generation(s: Snapshot) -> u64 { s.state.info.generation }
+
+/// The field naming documents, if specified or inferred so far.
+pub fn Snapshot.primary(s: Snapshot) -> Option<str> { s.state.info.primary.clone() }
+
+/// The settings used to build the segments.
+pub fn Snapshot.settings(s: Snapshot) -> view Settings { s.state.info.settings }
+
+/// The names of known fields in order of discovery.
+pub fn Snapshot.fields(s: Snapshot) -> [str] { s.state.info.names.view_of() }
+
+/// Finds a field number by its full dotted name.
+pub fn Snapshot.field(s: Snapshot, name: str) -> Option<u16> {
+    for i in 0..s.fields().len() { if s.fields()[i] == name { return .Some(i.to_u16()) } }
+    .None
+}
+
+/// How many live documents the index has.
+pub fn Snapshot.len(s: Snapshot) -> u64 { s.state.info.docs }
+
+/// Counts of live documents per top-level field.
+pub fn Snapshot.distribution(s: Snapshot) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..s.fields().len() {
+        let n = s.state.info.counts[i]
+        if n > 0 { out.push((s.fields()[i].clone(), n)) }
+    }
+    out
+}
+
+/// The bytes occupied by the manifest and all segments in it.
+pub fn Snapshot.bytes(s: Snapshot) -> u64 {
+    let n = std.json.encode(s.state.info).len() + 8
+    for p in s.state.info.pieces { n += p.bytes }
+    n
+}
+
+/// The internal number currently assigned to an external key.
+pub fn Snapshot.number(s: Snapshot, key: str) -> Option<u32> {
+    let .Some(p) = s.state.lookup(key) else { return .None }
+    .Some(s.segment(p.piece).global(p.local))
+}
+
+/// The external key of a live document.
+pub fn Snapshot.key(s: Snapshot, doc: u32) -> Option<str> {
+    let .Some(p) = s.state.place(doc) else { return .None }
+    .Some(std.text.from_utf8_lossy(s.segment(p.piece).key_bytes(p.local)))
+}
+
+/// Reads a single JSON object including its original field order.
+pub fn Snapshot.document(s: Snapshot, doc: u32) -> Option<str> fails { Error } { s.state.document(doc)? }
+
+/// Number of segments in this generation.
+pub fn Snapshot.segments(s: Snapshot) -> u64 { s.state.files.len() }
+
+/// Borrows a segment for as long as this snapshot stays open.
+pub fn Snapshot.segment(s: Snapshot, i: u64) -> Segment { s.state.segment(i) }
+
+/// Number of windows needed to cover every document, including holes.
+pub fn Snapshot.windows(s: Snapshot) -> u64 {
+    let n: u64 = 0
+    for p in s.state.info.pieces { n = std.num.max(n, (p.last.to_u64() >> 16) + 1) }
+    n
+}
+
+/// The live internal numbers in this window, in ascending order.
+pub fn Snapshot.documents(s: Snapshot, w: Window) -> Vec<u32> {
+    let docs: Vec<u32> = []
+    for i in 0..s.segments() { docs.append_copy(s.segment(i).documents(w)) }
+    if s.segments() > 1 { docs.sort_unstable() }
+    docs
+}
+
+fn Snapshot.place(s: Snapshot, doc: u32) -> Option<Place> { s.state.place(doc) }
+
+/// Number of indexed occurrences in the field, excluding stop words.
+pub fn Snapshot.word_count(s: Snapshot, doc: u32, field: u16) -> u32 {
+    let .Some(p) = s.place(doc) else { return 0 }
+    s.segment(p.piece).word_count(p.local, field)
+}

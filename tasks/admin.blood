@@ -1,0 +1,225 @@
+namespace sic.tasks
+
+// Experimental features, webhooks, dynamic search rules and chat workspaces.
+
+/// The names of the experimental features, in the order of the API.
+priv const FEATURES: [str; 16] = [
+    "metrics", "logsRoute", "tasksStreamingRoute", "editDocumentsByFunction", "containsFilter", "dynamicSearchRules", "network"
+    "getTaskDocumentsRoute", "taskQueueCompactionRoute", "compositeEmbedders", "chatCompletions", "multimodal", "foreignKeys", "legacySearch"
+    "mcpRoute", "ignoreEmbedderFailure"
+]
+
+/// The features as the API shows them.
+pub fn Features.json(f: Features) -> std.json.Value {
+    let on: [bool; 16] = [
+        f.metrics, f.logs, f.streaming, f.edits, f.contains, f.rules, f.network, f.task_files, f.compaction, f.composite, f.chat, f.multimodal
+        f.foreign_keys, f.legacy_search ?? false, f.mcp, f.ignore_embedder_failure
+    ]
+    let o = std.json.object()
+    for i in 0..FEATURES.len() { o.push(FEATURES[i], flag(on[i])) }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+/// Features from what the API shows. What isn't there is off.
+fn features_from(v: std.json.Value) -> Features {
+    Features {
+        metrics: flag_of(v, "metrics"), logs: flag_of(v, "logsRoute"), streaming: flag_of(v, "tasksStreamingRoute"), edits: flag_of(v, "editDocumentsByFunction")
+        contains: flag_of(v, "containsFilter"), rules: flag_of(v, "dynamicSearchRules"), network: flag_of(v, "network"), task_files: flag_of(v, "getTaskDocumentsRoute")
+        compaction: flag_of(v, "taskQueueCompactionRoute"), composite: flag_of(v, "compositeEmbedders"), chat: flag_of(v, "chatCompletions")
+        multimodal: flag_of(v, "multimodal"), foreign_keys: flag_of(v, "foreignKeys"), mcp: flag_of(v, "mcpRoute"), ignore_embedder_failure: flag_of(v, "ignoreEmbedderFailure")
+        legacy_search: match v.get_view("legacySearch") { .Some(x) => x.as_bool(), .None => .None }
+    }
+}
+
+/// The experimental features that are on.
+pub fn Engine.features(e: Engine) -> Features { Shared.with_mutex(e.ledger.catalog) { mut c => features_from(c.features) } }
+
+pub fn Engine.set_features(e: Engine, f: Features) needs { std.sys.Fs } fails { Error } {
+    let _ = e.ledger.change { _ => ([Change.Features { on: f.json() }], "") }?
+}
+
+/// Turns on what the options say. That stays on until it's turned off by a request.
+fn Engine.add_features(e: Engine) {
+    let f: Features = e.features()
+    let o: Features = e.options.features
+    let new: Features = f
+    new.metrics = f.metrics || o.metrics
+    new.logs = f.logs || o.logs
+    new.streaming = f.streaming || o.streaming
+    new.contains = f.contains || o.contains
+    new.legacy_search = .Some(f.legacy_search ?? o.legacy_search ?? false)
+    if new != f { Shared.with_mutex(e.ledger.catalog) { mut c => c.features = new.json() } }
+}
+
+priv const NIL: str = "00000000-0000-0000-0000-000000000000"
+
+/// The webhooks, first the one from the options.
+fn Engine.hooks(e: Engine) -> Vec<Hook> {
+    let out: Vec<Hook> = []
+    if e.options.webhook is .Some(url) {
+        let headers: Vec<(str, std.json.Value)> = []
+        if e.options.webhook_authorization is .Some(a) { headers.push(("Authorization", text(a))) }
+        out.push(Hook { uid: NIL, url: url.clone(), headers: object_of(move headers) })
+    }
+    let all: Vec<Hook> = Shared.with_mutex(e.ledger.catalog) { mut c => c.hooks.values() }
+    all.sort_by { a, b => a.uid.cmp(b.uid) }
+    for h in all { out.push(h.clone()) }
+    out
+}
+
+/// A webhook without its secret.
+priv fn Hook.show(h: Hook) -> std.json.Value {
+    let headers: Vec<(str, std.json.Value)> = members(h.headers)
+    for m in mut headers {
+        if !std.text.eq_ignore_ascii_case(m.0, "authorization") { continue }
+        let secret: str = m.1.as_str() ?? ""
+        m.1 = text(if secret.starts_with("Bearer ") { "Bearer ${masked(secret[7..secret.len()])}" } else { masked(secret) })
+    }
+    object_of([("uuid", text(h.uid)), ("isEditable", flag(h.uid != NIL)), ("url", text(h.url)), ("headers", object_of(move headers))])
+}
+
+pub fn Engine.webhooks(e: Engine) -> str {
+    let all: Vec<std.json.Value> = []
+    for h in e.hooks() { all.push(h.show()) }
+    object_of([("results", list(move all))]).encode()
+}
+
+priv fn no_hook(uid: str) -> Error { Error.new("webhook_not_found", "Webhook `$uid` not found.") }
+
+pub fn Engine.webhook(e: Engine, uid: str) -> str fails { Error } {
+    for h in e.hooks() { if h.uid == uid { return h.show().encode() } }
+    fail no_hook(uid)
+}
+
+priv const MANY: u64 = 200
+
+/// Makes a webhook from the body of a request.
+pub fn Engine.add_webhook(e: Engine, body: std.json.Value) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let headers: Vec<(str, std.json.Value)> = members(value_of(body, "headers") ?? object_of([]))
+    for m in mut headers { if m.1.is_null() { m.1 = text("") } }
+    let h = Hook { uid: new_uid()?, url: member_text(body, "url"), headers: in_order(object_of(headers.clone())) }
+    if headers.len() > MANY { h.check()? }
+    e.ledger.change { c =>
+        if c.hooks.len() >= 20 {
+            fail Error.new("invalid_webhooks", "Defining too many webhooks would crush the server. Please limit the number of webhooks to 20. You may use a third-party proxy server to dispatch events to more than 20 endpoints.")
+        }
+        h.check()?
+        ([Change.Hook { hook: h.clone() }], h.show().encode())
+    }?
+}
+
+/// Changes a webhook as the body of a request says: `null` removes a header, or all of them.
+pub fn Engine.change_webhook(e: Engine, uid: str, body: std.json.Value) -> str needs { std.sys.Fs } fails { Error } {
+    check_hook_uid(uid)?
+    e.ledger.change { c =>
+        let .Some(found) = c.hooks.get_cloned(uid) else { fail no_hook(uid) }
+        let h: Hook = found.clone()
+        if body.get_view("url") is .Some(u) { h.url = u.as_str() ?? "" }
+        if body.get_view("headers") is .Some(changes) {
+            let kept: Vec<(str, std.json.Value)> = if changes.is_null() { [] } else { members(h.headers) }
+            for m in members(changes.to_owned()) {
+                kept.retain { k => k.0 != m.0 }
+                if !m.1.is_null() { kept.push(m.clone()) }
+            }
+            h.headers = in_order(object_of(move kept))
+        }
+        h.check()?
+        ([Change.Hook { hook: h.clone() }], h.show().encode())
+    }?
+}
+
+pub fn Engine.drop_webhook(e: Engine, uid: str) needs { std.sys.Fs } fails { Error } {
+    check_hook_uid(uid)?
+    let _ = e.ledger.change { c =>
+        if !c.hooks.contains(uid) { fail no_hook(uid) }
+        ([Change.DropHook { uid: uid.clone() }], "")
+    }?
+}
+
+priv fn check_hook_uid(uid: str) fails { Error } {
+    if uid == NIL { fail Error.new("immutable_webhook", "Webhook `$uid` is immutable. The webhook defined from the command line cannot be modified using the API.") }
+}
+
+priv fn Hook.check(h: Hook) fails { Error } {
+    if h.url == "" { fail Error.new("invalid_webhook_url", "The URL for the webhook `${h.uid}` is missing.") }
+    if h.headers.len() > MANY {
+        fail Error.new("invalid_webhook_headers", "Too many headers for the webhook `${h.uid}`. Please limit the number of headers to 200. Hint: To remove an already defined header set its value to `null`")
+    }
+    for m in members(h.headers) {
+        if !is_token(m.0) { fail Error.new("invalid_webhook_headers", "Invalid header name `${m.0}`: invalid HTTP header name") }
+        for b in std.bytes.of_str(m.1.as_str() ?? "") {
+            if (b < 32 && b != 9) || b == 127 { fail Error.new("invalid_webhook_headers", "Invalid header value `${m.0}`: failed to parse header value") }
+        }
+    }
+    if url_flaw(h.url) is .Some(why) { fail Error.new("invalid_webhook_url", "Invalid URL `${h.url}`: $why") }
+}
+
+/// Whether a text can be the name of a header.
+priv fn is_token(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !std.text.is_ascii_alnum(b) && !"!#$%&'*+-.^_`|~".contains(std.text.from_scalar(b.to_u32())) { return false } }
+    s.len() > 0
+}
+
+/// What keeps a text from being an absolute URL, if anything does.
+fn url_flaw(url: str) -> Option<str> {
+    let .Ok(colon) = try url.find(":") else { return .Some("relative URL without a base") }
+    let scheme: str = url[0..colon].lower()
+    for i in 0..scheme.len() {
+        let b: u8 = scheme.byte(i)
+        if !(std.text.is_ascii_alpha(b) || (i > 0 && (std.text.is_ascii_digit(b) || b == '+' || b == '-' || b == '.'))) { return .Some("relative URL without a base") }
+    }
+    if scheme == "" { return .Some("relative URL without a base") }
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest: str = url[colon + 1..url.len()].clone()
+    while rest.starts_with("/") || rest.starts_with("\\") { rest = rest[1..rest.len()].clone() }
+    let end: u64 = 0
+    while end < rest.len() && !"/\\?#".contains(rest[end..end + 1]) { end += 1 }
+    let host: str = rest[0..end].clone()
+    if (try host.rfind("@")) is .Ok(i) { host = host[i + 1..host.len()].clone() }
+    if host.starts_with("[") {
+        let .Ok(close) = try host.find("]") else { return .Some("invalid IPv6 address") }
+        host = host[close + 1..host.len()].clone()
+        if host == "" { return .None }
+        host = "x$host"
+    }
+    if (try host.rfind(":")) is .Ok(i) {
+        let port: str = host[i + 1..host.len()].clone()
+        if port != "" { if (std.num.parse_u64(port) ?? 65_536) > 65_535 { return .Some("invalid port number") } }
+        host = host[0..i].clone()
+    }
+    if host == "" { return .Some("empty host") }
+    for b in std.bytes.of_str(host) { if b <= 32 || b == 127 || "%<>^|".contains(std.text.from_scalar(b.to_u32())) { return .Some("invalid international domain name") } }
+    .None
+}
+
+/// The dynamic search rules, the most recently changed first.
+pub fn Engine.rules(e: Engine) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = Shared.with_mutex(e.ledger.catalog) { mut c => c.rules.values() }
+    all.sort_by { a, b => (rule_time(b).cmp(rule_time(a))).then(member_text(a, "uid").cmp(member_text(b, "uid"))) }
+    all
+}
+
+priv fn rule_time(rule: std.json.Value) -> i64 { parse_time(member_text(rule, "lastUpdatedAt")) ?? 0 }
+
+/// The settings of a chat workspace, as `set_chat` was given them.
+pub fn Engine.chat(e: Engine, workspace: str) -> Option<std.json.Value> { Shared.with_mutex(e.ledger.catalog) { mut c => c.chats.get_cloned(workspace) } }
+
+/// The names of the chat workspaces, in order.
+pub fn Engine.chats(e: Engine) -> Vec<str> {
+    let all: Vec<str> = Shared.with_mutex(e.ledger.catalog) { mut c => c.chats.keys() }
+    all.sort()
+    all
+}
+
+/// Makes or changes a chat workspace, or removes it.
+pub fn Engine.set_chat(e: Engine, workspace: str, settings: Option<std.json.Value>) needs { std.sys.Fs } fails { Error } {
+    let _ = e.ledger.change { _ => ([Change.Chat { workspace: workspace.clone(), settings: match settings { .Some(s) => s.clone(), .None => .Null } }], "") }?
+}
+
+/// Writes the queue anew without what isn't needed any more, and tells the size before and after.
+pub fn Engine.compact(e: Engine) -> str needs { std.sys.Fs } fails { Error } {
+    let (before, _) = e.ledger.size()
+    e.ledger.rewrite()?
+    let (after, _) = e.ledger.size()
+    "{\"preSize\":\"${format_size(before)}\",\"postSize\":\"${format_size(after)}\",\"status\":\"succeeded\"}"
+}

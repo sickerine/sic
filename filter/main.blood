@@ -1,0 +1,144 @@
+namespace sic.filter
+
+priv const USAGE: str = """
+    usage:
+      filter read [plain]              read filters, one JSON value per line, and print what's wrong with each; with `plain`, no experimental feature is on
+      filter load DIR SETTINGS FILE..  make an index from files with a document per line, each file a batch
+      filter ask DIR SETTINGS          answer questions, one JSON object per line
+    """
+
+/// The settings of an index that matter here, as Meilisearch has them.
+@derive(std.Json)
+priv struct Settings {
+    sortableAttributes: Vec<str> = []
+    distinctAttribute: Option<str> = .None
+}
+
+/// For comparing with Meilisearch: see `conformance/filter`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        try {
+            if a.len() >= 1 && a[0] == "read" {
+                read_filters(a.len() == 1)?
+                return 0
+            }
+            if a.len() > 3 && a[0] == "load" {
+                load(a[1], a[2], a.slice(3, a.len()))?
+                return 0
+            }
+            if a.len() == 3 && a[0] == "ask" {
+                answer(a[1], a[2])?
+                return 0
+            }
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        } catch {
+            std.sys.IoError { .. } => 1
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("filter: this is not a request")
+                1
+            }
+            sic.index.Error { message, .. } => {
+                std.sys.Stdio.eprintln("filter: $message")
+                1
+            }
+        }
+    }
+}
+
+priv fn read_filters(all: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let features = Features { contains: all, foreign: all, network: all, multimodal: all }
+    let out = ""
+    let at: u64 = 0
+    while at < input.len() {
+        let from: u64 = at
+        let to: u64 = std.bytes.next_line(input, mut at)
+        match try Filter.read(std.text.from_utf8_lossy(input.view_of()[from..to]), features) {
+            .Ok(f) => out.push(if f is .Some(_) { "true" } else { "null" })
+            .Err(e) => out.push("{\"code\":${std.json.encode<str>(e.code)},\"message\":${std.json.encode<str>(e.message)}}")
+        }
+        out.push("\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn load(dir: str, settings: str, files: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, sic.index.Error } {
+    let json = std.text.from_utf8_lossy(std.sys.Fs.read(settings)?)
+    let some = std.json.decode<Settings>(json)?
+    let store = sic.index.Store.open(dir)?
+    defer sic.index.Store.close(move store)
+    for i in 0..files.len() {
+        let b = sic.index.Batch.new()
+        if i == 0 {
+            let s = sic.index.Settings { searchable: [], sortable: some.sortableAttributes.clone(), distinct: some.distinctAttribute.clone() }
+            Rules.read(setting(json, "filterableAttributes")?)?.apply(mut s)
+            b.settings = .Some(s)
+            b.primary = .Some("id")
+        }
+        b.load(files[i], false)
+        let _ = store.write(b, 512 << 20)?
+    }
+}
+
+priv fn setting(settings: str, name: str) -> str fails { std.json.Bad } {
+    if std.json.Cursor.new(settings).opt_field(name)? is .Some(c) { std.text.from_utf8_lossy(c.raw()?) } else { "null" }
+}
+
+priv fn answer(dir: str, settings: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, sic.index.Error } {
+    let json = std.text.from_utf8_lossy(std.sys.Fs.read(settings)?)
+    let rules = Rules.read(setting(json, "filterableAttributes")?)?
+    let faceting = Faceting.read(setting(json, "faceting")?)?
+    let input: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let store = sic.index.Store.open(dir)?
+    defer sic.index.Store.close(move store)
+    let s = store.snapshot()?
+    defer sic.index.Snapshot.close(move s)
+    let at: u64 = 0
+    while at < input.len() {
+        let from: u64 = at
+        let to: u64 = std.bytes.next_line(input, mut at)
+        let out = one_answer(s, rules, faceting, std.text.from_utf8_lossy(input.view_of()[from..to])) catch {
+            sic.index.Error { code, message, .. } => "{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}"
+            _ => ?
+        }
+        std.sys.Stdio.write_out("$out\n")?
+    }
+}
+
+/// The keys of the documents that fit `filter`, or the values of the fields in `facets` if that's asked.
+priv fn one_answer(s: sic.index.Snapshot, rules: Rules, faceting: Faceting, question: str) -> str needs { std.tasks.Tasks } fails { sic.index.Error, std.json.Bad } {
+    let q = std.json.Cursor.new(question)
+    let json = if q.opt_field("filter")? is .Some(c) { std.text.from_utf8_lossy(c.raw()?) } else { "null" }
+    let finder = if Filter.read(json, Features { contains: true, foreign: true, network: true, multimodal: true })? is .Some(f) { f.prepare(s, rules)? } else { Finder.all(s) }
+    if q.opt_field("facets")? is .Some(c) {
+        let facets = rules.count(s, faceting, std.json.decode<Vec<str>>(std.text.from_utf8_lossy(c.raw()?))?, finder)?
+        return "{\"facetDistribution\":${distribution_json(facets)},\"facetStats\":${stats_json(facets)}}"
+    }
+    let bits: Vec<u64> = []
+    let room = Room.new()
+    let out = "{\"keys\":["
+    for i in 0..s.windows() {
+        let w = sic.index.Window.new(i)
+        if !finder.find(s, w, mut room, mut bits) { continue }
+        for d in bits_of(bits, w) {
+            if out.byte(out.len() - 1) != '[' { out.push(",") }
+            out.push(std.json.encode<str>(s.key(d) ?? "?"))
+        }
+    }
+    out.push("]}")
+    out
+}
+
+priv fn bits_of(bits: [u64], w: sic.index.Window) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..bits.len() {
+        let x = bits[i]
+        while x != 0 {
+            out.push(w.start + (i * 64 + x.trailing_zeros()).to_u32())
+            x &= x - 1
+        }
+    }
+    out
+}

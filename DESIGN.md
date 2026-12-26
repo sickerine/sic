@@ -5,6 +5,8 @@
 1. **Be a drop-in for Meilisearch 1.60.1.** The same routes, settings, tasks, errors and results, so that its SDKs and its own test suite can't tell the difference.
 2. **Be as fast and as small as possible.** Indexing, searching, starting cold and running warm all count, and so does disk space.
 3. **Scale to all of OpenAlex on a modest machine.** That's roughly half a billion records, on something like 4 cores, 8 to 16 GB of memory and an SSD.
+4. **Search by meaning as well as by words**, alone and combined, at that same scale and on that same machine. That takes our own embedding on the processor and nearest neighbours that are read from disk.
+5. **Pass every engine, not just Meilisearch.** `bench/` holds the numbers to beat, from the engines that are best at each part.
 
 Where 1 and 2 pull apart, results win: anything a client can see stays the same, everything behind it is ours to choose.
 
@@ -22,9 +24,12 @@ Each folder is a package of the workspace, and each may use only those above it.
 | Package | What it does |
 |---|---|
 | `text` | Splits text into words the way charabia does: normalizing, scripts and languages, separators, dictionaries, stop words. Also finds words again in the original text, for highlighting and cropping. |
+| `documents` | Stored documents: a model learned from a sample, and each document as one short string of bits that can be read alone. |
 | `index` | One index on disk: segments, the dictionary of words, postings with positions, columns for filtering and sorting, stored documents, writing, merging, snapshots. |
 | `filter` | The filter language, facet counts, facet search, sorting by value and by distance, distinct. |
-| `vector` | Vectors: storage, quantization, nearest neighbours, embedders and their templates. |
+| `embed` | Turns text into vectors on the processor. |
+| `vector` | Vector storage, quantization, nearest neighbours and hybrid ranking. |
+| `embedders` | Embedder settings, templates, fragments and calls to embedding services. |
 | `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
 | `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
 | `server` | HTTP: routes, validation, error messages, multi-search, the command line. |

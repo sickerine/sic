@@ -1,0 +1,156 @@
+namespace sic.embedders
+
+fn embedding_error(why: str) -> sic.vector.Error {
+    sic.vector.Error { code: "vector_embedding_error", why: "Error while generating embeddings: $why" }
+}
+
+priv struct Route {
+    target: str
+    repeat: str = ""
+    found: str = ""
+    steps: Vec<str>
+}
+
+priv fn Route.error(r: Route, at: str, reason: str) -> sic.vector.Error {
+    let message = "user error: in `$at`: $reason"
+    if r.target == "{{text}}" {
+        message.push("\n  - Note: this template is using a document template, and so expects to contain the placeholder \"{{text}}\" rather than \"{{fragment}}\"")
+    } else if r.target == "{{fragment}}" {
+        message.push("\n  - Note: this template is using fragments, and so expects to contain the placeholder \"{{fragment}}\" rathern than \"{{text}}\"")
+    }
+    embedding_error(message)
+}
+
+priv fn Route.walk(mut r: Route, v: std.json.Value, at: str, nested: bool, mut path: Vec<str>) fails { sic.vector.Error } {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            path.push("k${keys[i]}")
+            r.walk(values[i], "$at.${keys[i]}", nested, mut path)?
+            path.truncate(path.len() - 1)
+        }
+    } else if v is .List { items } {
+        let repeated = false
+        for i in 0..items.len() {
+            if items[i].as_str() != .Some("{{..}}") { continue }
+            if nested { fail r.error(at.replace("[0]", ""), "\"{{..}}\" appears nested inside of a value that is itself repeated") }
+            if i != 1 { fail r.error(at, "\"{{..}}\" expected at position #1, but found at position #$i") }
+            if r.repeat != "" { fail r.error(at, "Found \"{{..}}\", but it was already present in `${r.repeat}`") }
+            repeated = true
+            r.repeat = at.clone()
+        }
+        for i in 0..items.len() {
+            if repeated && i == 1 { continue }
+            path.push(if repeated && i == 0 { "*" } else { "$i" })
+            r.walk(items[i], "$at[$i]", nested || repeated, mut path)?
+            path.truncate(path.len() - 1)
+            if repeated && i == 0 && !r.steps.contains("*") {
+                fail r.error("$at[0]", "Expected \"${r.target}\" inside of the repeated value")
+            }
+        }
+    } else if v.as_str() == .Some(r.target.clone()) {
+        if r.found != "" {
+            let suffix = if r.steps.contains("*") { " (repeated)" } else { "" }
+            fail r.error(at, "Found \"${r.target}\", but it was already present in `${r.found}`$suffix")
+        }
+        r.found = at.clone()
+        r.steps = path.clone()
+    } else if v.as_str() == .Some("{{..}}") { fail r.error(at, "\"{{..}}\" appears outside of an array") }
+}
+
+priv fn route(v: std.json.Value, name: str, marker: str) -> Route fails { sic.vector.Error } {
+    let r = Route { target: marker.clone(), steps: [] }
+    let path: Vec<str> = []
+    r.walk(v, name, false, mut path)?
+    if r.found == "" { fail r.error(name, "\"$marker\" not found") }
+    r
+}
+
+/// The validated request and the path to its corresponding response vectors.
+pub struct Template {
+    priv request: std.json.Value
+    priv input: Route
+    priv output: Route
+    pub multiple: bool
+}
+
+/// Validates the two templates together before any HTTP requests are issued.
+pub fn Template.new(request: std.json.Value, response: std.json.Value, fragments: bool) -> Template fails { sic.vector.Error } {
+    let input = route(request, "request", if fragments { "{{fragment}}" } else { "{{text}}" })?
+    let output = route(response, "response", "{{embedding}}")?
+    let multiple = input.repeat != ""
+    if multiple != (output.repeat != "") {
+        fail output.error("response", if multiple { "`response` has a single embedding, but `request` has multiple texts to embed" }
+            else { "`response` has multiple embeddings, but `request` has only one text to embed" })
+    }
+    Template { request: request.clone(), input, output, multiple }
+}
+
+priv fn inject(v: std.json.Value, path: [str], inputs: [std.json.Value]) -> std.json.Value {
+    if path.is_empty() { return inputs[0].clone() }
+    let step = path[0]
+    let tail = path[1..path.len()]
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            if keys[i] == step[1..step.len()] { out.push(keys[i], inject(values[i], tail, inputs)) }
+            else { out.push(keys[i], values[i]) }
+        }
+        return out.finish()
+    }
+    let list: Vec<std.json.Value> = []
+    if step == "*" {
+        let first = v.at(0) ?? .Null
+        for i in 0..inputs.len() { list.push(inject(first, tail, inputs[i..i+1])) }
+        for i in 2..v.len() { list.push(v.at(i) ?? .Null) }
+    } else {
+        let index = std.num.parse_u64(step) ?? 0
+        for i in 0..v.len() {
+            let child = v.at(i) ?? .Null
+            list.push(if i == index { inject(child, tail, inputs) } else { child })
+        }
+    }
+    .List { items: list.items }
+}
+
+/// Inserts complete JSON values so quotes in a prompt cannot alter the request.
+pub fn Template.body(t: Template, inputs: [std.json.Value]) -> std.json.Value fails { sic.vector.Error } {
+    if inputs.is_empty() || (!t.multiple && inputs.len() != 1) { fail invalid("Unexpected number of inputs") }
+    inject(t.request, t.input.steps, inputs)
+}
+
+priv fn extract(v: std.json.Value, path: [str], dimensions: u64, mut out: Vec<Vec<f32>>) fails { sic.vector.Error } {
+    if path.is_empty() {
+        if !v.is_array() { fail embedding_error("runtime error: expected an array of numbers") }
+        if dimensions != 0 && dimensions != v.len() {
+            fail embedding_error("runtime error: was expecting embeddings of dimension `$dimensions`, got embeddings of dimensions `${v.len()}`")
+        }
+        let row: Vec<f32> = []
+        for i in 0..v.len() {
+            let .Some(x) = (v.at(i) ?? .Null).as_f64() else { fail embedding_error("runtime error: expected a number") }
+            if !x.to_f32().is_finite() { fail embedding_error("runtime error: non-finite component") }
+            row.push(x.to_f32())
+        }
+        out.push(row)
+        return
+    }
+    let step = path[0]
+    let tail = path[1..path.len()]
+    if step == "*" {
+        if !v.is_array() { fail embedding_error("runtime error: expected an array of embeddings") }
+        for i in 0..v.len() { extract(v.at(i) ?? .Null, tail, dimensions, mut out)? }
+    } else if step.starts_with("k") {
+        extract(value(v, step[1..step.len()]), tail, dimensions, mut out)?
+    } else {
+        extract(v.at(std.num.parse_u64(step) ?? 0) ?? .Null, tail, dimensions, mut out)?
+    }
+}
+
+/// Reads exactly the expected number of vectors. Zero dimensions allows a discovery request.
+pub fn Template.read(t: Template, response: std.json.Value, count: u64, dimensions: u64) -> Vec<Vec<f32>> fails { sic.vector.Error } {
+    let out: Vec<Vec<f32>> = []
+    extract(response, t.output.steps, dimensions, mut out)?
+    if out.len() != count { fail embedding_error("runtime error: expected $count embeddings, got ${out.len()}") }
+    out
+}
+
+fn Template.fragments(t: Template) -> bool { t.input.target == "{{fragment}}" }

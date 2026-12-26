@@ -1,0 +1,47 @@
+# Stored documents
+
+Use `Dep { name: "sic.documents" }`. Every fallible call below fails with
+`sic.documents.Error`. Keep one model per index. Empty model bytes work from
+the first write. Train on a bounded sample on a bulk load or full rebuild.
+Changing models means rewriting the records.
+
+```blood
+let bytes = sic.documents.learn(sample)?
+let model = sic.documents.Model.open(bytes)?
+let records = std.bytes.Bytes.new()
+let lengths: Vec<u32> = []
+for row in rows {
+    let before = records.len()
+    model.encode(row, mut records)?
+    lengths.push((records.len() - before).to_u32())
+}
+let table = std.bytes.Bytes.new()
+sic.documents.write_lengths(lengths, mut table)
+```
+
+- `learn(sample: [str]) -> std.bytes.Bytes` takes JSON objects.
+- `Model.open(bytes: [u8]) -> Model` checks the model and borrows it. For a
+  mapping use `Prepared.read(bytes: [u8]) -> Prepared` once, then
+  `prepared.model(bytes: [u8]) -> Model` with the same immutable bytes on each read.
+- `model.encode(json: [u8], mut out: std.bytes.Bytes)` appends one record.
+  Concatenate workers' bytes and lengths in the same order. Records can move
+  between segments unchanged as long as they use the same model.
+- `write_lengths(lengths: [u32], mut out: std.bytes.Bytes)` appends the table.
+  `span(table: [u8], local: u32) -> (u64, u64)` gives the start and exclusive
+  end in the concatenation. Check the end against its length before slicing.
+- `model.decode(record: [u8], mut out: std.bytes.Bytes)` replaces out with one
+  JSON object. Walk the local numbers in order to scan a segment.
+- `model.field(record: [u8], name: str, mut out: std.bytes.Bytes) -> bool`
+  returns the JSON value of a top-level key, including null. Absence empties
+  the buffer and returns false. This decodes the whole record first.
+
+Before field discovery or key extraction, call
+`normalize(root: std.json.DocNode, mut out: std.bytes.Bytes) -> bool`. True
+means to reparse out. False leaves out empty and the existing root usable.
+Repeated keys at any depth take the last value in the first position.
+The index supplies top-level fields in field number order. Encoding preserves
+that order and the input order of nested keys.
+
+Inputs are limited to 32 MiB per object and the nesting limit of Blood's JSON
+parser. Unpaired surrogate escapes are errors.
+Checksums detect accidental damage. They do not authenticate files.
