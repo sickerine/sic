@@ -25,6 +25,7 @@ struct Top {
 struct Single {
     literal: Candidate = Candidate { doc: 0 }
     prefix: Candidate = Candidate { doc: 0 }
+    sort: u64 = 8
     field: u64 = 8
     position: u64 = 8
     exact: u64 = 8
@@ -39,6 +40,7 @@ fn Single.new(job: Search, settings: Settings, k: u64) -> Single {
         let rule = job.order[i].clone()
         x.literal.maxima[i] = graph.maximum(job.plan, settings, rule)
         x.prefix.maxima[i] = job.initial.maximum(job.plan, settings, rule)
+        if rule.contains(":") { x.sort = std.num.min(x.sort, i) }
         if rule == "attributeRank" { x.field = i }
         if rule == "wordPosition" { x.position = i }
         if rule == "exactness" {
@@ -54,7 +56,7 @@ fn Single.new(job: Search, settings: Settings, k: u64) -> Single {
     x
 }
 
-fn Single.finish(x: Single, mut top: Top, row: Minimum, id: u32) {
+fn Single.finish<S: ?Discard + Source>(x: Single, s: S, order: [str], mut top: Top, row: Minimum, id: u32) {
     if row.field == std.u32.MAX { return }
     top.count += 1
     if x.k == 0 { return }
@@ -72,7 +74,7 @@ fn Single.finish(x: Single, mut top: Top, row: Minimum, id: u32) {
     if original && x.exact < 8 {
         c.costs[x.exact] = if row.literal_position != 0 { 2 } else if row.whole_field { 0 } else { 1 }
     }
-    offer(mut top.best, x.k, c)
+    offer(s, order, x.sort, mut top.best, x.k, c)
 }
 
 fn occurrences<S: ?Discard + Source>(s: S, mut cursor: Vec<sic.index.Postings>, words: [str], w: sic.index.Window, emit: (u32, u32, u16, u16) -> ()) {
@@ -101,7 +103,7 @@ fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Se
         occurrences(s, mut cursor, job.anchors[0..count], window) { id, tag, field, at =>
             if !permitted(bits, id - window.start) { return }
             if previous != id {
-                x.finish(mut top, row, previous)
+                x.finish(s, job.order, mut top, row, previous)
                 row = Minimum {}
                 previous = id
             }
@@ -115,8 +117,8 @@ fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Se
                 if x.exact < 8 && !row.whole_field && (at == 0 || settings.fields.len() > 1) && Source.word_count(s, id, field) == 1 { row.whole_field = true }
             }
         }
-        x.finish(mut top, row, previous)
-        if top.count >= settings.maximum && (x.k == 0 || top.best.len() == x.k && top.best[x.k - 1].costs == floor) { break }
+        x.finish(s, job.order, mut top, row, previous)
+        if top.count >= settings.maximum && (x.k == 0 || x.sort == 8 && top.best.len() == x.k && top.best[x.k - 1].costs == floor) { break }
     }
     top
 }
@@ -155,43 +157,65 @@ fn Search.single<S: ?Discard + Source>(job: Search, s: S, settings: Settings, pa
     x.range(job, s, settings, 0, Source.windows(s), job.anchors.len()).answer(job, settings, page)
 }
 
-/// Distribute a broad prefix or single-word query across workers in document order.
-pub fn parallel<C: Columns + std.Shareable>(s: Reader<C>, settings: Settings, q: Query) -> Answer needs { std.tasks.Tasks } {
-    let start = settings.begin()
-    let parsed = parse(Source.splitter(s), q, settings.prefix)
-    if parsed.parts.len() > 1 && s.snapshot.windows() > 1 && std.tasks.Tasks.width() > 1 {
-        let order = fast_order(settings, q, parsed)
-        if !order.is_empty() {
-            let p = concurrent(s, settings, parsed)
-            if by_words(s, s.snapshot, settings, q, move p, order, 4096, start) is .Some(answer) { return answer }
-        }
-    } else if quick(s, settings, q, parsed, 4096, start) is .Some(answer) { return answer }
-    let job = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start)
-    let windows = Source.windows(s)
-    let count = job.leading(settings, q)
-    if windows < 2 || count == 0 { return job.execute(s, settings, q) }
-    let matches: u64 = 0
-    for word in job.anchors[0..count] { matches += Source.df(s, word) }
-    if matches < 20000 { return job.execute(s, settings, q) }
-    let page = Page.new(q, settings.maximum)
-    let k = page.offset + page.limit
-    let x = Single.new(job, settings, k)
+// An extension can improve the field of a literal at position zero. It
+// cannot improve exactness. Once enough hits in the best field start
+// with the literal, only an earlier tie or a whole-field hit can enter.
+fn Single.starts<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, word: str) -> Top {
     let top = Top {}
-    let width = std.num.min(windows, std.tasks.Tasks.width())
-    let tasks: Vec<u64> = []
-    for i in 0..width { tasks.push(i) }
-    let snapshot: view sic.index.Snapshot = s.snapshot
-    let tokenizer: view sic.text.Splitter = s.tokenizer
-    let columns: view C = s.columns
-    let parts = std.tasks.par_map_dynamic(tasks, 1, { i =>
-        let local: Reader<C> = Reader { snapshot, tokenizer, columns }
-        x.range(job, local, settings, windows * i / width, windows * (i + 1) / width, count)
-    })
-    for part in parts {
-        top.count += part.count
-        for c in part.best { offer(mut top.best, k, c) }
+    let literal = disk.postings(word)
+    let extension: Vec<sic.index.Postings> = []
+    for n in 0..disk.windows() {
+        if settings.over(job.start) { break }
+        let w = sic.index.Window.new(n)
+        let allow: Vec<u64> = []
+        if !Source.allows(s, w, mut allow) { continue }
+        let all = literal.bitmap(disk, w)
+        let starts = literal.first_bitmap(disk, w, .None, false)
+        let first = Vec.filled<u64>(1024, 0)
+        let whole = Vec.filled<u64>(1024, 0)
+        for i in 0..1024 {
+            if !allow.is_empty() { all[i] &= allow[i] }
+            starts[i] &= all[i]
+            top.count += all[i].popcount()
+        }
+        literal.filtered(disk, w, starts) { id, _, field, _ =>
+            let at = (id - w.start).to_u64()
+            let bit = 1u64 << (at & 63)
+            if field == settings.fields[0] { first[at >> 6] |= bit }
+            if disk.word_count(id, field) == 1 { whole[at >> 6] |= bit }
+        }
+        let unknown = Vec.filled<u64>(1024, 0)
+        let ask = false
+        let known = top.best.len()
+        let perfect: u64 = 0
+        for c in top.best { if c.costs[x.exact] == 0 { perfect += 1 } }
+        for i in 0..1024 {
+            let needed = if known < x.k { starts[i] } else if perfect < x.k { whole[i] } else { 0u64 }
+            unknown[i] = needed & ~first[i]
+            if unknown[i] != 0 { ask = true }
+            known += first[i].popcount()
+            perfect += (first[i] & whole[i]).popcount()
+        }
+        if ask {
+            if extension.is_empty() { extension.push(disk.prefix_postings(word)) }
+            extension[0].filtered(disk, w, unknown) { id, _, field, _ =>
+                if field != settings.fields[0] { return }
+                let at = (id - w.start).to_u64()
+                first[at >> 6] |= 1u64 << (at & 63)
+            }
+        }
+        for i in 0..1024 {
+            let bits = first[i]
+            while bits != 0 {
+                let bit = bits.trailing_zeros()
+                let c = x.literal
+                c.doc = w.start + (i * 64 + bit).to_u32()
+                if whole[i] & (1u64 << bit) == 0 { c.costs[x.exact] = 1 }
+                offer(s, job.order, x.sort, mut top.best, x.k, c)
+                bits &= bits - 1
+            }
+        }
+        if top.count >= settings.maximum && top.best.len() == x.k && top.best[x.k - 1].costs[x.exact] == 0 { break }
     }
-    if settings.over(start) { return job.evaluate_all(s, settings, q) }
-    if top.count < settings.maximum && !job.uniform() { return job.fallback(s, settings, q) }
-    top.answer(job, settings, page)
+    top
 }
