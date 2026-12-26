@@ -25,6 +25,8 @@ def escape(text):
 
 def main():
     program, folder, count = sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 400
+    # Otherwise PyTorch keeps a copy of the weights for every length of text.
+    torch.backends.mkldnn.enabled = False
     judged, random_ = load('scifact'), random.Random(1)
     asked = judged['query'][:count // 4] + random_.sample(texts(judged), count // 2)
     words = ' '.join(judged['text'][:200]).split()
