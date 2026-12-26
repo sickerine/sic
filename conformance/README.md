@@ -36,7 +36,7 @@ How it works: [official/prepare.py](official/prepare.py) takes a checkout of Mei
     ./compare.py BINARY --documents movies.json --whole --cases 1
     ./compare.py BINARY --replay FAILURE.json
 
-Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different.
+Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet.
 
 ## Checking the checks
 

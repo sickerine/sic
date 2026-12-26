@@ -75,8 +75,25 @@ priv fn Postings.add_names(mut p: Postings, names: [Name], tag: u32 = 0) {
     for n in names { p.add(n.list.cursor(n.piece, tag)) }
 }
 
-// Four-byte and shorter prefixes are indexed once they have 100 words. Below
-// that threshold the limit of 1,000 cannot apply.
+priv const PREFIX_BYTES: u64 = 4
+
+/// Whether milli would precompute this prefix for proximity searches.
+/// Count distinct live spellings across all segments, including the literal.
+pub fn Snapshot.frequent_prefix(s: Snapshot, word: str) -> bool {
+    if word.is_empty() || word.len() > PREFIX_BYTES { return false }
+    let v = Vocabulary.new(s, word)
+    let names: Vec<Name> = []
+    let count: u64 = 0
+    while !v.heap.is_empty() {
+        v.take(s, mut names)
+        if !names.is_empty() { count += 1 }
+        if count == 100 { return true }
+    }
+    false
+}
+
+// Short prefixes are indexed once they have 100 words. Below that
+// threshold the limit of 1,000 cannot apply.
 priv fn expand(s: Snapshot, prefix: str, postings: bool, mut out: Vec<str>, mut p: Postings) {
     let v = Vocabulary.new(s, prefix)
     let names: Vec<Name> = []
@@ -92,7 +109,7 @@ priv fn expand(s: Snapshot, prefix: str, postings: bool, mut out: Vec<str>, mut 
             out.push(std.text.from_utf8_lossy(word))
         }
         if !exact { count += 1 }
-        if count == 1000 && prefix.len() > 4 { break }
+        if count == 1000 && prefix.len() > PREFIX_BYTES { break }
     }
 }
 
@@ -108,7 +125,7 @@ pub fn Snapshot.prefix(s: Snapshot, word: str) -> Vec<str> {
 pub fn Snapshot.prefix_postings(s: Snapshot, word: str) -> Postings {
     let p = Postings.new()
     // No cap applies, so spelling order across segments cannot affect the union.
-    if word.len() <= 4 {
+    if word.len() <= PREFIX_BYTES {
         let r = Spelling {}
         for piece in 0..s.segments() {
             let seg = s.segment(piece)
@@ -128,66 +145,108 @@ pub fn Snapshot.prefix_postings(s: Snapshot, word: str) -> Postings {
     p
 }
 
-// Three rows suffice for insertion, deletion, substitution and adjacent swaps.
-// The least distance in a row bounds the distance for every extension of it.
+// Bit j means that j query letters can be matched with the given budget.
+// Each 64-bit window shares eight letters with the next. At the midpoint
+// of that overlap neither two edits nor a pending swap can cross its edges.
 priv struct Edits {
     query: Vec<std.text.Char>
-    rows: Vec<u32>
+    first: Vec<u8>
+    masks: Vec<u64>
     prefix: bool
 }
 
-priv fn Edits.cost(mut e: Edits, bytes: [u8], max: u32) -> (u32, u64) {
-    // A shared ASCII prefix ends at the same byte and scalar offset.
-    let base = 0u64
-    while base < bytes.len() && base < e.query.len() && bytes[base] < 128 && bytes[base].to_u32() == e.query[base] {
-        base += 1
+priv fn Edits.new(word: str, prefix: bool) -> Edits {
+    let query: Vec<std.text.Char> = []
+    let first: Vec<u8> = []
+    let at = 0u64
+    for c in word.chars() {
+        query.push(c)
+        first.push(word.byte(at))
+        at += std.text.scalar_len(word.byte(at))
     }
-    let n = e.query.len() - base
-    if e.prefix && n == 0 { return (0, base) }
-    let stride = n + 1
-    let first: u64 = 0
-    let prev = stride
-    let row = stride * 2
-    for j in 0..std.num.min(stride, max.to_u64() + 2) { e.rows[prev + j] = j.to_u32() }
-    let distance = n.to_u32()
-    let i: u32 = 0
-    let last: std.text.Char = std.text.Char(0)
-    let at: u64 = base
+    let masks = Vec.filled<u64>((query.len() / 56 + 1) * 256, 0)
+    for j in 0..query.len() {
+        let slot = j / 56 * 256 + first[j].to_u64()
+        masks[slot] |= 1u64 << (j % 56)
+        if j >= 56 && j % 56 < 8 { masks[slot - 256] |= 1u64 << (j % 56 + 56) }
+    }
+    Edits { query, first, masks, prefix }
+}
+
+// When all edits are spent, the next letter must match or finish a swap.
+// Skip to its first possible byte, or past this entire prefix if none remain.
+priv fn Edits.resume(e: Edits, base: u64, choices: u64, bytes: [u8], before: u64, at: u64) -> (u64, u8) {
+    let bits = choices
+    let until = 255u8
+    while bits != 0 {
+        let j = base + bits.trailing_zeros()
+        if j < e.first.len() {
+            let letter = e.first[j]
+            if letter > bytes[before] { until = std.num.min(until, letter) }
+            if letter >= 128 && letter == bytes[before] { return (at, 0) }
+        }
+        bits &= bits - 1
+    }
+    (before, if until == 255 { 0 } else { until })
+}
+
+priv fn Edits.cost(e: Edits, bytes: [u8], max: u32) -> (u32, u64, u8) {
+    let (exact, one, two) = (1u64, 3u64, 7u64)
+    let (swap_one, swap_two) = (0u64, 0u64)
+    let (base, slot, i, at) = (0u64, 0u64, 0u64, 0u64)
+    let target = if e.query.len() < 64 { 1u64 << e.query.len() } else { 0u64 }
     while at < bytes.len() {
-        let .Ok(decoded) = try std.bytes.decode_utf8_at(bytes, at) else { return (max + 1, 0) }
-        at += decoded.len
-        let c = decoded.c
-        i += 1
-        // Length alone rules out cells farther than max from the diagonal.
-        // Mark both edges so reused rows cannot supply a cheaper path.
-        let start = if i > max { (i - max).to_u64() } else { 1u64 }
-        let end = std.num.min(stride, (i + max + 1).to_u64())
-        let low = std.num.min(i, max + 1)
-        e.rows[row + start - 1] = low
-        if end < stride { e.rows[row + end] = max + 1 }
-        for j in start..end {
-            let score = e.rows[prev + j - 1] + if c == e.query[base + j - 1] { 0u32 } else { 1u32 }
-            score = std.num.min(score, std.num.min(e.rows[prev + j], e.rows[row + j - 1]) + 1)
-            if i >= 2 && j >= 2 && last == e.query[base + j - 1] && c == e.query[base + j - 2] {
-                score = std.num.min(score, e.rows[first + j - 2] + 1)
+        if i == 60 && target == 0 {
+            base += 56
+            slot += 256
+            i -= 56
+            exact >>= 56
+            one >>= 56
+            two >>= 56
+            swap_one >>= 56
+            swap_two >>= 56
+            if e.query.len() - base < 64 { target = 1u64 << (e.query.len() - base) }
+        }
+        let before = at
+        let first = bytes[at]
+        let mask = e.masks[slot + first.to_u64()]
+        if first >= 128 && mask != 0 {
+            let .Ok(decoded) = try std.bytes.decode_utf8_at(bytes, at) else { return (max + 1, 0, 0) }
+            let bits = mask
+            while bits != 0 {
+                let j = bits.trailing_zeros()
+                if e.query[base + j] != decoded.c { mask ^= 1u64 << j }
+                bits &= bits - 1
             }
-            e.rows[row + j] = score
-            low = std.num.min(score, low)
         }
-        if low > max { return (max + 1, at) }
-        distance = if end == stride { e.rows[row + n] } else { max + 1 }
-        // Milli's prefix automaton stops only when no shorter part of the
-        // query matches better. Until then the final cost can still rise.
-        if e.prefix && distance == low {
-            return (low, if low == 0 { at } else { 0 })
+        at += std.text.scalar_len(first)
+        i += 1
+        let choices = if max == 2 { two | swap_two } else { one | swap_one }
+        let matched = (exact & mask) << 1
+        // Match, insert, substitute, delete after matching, or finish a swap.
+        let next = ((one & mask) << 1) | exact | ((exact | matched) << 1) | ((swap_one & mask) << 2)
+        if max == 2 {
+            two = ((two & mask) << 1) | one | ((one | next) << 1) | ((swap_two & mask) << 2)
+            swap_two = one & (mask >> 1)
         }
-        last = c
-        let spare = first
-        first = prev
-        prev = row
-        row = spare
+        swap_one = exact & (mask >> 1)
+        one = next
+        exact = matched
+        if (if max == 2 { two } else { one }) == 0 {
+            let (skip, until) = e.resume(base, choices, bytes, before, at)
+            return (max + 1, skip, until)
+        }
+        // Milli accepts a prefix only when no shorter query prefix matches better.
+        if e.prefix && target != 0 {
+            if exact == target { return (0, at, 0) }
+            if exact == 0 && one & target != 0 { return (1, 0, 0) }
+            if max == 2 && one == 0 && two & target != 0 { return (2, 0, 0) }
+        }
     }
-    (distance, 0)
+    if target != 0 && exact == target { return (0, 0, 0) }
+    if one & target != 0 { return (1, 0, 0) }
+    if max == 2 && two & target != 0 { return (2, 0, 0) }
+    (max + 1, 0, 0)
 }
 
 // A spelling can survive a deletion in an exact field alone. Check the
@@ -224,15 +283,12 @@ pub fn Snapshot.typo_postings(s: Snapshot, word: str, prefix: bool, max: u8) -> 
 
 priv fn derive(s: Snapshot, word: str, prefix: bool, max: u8, emit: (u32, [Name], [u8]) -> ()) {
     if max == 0 || word.is_empty() || word.len() > sic.text.MAX_WORD { return }
-    let query: Vec<std.text.Char> = []
-    for c in word.chars() { query.push(c) }
+    let e = Edits.new(word, prefix)
     let exact: Vec<bool> = []
     if !s.settings().exact.is_empty() {
         for field in s.fields() { exact.push(matches_any(field, s.settings().exact)) }
     }
     let places: Vec<Position> = []
-    let rows = Vec.filled<u32>((query.len() + 1) * 3, 0)
-    let e = Edits { query, rows, prefix }
     let bytes: [u8] = word
     let first = bytes[..std.text.scalar_len(bytes[0])]
     let v = Vocabulary.new(s, if max == 1 { first } else { bytes[..0] })
@@ -248,22 +304,15 @@ priv fn derive(s: Snapshot, word: str, prefix: bool, max: u8, emit: (u32, [Name]
         // Skip whole runs in this segment before comparing it with the others.
         while v.sources[piece].i < d.count {
             let spelling = v.sources[piece].word.view_of()
-            same = std.bytes.starts_with(spelling, first)
+            same = if first.len() == 1 { spelling[0] == first[0] } else { std.bytes.starts_with(spelling, first) }
             if max == 1 && !same { break }
             let limit = if same && max >= 2 { 2u32 } else { 1u32 }
-            let (cost, skip) = e.cost(spelling, limit)
+            let (cost, skip, until) = e.cost(spelling, limit)
             if cost != 0 && cost <= limit {
                 distance = cost
                 break
             }
-            if skip != 0 {
-                scratch.clear()
-                scratch.push_bytes(spelling[..skip])
-            }
-            v.sources[piece].next(d)
-            if skip != 0 && v.sources[piece].i < d.count && std.bytes.starts_with(v.sources[piece].word, scratch) {
-                v.sources[piece].after(d, scratch)
-            }
+            v.sources[piece].reject(d, skip, until, mut scratch)
         }
         if v.sources[piece].i != start {
             v.refresh(d)

@@ -210,7 +210,7 @@ class Pair:
     """Meilisearch and the other program, side by side."""
 
     def __init__(self, real, other, folder, tolerance, order):
-        self.tolerance, self.order, self.panics = tolerance, order, 0
+        self.tolerance, self.order, self.panics, self.made = tolerance, order, 0, []
         self.pool = ThreadPoolExecutor(2)
         self.sides = list(self.pool.map(lambda side: Side(*side), [(real, f"{folder}/real"), (other, f"{folder}/other")]))
 
@@ -218,6 +218,7 @@ class Pair:
         return list(self.pool.map(act, self.sides))
 
     def fresh(self):
+        self.made = []
         self.both(Side.start)
 
     def stop(self):
@@ -241,13 +242,16 @@ class Pair:
                     raise Ended(step, side, differences(real, other), real, other)
         return real, other, found
 
-    def empty(self):
-        for name in "ab":
+    def empty(self, steps):
+        """Deletes what the last case made, and notes what this one will."""
+        for name in self.made:
             self.both(lambda side: side.ask({"method": "DELETE", "path": f"/indexes/{name}"}))
+        text = json.dumps(steps)
+        self.made = [name for name in "ab" if f"/indexes/{name}/" in text or f'"{name}"' in text]
 
     def run(self, steps):
         """Yields the place and differences of each step that has any."""
-        self.empty()
+        self.empty(steps)
         for place, step in enumerate(steps):
             try:
                 real, other, found = self.ask(step)
@@ -324,13 +328,14 @@ def shrink(pair, steps, place, wanted, seconds):
             return signature(candidate[at], found, real) == wanted and at == len(candidate) - 1
         return False
 
+    # Only what was written before usually matters. If not, it takes the other questions, or what
+    # earlier cases left behind.
     steps = steps[: place + 1]
-    if not differs(steps):
-        # An earlier difference is in the way, or it takes what earlier cases left behind.
-        writes = [step for step in steps[:-1] if not is_question(step)] + steps[-1:]
-        if not differs(writes):
-            return steps, False
+    writes = [as_json(step) for step in steps[:-1] if not is_question(step)] + steps[-1:]
+    if differs(writes):
         steps = writes
+    elif not differs(steps):
+        return steps, False
     skipped, better = 0, False
     while time.monotonic() < until:
         for tried, candidate in enumerate(candidates(steps)):
@@ -347,18 +352,74 @@ def shrink(pair, steps, place, wanted, seconds):
     return steps, True
 
 
+def as_json(step):
+    """Documents sent as lines, as a list, which can be made smaller."""
+    if step.get("type") != "application/x-ndjson":
+        return step
+    try:
+        documents = [json.loads(line) for line in step["text"].splitlines()]
+    except ValueError:
+        return step
+    return {name: value for name, value in step.items() if name not in ("text", "type")} | {"body": documents}
+
+
+def without(value, wanted):
+    """A value without the names and words that aren't wanted."""
+    if isinstance(value, dict):
+        return {name: without(inner, wanted) for name, inner in value.items() if wanted(name)}
+    if isinstance(value, list):
+        return [without(inner, wanted) for inner in value]
+    return " ".join(word for word in value.split(" ") if wanted(word)) if isinstance(value, str) else value
+
+
+def everywhere(steps):
+    """Leaves names of fields, and then words, out of all documents at once."""
+    documents = [at for at, step in enumerate(steps) if step["path"].endswith("/documents") and isinstance(step.get("body"), list)]
+    names, words = {}, {}
+
+    def collect(value):
+        if isinstance(value, dict):
+            for name, inner in value.items():
+                names[name] = None
+                collect(inner)
+        elif isinstance(value, list):
+            for inner in value:
+                collect(inner)
+        elif isinstance(value, str):
+            words.update(dict.fromkeys(value.split(" ")))
+
+    for at in documents:
+        collect(steps[at]["body"])
+    names.pop("id", None)
+    for group in (list(names), [word for word in words if word]):
+        size = len(group)
+        while size:
+            for start in range(0, len(group), size):
+                gone = set(group[start : start + size])
+                yield [{**step, "body": without(step["body"], lambda name: name not in gone)} if at in documents else step
+                       for at, step in enumerate(steps)]
+            size //= 2
+
+
 def is_question(step):
     last = step["path"].rstrip("/").split("/")[-1]
     return step["method"] == "GET" or last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
 
 
 def candidates(steps):
+    for at in range(len(steps) - 1):
+        yield steps[:at] + steps[at + 1 :]
+    last = steps[-1]
+    for name in ("body", "query"):
+        if isinstance(last.get(name), dict):
+            for key in last[name]:
+                yield [*steps[:-1], {**last, name: {k: v for k, v in last[name].items() if k != key}}]
+    yield from everywhere(steps)
     for less in smaller(steps[:-1]):
         if all(isinstance(step, dict) and {"method", "path"} <= set(step) for step in less):
             # The path and the method aren't for making smaller.
             if all(any(step["path"] == old["path"] and step["method"] == old["method"] for old in steps) for step in less):
                 yield [*less, steps[-1]]
-    last = steps[-1]
     for name in ("body", "query", "text"):
         if name in last:
             for less in smaller(last[name]):
@@ -415,7 +476,13 @@ class Search:
                 self.panics += pair.panics
 
     def one(self, pair, case):
-        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole)
+        skip = set(filter(None, self.options.skip.split(",")))
+        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip)
+        if skip:
+            paths = {cases.kebab(name) for name in skip}
+            steps = [
+                {name: value if isinstance(value, str) else drop(value, skip) for name, value in step.items()}
+                for step in steps if step["path"].split("/")[-1] not in paths]
         new, differed = [], 0
         for place, found, real, other in pair.run(steps):
             differed += 1
@@ -456,6 +523,12 @@ class Search:
             sys.stdout.flush()
 
 
+def drop(value, names):
+    if isinstance(value, dict):
+        return {name: drop(inner, names) for name, inner in value.items() if name not in names}
+    return [drop(inner, names) for inner in value] if isinstance(value, list) else value
+
+
 def read_documents(path):
     text = path.read_text()
     if text.lstrip().startswith("["):
@@ -473,6 +546,7 @@ def main():
     parser.add_argument("--cases", type=int, help="how many cases, instead of a time")
     parser.add_argument("--documents", type=Path, help="take documents from this file")
     parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
+    parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
     parser.add_argument("--shrink", type=float, default=30, help="seconds for making a case small")
