@@ -5,14 +5,24 @@
 
 ENGINE is one of those in engines.py, SET one of those in questions.py. The steps, in order: `load` (exits with 75 when its
 time is up: call it again until it's done), `warm`, `cold`, `clean`. Results are added to WORK/results/ENGINE-SET-N.json.
-DIR for --flat is what flat.py wrote, and for --raw the original files. Python 3.10 or later, macOS, no packages needed.
+DIR for --flat is what flat.py wrote, and for --raw the original files. Linux, as root, for the control groups of machine.py.
 """
-import argparse, glob, json, os, re, shutil, statistics, sys, time
+import argparse, glob, json, os, re, shutil, signal, statistics, sys, time
 from engines import ENGINES
 from questions import KINDS, SETS, questions
 import machine
 
 HOME = os.path.expanduser("~/.cache/sic/work/engines")
+
+
+def converted(engine, file):
+    """The file as the engine takes it, made before the clock starts."""
+    if not hasattr(engine, "convert"):
+        return file
+    out = f"{engine.folder}/next"
+    with open(file, "rb") as f, open(out, "w") as o:
+        o.writelines(json.dumps(engine.convert(json.loads(line))) + "\n" for line in f)
+    return out
 
 
 def load(engine, files, result, save, limit):
@@ -30,8 +40,9 @@ def load(engine, files, result, save, limit):
     if not state["files"]:
         engine.setup()
     while state["files"] < len(files) and time.perf_counter() - start < limit:
+        file = converted(engine, files[state["files"]])
         began = time.perf_counter()
-        engine.load(files[state["files"]])
+        engine.load(file)
         state["seconds"] += time.perf_counter() - began
         state["files"] += 1
         print(state["files"], round(state["seconds"], 1), flush=True)
@@ -86,12 +97,15 @@ def warm(engine, asked, result, save):
     for kind in KINDS:
         if kind not in engine.able:
             continue
-        for q in asked[kind][:20]:
-            engine.ask(q)
+        # What runs on Java or keeps things in memory needs a while to get fast.
+        until = time.perf_counter() + 5
+        while time.perf_counter() < until:
+            for q in asked[kind]:
+                engine.ask(q)
         found = [timed(engine, q, True) for q in asked[kind]]
         result["counts"][kind], result["hits"][kind] = [f[2] for f in found], [len(f[1]) for f in found]
         began, rounds = time.perf_counter(), []
-        while len(rounds) < 5 and (len(rounds) < 3 or time.perf_counter() - began < 15):
+        while len(rounds) < 9 and (len(rounds) < 5 or time.perf_counter() - began < 5):
             rounds.append([timed(engine, q)[0] for q in asked[kind]])
         out[kind] = summary([statistics.median(times) for times in zip(*rounds)])
         print(f"{kind:12} {out[kind]['p50']:9.3f} {out[kind]['p95']:9.3f}", flush=True)
@@ -101,7 +115,6 @@ def warm(engine, asked, result, save):
 
 def cold(engine, asked, result, save):
     out = result["cold"] = {}
-    engine.evict() if engine.process or not hasattr(engine, "box") else None
     engine.start()
     out["start_seconds"] = engine.took
     engine.evict()
@@ -109,14 +122,14 @@ def cold(engine, asked, result, save):
     for kind in KINDS:
         if kind not in engine.able:
             continue
-        times, reads = [], []
+        times, reads, left = [], [], 0
         for q in asked[kind][-15:]:
-            engine.evict()
+            left = max(left, engine.evict())
             before = engine.read()
             times.append(timed(engine, q)[0])
             reads.append(engine.read() - before)
-        out[kind] = {**summary(times), "read": statistics.median(reads)}
-        print(f"{kind:12} {out[kind]['p50']:9.2f} {out[kind]['max']:9.2f} ms {out[kind]['read'] / 1024:10.0f} KB", flush=True)
+        out[kind] = {**summary(times), "read": statistics.median(reads), "left": left}
+        print(f"{kind:12} {out[kind]['p50']:9.2f} {out[kind]['max']:9.2f} ms {out[kind]['read'] / 1024:10.0f} KB {left / 1024:8.0f} KB stayed", flush=True)
     engine.stop()
     save()
 
@@ -137,8 +150,6 @@ def main():
     name = f"{a.engine}-{a.set}-{len(files)}"
     folder, path = f"{a.work}/run/{name}", f"{a.work}/results/{name}.json"
     if a.step == "clean":
-        if a.engine == "vespa":
-            ENGINES["vespa"].docker(None, "rm", "-f", "-v", ENGINES["vespa"].box)
         return shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder, exist_ok=True), os.makedirs(a.work + "/results", exist_ok=True)
     result = json.load(open(path)) if os.path.exists(path) else {"engine": a.engine, "set": a.set, "input": sum(map(os.path.getsize, files))}
@@ -146,6 +157,7 @@ def main():
 
     def save():
         json.dump(result, open(path, "w"), indent=1)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     try:
         if a.step == "load":
             load(engine, files, result, save, a.limit)
