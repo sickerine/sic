@@ -1,5 +1,7 @@
 # Vector comparisons
 
+For clustered search on title and word embeddings, see [real vector measurements](scale.md).
+
 Build the fixture from the workspace root. Give the scripts absolute paths for
 the two release binaries and a private temporary directory. The measurement
 script uses Python 3.10 or later, numpy, orjson and faiss-cpu. The other scripts use the Python

@@ -275,9 +275,10 @@ class Server:
 
 PLAIN = [
     (r'"\d{4}-\d\d-\d\dT[^"]*Z"', '"TIME"'), (r'"PT[^"]*S"', '"DURATION"'), (r'"requestUid":"[^"]*"', '"requestUid":"ID"'),
-    (r'"processingTimeMs":\d+', '"processingTimeMs":0'), (r'"(\w*(?:[dD]atabaseSize|DbSize|DocumentSize))":(\d+|"[^"]*")', r'"\1":0'),
+    (r'"processingTimeMs":\d+', '"processingTimeMs":0'), (r'"(\w*(?:[dD]atabaseSize|DbSize|DocumentSize|[iI]ndexSize))":(\d+|"[^"]*")', r'"\1":0'),
     (r'"commit(Sha|Date)":"[^"]*"', r'"commit\1":""'), (r'"key":"[0-9a-f]{64}"', '"key":"KEY"'),
-    (r'"(progressTrace|writeChannelCongestion|internalDatabaseSizes|embedderRequests|batchStrategy)":("[^"]*"|\{[^{}]*\})', r'"\1":0'),
+    (r',"internalDatabaseSizes":\{[^{}]*\}', ""),
+    (r'"(progressTrace|writeChannelCongestion|embedderRequests|batchStrategy)":("[^"]*"|\{[^{}]*\})', r'"\1":0'),
     (r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", "UUID"),
 ]
 HEADERS = ["content-type", "allow", "vary", "access-control-allow-origin", "content-encoding", "location"]

@@ -30,3 +30,21 @@ The timing test verifies answers before timing. It builds a fresh on-disk index 
 Meilisearch number includes local HTTP and JSON. The Blood number measures the query
 inside the process, excluding serialization. Pass several release binaries to compare
 them on the same input.
+
+For a release sweep of the benchmark's six keyword categories, set `data` to the
+directory containing movies.json and hackernews/*.ndjson. Use a separate scratch
+directory for each dataset. Loading and serialization are outside the measured
+interval. Each question gets one warmup and five timed searches. Each line shows
+the median and worst of those per-question medians. A second binary on the
+same command line must give identical IDs, totals, scores and score details.
+
+```sh
+conformance/rank/build.sh "$tmp/sweep" sweep
+for name in movies hackernews; do
+    python3 -B conformance/rank/sweep.py "$name" "$data" "$tmp/$name" "$tmp/sweep/compare" --load
+    python3 -B conformance/rank/sweep.py "$name" "$data" "$tmp/$name" "$tmp/sweep/compare"
+done
+```
+
+Use `--count` to vary the number of questions in each category, or
+`--kinds probe` for the same short prefixes and movie searches on both indexes.

@@ -70,12 +70,20 @@ RULES = [
 def without_blanks(value):
     """The same with every string of only spaces as "blank". Meilisearch loses track of those, and of values close to
     them, once a later batch of documents changes a field that has enough values."""
+    return with_texts(value, lambda s: s if s == "" or s.strip() else "blank")
+
+
+def without_empty(value):
+    return with_texts(value, lambda s: s or "empty")
+
+
+def with_texts(value, change):
     if isinstance(value, str):
-        return value if value == "" or value.strip() else "blank"
+        return change(value)
     if isinstance(value, list):
-        return [without_blanks(x) for x in value]
+        return [with_texts(x, change) for x in value]
     if isinstance(value, dict):
-        return {k: without_blanks(x) for k, x in value.items()}
+        return {k: with_texts(x, change) for k, x in value.items()}
     return value
 
 
