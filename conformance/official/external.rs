@@ -237,7 +237,7 @@ thread_local! {
 
 /// Ends a test that waits for something that never happens.
 #[allow(dead_code)] // milli's tests only wait for answers
-pub async fn in_time(test: impl Future<Output = ()>) {
+pub async fn in_time(test: impl std::future::Future<Output = ()>) {
     let limit = seconds("SIC_TEST_SECONDS", 120);
     // On the heap, because some tests are too large for the stack.
     if tokio::time::timeout(limit, Box::pin(test)).await.is_err() {
