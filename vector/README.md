@@ -1,8 +1,14 @@
 # Vector parts
 
 Use `Dep { name: "sic.vector" }`. Keep one part per embedder per segment.
-The index contract does not yet expose attachments. Pass the bytes to
-`Part.open(bytes)?` for the life of the mapping.
+Pass the segment attachment bytes to `Part.open(bytes)?` for the life of
+the mapping. For bounded segments, call `writers(embedders_json)?` with
+resolved dimensions, then `writer.add(number, key, doc.root())?` in global
+document order and `writer.finish([], mut out)?`. Store the result under
+`writer.name`. The document must contain each embedder's materialized
+`_vectors` value. Tasks mark generated rows with regenerate set. For a
+generative source this convention cannot distinguish explicit user inputs
+that also carry regenerate. Manual embedders always mark inputs as provided.
 
 - `Format { dimensions: 384, binary: false }.begin(mut buffer)?` writes the
   header. Call `format.append(Entry { doc, fragment, regenerate }, values, mut buffer)?`
