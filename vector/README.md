@@ -97,6 +97,14 @@ of retrievable manual vectors and the path for small live sets.
   leaf center adds dimensions + 4 bytes. No original vectors are retained
   in this mode.
 
+To opt in, pass the trained table to the index's `batch.attach(name, table)`.
+The segment writer uses two-bit codes only for generated, nonempty,
+single-vector documents without failure flags. It keeps the whole segment
+exact if any row is manual, binary, missing, zero, a fragment or carries
+failure state. Use `clustered(bytes)` before opening an attachment. For
+compressed data call `Lists.open` with the snapshot's table. Open everything
+else with `Part.open`. An empty shared table keeps all writes exact.
+
 For explicit disk reads, issue the ranges from `lists.spans` together.
 `lists.scan_read(route, spans, blocks, mut search) { doc => live(doc) }?`
 takes one response per range in request order. Submit subsets of the ranges
