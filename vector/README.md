@@ -85,8 +85,28 @@ of retrievable manual vectors and the path for small live sets.
   Retain each segment's table while a reader can see its codes. Replacing a
   table means starting a new generation and rerouting from the source
   embeddings. A different table with the same shape is not interchangeable.
+- For compaction pass runs of the same table and precision to
+  `merge_lists(parts, live, write)?`. The first pass counts bytes for each
+  list. The second streams the surviving codes unchanged to the sink in
+  chunks of about one MiB. The live predicate takes the run number and global
+  document number and must select only the winning version. Newly indexed
+  documents can be searched as a small exact segment before compaction.
 - At 256 dimensions a two-bit direction takes 64 bytes plus a global number
   and reciprocal norm (8 bytes). At 384 the last 128 dimensions use signs,
   giving 80 bytes plus 8. Each list adds one 8-byte offset. Each group and
   leaf center adds dimensions + 4 bytes. No original vectors are retained
   in this mode.
+
+To opt in, pass the trained table to the index's `batch.attach(name, table)`.
+The segment writer uses two-bit codes only for generated, nonempty,
+single-vector documents without failure flags. It keeps the whole segment
+exact if any row is manual, binary, missing, zero, a fragment or carries
+failure state. Use `clustered(bytes)` before opening an attachment. For
+compressed data call `Lists.open` with the snapshot's table. Open everything
+else with `Part.open`. An empty shared table keeps all writes exact.
+
+For explicit disk reads, issue the ranges from `lists.spans` together.
+`lists.scan_read(route, spans, blocks, mut search) { doc => live(doc) }?`
+takes one response per range in request order. Submit subsets of the ranges
+to bound the number of outstanding reads. The release fixture uses up to
+16 concurrent range requests and enables F_NOCACHE on macOS.
