@@ -1,4 +1,4 @@
-"""Measure sic parts, Meilisearch HTTP and an IVF baseline on identical input."""
+"""Measure sic parts, Meilisearch HTTP and IVF and graph baselines on identical input."""
 import argparse
 from pathlib import Path
 from statistics import median
@@ -72,14 +72,13 @@ def run_meili():
         return build, size, times, hits
 
 
-def run_ivf():
+def run_graph():
     import faiss
     faiss.omp_set_num_threads(4)
-    lists = int(len(x)**.5)
-    idx = faiss.IndexIVFFlat(faiss.IndexFlatIP(d), d, lists, faiss.METRIC_INNER_PRODUCT)
-    idx.nprobe = max(1, lists//10)
+    idx = faiss.IndexHNSWFlat(d, 16, faiss.METRIC_INNER_PRODUCT)
+    idx.hnsw.efConstruction = 80
+    idx.hnsw.efSearch = 128
     start = time.perf_counter()
-    idx.train(unit(x[:lists*40].astype(np.float32)-128))
     for _, block in blocks(x):
         idx.add(unit(block))
     build = time.perf_counter()-start
@@ -89,7 +88,36 @@ def run_ivf():
         _, found = idx.search(q[None], 10)
         times.append((time.perf_counter()-start)*1000)
         hits.append(found[0])
-    return build, idx.ntotal*(idx.code_size+8)+lists*d*4, times, hits
+    return build, len(faiss.serialize_index(idx)), times, hits
+
+
+def run_ivf():
+    # Bound resident vectors when the full index would compete with the machine's
+    # other users. Each slice shares the same centroids and probes. Sum the times
+    # of the individual searches. The cross-slice merge is outside this timer.
+    import faiss
+    faiss.omp_set_num_threads(4)
+    lists = int(len(x)**.5)
+    idx = faiss.IndexIVFFlat(faiss.IndexFlatIP(d), d, lists, faiss.METRIC_INNER_PRODUCT)
+    idx.nprobe = max(1, lists//10)
+    start = time.perf_counter()
+    idx.train(unit(x[:lists*40].astype(np.float32)-128))
+    build = time.perf_counter()-start
+    times = [0.0 for _ in queries]
+    hits = [[] for _ in queries]
+    for base in range(0, n, args.slice_size):
+        idx.reset()
+        start = time.perf_counter()
+        for _, block in blocks(x[base:base+args.slice_size]):
+            idx.add(unit(block))
+        build += time.perf_counter()-start
+        for i,q in enumerate(unit(queries)):
+            start = time.perf_counter()
+            scores, found = idx.search(q[None], 10)
+            times[i] += (time.perf_counter()-start)*1000
+            hits[i].extend((s, base+int(j)) for s,j in zip(scores[0], found[0]) if j >= 0)
+    return build, n*(idx.code_size+8)+lists*d*4, times, [
+        [j for _,j in sorted(row,reverse=True)[:10]] for row in hits]
 
 
 if __name__ == '__main__':
@@ -99,6 +127,7 @@ if __name__ == '__main__':
     parser.add_argument('work', type=Path)
     parser.add_argument('n', type=int)
     parser.add_argument('dimensions', type=int)
+    parser.add_argument('--slice-size', type=int, default=2**32)
     parser.add_argument('--queries', type=int, default=20)
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--methods', nargs='+', default=['sic', 'meili', 'ivf'])
@@ -120,6 +149,8 @@ if __name__ == '__main__':
             for name in args.methods:
                 if name == 'meili':
                     row = run_meili()
+                elif name == 'graph':
+                    row = run_graph()
                 elif name == 'ivf':
                     row = run_ivf()
                 else:
