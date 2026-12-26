@@ -1,0 +1,1537 @@
+namespace sic.index
+
+// A column says which values each document of a segment has in one field. Its values are the
+// distinct numbers in order, then the distinct texts ordered by key and then by spelling; a value's
+// number in that order is its place. Documents count from 0 within the segment. The pieces, with
+// all numbers little-endian:
+//   head      `HEAD` u64s, see `Head`
+//   present   bit per document: whether it has values. Left out if few haven't: those get one entry
+//             with the place after the last
+//   ranks     u32 per 512 documents: how many before them are present
+//   ends      bit per entry: whether it's its document's last. Left out if none has two
+//   starts    u32 per 64 present documents: where their entries start
+//   planes    the entries' places, in groups of 128: 16 bytes with the lowest bit of each, then 16
+//             with the next, up to `width`
+//   firsts    bit per place: whether its key differs from the one before. Left out if all do
+//   exists, nulls, empties    bit per document. `exists` is left out if it's those with values, the
+//             others if they are empty
+//   index     5 bytes per group of 32 values: where it starts in `values`. Texts start a new group
+//   values    see `Lexer`
+
+priv const HEAD: u64 = 16
+/// Entries per group of planes.
+priv const GROUP: u64 = 128
+/// Values per group in `values`.
+priv const RUN: u32 = 32
+/// Entries per block that a value's list names.
+priv const BLOCK: u32 = 4096
+/// A power of ten that says numbers are kept as they are.
+priv const RAW: u8 = 255
+/// The most bytes a text's key has.
+priv const KEY: u64 = 468
+
+priv const TENS: [f64; 16] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+/// What texts are compared by: decomposed, in lower case, without space around and not too long.
+pub fn text_key(text: str, mut out: std.bytes.Bytes) {
+    let from: u64 = out.len()
+    facet_key(text, mut out)
+    if out.len() - from <= KEY { return }
+    let end: u64 = from + KEY
+    while out.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    out.truncate(end)
+}
+
+/// A number as eight bytes, read as a `u64`, that sort the way numbers do.
+@inline
+pub fn sortable(x: f64) -> u64 {
+    let b: u64 = (if x == 0.0 { 0.0 } else { x }).to_bits()
+    if b >> 63 == 1 { ~b } else { b | (1u64 << 63) }
+}
+
+@inline
+priv fn unsortable(b: u64) -> f64 { std.f64.from_bits(if b >> 63 == 1 { b & ~(1u64 << 63) } else { ~b }) }
+
+// ---- bits ----
+
+@inline(always)
+priv fn bit(b: [u8], i: u64) -> bool { b[i >> 3] & (1u8 << (i & 7).to_u8()) != 0 }
+
+@inline(always)
+priv fn set_bit(mut b: Vec<u64>, i: u64) { b[i >> 6] |= 1u64 << (i & 63).to_u32() }
+
+@inline(always)
+priv fn word(b: [u8], i: u64) -> u64 { std.bytes.load_u64_le(b, i * 8) }
+
+@inline(always)
+priv fn words_for(bits: u64) -> u64 { (bits + 63) / 64 }
+
+/// Turns 8 bytes of 8 bits over the diagonal.
+@inline(always)
+@overflow(wrap)
+priv fn turn(x: u64) -> u64 {
+    let t: u64 = (x ^ (x >> 7)) & 0x00aa_00aa_00aa_00aa
+    let y: u64 = x ^ t ^ (t << 7)
+    t = (y ^ (y >> 14)) & 0x0000_cccc_0000_cccc
+    y = y ^ t ^ (t << 14)
+    t = (y ^ (y >> 28)) & 0x0000_0000_f0f0_f0f0
+    y ^ t ^ (t << 28)
+}
+
+@inline
+priv fn width_of(x: u32) -> u32 { 32 - x.leading_zeros() }
+
+priv fn push_var(mut out: std.bytes.Bytes, x: u64) {
+    let left: u64 = x
+    while left >= 128 {
+        out.push_byte((left & 127).to_u8() | 128)
+        left >>= 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+@inline
+priv fn read_var(b: [u8], mut at: u64) -> u64 {
+    let c: u8 = b[at]
+    at += 1
+    if c < 128 { return c.to_u64() }
+    let x: u64 = (c & 127).to_u64()
+    let shift: u32 = 7
+    while true {
+        c = b[at]
+        at += 1
+        x |= (c & 127).to_u64() << shift
+        if c < 128 { break }
+        shift += 7
+    }
+    x
+}
+
+// ---- values ----
+
+// A group of values starts with a byte: for numbers the power of ten they were multiplied by to
+// make them whole, or `RAW`. Then for each value
+//   a number   the difference to the one before, the first one zigzagged; or 8 bytes, see `sortable`
+//   a text     a byte with its `Spelling` above 5 bits of how many bytes the key shares with the one
+//              before (31 and a number for more), the length of the rest and the rest, and if it's
+//              spelled otherwise the text's length and the text
+//   how many documents have it
+//   if the column has several blocks: how many of them it's in, unless one document has it, and
+//              the differences between their numbers; or 0 if it's in most
+
+/// How a text follows from its key.
+priv const SAME: u8 = 0
+priv const FIRST: u8 = 1
+priv const WORDS: u8 = 2
+priv const UPPER: u8 = 3
+priv const OTHER: u8 = 4
+
+/// Writes `key` in the given spelling.
+priv fn spell(key: [u8], how: u8, mut out: std.bytes.Bytes) {
+    if how == SAME { out.push_bytes(key); return }
+    let start: bool = true
+    for c in key {
+        let up: bool = c >= 'a' && c <= 'z' && (how == UPPER || start)
+        out.push_byte(if up { c - 32 } else { c })
+        start = how == WORDS && (c == ' ' || c == '-')
+    }
+}
+
+/// Appends values in order.
+priv struct Encoder {
+    out: std.bytes.Bytes
+    index: std.bytes.Bytes
+    /// Blocks the column has.
+    blocks: u64
+    /// How many values this group has so far.
+    n: u32
+    /// The numbers of a group, kept until it's full.
+    held: Vec<f64>
+    counts: Vec<u32>
+    /// Where each held number's blocks end in `lists`.
+    ends: Vec<u64>
+    lists: Vec<u32>
+    before: std.bytes.Bytes
+    room: std.bytes.Bytes
+}
+
+priv fn Encoder.new(blocks: u64) -> Encoder {
+    Encoder {
+        out: std.bytes.Bytes.new(), index: std.bytes.Bytes.new(), blocks, n: 0
+        held: [], counts: [], ends: [], lists: [], before: std.bytes.Bytes.new(), room: std.bytes.Bytes.new()
+    }
+}
+
+priv fn Encoder.start(mut e: Encoder) {
+    let at: u64 = e.out.len()
+    e.index.push_u32_le(at.to_u32())
+    e.index.push_byte((at >> 32).to_u8())
+}
+
+priv fn Encoder.having(mut e: Encoder, count: u32, blocks: [u32]) {
+    push_var(mut e.out, count.to_u64())
+    if e.blocks <= 1 { return }
+    if count > 1 {
+        if blocks.len() * 4 >= e.blocks * 3 {
+            e.out.push_byte(0)
+            return
+        }
+        push_var(mut e.out, blocks.len())
+    }
+    let last: u32 = 0
+    for b in blocks {
+        push_var(mut e.out, (b - last).to_u64())
+        last = b
+    }
+}
+
+priv fn Encoder.number(mut e: Encoder, x: f64, count: u32, blocks: [u32]) {
+    e.held.push(x)
+    e.counts.push(count)
+    for b in blocks { e.lists.push(b) }
+    e.ends.push(e.lists.len())
+    if e.held.len() == RUN.to_u64() { e.flush() }
+}
+
+/// `x` times ten to the `p`, if that's whole and gives `x` back.
+@inline
+priv fn whole(x: f64, p: u64) -> Option<i64> {
+    let y: f64 = x * TENS[p]
+    if !(y.abs() < 9007199254740992.0) { return .None }
+    let i: i64 = y.round().to_i64()
+    if sortable(i.to_f64() / TENS[p]) == sortable(x) { .Some(i) } else { .None }
+}
+
+/// Ends the numbers.
+priv fn Encoder.flush(mut e: Encoder) {
+    if e.held.len() == 0 { return }
+    e.start()
+    let p: u64 = 0
+    let i: u64 = 0
+    while i < e.held.len() && p < 16 {
+        // A power that suits a later number suits the earlier ones, or is tried on them again.
+        if whole(e.held[i], p).is_some() { i += 1 } else { p += 1; i = 0 }
+    }
+    e.out.push_byte(if p < 16 { p.to_u8() } else { RAW })
+    let last: i64 = 0
+    for j in 0..e.held.len() {
+        if p < 16 {
+            let x: i64 = whole(e.held[j], p) ?? 0
+            push_var(mut e.out, if j == 0 { if x < 0 { ((-x).to_u64() << 1) - 1 } else { x.to_u64() << 1 } } else { (x - last).to_u64() })
+            last = x
+        } else {
+            e.out.push_u64_le(sortable(e.held[j]))
+        }
+        let from: u64 = if j == 0 { 0 } else { e.ends[j - 1] }
+        let list: Vec<u32> = e.lists.slice(from, e.ends[j])
+        let count: u32 = e.counts[j]
+        e.having(count, list)
+    }
+    e.held.clear()
+    e.counts.clear()
+    e.ends.clear()
+    e.lists.clear()
+}
+
+priv fn Encoder.text(mut e: Encoder, key: [u8], text: [u8], count: u32, blocks: [u32]) {
+    if e.n == 0 {
+        e.start()
+        e.out.push_byte(0)
+        e.before.clear()
+    }
+    e.n = (e.n + 1) % RUN
+    let shared: u64 = std.bytes.common_prefix_len(e.before, key)
+    let how: u8 = SAME
+    while how < OTHER {
+        e.room.clear()
+        spell(key, how, mut e.room)
+        if e.room.view_of().eq(text) { break }
+        how += 1
+    }
+    e.out.push_byte((how << 5) | std.num.min(shared, 31).to_u8())
+    if shared >= 31 { push_var(mut e.out, shared - 31) }
+    push_var(mut e.out, key.len() - shared)
+    e.out.push_bytes(key[shared..key.len()])
+    if how == OTHER {
+        push_var(mut e.out, text.len())
+        e.out.push_bytes(text)
+    }
+    e.having(count, blocks)
+    e.before.clear()
+    e.before.push_bytes(key)
+}
+
+/// Goes through a column's values in order.
+pub struct Walk {
+    /// The place it's at.
+    pub place: u32
+    /// The value: a number, or a text's key and spelling.
+    pub number: f64
+    pub key: std.bytes.Bytes
+    pub text: std.bytes.Bytes
+    /// How many documents have it.
+    pub count: u32
+    /// The blocks it's in, or none if that isn't known.
+    priv blocks: Vec<u32>
+    priv at: u64
+    priv tens: u8
+    priv whole: i64
+}
+
+priv fn Walk.none() -> Walk {
+    Walk { place: 0, number: 0.0, key: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), count: 0, blocks: [], at: 0, tens: 0, whole: 0 }
+}
+
+/// Starts at a group.
+priv fn Column.walk_group(c: Column, g: u32) -> Walk {
+    let i: u64 = g.to_u64() * 5
+    let at: u64 = std.bytes.load_u32_le(c.index, i).to_u64() | (c.index[i + 4].to_u64() << 32)
+    let place: u32 = if g < c.number_groups() { g * RUN } else { c.numbers + (g - c.number_groups()) * RUN }
+    Walk {
+        place, number: 0.0, key: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), count: 0
+        blocks: [], at: at + 1, tens: c.values_at[at], whole: 0
+    }
+}
+
+@inline
+priv fn Column.number_groups(c: Column) -> u32 { (c.numbers + RUN - 1) / RUN }
+
+@inline
+priv fn Column.groups(c: Column) -> u32 { (c.index.len() / 5).to_u32() }
+
+/// Reads the value at `w.place`. Call [[Column.next]] to get to the following one.
+priv fn Column.read(c: Column, mut w: Walk) {
+    let b: [u8] = c.values_at
+    if w.place < c.numbers {
+        if w.tens == RAW {
+            w.number = unsortable(std.bytes.load_u64_le(b, w.at))
+            w.at += 8
+        } else {
+            let x: u64 = read_var(b, mut w.at)
+            w.whole = if w.place % RUN == 0 { if x & 1 == 1 { -(((x + 1) >> 1).to_i64()) } else { (x >> 1).to_i64() } } else { w.whole + x.to_i64() }
+            w.number = w.whole.to_f64() / TENS[w.tens.to_u64()]
+        }
+    } else {
+        let head: u8 = b[w.at]
+        w.at += 1
+        let shared: u64 = (head & 31).to_u64()
+        if shared == 31 { shared += read_var(b, mut w.at) }
+        let n: u64 = read_var(b, mut w.at)
+        w.key.truncate(shared)
+        w.key.push_bytes(b[w.at..w.at + n])
+        w.at += n
+        w.text.clear()
+        if head >> 5 == OTHER {
+            n = read_var(b, mut w.at)
+            w.text.push_bytes(b[w.at..w.at + n])
+            w.at += n
+        } else {
+            spell(w.key, head >> 5, mut w.text)
+        }
+    }
+    w.count = read_var(b, mut w.at).to_u32()
+    w.blocks.clear()
+    if c.blocks() <= 1 { return }
+    let n: u64 = if w.count > 1 { read_var(b, mut w.at) } else { 1 }
+    let last: u32 = 0
+    for _ in 0..n {
+        last += read_var(b, mut w.at).to_u32()
+        w.blocks.push(last)
+    }
+}
+
+/// Starts at a place, with its value read. It must be one there is.
+pub fn Column.walk(c: Column, place: u32) -> Walk requires place < c.values {
+    let g: u32 = if place < c.numbers { place / RUN } else { c.number_groups() + (place - c.numbers) / RUN }
+    let w: Walk = c.walk_group(g)
+    c.read(mut w)
+    while w.place < place {
+        w.place += 1
+        c.read(mut w)
+    }
+    w
+}
+
+/// Goes on to the next value, or says there's none.
+pub fn Column.next(c: Column, mut w: Walk) -> bool {
+    w.place += 1
+    if w.place >= c.values { return false }
+    let into: u32 = if w.place < c.numbers { w.place } else { w.place - c.numbers }
+    if into % RUN == 0 {
+        // The first byte of the next group.
+        w.tens = c.values_at[w.at]
+        w.at += 1
+    }
+    c.read(mut w)
+    true
+}
+
+/// The place of the first number not below `x`, or above it with `beyond`.
+pub fn Column.past_number(c: Column, x: f64, beyond: bool) -> u32 {
+    let k: u64 = sortable(x)
+    if c.numbers == 0 { return 0 }
+    // The last group whose first number doesn't settle it.
+    let (lo, hi) = (0u32, c.number_groups())
+    while hi - lo > 1 {
+        let mid: u32 = (lo + hi) / 2
+        let w: Walk = c.walk_group(mid)
+        c.read(mut w)
+        let v: u64 = sortable(w.number)
+        if v < k || (beyond && v == k) { lo = mid } else { hi = mid }
+    }
+    let w: Walk = c.walk_group(lo)
+    let end: u32 = std.num.min(c.numbers, (lo + 1) * RUN)
+    while w.place < end {
+        c.read(mut w)
+        let v: u64 = sortable(w.number)
+        if !(v < k || (beyond && v == k)) { break }
+        w.place += 1
+    }
+    w.place
+}
+
+/// The place of the first text whose key isn't below `key`, or above it with `beyond`.
+pub fn Column.past_key(c: Column, key: [u8], beyond: bool) -> u32 {
+    if c.numbers == c.values { return c.values }
+    let (lo, hi) = (c.number_groups(), c.groups())
+    while hi - lo > 1 {
+        let mid: u32 = (lo + hi) / 2
+        let w: Walk = c.walk_group(mid)
+        c.read(mut w)
+        if before(w.key, key, beyond) { lo = mid } else { hi = mid }
+    }
+    let w: Walk = c.walk_group(lo)
+    let end: u32 = std.num.min(c.values, c.numbers + (lo + 1 - c.number_groups()) * RUN)
+    while w.place < end {
+        c.read(mut w)
+        if !before(w.key, key, beyond) { break }
+        w.place += 1
+    }
+    w.place
+}
+
+@inline
+priv fn before(a: [u8], key: [u8], beyond: bool) -> bool {
+    match std.bytes.cmp(a, key) { .Less => true, .Equal => beyond, .Greater => false }
+}
+
+// ---- writing ----
+
+/// Gathers a segment's column in memory.
+pub struct ColumnWriter {
+    /// Distinct values: see `Seen`.
+    seen: Vec<Seen>
+    /// Their bytes: 8 of a number, or a text and its key.
+    bytes: std.bytes.Bytes
+    slots: Vec<u32>
+    room: std.bytes.Bytes
+    /// Values of all documents one after another, as numbers in `seen`.
+    entries: Vec<u32>
+    /// Documents with values, and where their entries end.
+    docs: Vec<u32>
+    ends: Vec<u32>
+    /// Documents that have the field but no values, are null and are empty.
+    bare: Vec<u32>
+    nulls: Vec<u32>
+    empties: Vec<u32>
+    /// The document that's being written.
+    doc: u32
+    open: bool
+}
+
+@derive(Copy)
+priv struct Seen {
+    hash: u64
+    /// The number for a number, the key's hash for a text.
+    key: u64
+    /// Where the text starts and ends in `bytes`, followed by the key.
+    at: u64
+    len: u32
+    key_len: u32
+    number: bool
+}
+
+pub fn ColumnWriter.new() -> ColumnWriter {
+    ColumnWriter {
+        seen: [], bytes: std.bytes.Bytes.new(), slots: Vec.filled<u32>(64, 0), room: std.bytes.Bytes.new()
+        entries: [], docs: [], ends: [], bare: [], nulls: [], empties: [], doc: 0, open: false
+    }
+}
+
+/// Bytes of memory it takes so far.
+pub fn ColumnWriter.size(w: ColumnWriter) -> u64 {
+    w.seen.len() * 40 + w.bytes.len() + w.slots.len() * 4 + (w.entries.len() + w.docs.len() * 2 + w.bare.len() + w.nulls.len() + w.empties.len()) * 4
+}
+
+/// Goes on to a document that has the field. They come in order; those without it are left out.
+pub fn ColumnWriter.begin(mut w: ColumnWriter, doc: u32) {
+    w.end()
+    w.doc = doc
+    w.open = true
+}
+
+pub fn ColumnWriter.null(mut w: ColumnWriter) { w.nulls.push(w.doc) }
+
+pub fn ColumnWriter.empty(mut w: ColumnWriter) { w.empties.push(w.doc) }
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let y: u64 = (x ^ (x >> 32)) * 0x9e37_79b9_7f4a_7c15
+    y ^ (y >> 29)
+}
+
+@overflow(wrap)
+priv fn hash(b: [u8]) -> u64 {
+    let h: u64 = b.len() * 0x9e37_79b9_7f4a_7c15
+    let i: u64 = 0
+    while i + 8 <= b.len() {
+        h = mix(h ^ std.bytes.load_u64_le(b, i))
+        i += 8
+    }
+    let last: u64 = 0
+    while i < b.len() {
+        last = (last << 8) | b[i].to_u64()
+        i += 1
+    }
+    mix(h ^ last)
+}
+
+pub fn ColumnWriter.number(mut w: ColumnWriter, x: f64) {
+    let key: u64 = sortable(x)
+    let h: u64 = mix(key)
+    let i: u64 = h & (w.slots.len() - 1)
+    while w.slots[i] != 0 {
+        let s: Seen = w.seen[w.slots[i].to_u64() - 1]
+        if s.number && s.key == key { w.entries.push(w.slots[i] - 1); return }
+        i = (i + 1) & (w.slots.len() - 1)
+    }
+    w.add(i, Seen { hash: h, key, at: 0, len: 0, key_len: 0, number: true })
+}
+
+/// Adds a text, or `true` or `false`. An empty one isn't a value.
+pub fn ColumnWriter.text(mut w: ColumnWriter, text: str) {
+    if text.is_empty() { return }
+    let h: u64 = hash(text)
+    let i: u64 = h & (w.slots.len() - 1)
+    while w.slots[i] != 0 {
+        let s: Seen = w.seen[w.slots[i].to_u64() - 1]
+        if s.hash == h && !s.number && w.bytes.view_range(s.at, s.at + s.len.to_u64()).eq(text) {
+            w.entries.push(w.slots[i] - 1)
+            return
+        }
+        i = (i + 1) & (w.slots.len() - 1)
+    }
+    let at: u64 = w.bytes.len()
+    w.bytes.push_str(text)
+    w.room.clear()
+    text_key(text, mut w.room)
+    w.bytes.push_bytes(w.room)
+    w.add(i, Seen { hash: h, key: hash(w.room), at, len: text.len().to_u32(), key_len: w.room.len().to_u32(), number: false })
+}
+
+priv fn ColumnWriter.add(mut w: ColumnWriter, slot: u64, s: Seen) {
+    w.seen.push(s)
+    w.slots[slot] = w.seen.len().to_u32()
+    w.entries.push(w.seen.len().to_u32() - 1)
+    if w.seen.len() * 2 < w.slots.len() { return }
+    let mask: u64 = w.slots.len() * 4 - 1
+    w.slots = Vec.filled<u32>(mask + 1, 0)
+    for n in 0..w.seen.len() {
+        let i: u64 = w.seen[n].hash & mask
+        while w.slots[i] != 0 { i = (i + 1) & mask }
+        w.slots[i] = n.to_u32() + 1
+    }
+}
+
+priv fn ColumnWriter.key_of(w: ColumnWriter, s: Seen) -> [u8] {
+    let at: u64 = s.at + s.len.to_u64()
+    w.bytes.view_range(at, at + s.key_len.to_u64())
+}
+
+/// Ends a document: of its texts with the same key only the last stays.
+priv fn ColumnWriter.end(mut w: ColumnWriter) {
+    if !w.open { return }
+    w.open = false
+    let from: u64 = if w.ends.len() == 0 { 0 } else { w.ends[w.ends.len() - 1].to_u64() }
+    let n: u64 = w.entries.len() - from
+    if n == 0 {
+        w.bare.push(w.doc)
+        return
+    }
+    if n > 1 {
+        // By kind and key, later ones last.
+        let few: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+        for i in 0..n {
+            let s: Seen = w.seen[w.entries[from + i].to_u64()]
+            few.push((if s.number { s.key } else { s.key ^ 0x5bd1_e995_5bd1_e995 }, (i << 32) | w.entries[from + i].to_u64()))
+        }
+        few.sort_unstable()
+        w.entries.truncate(from)
+        for i in 0..n { if i + 1 == n || few[i + 1].0 != few[i].0 { w.entries.push(few[i].1.to_u32()) } }
+    }
+    w.docs.push(w.doc)
+    w.ends.push(w.entries.len().to_u32())
+}
+
+/// Writes the column of a segment with `docs` documents, whether or not they have the field.
+pub fn ColumnWriter.finish(mut w: ColumnWriter, docs: u32, mut out: std.bytes.Bytes) {
+    w.end()
+    // A text that every time gave way to one with the same key isn't a value.
+    let used: Vec<u64> = Vec.filled<u64>(words_for(w.seen.len()), 0)
+    for e in w.entries { set_bit(mut used, e.to_u64()) }
+    let order: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(w.seen.len())
+    for i in 0..w.seen.len() {
+        let s: Seen = w.seen[i]
+        // Numbers by themselves, texts by the first bytes of their keys.
+        if s.number { order.push((s.key, i.to_u32())) }
+    }
+    order.sort_unstable()
+    let numbers: u32 = order.len().to_u32()
+    let texts: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(w.seen.len() - order.len())
+    for i in 0..w.seen.len() {
+        let s: Seen = w.seen[i]
+        if s.number || (used[i >> 6] >> (i & 63)) & 1 == 0 { continue }
+        let k: [u8] = w.key_of(s)
+        let first: u64 = 0
+        for j in 0..8 { first = (first << 8) | if j < k.len() { k[j].to_u64() } else { 0 } }
+        texts.push((first, i.to_u32()))
+    }
+    {
+        let (seen, bytes) = (w.seen.view_of(), w.bytes.view_of())
+        texts.sort_unstable_by { a, b =>
+            if a.0 != b.0 {
+                a.0.cmp(b.0)
+            } else {
+                let (s, t) = (seen[a.1.to_u64()], seen[b.1.to_u64()])
+                let (x, y) = (s.at + s.len.to_u64(), t.at + t.len.to_u64())
+                let by_key = std.bytes.cmp(bytes[x..x + s.key_len.to_u64()], bytes[y..y + t.key_len.to_u64()])
+                if by_key is .Equal { std.bytes.cmp(bytes[s.at..x], bytes[t.at..y]) } else { by_key }
+            }
+        }
+    }
+    order.append_move(move texts)
+    let places: Vec<u32> = Vec.filled<u32>(w.seen.len(), 0)
+    for i in 0..order.len() { places[order[i].1.to_u64()] = i.to_u32() }
+
+    let l = Layout.new(docs, order.len().to_u32(), numbers)
+    let from: u64 = 0
+    let few: Vec<u32> = []
+    for i in 0..w.docs.len() {
+        let to: u64 = w.ends[i].to_u64()
+        few.clear()
+        for j in from..to { few.push(places[w.entries[j].to_u64()]) }
+        if few.len() > 1 { few.sort_unstable() }
+        l.put(w.docs[i], few)
+        from = to
+    }
+    for d in w.bare { l.bare.push(d) }
+    for d in w.nulls { l.nulls.push(d) }
+    for d in w.empties { l.empties.push(d) }
+    l.settle()
+    for i in 0..order.len() {
+        let s: Seen = w.seen[order[i].1.to_u64()]
+        if s.number { l.number(unsortable(s.key)) } else { l.text(w.key_of(s), w.bytes.view_range(s.at, s.at + s.len.to_u64())) }
+    }
+    l.finish(mut out)
+}
+
+/// Puts a column together: first the documents, then `settle`, then the values in order.
+priv struct Layout {
+    docs: u32
+    values: u32
+    numbers: u32
+    /// The documents with values, how many entries each has, and the entries' places.
+    having: Vec<u32>
+    many: Vec<u32>
+    entries: Vec<u32>
+    bare: Vec<u32>
+    nulls: Vec<u32>
+    empties: Vec<u32>
+    several: bool
+    // After `settle`:
+    sparse: bool
+    counts: Vec<u32>
+    /// Per value, where its blocks start in `blocks`.
+    from: Vec<u32>
+    blocks: Vec<u32>
+    encoder: Encoder
+    next: u32
+    before: std.bytes.Bytes
+    firsts: Vec<u64>
+    repeated: bool
+}
+
+priv fn Layout.new(docs: u32, values: u32, numbers: u32) -> Layout {
+    Layout {
+        docs, values, numbers, having: [], many: [], entries: [], bare: [], nulls: [], empties: [], several: false
+        sparse: false, counts: [], from: [], blocks: [], encoder: Encoder.new(0), next: 0
+        before: std.bytes.Bytes.new(), firsts: [], repeated: false
+    }
+}
+
+/// Adds a document's places, in order.
+priv fn Layout.put(mut l: Layout, doc: u32, places: [u32]) {
+    l.having.push(doc)
+    l.many.push(places.len().to_u32())
+    for p in places { l.entries.push(p) }
+    if places.len() > 1 { l.several = true }
+}
+
+priv fn Layout.settle(mut l: Layout) {
+    let missing: u64 = l.docs.to_u64() - l.having.len()
+    l.sparse = missing * width_of(l.values).to_u64() > l.docs.to_u64() + 64
+    if !l.sparse && missing > 0 {
+        // Everyone gets an entry.
+        let entries: Vec<u32> = Vec.with_capacity<u32>(l.entries.len() + missing)
+        let many: Vec<u32> = Vec.with_capacity<u32>(l.docs.to_u64())
+        let (i, at) = (0u64, 0u64)
+        for d in 0..l.docs {
+            if i < l.having.len() && l.having[i] == d {
+                let n: u64 = l.many[i].to_u64()
+                for j in at..at + n { entries.push(l.entries[j]) }
+                many.push(n.to_u32())
+                at += n
+                i += 1
+            } else {
+                entries.push(l.values)
+                many.push(1)
+            }
+        }
+        l.entries = move entries
+        l.many = move many
+    }
+    // Which blocks each value is in: count, then fill.
+    let n: u64 = l.values.to_u64() + 1
+    l.counts = Vec.filled<u32>(n, 0)
+    l.from = Vec.filled<u32>(n + 1, 0)
+    let last: Vec<u32> = Vec.filled<u32>(n, std.u32.MAX)
+    for i in 0..l.entries.len() {
+        let p: u64 = l.entries[i].to_u64()
+        let b: u32 = (i / BLOCK.to_u64()).to_u32()
+        l.counts[p] += 1
+        if last[p] != b {
+            last[p] = b
+            l.from[p + 1] += 1
+        }
+    }
+    for i in 0..n { l.from[i + 1] += l.from[i] }
+    l.blocks = Vec.filled<u32>(l.from[n].to_u64(), 0)
+    let next: Vec<u32> = l.from.clone()
+    for i in 0..l.entries.len() {
+        let p: u64 = l.entries[i].to_u64()
+        let b: u32 = (i / BLOCK.to_u64()).to_u32()
+        if next[p] == l.from[p] || l.blocks[next[p].to_u64() - 1] != b {
+            l.blocks[next[p].to_u64()] = b
+            next[p] += 1
+        }
+    }
+    l.encoder = Encoder.new((l.entries.len() + BLOCK.to_u64() - 1) / BLOCK.to_u64())
+    l.firsts = Vec.filled<u64>(words_for(l.values.to_u64()), 0)
+}
+
+priv fn Layout.number(mut l: Layout, x: f64) {
+    let p: u64 = l.next.to_u64()
+    set_bit(mut l.firsts, p)
+    l.encoder.number(x, l.counts[p], l.blocks.view_of()[l.from[p].to_u64()..l.from[p + 1].to_u64()])
+    l.next += 1
+}
+
+priv fn Layout.text(mut l: Layout, key: [u8], text: [u8]) {
+    let p: u64 = l.next.to_u64()
+    if l.next == l.numbers { l.encoder.flush() }
+    if l.next == l.numbers || !l.before.view_of().eq(key) { set_bit(mut l.firsts, p) } else { l.repeated = true }
+    l.encoder.text(key, text, l.counts[p], l.blocks.view_of()[l.from[p].to_u64()..l.from[p + 1].to_u64()])
+    l.before.clear()
+    l.before.push_bytes(key)
+    l.next += 1
+}
+
+priv fn push_words(mut out: std.bytes.Bytes, b: [u64]) { for x in b { out.push_u64_le(x) } }
+
+/// Writes a list of documents as bits, or nothing for none.
+priv fn push_docs(mut out: std.bytes.Bytes, list: [u32], docs: u32) {
+    if list.len() == 0 { return }
+    let bits: Vec<u64> = Vec.filled<u64>(words_for(docs.to_u64()), 0)
+    for d in list { set_bit(mut bits, d.to_u64()) }
+    push_words(mut out, bits)
+}
+
+priv fn Layout.finish(mut l: Layout, mut out: std.bytes.Bytes) {
+    l.encoder.flush()
+    let base: u64 = out.len()
+    out.resize(base + HEAD * 8, 0)
+    let missing: bool = !l.sparse && l.having.len() < l.docs.to_u64()
+    let width: u32 = if missing { width_of(l.values) } else if l.values == 0 { 0 } else { width_of(l.values - 1) }
+    let at: Vec<u64> = []
+
+    at.push(out.len() - base)
+    if l.sparse {
+        push_docs(mut out, l.having, l.docs)
+        // Room for the last rank to be found in.
+        if l.having.len() == 0 { for _ in 0..words_for(l.docs.to_u64()) { out.push_u64_le(0) } }
+    }
+    at.push(out.len() - base)
+    if l.sparse {
+        let i: u64 = 0
+        for g in 0..l.docs.to_u64() / 512 + 1 {
+            while i < l.having.len() && l.having[i].to_u64() < g * 512 { i += 1 }
+            out.push_u32_le(i.to_u32())
+        }
+    }
+    at.push(out.len() - base)
+    if l.several {
+        let bits: Vec<u64> = Vec.filled<u64>(words_for(l.entries.len()), 0)
+        let e: u64 = 0
+        for n in l.many {
+            e += n.to_u64()
+            set_bit(mut bits, e - 1)
+        }
+        push_words(mut out, bits)
+    }
+    at.push(out.len() - base)
+    if l.several {
+        let e: u32 = 0
+        for i in 0..l.many.len() {
+            if i % 64 == 0 { out.push_u32_le(e) }
+            e += l.many[i]
+        }
+        out.push_u32_le(e)
+    }
+    at.push(out.len() - base)
+    push_planes(mut out, l.entries, width.to_u64())
+    at.push(out.len() - base)
+    if l.repeated { push_words(mut out, l.firsts) }
+    at.push(out.len() - base)
+    if l.bare.len() > 0 {
+        let bits: Vec<u64> = Vec.filled<u64>(words_for(l.docs.to_u64()), 0)
+        for d in l.bare { set_bit(mut bits, d.to_u64()) }
+        for d in l.having { set_bit(mut bits, d.to_u64()) }
+        push_words(mut out, bits)
+    }
+    at.push(out.len() - base)
+    push_docs(mut out, l.nulls, l.docs)
+    at.push(out.len() - base)
+    push_docs(mut out, l.empties, l.docs)
+    at.push(out.len() - base)
+    out.push_bytes(l.encoder.index)
+    at.push(out.len() - base)
+    out.push_bytes(l.encoder.out)
+
+    let head: Vec<u64> = [
+        l.docs.to_u64() | (l.values.to_u64() << 32), l.numbers.to_u64() | (width.to_u64() << 32), l.entries.len(), out.len() - base
+    ]
+    head.append_copy(at)
+    for i in 0..head.len() { out.put_u64_le(base + i * 8, head[i]) }
+}
+
+/// Writes places in groups of 128, bit by bit.
+priv fn push_planes(mut out: std.bytes.Bytes, places: [u32], width: u64) {
+    let g: u64 = 0
+    while g < places.len() {
+        let at: u64 = out.len()
+        out.resize(at + width * 16, 0)
+        let to: [u8] = out.slice_mut(at, at + width * 16)
+        for i in 0..16 {
+            let row: u64 = g + i * 8
+            if row >= places.len() { break }
+            let n: u64 = std.num.min(places.len() - row, 8)
+            let k: u64 = 0
+            while k < width {
+                let x: u64 = 0
+                for j in 0..n { x |= ((places[row + j] >> k.to_u32()) & 255).to_u64() << (j * 8).to_u32() }
+                x = turn(x)
+                for b in k..std.num.min(width, k + 8) { to[b * 16 + i] = (x >> ((b - k) * 8).to_u32()).to_u8() }
+                k += 8
+            }
+        }
+        g += GROUP
+    }
+}
+
+// ---- reading ----
+
+/// An open column. It copies nothing, so it lives as long as its bytes.
+pub struct Column {
+    /// How many documents the segment has.
+    pub docs: u32
+    /// How many distinct values: places from 0 to before `numbers` are numbers, the rest texts.
+    pub values: u32
+    pub numbers: u32
+    /// Places over all documents.
+    priv entries: u64
+    priv width: u64
+    priv present: [u8]
+    priv ranks: [u8]
+    priv ends: [u8]
+    priv starts: [u8]
+    priv planes: [u8]
+    priv firsts: [u8]
+    priv exists: [u8]
+    priv nulls: [u8]
+    priv empties: [u8]
+    priv index: [u8]
+    priv values_at: [u8]
+}
+
+pub fn Column.open(b: [u8]) -> Column {
+    let h: [u64; 16] = [0u64; 16]
+    for i in 0..15 { h[i] = std.bytes.load_u64_le(b, i * 8) }
+    Column {
+        docs: h[0].to_u32(), values: (h[0] >> 32).to_u32(), numbers: h[1].to_u32(), width: h[1] >> 32, entries: h[2]
+        present: b[h[4]..h[5]], ranks: b[h[5]..h[6]], ends: b[h[6]..h[7]], starts: b[h[7]..h[8]]
+        planes: b[h[8]..h[9]], firsts: b[h[9]..h[10]], exists: b[h[10]..h[11]], nulls: b[h[11]..h[12]]
+        empties: b[h[12]..h[13]], index: b[h[13]..h[14]], values_at: b[h[14]..h[3]]
+    }
+}
+
+/// Whether a document can have several values.
+@inline
+pub fn Column.several(c: Column) -> bool { c.ends.len() > 0 }
+
+/// How many blocks of 4,096 entries it has.
+@inline
+priv fn Column.blocks(c: Column) -> u64 { (c.entries + BLOCK.to_u64() - 1) / BLOCK.to_u64() }
+
+/// How many documents before `d` are present.
+@inline
+priv fn Column.rank(c: Column, d: u32) -> u32 {
+    if c.ranks.len() == 0 { return d }
+    let g: u64 = (d >> 9).to_u64()
+    let n: u32 = std.bytes.load_u32_le(c.ranks, g * 4)
+    let w: u64 = (d >> 6).to_u64()
+    for i in g * 8..w { n += word(c.present, i).popcount().to_u32() }
+    if d & 63 != 0 { n += (word(c.present, w) & ((1u64 << (d & 63)) - 1)).popcount().to_u32() }
+    n
+}
+
+/// Where the entries of the `p`th present document start.
+priv fn Column.start(c: Column, p: u32) -> u64 {
+    if c.ends.len() == 0 { return p.to_u64() }
+    let at: u64 = std.bytes.load_u32_le(c.starts, (p >> 6).to_u64() * 4).to_u64()
+    let left: u32 = p & 63
+    if left == 0 { return at }
+    // The entry after the `left`th end from here.
+    let w: u64 = at >> 6
+    let x: u64 = word(c.ends, w) & (std.u64.MAX << (at & 63).to_u32())
+    while true {
+        let n: u32 = x.popcount().to_u32()
+        if n >= left { break }
+        left -= n
+        w += 1
+        x = word(c.ends, w)
+    }
+    for _ in 1..left { x &= x - 1 }
+    w * 64 + x.trailing_zeros() + 1
+}
+
+@inline
+priv fn Column.place_at(c: Column, e: u64) -> u32 {
+    let at: u64 = (e >> 7) * c.width * 16 + ((e & 127) >> 3)
+    let s: u8 = (e & 7).to_u8()
+    let p: u32 = 0
+    for b in 0..c.width { p |= ((c.planes[at + b * 16] >> s) & 1).to_u32() << b.to_u32() }
+    p
+}
+
+/// The places of a document's entries, `[from, to)` of [[Column.entry]].
+@inline
+pub fn Column.of(c: Column, d: u32) -> (u64, u64) {
+    if c.ranks.len() > 0 && !bit(c.present, d.to_u64()) { return (0, 0) }
+    let p: u32 = c.rank(d)
+    if c.ends.len() == 0 { return (p.to_u64(), p.to_u64() + 1) }
+    let from: u64 = c.start(p)
+    let w: u64 = from >> 6
+    let x: u64 = word(c.ends, w) & (std.u64.MAX << (from & 63).to_u32())
+    while x == 0 {
+        w += 1
+        x = word(c.ends, w)
+    }
+    (from, w * 64 + x.trailing_zeros() + 1)
+}
+
+/// An entry's place. They go up within a document. A document without values may have one entry,
+/// with the place after the last value.
+@inline
+pub fn Column.entry(c: Column, e: u64) -> u32 { c.place_at(e) }
+
+/// The first place whose text has the same key as `p`'s. Numbers are their own.
+pub fn Column.first(c: Column, p: u32) -> u32 {
+    if c.firsts.len() == 0 || p >= c.values { return p }
+    let q: u32 = p
+    while !bit(c.firsts, q.to_u64()) { q -= 1 }
+    q
+}
+
+/// The place after the last with the same key as `p`'s.
+pub fn Column.last(c: Column, p: u32) -> u32 {
+    let q: u32 = p + 1
+    if c.firsts.len() == 0 { return q }
+    while q < c.values && !bit(c.firsts, q.to_u64()) { q += 1 }
+    q
+}
+
+// ---- many documents at once ----
+
+// Documents and entries go in runs that start at a multiple of 128, as bits, lowest first, in whole
+// groups of 16 bytes. What's asked for is translated to entries, worked out there, and back.
+
+/// Room for work on a run, to be used again.
+pub struct Room {
+    priv bits: std.bytes.Bytes
+}
+
+pub fn Room.new() -> Room { Room { bits: std.bytes.Bytes.new() } }
+
+/// Makes `n` bits of room, all 0.
+priv fn Room.clear(mut r: Room, n: u64) {
+    r.bits.clear()
+    r.bits.resize((n + GROUP - 1) / GROUP * 16, 0)
+}
+
+/// Bytes a run of `n` documents takes.
+@inline
+pub fn run_size(n: u32) -> u64 { (n.to_u64() + GROUP - 1) / GROUP * 16 }
+
+/// Clears the bits from the `n`th.
+pub fn cut_run(mut out: [u8], n: u64) {
+    let i: u64 = n >> 3
+    if i >= out.len() { return }
+    out[i] &= (1u8 << (n & 7).to_u8()) - 1
+    for j in i + 1..out.len() { out[j] = 0 }
+}
+
+/// Bits of 0 or 1 that a number's bits spread over a vector.
+@inline(always)
+priv fn all_or_none(x: u32, b: u64) -> simd<u8, 16> { std.simd.u8x16.splat(if (x >> b.to_u32()) & 1 == 1 { 255 } else { 0 }) }
+
+/// Adds the entries with a place in `[lo, hi)`, from group `g` on, to `out`.
+priv fn Column.scan(c: Column, lo: u32, hi: u32, g: u64, mut out: [u8]) {
+    let w: u64 = c.width
+    let full: bool = hi.to_u64() >> w.to_u32() != 0
+    if lo == 0 && full {
+        for i in 0..out.len() { out[i] = 255 }
+        return
+    }
+    let at: u64 = g * w * 16
+    let n: u64 = out.len() / 16
+    let all: simd<u8, 16> = std.simd.u8x16.splat(255)
+    let none: simd<u8, 16> = std.simd.u8x16.splat(0)
+    let a: [simd<u8, 16>; 32] = [none; 32]
+    let z: [simd<u8, 16>; 32] = [none; 32]
+    for b in 0..w {
+        a[b] = all_or_none(lo, b)
+        z[b] = all_or_none(hi, b)
+    }
+    if hi == lo + 1 {
+        for i in 0..n {
+            let same: simd<u8, 16> = all
+            for b in 0..w { same = same & ~(std.simd.u8x16.load(c.planes, at + (i * w + b) * 16) ^ a[b]) }
+            std.simd.u8x16.store(std.simd.u8x16.load(out, i * 16) | same, mut out, i * 16)
+        }
+        return
+    }
+    if lo == 0 || full {
+        // Only one side to compare with; the other way round for the lower one.
+        let flip: simd<u8, 16> = if full { all } else { none }
+        for i in 0..n {
+            let same: simd<u8, 16> = all
+            let less: simd<u8, 16> = none
+            let b: u64 = w
+            while b > 0 {
+                b -= 1
+                let x: simd<u8, 16> = std.simd.u8x16.load(c.planes, at + (i * w + b) * 16)
+                let y: simd<u8, 16> = if full { a[b] } else { z[b] }
+                less = less | (same & ~x & y)
+                same = same & ~(x ^ y)
+            }
+            std.simd.u8x16.store(std.simd.u8x16.load(out, i * 16) | (less ^ flip), mut out, i * 16)
+        }
+        return
+    }
+    for i in 0..n {
+        let (same, less, same2, less2) = (all, none, all, none)
+        let b: u64 = w
+        while b > 0 {
+            b -= 1
+            let x: simd<u8, 16> = std.simd.u8x16.load(c.planes, at + (i * w + b) * 16)
+            less = less | (same & ~x & a[b])
+            same = same & ~(x ^ a[b])
+            less2 = less2 | (same2 & ~x & z[b])
+            same2 = same2 & ~(x ^ z[b])
+        }
+        std.simd.u8x16.store(std.simd.u8x16.load(out, i * 16) | (less2 & ~less), mut out, i * 16)
+    }
+}
+
+/// The places of a group's entries.
+priv fn Column.unpack(c: Column, g: u64, mut out: [u32; 128]) {
+    let at: u64 = g * c.width * 16
+    for i in 0..128 { out[i] = 0 }
+    let k: u64 = 0
+    while k < c.width {
+        let to: u64 = std.num.min(c.width, k + 8)
+        for i in 0..16 {
+            let x: u64 = 0
+            for b in k..to { x |= c.planes[at + b * 16 + i].to_u64() << ((b - k) * 8).to_u32() }
+            x = turn(x)
+            for j in 0..8 { out[i * 8 + j] |= ((x >> (j * 8).to_u32()) & 255).to_u32() << k.to_u32() }
+        }
+        k += 8
+    }
+}
+
+/// Whether every document has exactly one entry.
+@inline
+priv fn Column.plain(c: Column) -> bool { c.ranks.len() == 0 && c.ends.len() == 0 }
+
+/// The entries of the documents `[from, from + n)`.
+@inline
+priv fn Column.span(c: Column, from: u32, n: u32) -> (u64, u64) { (c.start(c.rank(from)), c.start(c.rank(from + n))) }
+
+/// Adds to the run `out` those of the `n` documents from `from` that have a value with a place in
+/// one of `ranges`, each `[from, to)`.
+pub fn Column.mark(c: Column, ranges: [(u32, u32)], from: u32, n: u32, mut room: Room, mut out: [u8]) requires from % 128 == 0 && from + n <= c.docs && out.len() == run_size(n) {
+    if n == 0 || ranges.len() == 0 { return }
+    if c.plain() {
+        c.scan_all(ranges, (from >> 7).to_u64(), mut out)
+        cut_run(mut out, n.to_u64())
+        return
+    }
+    let (e, end) = c.span(from, n)
+    if e == end { return }
+    let base: u64 = e & ~127u64
+    room.clear(end - base)
+    let bits: [u8] = room.bits.slice_mut(0, room.bits.len())
+    c.scan_all(ranges, base >> 7, mut bits)
+    cut_run(mut bits, end - base)
+    // Before the first entry are other documents'.
+    let i: u64 = (e - base) >> 3
+    for j in 0..i { bits[j] = 0 }
+    bits[i] &= 255u8 << (e & 7).to_u8()
+    c.spread(bits, base, e, from, mut out)
+}
+
+priv fn Column.scan_all(c: Column, ranges: [(u32, u32)], g: u64, mut out: [u8]) {
+    if ranges.len() <= 8 {
+        for r in ranges { c.scan(r.0, r.1, g, mut out) }
+        return
+    }
+    let table: Vec<u64> = Vec.filled<u64>(words_for(c.values.to_u64() + 1), 0)
+    for r in ranges { for p in r.0..r.1 { set_bit(mut table, p.to_u64()) } }
+    c.scan_table(table, g, mut out)
+}
+
+/// Adds the entries whose places are in the table, from group `g` on.
+priv fn Column.scan_table(c: Column, table: [u64], g: u64, mut out: [u8]) {
+    let places: [u32; 128] = [0u32; 128]
+    for i in 0..out.len() / 16 {
+        if (g + i) * GROUP >= c.entries { return }
+        c.unpack(g + i, mut places)
+        for j in 0..16 {
+            let x: u32 = 0
+            for k in 0..8 {
+                let p: u32 = places[j * 8 + k]
+                // What's after the last entry can be any number.
+                if p <= c.values { x |= ((table[(p >> 6).to_u64()] >> (p & 63)) & 1).to_u32() << k.to_u32() }
+            }
+            out[i * 16 + j] |= x.to_u8()
+        }
+    }
+}
+
+/// Adds the documents of some entries, given as bits from entry `base` on. The document `from` is
+/// the one whose entries start at `e`.
+priv fn Column.spread(c: Column, bits: [u8], base: u64, e: u64, from: u32, mut out: [u8]) {
+    // The document's number among those in the run that are present, and where that was counted to.
+    let p: u64 = 0
+    let ew: u64 = e >> 6
+    let mask: u64 = std.u64.MAX << (e & 63).to_u32()
+    // The present ones: the word looked at, how many come before it, and what of it is left.
+    let dw: u64 = 0
+    let had: u64 = 0
+    let left: u64 = c.present_word(from, 0)
+    let taken: u64 = 0
+    for i in 0..bits.len() / 8 {
+        let x: u64 = word(bits, i)
+        if x == 0 { continue }
+        let w: u64 = (base >> 6) + i
+        let ends: u64 = std.u64.MAX
+        if c.ends.len() > 0 {
+            while ew < w {
+                p += (word(c.ends, ew) & mask).popcount()
+                mask = std.u64.MAX
+                ew += 1
+            }
+            ends = word(c.ends, w) & mask
+        } else {
+            p = w * 64 - std.num.min(w * 64, e)
+            ends = if w == e >> 6 { std.u64.MAX << (e & 63).to_u32() } else { std.u64.MAX }
+        }
+        while x != 0 {
+            let b: u32 = x.trailing_zeros().to_u32()
+            let nth: u64 = p + (ends & ((1u64 << b) - 1)).popcount()
+            // Its other entries say nothing new.
+            let rest: u64 = ends >> b
+            x = if rest == 0 { 0 } else { let to: u32 = b + rest.trailing_zeros().to_u32(); if to == 63 { 0 } else { x & (std.u64.MAX << (to + 1)) } }
+            if c.ranks.len() == 0 {
+                out[nth >> 3] |= 1u8 << (nth & 7).to_u8()
+                continue
+            }
+            while nth >= had + taken + left.popcount() {
+                had += taken + left.popcount()
+                taken = 0
+                dw += 1
+                left = c.present_word(from, dw)
+            }
+            while had + taken < nth {
+                left &= left - 1
+                taken += 1
+            }
+            let d: u64 = dw * 64 + left.trailing_zeros()
+            out[d >> 3] |= 1u8 << (d & 7).to_u8()
+        }
+    }
+}
+
+@inline
+priv fn Column.present_word(c: Column, from: u32, i: u64) -> u64 { if c.ranks.len() == 0 { std.u64.MAX } else { word(c.present, (from >> 6).to_u64() + i) } }
+
+/// Counts the entries of the documents in a run by place: `counts` has a number for each value and
+/// one more that means nothing.
+pub fn Column.tally(c: Column, docs: [u8], from: u32, n: u32, mut room: Room, mut counts: Vec<u32>) requires from % 128 == 0 && from + n <= c.docs && docs.len() == run_size(n) && counts.len() == c.values.to_u64() + 1 {
+    if n == 0 { return }
+    if c.plain() {
+        c.tally_entries(docs, (from >> 7).to_u64(), mut counts)
+        return
+    }
+    let (e, end) = c.span(from, n)
+    if e == end { return }
+    let base: u64 = e & ~127u64
+    room.clear(end - base)
+    let bits: [u8] = room.bits.slice_mut(0, room.bits.len())
+    c.gather(docs, from, e, base, mut bits)
+    c.tally_entries(bits, base >> 7, mut counts)
+}
+
+@inline
+priv fn add_bits(mut bits: [u8], from: u64, to: u64) {
+    for i in from..to { bits[i >> 3] |= 1u8 << (i & 7).to_u8() }
+}
+
+/// Adds the entries of a run of documents, as bits from entry `base` on. `first` is the first one's.
+priv fn Column.gather(c: Column, docs: [u8], from: u32, first: u64, base: u64, mut bits: [u8]) {
+    let e = Ends { entry: first, word: first >> 6, left: if c.ends.len() > 0 { word(c.ends, first >> 6) & (std.u64.MAX << (first & 63)) } else { 0 } }
+    for i in 0..docs.len() / 8 {
+        let at: u64 = (from >> 6).to_u64() + i
+        if at * 64 >= c.docs.to_u64() || e.entry >= c.entries { return }
+        let there: u64 = if c.ranks.len() > 0 { word(c.present, at) } else { std.u64.MAX }
+        let x: u64 = word(docs, i) & there
+        if c.ends.len() == 0 {
+            while x != 0 {
+                let k: u64 = e.entry + (there & ((1u64 << x.trailing_zeros()) - 1)).popcount() - base
+                add_bits(mut bits, k, k + 1)
+                x &= x - 1
+            }
+            e.entry += there.popcount()
+            continue
+        }
+        // Get to each wanted document's first entry by counting ends.
+        while x != 0 {
+            let b: u64 = x.trailing_zeros()
+            c.skip_ends(mut e, (there & ((1u64 << b) - 1)).popcount())
+            let start: u64 = e.entry
+            c.skip_ends(mut e, 1)
+            add_bits(mut bits, start - base, e.entry - base)
+            there = if b == 63 { 0 } else { there & (std.u64.MAX << (b + 1)) }
+            x &= x - 1
+        }
+        c.skip_ends(mut e, there.popcount())
+    }
+}
+
+/// A place among the ends: the next entry, and the word with the next end, without those before.
+priv struct Ends { entry: u64, word: u64, left: u64 }
+
+/// Goes past `n` ends, or to the last entry if there are fewer.
+@inline
+priv fn Column.skip_ends(c: Column, mut e: Ends, n: u64) {
+    if n == 0 { return }
+    let more: u64 = n
+    let have: u64 = e.left.popcount()
+    while have < more {
+        more -= have
+        e.word += 1
+        if e.word * 8 >= c.ends.len() {
+            e.entry = c.entries
+            return
+        }
+        e.left = word(c.ends, e.word)
+        have = e.left.popcount()
+    }
+    for _ in 1..more { e.left &= e.left - 1 }
+    e.entry = e.word * 64 + e.left.trailing_zeros() + 1
+    e.left &= e.left - 1
+}
+
+/// Counts entries, given as bits from group `g` on, by place.
+priv fn Column.tally_entries(c: Column, bits: [u8], g: u64, mut counts: Vec<u32>) {
+    if c.width == 0 {
+        for i in 0..bits.len() / 8 { counts[0] += word(bits, i).popcount().to_u32() }
+        return
+    }
+    if c.width <= 6 {
+        let some: u64 = 0
+        for i in 0..bits.len() / 8 { some += word(bits, i).popcount() }
+        // Splitting costs the same for any number of documents.
+        if some * 8 > (bits.len() / 16) << (c.width.to_u32() + 1) {
+            c.tally_split(bits, g, mut counts)
+            return
+        }
+    }
+    let places: [u32; 128] = [0u32; 128]
+    for i in 0..bits.len() / 16 {
+        let (x, y) = (word(bits, i * 2), word(bits, i * 2 + 1))
+        let some: u32 = x.popcount().to_u32() + y.popcount().to_u32()
+        if some == 0 { continue }
+        if some > 12 {
+            c.unpack(g + i, mut places)
+            while x != 0 { counts[places[x.trailing_zeros() & 127].to_u64()] += 1; x &= x - 1 }
+            while y != 0 { counts[places[(64 + y.trailing_zeros()) & 127].to_u64()] += 1; y &= y - 1 }
+        } else {
+            let at: u64 = (g + i) * GROUP
+            while x != 0 { counts[c.place_at(at + x.trailing_zeros()).to_u64()] += 1; x &= x - 1 }
+            while y != 0 { counts[c.place_at(at + 64 + y.trailing_zeros()).to_u64()] += 1; y &= y - 1 }
+        }
+    }
+}
+
+/// Counts by splitting each group by its highest bit, the halves by the next, and so on.
+priv fn Column.tally_split(c: Column, bits: [u8], g: u64, mut counts: Vec<u32>) {
+    let none: simd<u8, 16> = std.simd.u8x16.splat(0)
+    let ones: simd<u8, 16> = std.simd.u8x16.splat(1)
+    let sums: [simd<u32, 4>; 64] = [std.simd.u32x4.splat(0); 64]
+    let sets: [simd<u8, 16>; 64] = [none; 64]
+    let w: u64 = c.width
+    let n: u64 = 1u64 << w.to_u32()
+    for i in 0..bits.len() / 16 {
+        sets[0] = std.simd.u8x16.load(bits, i * 16)
+        let at: u64 = (g + i) * w * 16
+        let have: u64 = 1
+        let b: u64 = w
+        while b > 0 {
+            b -= 1
+            let x: simd<u8, 16> = std.simd.u8x16.load(c.planes, at + b * 16)
+            let j: u64 = have
+            while j > 0 {
+                j -= 1
+                let s: simd<u8, 16> = sets[j & 31]
+                sets[(j * 2 + 1) & 63] = s & x
+                sets[(j * 2) & 63] = s & ~x
+            }
+            have *= 2
+        }
+        for j in 0..n { sums[j & 63] = std.simd.u8x16.udot(sums[j & 63], std.simd.u8x16.popcount(sets[j & 63]), ones) }
+    }
+    for j in 0..std.num.min(n, counts.len()) { counts[j] += std.simd.u32x4.reduce_add(sums[j]) }
+}
+
+/// What can be asked of a field besides its values.
+@derive(Copy, Eq)
+pub enum State { Exists, Null, Empty }
+
+/// Adds to the run `out` those of the `n` documents from `from` whose field exists, is null or empty.
+pub fn Column.mark_state(c: Column, state: State, from: u32, n: u32, mut room: Room, mut out: [u8]) requires from % 128 == 0 && from + n <= c.docs && out.len() == run_size(n) {
+    let bits: [u8] = match state { .Exists => c.exists, .Null => c.nulls, .Empty => c.empties }
+    if state == .Exists && bits.len() == 0 {
+        if c.ranks.len() == 0 {
+            // Those whose entry isn't the one for having none.
+            if c.values > 0 { c.mark([(0u32, c.values)], from, n, mut room, mut out) }
+            return
+        }
+        bits = c.present
+    }
+    if bits.len() == 0 { return }
+    for i in 0..words_for(n.to_u64()) {
+        let x: u64 = word(bits, (from >> 6).to_u64() + i) | word(out, i)
+        for j in 0..8 { out[i * 8 + j] = (x >> (j * 8).to_u32()).to_u8() }
+    }
+    cut_run(mut out, n.to_u64())
+}
+
+/// The blocks of entries that the values in the ranges are in, a bit for each, or none if finding
+/// out isn't worth it or they are nearly everywhere.
+pub fn Column.where_are(c: Column, ranges: [(u32, u32)]) -> Option<Vec<u64>> {
+    if c.blocks() <= 1 { return .None }
+    let all: u64 = 0
+    for r in ranges { all += (r.1 - r.0).to_u64() }
+    if all > 4096 { return .None }
+    let out: Vec<u64> = Vec.filled<u64>(words_for(c.blocks()), 0)
+    for r in ranges {
+        if r.0 >= r.1 { continue }
+        let w: Walk = c.walk(r.0)
+        while true {
+            if w.blocks.len() == 0 { return .None }
+            for b in w.blocks { set_bit(mut out, b.to_u64()) }
+            if w.place + 1 >= r.1 || !c.next(mut w) { break }
+        }
+    }
+    .Some(move out)
+}
+
+/// Whether any of the `n` documents from `from` has an entry in one of the blocks.
+pub fn Column.reaches(c: Column, blocks: [u64], from: u32, n: u32) -> bool {
+    let (e, end) = c.span(from, n)
+    if e == end { return false }
+    for b in e / BLOCK.to_u64()..(end - 1) / BLOCK.to_u64() + 1 { if (blocks[b >> 6] >> (b & 63).to_u32()) & 1 == 1 { return true } }
+    false
+}
+
+// ---- merging ----
+
+/// A segment's column on its way into a new one.
+pub struct Part {
+    pub column: Column
+    /// The new number of each document, `std.u32.MAX` if it's gone, as little-endian u32s. They go up.
+    pub numbers: [u8]
+}
+
+/// Writes the column that has all the documents of the parts that aren't gone, for a segment of
+/// `docs` documents.
+pub fn merge_columns(parts: Vec<Part>, docs: u32, mut out: std.bytes.Bytes) {
+    let n: u64 = parts.len()
+    // Values that still have a document.
+    let used: Vec<Vec<u64>> = []
+    for p in parts {
+        let bits: Vec<u64> = Vec.filled<u64>(words_for(p.column.values.to_u64() + 1), 0)
+        let whole: bool = true
+        for d in 0..p.column.docs { if std.bytes.load_u32_le(p.numbers, d.to_u64() * 4) == std.u32.MAX { whole = false; break } }
+        if whole {
+            for i in 0..bits.len() { bits[i] = std.u64.MAX }
+        } else {
+            for d in 0..p.column.docs {
+                if std.bytes.load_u32_le(p.numbers, d.to_u64() * 4) == std.u32.MAX { continue }
+                let (from, to) = p.column.of(d)
+                for e in from..to { set_bit(mut bits, p.column.entry(e).to_u64()) }
+            }
+        }
+        used.push(move bits)
+    }
+
+    // Number them, then go through them again to write them.
+    let places: Vec<Vec<u32>> = []
+    for p in parts { places.push(Vec.filled<u32>(p.column.values.to_u64() + 1, std.u32.MAX)) }
+    let (values, numbers) = (0u32, 0u32)
+    let m = Merge.new(parts, used)
+    while m.next(parts, used) {
+        for i in m.same { places[i][m.walks[i].place.to_u64()] = values }
+        if m.number { numbers += 1 }
+        values += 1
+    }
+    let l = Layout.new(docs, values, numbers)
+    let next: Vec<u32> = Vec.filled<u32>(n, 0)
+    let few: Vec<u32> = []
+    while true {
+        // The part whose next document has the lowest new number.
+        let (best, at) = (std.u32.MAX, 0u64)
+        for i in 0..n {
+            while next[i] < parts[i].column.docs {
+                let d: u32 = std.bytes.load_u32_le(parts[i].numbers, next[i].to_u64() * 4)
+                if d != std.u32.MAX {
+                    if d < best { best = d; at = i }
+                    break
+                }
+                next[i] += 1
+            }
+        }
+        if best == std.u32.MAX { break }
+        let c: Column = parts[at].column
+        let d: u32 = next[at]
+        next[at] += 1
+        let (from, to) = c.of(d)
+        few.clear()
+        for e in from..to {
+            let p: u32 = c.entry(e)
+            if p < c.values { few.push(places[at][p.to_u64()]) }
+        }
+        if few.len() > 0 { l.put(best, few) } else if bit_of(c.exists, d) { l.bare.push(best) }
+        if bit_of(c.nulls, d) { l.nulls.push(best) }
+        if bit_of(c.empties, d) { l.empties.push(best) }
+    }
+    l.settle()
+    m = Merge.new(parts, used)
+    while m.next(parts, used) {
+        let w: Walk = m.walks[m.same[0]]
+        if m.number { l.number(w.number) } else { l.text(w.key, w.text) }
+    }
+    l.finish(mut out)
+}
+
+@inline
+priv fn bit_of(b: [u8], d: u32) -> bool { b.len() > 0 && bit(b, d.to_u64()) }
+
+/// Goes through the values of several columns together, in order.
+priv struct Merge {
+    walks: Vec<Walk>
+    /// Whether each has any left.
+    left: Vec<bool>
+    /// Those that are at the value it's at.
+    same: Vec<u64>
+    number: bool
+}
+
+priv fn Merge.new(parts: Vec<Part>, used: Vec<Vec<u64>>) -> Merge {
+    let m = Merge { walks: [], left: [], same: [], number: false }
+    for i in 0..parts.len() {
+        let c: Column = parts[i].column
+        if c.values == 0 {
+            m.walks.push(Walk.none())
+            m.left.push(false)
+            continue
+        }
+        m.walks.push(c.walk(0))
+        m.left.push(true)
+        m.skip(c, used[i], i)
+    }
+    m
+}
+
+/// Goes past values that no document has any more.
+priv fn Merge.skip(mut m: Merge, c: Column, used: Vec<u64>, i: u64) {
+    while m.left[i] {
+        let p: u32 = m.walks[i].place
+        if (used[(p >> 6).to_u64()] >> (p & 63).to_u64()) & 1 == 1 { return }
+        m.left[i] = c.next(mut m.walks[i])
+    }
+}
+
+priv fn Merge.next(mut m: Merge, parts: Vec<Part>, used: Vec<Vec<u64>>) -> bool {
+    for i in m.same {
+        let c: Column = parts[i].column
+        m.left[i] = c.next(mut m.walks[i])
+    }
+    let moved: Vec<u64> = std.mem.take(mut m.same)
+    for i in moved { m.skip(parts[i].column, used[i], i) }
+    let same: Vec<u64> = []
+    for i in 0..parts.len() {
+        if !m.left[i] { continue }
+        let number: bool = m.walks[i].place < parts[i].column.numbers
+        let order: Ordering = if same.len() == 0 {
+            .Less
+        } else if number != m.number {
+            if number { .Less } else { .Greater }
+        } else if number {
+            sortable(m.walks[i].number).cmp(sortable(m.walks[same[0]].number))
+        } else {
+            let (a, b) = (m.walks[i].key.view_of(), m.walks[same[0]].key.view_of())
+            let by_key: Ordering = std.bytes.cmp(a, b)
+            if by_key is .Equal { std.bytes.cmp(m.walks[i].text, m.walks[same[0]].text) } else { by_key }
+        }
+        if order is .Greater { continue }
+        if order is .Less { same.clear() }
+        same.push(i)
+        m.number = number
+    }
+    m.same = move same
+    m.same.len() > 0
+}

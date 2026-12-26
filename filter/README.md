@@ -24,16 +24,17 @@ The key of a string is `text`'s compatibility decomposition of the trimmed text,
 
 Writing, for one segment, documents in ascending order of their number in it:
 
-```
+```blood
 let w = ColumnWriter.new()
-w.begin(doc)                  // a document that has the field; others are skipped
+w.begin(doc)                  // a document that has the field; others are left out
 w.null()  w.empty()           // at most once each
 w.number(x)                   // any number of times, any order, repeats allowed
-w.string(key, text)
+w.text(text)                  // the text as written; the key is derived. Empty texts are ignored
+w.size()                      // bytes of memory so far
 w.finish(docs, mut out)       // docs: how many the segment has, with or without the field
 ```
 
-Merging: `merge_columns(parts, docs, mut out)`, where a part is an open column and, for each of its documents, the number in the new segment or none if it's gone.
+Merging: `merge_columns(parts, docs, mut out)`, where a `Part` is an open column and, for each of its documents, the number in the new segment, or `std.u32.MAX` if it's gone. It holds one column at a time in memory, about 12 bytes per entry and 24 per distinct value.
 
 Reading: `Column.open(bytes)`, once per segment and query. It copies nothing.
 
