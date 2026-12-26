@@ -1,35 +1,61 @@
 namespace sic.index
 
-// After all reservations have expired, merge neighbouring runs. The input
-// files stay in the current snapshot until the next manifest is durable.
-fn Generation.compact(mut st: Generation, store: Store, first: u64, memory: u64, stops: u64)
-    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    if st.info.settings.embedders != "{}" || st.info.settings.geojson() { return }
-    let end = st.info.pieces.len()
+// Never rewrite a large segment just for a small edit. Each group needs room
+// for its new rows, the parallel word and column writers and the finished file.
+priv fn Manifest.group(m: Manifest, memory: u64) -> Option<(u64, u64)> {
+    if m.settings.embedders != "{}" || m.settings.geojson() { return .None }
     let limit = std.num.min(memory, 4u64 << 30)
-    while end > 1 {
-        let start = end
+    for start in 0..m.pieces.len() {
         let size = 0u64
-        let fresh = 0u64
-        while start > 0 && end - start < 32 {
-            let p = st.info.pieces[start - 1]
+        let largest = 0u64
+        let end = start
+        let stop = start
+        while end < m.pieces.len() && end - start < 32 {
+            let p = m.pieces[end]
             let cost = p.bytes * 4 + p.docs.to_u64() * 128
             if cost > limit - size { break }
-            if p.id >= first { fresh += 1 }
             size += cost
-            start -= 1
+            largest = std.num.max(largest, cost)
+            end += 1
+            if largest <= (size - largest) * 4 { stop = end }
         }
-        if fresh == 0 { break }
-        if end - start >= 2 && (fresh >= 2 || (end - start >= 8 && size <= 1024 * 1024)) {
-            st.combine(store, start, end, stops)?
-        }
-        if start == end { end -= 1 } else { end = start }
+        if stop > start { return .Some((start, stop)) }
     }
+    .None
 }
 
-priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u64, stops: u64)
+/// Merges one group of neighbouring segments while the caller is idle.
+/// Returns false when there is no work or a pending task interrupted it.
+pub fn Store.merge(s: Store, memory: u64, pending: || -> bool) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    store.check(stops)?
+    let result = Shared.with_mutex(s.writer) { mut unused =>
+        let _ = unused
+        try s.merge_one(memory, pending)
+    }
+    result?
+}
+
+priv fn Store.merge_one(s: Store, memory: u64, pending: || -> bool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let stops = s.stopped()
+    let group = Shared.with_mutex(s.pool) { mut p => p.info.group(memory) }
+    let .Some((start, end)) = group else { return false }
+    if pending() { return false }
+    let st = s.acquire()?
+    match try st.combine(s, start, end, pending) {
+        .Err(e) => { Generation.close(move st); fail e },
+        .Ok(done) => if !done || pending() || stops != s.stopped() {
+            Generation.close(move st)
+            return false
+        },
+    }
+    st.info.generation += 1
+    if s.save(move st)? is .Some(e) { fail e }
+    true
+}
+
+priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u64, pending: || -> bool)
+    -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let rows: Vec<Row> = []
     let numbers: Vec<std.bytes.Bytes> = []
     let records = Records {}
@@ -39,6 +65,7 @@ priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u6
     let model = st.model()?
     loop {
         let best = END_DOC
+        let second = END_DOC
         let which = 0u64
         for i in 0..next.len() {
             let s = st.segment(start + i)
@@ -48,33 +75,41 @@ priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u6
             }
             if next[i] < s.docs {
                 let doc = s.global(next[i]).to_u64()
-                if doc < best { best = doc; which = i }
+                if doc < best { second = best; best = doc; which = i }
+                else if doc < second { second = doc }
             }
         }
         if best == END_DOC { break }
-        if rows.len() % 1024 == 0 { store.check(stops)? }
-        let local = next[which]
+        // Take the whole run before the next competing document number.
         let s = st.segment(start + which)
-        numbers[which].push_u32_le(rows.len().to_u32())
-        rows.push(Row { number: best.to_u32(), key: s.key(local), json: "" })
-        parts.words.row(s.counts(local))
-        if !s.trained && st.prepared is .Some(_) {
-            records.add(model, s.record(local, model)?)?
-        } else {
-            let (_, bytes) = s.stored(local, model)?
-            records.data.push_bytes(bytes)
-            records.lengths.push(bytes.len().to_u32())
+        while next[which] < s.docs {
+            let local = next[which]
+            if local % 1024 == 0 && pending() { return false }
+            let number = s.global(local)
+            if number.to_u64() >= second { break }
+            next[which] += 1
+            if !s.alive(local) { numbers[which].push_u32_le(std.u32.MAX); continue }
+            numbers[which].push_u32_le(rows.len().to_u32())
+            rows.push(Row { number, key: s.key(local), json: "" })
+            parts.words.row(s.counts(local))
+            if !s.trained && st.prepared is .Some(_) {
+                records.add(model, s.record(local, model)?)?
+            } else {
+                let (_, bytes) = s.stored(local, model)?
+                records.data.push_bytes(bytes)
+                records.lengths.push(bytes.len().to_u32())
+            }
         }
-        next[which] += 1
     }
     parts.records.push(move records)
     let docs = rows.len().to_u32()
     parts.columns = st.combine_columns(start, numbers, docs)
-    store.check(stops)?
+    if pending() { return false }
     st.combine_words(start, numbers, mut parts.words)
-    store.check(stops)?
+    if pending() { return false }
     let bytes = std.bytes.Bytes.new()
     let piece = Piece.encode(st.info.next, rows, st, mut parts, mut bytes)?
+    if pending() { return false }
     st.install(store.dir, move piece, bytes)?
     let i = end
     while i > start {
@@ -82,6 +117,7 @@ priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u6
         let _ = try st.info.pieces.remove(i)
         if (try st.files.remove(i)) is .Ok(file) { unmap(move file) }
     }
+    true
 }
 
 priv fn Generation.combine_columns(st: Generation, start: u64, numbers: [std.bytes.Bytes], docs: u32)
