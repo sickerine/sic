@@ -28,7 +28,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
-  Both insert on a miss. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
+  Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
+  or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
   `b.delete(key: str)` and `b.clear()` remove one or all. With `create` false, missing keys are counted but skipped.
 - `change.outcomes` has one result per operation. Each file counts distinct keys. A rejected
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
@@ -79,6 +80,8 @@ s.positions(word: str, doc: u32) -> Vec<Position>
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
+p.visit(s: Snapshot, w: Window, emit: (u32, u16, u16) -> ())
+p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 ```
 
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
@@ -93,7 +96,9 @@ stays on the current one if already there or beyond. `positions` replaces the ou
 occurrences, ordered by field then position, once each. `window` reads all remaining matches in
 the window, parking at the next match. `hits.docs: Vec<u32>` is in ascending order and
 `hits.positions(i: u64) -> [Position]` is for `hits.docs[i]`. Use `seek` to skip without decoding
-positions, `window` to get a whole union with positions at once.
+positions, `window` to get a whole union with positions at once. For a stream of
+(document, field, position) use `visit`. For distinct input words, `tagged` streams
+(document, input word index, field, position) in document order. Both advance as for `window`.
 
 ## Columns
 
@@ -111,3 +116,19 @@ bound is the first row at or after a global number, including deleted rows, or `
 `segment.live` returns 1,024 words of bits **local** to this segment starting at `w.start`, low
 bit first. The other window methods use global numbers. A document is live in at most one segment.
 The [column reader](../filter/README.md) takes a field's bytes directly.
+
+## Embeddings
+
+Give `settings.embedders` as a JSON object of effective settings keyed by embedder name,
+with dimensions resolved and secrets omitted. For stored vectors alone use `store.write`.
+To generate vectors from merged documents call
+`store.write_with(batch, memory) { rows => try complete(rows) }?`. The function takes a
+slice of `Pending { key, old, new }` and returns a `Result<Vec<Option<str>>, Error>`.
+Each answer is the complete JSON object for `_vectors`, or none to omit that field.
+Errors leave the whole batch unpublished.
+
+The old document includes stored vectors. The merged document includes any vectors
+the user supplied. On an embedder settings change the existing documents are passed
+through with identical old and new versions. Each `segment.attachment(name)` borrows
+a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
+are global. Apply the same live-row checks as for column data.
