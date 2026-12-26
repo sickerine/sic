@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Measures a server that speaks Meilisearch's API: load time, memory, disk and search times.
+
+    bench.py SERVER SET DATA [--keep DIR] [--files N] [--searches N] [--out FILE]
+
+SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the folder with its files.
+The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
+"""
+import argparse, glob, http.client, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
+
+SETS = {
+    "movies": {
+        "files": "movies.json", "text": "title",
+        "settings": {"searchableAttributes": ["title", "overview"], "filterableAttributes": ["genres", "release_date"],
+                     "sortableAttributes": ["release_date"]},
+        "filters": ["genres IN [action, comedy, adventure] AND release_date > 233366400", "genres = Family OR release_date >= 1054252800"],
+        "sort": "release_date:desc", "facets": ["genres"],
+    },
+    "hackernews": {
+        "files": "hackernews/*.ndjson", "text": "title",
+        "settings": {"displayedAttributes": ["title", "by", "score", "time"], "searchableAttributes": ["title"],
+                     "filterableAttributes": ["by"], "sortableAttributes": ["score", "time"]},
+        "filters": ["by = pg", "by IN [pg, dang, patio11, tptacek]"],
+        "sort": "score:desc", "facets": ["by"],
+    },
+    "openalex": {
+        "files": "openalex/*.ndjson", "text": "title",
+        "settings": {"searchableAttributes": ["title", "abstract", "authorships.author.display_name"],
+                     "filterableAttributes": ["publication_year", "type", "language", "open_access.is_oa", "cited_by_count",
+                                              "primary_topic.field.display_name", "doi"],
+                     "sortableAttributes": ["publication_year", "cited_by_count"]},
+        "filters": ["publication_year >= 2015 AND type = article", "open_access.is_oa = true AND language = en AND cited_by_count > 10"],
+        "sort": "cited_by_count:desc", "facets": ["type", "publication_year", "language"],
+    },
+}
+
+
+class Client:
+    def __init__(self, port):
+        self.port, self.connection = port, None
+
+    def ask(self, method, path, body=None, kind="application/json"):
+        for attempt in (0, 1):
+            try:
+                if not self.connection:
+                    self.connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3600)
+                size = {"Content-Length": str(os.fstat(body.fileno()).st_size)} if hasattr(body, "fileno") else {}
+                self.connection.request(method, path, body, {"Content-Type": kind, **size} if body is not None else {})
+                answer = self.connection.getresponse()
+                data = answer.read()
+                break
+            except (ConnectionError, http.client.HTTPException):
+                self.connection = None
+                if attempt or hasattr(body, "fileno"):
+                    raise
+        if answer.status >= 400:
+            raise SystemExit(f"{method} {path}: {answer.status} {data[:500]!r}")
+        return json.loads(data)
+
+    def wait(self, task):
+        while (state := self.ask("GET", f"/tasks/{task}"))["status"] in ("enqueued", "processing"):
+            time.sleep(0.01)
+        if state["status"] != "succeeded":
+            raise SystemExit(f"task failed: {state['error']}")
+
+
+def start(server, folder):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    began = time.perf_counter()
+    process = subprocess.Popen([server, "--db-path", folder + "/data", "--http-addr", f"127.0.0.1:{port}", "--no-analytics",
+                                "--http-payload-size-limit", "100GiB"], cwd=folder, stdout=subprocess.DEVNULL,
+                               stderr=open(folder + "/log", "w"))
+    client = Client(port)
+    while True:
+        try:
+            client.ask("GET", "/health")
+            return process, client, time.perf_counter() - began
+        except OSError:
+            if process.poll() is not None:
+                raise SystemExit(open(folder + "/log").read())
+            time.sleep(0.002)
+
+
+def stop(process):
+    """Ends the server and returns the processor time it used and the most memory it held."""
+    process.terminate()
+    _, _, used = os.wait4(process.pid, 0)
+    return used.ru_utime + used.ru_stime, used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+
+
+def disk(folder):
+    return sum(os.stat(os.path.join(d, f)).st_blocks * 512 for d, _, fs in os.walk(folder + "/data") for f in fs)
+
+
+def titles(files, field):
+    """A few thousand values of a field, from all files."""
+    found = []
+    for file in files:
+        size = os.path.getsize(file)
+        with open(file, "rb") as f:
+            for i in range(max(1, 4000 // len(files))):
+                f.seek(size * i // max(1, 4000 // len(files)))
+                f.readline()
+                try:
+                    title = json.loads(f.readline().strip().rstrip(b","))[field]
+                except (ValueError, KeyError):
+                    continue
+                if title:
+                    found.append(title)
+    return found
+
+
+def questions(plan, files, count):
+    """Kinds of searches, each with as many questions as asked for."""
+    chance = random.Random(1)
+    texts = [re.findall(r"\w+", t) for t in titles(files, plan["text"])]
+    texts = [t for t in texts if len(t) > 2]
+
+    def words(n):
+        text = chance.choice(texts)
+        at = chance.randrange(max(1, len(text) - n + 1))
+        return text[at:at + n]
+
+    def misspelled():
+        out = words(3)
+        i = max(range(len(out)), key=lambda i: len(out[i]))
+        w, at = out[i], chance.randrange(1, max(2, len(out[i]) - 1))
+        out[i] = w[:at] + chance.choice("abcdefghijklmnopqrstuvwxyz") + w[at + 1:]
+        return " ".join(out)
+
+    def typed():
+        out = words(chance.randint(1, 3))
+        out[-1] = out[-1][:chance.randint(1, max(1, len(out[-1]) - 1))]
+        return " ".join(out)
+
+    kinds = {
+        "empty": lambda: {"q": ""},
+        "word": lambda: {"q": words(1)[0]},
+        "typing": lambda: {"q": typed()},
+        "words": lambda: {"q": " ".join(words(chance.randint(2, 4)))},
+        "misspelled": lambda: {"q": misspelled()},
+        "title": lambda: {"q": " ".join(chance.choice(texts)[:10])},
+        "phrase": lambda: {"q": '"' + " ".join(words(2)) + '"'},
+        "filter": lambda: {"q": typed(), "filter": chance.choice(plan["filters"])},
+        "sort": lambda: {"q": typed(), "sort": [plan["sort"]]},
+        "facets": lambda: {"q": typed(), "facets": plan["facets"]},
+        "browse": lambda: {"q": "", "filter": chance.choice(plan["filters"]), "sort": [plan["sort"]], "facets": plan["facets"]},
+    }
+    return {name: [make() for _ in range(count)] for name, make in kinds.items()}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("server"), p.add_argument("set", choices=SETS), p.add_argument("data")
+    p.add_argument("--keep"), p.add_argument("--searches", type=int, default=200), p.add_argument("--out")
+    p.add_argument("--files", type=int, help="load only the first of the files")
+    a = p.parse_args()
+    plan = SETS[a.set]
+    files = sorted(glob.glob(os.path.join(a.data, plan["files"])), key=lambda f: int(re.sub(r"\D", "", os.path.basename(f)) or 0))[:a.files]
+    if not files:
+        raise SystemExit(f"no {plan['files']} in {a.data}")
+    folder = os.path.abspath(a.keep) if a.keep else tempfile.mkdtemp()
+    result = {"set": a.set, "input_bytes": sum(map(os.path.getsize, files))}
+    if not os.path.exists(folder + "/data"):
+        os.makedirs(folder, exist_ok=True)
+        process, client, _ = start(os.path.abspath(a.server), folder)
+        client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
+        client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(plan["settings"]))["taskUid"])
+        began = time.perf_counter()
+        for file in files:
+            with open(file, "rb") as body:
+                last = client.ask("POST", "/indexes/docs/documents", body, "application/json" if file.endswith(".json") else "application/x-ndjson")
+        result["received_seconds"] = round(time.perf_counter() - began, 3)
+        client.wait(last["taskUid"])
+        result["load_seconds"] = round(time.perf_counter() - began, 3)
+        result["load_cpu_seconds"], result["load_memory_bytes"] = stop(process)
+    process, client, result["start_seconds"] = start(os.path.abspath(a.server), folder)
+    result["documents"] = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
+    result["disk_bytes"] = disk(folder)
+    result["searches"] = {}
+    for kind, bodies in questions(plan, files, a.searches).items():
+        took = []
+        for body in bodies:
+            body = json.dumps(body)
+            began = time.perf_counter()
+            client.ask("POST", "/indexes/docs/search", body)
+            took.append((time.perf_counter() - began) * 1000)
+        first, took = took[0], sorted(took)
+        result["searches"][kind] = {"first": round(first, 3), "p50": round(took[len(took) // 2], 3),
+                                    "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3)}
+    result["search_cpu_seconds"], result["search_memory_bytes"] = stop(process)
+    if not a.keep:
+        shutil.rmtree(folder)
+    for name, value in result.items():
+        if name != "searches":
+            print(f"{name:20} {value / 1e6:.1f} MB" if name.endswith("bytes") else f"{name:20} {value}")
+    print(f"{'milliseconds':20} {'first':>9} {'p50':>9} {'p95':>9} {'max':>9}")
+    for kind, t in result["searches"].items():
+        print(f"{kind:20} {t['first']:9.2f} {t['p50']:9.2f} {t['p95']:9.2f} {t['max']:9.2f}")
+    if a.out:
+        json.dump(result, open(a.out, "w"), indent=1)
+
+
+main()
