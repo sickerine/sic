@@ -1,23 +1,23 @@
 #!/bin/bash
-# Runs all steps of run.py for `ENGINE SET FILES`, each argument one such line, and cleans up after each.
-# On a shared machine TURN is a command that waits for its turn; the steps give it back after three minutes.
+# Works through the lines `ENGINE SET FILES` of WORK/plan, all steps of run.py for each, and cleans up after each line.
+# What's done is noted in WORK/done, so it can stop after five minutes, with exit code 75, and go on when it's called again.
 here=$(cd "$(dirname "$0")" && pwd); work=${WORK:-$HOME/.cache/sic/work/engines}; python=${PYTHON:-python3}
-if [ "$1" = --steps ]; then
-  shift; began=$SECONDS
-  for step in load warm cold; do
-    grep -q "^$step $*\$" "$work/done" 2>/dev/null && continue
-    [ $((SECONDS - began)) -gt 180 ] && exit 75
-    "$python" "$here/run.py" "$1" "$2" $step --files "$3" --work "$work" || exit
-    echo "$step $*" >> "$work/done"
+exec 2>&1
+while read -r engine set files <&3; do
+  for step in load warm cold clean; do
+    line="$engine $set $files $step"
+    grep -qxF "$line" "$work/done" 2>/dev/null && continue
+    # A line that failed is left for a person to look at.
+    grep -qxF "failed $engine $set $files" "$work/done" 2>/dev/null && break
+    [ $SECONDS -gt 200 ] && exit 75
+    # Loads that can't be interrupted need most of the time.
+    case "$engine $files $step" in tantivy\ 7\ load | quickwit\ 7\ load) [ $SECONDS -gt 60 ] && exit 75 ;; esac
+    echo "== $line at $SECONDS s"
+    "$python" "$here/run.py" "$engine" "$set" $step --files "$files" --work "$work" --limit $((280 - SECONDS))
+    code=$?
+    [ $code = 75 ] && exit 75
+    [ $code = 0 ] || { echo "FAILED $line"; line="failed $engine $set $files"; }
+    echo "$line" >> "$work/done"
+    [ $code = 0 ] || break
   done
-  exit
-fi
-for line in "$@"; do
-  echo "== $line"
-  while :; do
-    $TURN "$0" --steps $line; code=$?
-    [ $code = 75 ] || break
-  done
-  [ $code = 0 ] || echo "failed: $line"
-  set -- $line; "$python" "$here/run.py" "$1" "$2" clean --files "$3" --work "$work"
-done
+done 3< "$work/plan"
