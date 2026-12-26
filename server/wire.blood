@@ -1,0 +1,223 @@
+namespace sic.server
+
+// HTTP/1.1 as bytes, without sockets.
+
+/// The most bytes the first lines of a request may have, which is what Meilisearch allows.
+pub const MAX_HEAD: u64 = 131_072
+
+/// A piece of the request, from one byte to before another.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Head, Post, Put, Patch, Delete, Options, Connect, Trace }
+
+/// What the lines before the body say.
+@derive(Copy, Eq, Show)
+pub struct Head {
+    pub method: Method
+    pub path: Span
+    /// What follows the question mark.
+    pub query: Span
+    /// Bytes up to the body.
+    pub size: u64
+    /// Bytes of the body, unless it comes in chunks.
+    pub length: u64 = 0
+    pub chunked: bool = false
+    /// Whether the body has to be unpacked.
+    pub packed: bool = false
+    /// Whether the connection ends with the answer.
+    pub close: bool = false
+    pub http10: bool = false
+    /// Whether the client waits for our word before it sends the body.
+    pub waits: bool = false
+}
+
+pub enum Parsed {
+    /// The end isn't there yet.
+    More
+    Bad
+    Whole { head: Head }
+}
+
+/// Reads the head of the request that starts the bytes.
+pub fn parse_head(b: [u8]) -> Parsed {
+    let at: u64 = 0
+    while at < b.len() && (b[at] == '\r' || b[at] == '\n') { at += 1 }
+    let eol = std.bytes.find_byte(b, at, b.len(), '\n')
+    if eol == b.len() { return if b.len() > MAX_HEAD { .Bad } else { .More } }
+    let space = std.bytes.find_byte(b, at, eol, ' ')
+    if space == eol { return .Bad }
+    let .Some(method) = method_of(b[at..space]) else { return .Bad }
+    let end = std.bytes.find_byte(b, space + 1, eol, ' ')
+    if end == eol || end == space + 1 { return .Bad }
+    let version = b[end + 1..eol].trim_ascii_end()
+    let http10 = version.eq("HTTP/1.0")
+    if !http10 && !version.eq("HTTP/1.1") { return .Bad }
+    let target = target_of(b, Span { from: space + 1, to: end })
+    let mark = std.bytes.find_byte(b, target.from, target.to, '?')
+    let h = Head {
+        method
+        path: Span { from: target.from, to: mark }
+        query: Span { from: if mark < target.to { mark + 1 } else { mark }, to: target.to }
+        size: 0
+        http10
+        close: http10
+    }
+    let host = http10
+    let sized = false
+    at = eol + 1
+    loop {
+        let next = std.bytes.find_byte(b, at, b.len(), '\n')
+        if next == b.len() { return if b.len() > MAX_HEAD { .Bad } else { .More } }
+        let line = b[at..next].trim_ascii_end()
+        if line.len() == 0 {
+            if next > MAX_HEAD || !host || (sized && h.chunked) { return .Bad }
+            h.size = next + 1
+            return .Whole { head: h }
+        }
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() || colon == 0 || std.bytes.is_space(line[colon - 1]) { return .Bad }
+        let value = line[colon + 1..line.len()].trim_ascii()
+        match colon {
+            4 => if same(line[0..4], "host") { host = true }
+            6 => if same(line[0..6], "expect") { h.waits = same(value, "100-continue") }
+            10 => if same(line[0..10], "connection") {
+                if has_token(value, "close") { h.close = true }
+                if has_token(value, "keep-alive") { h.close = false }
+            }
+            14 => if same(line[0..14], "content-length") {
+                let .Some(n) = whole_number(value) else { return .Bad }
+                if sized && n != h.length { return .Bad }
+                h.length = n
+                sized = true
+            }
+            16 => if same(line[0..16], "content-encoding") { h.packed = !same(value, "identity") }
+            17 => if same(line[0..17], "transfer-encoding") {
+                if !same(value, "chunked") { return .Bad }
+                h.chunked = true
+            }
+            _ => {}
+        }
+        at = next + 1
+    }
+}
+
+/// The value of a header, if the request has it.
+pub fn header(head: [u8], name: str) -> Option<[u8]> from { head } {
+    let at = std.bytes.find_byte(head, 0, head.len(), '\n') + 1
+    while at < head.len() {
+        let next = std.bytes.find_byte(head, at, head.len(), '\n')
+        let colon = at + name.len()
+        if colon < next && head[colon] == ':' && same(head[at..colon], name) { return .Some(head[colon + 1..next].trim_ascii()) }
+        at = next + 1
+    }
+    .None
+}
+
+/// Whether two texts agree, letters big or small.
+pub fn same(a: [u8], lower: str) -> bool { std.bytes.eq_ignore_ascii_case(a, 0, a.len(), lower) }
+
+/// Whether a list with commas has a word.
+pub fn has_token(list: [u8], token: str) -> bool {
+    let at: u64 = 0
+    while at <= list.len() {
+        let comma = std.bytes.find_byte(list, at, list.len(), ',')
+        if same(list[at..comma].trim_ascii(), token) { return true }
+        at = comma + 1
+    }
+    false
+}
+
+/// A number written in digits only.
+pub fn whole_number(b: [u8]) -> Option<u64> {
+    if b.len() == 0 || b[0] < '0' || b[0] > '9' { return .None }
+    let at: u64 = 0
+    let n: Option<u64> = try { .Some(std.bytes.parse_u64(b, 10, mut at)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    if at == b.len() { n } else { .None }
+}
+
+/// Without the scheme and host that a request through a proxy has.
+priv fn target_of(b: [u8], s: Span) -> Span {
+    if b[s.from] == '/' { return s }
+    for scheme in ["http://", "https://"] {
+        if s.to - s.from > scheme.len() && same(b[s.from..s.from + scheme.len()], scheme) {
+            return Span { from: std.bytes.find_byte(b, s.from + scheme.len(), s.to, '/'), to: s.to }
+        }
+    }
+    s
+}
+
+priv fn method_of(b: [u8]) -> Option<Method> {
+    for (name, m) in [
+        ("GET", Method.Get), ("POST", .Post), ("PUT", .Put), ("PATCH", .Patch), ("DELETE", .Delete),
+        ("HEAD", .Head), ("OPTIONS", .Options), ("CONNECT", .Connect), ("TRACE", .Trace),
+    ] {
+        if b.eq(name) { return .Some(m) }
+    }
+    .None
+}
+
+/// Puts together the bytes of a body that comes in chunks, whatever pieces they arrive in.
+@derive(Copy)
+pub struct Chunks {
+    priv left: u64 = 0
+    priv state: ChunkState = .Size
+    priv digits: u8 = 0
+}
+
+@derive(Copy, Eq)
+priv enum ChunkState { Size, Extension, Data, DataEnd, Trailer, TrailerLine, Done, Bad }
+
+/// Whether the last chunk has been read, or something that isn't a chunk.
+pub fn Chunks.done(c: Chunks) -> bool { c.state == .Done }
+pub fn Chunks.bad(c: Chunks) -> bool { c.state == .Bad }
+
+/// Takes what it can from `b`, adds the bytes of the body to `out` and tells how many it has read.
+pub fn Chunks.read(mut c: Chunks, b: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let at: u64 = 0
+    while at < b.len() && c.state != .Done && c.state != .Bad {
+        if c.state == .Data {
+            let n = std.num.min(c.left, b.len() - at)
+            out.push_bytes(b[at..at + n])
+            at += n
+            c.left -= n
+            if c.left == 0 { c.state = .DataEnd }
+            continue
+        }
+        let x = b[at]
+        at += 1
+        match c.state {
+            .Size => if hex_value(x) is .Some(v) {
+                c.digits += 1
+                c.left = (c.left << 4) | v.to_u64()
+                if c.digits > 15 { c.state = .Bad }
+            } else if c.digits == 0 {
+                c.state = .Bad
+            } else if x == '\n' {
+                c.digits = 0
+                c.state = if c.left == 0 { .Trailer } else { .Data }
+            } else if x != '\r' {
+                c.state = .Extension
+            }
+            .Extension => if x == '\n' {
+                c.digits = 0
+                c.state = if c.left == 0 { .Trailer } else { .Data }
+            }
+            .DataEnd => if x == '\n' { c.state = .Size } else if x != '\r' { c.state = .Bad }
+            .Trailer => if x == '\n' { c.state = .Done } else if x != '\r' { c.state = .TrailerLine }
+            .TrailerLine => if x == '\n' { c.state = .Trailer }
+            _ => {}
+        }
+    }
+    at
+}
+
+/// The value of a hexadecimal digit.
+pub fn hex_value(x: u8) -> Option<u8> {
+    let lower = x | 0x20
+    if x >= '0' && x <= '9' { .Some(x - '0') } else if lower >= 'a' && lower <= 'f' { .Some(lower - 'a' + 10) } else { .None }
+}

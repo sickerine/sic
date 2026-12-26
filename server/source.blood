@@ -1,0 +1,143 @@
+namespace sic.server
+
+// The body of a request while it's still arriving, read by a thread that may wait.
+
+/// How a body was packed.
+@derive(Copy, Eq)
+priv enum Packing { None, Gzip, Deflate, Brotli, Zstd }
+
+pub struct Source {
+    /// What has arrived and hasn't been looked at, from `at` on. The next request may follow.
+    priv rx: std.bytes.Bytes
+    priv at: u64
+    priv left: u64
+    priv chunks: Option<Chunks>
+    priv packing: Packing
+    priv unzip: std.compress.gzip.Decoder
+    /// The most bytes the body may have once unpacked, and how many there were.
+    priv limit: u64
+    priv given: u64 = 0
+    /// Whether the client still waits for our word to send the body.
+    priv waits: bool
+}
+
+/// Starts after the head of the request that `rx` begins with.
+pub fn Source.new(move rx: std.bytes.Bytes, head: Head, limit: u64) -> Source {
+    let packing: Packing = if head.packed { packing_of(header(rx.view_range(0, head.size), "content-encoding") ?? []) } else { .None }
+    Source {
+        rx: move rx
+        at: head.size
+        left: head.length
+        chunks: if head.chunked { .Some(Chunks {}) } else { .None }
+        packing
+        unzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+        limit
+        waits: head.waits
+    }
+}
+
+priv fn packing_of(name: [u8]) -> Packing {
+    if same(name, "gzip") { .Gzip }
+    else if same(name, "deflate") { .Deflate }
+    else if same(name, "br") { .Brotli }
+    else if same(name, "zstd") { .Zstd }
+    else { .None }
+}
+
+/// Whether all of the body has been read.
+pub fn Source.ended(s: Source) -> bool {
+    if s.chunks is .Some(c) { c.done() } else { s.left == 0 }
+}
+
+/// Adds some more of the body to `out`. False at its end.
+pub fn Source.read(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { sic.tasks.Error } {
+    let before = out.len()
+    match s.packing {
+        .None => {
+            while out.len() == before {
+                if !s.receive(fd, mut out)? { return false }
+            }
+        }
+        .Gzip => {
+            let raw = std.bytes.Bytes.new()
+            let plain: Vec<u8> = []
+            while plain.len() == 0 {
+                raw.clear()
+                let more = s.receive(fd, mut raw)?
+                if !more && s.unzip.is_finished() { return false }
+                try {
+                    if more { let _ = s.unzip.push_bounded(raw.view_of(), std.u64.MAX, mut plain)? } else { let _ = s.unzip.finish(mut plain)? }
+                } catch { _ => fail corrupted() }
+                if !more && plain.len() == 0 { return false }
+            }
+            out.push_bytes(plain)
+        }
+        _ => {
+            if s.ended() { return false }
+            let raw = std.bytes.Bytes.new()
+            while s.receive(fd, mut raw)? {}
+            let most = s.limit + 1
+            let plain: Vec<u8> = match s.packing {
+                .Brotli => try { brotli.decompress(raw.view_of(), most)? } catch { brotli.Error.OutputTooLarge => fail too_large(s.limit), _ => fail corrupted() }
+                .Zstd => try { std.compress.zstd.decompress(raw.view_of(), most)? } catch { std.compress.zstd.Error.OutputTooLarge => fail too_large(s.limit), _ => fail corrupted() }
+                _ => try { std.compress.deflate.inflate_zlib(raw.view_of(), std.compress.deflate.Options { max_out: most })? } catch { std.compress.deflate.Error.OutputTooLarge => fail too_large(s.limit), _ => fail corrupted() }
+            }
+            out.push_bytes(plain)
+        }
+    }
+    s.given += out.len() - before
+    if s.given > s.limit { fail too_large(s.limit) }
+    true
+}
+
+/// Adds some more of the body as it was sent.
+priv fn Source.receive(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { sic.tasks.Error } {
+    if s.ended() { return false }
+    if s.at == s.rx.len() {
+        if s.waits {
+            s.waits = false
+            std.sys.Net.send(fd, CONTINUE) ?? ()
+        }
+        s.rx.clear()
+        s.at = 0
+        if (std.sys.Net.recv_upto(fd, mut s.rx, 1 << 18) ?? 0) == 0 {
+            fail sic.tasks.Error.new("bad_request", "The provided payload is incomplete and cannot be parsed")
+        }
+    }
+    let have = s.rx.view_range(s.at, s.rx.len())
+    if s.chunks is .Some(state) {
+        let c = state
+        s.at += c.read(have, mut out)
+        s.chunks = .Some(c)
+        if c.bad() { fail sic.tasks.Error.new("bad_request", "The provided payload is incomplete and cannot be parsed") }
+    } else {
+        let n = std.num.min(have.len(), s.left)
+        out.push_bytes(have[0..n])
+        s.at += n
+        s.left -= n
+    }
+    true
+}
+
+/// Reads past what's left of the body, so that the next request can follow, unless that's too much.
+/// Gives what has arrived after it.
+pub fn Source.finish(move s: Source, fd: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
+    let source = move s
+    let waste = std.bytes.Bytes.new()
+    let skipped: u64 = 0
+    while !source.ended() {
+        if source.waits || skipped > 1 << 24 { return .None }
+        waste.clear()
+        let more = source.receive(fd, mut waste) ?? false
+        if !more { return .None }
+        skipped += waste.len()
+    }
+    source.rx.consume(source.at)
+    .Some(move source.rx)
+}
+
+priv fn corrupted() -> sic.tasks.Error { sic.tasks.Error.new("bad_request", "Can not decode content-encoding.") }
+
+pub fn too_large(limit: u64) -> sic.tasks.Error {
+    sic.tasks.Error.new("payload_too_large", "The provided payload reached the size limit. The maximum accepted payload size is ${size_text(limit)}.")
+}
