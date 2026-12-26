@@ -85,6 +85,12 @@ of retrievable manual vectors and the path for small live sets.
   Retain each segment's table while a reader can see its codes. Replacing a
   table means starting a new generation and rerouting from the source
   embeddings. A different table with the same shape is not interchangeable.
+- For compaction pass runs of the same table and precision to
+  `merge_lists(parts, live, write)?`. The first pass counts bytes for each
+  list. The second streams the surviving codes unchanged to the sink in
+  chunks of about one MiB. The live predicate takes the run number and global
+  document number and must select only the winning version. Newly indexed
+  documents can be searched as a small exact segment before compaction.
 - At 256 dimensions a two-bit direction takes 64 bytes plus a global number
   and reciprocal norm (8 bytes). At 384 the last 128 dimensions use signs,
   giving 80 bytes plus 8. Each list adds one 8-byte offset. Each group and
