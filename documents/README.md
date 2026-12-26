@@ -51,3 +51,22 @@ that order and the input order of nested keys.
 Inputs are limited to 32 MiB per object and the nesting limit of Blood's JSON
 parser. Unpaired surrogate escapes are errors.
 Checksums detect accidental damage. They do not authenticate files.
+
+## Training in chunks
+
+Use `sample_size(expected_rows, mean_bytes, budget)` to estimate how many rows
+to collect. The budget in bytes covers the trainer. Allow space separately
+for reading the current chunk. The estimate depends on the distribution of
+values and keys. Zero means the allowance is too small for training.
+
+Start `let trainer = sic.documents.Trainer.new(n, expected_rows)` with the
+actual sample count. Feed the sample in order with `trainer.add(rows)?` for
+each chunk of JSON strings. Read the same rows in the same order again with
+`trainer.replay(rows)?`. The chunk boundaries may differ. Finish with
+`let bytes = sic.documents.Trainer.finish(move trainer)?`. Each pass must
+have exactly n rows. The caller is responsible for replaying the same data.
+Discard the trainer on error.
+
+When the sample already fits in memory, `learn_for` handles both passes. It
+checks all input rows and trains on a prefix. Its target is 5% of the expected
+collection, clamped to 20,000–200,000 rows or the available sample if smaller.
