@@ -27,6 +27,10 @@ store. A snapshot and its segment views must stay together with any cursors made
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
+- Call `store.merge(memory) { => pending() }?` between writes. Each call publishes one
+  group of neighbouring segments and returns true, or returns false if there is no
+  suitable group or new work arrived. The callback must be quick and must not write
+  to the store. Merges keep the same document numbers and leave old snapshots valid.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
   or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.

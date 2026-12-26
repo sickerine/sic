@@ -1,6 +1,7 @@
 # Vector comparisons
 
 For clustered search on title and word embeddings, see [real vector measurements](scale.md).
+For combined keyword and vector quality, see [judged retrieval](judged.md).
 
 Build the fixture from the workspace root. Give the scripts absolute paths for
 the two release binaries and a private temporary directory. The measurement
@@ -23,8 +24,9 @@ within 1e-7. Cases include the similar-document and semantic-only test vectors,
 zero and opposite vectors, multi-vector documents, explicit nulls and binary
 quantization. For hybrid queries the harness supplies the keyword ranking
 returned by Meilisearch, then compares the merged order, original scores and
-semanticHitCount at ratios 0.2, 0.5 and 0.8. This exercises the package through its fixture. The server and
-task queue still need to bind the package to the live snapshot.
+semanticHitCount at ratios 0.2, 0.5 and 0.8. This exercises the package through its fixture. The live server also
+handles sort rules and distinct values. These comparisons do not cover
+that additional logic.
 
 `provenance.py` points the real server at a local REST stub. After each of
 13 writes and settings changes it compares all five provenance and failure
