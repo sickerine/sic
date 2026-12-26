@@ -37,8 +37,51 @@ pub fn Engine.work(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Random,
                 true
             },
         }
-        if !again { let _ = bell.with { f => f.wait_timeout(3_600_000_000_000) } }
+        if !again {
+            bell.with { f =>
+                if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
+                e.rest(f)
+                let _ = f.wait_timeout(3_600_000_000_000)
+            }
+        }
         Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+    }
+}
+
+// The queue is empty and the last batch is durable. An enqueue or shutdown
+// rings the same bell that wakes the worker from its wait.
+fn Engine.rest(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.tasks.Tasks, std.Log } {
+    let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    for dir in open {
+        if bell.is_set() { return }
+        let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+        if move held is .Some(store) {
+            defer sic.index.Store.close(move store)
+            if (try e.merge(store, dir, bell)) is .Err(x) { std.Log.error("Merging segments: ${x.message}") }
+        }
+    }
+}
+
+priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, bell: std.sync.WaitFlag)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    while !bell.is_set() {
+        let merged = store.merge(e.options.memory) { => bell.is_set() } catch { x => fail Error.new(x.code, x.message) }
+        if !merged { return }
+        let snap = store.snapshot() catch { x => fail Error.new(x.code, x.message) }
+        let bytes = snap.bytes()
+        sic.index.Snapshot.close(move snap)
+        let _ = e.ledger.change { c =>
+            let changes: Vec<Change> = []
+            for item in c.indexes.values() {
+                if item.dir == dir {
+                    let entry = item.clone()
+                    entry.bytes = bytes
+                    changes.push(.Index { entry })
+                    break
+                }
+            }
+            (move changes, "")
+        }?
     }
 }
 
@@ -351,6 +394,7 @@ fn describe(mut entry: Entry, store: sic.index.Store) needs { std.sys.Fs } fails
     entry.fields = []
     entry.counts = []
     for (name, count) in s.distribution() {
+        if name == "_vectors" { continue }
         entry.fields.push(name.clone())
         entry.counts.push(count)
     }
@@ -409,7 +453,7 @@ priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.
         let .Do { work } = g.jobs[i] else { continue }
         match work {
             .Configure { settings: change, .. } => {
-                settings = changed_settings(settings, change) catch { x => fail Error.new(x.code, "Index `${g.index}`: ${x.message}") }
+                settings = changed_settings(settings, change, e.features()) catch { x => fail Error.new(x.code, "Index `${g.index}`: ${x.message}") }
                 r.done(g.uids[i], g.jobs[i].details())
             },
             // The first one finds all documents, the others none.
@@ -423,14 +467,12 @@ priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.
     if g.step != .Clear {
         let wanted: sic.index.Settings = index_settings(settings)?
         if wanted != index_settings(before)? { b.settings = .Some(wanted) }
-        r.effects.changes.push(.Settings { uid: g.index.clone(), settings: settings.clone() })
     }
     if g.step == .Configure && b.settings is .None {
         entry.updated = now()
         r.effects.changes.push(.Index { entry })
-        return
-    }
-    let _ = e.commit(store, b, entry, mut r)?
+    } else { let _ = e.commit(store, b, entry, mut r)? }
+    if g.step != .Clear { r.effects.changes.push(.Settings { uid: g.index.clone(), settings: settings.clone() }) }
 }
 
 /// Adds, updates and deletes documents in the order of the tasks.
