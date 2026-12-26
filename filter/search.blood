@@ -1,0 +1,212 @@
+namespace sic.filter
+
+/// How far off a value may be from what's asked for, from the setting `typoTolerance`.
+@derive(Eq, Show)
+pub struct Typing {
+    pub on: bool = true
+    /// From how many bytes on one and two typos are allowed.
+    pub one: u64 = 5
+    pub two: u64 = 9
+    /// Without typos: these words and fields, as the settings have them.
+    pub words: Vec<str> = []
+    pub fields: Vec<str> = []
+}
+
+/// Checks that a field's values may be searched for. `shown` has the fields that may be shown, if not all.
+pub fn Rules.check_facet_search(r: Rules, field: str, shown: Option<Vec<str>>) fails { sic.index.Error } {
+    let i = r.of(field)
+    if i is .Some(i) && r.rules[i].search { return }
+    let (names, hidden) = visible(r.names(true), shown)
+    let more = if i is .Some(i) {
+        "Note: this attribute matches rule #$i in filterableAttributes, but this rule does not enable facetSearch.\nHint: enable facetSearch in rule #$i by adding `\"facetSearch\": true` to the rule.\nHint: prepend another rule matching $field with facetSearch: true before rule #$i"
+    } else if names.is_empty() { "This index does not have configured facet-searchable attributes. To make it facet-searchable add it to the `filterableAttributes` index settings." }
+    else { "Available facet-searchable attributes patterns are: `${std.text.join(names, ", ")}$hidden`. To make it facet-searchable add it to the `filterableAttributes` index settings." }
+    fail sic.index.Error { code: "invalid_facet_search_facet_name", message: "Attribute `$field` is not facet-searchable. $more" }
+}
+
+/// The texts of `field` that start with something close to `query`, or all, and in how many of the documents found they are.
+/// Check first with [[Rules.check_facet_search]]. `locales` are those of the request. The documents are asked for from several threads.
+pub fn find_values<C: Documents + std.Shareable>(s: sic.index.Snapshot, field: str, query: Option<str>, locales: Option<Vec<str>>, typing: Typing, faceting: Faceting, found: C) -> Vec<(str, u64)> needs { std.tasks.Tasks } {
+    let .Some(f) = s.field(field) else { return [] }
+    let order = faceting.order(field)
+    let wanted = [Wanted { field: f, name: field.clone(), order, tree: false }]
+    let (counts, _) = counted(s, wanted, found)
+    let columns = columns_of(s, f)
+    let v = gather(columns, counts[0], false, if order == .Alpha && query.is_none() { faceting.most } else { std.u64.MAX })
+    if query is .Some(q) {
+        let (own, asked) = languages(s, field, locales)
+        let key = std.bytes.Bytes.new()
+        sic.text.facet_search_key(q, asked, mut key)
+        let fits = Close.new(s, std.text.from_utf8_lossy(key), field, typing)
+        v.list = close_ones(columns, v, own, fits)
+        if order == .Alpha { v.list.truncate(faceting.most) }
+    }
+    if order != .Alpha { v.list = frequent(move v.list, faceting.most) }
+    let named = names(s, columns, false, all_spellings(columns, v), Finder.all(s))
+    if order == .Alpha { named } else { most_frequent(named, faceting.most) }
+}
+
+/// Those that no `most` others are more frequent than.
+fn frequent(move list: Vec<Found>, most: u64) -> Vec<Found> {
+    if most == 0 { return [] }
+    if list.len() <= most { return list }
+    let counts: Vec<u64> = [f.count for f in list]
+    counts.sort_u64()
+    let least = counts[counts.len() - most]
+    [f for f in list if f.count >= least]
+}
+
+/// The same values with all their places, also those that none of the documents found has: a value is spelled like in
+/// the first document of all that has it.
+fn all_spellings(columns: [Open], v: Values) -> Values {
+    let out = Values { list: [], at: [] }
+    for f in v.list {
+        let (c, p) = v.at[f.from.to_u64()]
+        let walk = columns[c.to_u64()].column.walk(p)
+        let from = out.at.len().to_u32()
+        for i in 0..columns.len() {
+            let column = columns[i].column
+            let first = if i == c.to_u64() { column.first(p) } else { column.past_key(walk.key, false) }
+            let last = if i == c.to_u64() { column.last(p) } else { column.past_key(walk.key, true) }
+            for q in first..last { out.at.push((i.to_u32(), q)) }
+        }
+        out.list.push(Found { from, to: out.at.len().to_u32(), ..f })
+    }
+    out
+}
+
+/// The languages of a field, and those that a request may take for it.
+fn languages(s: sic.index.Snapshot, field: str, locales: Option<Vec<str>>) -> (sic.text.Languages, sic.text.Languages) {
+    for rule in s.settings().localized {
+        let fits = false
+        for p in rule.patterns { fits = fits || sic.index.matches_pattern(field, p) }
+        if !fits { continue }
+        let own = sic.text.Languages.of(rule.locales) ?? sic.text.Languages.none()
+        let .Some(asked) = locales else { return (own, own) }
+        let both: Vec<str> = []
+        for l in rule.locales { for a in asked { if sic.text.Languages.of([l.clone()]) == sic.text.Languages.of([a.clone()]) { both.push(l.clone()); break } } }
+        return (own, sic.text.Languages.of(both) ?? sic.text.Languages.none())
+    }
+    (sic.text.Languages.none(), sic.text.Languages.none())
+}
+
+/// What a value must be like.
+struct Close {
+    query: str
+    letters: Vec<std.text.Char>
+    typos: u64
+    /// Only the query itself will do.
+    whole: bool
+}
+
+fn Close.new(s: sic.index.Snapshot, query: str, field: str, typing: Typing) -> Close {
+    let allowed = typing.on
+    for f in typing.fields { allowed = allowed && f != field }
+    let typos = if !allowed || query.len() < typing.one { 0u64 } else if query.len() < typing.two { 1 } else { 2 }
+    let letters: Vec<std.text.Char> = []
+    for c in query.chars() { letters.push(c) }
+    let whole = false
+    if allowed && !typing.words.is_empty() {
+        let splitter = sic.text.Splitter.new(sic.text.Settings { stop_words: s.settings().stop_words.clone() })
+        for w in typing.words {
+            let form = ""
+            for t in splitter.tokens(w, sic.text.Languages.none()) { form.push(t.word) }
+            whole = whole || form == query
+        }
+    }
+    Close { query: query.clone(), letters, typos, whole }
+}
+
+fn Close.fits(x: Close, value: view str) -> bool {
+    if x.whole { return value == x.query }
+    if x.typos == 0 || value.starts_with(x.query) { return value.starts_with(x.query) }
+    // The row of the usual table for each start of the value, which can stop once all of it is too much. Like for
+    // Meilisearch, a start will do if no start of the query is closer to it, and otherwise only the whole value.
+    let n = x.letters.len()
+    let (before, row): (Vec<u64>, Vec<u64>) = ([], [j for j in 0..=n])
+    let last: std.text.Char = 0
+    let i = 0u64
+    for c in value.chars() {
+        i += 1
+        let next: Vec<u64> = [i]
+        let least = i
+        for j in 1..=n {
+            let k = std.num.min(std.num.min(row[j], next[j - 1]) + 1, row[j - 1] + (if x.letters[j - 1] == c { 0 } else { 1 }))
+            if i > 1 && j > 1 && c == x.letters[j - 2] && last == x.letters[j - 1] { k = std.num.min(k, before[j - 2] + 1) }
+            next.push(k)
+            least = std.num.min(least, k)
+        }
+        if least > x.typos { return false }
+        if next[n] == least { return true }
+        before = move row
+        row = move next
+        last = c
+    }
+    row[n] <= x.typos
+}
+
+/// Those of the values that fit, by the form they're searched in.
+fn close_ones(columns: [Open], v: Values, own: sic.text.Languages, fits: Close) -> Vec<Found> needs { std.tasks.Tasks } {
+    let n = std.num.min(std.tasks.Tasks.width(), v.list.len() / 1000 + 1)
+    let threads: Vec<u64> = [i for i in 0..n]
+    let done = std.tasks.par_map(threads) { i => some_close(columns, v, own, fits, v.list.len() * i / n, v.list.len() * (i + 1) / n) }
+    let all: Vec<(str, u64)> = []
+    for d in done { for x in d { all.push(x.clone()) } }
+    all.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    [v.list[x.1] for x in all]
+}
+
+fn some_close(columns: [Open], v: Values, own: sic.text.Languages, fits: Close, from: u64, to: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let walks: Vec<sic.index.Walk> = [sic.index.Walk.none() for _ in columns]
+    let started: Vec<bool> = [false for _ in columns]
+    let form = std.bytes.Bytes.new()
+    for i in from..to {
+        let (c, p) = v.at[v.list[i].from.to_u64()]
+        let c = c.to_u64()
+        if !started[c] || p < walks[c].place || p - walks[c].place > 24 { walks[c] = columns[c].column.walk(p); started[c] = true }
+        while walks[c].place < p { let _ = columns[c].column.next(mut walks[c]) }
+        form.clear()
+        sic.text.facet_search_key(std.text.from_utf8_lossy(walks[c].key), own, mut form)
+        let text = std.text.from_utf8_lossy(form)
+        if text.len() > sic.index.KEY { text = cut(text) }
+        if fits.fits(text) { out.push((move text, i)) }
+    }
+    out
+}
+
+/// The characters that start within the length a key may have.
+fn cut(text: str) -> str {
+    let end = sic.index.KEY
+    while end < text.len() && text.byte(end) & 0xc0 == 0x80 { end += 1 }
+    text[0..end].clone()
+}
+
+/// The `most` most frequent, those with the same count from the last to the first.
+///
+/// Like Meilisearch, a value takes the place of the worst so far if it's no less frequent, even if it comes before it.
+fn most_frequent(all: Vec<(str, u64)>, most: u64) -> Vec<(str, u64)> {
+    let heap: Vec<u64> = []
+    for i in 0..all.len() {
+        if heap.len() < most {
+            heap.push(i)
+            let k = heap.len() - 1
+            while k > 0 && worse(all, heap[k], heap[(k - 1) / 2]) { heap.swap(k, (k - 1) / 2); k = (k - 1) / 2 }
+            continue
+        }
+        if most == 0 || all[heap[0]].1 > all[i].1 { continue }
+        heap[0] = i
+        let k = 0u64
+        while true {
+            let least = k
+            for c in 2 * k + 1..2 * k + 3 { if c < heap.len() && worse(all, heap[c], heap[least]) { least = c } }
+            if least == k { break }
+            heap.swap(k, least)
+            k = least
+        }
+    }
+    heap.sort_unstable_by { a, b => if worse(all, b, a) { .Less } else { .Greater } }
+    [all[i].clone() for i in heap]
+}
+
+fn worse(all: [(str, u64)], a: u64, b: u64) -> bool { if all[a].1 != all[b].1 { all[a].1 < all[b].1 } else { all[a].0.cmp(all[b].0) == .Less } }
