@@ -19,9 +19,10 @@ python3 -B conformance/rank/measure.py "$port" "$tmp/random/compare"
 The random test compares the complete ordered list of IDs, every global and per-rule score,
 and the total for each query. Its small collections have many ties and related spellings.
 The rule permutations cover both the unified attribute rule (6!) and the separate rules
-(7!). The nine modes vary proximity precision, stop words, synonyms, typo and prefix
-settings, geo sorting, Unicode and a zero search cutoff. The test uses real index snapshots with columns supplied
-from the generated records. Geo points lie along the equator, with the target at (0, 0).
+(7!). The ten modes vary proximity precision, stop words, synonyms, typo and prefix
+settings, geo sorting, Unicode, filtering and a zero search cutoff. The test uses real index snapshots with columns supplied
+from the generated records. Filter queries use sic.filter and compare the exact matching
+IDs with a facet of the same name. The test also checks score detail member order. Geo points lie along the equator, with the target at (0, 0).
 The movie test uses the public plain search function and includes all fields by default.
 
 The timing test verifies answers before timing. It builds a fresh on-disk index with

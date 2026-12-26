@@ -69,3 +69,14 @@ the results in window order so equal costs retain internal document order. The o
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
+
+Implement `Columns.allows(c, snapshot, w, mut bits)` with a prepared filter. Return false
+to skip the window. Return true with no bits to allow every live document, or supply 1,024
+u64 words with the low bit of the first word corresponding to `w.start`. A filter can use
+`finder.find(snapshot, w, mut room, mut bits)` directly.
+
+For facet counts use `sic.rank.matching(reader, settings, q) { w, docs => ... }` in place of
+`search`. It returns the same answer and calls the supplied function once per window with
+the matching global document numbers in order, before pagination and the maxTotalHits cap.
+The matching set reflects threshold and distinct exclusions made by ranking. With those
+options the scorer reads the candidates again after ranking to recover this set.
