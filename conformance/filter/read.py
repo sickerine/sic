@@ -153,7 +153,7 @@ def main():
                     same = said is None or applied
                 if not same:
                     wrong += 1
-                    if wrong <= 10:
+                    if wrong <= 3:
                         print("filter", f, "\n  ours  ", line.decode(), "\n  theirs", json.dumps(theirs, ensure_ascii=False))
     print(f"{good + bad} filters, {good} read, {bad} refused, {wrong} differ")
     sys.exit(wrong > 0)
