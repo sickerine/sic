@@ -63,3 +63,30 @@ directly. Binary parts need neither projections nor original vectors.
 
 See the [comparison and reproduction steps](../conformance/vector/README.md)
 for the size of each part and the limitations of the scan.
+
+## Clustered search for generated directions
+
+Use this path only for one nonzero generated vector per document, when the
+caller accepts approximate scores. The exact parts above remain the source
+of retrievable manual vectors and the path for small live sets.
+
+- Train once per embedder generation with `train(sample, dimensions, groups,
+  leaves, rounds)?`. Supply a bounded sample of unit float32 rows in a flat
+  slice. Open the returned bytes with `Centers.open(bytes)?`. Keep the table
+  in the snapshot, shared by all its segments.
+- Use `centers.buckets(bits)?`, then `buckets.add(centers, doc, row)?` once
+  per document in global number order. Flush a bounded run with
+  `buckets.finish(mut out)`. The caller controls how many codes fit a run.
+  Use the same table when opening its bytes with `Lists.open(centers, bytes)?`.
+- `centers.plan(query)?` orders the leaves. Call `lists.spans(route, probes)?`
+  to get disjoint ranges in file order, then
+  `lists.scan(route, spans, mut search) { doc => live(doc) }?` to score the
+  matching rows into the same search used by recent exact segments.
+  Retain each segment's table while a reader can see its codes. Replacing a
+  table means starting a new generation and rerouting from the source
+  embeddings. A different table with the same shape is not interchangeable.
+- At 256 dimensions a two-bit direction takes 64 bytes plus a global number
+  and reciprocal norm (8 bytes). At 384 the last 128 dimensions use signs,
+  giving 80 bytes plus 8. Each list adds one 8-byte offset. Each group and
+  leaf center adds dimensions + 4 bytes. No original vectors are retained
+  in this mode.
