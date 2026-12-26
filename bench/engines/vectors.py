@@ -27,12 +27,11 @@ data = np.memmap(a.folder + "/data", "<f4", "r").reshape(-1, a.dimensions)
 asked = np.fromfile(a.folder + "/queries", "<f4").reshape(-1, a.dimensions)
 masks = sorted(f for f in os.listdir(a.folder) if f.startswith(("random", "topic")))
 
-if a.step == "cold":
-    machine.evict(machine.files(home))
+machine.evict(home)
+group = machine.Group("qdrant-" + a.plan)
 began = time.perf_counter()
-process = subprocess.Popen([program, "--disable-telemetry"], cwd=home, stdout=open(home + "/log", "a"), stderr=subprocess.STDOUT, env={
+process = subprocess.Popen([program, "--disable-telemetry"], cwd=home, preexec_fn=group.enter, stdout=open(home + "/log", "a"), stderr=subprocess.STDOUT, env={
     **os.environ, "QDRANT__SERVICE__HTTP_PORT": "7908", "QDRANT__SERVICE__GRPC_PORT": "7958", "QDRANT__SERVICE__HOST": "127.0.0.1", "QDRANT__CLUSTER__ENABLED": "false"})
-watch = machine.Watch(process.pid)
 client = QdrantClient(host="127.0.0.1", port=7908, grpc_port=7958, prefer_grpc=True, timeout=600, check_compatibility=False)
 try:
     while True:
@@ -70,7 +69,7 @@ try:
             kind = "/".join(f.split("/segments/")[-1].split("/")[1:3]) if "/segments/" in f else f.split("/")[-2]
             sizes[kind] = sizes.get(kind, 0) + s
         result |= {"disk": sum(sizes.values()), "files": sizes}
-        result["load"] = watch.result()
+        result["load"] = group.result()
     else:
         out = result[a.step] = {"start": ready}
         with np.load(a.folder + "/truth.npz") as f:
@@ -85,17 +84,17 @@ try:
                 times, reads, found = [], [], []
                 for v in vectors if a.step == "warm" else vectors[:15]:
                     if a.step == "cold":
-                        machine.evict(machine.files(home))
-                    before, began = watch.read(), time.perf_counter()
+                        machine.evict(home, group)
+                    before, began = group.read(), time.perf_counter()
                     found.append(ask(v))
-                    times.append((time.perf_counter() - began) * 1000), reads.append(watch.read() - before)
+                    times.append((time.perf_counter() - began) * 1000), reads.append(group.read() - before)
                 right = sum(len(set(x) & set(map(int, y))) for x, y in zip(found, truth[name])) / (10 * len(found))
                 out[f"{name} {ef}"] = {"recall": right, "p50": float(np.median(times)), "p95": float(np.percentile(times, 95)), "read": float(np.median(reads))}
                 print(name, ef, out[f"{name} {ef}"], flush=True)
-        out |= watch.result()
+        out |= group.result()
 finally:
-    watch.over = True
     process.send_signal(signal.SIGTERM)
     process.wait()
+    group.close()
 os.makedirs(a.work + "/results", exist_ok=True)
 json.dump(result, open(path, "w"), indent=1)
