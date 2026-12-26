@@ -40,3 +40,12 @@ Build the splitter once with `settings.splitter()` and return a view from `Sourc
 Document indexing and queries must use the same dictionary, stop words and separators.
 For settings supplied as strings, use `Synonym.new(splitter, key, replacements)` to get
 normalized word sequences. `Query.locales` accepts language codes checked by the caller.
+
+For a snapshot, `Reader<C>` implements `Source`. Implement `Columns` on C for the sort
+order, distance and distinct keys. The reader borrows the snapshot, splitter and C.
+Use the same snapshot when interpreting the internal document numbers.
+
+```blood
+let reader: sic.rank.Reader<MyColumns> = sic.rank.Reader { snapshot, tokenizer, columns }
+let answer = sic.rank.search(reader, settings, query)
+```
