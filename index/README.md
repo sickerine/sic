@@ -71,6 +71,7 @@ and include repeats. Top-level fields follow discovery order. Nested objects ret
 
 ```blood
 s.df(word: str) -> u64
+s.adjacent(left: str, right: str, by_attribute: bool) -> u64
 s.prefix(word: str) -> Vec<str>
 s.typos(word: str, prefix: bool, max: u8) -> Typos
 s.postings(word: str) -> Postings
@@ -88,7 +89,11 @@ p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
 in byte order, up to 1,000 other words except for indexed prefixes (up to four bytes with at
 least 100 words). `prefix_postings` includes the exact word and avoids allocating the list of
-spellings. Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
+spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
+live documents containing the two words in order one position apart. In attribute mode
+it only requires both words to occur in one field.
+
+Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
 derivations survive, in byte order across all live words in the snapshot.
 

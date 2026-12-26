@@ -47,9 +47,7 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     e.make_room()?
     let .Some(g) = e.next_group()? else { return false }
     let started: i64 = now()
-    let swapped: Vec<str> = []
-    if g.jobs[0] is .Do { work } { if work is .Swap { swaps } { for s in swaps { swapped.push(s.a.clone()); swapped.push(s.b.clone()) } } }
-    let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(g.uids, swapped, started, g.reason) }
+    let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(g.uids, started, g.reason) }
     let r = Result {}
     match try e.carry_out(g, mut r) {
         .Ok(_) => (),
@@ -188,10 +186,7 @@ priv fn Queue.next_about(q: Queue, index: str, mut at: u64) -> Option<(u32, Job)
         at += 1
         let .Some(i) = q.find(uid) else { continue }
         let r: Row = q.rows[i]
-        if r.index == place || r.other == place { return .Some((uid, q.load(r)?.0)) }
-        if r.kind != .IndexSwap { continue }
-        let job: Job = q.load(r)?.0
-        if job is .Do { work } { if work is .Swap { swaps } { for s in swaps { if s.a == index || s.b == index { return .Some((uid, job)) } } } }
+        if r.index == place || r.other == place || (q.swaps.lookup(uid) ?? []).contains(place) { return .Some((uid, q.load(r)?.0)) }
     }
     .None
 }
@@ -395,7 +390,6 @@ priv fn Engine.do_compact(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs
     // An index has no holes: it gives back what isn't needed with every write.
     let size: std.json.Value = text(format_size(entry.bytes))
     let details = std.json.object()
-    details.push("indexUid", text(g.index))
     details.push("preCompactionSize", size)
     details.push("postCompactionSize", size)
     r.done(g.uids[0], .Some(std.json.ObjectBuilder.finish(move details)))
@@ -413,7 +407,7 @@ priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.
         let .Do { work } = g.jobs[i] else { continue }
         match work {
             .Configure { settings: change, .. } => {
-                settings = changed_settings(settings, change)?
+                settings = changed_settings(settings, change) catch { x => fail Error.new(x.code, "Index `${g.index}`: ${x.message}") }
                 r.done(g.uids[i], g.jobs[i].details())
             },
             // The first one finds all documents, the others none.
@@ -425,8 +419,8 @@ priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.
         }
     }
     if g.step != .Clear {
-        let wanted: sic.index.Settings = index_settings(settings)
-        if wanted != index_settings(before) { b.settings = .Some(wanted) }
+        let wanted: sic.index.Settings = index_settings(settings)?
+        if wanted != index_settings(before)? { b.settings = .Some(wanted) }
         r.effects.changes.push(.Settings { uid: g.index.clone(), settings: settings.clone() })
     }
     if g.step == .Configure && b.settings is .None {
@@ -439,9 +433,11 @@ priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.
 
 /// Adds, updates and deletes documents in the order of the tasks.
 priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
-    let (entry, _, store) = e.opened(g, mut r)?
+    let (entry, settings, store) = e.opened(g, mut r)?
     defer sic.index.Store.close(move store)
     let b = sic.index.Batch.new()
+    let s = store.snapshot() catch { x => fail about(entry.uid, x) }
+    defer sic.index.Snapshot.close(move s)
     // How many operations each task takes, or how many documents it's said to delete.
     let steps: Vec<u64> = []
     let named: Vec<u64> = []
@@ -460,7 +456,14 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
                 let all: Vec<str> = distinct(keys)
                 for k in all { b.delete(k) }
                 steps.push(all.len())
-                named.push(if entry.primary is .None { 0 } else { all.len() })
+                named.push(all.len())
+            },
+            // What a filter finds is what was there before the batch.
+            .DeleteBy { filter, .. } => {
+                let found: Vec<u32> = e.chosen(s, g.index, settings, filter)? ?? []
+                for doc in found { if s.key(doc) is .Some(k) { b.delete(k) } }
+                steps.push(found.len())
+                named.push(found.len())
             },
             _ => {
                 steps.push(0)
@@ -471,18 +474,22 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
     let change = e.commit(store, b, entry, mut r)?
     let at: u64 = 0
     let some: bool = false
+    // Nothing counts as deleted before it's known what the documents go by.
+    let known: bool = match b.primary { .Some(p) => entry.primary is .None || entry.primary == .Some(p), .None => entry.primary is .Some(_) }
     for i in 0..g.jobs.len() {
         let .Do { work } = g.jobs[i] else { continue }
-        if work is .Add { .. } {
+        if work is .Add { count, .. } {
             let o: sic.index.Outcome = change.outcomes[at]
+            known = known || (count > 0 && match o.error { .Some(x) => !x.code.starts_with("index_primary_key"), .None => true })
             let details = with_count(g.jobs[i], "indexedDocuments", o.documents)
-            if o.error is .Some(x) { r.failed(g.uids[i], details, Error.new(x.code, x.message)) } else {
+            // A file without documents can't be wrong, whatever key it was sent with.
+            if o.error is .Some(x) && count > 0 { r.failed(g.uids[i], details, Error.new(x.code, x.message)) } else {
                 some = true
                 r.done(g.uids[i], details)
             }
         } else {
             some = true
-            r.done(g.uids[i], with_count(g.jobs[i], "deletedDocuments", named[i]))
+            r.done(g.uids[i], with_count(g.jobs[i], "deletedDocuments", if known { named[i] } else { 0 }))
         }
         at += steps[i]
     }
@@ -503,28 +510,36 @@ priv fn distinct(keys: [str]) -> Vec<str> {
 
 /// Deletes documents only. Each task counts those that no earlier one has deleted.
 priv fn Engine.do_delete(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
-    let (entry, _, store) = e.opened(g, mut r)?
+    let (entry, settings, store) = e.opened(g, mut r)?
     defer sic.index.Store.close(move store)
     let b = sic.index.Batch.new()
+    let some: bool = false
     let gone: Map<u32, bool> = Map.new()
     let s = store.snapshot() catch { x => fail about(entry.uid, x) }
     {
         defer sic.index.Snapshot.close(move s)
         for i in 0..g.jobs.len() {
             let .Do { work } = g.jobs[i] else { continue }
-            let before: u64 = gone.len()
-            if work is .Delete { keys, .. } {
-                for k in keys {
-                    let .Some(doc) = s.number(k) else { continue }
-                    if gone.contains(doc) { continue }
-                    gone.insert(doc, true)
-                    b.delete(k)
-                }
+            let found: Vec<u32> = []
+            match work {
+                .Delete { keys, .. } => { for k in keys { if s.number(k) is .Some(doc) { found.push(doc) } } },
+                .DeleteBy { filter, .. } => match try e.chosen(s, g.index, settings, filter) {
+                    .Ok(all) => found = all ?? [],
+                    .Err(x) => {
+                        r.failed(g.uids[i], failed_details(g.jobs[i].details()), x)
+                        continue
+                    },
+                },
+                _ => (),
             }
+            let before: u64 = gone.len()
+            for doc in found { gone.insert(doc, true) }
+            some = true
             r.done(g.uids[i], with_count(g.jobs[i], "deletedDocuments", gone.len() - before))
         }
+        for doc in gone.keys() { if s.key(doc) is .Some(k) { b.delete(k) } }
     }
-    if gone.len() > 0 { let _ = e.commit(store, b, entry, mut r)? }
+    if some && gone.len() > 0 { let _ = e.commit(store, b, entry, mut r)? }
 }
 
 priv fn Engine.do_edit(e: Engine, g: Group, mut r: Result) fails { Error } { fail internal("not yet") }

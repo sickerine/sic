@@ -39,12 +39,7 @@ def main():
         settings = {"filterableAttributes": documents.RULES[n % len(documents.RULES)], "sortableAttributes": SORTABLE[r.choice([0, 0, 0, 1, 2, 3])],
                     "displayedAttributes": shown, "rankingRules": ranking, "pagination": {"maxTotalHits": 1000000}}
         with tempfile.TemporaryDirectory() as dir, Reference(binary) as m:
-            made = both.batches(r, count)
-            # Meilisearch drops hits with an empty text in the distinct field once a page is full, and doesn't fill it up again.
-            distinct = r.random() < .6
-            if distinct:
-                made = [[documents.without_empty(d) for d in x] for x in made]
-            b = both.Both(tool, m, dir, settings, made)
+            b = both.Both(tool, m, dir, settings, both.batches(r, count))
             asked = []
             while len(asked) < questions:
                 f = documents.tree(r) if r.random() < .5 else None
@@ -55,12 +50,12 @@ def main():
                     q |= {"offset": r.choice([0, 0, 0, 3, 50, count - 5]), "ranking": ranking} if sys.version_info >= (3, 9) else {}
                     if shown != ["*"]:
                         q["shown"] = shown
-                    if distinct and r.random() < .4:
+                    if r.random() < .3:
                         q["distinct"] = r.choice(DISTINCT)
                 else:
                     q["limit"] = 100000
                 asked.append(q)
-            for q, a in zip(asked, b.ask(asked)):
+            for q, a in zip(asked, b.ask([{**q, "offset": 0, "limit": q["offset"] + q["limit"]} if "distinct" in q else q for q in asked])):
                 checked += 1
                 ours = json.loads(a)
                 if q["search"]:
@@ -105,8 +100,38 @@ def empty(d, rules):
     return any(x.split(":")[0].split(".")[0] in roots for x in rules)
 
 
+def written(d, path):
+    """The empty texts and zeros that a document has in a field."""
+    out = set()
+    for k, v in d.items():
+        if k == path:
+            for x in v if isinstance(v, list) else [v]:
+                if isinstance(x, str) and not x.strip() or isinstance(x, float) and x == 0:
+                    out.add("" if isinstance(x, str) else 0)
+        elif path.startswith(k + "."):
+            for x in v if isinstance(v, list) else [v]:
+                if isinstance(x, dict):
+                    out |= written(x, path[len(k) + 1:])
+    return out
+
+
+def again(b, field, ours, offset):
+    """Meilisearch goes over the hits up to the end of a page once more, and leaves out those with an empty text or 0.0 that
+    an earlier one has."""
+    seen, keys, details = set(), [], []
+    for k, d in zip(ours["keys"], ours["details"]):
+        w = written(b.newest[k], field)
+        if not w & seen:
+            keys.append(k)
+            details.append(d)
+            seen |= w
+    ours["keys"], ours["details"] = keys[offset:], details[offset:]
+
+
 def search_like(b, shown, q, ours, theirs):
     hits = theirs["hits"]
+    if "distinct" in q:
+        again(b, q["distinct"], ours, q["offset"])
     if shown == ["*"] and [str(h["id"]) for h in hits] != ours["keys"]:
         return False
     if len(hits) != len(ours["keys"]) or ("distinct" not in q and theirs["estimatedTotalHits"] != ours["total"]):
