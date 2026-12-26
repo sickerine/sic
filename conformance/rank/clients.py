@@ -81,16 +81,20 @@ def run(args):
             os.sched_setaffinity(0, cores)
         try:
             times, expected = latency(client, bodies, args.rounds)
-            print(binary.name, "one core, median and worst in ms", flush=True)
+            print(binary.name, "one core, median, p95 and worst in ms", flush=True)
             for i, kind in enumerate(KINDS):
                 group = times[i * args.count:(i + 1) * args.count]
-                print(f"{kind} {median(group):.3f} {max(group):.3f}", flush=True)
+                p95 = sorted(group)[len(group) * 95 // 100]
+                worst = sample[kind][group.index(max(group))]["q"]
+                print(f"{kind} {median(group):.3f} {p95:.3f} {max(group):.3f} {worst!r}", flush=True)
         finally:
             stop(process)
+        if args.clients == 0:
+            continue
         process, client, _ = start(str(binary.resolve()), str(args.folder.resolve()))
         try:
             rate = throughput(client, bodies, expected, args.clients, args.rounds)
-            print(f"{binary.name} {len(cores)} cores {args.clients} clients {rate:.1f} queries/s", flush=True)
+            print(f"{binary.name} {len(cores)} logical CPUs {args.clients} clients {rate:.1f} queries/s", flush=True)
         finally:
             stop(process)
 
