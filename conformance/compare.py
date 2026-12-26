@@ -81,6 +81,21 @@ def normal(path, body):
     return body
 
 
+def calls_out(step):
+    """Whether a request has an embedder that may send documents to a service such as OpenAI, which
+    is what one without a source does. Nothing here may leave the machine."""
+    body = step.get("body")
+    if "text" in step:
+        try:
+            body = json.loads(step["text"])
+        except ValueError:
+            return False
+    embedders = body if step["path"].endswith("/embedders") else body.get("embedders") if isinstance(body, dict) else None
+    if not isinstance(embedders, dict):
+        return False
+    return any(isinstance(one, dict) and one.get("source") != "userProvided" for one in embedders.values())
+
+
 class Side:
     """One of the two programs, and how to talk to it."""
 
@@ -208,6 +223,8 @@ class Pair:
 
     def ask(self, step):
         """The answers to one request, and where they differ."""
+        if calls_out(step):
+            return None, None, []
         real, other = self.both(lambda side: side.ask(step))
         if PANIC in str(real.get("body")):
             # There's no right answer then.
