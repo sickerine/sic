@@ -87,6 +87,7 @@ p.is_empty() -> bool
 p.df() -> u64
 p.select(tag: u32)
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
+p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
@@ -108,7 +109,9 @@ derivations survive, in byte order across all live words in the snapshot.
 `typo_postings` tags lists by edit cost. Clone a cursor and use `select` to keep one
 tag. `is_empty` tests for no live lists and `df` gives the sum of their physical lengths
 as an upper bound. `bitmap` returns all matching documents in a window, low bit first
-relative to its start. It ignores the cursor position and leaves it unchanged.
+relative to its start. Pass bits in the same layout to `filtered` to read only selected
+occurrences. The callback gets document, tag, field and position in any order of traversal.
+Both calls ignore the cursor position and leave it unchanged.
 
 A cursor moves forward. `seek` parks on the first document at or after the requested number, or
 stays on the current one if already there or beyond. `positions` replaces the output with its
