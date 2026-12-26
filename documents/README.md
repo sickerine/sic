@@ -33,7 +33,8 @@ sic.documents.write_lengths(lengths, mut table)
   JSON object. Walk the local numbers in order to scan a segment.
 - `model.field(record: [u8], name: str, mut out: std.bytes.Bytes) -> bool`
   returns the JSON value of a top-level key, including null. Absence empties
-  the buffer and returns false. This decodes the whole record first.
+  the buffer and returns false. For a known object layout the reader skips
+  unrelated values and stops when it has the requested field.
 
 Before field discovery or key extraction, call
 `normalize(root: std.json.DocNode, mut out: std.bytes.Bytes) -> bool`. True
