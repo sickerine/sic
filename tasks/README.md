@@ -1,0 +1,81 @@
+# Tasks, indexes, settings and keys
+
+Everything between the routes in `server` and a single index in `index`. Use
+`Dep { name: "sic.tasks" }`. [tasks.blood](tasks.blood) defines the types passed between packages, and
+the signatures below are the contract for callers.
+
+Whatever a route answers with is given as finished JSON text, in Meilisearch's order of fields. Every
+failure is a `sic.tasks.Error`, with Meilisearch's code and message. `e.status()` is the HTTP status,
+`e.json()` the body.
+
+## Lifetime
+
+```blood
+let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "data", master_key: .Some(key) })?
+defer sic.tasks.Engine.close(move e)
+scope {
+    let work = fork { e.work() }     // does the tasks, returns after e.stop()
+    ...                              // serve requests, each worker with its own e.share()
+    e.stop()
+    std.tasks.Task.join_ok(move work)
+}
+```
+
+- `Engine.open(o: Options) -> Engine`: opens or creates the directory, after importing `o.dump` or
+  `o.snapshot` if given. Needs `Fs`, `Clock`, `Random`, `Tasks`.
+- `e.share() -> Engine` for another thread, `Engine.close(move e)` once per handle.
+- `e.work()` needs `Net` as well, for webhooks and exports. Call it once.
+- `e.stop()` lets the current batch be done again after the next start.
+
+No call waits for a task. Reads take a lock only long enough to find the index or the task.
+
+## Requests that become tasks
+
+- `e.enqueue(w: Work, metadata: Option<str>) -> str`: the body of the 202 answer. When it returns, the
+  task is on disk. Requests arriving at the same time share one sync.
+- `e.new_file() -> str`: a path for a body of documents. Write one JSON object per line, then pass the
+  path and the count in `Work.Add`; the file belongs to the engine from there on. Remove it if the
+  request turns out bad. Leftovers go at the next start.
+- `e.cancel(q: Query, text: str) -> str` and `e.forget(q: Query, text: str) -> str` for
+  `POST /tasks/cancel` and `DELETE /tasks`, with the query string as it was sent, from its `?` on.
+
+`Work` holds what's left after validation of the request. What Meilisearch only finds out in the task
+(a missing index, a bad primary key, embedders it can't use), the task finds out here too.
+
+## Tasks and batches
+
+- `e.tasks(q: Query, a: Access) -> str`, `e.task(uid: u32, a: Access) -> str`
+- `e.batches(q: Query, a: Access) -> str`, `e.batch(uid: u32, a: Access) -> str`
+- `e.task_file(uid: u32, a: Access) -> str`: the path of a task's documents, for
+  `GET /tasks/{uid}/documents`
+- `e.metrics() -> Metrics`: tasks per status, kind and index, for `/metrics`
+
+## Indexes
+
+- `e.indexes(offset: u64, limit: u64, a: Access) -> str`, `e.index(uid: str) -> str`
+- `e.stats(a: Access) -> str`, `e.index_stats(uid: str) -> str`
+- `e.settings(uid: str) -> std.json.Value`: all of them, with defaults and hidden secrets, in the order
+  of `GET /indexes/{uid}/settings`. A sub-route answers with one member.
+- `e.read(uid: str) -> Reader`: for searching and for reading documents.
+  `Reader { snapshot: sic.index.Snapshot, settings: std.json.Value }`, with secrets this time, as they
+  were when that snapshot was committed. End it with `Reader.close(move r)`.
+
+## Keys
+
+- `e.authorize(token: Option<str>, action: str, index: Option<str>) -> Access` fails with the error
+  to answer. Actions go by their API names, such as `documents.add`. `index` is the one in the path, if
+  there is one.
+- `a.allows(index: str) -> bool` and `a.filter(index: str) -> Option<std.json.Value>`, the filter a
+  tenant token adds to searches. `a.creates` tells whether documents may create an index.
+- `e.keys(offset: u64, limit: u64) -> str`, `e.key(name: str) -> str` by uid or by key
+- `e.add_key(k: NewKey) -> str`, `e.rename_key(name: str, k: KeyNames) -> str`, `e.drop_key(name: str)`
+
+## The rest
+
+- `e.features() -> Features`, `e.set_features(f: Features)`
+- `e.webhooks() -> str`, `e.webhook(uid: str) -> str`, `e.add_webhook(w: Webhook) -> str`,
+  `e.change_webhook(uid: str, w: Webhook) -> str`, `e.drop_webhook(uid: str)`
+- `e.rules() -> Vec<std.json.Value>`: the dynamic search rules, most recently changed first. Changes are
+  tasks.
+- `e.chat(workspace: str) -> Option<std.json.Value>`, `e.chats() -> Vec<str>`,
+  `e.set_chat(workspace: str, settings: Option<std.json.Value>)`
