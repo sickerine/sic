@@ -1,0 +1,339 @@
+namespace sic.tasks
+
+// Tasks and batches as dumps have them, a JSON object a line:
+//
+//   task    uid, batchUid, indexUid, status, type, canceledBy, details, error, enqueuedAt, startedAt,
+//           finishedAt, customMetadata
+//   batch   uid, details, stats, startedAt, finishedAt, enqueuedAt, stopReason
+//
+// A task's `type` is a name, or an object with that name and what the task has to do. Its `details` are
+// an object with one name too. What's inside those has names with underscores. The uids of other tasks
+// are a Roaring bitmap, given byte by byte.
+
+/// The names that parts of `details` have in a dump, by the name of the whole.
+priv fn parts_of_details(name: str) -> str {
+    match name {
+        "DocumentAdditionOrUpdate" => "received_documents indexed_documents",
+        "DocumentDeletion" => "provided_ids deleted_documents",
+        "DocumentDeletionByFilter" => "original_filter deleted_documents",
+        "DocumentEdition" => "deleted_documents edited_documents original_filter context function",
+        "ClearAll" => "deleted_documents",
+        "IndexInfo" => "primary_key new_index_uid old_index_uid",
+        "IndexSwap" => "swaps",
+        "TaskCancelation" => "matched_tasks canceled_tasks original_filter",
+        "TaskDeletion" => "matched_tasks deleted_tasks original_filter",
+        "Dump" => "dump_uid",
+        "NetworkTopologyChange" => "moved_documents message",
+        _ => "",
+    }
+}
+
+/// `deleted_documents` as `deletedDocuments`.
+priv fn joined_name(name: str) -> str {
+    let out: str = ""
+    for part in name.split("_") { out.push(if out == "" { part.clone() } else { "${part[0..1].upper()}${part[1..part.len()]}" }) }
+    out
+}
+
+/// An object with a single member.
+priv fn named(name: str, move parts: Vec<(str, std.json.Value)>) -> std.json.Value { object_of([(name.clone(), object_of(move parts))]) }
+
+priv fn runs_value(runs: [u32]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let bytes: std.bytes.Bytes = roaring_of(runs)
+    for b in bytes.view_of() { out.push(number(b.to_u64())) }
+    list(move out)
+}
+
+/// What a task has to do, for the `type` of a dump. `keys` goes with the creation of a dump.
+fn Job.form(j: Job, keys: std.json.Value) -> std.json.Value {
+    match j {
+        .Past { form, .. } => form.clone(),
+        .Cancel { query, tasks } => named("taskCancelation", [("query", text(query)), ("tasks", runs_value(tasks))]),
+        .Forget { query, tasks } => named("tasksDeletion", [("query", text(query)), ("tasks", runs_value(tasks))]),
+        .Do { work } => match work {
+            .Add { count, primary, partial, new_index, .. } => named("documentImport", [
+                ("primary_key", text_or_null(primary)), ("method", text(if partial { "UpdateDocuments" } else { "ReplaceDocuments" }))
+                ("documents_count", number(count)), ("allow_index_creation", flag(new_index))
+            ]),
+            .Delete { keys, .. } => named("documentDeletion", [("documents_ids", texts(keys))]),
+            .DeleteBy { filter, .. } => named("documentDeletionByFilter", [("filter", filter.clone())]),
+            .Edit { filter, context, function, .. } => named("documentEdition", [
+                ("filter", filter.clone() ?? std.json.Value.Null), ("context", context.clone() ?? std.json.Value.Null), ("function", text(function))
+            ]),
+            .Clear { .. } => text("documentClear"),
+            .Configure { settings, reset, new_index, .. } => named("settings", [("settings", settings.clone()), ("is_deletion", flag(reset)), ("allow_index_creation", flag(new_index))]),
+            .CreateIndex { primary, .. } => named("indexCreation", [("primary_key", text_or_null(primary))]),
+            .UpdateIndex { primary, name, .. } => named("indexUpdate", [("primary_key", text_or_null(primary)), ("uid", text_or_null(name))]),
+            .DropIndex { .. } => text("indexDeletion"),
+            .CompactIndex { index } => named("indexCompaction", [("index_uid", text(index))]),
+            .Swap { swaps } => named("indexSwap", [("swaps", swaps_value(swaps))]),
+            .Dump => named("dumpCreation", [("keys", keys.clone()), ("instance_uid", std.json.Value.Null)]),
+            .Snapshot => text("snapshotCreation"),
+            .Export { .. } => object_of([("export", export_form(work))]),
+            .Rule { .. } => object_of([("dsrUpdate", rule_form(work))]),
+            .ClearRules => text("dsrClear"),
+        },
+    }
+}
+
+priv fn export_form(w: Work) -> std.json.Value {
+    let .Export { url, key, payload, indexes } = w else { return .Null }
+    let all: Vec<(str, std.json.Value)> = []
+    for x in indexes { all.push((x.pattern.clone(), object_of([("filter", x.filter.clone() ?? std.json.Value.Null), ("overrideSettings", flag(x.settings))]))) }
+    object_of([
+        ("url", text(url)), ("api_key", text_or_null(key)), ("payload_size", match payload { .Some(p) => text("$p B"), .None => .Null })
+        ("indexes", in_order(object_of(move all)))
+    ])
+}
+
+priv fn rule_form(w: Work) -> std.json.Value {
+    let .Rule { uid, change } = w else { return .Null }
+    match change { .Some(c) => named("createOrUpdate", [("rule_id", text(uid)), ("update", c.clone())]), .None => object_of([("deletion", text(uid))]) }
+}
+
+/// Reads what `Job.form` writes, and what Meilisearch does. The documents of an addition are in `file`.
+fn job_of(form: std.json.Value, index: str, file: str) -> Job fails { Error } {
+    let name: str = ""
+    let x: std.json.Value = object_of([])
+    match form.as_str() {
+        .Some(s) => name = s,
+        .None => {
+            let all = members(form)
+            if all.len() != 1 { fail bad_dump() }
+            name = all[0].0.clone()
+            x = all[0].1.clone()
+        },
+    }
+    let work: Work = match name {
+        "documentImport" => .Add {
+            index: index.clone(), file: file.clone(), count: number_of(x, "documents_count") ?? 0, primary: text_of(x, "primary_key")
+            partial: member_text(x, "method") == "UpdateDocuments", create: true, new_index: flag_of(x, "allow_index_creation")
+        },
+        "documentDeletion" => .Delete { index: index.clone(), keys: texts_of(value_of(x, "documents_ids") ?? std.json.Value.Null) },
+        "documentDeletionByFilter" => .DeleteBy { index: index.clone(), filter: value_of(x, "filter") ?? std.json.Value.Null },
+        "documentEdition" => .Edit { index: index.clone(), filter: value_of(x, "filter"), context: value_of(x, "context"), function: member_text(x, "function") },
+        "documentClear" => .Clear { index: index.clone() },
+        "settings" => .Configure {
+            index: index.clone(), settings: tidy_settings(value_of(x, "settings") ?? object_of([])), reset: flag_of(x, "is_deletion"), new_index: flag_of(x, "allow_index_creation")
+        },
+        "indexDeletion" => .DropIndex { index: index.clone() },
+        "indexCreation" => .CreateIndex { index: index.clone(), primary: text_of(x, "primary_key") },
+        "indexUpdate" => .UpdateIndex { index: index.clone(), primary: text_of(x, "primary_key"), name: text_of(x, "uid") },
+        "indexCompaction" => .CompactIndex { index: text_of(x, "index_uid") ?? index.clone() },
+        "indexSwap" => .Swap { swaps: swaps_of(x) },
+        "taskCancelation" => return .Cancel { query: member_text(x, "query"), tasks: runs_in(x)? },
+        "tasksDeletion" => return .Forget { query: member_text(x, "query"), tasks: runs_in(x)? },
+        "dumpCreation" => .Dump,
+        "snapshotCreation" => .Snapshot,
+        "export" => .Export { url: member_text(x, "url"), key: text_of(x, "api_key"), payload: size_of(member_text(x, "payload_size")), indexes: exported_in(x) },
+        "dsrUpdate" => match value_of(x, "createOrUpdate") {
+            .Some(u) => .Rule { uid: member_text(u, "rule_id"), change: .Some(value_of(u, "update") ?? object_of([])) },
+            .None => .Rule { uid: member_text(x, "deletion"), change: .None },
+        },
+        "dsrClear" => .ClearRules,
+        "upgradeDatabase" => return .Past { kind: Kind.Upgrade.number(), details: .Null, form: form.clone() },
+        "networkTopologyChange" => return .Past { kind: Kind.Network.number(), details: .Null, form: form.clone() },
+        _ => fail bad_dump(),
+    }
+    .Do { work }
+}
+
+fn bad_dump() -> Error { internal("Corrupted dump.") }
+
+priv fn swaps_of(x: std.json.Value) -> Vec<Exchange> {
+    let out: Vec<Exchange> = []
+    for s in items_of(value_of(x, "swaps") ?? std.json.Value.Null) {
+        let names: Vec<str> = texts_of(value_of(s, "indexes") ?? std.json.Value.Null)
+        if names.len() == 2 { out.push(Exchange { a: names[0].clone(), b: names[1].clone(), rename: flag_of(s, "rename") }) }
+    }
+    out
+}
+
+priv fn exported_in(x: std.json.Value) -> Vec<Exported> {
+    let out: Vec<Exported> = []
+    for m in members(value_of(x, "indexes") ?? std.json.Value.Null) {
+        out.push(Exported { pattern: m.0.clone(), filter: value_of(m.1, "filter"), settings: flag_of(m.1, "overrideSettings") })
+    }
+    out
+}
+
+priv fn runs_in(x: std.json.Value) -> Vec<u32> fails { Error } {
+    let bytes: Vec<u8> = []
+    for v in items_of(value_of(x, "tasks") ?? std.json.Value.Null) { bytes.push(((v.as_u64() ?? 0) & 255).to_u8()) }
+    runs_of_roaring(bytes) ?? fail bad_dump()
+}
+
+/// Details as dumps have them, from those that the API shows.
+fn Job.details_form(j: Job, shown: std.json.Value) -> Option<std.json.Value> {
+    let name: str = match j {
+        .Past { form, .. } => match members(form)[0].0 { "networkTopologyChange" => "NetworkTopologyChange", _ => return upgrade_form(shown) },
+        .Cancel { .. } => "TaskCancelation",
+        .Forget { .. } => "TaskDeletion",
+        .Do { work } => match work {
+            .Add { .. } => "DocumentAdditionOrUpdate",
+            .Delete { .. } => "DocumentDeletion",
+            .DeleteBy { .. } => "DocumentDeletionByFilter",
+            .Edit { .. } => "DocumentEdition",
+            .Clear { .. } | .DropIndex { .. } | .ClearRules => "ClearAll",
+            .Configure { settings, .. } => return .Some(named("SettingsUpdate", [("settings", settings.clone())])),
+            .CreateIndex { .. } | .UpdateIndex { .. } => "IndexInfo",
+            .CompactIndex { index } => return .Some(named("IndexCompaction", [
+                ("index_uid", text(index)), ("pre_compaction_size", size_form(shown, "preCompactionSize")), ("post_compaction_size", size_form(shown, "postCompactionSize"))
+            ])),
+            .Swap { .. } => "IndexSwap",
+            .Dump => "Dump",
+            .Snapshot => return .None,
+            .Export { .. } => return .Some(object_of([("Export", export_form(work))])),
+            .Rule { .. } => return .Some(object_of([("DsrUpdate", rule_form(work))])),
+        },
+    }
+    let out: Vec<(str, std.json.Value)> = []
+    for part in parts_of_details(name).split(" ") { out.push((part.clone(), value_of(shown, joined_name(part)) ?? std.json.Value.Null)) }
+    .Some(named(name, move out))
+}
+
+priv fn size_form(shown: std.json.Value, key: str) -> std.json.Value { match size_of(member_text(shown, key)) { .Some(n) => text("$n B"), .None => .Null } }
+
+/// `v1.60.1` as numbers.
+priv fn version_form(s: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for part in (std.text.strip_prefix(s, "v") ?? s).split(".") { out.push(number(std.num.parse_u64(part) ?? 0)) }
+    list(move out)
+}
+
+priv fn upgrade_form(shown: std.json.Value) -> Option<std.json.Value> {
+    .Some(named("UpgradeDatabase", [("from", version_form(member_text(shown, "upgradeFrom"))), ("to", version_form(member_text(shown, "upgradeTo")))]))
+}
+
+/// Details as the API shows them, from those of a dump.
+fn Job.details_of(j: Job, form: std.json.Value) -> std.json.Value {
+    let all = members(form)
+    if all.len() != 1 { return j.details() ?? std.json.Value.Null }
+    let (name, x) = all[0]
+    if name == "UpgradeDatabase" {
+        let versions: Vec<str> = []
+        for key in ["from", "to"] {
+            let v: std.json.Value = value_of(x, key) ?? std.json.Value.Null
+            let shown: Vec<str> = []
+            for n in items_of(v) { shown.push(n.encode()) }
+            versions.push("v${std.text.join(shown, ".")}")
+        }
+        return object_of([("upgradeFrom", text(versions[0])), ("upgradeTo", text(versions[1]))])
+    }
+    let out: std.json.Value = j.details() ?? object_of([])
+    if name == "IndexCompaction" {
+        for key in ["pre_compaction_size", "post_compaction_size"] {
+            if size_of(member_text(x, key)) is .Some(n) { out = with_member(out, joined_name(key), text(format_size(n))) }
+        }
+        return out
+    }
+    for part in parts_of_details(name).split(" ") {
+        if x.get_view(part) is .Some(v) { if !v.is_null() { out = with_member(out, joined_name(part), v) } }
+    }
+    out
+}
+
+/// A size such as `3 MiB` in bytes.
+priv fn size_of(s: str) -> Option<u64> {
+    let end: u64 = 0
+    while end < s.len() && (std.text.is_ascii_digit(s.byte(end)) || s.byte(end) == '.') { end += 1 }
+    let n: f64 = std.num.parse_f64(s[0..end]) ?? return .None
+    let unit: str = s[end..s.len()].trim().clone()
+    let times: u64 = match unit { "" | "B" => 1, "KB" => 1000, _ => 0 }
+    for u in UNITS { if u.0 == unit { times = u.1 } }
+    if times == 0 { .None } else { .Some((n * times.to_f64()).round().to_u64()) }
+}
+
+/// A task as a line of a dump. `details` and `error` are as the API shows them.
+fn task_line(r: Row, index: Option<str>, job: Job, metadata: Option<str>, details: Option<std.json.Value>, error: Option<Error>, keys: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("uid", number(r.uid.to_u64()))
+    o.push("batchUid", if r.batch == NONE { .Null } else { number(r.batch.to_u64()) })
+    o.push("indexUid", text_or_null(index))
+    o.push("status", text(r.status.name()))
+    o.push("type", job.form(keys))
+    if r.canceled_by != NONE { o.push("canceledBy", number(r.canceled_by.to_u64())) }
+    if details is .Some(d) { if job.details_form(d) is .Some(f) { o.push("details", f) } }
+    if error is .Some(e) { o.push("error", e.value()) }
+    o.push("enqueuedAt", moment(r.enqueued))
+    if r.started != 0 { o.push("startedAt", moment(r.started)) }
+    if r.finished != 0 { o.push("finishedAt", moment(r.finished)) }
+    if metadata is .Some(m) { o.push("customMetadata", text(m)) }
+    std.json.ObjectBuilder.finish(move o).encode()
+}
+
+/// A batch as a line of a dump, from how it's kept.
+fn batch_line(b: BatchRow, shown: str) -> str {
+    let v: std.json.Value = std.json.Value.parse(shown) ?? std.json.Value.Null
+    object_of([
+        ("uid", number(b.uid.to_u64())), ("details", value_of(v, "details") ?? object_of([])), ("stats", value_of(v, "stats") ?? object_of([]))
+        ("startedAt", moment(b.started)), ("finishedAt", moment(b.finished)), ("enqueuedAt", object_of([("earliest", moment(b.last)), ("oldest", moment(b.first))]))
+        ("stopReason", text(member_text(v, "batchStrategy")))
+    ]).encode()
+}
+
+/// Uids as a Roaring bitmap: which upper halves there are and how many uids each has, then where the
+/// lower halves start, then these, as numbers if there are up to 4,096 of one upper half, else as bits.
+fn roaring_of(runs: [u32]) -> std.bytes.Bytes {
+    let parts: Vec<(u32, Vec<u32>)> = []
+    for i in 0..runs.len() / 2 {
+        let u: u64 = runs[i * 2].to_u64()
+        while u <= runs[i * 2 + 1].to_u64() {
+            let half: u32 = (u >> 16).to_u32()
+            if parts.len() == 0 || parts[parts.len() - 1].0 != half { parts.push((half, [])) }
+            let last: u64 = parts.len() - 1
+            parts[last].1.push((u & 0xffff).to_u32())
+            u += 1
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(12_346)
+    b.push_u32_le(parts.len().to_u32())
+    for p in parts {
+        b.push_u16_le(p.0.to_u16())
+        b.push_u16_le((p.1.len() - 1).to_u16())
+    }
+    let at: u64 = 8 + 8 * parts.len()
+    for p in parts {
+        b.push_u32_le(at.to_u32())
+        at += if p.1.len() <= 4096 { p.1.len() * 2 } else { 8192 }
+    }
+    for p in parts {
+        if p.1.len() <= 4096 { for x in p.1 { b.push_u16_le(x.to_u16()) } } else {
+            let bits: Vec<u8> = Vec.filled<u8>(8192, 0)
+            for x in p.1 { bits[(x >> 3).to_u64()] = bits[(x >> 3).to_u64()] | (1u8 << (x & 7).to_u8()) }
+            b.push_bytes(bits)
+        }
+    }
+    b
+}
+
+/// Reads a Roaring bitmap, which may also have runs: those upper halves are marked by bits.
+fn runs_of_roaring(bytes: [u8]) -> Option<Vec<u32>> {
+    let r = std.bytes.Reader.new(bytes)
+    let cookie: u32 = r.u32_le()?
+    let marked: bool = cookie & 0xffff == 12_347
+    let count: u64 = if marked { (cookie >> 16).to_u64() + 1 } else if cookie == 12_346 { r.u32_le()?.to_u64() } else { return .None }
+    if count > 65_536 { return .None }
+    let marks: Vec<u8> = if marked { r.take((count + 7) / 8)?.to_vec() } else { [] }
+    let parts: Vec<(u32, u64)> = []
+    for _ in 0..count { parts.push((r.u16_le()?.to_u32() << 16, r.u16_le()?.to_u64() + 1)) }
+    if !marked || count >= 4 { let _ = r.take(count * 4)? }
+    let uids: Vec<u32> = []
+    for i in 0..count {
+        let (half, size) = parts[i]
+        if marked && marks[i / 8] & (1u8 << (i % 8).to_u8()) != 0 {
+            for _ in 0..r.u16_le()? {
+                let first: u32 = r.u16_le()?.to_u32()
+                let more: u32 = r.u16_le()?.to_u32()
+                if first + more > 0xffff { return .None }
+                for x in first..first + more + 1 { uids.push(half | x) }
+            }
+        } else if size <= 4096 { for _ in 0..size { uids.push(half | r.u16_le()?.to_u32()) } } else {
+            let bits: [u8] = r.take(8192)?
+            for x in 0..65_536u32 { if bits[(x >> 3).to_u64()] & (1u8 << (x & 7).to_u8()) != 0 { uids.push(half | x) } }
+        }
+    }
+    .Some(runs_of(uids))
+}
