@@ -100,13 +100,11 @@ of retrievable manual vectors and the path for small live sets.
   chunks of about one MiB. The live predicate takes the run number and global
   document number and must select only the winning version. Newly indexed
   documents can be searched as a small exact segment before compaction.
-- At 256 dimensions use two bits and at 512 use one. Both encode 64 bytes
-  plus a document number and two 16-bit correction factors (8 bytes).
-  At 384 the last 128 dimensions use signs,
-  giving 80 bytes plus 8. Each list adds one 8-byte offset. Each group and
-  leaf center adds dimensions + 4 bytes. A 256- or 512-dimensional table
-  adds four bytes per leaf for the mean projection. No original vectors are retained
-  in this mode.
+- New tables at 256, 384 and 512 dimensions encode 64 bytes plus a
+  document number and two 16-bit correction factors (8 bytes). Each
+  list adds one 8-byte offset. Each group and leaf center adds dimensions
+  + 4 bytes. The mean projection adds four bytes per leaf. No original
+  vectors are retained in this mode.
 
 To opt in, pass the trained table to the index's `batch.attach(name, table)`.
 The segment writer uses one bit for a calibrated 512-dimensional table
@@ -145,12 +143,18 @@ full-precision scoring.
 
 ### Residual codes
 
-At 256 and 512 dimensions a newly trained table includes the mean of each
+At 256, 384 and 512 dimensions a newly trained table includes the mean of each
 leaf projected onto its routing direction. A signed Walsh-Hadamard rotation
 spreads the remaining variation over the coordinates. For two bits the
 encoder checks every transition between magnitudes one and three, keeping
 the direction with the largest cosine to the residual. For one bit only
-the sign remains.
+the sign remains. Use two bits throughout at 256 dimensions and one at 512.
+
+At 384 dimensions the rotation operates on three blocks of 128. Reflect
+the three corresponding coordinates across the plane perpendicular to
+(1,1,1) to mix the blocks without changing lengths. Keep two bits in the
+first block and signs of magnitude two in the other two. Include all
+three blocks when choosing the threshold for the first.
 
 For unit row x, mean c, residual r = x − c and signed code z in rotated
 coordinates, store s = (r·r)/(r·z) and b = c·r − s(c·z) as rounded bfloat16
