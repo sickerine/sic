@@ -184,6 +184,9 @@ def main():
         took = []
         try:
             for body in bodies:
+                if sum(took) > 20_000:
+                    print(f"{kind}: stopped after {len(took)} of {len(bodies)} questions")
+                    break
                 body = json.dumps(body)
                 began = time.perf_counter()
                 client.ask("POST", "/indexes/docs/search", body)
