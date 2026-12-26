@@ -74,11 +74,16 @@ s.df(word: str) -> u64
 s.adjacent(left: str, right: str, by_attribute: bool) -> u64
 s.prefix(word: str) -> Vec<str>
 s.typos(word: str, prefix: bool, max: u8) -> Typos
+s.typo_postings(word: str, prefix: bool, max: u8) -> Postings
 s.postings(word: str) -> Postings
 s.union(words: [str]) -> Postings
 s.prefix_postings(word: str) -> Postings
 s.positions(word: str, doc: u32) -> Vec<Position>
 
+p.is_empty() -> bool
+p.df() -> u64
+p.select(tag: u32)
+p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
@@ -96,6 +101,11 @@ it only requires both words to occur in one field.
 Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
 derivations survive, in byte order across all live words in the snapshot.
+
+`typo_postings` tags lists by edit cost. Clone a cursor and use `select` to keep one
+tag. `is_empty` tests for no live lists and `df` gives the sum of their physical lengths
+as an upper bound. `bitmap` returns all matching documents in a window, low bit first
+relative to its start. It ignores the cursor position and leaves it unchanged.
 
 A cursor moves forward. `seek` parks on the first document at or after the requested number, or
 stays on the current one if already there or beyond. `positions` replaces the output with its
