@@ -37,6 +37,9 @@ PROGRAMS = [
     ("milli-over-http", "over_http", "milli::"),
 ]
 
+# What a test says when it gives up waiting.
+TOO_LATE = re.compile(r"^(task \d+ doesn't finish|the test took more than|.* got no answer: no answer in)", re.M)
+
 
 def set_up():
     """Fetches, patches and builds, unless that's done. The lock it returns keeps others from
@@ -165,6 +168,12 @@ def explain(name, output):
                 failure["response"] = {"status": int(found[4]), "body": found[5]}
     changes = re.findall(r"^ *\d* +\d* +│([-+ ])(.*)$", output, flags=re.M)
     if changes:
+        first = {sign: text.strip() for sign, text in reversed(changes) if sign != " "}
+        expected, got = first.get("-", "nothing"), first.get("+", "nothing")
+        same = len(os.path.commonprefix([expected, got]))
+        if same > 40:
+            expected, got = "…" + expected[same - 20 :], "…" + got[same - 20 :]
+        failure["difference"] = f"expected {expected[:90]}, got {got[:90]}"
         failure["expected"] = "\n".join(text for sign, text in changes if sign != "+")
         failure["got"] = "\n".join(text for sign, text in changes if sign != "-")
     if panic := re.search(r"^thread '.*?' .*?panicked at (.*?):\n(.*?)(?:^note: |\Z)", output, flags=re.M | re.S):
@@ -208,10 +217,12 @@ def main():
                 continue
             found = run_program(tests, names, options.binary, options.jobs, folder)
             failed = [name for name in names if found[name][0] == "failed"]
-            # A few failures can come from a busy machine. Many can't.
-            if 0 < len(failed) <= 20:
-                again = run_program(tests, failed, options.binary, 1, folder)
-                unsteady += [name for name in failed if again[name][0] == "passed"]
+            # What waited too long, or a few failures, can come from a busy machine. Many can't.
+            late = [name for name in failed if TOO_LATE.search(found[name][1])]
+            suspects = failed if len(failed) <= 20 else late if len(late) <= 40 else []
+            if suspects:
+                again = run_program(tests, suspects, options.binary, 1, folder)
+                unsteady += [name for name in suspects if again[name][0] == "passed"]
                 found |= again
             results |= found
     lock.close()
