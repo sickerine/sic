@@ -48,6 +48,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - keys and tenant tokens, dumps, snapshots, webhooks, logs, metrics, batches, cancelling and deleting tasks: only the integration tests;
 - embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`), fragments and media, personalization, chat: the integration tests have the ones with a server;
 - search rules, foreign keys, editing documents by function, network, and other experimental features than `containsFilter`;
+- several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
 
 What it lets differ, because it's different in two runs of Meilisearch as well:
