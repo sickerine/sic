@@ -262,7 +262,9 @@ class Maker:
         words = lambda most: [self.word() for _ in range(self.random.randint(0, most))]
         size = self.random.randint
         if name in ("displayedAttributes", "searchableAttributes"):
-            return self.pick(["*"], [self.pattern() for _ in range(size(1, 4))], self.some(self.names, 1, 5), self.some(self.names, 1))
+            some = self.pick(["*"], [self.pattern() for _ in range(size(1, 4))], self.some(self.names, 1, 5), self.some(self.names, 1))
+            # Meilisearch shows the vectors that a search asks for only if they aren't displayed.
+            return some + ["_vectors"] if name == "displayedAttributes" and self.chance(0.3) else some
         if name == "filterableAttributes":
             rules = self.some(self.names, len(self.names) // 2) + (["_geo", "_geojson"] if self.geo else [])
             for _ in range(self.pick(0, 0, 1, 2)):
