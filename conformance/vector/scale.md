@@ -537,3 +537,14 @@ requests reached physical media or quantify caching below Linux. The
 timings include contention with other disk users. Adding workers improved
 the earlier median while worsening the new one. At 16 workers the new
 p95 was higher than the earlier p95.
+
+A separate diagnostic kept the new scheduling, 16 workers and 16 probes
+but limited just the positional reads with a shared two-permit semaphore.
+Repeat the 100 queries in five alternating passes. With eviction, the
+median moved from 10.235 to 7.732 ms while p95 moved from 54.706 to
+52.940 ms. Both read 6.130 MB per query. Without eviction, after a
+warm-up pass through the explicit read path, the median moved from
+1.284 to 1.514 ms and p95 from 3.180 to 3.290 ms. Limiting reads did
+little for the cold tail and cost time on the warm path, so the reader
+keeps the original pool limit. This experiment did not measure concurrent
+clients or isolate the virtual disk from the underlying drive.
