@@ -51,6 +51,7 @@ s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
+s.attachment(name: str) -> Option<[u8]>
 s.segments() -> u64
 s.segment(i: u64) -> Segment
 s.windows() -> u64
@@ -70,6 +71,7 @@ and include repeats. Top-level fields follow discovery order. Nested objects ret
 
 ```blood
 s.df(word: str) -> u64
+s.adjacent(left: str, right: str, by_attribute: bool) -> u64
 s.prefix(word: str) -> Vec<str>
 s.typos(word: str, prefix: bool, max: u8) -> Typos
 s.postings(word: str) -> Postings
@@ -87,7 +89,11 @@ p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
 in byte order, up to 1,000 other words except for indexed prefixes (up to four bytes with at
 least 100 words). `prefix_postings` includes the exact word and avoids allocating the list of
-spellings. Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
+spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
+live documents containing the two words in order one position apart. In attribute mode
+it only requires both words to occur in one field.
+
+Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
 derivations survive, in byte order across all live words in the snapshot.
 
@@ -132,3 +138,15 @@ the user supplied. On an embedder settings change the existing documents are pas
 through with identical old and new versions. Each `segment.attachment(name)` borrows
 a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
 are global. Apply the same live-row checks as for column data.
+
+## Stored documents and shared tables
+
+Each row can be read on its own. A compact list of lengths locates it in the
+segment. On the first substantial write the index learns a document model
+from a bounded sample. Smaller writes use the codec without a learned model.
+The immutable model file belongs to the generation and all its segments.
+
+Use `b.attach(name, bytes)` for an embedder's shared table. Replacing the table
+or removing it with empty bytes rebuilds the affected index in the same commit.
+`s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
+those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.

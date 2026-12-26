@@ -61,7 +61,7 @@ def paths(value, at="", found=None):
         if at:
             found.setdefault(at, [])
         for name, inner in value.items():
-            if name not in ("_geo", "_vectors"):
+            if name not in ("_geo", "_geojson", "_vectors"):
                 paths(inner, f"{at}.{name}" if at else name, found)
     elif isinstance(value, list):
         found.setdefault(at, [])
@@ -78,7 +78,9 @@ class Maker:
     def __init__(self, seed, documents=None, whole=False):
         self.random = random.Random(seed)
         self.given, self.whole = documents, whole
-        self.words, self.known = [], {}
+        self.words, self.known, self.used = [], {}, []
+        # The settings of index `a` as they should be by now, to ask mostly for what's possible.
+        self.current, self.other = {}, False
         self.dimensions = {}
         self.steps = []
 
@@ -194,7 +196,9 @@ class Maker:
         return {name: (kinds[name], self.pick(1, 1, 1, 0.8, 0.4)) for name in names}
 
     def vector(self, name):
-        return [self.quarter(-4, 4) for _ in range(self.dimensions[name])]
+        # Where many vectors point the same way, Meilisearch's search for the nearest misses some, and
+        # not the same ones each time.
+        return [self.random.randint(-256, 256) / 256 for _ in range(self.dimensions[name])]
 
     def document(self, number):
         made = [("id", number)]
@@ -202,7 +206,11 @@ class Maker:
         if self.geo and self.chance(0.85):
             place = {"lat": self.quarter(-30, 30), "lng": self.quarter(-40, 40)}
             made.append(("_geo", self.pick(place, place, place, {k: str(v) for k, v in place.items()})))
-        if self.dimensions and self.chance(0.9):
+        if self.geo and self.chance(0.4):
+            lat, lng = self.quarter(-30, 30), self.quarter(-40, 40)
+            corners = [[lng, lat], [lng + 4, lat], [lng + 4, lat + 3], [lng, lat + 3], [lng, lat]]
+            made.append(("_geojson", self.pick({"type": "Point", "coordinates": [lng, lat]}, {"type": "Polygon", "coordinates": [corners]})))
+        if self.dimensions and self.chance(0.98):
             made.append(("_vectors", {
                 name: self.pick(self.vector(name), self.vector(name), [self.vector(name), self.vector(name)],
                                 {"embeddings": self.vector(name), "regenerate": False}, None)
@@ -218,18 +226,32 @@ class Maker:
 
     def learn(self, documents):
         for document in documents:
-            if not isinstance(document, dict):
-                continue
+            self.used.append(document.get("id"))
             for path, values in paths(document).items():
                 self.known.setdefault(path, []).extend(values[:3])
                 self.texts += [value for value in values if isinstance(value, str) and value.strip()]
 
     # Settings
 
-    def path(self, wrong=0.04):
-        if self.chance(wrong):
+    def path(self, setting=None):
+        """A field, and mostly one that a setting such as `filterableAttributes` has."""
+        if self.chance(0.02):
             return self.pick("nope", "titl", "author.nope", "", "*", "_geo", "id")
-        return self.random.choice(self.names)
+        allowed = self.allowed(setting) if setting else []
+        return self.random.choice(allowed if allowed and self.chance(0.98) else self.names)
+
+    def allowed(self, setting):
+        return [name for name in self.current.get(setting) or [] if name in self.names]
+
+    def able(self, setting, share):
+        """Whether to use what a setting has to allow."""
+        possible = self.allowed(setting)
+        if setting == "sortableAttributes":
+            possible = possible and "sort" in self.current.get("rankingRules", ["sort"])
+        return self.chance(share if possible else 0.02)
+
+    def place(self, setting, name="_geo"):
+        return self.geo and self.chance(0.98 if name in (self.current.get(setting) or []) else 0.02)
 
     def pattern(self):
         path = self.path()
@@ -241,7 +263,7 @@ class Maker:
         if name in ("displayedAttributes", "searchableAttributes"):
             return self.pick(["*"], [self.pattern() for _ in range(size(1, 4))], self.some(self.names, 1, 5), self.some(self.names, 1))
         if name == "filterableAttributes":
-            rules = self.some(self.names, len(self.names) // 2) + (["_geo"] if self.geo else [])
+            rules = self.some(self.names, len(self.names) // 2) + (["_geo", "_geojson"] if self.geo else [])
             for _ in range(self.pick(0, 0, 1, 2)):
                 rules.insert(size(0, len(rules)), {
                     "attributePatterns": [self.pattern() for _ in range(size(1, 2))],
@@ -286,7 +308,7 @@ class Maker:
         if name == "pagination":
             return {"maxTotalHits": size(0, 30)}
         if name == "embedders":
-            self.dimensions = {name: size(1, 4) for name in self.pick(["default"], ["default", "other"])}
+            self.dimensions = {name: size(3, 8) for name in self.pick(["default"], ["default", "other"])}
             return {name: {"source": "userProvided", "dimensions": count,
                            **self.parts({"distribution": {"mean": 0.5, "sigma": self.pick(0.1, 0.3)}}, 0.2)}
                     for name, count in self.dimensions.items()}
@@ -304,10 +326,16 @@ class Maker:
     def parts(self, value, share=0.6):
         return {name: inner for name, inner in value.items() if self.chance(share)}
 
-    def settings(self):
+    def set(self, name):
+        """A new value for a setting of index `a`."""
+        self.current[name] = self.setting(name)
+        return self.current[name]
+
+    def settings(self, index="a"):
         often = {"filterableAttributes": 0.95, "sortableAttributes": 0.9, "searchableAttributes": 0.6, "rankingRules": 0.5,
                  "embedders": 0.25, "distinctAttribute": 0.12, "displayedAttributes": 0.15, "pagination": 0.12}
-        return {name: self.setting(name) for name in ROUTES if self.chance(often.get(name, 0.2))}
+        make = self.set if index == "a" else self.setting
+        return {name: make(name) for name in ROUTES if self.chance(often.get(name, 0.2)) and (index == "a" or name != "embedders")}
 
     # Filters and sorting
 
@@ -319,22 +347,25 @@ class Maker:
         if isinstance(value, bool) or value is None:
             return str(value).lower().replace("none", "null")
         if isinstance(value, (int, float)):
-            return str(value)
+            return str(value) if abs(value) < 1e15 else f"'{value}'"
         if self.chance(0.1):
             value = value.upper()
         quote = self.pick("'", '"')
         return quote + value.replace("\\", "\\\\").replace(quote, "\\" + quote) + quote
 
     def condition(self):
-        path = self.path()
+        path = self.path("filterableAttributes")
         name = path if path.replace("_", "").replace(".", "").isalnum() and self.chance(0.9) else json.dumps(path, ensure_ascii=False)
         kind = self.random.random()
-        if self.geo and kind < 0.15:
+        if kind < 0.15 and self.place("filterableAttributes"):
             lat, lng = self.quarter(-30, 30), self.quarter(-40, 40)
             return self.pick(
                 f"_geoRadius({lat}, {lng}, {self.pick(0, 1000, 300000, 2000000)})",
-                f"_geoBoundingBox([{lat + self.pick(1, 5)}, {lng + self.pick(1, 5, 300)}], [{lat}, {lng}])",
-                f"_geoPolygon([{lat}, {lng}], [{lat + 5}, {lng}], [{lat + 5}, {lng + 6}], [{lat}, {lng + 4}])")
+                f"_geoBoundingBox([{lat + self.pick(1, 5)}, {lng + self.pick(1, 5, 20)}], [{lat}, {lng}])",
+                f"_geoBoundingBox([{lat + 5}, {lng - 300 if lng > 0 else lng}], [{lat}, {lng + 5}])")
+        if kind < 0.2 and self.place("filterableAttributes", "_geojson"):
+            lat, lng = self.quarter(-30, 30), self.quarter(-40, 40)
+            return f"_geoPolygon([{lat}, {lng}], [{lat + 5}, {lng}], [{lat + 5}, {lng + 6}], [{lat}, {lng + 4}])"
         if kind < 0.5:
             return f"{name} {self.pick('=', '=', '=', '!=')} {self.value(path)}"
         if kind < 0.65:
@@ -365,13 +396,16 @@ class Maker:
                 for _ in range(self.random.randint(0, 3))]
 
     def sort(self):
-        keys = [f"{self.path()}:{self.pick('asc', 'desc')}" for _ in range(self.random.randint(1, 2))]
-        if self.geo and self.chance(0.4):
+        keys = [f"{self.path('sortableAttributes')}:{self.pick('asc', 'desc')}" for _ in range(self.random.randint(1, 2))]
+        if self.chance(0.4) and self.place("sortableAttributes"):
             point = f"_geoPoint({self.quarter(-30, 30)}, {self.quarter(-40, 40)})"
             keys.insert(self.random.randint(0, len(keys)), f"{point}:{self.pick('asc', 'desc')}")
         return keys
 
     # Questions
+
+    def facets(self):
+        return self.pick(["*"], self.some(self.allowed("filterableAttributes"), 1, 3), [self.path("filterableAttributes")])
 
     def hybrid(self):
         name = self.random.choice(list(self.dimensions))
@@ -381,6 +415,7 @@ class Maker:
         """The parameters of a search. `plain` leaves out what a federated search refuses."""
         body = {"q": self.query()} if self.chance(0.93) else {}
         some = lambda share, name, make: body.update({name: make()}) if self.chance(share) else None
+        can = lambda setting, share, name, make: body.update({name: make()}) if self.able(setting, share) else None
         size = self.random.randint
         attributes = lambda: self.pick(["*"], [self.pattern() for _ in range(size(0, 3))], self.some(self.names, 0, 3))
         if not plain:
@@ -390,12 +425,16 @@ class Maker:
             else:
                 some(0.2, "offset", lambda: size(0, 8))
                 some(0.3, "limit", lambda: self.pick(0, 1, 3, 5, 100, 2000))
-            some(0.25, "facets", lambda: self.pick(["*"], [self.pattern() for _ in range(size(0, 3))], self.some(self.names, 1, 3)))
-        some(0.35, "filter", self.filter)
-        some(0.25, "sort", self.sort)
-        some(0.12, "distinct", self.path)
+            can("filterableAttributes", 0.25, "facets", self.facets)
+        can("filterableAttributes", 0.35, "filter", self.filter)
+        can("sortableAttributes", 0.25, "sort", self.sort)
+        can("filterableAttributes", 0.12, "distinct", lambda: self.path("filterableAttributes"))
         some(0.35, "matchingStrategy", lambda: self.pick("last", "all", "frequency"))
-        some(0.12, "attributesToSearchOn", lambda: [self.pattern() for _ in range(size(0, 3))])
+        if self.chance(0.12):
+            searchable = self.current.get("searchableAttributes") or ["*"]
+            body["attributesToSearchOn"] = self.some(self.names if "*" in searchable else searchable, 0, 3)
+            if self.chance(0.1):
+                body["attributesToSearchOn"].append(self.pattern())
         some(0.12, "attributesToRetrieve", attributes)
         some(0.25, "attributesToHighlight", attributes)
         if self.chance(0.25):
@@ -429,28 +468,30 @@ class Maker:
         return flat
 
     def multi(self):
-        queries = [{"indexUid": self.pick("a", "a", "a", "b"), **self.search(federated)}
-                   for federated in [self.chance(0.6)] for _ in range(self.random.randint(1, 4))]
+        federated = self.chance(0.6)
+        # What's possible is known of `a` only.
+        queries = [{"indexUid": "a", **self.search(federated)} if not self.other or self.chance(0.75) else
+                   {"indexUid": "b", "q": self.query(), "showRankingScore": True} for _ in range(self.random.randint(1, 4))]
         body = {"queries": queries}
-        if self.chance(0.6):
+        if federated:
             size = self.random.randint
             federation = self.parts({"limit": size(0, 20), "offset": size(0, 4)}, 0.3)
             if self.chance(0.15):
                 federation = {"page": size(0, 3), "hitsPerPage": size(0, 5)}
             if self.chance(0.4):
-                federation["facetsByIndex"] = {name: self.pick(None, ["*"], self.some(self.names, 0, 3)) for name in self.some("ab", 1)}
+                federation["facetsByIndex"] = {name: self.pick(None, ["*"], self.facets()) for name in (["a", "b"] if self.other else ["a"])}
                 if self.chance(0.5):
                     federation["mergeFacets"] = self.parts({"maxValuesPerFacet": size(0, 5)})
-            if self.chance(0.1):
-                federation["distinct"] = self.path()
+            if self.able("filterableAttributes", 0.1):
+                federation["distinct"] = self.path("filterableAttributes")
             body["federation"] = federation
             for query in queries:
                 if self.chance(0.4):
-                    query["federationOptions"] = self.parts({"weight": self.pick(0, 0.5, 1, 2.5), "queryPosition": size(0, 4)})
+                    query["federationOptions"] = self.parts({"weight": self.pick(0, 0.5, 1, 2.5)}, 0.95)
         return {"method": "POST", "path": "/multi-search", "body": body}
 
     def facet_search(self):
-        path = self.path()
+        path = self.path("filterableAttributes")
         body = {"facetName": path}
         if self.chance(0.75):
             value = self.random.choice(self.known.get(path) or [self.word()])
@@ -463,8 +504,11 @@ class Maker:
             body["exhaustiveFacetCount"] = True
         return {"method": "POST", "path": "/indexes/a/facet-search", "body": body}
 
+    def known_id(self):
+        return self.random.choice(self.used) if self.used and self.chance(0.85) else self.new_id()
+
     def similar(self):
-        body = {"id": self.new_id(), "embedder": self.random.choice(list(self.dimensions) or ["default"])}
+        body = {"id": self.known_id(), "embedder": self.random.choice(list(self.dimensions) or ["default"])}
         body.update({name: value for name, value in self.search().items() if name in (
             "offset", "limit", "filter", "attributesToRetrieve", "showRankingScore", "showRankingScoreDetails",
             "rankingScoreThreshold", "retrieveVectors")})
@@ -474,8 +518,11 @@ class Maker:
         size = self.random.randint
         body = self.parts({
             "offset": size(0, 10), "limit": size(0, 30), "fields": self.some(self.names, 0, 3) + self.pick([], ["*"]),
-            "filter": self.filter(), "sort": self.sort(), "retrieveVectors": True,
-            "ids": [self.new_id() for _ in range(size(0, 4))]}, 0.25)
+            "retrieveVectors": True, "ids": [self.known_id() for _ in range(size(0, 4))]}, 0.25)
+        if self.able("filterableAttributes", 0.3):
+            body["filter"] = self.filter()
+        if self.able("sortableAttributes", 0.3):
+            body["sort"] = self.sort()
         if self.chance(0.3):
             if isinstance(body.get("filter"), list):
                 del body["filter"]
@@ -486,7 +533,7 @@ class Maker:
         size = self.random.randint
         name = self.random.choice(list(ROUTES))
         return self.pick(
-            {"method": "GET", "path": f"/indexes/a/documents/{self.new_id()}", "query": self.parts(
+            {"method": "GET", "path": f"/indexes/a/documents/{self.known_id()}", "query": self.parts(
                 {"fields": ",".join(self.some(self.names, 0, 3)), "retrieveVectors": "true"}, 0.3)},
             {"method": "GET", "path": self.pick("/indexes/a/settings", f"/indexes/a/settings/{kebab(name)}")},
             {"method": "GET", "path": self.pick("/indexes/a/stats", "/stats", "/indexes/a", "/indexes", "/version", "/experimental-features")},
@@ -588,24 +635,25 @@ class Maker:
         if kind < 4:
             # Parts of documents, which keep the rest of what they had.
             documents = [self.parts(self.document(self.new_id()), 0.4) for _ in range(size(1, 8))]
-            documents = [{"id": self.new_id(), **document} for document in documents]
+            documents = [{"id": self.known_id(), **document} for document in documents]
             self.learn(documents)
             return {"method": "PUT", "path": "/indexes/a/documents", "body": documents,
                     "query": self.parts({"skipCreation": "true"}, 0.2)}
         if kind == 4:
             return self.pick(
-                {"method": "DELETE", "path": f"/indexes/a/documents/{self.new_id()}"},
-                {"method": "POST", "path": "/indexes/a/documents/delete-batch", "body": [self.new_id() for _ in range(size(0, 9))]})
+                {"method": "DELETE", "path": f"/indexes/a/documents/{self.known_id()}"},
+                {"method": "POST", "path": "/indexes/a/documents/delete-batch", "body": [self.known_id() for _ in range(size(0, 9))]})
         if kind == 5:
             return {"method": "POST", "path": "/indexes/a/documents/delete", "body": {"filter": self.filter()}}
         if kind < 9:
             name = self.random.choice(list(ROUTES))
             path = f"/indexes/a/settings/{kebab(name)}"
             if self.chance(0.25):
+                self.current.pop(name, None)
                 if name == "embedders":
                     self.dimensions = {}
                 return {"method": "DELETE", "path": path}
-            return {"method": ROUTES[name], "path": path, "body": self.setting(name)}
+            return {"method": ROUTES[name], "path": path, "body": self.set(name)}
         if kind == 9:
             return {"method": "PATCH", "path": "/indexes/a/settings", "body": self.settings()}
         if kind == 10:
@@ -656,7 +704,8 @@ class Maker:
         # Settings mostly come first, but have to do the same when documents are there already.
         self.steps = [settings, *adds] if self.chance(0.7) else [*adds, settings]
         if self.chance(0.4):
-            self.steps += [{"method": "PATCH", "path": "/indexes/b/settings", "body": self.settings()}]
+            self.steps += [{"method": "PATCH", "path": "/indexes/b/settings", "body": self.settings("b")}]
+            self.other = True
             self.steps += [self.add(self.random.randint(1, 20), "b")] if not self.given else []
         self.questions(1500 if self.whole else 40)
         if not self.given:
