@@ -54,6 +54,8 @@ def questions(rng, n, rules, varied):
 def config(mode, rules):
     local = dict(fields=[0, 1], rules=rules)
     remote = dict(rankingRules=rules, sortableAttributes=["price"], filterableAttributes=["group"])
+    if mode == "geo":
+        remote.update(sortableAttributes=["_geo", "price"])
     if mode == "attribute":
         remote.update(proximityPrecision="byAttribute")
         local.update(by_attribute=True)
@@ -115,14 +117,28 @@ def run(args):
         for mode in args.modes.split(","):
             for _ in range(args.datasets):
                 records = corpus(rng, args.size)
+                if mode == "unicode":
+                    for doc in records:
+                        doc["title"] += rng.choice([" café", " résumé", " été", " Αθήνα", " море", " العمل", ""])
+                        doc["body"] += rng.choice([". café", " école", " Αθήνα", " море", ""])
+                if mode == "geo":
+                    for doc in records:
+                        if rng.randrange(4):
+                            doc["_geo"] = dict(lat=0, lng=rng.choice([0, 1, 1.000003, 2, 3, 12]))
                 with Oracle(args.port) as server:
                     server.write("POST", "/documents", records)
                     for i, rules in enumerate(orders):
                         settings, patch = config(mode, rules)
                         server.write("PATCH", "/settings", patch if not i else {"rankingRules": rules})
                         queries = questions(rng, args.queries, rules, not args.simple)
+                        if mode == "unicode":
+                            for q in queries:
+                                q["q"] = rng.choice(["Café ", "cafe", "résumé", "ÉCOLE", "été", "éT", "Афины", "море", "Αθήνα", "العمل", "red, café", "sun -café", "café. école", "CafÉ -море", "red école", "résumè", "ÉCOLÈ "])
+                        if mode == "geo" and "sort" in rules:
+                            for q in queries:
+                                q["sort"] = [rng.choice(["_geoPoint(0, 0):asc", "_geoPoint(0, 0):desc"]), "price:asc"]
                         data = dict(settings=settings, queries=queries,
-                                    records=[{k: v for k, v in d.items() if k != "id"} for d in records])
+                                    records=[{("point" if k == "_geo" else k): v for k, v in d.items() if k != "id"} for d in records])
                         run = subprocess.run([args.binary], input=json.dumps(data), text=True,
                                              stdout=subprocess.PIPE, check=True)
                         answers = [json.loads(line) for line in run.stdout.splitlines()]
@@ -155,5 +171,5 @@ if __name__ == "__main__":
     parser.add_argument("--orders", type=int, default=0, help="5760 tests every ordering of both lists")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--simple", action="store_true")
-    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact")
+    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact,geo,unicode")
     sys.exit(run(parser.parse_args()))
