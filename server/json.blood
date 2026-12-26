@@ -1,0 +1,370 @@
+namespace sic.server
+
+// Reads past JSON, and tells what's wrong with it in the words and at the place that clients of
+// Meilisearch know. It has two sets of rules. Bodies are read into values, so their numbers have to
+// fit and their escapes have to make sense. The insides of documents are only passed on.
+
+/// What's wrong with a JSON text, and where.
+pub struct Slip {
+    what: str
+    at: u64
+}
+
+/// The complaint, with the line and column as they are after `before`.
+pub fn Slip.text(s: Slip, bytes: [u8], before: Origin = Origin {}) -> str {
+    let at = before.after(bytes[0..std.num.min(s.at, bytes.len())])
+    "${s.what} at line ${1 + at.lines} column ${at.column}"
+}
+
+/// How many line ends and then how many bytes come before something.
+@derive(Copy, Eq)
+pub struct Origin {
+    lines: u64 = 0
+    column: u64 = 0
+}
+
+pub fn Origin.after(o: Origin, bytes: [u8]) -> Origin {
+    match std.bytes.rfind_byte(bytes, '\n') {
+        .Some(i) => Origin { lines: o.lines + std.bytes.count_byte(bytes, '\n'), column: bytes.len() - i - 1 }
+        .None => Origin { lines: o.lines, column: o.column + bytes.len() }
+    }
+}
+
+/// How deep a body may be nested.
+priv const DEPTH: u64 = 127
+
+/// A place in a JSON text.
+pub struct Scan {
+    pub text: [u8]
+    pub at: u64 = 0
+    /// Whether values are only passed on.
+    pub raw: bool = false
+    /// Whether half of a surrogate pair was seen since this was last set to false.
+    pub halves: bool = false
+    /// What's open: true for objects.
+    priv open: Vec<bool>
+}
+
+pub fn Scan.new(text: [u8], raw: bool) -> Scan from { text } { Scan { text, raw, open: [] } }
+
+/// A mistake at the byte that was just read.
+pub fn Scan.wrong(s: Scan, what: str) -> Slip { Slip { what: what.clone(), at: s.at } }
+
+/// A mistake at the byte that comes next.
+pub fn Scan.wrong_next(s: Scan, what: str) -> Slip { Slip { what: what.clone(), at: s.at + 1 } }
+
+/// The next byte that isn't space, or 0 at the end.
+pub fn Scan.peek(mut s: Scan) -> u8 {
+    while s.at < s.text.len() {
+        let c = s.text[s.at]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' { return c }
+        s.at += 1
+    }
+    0
+}
+
+pub fn Scan.ended(s: Scan) -> bool { s.at >= s.text.len() }
+
+/// Reads past one value.
+pub fn Scan.value(mut s: Scan) fails { Slip } {
+    s.open.clear()
+    while true {
+        let c = s.peek()
+        if s.ended() { fail s.wrong_next("EOF while parsing a value") }
+        if c == '[' || c == '{' {
+            if !s.raw && s.open.len() == DEPTH { fail s.wrong_next("recursion limit exceeded") }
+            s.at += 1
+            s.open.push(c == '{')
+            let next = s.peek()
+            if s.ended() { fail s.wrong_next(if c == '{' { "EOF while parsing an object" } else { "EOF while parsing a list" }) }
+            if next == (if c == '{' { '}' } else { ']' }) {
+                s.at += 1
+                s.open.truncate(s.open.len() - 1)
+            } else {
+                if c == '{' { s.key()? }
+                continue
+            }
+        } else {
+            s.scalar(c)?
+        }
+        // A value has ended, and maybe what it's in.
+        while true {
+            if s.open.len() == 0 { return }
+            let object = s.open[s.open.len() - 1]
+            let next = s.peek()
+            if s.ended() { fail s.wrong_next(if object { "EOF while parsing an object" } else { "EOF while parsing a list" }) }
+            if next == (if object { '}' } else { ']' }) {
+                s.at += 1
+                s.open.truncate(s.open.len() - 1)
+                continue
+            }
+            if next != ',' { fail s.wrong_next(if object { "expected `,` or `}`" } else { "expected `,` or `]`" }) }
+            s.at += 1
+            s.after_comma(object)?
+            if object { s.key()? }
+            break
+        }
+    }
+}
+
+/// Checks that something follows a comma.
+pub fn Scan.after_comma(mut s: Scan, object: bool) fails { Slip } {
+    if s.raw { return }
+    let next = s.peek()
+    if s.ended() { fail s.wrong_next("EOF while parsing a value") }
+    if next == (if object { '}' } else { ']' }) { fail s.wrong_next("trailing comma") }
+}
+
+/// Reads past the name of a member and its colon.
+priv fn Scan.key(mut s: Scan) fails { Slip } {
+    let c = s.peek()
+    if s.ended() { fail s.wrong_next("EOF while parsing an object") }
+    if c != '"' { fail s.wrong_next("key must be a string") }
+    s.string()?
+    let next = s.peek()
+    if s.ended() { fail s.wrong_next("EOF while parsing an object") }
+    if next != ':' { fail s.wrong_next("expected `:`") }
+    s.at += 1
+}
+
+priv fn Scan.scalar(mut s: Scan, c: u8) fails { Slip } {
+    if c == '"' { return s.string()? }
+    if c == '-' || is_digit(c) { return s.number()? }
+    let word: str = if c == 'n' { "null" } else if c == 't' { "true" } else if c == 'f' { "false" } else { fail s.wrong_next("expected value") }
+    s.at += 1
+    for i in 1..word.len() {
+        if s.ended() { fail s.wrong("EOF while parsing a value") }
+        s.at += 1
+        if s.text[s.at - 1] != word.byte(i) { fail s.wrong("expected ident") }
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The next byte, or 0 at the end.
+priv fn Scan.here(s: Scan) -> u8 { if s.at < s.text.len() { s.text[s.at] } else { 0 } }
+
+priv fn Scan.digits(mut s: Scan) { while is_digit(s.here()) { s.at += 1 } }
+
+/// Reads a digit that has to be there.
+priv fn Scan.digit(mut s: Scan) fails { Slip } {
+    if s.ended() { fail s.wrong(if s.raw { "invalid number" } else { "EOF while parsing a value" }) }
+    s.at += 1
+    if !is_digit(s.text[s.at - 1]) { fail s.wrong("invalid number") }
+}
+
+priv fn Scan.number(mut s: Scan) fails { Slip } {
+    let from = s.at
+    if s.here() == '-' { s.at += 1 }
+    s.digit()?
+    if s.text[s.at - 1] == '0' {
+        if is_digit(s.here()) { fail s.wrong_next("invalid number") }
+    } else {
+        s.digits()
+    }
+    let plain = true
+    if s.here() == '.' {
+        plain = false
+        s.at += 1
+        let start = s.at
+        s.digits()
+        if s.at == start { fail s.wrong_next(if s.ended() && !s.raw { "EOF while parsing a value" } else { "invalid number" }) }
+    }
+    if s.here() == 'e' || s.here() == 'E' {
+        plain = false
+        s.at += 1
+        if s.here() == '+' || s.here() == '-' { s.at += 1 }
+        s.digit()?
+        s.digits()
+    }
+    if s.raw || plain && s.at - from < 300 { return }
+    let x: f64 = std.num.parse_f64(std.text.from_utf8_lossy(s.text[from..s.at])) ?? 0.0
+    if x.is_infinite() { fail s.wrong("number out of range") }
+}
+
+priv const LOW: [u8; 16] = [1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 5, 1, 1, 1]
+priv const HIGH: [u8; 16] = [1, 1, 2, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Reads past a string, from its first quote on.
+pub fn Scan.string(mut s: Scan) fails { Slip } {
+    s.at += 1
+    let start = s.at
+    while true {
+        s.at = std.bytes.find_stop_nibble(s.text, s.at, s.text.len(), LOW, HIGH)
+        if s.ended() { fail s.wrong("EOF while parsing a string") }
+        let c = s.text[s.at]
+        if c == '"' { break }
+        if c != '\\' {
+            if !s.raw { s.at += 1 }
+            fail s.wrong("control character (\\u0000-\\u001F) found while parsing a string")
+        }
+        s.at += 1
+        s.escape()?
+    }
+    s.at += 1
+    if !std.bytes.is_valid_utf8_range(s.text, start, s.at - 1) { fail s.wrong("invalid unicode code point") }
+}
+
+priv fn Scan.escape(mut s: Scan) fails { Slip } {
+    if s.ended() { fail s.wrong("EOF while parsing a string") }
+    let c = s.text[s.at]
+    s.at += 1
+    if c != 'u' {
+        if c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't' { return }
+        fail s.wrong("invalid escape")
+    }
+    let n = s.hex()?
+    if n < 0xd800 || n > 0xdfff { return }
+    s.halves = true
+    if s.raw { return }
+    if n >= 0xdc00 { fail s.wrong("lone leading surrogate in hex escape") }
+    let pair: [u8; 2] = ['\\', 'u']
+    for want in pair {
+        if s.ended() { fail s.wrong("EOF while parsing a string") }
+        s.at += 1
+        if s.text[s.at - 1] != want { fail s.wrong("unexpected end of hex escape") }
+    }
+    let m = s.hex()?
+    if m < 0xdc00 || m > 0xdfff { fail s.wrong("lone leading surrogate in hex escape") }
+}
+
+/// Four hexadecimal digits.
+priv fn Scan.hex(mut s: Scan) -> u32 fails { Slip } {
+    if s.at + 4 > s.text.len() {
+        s.at = s.text.len()
+        fail s.wrong("EOF while parsing a string")
+    }
+    let n: u32 = 0
+    let good = true
+    for c in s.text[s.at..s.at + 4] {
+        match hex_value(c) { .Some(v) => n = n * 16 + v.to_u32(), .None => good = false }
+    }
+    s.at += 4
+    if !good { fail s.wrong("invalid escape") }
+    n
+}
+
+/// What a value is, as a complaint about its type calls it.
+pub fn Scan.what(s: Scan, from: u64, to: u64) -> str {
+    let t: str = std.text.from_utf8_lossy(s.text[from..to])
+    let c = s.text[from]
+    if c == '"' {
+        let doc = std.json.Doc.new()
+        doc.parse_bytes_into(s.text[from..to]) ?? ()
+        return "string ${rust_quoted(doc.root().as_str() ?? "")}"
+    }
+    if c == '[' { "sequence" }
+    else if c == 'n' { "null" }
+    else if c == 't' || c == 'f' { "boolean `$t`" }
+    else if c == '{' { "map" }
+    else if t.contains(".") || t.contains("e") || t.contains("E") || t == "-0" {
+        let out = std.bytes.Bytes.new()
+        push_f64(mut out, std.num.parse_f64(t) ?? 0.0)
+        "floating point `${std.text.from_utf8_lossy(out.view_of())}`"
+    }
+    else { "integer `$t`" }
+}
+
+priv fn hex_text(x: u32) -> str { if x < 16 { "0123456789abcdef"[x.to_u64()..x.to_u64() + 1].clone() } else { "${hex_text(x / 16)}${hex_text(x % 16)}" } }
+
+/// Text the way Rust shows it to programmers.
+fn rust_quoted(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        let x = c
+        out.push(
+            if x == 34 { "\\\"" } else if x == 92 { "\\\\" } else if x == 10 { "\\n" } else if x == 13 { "\\r" } else if x == 9 { "\\t" } else if x == 0 { "\\0" }
+            else if x < 32 || x > 126 && x < 160 { "\\u{${hex_text(x)}}" } else { std.text.from_scalar(c) }
+        )
+    }
+    out.push("\"")
+    out
+}
+
+/// Adds a JSON text that has been read before the way serde_json writes it: without spaces, with no more
+/// escapes than needed, and with numbers in their shortest form.
+pub fn push_tidy(mut out: std.bytes.Bytes, text: [u8]) {
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        let c = text[at]
+        if c == '"' {
+            at = std.bytes.find_byte2(text, at + 1, text.len(), '"', '\\')
+            if text[at] == '"' {
+                at += 1
+                out.push_bytes(text[from..at])
+                continue
+            }
+            out.push_bytes(text[from..at])
+            while text[at] != '"' {
+                at += push_escaped(mut out, text, at)
+                let end = std.bytes.find_byte2(text, at, text.len(), '"', '\\')
+                out.push_bytes(text[at..end])
+                at = end
+            }
+            out.push_byte('"')
+            at += 1
+        } else if c == '-' || is_digit(c) {
+            while at < text.len() && (is_digit(text[at]) || text[at] == '.' || text[at] == '-' || text[at] == '+' || text[at] == 'e' || text[at] == 'E') { at += 1 }
+            push_number(mut out, text[from..at])
+        } else {
+            if c != ' ' && c != '\n' && c != '\r' && c != '\t' { out.push_byte(c) }
+            at += 1
+        }
+    }
+}
+
+/// Adds what an escape stands for, escaped again if it has to be. Gives the length of the escape.
+priv fn push_escaped(mut out: std.bytes.Bytes, text: [u8], at: u64) -> u64 {
+    let c = text[at + 1]
+    if c != 'u' {
+        if c != '/' { out.push_byte('\\') }
+        out.push_byte(c)
+        return 2
+    }
+    let n = hex_at(text, at + 2)
+    if n >= 0xd800 && n < 0xdc00 && at + 12 <= text.len() && text[at + 6] == '\\' && text[at + 7] == 'u' {
+        let m = hex_at(text, at + 8)
+        if m >= 0xdc00 && m < 0xe000 {
+            out.push_str(std.text.from_scalar(0x10000 + ((n - 0xd800) << 10) + (m - 0xdc00)))
+            return 12
+        }
+    }
+    if n == '"' || n == '\\' {
+        out.push_byte('\\')
+        out.push_byte(n.to_u8())
+    } else if n >= 0x20 && (n < 0xd800 || n > 0xdfff) {
+        out.push_str(std.text.from_scalar(n))
+    } else if n == 8 { out.push_str("\\b") } else if n == 9 { out.push_str("\\t") } else if n == 10 { out.push_str("\\n") }
+    else if n == 12 { out.push_str("\\f") } else if n == 13 { out.push_str("\\r") }
+    else if n < 0x20 { out.push_str("\\u00${if n < 16 { "0" } else { "" }}${hex_text(n)}") }
+    // Half of a pair stands for nothing.
+    else { out.push_bytes(text[at..at + 6]) }
+    6
+}
+
+priv fn hex_at(text: [u8], at: u64) -> u32 {
+    let n: u32 = 0
+    for c in text[at..at + 4] { n = n * 16 + (hex_value(c) ?? 0).to_u32() }
+    n
+}
+
+fn push_number(mut out: std.bytes.Bytes, text: [u8]) {
+    let point = std.bytes.find_byte(text, 0, text.len(), '.')
+    if std.bytes.find_byte2(text, 0, text.len(), 'e', 'E') == text.len() {
+        if point < text.len() {
+            // Up to 15 digits come back as they are, except that those after `0.0` may need an exponent.
+            let small = text[point + 1] == '0' && text[point - 1] == '0' && (point == 1 || text[0] == '-')
+            if text.len() <= 16 && !small && (text[text.len() - 1] != '0' || point + 2 == text.len()) { return out.push_bytes(text) }
+        } else if text.len() < 19 && !text.eq("-0") {
+            return out.push_bytes(text)
+        } else if !text.eq("-0") {
+            let s: str = std.text.from_utf8_lossy(text)
+            let whole: Option<u64> = try std.num.parse_u64(s)
+            let below: Option<i64> = try std.num.parse_i64(s)
+            if whole is .Some(_) || below is .Some(_) { return out.push_bytes(text) }
+        }
+    }
+    let x: f64 = std.num.parse_f64(std.text.from_utf8_lossy(text)) ?? 0.0
+    if x.is_infinite() { out.push_bytes(text) } else { push_f64(mut out, x) }
+}

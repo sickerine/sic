@@ -11,7 +11,7 @@ import urllib.error
 
 
 @contextmanager
-def server(binary, work):
+def server(binary, work, *, allow_loopback=False):
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -19,7 +19,8 @@ def server(binary, work):
         with open(Path(tmp)/"log", "w") as log:
             proc = subprocess.Popen([binary, "--http-addr", addr, "--no-analytics",
                                      "--db-path", "db", "--max-indexing-threads", "4",
-                                     "--max-indexing-memory", "2GiB"], cwd=tmp, stdout=log, stderr=log)
+                                     "--max-indexing-memory", "2GiB",
+                                     *(["--experimental-allowed-ip-networks", "127.0.0.1/32"] if allow_loopback else [])], cwd=tmp, stdout=log, stderr=log)
             def call(route, body=None, method=None):
                 req = urllib.request.Request("http://"+addr+route,
                     body if isinstance(body, bytes) else None if body is None else json.dumps(body).encode(),

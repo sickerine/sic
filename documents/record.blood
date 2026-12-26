@@ -2,8 +2,12 @@ namespace sic.documents
 
 @inline
 priv fn Writer.literal(mut w: Writer, b: [u8], raw: [u8]) {
-    let start = word32(b, 4 + BYTE * 16)
-    for c in raw { w.codes.push(std.bytes.load_u32_le(b, start + c.to_u64() * 8)) }
+    let group = BYTE
+    for c in raw {
+        let start = word32(b, directory(group))
+        w.codes.push(std.bytes.load_u32_le(b, start + c.to_u64() * 8))
+        group = following(c)
+    }
 }
 
 priv fn Writer.words(mut w: Writer, b: [u8], raw: [u8]) {
@@ -13,120 +17,474 @@ priv fn Writer.words(mut w: Writer, b: [u8], raw: [u8]) {
         let pos = find(b, WORD, 0, token)
         if word32(b, pos + 4) != 0 { let _ = w.put(b, pos) }
         else {
-            if w.put(b, find(b, WORD, token.len() + 1, token)) == 0 { w.plain(token.len()) }
-            w.literal(b, token)
+            let group = bank(token)
+            let rare = find(b, RARE + group, 0, token)
+            let tag = if word32(b, rare + 4) == 0 { 0 } else { find(b, WORD, BANK + group, token) }
+            if tag != 0 && word32(b, tag + 4) != 0 {
+                let _ = w.put(b, tag)
+                let _ = w.put(b, rare)
+            } else {
+                if w.put(b, find(b, WORD, token.len() + 1, token)) == 0 { w.plain(token.len()) }
+                w.literal(b, token)
+            }
         }
     }
     let _ = w.put(b, find(b, WORD, 1, raw))
 }
 
-fn compress(b: [u8], json: [u8], mut out: std.bytes.Bytes) {
-    let w = Writer { codes: Vec.with_capacity<u32>(json.len() / 4 + 16) }
-    let history = History {}
-    let previous: u64 = 0
-    let at: u64 = 0
-    while true {
-        let part = step(json, mut at)
-        let gap = w.put(b, find(b, previous, 0, part.gap))
-        let context: u64 = 0
-        if gap == 0 {
-            w.plain(part.gap.len() >> 16)
-            w.plain(part.gap.len())
-            w.literal(b, part.gap)
-        } else { context = word16(b, gap - TEXT + 2) }
-        if part.raw.len() == 0 {
-            let code = w.put(b, find(b, context + 1, 1, part.raw))
-            if code == 0 { w.words(b, part.raw) }
-            break
+priv fn shape_matches(shape: [u8], src: [u8], cells: [Cell], i: u64) -> bool {
+    let at: u64 = 1
+    let j = i + 1
+    while at < shape.len() {
+        if j >= cells[i].after.to_u64() { return false }
+        let n = word16(shape, at + 2)
+        if !cells[j].name(src).eq(shape[at + 4..at + 4 + n]) { return false }
+        at += 4 + n
+        j = cells[j].after.to_u64()
+    }
+    j == cells[i].after.to_u64()
+}
+
+priv fn object_choice(b: [u8], src: [u8], mut cells: Vec<Cell>, i: u64, dir: u64) -> u64 {
+    let start = word32(b, dir)
+    let n = std.num.min(word32(b, dir + 4), 64)
+    for k in 1..n {
+        let code = word32(b, start + k * 8 + 4)
+        if code < TEXT { continue }
+        let shape = spelling(b, code)
+        if shape.len() == 0 || shape[0] != '{' || !shape_matches(shape, src, cells, i) { continue }
+        let j = i + 1
+        let at: u64 = 1
+        while at < shape.len() {
+            cells[j].path = word16(shape, at).to_u32()
+            at += 4 + word16(shape, at + 2)
+            j = cells[j].after.to_u64()
         }
-        let distance = history.note(json, at, part.raw)
-        let pos = find(b, context + 1, distance, part.raw)
+        return start + k * 8
+    }
+    start
+}
+
+@inline
+fn lookup(b: [u8], dir: u64, value: [u8]) -> u64 {
+    let slot = std.hash.wyhash(value, 0) & word32(b, dir + 32)
+    word32(b, word32(b, dir + 28) + 4 * slot)
+}
+
+priv fn prediction(b: [u8], path: u64, h: Seen, src: [u8], raw: [u8]) -> u64 {
+    let dir = directory(path)
+    for i in 0..word16(b, dir + 24) {
+        let at = word32(b, dir + 20) + i * RULE
+        let .Some(prev) = h.get(path, word16(b, at), b[at + 2].to_u64()) else { continue }
+        let split = at + 5 + b[at + 3].to_u64()
+        if matches(prev.raw(src), raw, b[at + 5..split], b[split..split + b[at + 4].to_u64()]) { return i + 2 }
+    }
+    let source = word16(b, dir + 26)
+    if source != 0 {
+        if h.get(path, source, 0) is .Some(prev) {
+            let code = lookup(b, dir, prev.raw(src))
+            if code >= TEXT && raw.eq(spelling(b, code)) { return 1 }
+        }
+    }
+    0
+}
+
+fn compress(b: [u8], json: [u8], mut out: std.bytes.Bytes) {
+    let tree = Tree { cells: Vec.with_capacity<Cell>(json.len() / 18 + 16) }
+    if !tree.parse(json) { return }
+    let w = Writer { codes: Vec.with_capacity<u32>(json.len() / 6 + 16) }
+    let history = Seen.new(word32(b, 0))
+    let i: u64 = 0
+    while i < tree.cells.len() {
+        let cell = tree.cells[i]
+        let path = cell.path.to_u64()
+        let dir = directory(path)
+        let raw = cell.raw(json)
+        if raw[0] == '{' || raw[0] == '[' {
+            let pos = word32(b, dir)
+            if raw[0] == '{' {
+                pos = object_choice(b, json, mut tree.cells, i, dir)
+            } else {
+                if cell.count.to_u64() < LONG_ARRAY - ARRAY { pos = find(b, path, ARRAY + cell.count.to_u64(), raw) }
+                if word32(b, pos + 4) == 0 { pos = find(b, path, LONG_ARRAY, raw) }
+                let j = i + 1
+                while j < cell.after.to_u64() {
+                    tree.cells[j].path = word16(b, dir + 16).to_u32()
+                    j = tree.cells[j].after.to_u64()
+                }
+            }
+            let kind = w.put(b, pos)
+            if kind == LONG_ARRAY {
+                w.plain(cell.count.to_u64())
+                w.plain(cell.count.to_u64() >> 16)
+            }
+            if kind == 0 {
+                if i == 0 { return }
+                w.words(b, raw)
+                i = cell.after.to_u64()
+            } else { i += 1 }
+            continue
+        }
+        let choice = prediction(b, path, history, json, raw)
+        let pos = find(b, path, choice, raw)
+        if choice != 0 && word32(b, pos + 4) == 0 { pos = find(b, path, 0, raw) }
         if word32(b, pos + 4) == 0 {
             let buf: [u8; 96] = [0u8; 96]
-            let n = pattern(part.raw, mut buf)
-            if n > 0 { pos = find(b, context + 1, 0, buf[..n]) }
-            if w.put(b, pos) == 0 { w.words(b, part.raw) }
-            else { w.digits(part.raw, buf[..n]) }
+            let n = pattern(raw, mut buf)
+            if n > 0 { pos = find(b, path, 0, buf[..n]) }
+            if word32(b, pos + 4) == 0 && raw[0] == '"' { pos = find(b, path, QUOTED, raw) }
+            let code = w.put(b, pos)
+            if code == 0 { w.words(b, raw) }
+            else if code == QUOTED { w.words(b, raw[1..raw.len() - 1]) }
+            else { w.digits(raw, buf[..n]) }
         } else { let _ = w.put(b, pos) }
-        previous = context
+        if word16(b, dir + 18) >= TRACK { history.add(path, cell.from.to_u64(), cell.to.to_u64()) }
+        i += 1
     }
     w.finish(mut out)
 }
 
 @inline
-priv fn Reader.literal(mut r: Reader, b: [u8], data: [u8], n: u64, limit: u64, mut out: std.bytes.Bytes) fails { Error } {
+priv fn Reader.literal(mut r: Reader, b: [u8], data: [u8], n: u64, first: u8, limit: u64, mut out: std.bytes.Bytes) fails { Error } {
     if n > limit - out.len() { fail Error.Record }
+    let group = following(first)
     for _ in 0..n {
-        let code = r.take(b, data, BYTE)?
-        out.push_byte((code - 2).to_u8())
+        let c = (r.take(b, data, group)? - 2).to_u8()
+        out.push_byte(c)
+        group = following(c)
     }
+}
+
+// Copy whole words when the model has room for the load. Only the requested
+// spelling is visible to later copies.
+@inline(always)
+priv fn emit_bytes(b: [u8], at: u64, n: u64, mut out: std.bytes.Bytes) {
+    if n <= 32 && at + 32 <= b.len() {
+        let end = out.len() + n
+        out.push_u64_le(std.bytes.load_u64_le(b, at))
+        out.push_u64_le(std.bytes.load_u64_le(b, at + 8))
+        if n > 16 {
+            out.push_u64_le(std.bytes.load_u64_le(b, at + 16))
+            out.push_u64_le(std.bytes.load_u64_le(b, at + 24))
+        }
+        out.truncate(end)
+    } else { out.push_bytes(b[at..at + n]) }
+}
+
+@inline(always)
+priv fn append(b: [u8], code: u64, limit: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if code < TEXT { fail Error.Record }
+    let at = code - TEXT
+    let n = word16(b, at)
+    if n > limit - out.len() { fail Error.Record }
+    emit_bytes(b, at + 4, n, mut out)
 }
 
 @inline
-priv fn append(b: [u8], code: u64, limit: u64, mut out: std.bytes.Bytes) fails { Error } {
-    if code < TEXT { fail Error.Record }
-    let raw = spelling(b, code)
-    if raw.len() > limit - out.len() { fail Error.Record }
-    out.push_bytes(raw)
+priv fn Reader.word(mut r: Reader, b: [u8], data: [u8]) -> u64 fails { Error } {
+    let word = r.take(b, data, WORD)?
+    if word < BANK || word >= TEXT { return word }
+    let id = r.take(b, data, RARE + word - BANK)?
+    if id < TEXT { fail Error.Record }
+    id
 }
 
 priv fn Reader.words(mut r: Reader, b: [u8], data: [u8], limit: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let space = false
     while true {
-        let word = r.take(b, data, WORD)?
+        let word = r.word(b, data)?
         if word == 1 { return }
-        let start = out.len()
         if word < TEXT {
             let n = if word == 0 { r.plain(data)? } else { word - 1 }
-            r.literal(b, data, n, limit, mut out)?
+            if n == 0 || n > 255 { fail Error.Record }
+            let first = (r.take(b, data, BYTE)? - 2).to_u8()
+            if space && letter(first) { punctuation(mut out, ' ', limit)? }
+            punctuation(mut out, first, limit)?
+            r.literal(b, data, n - 1, first, limit, mut out)?
+            space = n < 255 && letter(first)
+        } else {
+            let token = spelling(b, word)
+            if token.len() == 0 { fail Error.Record }
+            if space && letter(token[0]) { punctuation(mut out, ' ', limit)? }
+            append(b, word, limit, mut out)?
+            space = token.len() < 255 && letter(token[0])
         }
-        else { append(b, word, limit, mut out)? }
-        if out.len() == start { fail Error.Record }
     }
 }
 
-fn expand(b: [u8], data: [u8], limit: u64, mut out: std.bytes.Bytes) fails { Error } {
-    if data.len() < 4 || data.len() % 2 != 0 || b.len() == 0 { fail Error.Record }
+fn reader(data: [u8]) -> Reader fails { Error } {
+    if data.len() < 4 || data.len() % 2 != 0 { fail Error.Record }
     let end = data.len() - 4
     let r = Reader { x: word32(data, end), left: end }
     if r.x < 65536 { fail Error.Record }
-    let context: u64 = 0
-    let count: u64 = 0
-    let places: [u64; 256] = [0u64; 256]
-    out.reserve(std.num.min(limit, 65536))
-    while true {
-        let gap = r.take(b, data, context)?
-        if gap == 0 {
-            let high = r.plain(data)?
-            let n = (high << 16) | r.plain(data)?
-            r.literal(b, data, n, limit, mut out)?
-            context = 0
-        } else {
-            append(b, gap, limit, mut out)?
-            context = word16(b, gap - TEXT + 2)
-        }
-        let code = r.take(b, data, context + 1)?
-        let start = out.len()
-        if code == 1 { break }
-        if code == 0 {
-            r.words(b, data, limit, mut out)?
-            if out.len() == start { break }
-        } else if code >= TEXT {
-            let raw = spelling(b, code)
-            if raw.len() > 0 && raw[0] == 0 { r.number(data, raw, limit, mut out)? }
-            else { append(b, code, limit, mut out)? }
-        }
-        else {
-            let distance = code - 1
-            if distance > count || distance > 255 { fail Error.Record }
-            let place = places[(count - distance) & 255]
-            let n = place & 0xffff_ffff
-            if n > limit - start { fail Error.Record }
-            out.resize(start + n, 0)
-            out.copy_within(start, place >> 32, n)
-        }
-        if out.len() == start { fail Error.Record }
-        places[count & 255] = (start << 32) | (out.len() - start)
-        count += 1
+    r
+}
+
+priv fn recover(b: [u8], path: u64, code: u64, seen: Seen, limit: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let dir = directory(path)
+    if code == 1 {
+        let source = word16(b, dir + 26)
+        if source == 0 { fail Error.Record }
+        let .Some(prev) = seen.get(path, source, 0) else { fail Error.Record }
+        let id = lookup(b, dir, prev.raw(out))
+        append(b, id, limit, mut out)?
+        return
     }
-    if out.len() != limit || r.left != 0 || r.x != 65536 { fail Error.Record }
+    if code - 2 >= word16(b, dir + 24) { fail Error.Record }
+    let at = word32(b, dir + 20) + (code - 2) * RULE
+    let .Some(prev) = seen.get(path, word16(b, at), b[at + 2].to_u64()) else { fail Error.Record }
+    let old = b[at + 3].to_u64()
+    let new = b[at + 4].to_u64()
+    let from = prev.from.to_u64()
+    let to = prev.to.to_u64()
+    if old > to - from || !out.view_range(from, from + old).eq(b[at + 5..at + 5 + old]) { fail Error.Record }
+    let n = to - from - old
+    if new + n > limit - out.len() { fail Error.Record }
+    out.push_bytes(b[at + 5 + old..at + 5 + old + new])
+    let dest = out.len()
+    out.resize(dest + n, 0)
+    out.copy_within(dest, from + old, n)
+}
+
+@inline
+priv fn punctuation(mut out: std.bytes.Bytes, c: u8, limit: u64) fails { Error } {
+    if out.len() >= limit { fail Error.Record }
+    out.push_byte(c)
+}
+
+priv fn Reader.skip_words(mut r: Reader, b: [u8], data: [u8], limit: u64) fails { Error } {
+    let n: u64 = 0
+    while true {
+        let word = r.word(b, data)?
+        if word == 1 { return }
+        let size = if word >= TEXT { spelling(b, word).len() } else if word == 0 { r.plain(data)? } else { word - 1 }
+        if size == 0 || size > limit - n { fail Error.Record }
+        n += size
+        if word < TEXT {
+            let group = BYTE
+            for _ in 0..size { group = following((r.take(b, data, group)? - 2).to_u8()) }
+        }
+    }
+}
+
+priv fn Reader.value(mut r: Reader, b: [u8], data: [u8], limit: u64, path: u64, depth: u64,
+    emit: bool, need: [u8], mut seen: Seen, mut out: std.bytes.Bytes) fails { Error } {
+    if depth > std.json.MAX_DEPTH { fail Error.Record }
+    let code = r.take(b, data, path)?
+    if code >= ARRAY && code < QUOTED {
+        if emit { punctuation(mut out, '[', limit)? }
+        let child = word16(b, directory(path) + 16)
+        let n = code - ARRAY
+        if code == LONG_ARRAY {
+            n = r.plain(data)?
+            n |= r.plain(data)? << 16
+            if n > limit { fail Error.Record }
+        }
+        for i in 0..n {
+            if emit && i != 0 { punctuation(mut out, ',', limit)? }
+            r.value(b, data, limit, child, depth + 1, emit, need, mut seen, mut out)?
+        }
+        if emit { punctuation(mut out, ']', limit)? }
+        return
+    }
+    if code >= TEXT {
+        let raw = spelling(b, code)
+        if raw.len() == 0 { fail Error.Record }
+        if raw[0] == '{' {
+            if emit { punctuation(mut out, '{', limit)? }
+            let at: u64 = 1
+            while at < raw.len() {
+                let child = word16(raw, at)
+                let n = word16(raw, at + 2)
+                if emit {
+                    if at > 1 { punctuation(mut out, ',', limit)? }
+                    if n > limit - out.len() { fail Error.Record }
+                    emit_bytes(b, code - TEXT + 8 + at, n, mut out)
+                }
+                at += 4 + n
+                r.value(b, data, limit, child, depth + 1, emit, need, mut seen, mut out)?
+            }
+            if emit { punctuation(mut out, '}', limit)? }
+            return
+        }
+    }
+    if !emit && need[path] == 0 {
+        if code == 0 || code == QUOTED { r.skip_words(b, data, limit)? }
+        else if code >= TEXT {
+            let raw = spelling(b, code)
+            if raw[0] == 0 {
+                if raw.len() < 3 { fail Error.Record }
+                r.skip_digits(data, raw[2].to_u64())?
+            }
+        }
+        return
+    }
+    let start = out.len()
+    if code == QUOTED {
+        punctuation(mut out, '"', limit)?
+        r.words(b, data, limit, mut out)?
+        punctuation(mut out, '"', limit)?
+    } else if code == 0 { r.words(b, data, limit, mut out)? }
+    else if code < ARRAY { recover(b, path, code, seen, limit, mut out)? }
+    else {
+        let raw = spelling(b, code)
+        if raw[0] == 0 { r.number(data, raw, limit, mut out)? }
+        else { append(b, code, limit, mut out)? }
+    }
+    if out.len() == start { fail Error.Record }
+    if word16(b, directory(path) + 18) >= TRACK && out.byte(start) != '{' && out.byte(start) != '[' { seen.add(path, start, out.len()) }
+}
+
+fn expand(b: [u8], data: [u8], limit: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if b.len() == 0 { fail Error.Record }
+    let r = reader(data)?
+    let seen = Seen.new(word32(b, 0))
+    out.reserve(limit + 32)
+    r.value(b, data, limit, ROOT, 0, true, b[..0], mut seen, mut out)?
+    if out.len() != limit || out.byte(0) != 123 || out.byte(limit - 1) != 125 || r.left != 0 || r.x != 65536 { fail Error.Record }
+}
+
+// Include descendants of selected fields and every source of a copy or lookup.
+priv fn sources(b: [u8], mut need: Vec<u8>) {
+    let n = need.len()
+    for path in PATHS..n {
+        if need[word16(b, directory(path) + 18) & (TRACK - 1)] != 0 { need[path] = 1 }
+    }
+    let work: Vec<u64> = []
+    for path in 0..n { if need[path] != 0 { work.push(path) } }
+    let i: u64 = 0
+    while i < work.len() {
+        let dir = directory(work[i])
+        i += 1
+        for j in 0..word16(b, dir + 24) + 1 {
+            let source = if j == 0 { word16(b, dir + 26) } else { word16(b, word32(b, dir + 20) + (j - 1) * RULE) }
+            if source != 0 && need[source] == 0 { need[source] = 1; work.push(source) }
+        }
+    }
+}
+
+priv fn Reader.root(mut r: Reader, b: [u8], data: [u8]) -> u64 fails { Error } {
+    if b.len() == 0 { fail Error.Record }
+    let code = r.take(b, data, ROOT)?
+    if code < TEXT { fail Error.Record }
+    let shape = spelling(b, code)
+    if shape.len() == 0 || shape[0] != '{' { fail Error.Record }
+    code
+}
+
+priv fn key_text(shape: [u8], at: u64, n: u64) -> [u8] from { shape } fails { Error } {
+    if n < 3 { fail Error.Record }
+    shape[at + 5..at + 2 + n]
+}
+
+fn select_field(b: [u8], data: [u8], limit: u64, name: str, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    let r = reader(data)?
+    let code = r.root(b, data)?
+    let shape = spelling(b, code)
+    let at: u64 = 1
+    while at < shape.len() {
+        let n = word16(shape, at + 2)
+        let key = key_text(shape, at, n)?
+        let equal = if key.find_byte(0, key.len(), '\\') == key.len() { key.eq(name) }
+            else { try { std.json.key_str(key)? == name } catch { _ => fail Error.Record } }
+        if equal { break }
+        at += 4 + n
+    }
+    if at >= shape.len() { return false }
+    let need = Vec.filled<u8>(word32(b, 0), 0)
+    need[word16(shape, at)] = 1
+    sources(b, mut need)
+    let seen = Seen.new(need.len())
+    let j: u64 = 1
+    while j < at {
+        r.value(b, data, limit, word16(shape, j), 1, false, need, mut seen, mut out)?
+        j += 4 + word16(shape, j + 2)
+    }
+    let start = out.len()
+    r.value(b, data, limit, word16(shape, at), 1, true, need, mut seen, mut out)?
+    out.consume(start)
+    true
+}
+
+/// A page's requested top-level fields. Reuse across records and models.
+pub struct Selection {
+    priv names: Map<str, bool> = Map.new()
+    priv hash: u64 = 0
+    priv shape: u64 = 0
+    priv offsets: Vec<u64> = []
+    priv need: Vec<u8> = []
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Selects exact names. Missing and duplicate names add no fields.
+pub fn Selection.new(names: [str]) -> Selection {
+    let pick = Selection {}
+    for name in names { pick.names.insert(name.clone(), true) }
+    pick
+}
+
+// A shape stores keys in document order. Cache the matching offsets and
+// dependencies for as long as the shape and model stay the same.
+priv fn Selection.resolve(mut pick: Selection, b: [u8], hash: u64, code: u64, shape: [u8]) fails { Error } {
+    if pick.hash == hash && pick.shape == code { return }
+    pick.shape = 0
+    pick.offsets.clear()
+    pick.need = Vec.filled<u8>(word32(b, 0), 0)
+    let at: u64 = 1
+    while at < shape.len() {
+        let n = word16(shape, at + 2)
+        let key = key_text(shape, at, n)?
+        let wanted = if key.find_byte(0, key.len(), '\\') == key.len() { pick.names.contains_bytes(key) }
+            else { try { pick.names.contains(std.json.key_str(key)?) } catch { _ => fail Error.Record } }
+        if wanted {
+            pick.offsets.push(at)
+            pick.need[word16(shape, at)] = 1
+            if pick.offsets.len() == pick.names.len() { break }
+        }
+        at += 4 + n
+    }
+    sources(b, mut pick.need)
+    pick.hash = hash
+    pick.shape = code
+}
+
+fn Selection.read(mut pick: Selection, b: [u8], hash: u64, data: [u8], limit: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let r = reader(data)?
+    let code = r.root(b, data)?
+    let shape = spelling(b, code)
+    pick.resolve(b, hash, code, shape)?
+    if pick.offsets.is_empty() { return }
+    let seen = Seen.new(pick.need.len())
+    pick.scratch.clear()
+    let at: u64 = 1
+    for pos in pick.offsets {
+        while at < pos {
+            r.value(b, data, limit, word16(shape, at), 1, false, pick.need, mut seen, mut pick.scratch)?
+            at += 4 + word16(shape, at + 2)
+        }
+        let start = pick.scratch.len()
+        r.value(b, data, limit, word16(shape, pos), 1, true, pick.need, mut seen, mut pick.scratch)?
+        if out.len() > 1 { out.push_byte(',') }
+        at = pos + 4 + word16(shape, pos + 2)
+        out.push_bytes(shape[pos + 4..at])
+        out.push_bytes(pick.scratch.view_range(start, pick.scratch.len()))
+    }
+}
+
+fn Selection.raw(pick: Selection, data: [u8], mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let p = std.json.Pull.new(data)
+    p.enter_object()?
+    let scratch = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while count < pick.names.len() {
+        let before = p.offset()
+        let .Some(key) = p.next_field_key_bytes(mut scratch)? else { break }
+        if pick.names.contains_bytes(key) {
+            let start = data.find_byte(before, p.offset(), '"')
+            p.skip_value()?
+            if count != 0 { out.push_byte(',') }
+            out.push_bytes(data[start..p.offset()])
+            count += 1
+        } else { p.skip_value()? }
+    }
 }

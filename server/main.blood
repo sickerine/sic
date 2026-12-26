@@ -1,10 +1,26 @@
 namespace sic.server
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads.Live } {
-        try { start()? } catch {
-            std.sys.IoError { path, kind } => {
+    provide { std.sys.Host, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads.Live, std.tasks.PoolTasks, Alarms } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
+            std.sys.Stdio.write_out("sic 1.60.1\n") ?? ()
+            return 0
+        }
+        try {
+            let options = Options.read(args)?
+            start(move options)?
+        } catch {
+            Refusal { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 2
+            }
+            std.sys.IoError { kind, .. } => {
                 std.sys.Stdio.eprintln("${kind.message()}")
+                return 1
+            }
+            sic.tasks.Error { message, .. } => {
+                std.sys.Stdio.eprintln(message)
                 return 1
             }
         }
@@ -12,39 +28,110 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn start() needs { std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads } fails { std.sys.IoError } {
-    let address = std.sys.SocketAddr.parse("127.0.0.1:7912") ?? fail std.sys.IoError { path: "", kind: .Invalid }
-    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { reuse_addr: true, backlog: 1024 })?
-    defer std.sys.Net.close_quiet(move listener)
-    let app = std.sync.Shared.new(move App.new(Options {})?)
+/// Writes what goes wrong while nobody waits for an answer to the standard error output.
+priv layer Alarms: std.Log needs { std.os.Libc } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level == .Error }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) { std.os.write_stderr("error: $msg\n") }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+/// How many threads of each kind there are.
+priv const THREADS: u64 = 10
+
+/// The addresses a text such as `localhost:7700` stands for.
+priv fn addresses(text: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Refusal } {
+    if (try std.sys.SocketAddr.parse(text)) is .Ok(a) { return [a] }
+    let cut = text.rfind(":") ?? fail Refusal { message: "Error: invalid socket address" }
+    let port = std.num.parse_u64(text[cut + 1..text.len()]) ?? fail Refusal { message: "Error: invalid port value" }
+    if port > 65535 { fail Refusal { message: "Error: invalid port value" } }
+    let host = text[0..cut].clone()
+    let hosts = std.sys.Dns.resolve(host) ?? fail Refusal { message: "Error: failed to lookup address information of `${host}`" }
+    std.sys.SocketAddr.from_dns(hosts, port.to_u16()) ?? fail Refusal { message: "Error: invalid socket address" }
+}
+
+priv fn start(move options: Options)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
+    fails { std.sys.IoError, sic.tasks.Error, Refusal }
+{
+    // From here on the signals come to us, on whatever thread, so this is first.
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let listeners: Vec<std.os.Fd> = Vec.new_linear()
+    defer Vec.drain_with(move listeners) { move l => std.sys.Net.close_quiet(move l) }
+    let failed: Option<std.sys.IoError> = .None
+    for a in addresses(options.address)? {
+        match try std.sys.Net.listen(a, std.sys.ListenOptions { reuse_addr: true, backlog: 1024 }) {
+            .Ok(l) => { listeners.push_linear(move l) }
+            .Err(e) => { failed = .Some(e) }
+        }
+    }
+    // `localhost` is two addresses, and a machine may have only one of them.
+    if listeners.len() == 0 { fail failed ?? std.sys.IoError { path: "", kind: .Invalid } }
+    let engine = sic.tasks.Engine.open(options.engine.clone())?
+    defer sic.tasks.Engine.close(move engine)
+    let every = options.snapshot_every
+    let app = std.sync.Shared.new(move App.new(move options)?)
     defer std.sync.Shared.release_with(move app) { move a => App.close(move a) }
     let jobs = std.sync.Channel.unbounded<Job>()
     defer std.sync.Channel.release(move jobs)
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
-    for i in 0..20u64 {
-        let post = Post { app: app.share(), put: jobs.sink(), take: jobs.with_receiver({ r => r.share() }), quick: i < 10 }
+    defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    let own: u64 = if every is .Some(_) { 2 } else { 1 }
+    let variables = std.sys.Env.snapshot()
+    for i in 0..2 * THREADS + own + listeners.len() {
+        let post = Post {
+            app: app.share(), engine: engine.share(), put: jobs.sink(), take: jobs.with_receiver({ r => r.share() }), variables: variables.clone()
+            duty: if i < THREADS { .Quick } else if i < 2 * THREADS { .Patient } else if i == 2 * THREADS { .Work }
+                else if i < 2 * THREADS + own { .Save { every: every ?? 0 } }
+                else { .Accept { listener: listeners[i - 2 * THREADS - own].borrow().raw_fd() } }
+        }
         if start_thread(move post) is .Some(t) { threads.push_linear(move t) }
     }
-    std.sync.Shared.with(app) { a => a.accept(listener) }
-    // Nothing gets here: the process ends with a signal.
-    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    while std.sys.Signals.wait(watcher, .None)? is .None {}
+    // What was promised is on the disk, so there's nothing to wait for.
+    std.os.exit(0)
 }
+
+/// What a thread does.
+@derive(Copy, Eq)
+priv enum Duty { Quick, Patient, Work, Accept { listener: i32 }, Save { every: u64 } }
 
 /// What a thread starts with.
 priv linear struct Post {
     app: std.sync.Shared<App>
+    engine: sic.tasks.Engine
     put: std.sync.Sink<Job>
     take: std.sync.Receiver<Job>
-    quick: bool
+    variables: std.sys.EnvMap
+    duty: Duty
+}
+
+/// The state of the layers has to be the thread's own, so each thread has its own way out.
+priv fn App.run(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.KqueueSys, std.os.EpollSys, std.tasks.Tasks, std.Log } {
+    provide {
+        std.sys.Env.Fixed(post.variables.clone()), std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(a.options.reach.clone())
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        match post.duty {
+            .Quick => a.serve(post.engine, post.put),
+            .Patient => a.attend(post.engine, post.take),
+            .Accept { listener } => a.accept(listener),
+            .Work => post.engine.work(),
+            .Save { every } => {
+                while true {
+                    std.time.sleep(std.time.nanos(every.saturating_mul(1_000_000_000)))
+                    let _ = try post.engine.enqueue(.Snapshot, .None)
+                }
+            }
+        }
+    }
 }
 
 priv fn start_thread(move post: Post) -> Option<std.sys.Thread<()>>
-    needs { std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
 {
-    let made = std.sys.Thread.spawn(move post, std.sys.Thread.Options {}, { move post =>
-        std.sync.Shared.with(post.app) { a => if post.quick { a.serve(post.put) } else { a.attend(post.take) } }
-        Post.close(move post)
-    })
+    let made = std.sys.Thread.spawn(move post, std.sys.Thread.Options {}, { move post => { std.sync.Shared.with(post.app) { a => a.run(post) }; Post.close(move post) } })
     match move made {
         .Ok(t) => .Some(move t)
         .Err(e) => {
@@ -55,8 +142,9 @@ priv fn start_thread(move post: Post) -> Option<std.sys.Thread<()>>
     }
 }
 
-priv fn Post.close(move p: Post) {
-    let Post { app, put, take, .. } = move p
+priv fn Post.close(move p: Post) needs { std.sys.Fs } {
+    let Post { app, engine, put, take, .. } = move p
+    sic.tasks.Engine.close(move engine)
     std.sync.Sink.release(move put)
     std.sync.Receiver.release(move take)
     std.sync.Shared.release_with(move app) { move a => App.close(move a) }

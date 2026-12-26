@@ -4,6 +4,8 @@ import json
 import statistics
 import subprocess
 import time
+import tempfile
+from pathlib import Path
 
 from oracle import Oracle
 
@@ -24,7 +26,8 @@ def title(i):
 
 
 def measure(binary, job):
-    output = subprocess.check_output([binary], input=json.dumps(job), text=True)
+    with tempfile.TemporaryDirectory(dir=Path(binary).resolve().parent) as directory:
+        output = subprocess.check_output([binary, directory], input=json.dumps(job), text=True)
     rows = [json.loads(line) for line in output.splitlines()]
     assert len(rows) == len(QUERIES)
     return rows
@@ -44,7 +47,7 @@ def main():
             server.write("POST", "/documents", [dict(r, id=i) for i, r in
                          enumerate(records[start:start + 50000], start)])
         settings = dict(fields=[0, 1], rules=server.call("GET", server.index + "/settings")["rankingRules"])
-        job = dict(settings=settings, records=records, queries=queries)
+        job = dict(settings=settings, queries=queries, documents=[json.dumps(dict(id=i, **d)) for i, d in enumerate(records)])
         expected = []
         samples = {}
         for q in QUERIES:
@@ -62,7 +65,7 @@ def main():
             for q, row, oracle in zip(QUERIES, measure(binary, dict(job, rounds=args.rounds)), expected):
                 assert row["count"] == (len(oracle["hits"]) + oracle["total"]) * (args.rounds + 1)
                 samples[q].append(statistics.median(row["times"]) / 1e6)
-        print("Warm median ms, HTTP including JSON, then Blood in-memory without JSON")
+        print("Warm median ms, HTTP including JSON, then Blood ranking without JSON")
         for q in QUERIES:
             print(repr(q), *samples[q])
 

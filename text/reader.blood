@@ -1,7 +1,13 @@
 namespace sic.text
 
-// Reads text for indexing: the words the walker in `walk.blood` finds, and their positions, only
-// faster.
+// Reads text for indexing: the same words as the walker in `walk.blood` finds, and their
+// positions, only faster.
+//
+// First a value is copied with its ASCII letters lowered, which also shows what's unusual in it.
+// Then the copy is read in blocks of 64 bytes, each turned into bits that say where words start
+// and end. In blocks of ASCII that is all there is to it. Words with other characters are read
+// one character at a time, from the value itself. Groups in a script whose words depend on more
+// than the character at hand go to the walker, and so do whole values that need it.
 
 /// Goes through text word by word, for indexing. Each thread has one and keeps using it.
 pub struct Words {
@@ -11,29 +17,64 @@ pub struct Words {
     pub position: u32
     /// The word's bytes, when there are more than 16.
     priv long: std.bytes.Bytes
-    /// Position of the last word, indexed or not.
-    priv offset: u32
-    /// What was before this: `START` or one of those after it.
-    priv before: u8
-    /// Position of the last word that was indexed.
-    priv place: u32
-    /// Whether the value is being read by `walk`, from `text` if that isn't empty.
-    priv walking: bool
+    /// Whether a value has been started on.
+    priv open: bool
+    priv run: Run
     priv walk: Walk
-    priv text: std.bytes.Bytes
+    /// The value with its ASCII letters lowered, and at least `SPARE` bytes of anything.
+    priv low: Vec<u8>
 }
 
-/// Nothing but separators so far, which don't count.
-priv const START: u8 = 0
-/// Something that normalizes to nothing came first, and from there on separators count.
-priv const NOTHING: u8 = 1
-priv const NEAR: u8 = 2
-priv const FAR_OFF: u8 = 3
+priv const BLOCK: u64 = 64
+/// How far past the end of a value its copy is read.
+priv const SPARE: u64 = 72
+
+/// Where the reading of a value has got to.
+struct Run {
+    /// The block that starts at `base`, a bit for each byte: where words start and what follows
+    /// their last byte. A word that goes on after the block only has a start. A block with
+    /// anything but words of ASCII in Latin has its ends in `mixed` instead of `ends`.
+    priv base: u64
+    priv starts: u64
+    priv ends: u64
+    priv mixed: u64
+    /// Whether the value has nothing more once the block is out of `ends`.
+    priv last: bool
+    /// Bytes of characters outside ASCII.
+    priv wide: u64
+    /// Hard separators. A bit is taken away once there has been a word after it.
+    priv hard: u64
+    /// Where the value ends.
+    priv stop: u64
+    /// Whether there is anything outside ASCII in the value.
+    priv any_wide: bool
+    /// What is read one character at a time.
+    priv at: u64
+    priv piece_end: u64
+    /// Whether there was a hard separator in that since the last word.
+    priv far: bool
+    /// Script of the group.
+    priv script: u8
+    /// Whether the walker is reading, and whether it does so to the end of the value.
+    priv walking: bool
+    priv to_end: bool
+    /// Position of the last word, indexed or not; one less than that of the first before there is
+    /// any.
+    priv offset: u32
+    /// There were no words, so separators don't count.
+    priv fresh: bool
+    /// There were none, but something that normalizes to nothing. From there on separators count.
+    priv nothing: bool
+}
 
 pub fn Words.new() -> Words {
+    let run = Run {
+        base: 0, starts: 0, ends: 0, mixed: 0, last: false, wide: 0, hard: 0, stop: 0, any_wide: false, at: 0, piece_end: 0, far: false
+        script: OTHER, walking: false, to_end: false, offset: 0, fresh: true, nothing: false
+    }
     Words {
-        key: Key { k0: 0, k1: 0, len: 0 }, position: 0, long: std.bytes.Bytes.new(), offset: 0, before: START, place: 0
-        walking: false, walk: Walk.new(), text: std.bytes.Bytes.new()
+        key: Key { k0: 0, k1: 0, len: 0 }, position: 0, long: std.bytes.Bytes.new(), open: false, run
+        walk: Walk.new(), low: Vec.filled<u8>(1024, 0)
     }
 }
 
@@ -42,136 +83,578 @@ pub fn Words.long(w: Words) -> [u8] { w.long.view_of() }
 
 /// Starts on a value of a field. `place` is 0 for the first value the document has for the field,
 /// and what [[Words.place]] returned at the end of the last one for each after that.
+@inline
+@overflow(wrap)
 pub fn Words.start(mut w: Words, place: u32) {
-    w.offset = place
-    w.place = place
-    w.before = START
-    w.walking = false
+    w.position = place
+    w.run.offset = place - 1
+    w.run.ends = 0
+    w.open = false
 }
 
 /// Where the next value of the same field starts, once [[Words.next]] has returned false.
-pub fn Words.place(w: Words) -> u32 { w.place + FAR }
+pub fn Words.place(w: Words) -> u32 { w.position + FAR }
 
-/// Moves on by one word that isn't empty. Returns whether its position is one that is indexed.
-@inline
-fn Words.step(mut w: Words) -> bool {
-    w.offset += if w.before == NEAR { 1 } else if w.before == FAR_OFF { FAR } else { 0 }
-    w.before = NEAR
-    w.offset < MAX_POSITIONS
+/// Finds the next word of the value `t`; false when there are no more. `languages` are those of
+/// the field. The value stays the same from [[Words.start]] until there are no more words.
+@inline(always)
+@overflow(wrap)
+pub fn Words.next(mut w: Words, s: Splitter, t: [u8], languages: Languages) -> bool {
+    let ends: u64 = w.run.ends
+    if ends != 0 && s.stop_words.len() == 0 {
+        let from: u64 = w.run.starts.trailing_zeros()
+        let n: u64 = ends.trailing_zeros() - from
+        if n <= 16 {
+            let (far, _, _) = w.run.take(ends)
+            w.run.ends = ends & (ends - 1)
+            if !w.run.step(far) { return false }
+            w.key = short_key(w.low, w.run.base + from, n)
+            w.position = w.run.offset
+            return true
+        }
+    }
+    w.next_slowly(s, t, languages)
 }
 
-/// Takes note of a separator.
-@inline
-fn Words.separate(mut w: Words, hard: bool) {
-    if hard {
-        if w.before != START { w.before = FAR_OFF }
-    } else if w.before == NOTHING {
-        w.before = NEAR
+@inline(never)
+fn Words.next_slowly(mut w: Words, s: Splitter, t: [u8], languages: Languages) -> bool {
+    if !w.open {
+        w.open = true
+        if w.low.len() < t.len() + SPARE { w.low = Vec.filled<u8>(t.len() * 2 + SPARE, 0) }
+        w.run.begin(s, t, mut w.low, languages, mut w.walk)
     }
+    loop {
+        let ends: u64 = w.run.ends
+        if ends != 0 {
+            let (far, a, b) = w.run.take(ends)
+            w.run.ends = ends & (ends - 1)
+            if !w.run.step(far) { return false }
+            if ascii_word(s, t, w.low, w.run.base + a, b - a, mut w.key, mut w.long) { break }
+        } else {
+            if w.run.last { return false }
+            let found: Found = w.run.next_slowly(s, t, w.low, languages, mut w.key, mut w.long, mut w.walk)
+            if found == .Word { break }
+            if found == .End { return false }
+        }
+    }
+    w.position = w.run.offset
+    true
 }
 
-/// Finds the next word of the text at `src[at..end]` and leaves `at` after it; false when there
-/// are no more. With `json` the text is the inside of a JSON string: escapes are undone, and it
-/// ends at the closing quote, where `at` is left. `languages` are those of the field.
-pub fn Words.next(mut w: Words, s: Splitter, src: [u8], mut at: u64, end: u64, json: bool, languages: Languages) -> bool requires end <= src.len() {
-    if !w.walking {
-        w.walking = true
-        w.text.clear()
-        let to: u64 = at
-        skip_text(src, mut to, end, json)
-        if json { unescape(src[at..to], mut w.text) } else { w.text.push_bytes(src[at..to]) }
-        at = to
-        w.walk.start(0)
+fn Run.begin(mut r: Run, s: Splitter, t: [u8], mut low: [u8], languages: Languages, mut walk: Walk) requires low.len() >= t.len() + SPARE {
+    r.stop = t.len()
+    r.leave(0)
+    r.hard = 0
+    r.at = 0
+    r.piece_end = 0
+    r.far = false
+    r.fresh = true
+    r.nothing = false
+    r.script = LATIN_SCRIPT
+    let short: bool = t.len() <= BLOCK
+    let seen: Bits = if short { lower_block(s, t, mut low) } else { lower(t, mut low) }
+    r.any_wide = seen.wide != 0
+    r.to_end = !s.ascii || (seen.wide != 0 && !s.usual) || languages.has(SWE) || languages.has(DEU) || ((seen.wide | seen.odd) != 0 && has_odd(t) && needs_walker(t))
+    r.walking = r.to_end
+    if seen.wide != 0 && !r.to_end {
+        r.script = first_script(t)
+        r.walking = is_walked(r.script)
     }
-    while w.walk.next(s, w.text, languages) {
-        w.long.clear()
-        let kind: Kind = normalize(s, w.text.view_of()[w.walk.from..w.walk.to], w.walk.script, w.walk.language, mut w.long)
-        if kind == .Soft || kind == .Hard {
-            w.separate(kind == .Hard)
-            continue
-        }
-        if w.long.len() == 0 {
-            if w.before == START { w.before = NOTHING }
-            continue
-        }
-        if !w.step() { return false }
-        if kind == .Stop { continue }
-        let word: [u8] = trimmed(w.long)
-        if word.len() == 0 || word.len() > MAX_WORD { continue }
-        w.key = Key.of(word)
-        if word.len() < w.long.len() {
-            let own: Vec<u8> = word.to_vec()
-            w.long.clear()
-            w.long.push_bytes(own)
-        }
-        w.position = w.offset
-        w.place = w.offset
-        return true
+    if r.walking { walk.start(0) } else if short { r.set(0, seen) } else { r.load(s, low, 0) }
+}
+
+/// Whether a group of this script is split by more than looking at one character after another.
+@inline
+priv fn is_walked(script: u8) -> bool {
+    script == ARABIC_SCRIPT || script == CJ || script == HANGUL || script == THAI || script == KHMER
+}
+
+/// The script of the first group.
+priv fn first_script(t: [u8]) -> u8 {
+    let i: u64 = 0
+    while i < t.len() {
+        let (c, n) = char_at(t, i)
+        let s: u8 = script_of(traits(c))
+        if s != OTHER { return s }
+        i += n
+    }
+    OTHER
+}
+
+/// Whether there's a control character, which is dropped inside of words, or an Armenian letter:
+/// charabia starts no groups for them.
+@cold
+priv fn needs_walker(t: [u8]) -> bool {
+    let i: u64 = 0
+    while i < t.len() {
+        let (c, n) = char_at(t, i)
+        let x: u16 = traits(c)
+        if x & 0x200 != 0 || script_of(x) == ARMENIAN || c == 11 || c == 12 { return true }
+        i += n
     }
     false
 }
 
-/// Moves to the end of the text.
-priv fn skip_text(src: [u8], mut at: u64, end: u64, json: bool) requires end <= src.len() {
-    if !json {
-        at = end
-        return
-    }
-    while at < end && src[at] != '"' { at += if src[at] == '\\' { 2 } else { 1 } }
-    if at > end { at = end }
+/// A bit for each byte of up to 64.
+@derive(Copy)
+struct Bits {
+    /// Separators, and which of them are hard.
+    priv cut: u64
+    priv hard: u64
+    /// Bytes of characters outside ASCII.
+    priv wide: u64
+    /// Control characters.
+    priv odd: u64
 }
 
-/// The number in the four hexadecimal digits at `s[at]`; U+FFFD if they aren't.
-priv fn hex4(s: [u8], at: u64) -> u32 {
-    if at + 4 > s.len() { return 0xFFFD }
-    let x: u32 = 0
-    for i in 0..4 {
-        let c: u8 = s[at + i]
-        let d: u8 = if c >= '0' && c <= '9' {
-            c - '0'
-        } else if c | 32 >= 'a' && c | 32 <= 'f' {
-            (c | 32) - 'a' + 10
-        } else {
-            return 0xFFFD
-        }
-        x = x << 4 | d.to_u32()
-    }
-    x
-}
-
-/// Appends the inside of a JSON string with its escapes undone.
-priv fn unescape(s: [u8], mut out: std.bytes.Bytes) {
+/// Copies a value to `low` with its ASCII letters lowered, and says whether it has anything
+/// outside ASCII and control characters. That there are, not where.
+priv fn lower(t: [u8], mut low: [u8]) -> Bits requires t.len() >= 32 && low.len() >= t.len() {
+    let high: simd<u8, 32> = std.simd.u8x32.splat(0)
+    let least: simd<u8, 32> = std.simd.u8x32.splat(255)
+    let delete: simd<bool, 32> = std.simd.boolx32.splat(false)
     let i: u64 = 0
-    while i < s.len() {
-        let stop: u64 = std.bytes.find_byte(s, i, s.len(), '\\')
-        out.push_bytes(s[i..stop])
-        if stop + 1 >= s.len() { return }
-        let c: u8 = s[stop + 1]
-        i = stop + 2
-        if c != 'u' {
-            out.push_byte(if c == 'n' { 10 } else if c == 't' { 9 } else if c == 'r' { 13 } else if c == 'b' { 8 } else if c == 'f' { 12 } else { c })
+    while i < t.len() {
+        // The last bytes are copied with some of those before.
+        let at: u64 = std.num.min(i, t.len() - 32)
+        let v: simd<u8, 32> = std.simd.u8x32.load(t, at)
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v), mut low, at)
+        high = high | v
+        least = std.simd.u8x32.min(least, v)
+        delete = delete | (v == std.simd.u8x32.splat(127))
+        i += 32
+    }
+    let odd: bool = (least < std.simd.u8x32.splat(32)).any() || delete.any()
+    Bits { cut: 0, hard: 0, wide: if (high >= std.simd.u8x32.splat(128)).any() { 1 } else { 0 }, odd: if odd { 1 } else { 0 } }
+}
+
+/// The same for a value of up to 64 bytes, which isn't read again from where it has just been
+/// written: that would have to wait for the writing.
+@overflow(wrap)
+priv fn lower_block(s: Splitter, t: [u8], mut low: [u8]) -> Bits requires t.len() <= BLOCK && low.len() >= t.len() + SPARE {
+    let n: u64 = t.len()
+    let cut: u64 = 0
+    let hard: u64 = 0
+    let dots: u64 = 0
+    let spaces: u64 = 0
+    let wide: u64 = 0
+    let odd: u64 = 0
+    if n >= 32 {
+        let cut_rows: simd<u8, 32> = std.simd.u8x32.from_array(s.cut_rows)
+        let hard_rows: simd<u8, 32> = std.simd.u8x32.from_array(s.hard_rows)
+        for at in [0u64, n - 32] {
+            let v: simd<u8, 32> = std.simd.u8x32.load(t, at)
+            std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v), mut low, at)
+            cut |= in_rows(v, cut_rows).bitmask().to_u64() << at
+            hard |= in_rows(v, hard_rows).bitmask().to_u64() << at
+            dots |= ((v | std.simd.u8x32.splat(2)) == std.simd.u8x32.splat(46)).bitmask().to_u64() << at
+            spaces |= (v == std.simd.u8x32.splat(32)).bitmask().to_u64() << at
+            wide |= (v >= std.simd.u8x32.splat(128)).bitmask().to_u64() << at
+            odd |= ((v < std.simd.u8x32.splat(32)) | (v == std.simd.u8x32.splat(127))).bitmask().to_u64() << at
+        }
+    } else {
+        let cut_rows: simd<u8, 16> = std.simd.u8x16.load(s.cut_rows, 0)
+        let hard_rows: simd<u8, 16> = std.simd.u8x16.load(s.hard_rows, 0)
+        for at in [0u64, if n > 16 { n - 16 } else { 0 }] {
+            let v: simd<u8, 16> = if n >= 16 { std.simd.u8x16.load(t, at) } else { few_bytes(t) }
+            std.simd.u8x16.store(std.simd.u8x16.to_ascii_lower(v), mut low, at)
+            cut |= in_few_rows(v, cut_rows).bitmask().to_u64() << at
+            hard |= in_few_rows(v, hard_rows).bitmask().to_u64() << at
+            dots |= ((v | std.simd.u8x16.splat(2)) == std.simd.u8x16.splat(46)).bitmask().to_u64() << at
+            spaces |= (v == std.simd.u8x16.splat(32)).bitmask().to_u64() << at
+            wide |= (v >= std.simd.u8x16.splat(128)).bitmask().to_u64() << at
+            odd |= ((v < std.simd.u8x16.splat(32)) | (v == std.simd.u8x16.splat(127))).bitmask().to_u64() << at
+        }
+    }
+    let within: u64 = if n == BLOCK { std.u64.MAX } else { (1 << n) - 1 }
+    Bits { cut, hard: hard | (dots & (spaces >> 1)), wide, odd: odd & within }
+}
+
+/// Up to 15 bytes, and zeros.
+@inline
+@overflow(wrap)
+priv fn few_bytes(t: [u8]) -> simd<u8, 16> requires t.len() < 16 {
+    let n: u64 = t.len()
+    let first: u64 = 0
+    let last: u64 = 0
+    if n >= 8 {
+        first = std.bytes.load_u64_le(t, 0)
+        last = std.bytes.load_u64_le(t, n - 8) >> 1 >> (127 - n * 8)
+    } else if n >= 4 {
+        first = std.bytes.load_u32_le(t, 0).to_u64() | std.bytes.load_u32_le(t, n - 4).to_u64() << (n * 8 - 32)
+    } else if n > 0 {
+        first = t[0].to_u64() | t[n / 2].to_u64() << (n / 2 * 8) | t[n - 1].to_u64() << (n * 8 - 8)
+    }
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        bytes[i] = (first >> (i * 8) & 255).to_u8()
+        bytes[i + 8] = (last >> (i * 8) & 255).to_u8()
+    }
+    std.simd.u8x16.from_array(bytes)
+}
+
+/// Whether there are control characters, or bytes that can be part of one or of an Armenian
+/// letter.
+@inline(never)
+priv fn has_odd(t: [u8]) -> bool {
+    let end: u64 = t.len()
+    let i: u64 = 0
+    let odd: simd<bool, 16> = std.simd.boolx16.splat(false)
+    while i + 16 <= end {
+        let v: simd<u8, 16> = std.simd.u8x16.load(t, i)
+        let low: simd<bool, 16> = (v < std.simd.u8x16.splat(32)) & (v != std.simd.u8x16.splat(9)) & (v != std.simd.u8x16.splat(10)) & (v != std.simd.u8x16.splat(13))
+        let lead: simd<bool, 16> = (v & std.simd.u8x16.splat(0xFC)) == std.simd.u8x16.splat(0xD4)
+        odd = odd | low | lead | (v == std.simd.u8x16.splat(0xEF)) | (v == std.simd.u8x16.splat(0xC2)) | (v == std.simd.u8x16.splat(127))
+        i += 16
+    }
+    if odd.any() { return true }
+    while i < end {
+        let b: u8 = t[i]
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 || b & 0xFC == 0xD4 || b == 0xEF || b == 0xC2 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Which bytes are in a set of ASCII characters: see [[rows_of]].
+@inline(always)
+priv fn in_rows(v: simd<u8, 32>, rows: simd<u8, 32>) -> simd<bool, 32> {
+    let bits: simd<u8, 32> = std.simd.u8x32.from_array([1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0])
+    let low: simd<u8, 32> = std.simd.u8x32.swizzle(rows, v & std.simd.u8x32.splat(15))
+    let high: simd<u8, 32> = std.simd.u8x32.swizzle(bits, v >> std.simd.u8x32.splat(4))
+    (low & high) != std.simd.u8x32.splat(0)
+}
+
+@inline(always)
+priv fn in_few_rows(v: simd<u8, 16>, rows: simd<u8, 16>) -> simd<bool, 16> {
+    let bits: simd<u8, 16> = std.simd.u8x16.from_array([1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0])
+    let low: simd<u8, 16> = std.simd.u8x16.swizzle(rows, v & std.simd.u8x16.splat(15))
+    let high: simd<u8, 16> = std.simd.u8x16.swizzle(bits, v >> std.simd.u8x16.splat(4))
+    (low & high) != std.simd.u8x16.splat(0)
+}
+
+/// Reads the block at `base`, where no word goes on from before. `low` is the lowered copy.
+@overflow(wrap)
+fn Run.load(mut r: Run, s: Splitter, low: [u8], base: u64) {
+    let bits = Bits { cut: 0, hard: 0, wide: 0, odd: 0 }
+    let cut_rows: simd<u8, 32> = std.simd.u8x32.from_array(s.cut_rows)
+    let hard_rows: simd<u8, 32> = std.simd.u8x32.from_array(s.hard_rows)
+    for k in 0..2 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(low, base + k * 32)
+        let after: simd<u8, 32> = std.simd.u8x32.load(low, base + k * 32 + 1)
+        bits.cut |= in_rows(v, cut_rows).bitmask().to_u64() << (k * 32)
+        // `.` and `,` are hard before a space.
+        let dots: simd<bool, 32> = ((v | std.simd.u8x32.splat(2)) == std.simd.u8x32.splat(46)) & (after == std.simd.u8x32.splat(32))
+        bits.hard |= (in_rows(v, hard_rows) | dots).bitmask().to_u64() << (k * 32)
+        if r.any_wide { bits.wide |= (v >= std.simd.u8x32.splat(128)).bitmask().to_u64() << (k * 32) }
+    }
+    if r.stop <= base + BLOCK && r.stop > base && (low[r.stop - 1] | 2) == 46 { bits.hard &= ~(1 << (r.stop - 1 - base)) }
+    r.set(base, bits)
+}
+
+/// Turns the bits of the block at `base` into those of where words start and end.
+@inline
+@overflow(wrap)
+fn Run.set(mut r: Run, base: u64, bits: Bits) {
+    let cut: u64 = bits.cut
+    let hard: u64 = bits.hard
+    let wide: u64 = bits.wide
+    if r.stop < base + BLOCK {
+        let after: u64 = std.u64.MAX << (r.stop - base)
+        cut |= after
+        hard &= ~after
+        wide &= ~after
+    }
+    let starts: u64 = ~cut & ~(~cut << 1)
+    let ends: u64 = cut & (~cut << 1)
+    let first: u64 = starts & (0 - starts)
+    if r.fresh {
+        hard &= if starts == 0 { 0 } else { ~(first - 1) }
+    } else if r.hard != 0 { hard |= if starts == 0 { 1 } else { first } }
+    let mixed: bool = wide != 0 || r.script != LATIN_SCRIPT
+    r.base = base
+    r.starts = starts
+    r.ends = if mixed { 0 } else { ends }
+    r.mixed = if mixed { ends } else { 0 }
+    r.last = !mixed && r.stop <= base + BLOCK && cut >> 63 != 0
+    r.wide = wide
+    r.hard = hard
+}
+
+/// Leaves the block so that the next one starts at `at`.
+@inline
+@overflow(wrap)
+fn Run.leave(mut r: Run, at: u64) {
+    r.base = at - BLOCK
+    r.starts = 0
+    r.ends = 0
+    r.mixed = 0
+    r.last = false
+}
+
+/// Takes note of a separator that isn't in a block's bits.
+@inline
+fn Run.separate(mut r: Run, hard: bool) {
+    if r.nothing { r.count_from_here() }
+    if hard && !r.fresh { r.far = true }
+}
+
+@cold
+@overflow(wrap)
+fn Run.count_from_here(mut r: Run) {
+    r.nothing = false
+    r.fresh = false
+    r.offset += 1
+}
+
+/// Moves on by one word. Returns whether its position is one that is indexed; if not, that was
+/// the end.
+@inline
+@overflow(wrap)
+fn Run.step(mut r: Run, far: bool) -> bool {
+    r.offset += if far { FAR } else { 1 }
+    r.fresh = false
+    if r.offset < MAX_POSITIONS { return true }
+    r.walking = false
+    r.piece_end = 0
+    r.leave(r.stop)
+    false
+}
+
+/// Takes the next word from the bits: whether there's a hard separator before it, and the bits of
+/// where it starts and ends.
+@inline
+@overflow(wrap)
+fn Run.take(mut r: Run, ends: u64) -> (bool, u64, u64) {
+    let starts: u64 = r.starts
+    let before: u64 = starts ^ (starts - 1)
+    let far: bool = r.hard & before != 0
+    r.hard &= ~before
+    r.starts = starts & (starts - 1)
+    (far, starts.trailing_zeros(), ends.trailing_zeros())
+}
+
+@derive(Copy, Eq)
+priv enum Found { Word, Nothing, End }
+
+/// Does the next step when the block has no more words that can be read right away.
+@inline(never)
+fn Run.next_slowly(mut r: Run, s: Splitter, t: [u8], low: [u8], languages: Languages, mut key: Key, mut long: std.bytes.Bytes, mut walk: Walk) -> Found {
+    if r.walking { return if r.walk_word(s, t, languages, mut key, mut long, mut walk) { .Word } else { .Nothing } }
+    if r.at < r.piece_end {
+        let found: bool = r.wide_word(s, t, mut key, mut long, mut walk)
+        if r.at >= r.piece_end && !r.walking {
+            // What comes next is a separator.
+            if r.nothing { r.count_from_here() }
+            if r.far { r.hard |= 1 }
+            r.far = false
+        }
+        return if found { .Word } else { .Nothing }
+    }
+    if r.mixed != 0 {
+        let ends: u64 = r.mixed
+        let (far, a, b) = r.take(ends)
+        r.mixed = ends & (ends - 1)
+        // There can have been pieces without a word.
+        if r.fresh { far = false }
+        if r.script == LATIN_SCRIPT && (r.wide >> a) << (64 - (b - a)) == 0 {
+            return if r.step(far) && ascii_word(s, t, low, r.base + a, b - a, mut key, mut long) { .Word } else { .Nothing }
+        }
+        r.far = far
+        r.at = r.base + a
+        r.piece_end = r.base + b
+        return .Nothing
+    }
+    if r.starts == 0 {
+        if r.base.wrapping_add(BLOCK) >= r.stop { return .End }
+        r.load(s, low, r.base.wrapping_add(BLOCK))
+        return .Nothing
+    }
+    let from: u64 = r.base + r.starts.trailing_zeros()
+    if from > r.base {
+        r.load(s, low, from)
+        return .Nothing
+    }
+    // A word that fills the block.
+    let (far, _, _) = r.take(0)
+    if r.fresh { far = false }
+    let to: u64 = from
+    let wide: bool = false
+    while to < r.stop && !s.cuts(t[to]) {
+        if t[to] >= 128 { wide = true }
+        to += 1
+    }
+    r.leave(to)
+    if wide || r.script != LATIN_SCRIPT {
+        r.far = far
+        r.at = from
+        r.piece_end = to
+        return .Nothing
+    }
+    if r.step(far) && long_word(s, t, low, from, to, mut key, mut long) { .Word } else { .Nothing }
+}
+
+/// Masks for the first eight and the last eight bytes of a word of up to 16.
+priv const FIRST: [u64; 17] = [
+    0, 0xFF, 0xFFFF, 0xFF_FFFF, 0xFFFF_FFFF, 0xFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF, 0xFF_FFFF_FFFF_FFFF, std.u64.MAX, std.u64.MAX
+    std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX
+]
+priv const LAST: [u64; 17] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFFFF, 0xFF_FFFF, 0xFFFF_FFFF, 0xFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF, 0xFF_FFFF_FFFF_FFFF, std.u64.MAX
+]
+
+/// Reads the word of `n` ASCII characters at `from`; false if it isn't indexed.
+@inline(always)
+priv fn ascii_word(s: Splitter, t: [u8], low: [u8], from: u64, n: u64, mut key: Key, mut long: std.bytes.Bytes) -> bool {
+    if n > 16 { return long_word(s, t, low, from, from + n, mut key, mut long) }
+    if s.stop_words.len() > 0 && stops_at(s, t, from, n) { return false }
+    key = short_key(low, from, n)
+    true
+}
+
+/// The key of the `n` bytes at `from`.
+@inline(always)
+priv fn short_key(t: [u8], from: u64, n: u64) -> Key requires n <= 16 {
+    Key { k0: std.bytes.load_u64_le(t, from) & FIRST[n], k1: std.bytes.load_u64_le(t, from + 8) & LAST[n], len: n }
+}
+
+/// Whether the word of up to 16 ASCII characters is a stop word, which it is as written.
+@inline(never)
+priv fn stops_at(s: Splitter, t: [u8], from: u64, n: u64) -> bool requires n <= 16 {
+    if from + 16 > t.len() { return s.stop_words.has(t[from..from + n]) }
+    s.stop_keys.has(short_key(t, from, n))
+}
+
+@inline(never)
+priv fn long_word(s: Splitter, t: [u8], low: [u8], from: u64, to: u64, mut key: Key, mut long: std.bytes.Bytes) -> bool {
+    if s.stop_words.len() > 0 && s.stop_words.has(t[from..to]) { return false }
+    if to - from > MAX_WORD { return false }
+    long.clear()
+    long.push_bytes(low[from..to])
+    key = Key.of(long)
+    true
+}
+
+/// Reads on in the piece that ends at `piece_end`, one character at a time, up to and with the
+/// next token. Returns whether that is a word to index.
+fn Run.wide_word(mut r: Run, s: Splitter, t: [u8], mut key: Key, mut long: std.bytes.Bytes, mut walk: Walk) -> bool {
+    let from: u64 = r.at
+    let end: u64 = r.piece_end
+    let by: u64 = way_of(r.script, NO_LANGUAGE)
+    long.clear()
+    // Whether a character that isn't a separator normalizes to one.
+    let similar: bool = false
+    let i: u64 = from
+    while i < end {
+        let b: u8 = t[i]
+        if b < 128 {
+            let letter: bool = (b | 32) >= 'a' && (b | 32) <= 'z'
+            if letter && r.script != LATIN_SCRIPT {
+                if i > from { break }
+                r.script = LATIN_SCRIPT
+                by = LATIN
+            }
+            long.push_byte(if letter { b | 32 } else { b })
+            i += 1
             continue
         }
-        let x: u32 = hex4(s, i)
-        i = std.num.min(i + 4, s.len())
-        if x >= 0xD800 && x < 0xDC00 && i + 6 <= s.len() && s[i] == '\\' && s[i + 1] == 'u' {
-            let y: u32 = hex4(s, i + 2)
-            if y >= 0xDC00 && y < 0xE000 {
-                x = 0x10000 + ((x - 0xD800) << 10) + (y - 0xDC00)
-                i += 6
+        let (c, n) = char_at(t, i)
+        let x: u16 = traits(c)
+        let script: u8 = script_of(x)
+        if script != OTHER && script != r.script {
+            if i > from { break }
+            r.script = script
+            by = way_of(script, NO_LANGUAGE)
+            if is_walked(script) {
+                walk.start(i)
+                r.walking = true
+                r.hard = 0
+                return false
             }
         }
-        push_char(if x >= 0xD800 && x < 0xE000 { 0xFFFD } else { x }, mut out)
+        let class: u8 = class_of(x)
+        if class != PLAIN {
+            if class <= APART {
+                if i > from { break }
+                if class != APART {
+                    r.at = i + n
+                    r.separate(class == HARD)
+                    return false
+                }
+                push_mapped(by, c, t[i..i + n], mut long)
+                i += n
+                break
+            }
+            similar = true
+        }
+        push_mapped(by, c, t[i..i + n], mut long)
+        i += n
     }
+    r.at = i
+    let kind: Kind = .Word
+    if similar || s.stop_words.len() > 0 {
+        walk.scratch.clear()
+        decompose(t[from..i], NO_LANGUAGE, mut walk.scratch)
+        kind = s.kind_of(walk.scratch)
+    }
+    if by == GREEK { end_greek(t[from..i], 0, mut long) }
+    r.finish(kind, mut key, mut long)
 }
 
-priv fn words(settings: Settings, text: str, json: bool) -> str {
+/// Reads the next token with the walker.
+fn Run.walk_word(mut r: Run, s: Splitter, t: [u8], languages: Languages, mut key: Key, mut long: std.bytes.Bytes, mut walk: Walk) -> bool {
+    if !walk.next(s, t, languages) {
+        r.walking = false
+        r.piece_end = 0
+        r.leave(r.stop)
+        return false
+    }
+    long.clear()
+    let kind: Kind = normalize(s, t[walk.from..walk.to], walk.script, walk.language, mut long)
+    let found: bool = r.finish(kind, mut key, mut long)
+    if r.walking && !r.to_end && walk.to == walk.group_end {
+        r.walking = false
+        r.script = walk.script
+        r.piece_end = 0
+        r.hard = if r.far { 1 } else { 0 }
+        r.far = false
+        r.leave(walk.to)
+    }
+    found
+}
+
+/// Does what's to be done with a token, given what it is and, in `long`, its word. Returns whether
+/// that is a word to index.
+fn Run.finish(mut r: Run, kind: Kind, mut key: Key, mut long: std.bytes.Bytes) -> bool {
+    if kind == .Soft || kind == .Hard {
+        r.separate(kind == .Hard)
+        return false
+    }
+    if long.len() == 0 {
+        if r.fresh { r.nothing = true }
+        return false
+    }
+    r.nothing = false
+    let far: bool = r.far
+    r.far = false
+    if !r.step(far) || kind == .Stop { return false }
+    let word: [u8] = trimmed(long)
+    if word.len() == 0 || word.len() > MAX_WORD { return false }
+    key = Key.of(word)
+    if word.len() < long.len() {
+        let own: Vec<u8> = word.to_vec()
+        long.clear()
+        long.push_bytes(own)
+    }
+    true
+}
+
+priv fn words(settings: Settings, text: str) -> str {
     let s = Splitter.new(settings)
     let w = Words.new()
     let out: Vec<str> = []
-    let at: u64 = 0
     w.start(0)
-    while w.next(s, text, mut at, text.len(), json, Languages.none()) {
+    while w.next(s, text, Languages.none()) {
         let word = std.bytes.Bytes.new()
         w.key.push_to(w.long(), mut word)
         out.push("${std.text.from_utf8_lossy(word)}@${w.position}")
@@ -180,26 +663,24 @@ priv fn words(settings: Settings, text: str, json: bool) -> str {
 }
 
 test "a full stop or comma before a space puts words far apart" {
-    assert words(Settings {}, "Hello, big WORLD. Again 3.14 e-mail", false) == "hello@0 big@8 world@9 again@17 3@18 14@19 e@20 mail@21"
-    assert words(Settings {}, "... one!two\n\nthree", false) == "one@0 two@8 three@9"
+    assert words(Settings {}, "Hello, big WORLD. Again 3.14 e-mail") == "hello@0 big@8 world@9 again@17 3@18 14@19 e@20 mail@21"
+    assert words(Settings {}, "... one!two\n\nthree") == "one@0 two@8 three@9"
 }
 
-test "accents go, and escapes in JSON are undone" {
-    assert words(Settings {}, r#"Cr\u00e8me\nbr\u00FBl\u00e9e \ud83c\udf6e na\u0308ive"#, true) == "creme@0 brulee@1 🍮@2 naive@3"
+test "accents go" {
+    assert words(Settings {}, "Cr\u{E8}me\nbr\u{FB}l\u{E9}e \u{1F36E} na\u{308}ive") == "creme@0 brulee@1 \u{1F36E}@2 naive@3"
 }
 
 test "stop words count for positions, and settings change what a separator is" {
-    assert words(Settings { stop_words: ["the"] }, "the cat, the dog", false) == "cat@1 dog@10"
-    assert words(Settings { separators: ["|"], non_separators: ["-"], dictionary: ["J. R. R."] }, "a|b-c J. R. R. T", false) == "a@0 b-c@1 j. r. r.@2 t@3"
+    assert words(Settings { stop_words: ["the"] }, "the cat, the dog") == "cat@1 dog@10"
+    assert words(Settings { separators: ["|"], non_separators: ["-"], dictionary: ["J. R. R."] }, "a|b-c J. R. R. T") == "a@0 b-c@1 j. r. r.@2 t@3"
 }
 
-test "a value that is too long still ends at its closing quote" {
+test "a value stops counting at the last position" {
     let s = Splitter.new(Settings {})
     let w = Words.new()
-    let src = r#"one \" two", 3"#
-    let at: u64 = 0
     w.start(MAX_POSITIONS - 1)
-    assert w.next(s, src, mut at, src.len(), true, Languages.none()) && w.position == MAX_POSITIONS - 1
-    assert !w.next(s, src, mut at, src.len(), true, Languages.none())
-    assert at == 10 && w.place() == MAX_POSITIONS + 7
+    assert w.next(s, "one two", Languages.none()) && w.position == MAX_POSITIONS - 1
+    assert !w.next(s, "one two", Languages.none())
+    assert w.place() == MAX_POSITIONS + 7
 }

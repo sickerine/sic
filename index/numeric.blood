@@ -1,0 +1,327 @@
+namespace sic.index
+
+// Little-endian. The header gives the first number, span, row and shortcut counts,
+// prefix length and two bit widths, then the prefix. For consecutive keys that's all.
+// Otherwise the sorted numbers use Elias-Fano. Each bucket of equal high bits starts
+// with a zero, followed by a one per entry. Both have samples every 64 occurrences.
+// Low bits are in number order, followed by each row's position in that order.
+// A bitmap with ranks and packed back pointers lets us follow the permutation
+// in reverse without a second copy.
+
+priv const HEADER: u64 = 28
+priv const STEP: u64 = 6
+priv const CONSECUTIVE: u64 = 255
+
+@inline
+priv fn suffix(key: [u8], prefix: [u8]) -> Option<u64> {
+    let n = prefix.len()
+    if key.len() <= n || key.len() > n + 10 || (key[n] == '0' && key.len() != n + 1) ||
+        (n != 0 && !key[0..n].eq(prefix)) { return .None }
+    let x: u64 = 0
+    for i in n..key.len() {
+        let c = key[i]
+        if c < '0' || c > '9' { return .None }
+        x = x * 10 + (c - '0').to_u64()
+    }
+    .Some(x)
+}
+
+@inline
+priv fn groups(n: u64) -> u64 { (n + 63) >> 6 }
+
+@inline
+priv fn packed(n: u64, width: u64) -> u64 { (n * width + 7) >> 3 }
+
+priv struct Numbers {
+    samples: u64
+    buckets: u64
+    bits: u64
+    entries: u64
+    positions: u64
+    marks: u64
+    links: u64
+    width: u64
+    low: u64
+}
+
+@inline
+priv fn layout(n: u64, prefix: u64, width: u64, low: u64, span: u64) -> Numbers {
+    let samples = HEADER + prefix
+    let buckets = samples + 4 * groups(n)
+    let high = (span >> low) + 1
+    let bits = buckets + 4 * groups(high)
+    let entries = bits + 8 * groups(high + n)
+    let positions = entries + packed(n, low)
+    let marks = positions + packed(n, width)
+    let links = marks + groups(n) * 12
+    Numbers { samples, buckets, bits, entries, positions, marks, links, width, low }
+}
+
+@inline
+priv fn header(bytes: [u8], n: u64, prefix: u64) -> Numbers {
+    layout(n, prefix, bytes[26].to_u64(), bytes[27].to_u64(), std.bytes.load_u64_le(bytes, 8))
+}
+
+@inline
+priv fn prefix_len(bytes: [u8]) -> u64 { std.bytes.load_u16_le(bytes, 24).to_u64() }
+
+fn check_numbers(bytes: [u8], count: u32) -> bool {
+    if count == 0 || count > 1u32 << 30 || bytes.len() < HEADER || std.bytes.load_u32_le(bytes, 16) != count { return false }
+    let n = count.to_u64()
+    let prefix = prefix_len(bytes)
+    let first = std.bytes.load_u64_le(bytes, 0)
+    let span = std.bytes.load_u64_le(bytes, 8)
+    let links = load32(bytes, 20)
+    if prefix > 510 || span < n - 1 || span > 9999999999 || first > 9999999999 - span ||
+        bytes[26].to_u64() != 64 - (n - 1).leading_zeros() { return false }
+    if bytes[27].to_u64() == CONSECUTIVE {
+        return span == n - 1 && links == 0 && bytes.len() == HEADER + prefix
+    }
+    if bytes[27].to_u64() != 64 - (span / n).leading_zeros() || links > n { return false }
+    let p = header(bytes, n, prefix)
+    bytes.len() == p.links + packed(links, p.width) + 8
+}
+
+@inline
+priv fn put_bits(mut out: std.bytes.Bytes, start: u64, bit: u64, x: u64) {
+    let at = start + (bit >> 3)
+    let prior = std.bytes.load_u64_le(out, at)
+    out.put_u64_le(at, prior | (x << (bit & 7)))
+}
+
+@inline
+priv fn get_bits(bytes: [u8], start: u64, bit: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, start + (bit >> 3)) >> (bit & 7)
+}
+
+// Each word holds the next place above a scratch half. Mark a visit in bit 31
+// and store one plus the previous sample below it. Short cycles need no links.
+priv fn shortcuts(mut order: [u64]) -> u64 {
+    let links: u64 = 0
+    for i in 0..order.len() {
+        if order[i] & 0x8000_0000 != 0 { continue }
+        let at = i
+        let prev = i
+        let left = STEP
+        loop {
+            let next = order[at] >> 32
+            order[at] |= 0x8000_0000
+            if next == i { break }
+            left -= 1
+            if left == 0 {
+                order[next] |= prev + 1
+                links += 1
+                prev = next
+                left = STEP
+            }
+            at = next
+        }
+        if prev != i {
+            order[i] |= prev + 1
+            links += 1
+        }
+    }
+    links
+}
+
+fn write_numbers(rows: [Row], mut out: std.bytes.Bytes) -> bool {
+    // Ten decimal digits and a local row fit together in the sort word.
+    let n = rows.len()
+    if n == 0 || n > 1u64 << 30 { return false }
+    let key: [u8] = rows[0].key
+    let prefix = key.len()
+    while prefix > 0 && key[prefix - 1] >= '0' && key[prefix - 1] <= '9' { prefix -= 1 }
+    if prefix > 510 { return false }
+    let width = 64 - (n - 1).leading_zeros()
+    let order: Vec<u64> = []
+    let first: u64 = 0
+    for i in 0..n {
+        let .Some(x) = suffix(rows[i].key, key[0..prefix]) else { return false }
+        if i == 0 { first = x }
+        if order.len() == 0 {
+            if x == first + i { continue }
+            order = Vec.with_capacity<u64>(n)
+            for j in 0..i { order.push(((first + j) << width) | j) }
+        }
+        order.push((x << width) | i)
+    }
+    let low = CONSECUTIVE
+    let span = n - 1
+    if order.len() != 0 {
+        order.sort_unstable()
+        first = order[0] >> width
+        span = (order[n - 1] >> width) - first
+        low = 64 - (span / n).leading_zeros()
+        for i in 1..n { if order[i] >> width == order[i - 1] >> width { return false } }
+    }
+    let start = out.len()
+    out.push_u64_le(first)
+    out.push_u64_le(span)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(0)
+    out.push_u16_le(prefix.to_u16())
+    out.push_byte(width.to_u8())
+    out.push_byte(low.to_u8())
+    out.push_bytes(key[0..prefix])
+    if low == CONSECUTIVE { return true }
+
+    let p = layout(n, prefix, width, low, span)
+    let mask = (1u64 << width) - 1
+    out.resize(start + p.links + 8, 0)
+    let next: u64 = 0
+    for i in 0..n {
+        let x = order[i] - (first << width)
+        let high = x >> (width + low)
+        if i % 64 == 0 { out.put_u32_le(start + p.samples + (i >> 6) * 4, (high + 1).to_u32()) }
+        while next <= high {
+            out.put_u32_le(start + p.buckets + (next >> 6) * 4, i.to_u32())
+            next += 64
+        }
+        put_bits(mut out, start + p.bits, i + high + 1, 1)
+        put_bits(mut out, start + p.entries, i * low, (x >> width) & ((1u64 << low) - 1))
+        order[i] = x & mask
+    }
+
+    // Turn the sorted row numbers into the rank of each row in place.
+    for i in 0..n {
+        let row = order[i] & mask
+        order[row] |= i << 32
+    }
+    for i in 0..n { order[i] &= 0xffff_ffff_0000_0000 }
+    let links = shortcuts(mut order)
+    out.put_u32_le(start + 20, links.to_u32())
+    out.resize(start + p.links + packed(links, width) + 8, 0)
+    let before: u64 = 0
+    let rank: u64 = 0
+    let flags: u64 = 0
+    for i in 0..n {
+        put_bits(mut out, start + p.positions, i * width, order[i] >> 32)
+        let back = order[i] & 0x7fff_ffff
+        if back != 0 {
+            flags |= 1u64 << (i & 63)
+            put_bits(mut out, start + p.links, rank * width, back - 1)
+            rank += 1
+        }
+        if i % 64 == 63 || i + 1 == n {
+            let at = start + p.marks + (i >> 6) * 12
+            out.put_u64_le(at, flags)
+            out.put_u32_le(at + 8, before.to_u32())
+            before = rank
+            flags = 0
+        }
+    }
+    true
+}
+
+// The number of opposite bits before bit number i of the requested kind.
+// For a wide gap, the opposite samples bound the last scan to two sample spans.
+@inline
+priv fn select_high(bytes: [u8], p: Numbers, i: u64, size: u64, other: u64, ones: bool) -> u64 {
+    let base = if ones { p.samples } else { p.buckets }
+    let at = base + (i >> 6) * 4
+    let from = load32(bytes, at)
+    let end = if (i >> 6) + 1 < groups(size) { load32(bytes, at + 4) } else { other }
+    let left = i & 63
+    if left == 0 { return from }
+    let pos = i - left + from
+    if end - from > 256 {
+        let opposite = if ones { p.buckets } else { p.samples }
+        let lo = groups(from)
+        let hi = groups(end)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let had = load32(bytes, opposite + mid * 4)
+            if had > i { hi = mid }
+            else {
+                pos = mid * 64 + had
+                left = i - had
+                lo = mid + 1
+            }
+        }
+    }
+    let flip = if ones { 0u64 } else { std.u64.MAX }
+    let word = pos >> 6
+    let x = (std.bytes.load_u64_le(bytes, p.bits + word * 8) ^ flip) & (std.u64.MAX << (pos & 63))
+    while left >= x.popcount() {
+        left -= x.popcount()
+        word += 1
+        x = std.bytes.load_u64_le(bytes, p.bits + word * 8) ^ flip
+    }
+    for _ in 0..left { x &= x - 1 }
+    word * 64 + x.trailing_zeros() - i
+}
+
+@inline
+priv fn inverse(bytes: [u8], p: Numbers, position: u64) -> Option<u32> {
+    let at = position
+    let mask = (1u64 << p.width) - 1
+    for _ in 0..STEP {
+        let next = get_bits(bytes, p.positions, at * p.width) & mask
+        if next == position { return .Some(at.to_u32()) }
+        let mark = p.marks + (at >> 6) * 12
+        let flags = std.bytes.load_u64_le(bytes, mark)
+        let bit = 1u64 << (at & 63)
+        if flags & bit != 0 {
+            let rank = load32(bytes, mark + 8) + (flags & (bit - 1)).popcount()
+            at = get_bits(bytes, p.links, rank * p.width) & mask
+            break
+        }
+        at = next
+    }
+    for _ in 0..STEP {
+        let next = get_bits(bytes, p.positions, at * p.width) & mask
+        if next == position { return .Some(at.to_u32()) }
+        at = next
+    }
+    .None
+}
+
+fn numeric_key(bytes: [u8], count: u32, row: u32) -> str {
+    let prefix = prefix_len(bytes)
+    let n = count.to_u64()
+    let first = std.bytes.load_u64_le(bytes, 0)
+    let delta = row.to_u64()
+    if bytes[27].to_u64() != CONSECUTIVE {
+        let p = header(bytes, n, prefix)
+        let i = get_bits(bytes, p.positions, delta * p.width) & ((1u64 << p.width) - 1)
+        let buckets = (std.bytes.load_u64_le(bytes, 8) >> p.low) + 1
+        let high = select_high(bytes, p, i, n, buckets, true) - 1
+        let entry = get_bits(bytes, p.entries, i * p.low)
+        delta = (high << p.low) | (entry & ((1u64 << p.low) - 1))
+    }
+    let out = std.bytes.Bytes.with_capacity(prefix + 20)
+    out.push_bytes(bytes[HEADER..HEADER + prefix])
+    out.push_u64(first + delta)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn numeric_lookup(bytes: [u8], count: u32, key: [u8]) -> Option<u32> {
+    let prefix = prefix_len(bytes)
+    let .Some(x) = suffix(key, bytes[HEADER..HEADER + prefix]) else { return .None }
+    let first = std.bytes.load_u64_le(bytes, 0)
+    let span = std.bytes.load_u64_le(bytes, 8)
+    if x < first || x - first > span { return .None }
+    let delta = x - first
+    if bytes[27].to_u64() == CONSECUTIVE { return .Some(delta.to_u32()) }
+    let n = count.to_u64()
+    let p = header(bytes, n, prefix)
+    let high = delta >> p.low
+    let buckets = (span >> p.low) + 1
+    let lo = select_high(bytes, p, high, buckets, n, false)
+    let pos = lo + high + 1
+    // An unaligned load sees at least 57 bits after the bucket delimiter.
+    let run = (~(std.bytes.load_u64_le(bytes, p.bits + (pos >> 3)) >> (pos & 7))).trailing_zeros()
+    let hi = if high + 1 == buckets { n } else if run < 57 { lo + run }
+        else { select_high(bytes, p, high + 1, buckets, n, false) }
+    let mask = (1u64 << p.low) - 1
+    let want = delta & mask
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let entry = get_bits(bytes, p.entries, mid * p.low)
+        let value = entry & mask
+        if value < want { lo = mid + 1 }
+        else if value > want { hi = mid }
+        else { return inverse(bytes, p, mid) }
+    }
+    .None
+}

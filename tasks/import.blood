@@ -1,0 +1,202 @@
+namespace sic.tasks
+
+// Starting from a file: a dump of Meilisearch or of ours, or a snapshot. The log gets its name last, so
+// that a directory without one counts as empty, whatever a crash has left there.
+
+/// Fills the directory from the file that the options name, if they name one. Tells whether that was a dump.
+fn Options.start(o: Options) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let from: Option<str> = match o.snapshot { .Some(s) => .Some(s.clone()), .None => o.dump.clone() }
+    let .Some(path) = from else { return false }
+    let empty: bool = !is_there("${o.dir}/log")
+    if empty && is_there(path) {
+        match try o.fill(path) {
+            .Ok(_) => return o.snapshot is .None,
+            .Err(e) => {
+                for name in ["indexes", "files", "scratch", "log.new"] { let _ = try std.sys.Fs.remove_tree("${o.dir}/$name") }
+                fail e
+            },
+        }
+    }
+    if !empty && !o.ignore_existing { fail internal("database already exists at ${text(o.dir).encode()}, try to delete it or rename it") }
+    if !is_there(path) && !o.ignore_missing {
+        fail internal(if o.snapshot is .Some(_) { "snapshot doesn't exist at $path" } else { "dump doesn't exist at ${text(path).encode()}" })
+    }
+    false
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn Options.fill(o: Options, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    for name in ["indexes", "files", "log.new"] { let _ = try std.sys.Fs.remove_tree("${o.dir}/$name") }
+    let dir: str = scratch(o.dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    unpack(path, dir)?
+    if o.snapshot is .Some(_) {
+        if !is_there("$dir/log") { fail internal("The file isn't a snapshot.") }
+        for name in ["indexes", "files"] {
+            make_dir("$dir/$name")?
+            move_file("$dir/$name", "${o.dir}/$name")?
+        }
+        move_file("$dir/log", "${o.dir}/log.new")?
+    } else {
+        for name in ["indexes", "files"] { make_dir("${o.dir}/$name")? }
+        let from: str = modernize(dir)?
+        let q = Queue.new(Log.open("${o.dir}/log.new")?)
+        defer Queue.close(move q)
+        import_catalog(from, mut q)?
+        o.import_indexes(from, mut q)?
+        o.import_tasks(from, mut q)?
+        import_batches(from, mut q)?
+        q.log.sync()?
+    }
+    move_file("${o.dir}/log.new", "${o.dir}/log")?
+    sync_dir("${o.dir}/log")?
+}
+
+fn move_file(from: str, to: str) needs { std.sys.Fs } fails { Error } { std.sys.Fs.rename(from, to) catch { e => fail from_io(e) } }
+
+/// The value in a file, or `null` if there's no such file.
+fn json_in(path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    if !is_there(path) { return .Null }
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { e => fail from_io(e) }
+    std.json.Value.parse(line_of(bytes)?) ?? fail bad_dump()
+}
+
+/// The names in a directory, in order. One that's missing has none.
+fn names_of(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for x in std.sys.Fs.list(dir) ?? [] { out.push(x.name.clone()) }
+    out.sort()
+    out
+}
+
+fn json_of(line: str) -> std.json.Value fails { Error } { std.json.Value.parse(line) ?? fail bad_dump() }
+
+fn time_of(v: std.json.Value, key: str) -> Option<i64> { match text_of(v, key) { .Some(s) => parse_time(s), .None => .None } }
+
+priv fn import_catalog(dir: str, mut q: Queue) needs { std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = [.Features { on: features_from(json_in("$dir/experimental-features.json")?).json() }]
+    for m in members(value_of(json_in("$dir/webhooks.json")?, "webhooks") ?? std.json.Value.Null) {
+        changes.push(.Hook { hook: Hook { uid: m.0.clone(), url: member_text(m.1, "url"), headers: value_of(m.1, "headers") ?? object_of([]) } })
+    }
+    each_line("$dir/keys.jsonl") { line =>
+        let k: std.json.Value = json_of(line)?
+        let created: i64 = time_of(k, "created_at") ?? 0
+        changes.push(.Key { key: Key {
+            uid: member_text(k, "uid"), name: text_of(k, "name"), description: text_of(k, "description"), actions: texts_of(value_of(k, "actions") ?? std.json.Value.Null)
+            indexes: texts_of(value_of(k, "indexes") ?? std.json.Value.Null), expires: time_of(k, "expires_at"), created, updated: time_of(k, "updated_at") ?? created
+        } })
+    }?
+    for name in names_of("$dir/chat-completions-settings") {
+        if name.ends_with(".json") { changes.push(.Chat { workspace: name[0..name.len() - 5].clone(), settings: json_in("$dir/chat-completions-settings/$name")? }) }
+    }
+    each_line("$dir/indexes/$RULES_INDEX/documents.jsonl") { line =>
+        let rule: std.json.Value = json_of(line)?
+        let uid: str = member_text(rule, "uid")
+        if uid != RULES_HEAD { changes.push(.Rule { uid, rule: rule_of_form(rule) }) }
+    }?
+    for x in changes { let _ = q.append(change_record(x))? }
+}
+
+/// A rule from the document that it is in a dump.
+priv fn rule_of_form(form: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for name in ["uid", "description", "lastUpdatedAt", "precedence", "active", "conditions", "actions"] {
+        let .Some(v) = value_of(form, name) else { continue }
+        if name == "conditions" {
+            if value_of(v, "filter") is .Some(filter) {
+                let kept: Vec<(str, std.json.Value)> = members(filter)
+                kept.retain { m => m.0 != "nbConstraints" }
+                out.push((name.clone(), with_member(v, "filter", object_of(move kept))))
+                continue
+            }
+        }
+        out.push((name.clone(), v))
+    }
+    object_of(move out)
+}
+
+/// The settings that aren't as they are by default.
+priv fn set_settings(all: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    let full: std.json.Value = full_settings(tidy_settings(all))
+    for m in members(full) { if m.1.encode() != default_setting(m.0).encode() { out.push(m.clone()) } }
+    object_of(move out)
+}
+
+priv fn Options.import_indexes(o: Options, dir: str, mut q: Queue) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let number: u32 = 0
+    for name in names_of("$dir/indexes") {
+        if name == RULES_INDEX { continue }
+        let from: str = "$dir/indexes/$name"
+        let about_it: std.json.Value = json_in("$from/metadata.json")?
+        let x = Entry { uid: text_of(about_it, "uid") ?? name.clone(), dir: number, created: time_of(about_it, "createdAt") ?? now(), updated: now() }
+        let settings: std.json.Value = set_settings(json_in("$from/settings.json")?)
+        let store = sic.index.Store.open("${o.dir}/indexes/$number") catch { e => fail about(x.uid, e) }
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.primary = text_of(about_it, "primaryKey")
+        b.settings = .Some(index_settings(settings)?)
+        if (std.sys.Fs.stat("$from/documents.jsonl") catch { e => fail from_io(e) }).len > 0 { b.load("$from/documents.jsonl", false) }
+        let change = store.write(b, o.memory) catch { e => fail about(x.uid, e) }
+        if change.durability is .Some(e) { fail about(x.uid, e) }
+        for r in change.outcomes { if r.error is .Some(e) { fail Error.new(e.code, e.message) } }
+        describe(mut x, store)?
+        let _ = q.append(change_record(.Settings { uid: x.uid.clone(), settings }))?
+        let _ = q.append(change_record(.Index { entry: x }))?
+        number += 1
+    }
+}
+
+priv fn Options.import_tasks(o: Options, dir: str, mut q: Queue) needs { std.sys.Fs } fails { Error } {
+    let files: u64 = 0
+    each_line("$dir/tasks/queue.jsonl") { line =>
+        let t: std.json.Value = json_of(line)?
+        let uid: u32 = (number_of(t, "uid") ?? fail bad_dump()).to_u32()
+        if uid < q.next_uid() { fail bad_dump() }
+        let status: Status = Status.parse(member_text(t, "status")) ?? fail bad_dump()
+        let over: bool = status != .Enqueued && status != .Processing
+        let file: str = "$files"
+        let job: Job = job_of(value_of(t, "type") ?? std.json.Value.Null, member_text(t, "indexUid"), if over { "" } else { file })?
+        let metadata: Option<str> = text_of(t, "customMetadata")
+        let enqueued: i64 = time_of(t, "enqueuedAt") ?? fail bad_dump()
+        if over {
+            let row = Row { uid, kind: job.kind(), status, enqueued, noted: metadata is .Some(_), started: time_of(t, "startedAt") ?? 0, finished: time_of(t, "finishedAt") ?? 0 }
+            if number_of(t, "batchUid") is .Some(b) { row.batch = b.to_u32() }
+            if number_of(t, "canceledBy") is .Some(c) { row.canceled_by = c.to_u32() }
+            let details: Option<std.json.Value> = match value_of(t, "details") { .Some(d) => .Some(job.details_of(d)), .None => .None }
+            q.add_past(row, job, metadata, details, match value_of(t, "error") { .Some(e) => .Some(Error.from_value(e)), .None => .None })?
+            return
+        }
+        q.add(uid, job, metadata, enqueued)?
+        if job.file() is .Some(_) {
+            let from: str = "$dir/tasks/update_files/$uid.jsonl"
+            let to: str = "${o.dir}/files/$file"
+            if is_there(from) { move_file(from, to)? } else {
+                if job.details() is .Some(d) { if number_of(d, "receivedDocuments") != .Some(0) { fail bad_dump() } }
+                std.sys.Fs.write(to, []) catch { e => fail from_io(e) }
+            }
+            sync_file(to)?
+            files += 1
+        }
+    }?
+}
+
+priv fn import_batches(dir: str, mut q: Queue) needs { std.sys.Fs } fails { Error } {
+    each_line("$dir/batches/queue.jsonl") { line =>
+        let b: std.json.Value = json_of(line)?
+        let stats: std.json.Value = value_of(b, "stats") ?? object_of([])
+        let started: i64 = time_of(b, "startedAt") ?? 0
+        let around: std.json.Value = value_of(b, "enqueuedAt") ?? std.json.Value.Null
+        let row = BatchRow {
+            uid: (number_of(b, "uid") ?? fail bad_dump()).to_u32(), started, finished: time_of(b, "finishedAt") ?? started, kinds: 0, indexes: []
+            first: time_of(around, "oldest") ?? started, last: time_of(around, "earliest") ?? started
+        }
+        if row.uid < q.next_batch() { fail bad_dump() }
+        for m in members(value_of(stats, "types") ?? std.json.Value.Null) { if Kind.parse(m.0) is .Some(k) { row.kinds = row.kinds | (1u32 << k.number().to_u32()) } }
+        for m in members(value_of(stats, "status") ?? std.json.Value.Null) { if Status.parse(m.0) is .Some(s) { row.statuses = row.statuses | (1u8 << s.number().to_u8()) } }
+        for m in members(value_of(stats, "indexUids") ?? std.json.Value.Null) { row.indexes.push(q.place(m.0)) }
+        let strategy: std.json.Value = text(text_of(b, "stopReason") ?? "unspecified")
+        q.add_batch(row, object_of([("details", value_of(b, "details") ?? object_of([])), ("stats", stats), ("batchStrategy", strategy)]).encode())?
+    }?
+}

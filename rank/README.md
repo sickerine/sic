@@ -1,5 +1,11 @@
 # Keyword ranking
 
+For default keyword or placeholder search without sort or distinct, call
+`sic.rank.plain(snapshot, query)`. Read each hit with `snapshot.document(hit.doc)`.
+`sic.rank.Settings.of(snapshot)` resolves searchable attributes and the index text settings.
+The wildcard gives all fields equal priority. A named parent gives all its descendants
+the same priority.
+
 Call `sic.rank.search(source, settings, query)` with a validated query. The source borrows
 one snapshot. Field numbers in `Settings.fields` are in searchable priority order.
 `Query.fields` restricts matching without renumbering fields. Sort rules use the validated
@@ -40,3 +46,61 @@ Build the splitter once with `settings.splitter()` and return a view from `Sourc
 Document indexing and queries must use the same dictionary, stop words and separators.
 For settings supplied as strings, use `Synonym.new(splitter, key, replacements)` to get
 normalized word sequences. `Query.locales` accepts language codes checked by the caller.
+
+For a snapshot, `Reader<C>` implements `Source`. Implement `Columns` on C for the sort
+order, distance and distinct keys. The reader borrows the snapshot, splitter and C.
+Use the same snapshot when interpreting the internal document numbers.
+
+```blood
+let reader: sic.rank.Reader<MyColumns> = sic.rank.Reader { snapshot, tokenizer, columns }
+let answer = sic.rank.search(reader, settings, query)
+```
+
+For a sequence of related queries over the same snapshot, `batch(source, settings, queries)`
+carries the preceding query's derivations forward for unchanged words and joins. It expands
+the final word again when it becomes a completed word. Attribute precision disables reuse
+because the pairs examined while splitting words affect later proximity costs.
+
+Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
+documents in that bucket keep internal number order, the details end in `skipped` and
+`Answer.degraded` is true. The threshold still applies to that partial score.
+
+Implement `Columns.allows(c, snapshot, w, mut bits)` with a prepared filter. Return false
+to skip the window. Return true with no bits to allow every live document, or supply 1,024
+u64 words with the low bit of the first word corresponding to `w.start`. A filter can use
+`finder.find(snapshot, w, mut room, mut bits)` directly.
+
+For facet counts use `sic.rank.matching(reader, settings, q) { w, docs => ... }` in place of
+`search`. It returns the same answer and calls the supplied function once per window with
+the matching global document numbers in order, before pagination and the maxTotalHits cap.
+The matching set reflects threshold and distinct exclusions made by ranking. With those
+options the scorer reads the candidates again after ranking to recover this set.
+
+For highlighting and cropping, `terms(source, settings, q)` returns positive query
+terms and overlapping two- and three-word joins. Positions include the last word.
+A missing word inside a phrase marks a stop word. The formatter tries phrases
+first and then gives complete words priority over prefixes. Dropping terms while
+ranking does not remove them from the formatter's input.
+
+When words and typos come first, the index reader can keep one posting cursor
+per spelling class. In each 65,536-document window, a union per term and an
+intersection per path give the word buckets. On paths with no competing joins
+five bit planes add the edit counts for 64 documents at a time. Competing paths
+stay together because the next rule needs all their winners. Only buckets
+through the end of the page need positions, except for verifying splits.
+For a broad union the reader scans the lists once and decodes positions
+only where the selection bitmap has a bit set. If the tie is too large
+for the pool, a full page made from the cheapest spelling of each
+remaining word can have a single surviving path. The scorer keeps the
+best hits from each window while preserving the typo maximum from all
+paths that won on words. Other ties go back to the regular bucket evaluator.
+
+For one prefix, enough literal matches at position zero in the highest
+priority field can settle a page. An extension can promote a literal match
+in another field. Only check extensions for such a document when a tie or
+a whole-field match can still put it on the page.
+
+`Settings.languages(query)` resolves the languages for query text and synonym
+replacements. An explicit list, including an empty one, wins. Otherwise each
+searched field contributes its first matching localization rule. Synonym keys
+are normalized at configuration time, independently of query languages.

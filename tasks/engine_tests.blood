@@ -1,0 +1,169 @@
+namespace sic.tasks
+
+priv const UIDS: [str; 3] = ["films", "books", "songs"]
+
+test "a finished batch stays visible when idle work yields and when it finishes" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null } {
+        let options = Options { dir: "/db" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let bell = Shared.with_mutex(e.ledger.queue) { mut q => q.bell.share() }
+        defer Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+        for i in 0..3 {
+            let file = write_lines(e, [object_of([("id", text("$seed-$i"))])])?
+            let _ = e.enqueue(.Add { index: "books", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let before = e.entry("books") ?? fail index_missing("books")
+        let tasks = e.tasks(Query {}, Access {})?
+        bell.with { f => e.rest(f) }
+        let held = e.read("books")?
+        defer Reader.close(move held)
+        assert held.snapshot.segments() == 3 && held.snapshot.len() == 3
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.rest(quiet)
+        let current = e.read("books")?
+        defer Reader.close(move current)
+        let after = e.entry("books") ?? fail index_missing("books")
+        assert current.snapshot.segments() == 1 && current.snapshot.len() == 3
+        assert after.bytes == current.snapshot.bytes() && after.updated == before.updated
+        assert e.tasks(Query {}, Access {})? == tasks
+        for i in 0..3 { assert current.snapshot.number("$seed-$i") == held.snapshot.number("$seed-$i") }
+    }
+}
+
+/// The documents of an index as JSON by their ids, without fields that were replaced.
+priv struct Shelfful {
+    docs: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+}
+
+priv fn write_lines(e: Engine, docs: [std.json.Value]) -> str needs { std.sys.Fs } fails { Error } {
+    let name: str = e.new_file()
+    let all: str = ""
+    for d in docs { all.push("${d.encode()}\n") }
+    std.sys.Fs.write_atomic(name, std.bytes.of_str(all)) catch { x => fail from_io(x) }
+    name
+}
+
+/// A document with its fields in the order of their names: which order an index keeps is not what's tested here.
+priv fn by_name(d: std.json.Value) -> str {
+    let all: Vec<(str, std.json.Value)> = members(d)
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    object_of(move all).encode()
+}
+
+/// Everything in an index, by id.
+priv fn contents(e: Engine, uid: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let r = e.read(uid)?
+    defer Reader.close(move r)
+    let out: Vec<(str, str)> = []
+    for w in 0..r.snapshot.windows() {
+        for d in r.snapshot.documents(sic.index.Window.new(w)) {
+            let found: str = (r.snapshot.document(d) catch { x => fail Error.new(x.code, x.message) }) ?? ""
+            let doc: std.json.Value = std.json.Value.parse(found) catch { _ => fail Error.new("internal", "not JSON") }
+            out.push((r.snapshot.key(d) ?? "", by_name(doc)))
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+test "batches leave what the tasks would leave one by one" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null } {
+        let options = Options { dir: "/data", master_key: .Some("a master key of some length") }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let plain: std.OrderedMap<str, Shelfful> = std.OrderedMap.new()
+        let want: Vec<Status> = []
+        for _ in 0..rng.below(60) + 1 {
+            let index: str = UIDS[rng.below(3)].clone()
+            let found: Option<Shelfful> = plain.get_cloned(index)
+            let now_there: Option<Shelfful> = found.clone()
+            let work: Work = match rng.below(12) {
+                0 | 1 | 2 | 3 | 4 | 5 => {
+                    let docs: Vec<std.json.Value> = []
+                    let partial: bool = rng.below(2) == 0
+                    let s: Shelfful = found ?? Shelfful {}
+                    for _ in 0..rng.below(6) + 1 {
+                        let id: str = "${rng.below(12)}"
+                        let d: std.json.Value = object_of([("id", text(id)), (["a", "b", "c"][rng.below(3)].clone(), number(rng.below(100)))])
+                        docs.push(d.clone())
+                        let old: Option<std.json.Value> = s.docs.get_cloned(id)
+                        let new: std.json.Value = d.clone()
+                        if partial { if old is .Some(o) { new = o.clone(); for m in members(d) { new = with_member(new, m.0, m.1) } } }
+                        s.docs.insert(id.clone(), new.clone())
+                    }
+                    now_there = .Some(s)
+                    want.push(.Succeeded)
+                    .Add { index: index.clone(), file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial, create: true, new_index: true }
+                },
+                6 | 7 => {
+                    let keys: Vec<str> = ["${rng.below(12)}", "${rng.below(12)}"]
+                    if found is .Some(f) {
+                        let s: Shelfful = f.clone()
+                        for k in keys { let _ = s.docs.remove(k) }
+                        now_there = .Some(s)
+                    }
+                    want.push(if found is .Some(_) { .Succeeded } else { .Failed })
+                    .Delete { index: index.clone(), keys }
+                },
+                8 => {
+                    if found is .Some(_) { now_there = .Some(Shelfful {}) }
+                    want.push(if found is .Some(_) { .Succeeded } else { .Failed })
+                    .Clear { index: index.clone() }
+                },
+                9 => {
+                    now_there = .None
+                    want.push(if found is .Some(_) { .Succeeded } else { .Failed })
+                    .DropIndex { index: index.clone() }
+                },
+                10 => {
+                    now_there = .Some(found ?? Shelfful {})
+                    want.push(.Succeeded)
+                    .Configure { index: index.clone(), settings: object_of([("sortableAttributes", texts(["a"]))]), reset: false, new_index: true }
+                },
+                _ => {
+                    let other: str = UIDS[rng.below(3)].clone()
+                    if other == index { other = "plays" }
+                    let there: Option<Shelfful> = plain.get_cloned(other)
+                    let fine: bool = found is .Some(_) && there is .Some(_)
+                    if fine {
+                        now_there = there.clone()
+                        plain.insert(other.clone(), found ?? Shelfful {})
+                    }
+                    want.push(if fine { .Succeeded } else { .Failed })
+                    .Swap { swaps: [Exchange { a: index.clone(), b: other }] }
+                },
+            }
+            let _ = e.enqueue(work, .None)?
+            match now_there { .Some(s) => plain.insert(index.clone(), s.clone()), .None => { let _ = plain.remove(index) } }
+            // The queue is done now and then, sometimes after a restart.
+            if rng.below(8) == 0 { while e.step()? { } }
+            if rng.below(15) == 0 {
+                let again = Engine.open(options)?
+                std.mem.swap(mut again, mut e)
+                Engine.close(move again)
+            }
+        }
+        while e.step()? { }
+        for uid in UIDS {
+            match plain.get_cloned(uid) {
+                .Some(s) => {
+                    let all: Vec<(str, str)> = []
+                    for (id, d) in s.docs.entries() { all.push((id.clone(), by_name(d))) }
+                    all.sort_by { a, b => a.0.cmp(b.0) }
+                    assert contents(e, uid)? == all
+                    let entry: Option<Entry> = e.entry(uid)
+                    assert match entry { .Some(x) => x.documents == all.len(), .None => false }
+                },
+                .None => assert e.entry(uid) is .None,
+            }
+        }
+        let got: Vec<Status> = []
+        Shared.with_mutex(e.ledger.queue) { mut q => for r in q.rows { got.push(r.status) } }
+        assert got == want
+        assert (try std.sys.Fs.list("/data/files")) is .Ok(files) && files.len() == 0
+    }
+}

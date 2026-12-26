@@ -5,6 +5,8 @@
 1. **Be a drop-in for Meilisearch 1.60.1.** The same routes, settings, tasks, errors and results, so that its SDKs and its own test suite can't tell the difference.
 2. **Be as fast and as small as possible.** Indexing, searching, starting cold and running warm all count, and so does disk space.
 3. **Scale to all of OpenAlex on a modest machine.** That's roughly half a billion records, on something like 4 cores, 8 to 16 GB of memory and an SSD.
+4. **Search by meaning as well as by words**, alone and combined, at that same scale and on that same machine. That takes our own embedding on the processor and nearest neighbours that are read from disk.
+5. **Pass every engine, not just Meilisearch.** `bench/` holds the numbers to beat, from the engines that are best at each part.
 
 Where 1 and 2 pull apart, results win: anything a client can see stays the same, everything behind it is ours to choose.
 
@@ -22,10 +24,14 @@ Each folder is a package of the workspace, and each may use only those above it.
 | Package | What it does |
 |---|---|
 | `text` | Splits text into words the way charabia does: normalizing, scripts and languages, separators, dictionaries, stop words. Also finds words again in the original text, for highlighting and cropping. |
+| `documents` | Stored documents: a model learned from a sample, and each document as one short string of bits that can be read alone. |
 | `index` | One index on disk: segments, the dictionary of words, postings with positions, columns for filtering and sorting, stored documents, writing, merging, snapshots. |
 | `filter` | The filter language, facet counts, facet search, sorting by value and by distance, distinct. |
-| `vector` | Vectors: storage, quantization, nearest neighbours, embedders and their templates. |
+| `embed` | Turns text into vectors on the processor. |
+| `vector` | Vector storage, quantization, nearest neighbours and hybrid ranking. |
+| `embedders` | Embedder settings, templates, fragments and calls to embedding services. |
 | `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
+| `rhai` | Reads and runs scripts in Rhai, the language in which a function edits documents. |
 | `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
 | `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
 | `bm25` | The first engine, which ranks like Lucene. Its scanner, encoder, columns and store are the starting point for `index`; what's still useful moves there. It stays for an Elasticsearch-style API later on. |
@@ -34,7 +40,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 ## Documents and numbers
 
-- Every document has an internal number, a `u32`, that it keeps when it's replaced. New documents take the lowest free numbers in the order they arrive. Meilisearch orders otherwise equal results this way, so we need it too.
+- Every document has an internal number, a `u32`, that it keeps when it's replaced. The first mention of each missing key reserves the lowest number free at the start of the batch. Even a missing delete or skipped create reserves a number. Only the next batch can reuse these holes. Meilisearch orders otherwise equal results this way, so we need it too.
 - Fields have a number each, a `u16`, given in the order they're first seen. Nested fields are flattened with dots.
 - A word's position is its place in its field, at most 65,535, where a hard separator (a full stop, the next element of a list) counts for 8. Distances of 8 or more are all the same to the ranking rules.
 
@@ -42,10 +48,11 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 An index is a few immutable files, plus a manifest that says which of them count. A write makes a small segment; merging keeps their number low. What a segment has:
 
-- **Dictionary**: the words in order, front-coded in blocks, with a small top level that stays in memory. One structure serves exact lookups, prefixes and typos (walking it with an automaton).
-- **Postings**: per word, the documents that have it, with what's needed to skip, and then per document the fields and positions. Common prefixes and pairs of very common words may get lists of their own where measurements show they're worth their space.
+- **Dictionary**: each block of 32 spellings starts with a whole word. The others keep only the suffix that changed. The block directory locates both the spellings and their postings. Exact lookup compares suffixes in place. Prefix and typo searches walk the same dictionary.
+- **Postings**: each block of up to 128 documents stores packed gaps or a bitmap, whichever takes less room. A skip gives the last row and the offsets of the block and its positions. A count or an intersection can leave positions unread. Positions count from the start of the document, with fields laid end to end. Field lengths include holes left by punctuation, stop words and arrays, so the index keeps the word count separately when it differs. Common prefixes and pairs of very common words may get lists of their own where measurements show they're worth their space.
 - **Columns**: per filterable or sortable field, the distinct values in order and which documents have them.
 - **Documents**: compressed, and readable one at a time.
+- **Keys**: a segment of consecutive decimal keys needs only the first number, the count and any shared prefix. Otherwise the index stores sorted numbers in Elias–Fano form and a permutation relating the sorted order to the rows. Sparse links let a lookup follow that permutation backwards. Keys with leading zeros, mixed prefixes or longer numbers keep their exact text. Small segments use the shorter representation.
 
 ## Ranking
 

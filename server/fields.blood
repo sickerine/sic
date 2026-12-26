@@ -1,0 +1,107 @@
+namespace sic.server
+
+// What may be done with the fields of an index, and with the values of one.
+
+/// Lists fields with what the settings say about each.
+fn Call.fields(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let b = body_like(c.r, app.forms.fields)?
+    let wanted: std.json.Value = value_in(b.root(), "filter") ?? .Null
+    let patterns = texts_of(member(wanted, "attributePatterns"))
+    let s = app.open(e, c.index()?)?
+    defer app.done(move s)
+    let names: Vec<str> = s.reader.snapshot.fields().to_vec()
+    names.sort()
+    let found: Vec<str> = []
+    for name in names {
+        if member(wanted, "attributePatterns") is .List { .. } && !patterns.any({ p => sic.index.matches_pattern(name, p) }) { continue }
+        let (traits, rest) = s.traits(name)
+        if traits.any({ t => (member(wanted, t.0).as_bool() ?? t.1) != t.1 }) { continue }
+        let out: str = "{\"name\":${std.json.encode<str>(name)}"
+        for t in traits { out.push(",\"${t.0}\":{\"enabled\":${t.1}${if t.0 == "rankingRule" || t.0 == "filterable" { t.2.clone() } else { "" }}}") }
+        found.push("$out,\"localized\":{\"locales\":[$rest]}}")
+    }
+    let (offset, limit) = (whole_in(b.root(), "offset", 0), whole_in(b.root(), "limit", 20))
+    let from = std.num.min(offset, found.len())
+    let to = std.num.min(std.u64.saturating_add(from, limit), found.len())
+    a.say("{\"results\":[${std.text.join(found[from..to].to_vec(), ",")}],\"offset\":$offset,\"limit\":$limit,\"total\":${found.len()}}")
+}
+
+/// What's on for a field, with more about it as JSON, and its languages.
+priv fn Subject.traits(s: Subject, name: str) -> (Vec<(str, bool, str)>, str) {
+    let all = s.tuned.settings
+    let geo = sic.index.matches_field(name, "_geo")
+    let shape = sic.index.matches_field(name, "_geojson")
+    let vectors = sic.index.matches_field(name, "_vectors")
+    // These three aren't words or values like others.
+    let usual = !geo && !shape && !vectors
+    let order = ""
+    if usual {
+        for r in texts_of(member(all, "rankingRules")) { for way in ["asc", "desc"] { if r == "$name:$way" { order = ",\"order\":\"$way\"" } } }
+    }
+    let (search, equality, comparison) = if vectors { (false, false, false) } else { s.tuned.rules.allowed(name) }
+    let by = if vectors { "alpha" } else { match s.tuned.faceting.order(name) { .Alpha => "alpha", .Count => "count", .Sampled => "sampledCount" } }
+    let traits: Vec<(str, bool, str)> = [
+        ("displayed", covers(texts_of(member(all, "displayedAttributes")), name), "")
+        ("searchable", usual && covers(texts_of(member(all, "searchableAttributes")), name), "")
+        ("sortable", (usual || geo) && covers(texts_of(member(all, "sortableAttributes")), name), "")
+        ("distinct", usual && (s.tuned.distinct ?? "") == name, "")
+        ("rankingRule", order != "", order)
+        ("filterable", search || equality || comparison, ",\"sortBy\":\"$by\",\"facetSearch\":$search,\"equality\":$equality,\"comparison\":$comparison")
+    ]
+    if usual {
+        for rule in s.reader.snapshot.settings().localized {
+            if !rule.patterns.any({ p => sic.index.matches_pattern(name, p) }) { continue }
+            let locales: Vec<str> = []
+            for l in rule.locales {
+                let code = sic.text.three_letters(l.clone())
+                locales.push("\"${std.text.ascii_upper_str(code[0..1].clone())}${code[1..code.len()].clone()}\"")
+            }
+            return (traits, std.text.join(locales, ","))
+        }
+    }
+    (traits, "")
+}
+
+/// Whether a field, or one it's in, is on a list.
+priv fn covers(list: [str], name: str) -> bool { list.any({ p => p == "*" || sic.index.matches_field(name, p) }) }
+
+/// Searches among the values of a facet.
+fn Call.search_values(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.tasks.Tasks, std.Log } fails { sic.tasks.Error } {
+    let start = std.sys.Clock.wall().ns
+    let b = body_like(c.r, app.forms.values)?
+    // Other parameters of a search don't count here, whatever they are.
+    let kept = std.json.object()
+    for name in ["q", "vector", "media", "hybrid", "filter", "matchingStrategy", "attributesToSearchOn", "rankingScoreThreshold", "locales", "useNetwork"] {
+        if value_in(b.root(), name) is .Some(v) { kept.push(name, v) }
+    }
+    let doc = std.json.Doc.parse(std.json.ObjectBuilder.finish(move kept).encode()) ?? fail wrong_key()
+    let w = Wish.read(doc.root(), c.index()?)?
+    // On page 0 there are no hits, but they're all counted.
+    if is_set(b.root(), "exhaustiveFacetCount") { w.page = .Some(0) }
+    let filter = c.filter_of(w, e.features())?
+    let s = app.open(e, w.uid)?
+    defer app.done(move s)
+    let found = Chosen {}
+    let guide = w.guide()?
+    let config = if guide == .Words { std.json.Value.Null } else { s.check_vector(w)? }
+    if guide != .Words {
+        // By meaning everything is found that the filter lets through.
+        if guide == .Meaning { let _ = s.vector_of(w, config)? }
+        found.filter = .Some(s.finder_of(filter)? ?? sic.filter.Finder.all(s.reader.snapshot))
+    } else { let _ = s.search(w, w.alone(), guide, config, [], filter, s.sort_of(w), true, true, mut found)? }
+    let all = s.tuned.settings
+    if member(all, "facetSearch").as_bool() == .Some(false) { fail sic.tasks.Error.new("facet_search_disabled", "The facet search is disabled for this index") }
+    let field = text_in(b.root(), "facetName") ?? ""
+    s.tuned.rules.check_facet_search(field, s.tuned.shown) catch { x => fail sic.tasks.Error.new(x.code, x.message) }
+    let typos = member(all, "typoTolerance")
+    let sizes = member(typos, "minWordSizeForTypos")
+    let typing = sic.filter.Typing {
+        on: member(typos, "enabled").as_bool() ?? true, one: member(sizes, "oneTypo").as_u64() ?? 5, two: member(sizes, "twoTypos").as_u64() ?? 9
+        words: texts_of(member(typos, "disableOnWords")), fields: texts_of(member(typos, "disableOnAttributes"))
+    }
+    let query = text_in(b.root(), "facetQuery")
+    let values = sic.filter.find_values(s.reader.snapshot, field, query, w.locales, typing, s.tuned.faceting, found)
+    a.say("{\"facetHits\":[")
+    for i in 0..values.len() { a.say("${if i > 0 { "," } else { "" }}{\"value\":${std.json.encode<str>(values[i].0)},\"count\":${values[i].1}}") }
+    a.say("],\"facetQuery\":${if query is .Some(q) { std.json.encode<str>(q) } else { "null" }},\"processingTimeMs\":${(std.sys.Clock.wall().ns - start) / 1_000_000}}")
+}

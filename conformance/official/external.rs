@@ -235,7 +235,17 @@ thread_local! {
     static STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-/// Ends tests that wait in a loop for something that never happens.
+/// Ends a test that waits for something that never happens.
+#[allow(dead_code)] // milli's tests only wait for answers
+pub async fn in_time(test: impl std::future::Future<Output = ()>) {
+    let limit = seconds("SIC_TEST_SECONDS", 120);
+    // On the heap, because some tests are too large for the stack.
+    if tokio::time::timeout(limit, Box::pin(test)).await.is_err() {
+        panic!("the test took more than {} seconds", limit.as_secs());
+    }
+}
+
+/// The same for tests that wait in a loop and aren't asynchronous.
 fn check_time() {
     let started = STARTED.get().unwrap_or_else(Instant::now);
     STARTED.set(Some(started));

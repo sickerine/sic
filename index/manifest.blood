@@ -12,6 +12,7 @@ struct Manifest {
     names: Vec<str>
     counts: Vec<u64>
     pieces: Vec<Piece>
+    assets: Vec<Asset> = []
     docs: u64
     free: u64
 }
@@ -43,22 +44,43 @@ fn Manifest.read(dir: str) -> Manifest needs { std.sys.Fs } fails { Error } {
     m
 }
 
-fn Manifest.save(m: Manifest, dir: str) needs { std.sys.Fs } fails { Error } {
+// Failure keeps the old manifest. A returned error means the rename succeeded
+// but the directory sync failed. Live readers must still see the new files.
+fn Manifest.save(m: Manifest, dir: str) -> Option<Error> needs { std.sys.Fs } fails { Error } {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(std.json.encode(m))
     let sum = std.hash.wyhash(bytes, FORMAT)
     bytes.push_u64_le(sum)
-    try { std.sys.Fs.write_durable("$dir/manifest", bytes, .Stable)? } catch { e => fail io(e) }
+    let file = try { std.sys.AtomicFile.create("$dir/manifest", 420)? } catch { e => fail io(e) }
+    if (try file.write_all(bytes)) is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail io(e)
+    }
+    if (try std.sys.AtomicFile.commit_durable_staged(move file, .Stable)) is .Err(e) {
+        let renamed = e.is_published()
+        let error = io(std.sys.AtomicCommitError.into_io_error(move e))
+        if !renamed { fail error }
+        if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) is .Err(retry) {
+            return .Some(io(retry))
+        }
+    }
+    .None
 }
 
 linear struct Generation {
     info: Manifest
     files: Vec<std.ReadMap>
+    assets: Vec<std.ReadMap> = []
+    prepared: Option<sic.documents.Prepared> = .None
 }
 
 fn Generation.open(dir: str, move info: Manifest) -> Generation needs { std.sys.Fs } fails { Error } {
     let state = Generation { info, files: [] }
     errdefer Generation.close(move state)
+    for i in 0..state.info.assets.len() {
+        let asset = state.info.assets[i].clone()
+        state.load_asset(dir, asset)?
+    }
     for p in state.info.pieces {
         let file = map_file(segment_path(dir, p.id))?
         state.files.push_linear(move file)
@@ -68,7 +90,8 @@ fn Generation.open(dir: str, move info: Manifest) -> Generation needs { std.sys.
 }
 
 fn Generation.close(move state: Generation) {
-    let Generation { files, .. } = move state
+    let Generation { files, assets, .. } = move state
+    assets.drain_with { move file => unmap(move file) }
     files.drain_with { move file => unmap(move file) }
 }
 
@@ -77,35 +100,66 @@ fn Generation.segment(s: Generation, i: u64) -> Segment { s.info.pieces[i].view(
 @derive(Copy)
 struct Place { piece: u64, local: u32 }
 
-fn Generation.place(s: Generation, doc: u32) -> Option<Place> {
+fn Generation.place(s: Generation, doc: u32, reservations: u64 = std.u64.MAX) -> Option<Place> {
     for i in 0..s.info.pieces.len() {
-        if s.segment(i).local(doc) is .Some(local) { return .Some(Place { piece: i, local }) }
+        if s.segment(i).local(doc, i >= reservations) is .Some(local) { return .Some(Place { piece: i, local }) }
     }
     .None
 }
 
-fn Generation.lookup(s: Generation, key: str) -> Option<Place> {
+fn Generation.lookup(s: Generation, key: str, reservations: u64 = std.u64.MAX, checked: u64 = 0) -> Option<Place> {
     let i = s.info.pieces.len()
-    while i > 0 {
+    while i > checked {
         i -= 1
-        if s.segment(i).lookup(key) is .Some(local) { return .Some(Place { piece: i, local }) }
+        if s.segment(i).lookup(key, i >= reservations) is .Some(local) { return .Some(Place { piece: i, local }) }
     }
     .None
 }
 
 fn Generation.document(s: Generation, doc: u32) -> Option<str> fails { Error } {
     let .Some(p) = s.place(doc) else { return .None }
-    .Some(s.segment(p.piece).record(p.local)?)
+    .Some(s.segment(p.piece).record(p.local, s.model()?)?)
+}
+
+priv fn file_id(name: str) -> Option<u64> {
+    let ext = if name.ends_with(".part") { ".part" } else { ".seg" }
+    let .Ok(stem) = try std.text.strip_suffix(name, ext) else { return .None }
+    let id = std.num.parse_u64(stem) ?? 0
+    if id == 0 || "$id" != stem { .None } else { .Some(id) }
+}
+
+// Only a process exit can leave an AtomicFile between creation and rename.
+priv fn staged(name: str) -> bool {
+    let .Ok(rest) = try std.text.strip_prefix(name, ".") else { return false }
+    let pair = rest.split(".blood-tmp-")
+    if pair.len() != 2 || (pair[0] != "manifest" && file_id(pair[0]) is .None) { return false }
+    let suffix = pair[1].split("-")
+    if suffix.len() != 2 { return false }
+    let pid = std.num.parse_u64(suffix[0]) ?? 0
+    let seed = std.num.parse_u64(suffix[1]) ?? 0
+    pid <= std.i32.MAX.to_u64() && pair[1] == "$pid-$seed"
 }
 
 // Unlink only our own numbered files. Readers of a retired file keep its mapping until close.
-fn Manifest.collect(m: Manifest, dir: str) needs { std.sys.Fs } {
+fn Manifest.collect(m: Manifest, dir: str, durable: bool = true) needs { std.sys.Fs } {
     let .Ok(files) = try std.sys.Fs.list(dir) else { return }
+    let synced = durable
     let keep: Map<u64, bool> = Map.new()
     for p in m.pieces { keep.insert(p.id, true) }
+    for a in m.assets { keep.insert(a.id, true) }
     for file in files {
-        let .Ok(stem) = try std.text.strip_suffix(file.name, ".seg") else { continue }
-        let id: u64 = std.num.parse_u64(stem) ?? 0
-        if id != 0 && !keep.contains(id) && "$id" == stem { let _ = try std.sys.Fs.remove(segment_path(dir, id)) }
+        if !durable && staged(file.name) {
+            let _ = try std.sys.Fs.remove("$dir/${file.name}")
+            continue
+        }
+        let .Some(id) = file_id(file.name) else { continue }
+        if keep.contains(id) { continue }
+        // A store reopened after a failed directory sync must establish the
+        // visible manifest before discarding files the previous one needs.
+        if !synced {
+            if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) is .Err(_) { return }
+            synced = true
+        }
+        let _ = try std.sys.Fs.remove("$dir/${file.name}")
     }
 }

@@ -19,13 +19,18 @@ let table = std.bytes.Bytes.new()
 sic.documents.write_lengths(lengths, mut table)
 ```
 
-- `learn(sample: [str]) -> std.bytes.Bytes` takes JSON objects.
+- `learn(sample: [str]) -> std.bytes.Bytes` takes a complete collection of JSON objects.
+- `learn_for(sample: [str], expected_rows: u64) -> std.bytes.Bytes` uses the
+  estimated collection size to decide which dictionaries and lookups earn
+  space. An underestimate affects compression only.
 - `Model.open(bytes: [u8]) -> Model` checks the model and borrows it. For a
   mapping use `Prepared.read(bytes: [u8]) -> Prepared` once, then
   `prepared.model(bytes: [u8]) -> Model` with the same immutable bytes on each read.
 - `model.encode(json: [u8], mut out: std.bytes.Bytes)` appends one record.
   Concatenate workers' bytes and lengths in the same order. Records can move
   between segments unchanged as long as they use the same model.
+- `model.encode_clean(json: [u8], mut out: std.bytes.Bytes)` skips validation and
+  duplicate detection for objects the index has already checked and normalized.
 - `write_lengths(lengths: [u32], mut out: std.bytes.Bytes)` appends the table.
   `span(table: [u8], local: u32) -> (u64, u64)` gives the start and exclusive
   end in the concatenation. Check the end against its length before slicing.
@@ -33,7 +38,15 @@ sic.documents.write_lengths(lengths, mut table)
   JSON object. Walk the local numbers in order to scan a segment.
 - `model.field(record: [u8], name: str, mut out: std.bytes.Bytes) -> bool`
   returns the JSON value of a top-level key, including null. Absence empties
-  the buffer and returns false. This decodes the whole record first.
+  the buffer and returns false. For a known object layout the reader skips
+  unrelated values and stops when it has the requested field.
+- For a page of hits, build `let pick = sic.documents.Selection.new(names)`
+  from the exact top-level names once. Call
+  `model.fields(record, mut pick, mut out)?` for each hit. The result is an
+  object in stored order with no extra fields. Empty selections and misses
+  produce `{}`. The reader caches offsets and copy sources for the last
+  object layout. A selection can be reused with different models or with
+  untrained records. Resolve dotted paths above this layer.
 
 Before field discovery or key extraction, call
 `normalize(root: std.json.DocNode, mut out: std.bytes.Bytes) -> bool`. True
@@ -45,3 +58,22 @@ that order and the input order of nested keys.
 Inputs are limited to 32 MiB per object and the nesting limit of Blood's JSON
 parser. Unpaired surrogate escapes are errors.
 Checksums detect accidental damage. They do not authenticate files.
+
+## Training in chunks
+
+Use `sample_size(expected_rows, mean_bytes, budget)` to estimate how many rows
+to collect. The budget in bytes covers the trainer. Allow space separately
+for reading the current chunk. The estimate depends on the distribution of
+values and keys. Zero means the allowance is too small for training.
+
+Start `let trainer = sic.documents.Trainer.new(n, expected_rows)` with the
+actual sample count. Feed the sample in order with `trainer.add(rows)?` for
+each chunk of JSON strings. Read the same rows in the same order again with
+`trainer.replay(rows)?`. The chunk boundaries may differ. Finish with
+`let bytes = sic.documents.Trainer.finish(move trainer)?`. Each pass must
+have exactly n rows. The caller is responsible for replaying the same data.
+Discard the trainer on error.
+
+When the sample already fits in memory, `learn_for` handles both passes. It
+checks all input rows and trains on a prefix. Its target is 5% of the expected
+collection, clamped to 20,000–200,000 rows or the available sample if smaller.

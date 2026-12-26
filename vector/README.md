@@ -1,8 +1,29 @@
 # Vector parts
 
 Use `Dep { name: "sic.vector" }`. Keep one part per embedder per segment.
-The index contract does not yet expose attachments. Pass the bytes to
-`Part.open(bytes)?` for the life of the mapping.
+Pass the segment attachment bytes to `Part.open(bytes)?` for the life of
+the mapping. For bounded segments, call `writers(embedders_json)?` with
+resolved dimensions, then `writer.add(number, key, doc.root())?` in global
+document order and `writer.finish([], mut out)?`. Store the result under
+`writer.name`. The document must contain each embedder's materialized
+`_vectors` value. For each materialized object tasks set `generated: true` only
+when the source is the embedder, independently of `regenerate`. A supplied
+row with `regenerate: true` matches both userProvided and regenerate until
+generation replaces it. Set `renderingError: true` or `embeddingError: true`
+for a failure even when no rows are present. Omit false flags. Tasks must
+include `slots` on generated rows when earlier indexing fragments are
+absent. Its indices use byte order of the configured fragment names.
+Validate client input with `Vectors.parse` or `writer.check(key, root)?`.
+Both reject these private fields. Use `check(key, root, true)?` only for
+materialized tasks and trusted dump input. `Part.retrieve` returns
+only embeddings and regenerate. Exclude the internal flags from raw document
+exports as well.
+
+The segment writer puts the document number, fragment slot, flags and
+presence byte of every exact row together before the norms and vectors.
+An existence filter can read just this eight-byte column. Streaming
+`Format.append` still emits complete rows for bounded flushes. `Part.open`
+accepts both layouts and `copy_document` emits complete rows from either.
 
 - `Format { dimensions: 384, binary: false }.begin(mut buffer)?` writes the
   header. Call `format.append(Entry { doc, fragment, regenerate }, values, mut buffer)?`
@@ -29,19 +50,6 @@ The index contract does not yet expose attachments. Pass the bytes to
   Count hits with `semantic` on the returned page. Pin placement and comparisons
   involving interleaved sort rules belong with the other rules in rank.
 
-## Tasks and settings
-
-Call `settings(name, previous, patch, features.composite, features.multimodal)?`
-with the JSON of one embedder. Pass null for a new embedder. The result holds
-the full private `config`, a `quantize` flag for the one-way transition to
-binary, and a `change` decision. Keep the secret in storage. The tasks package
-owns redaction on output. The caller handles deletion of an embedder and the
-map of embedder names. Errors carry `code` and `why`, before any index prefix.
-
-- `.All` means recompute generated vectors. For `.Prompts`, compare old and
-  new renderings and regenerate where different. For `.Fragments`, compare
-  the named indexing fragments. Changes to secrets, search fragments and
-  score distributions alone leave indexing alone.
 - Parse a supplied value with `Vectors.parse(external_id, name, raw, dimensions)?`.
   A present null opts out, an object without embeddings leaves `supplied`
   false. Keep existing vectors on partial writes when appropriate. A missing
@@ -49,23 +57,8 @@ map of embedder names. Errors carry `code` and `why`, before any index prefix.
   `vectors.write(format, doc, slots, mut out)?` appends the rows. Pass an
   empty list of slots for positional vectors. `part.retrieve(doc)` gives the
   corresponding JSON for retrieveVectors.
-- For text, pass the indexing child's documentTemplate and documentTemplateMaxBytes
-  to `Prompt.parse` once per batch, then call `prompt.document(doc) { key =>
-  searchable(key) }?`. For multimodal data use `render_fragments(config,
-  context, search)?` with a doc object in the context for indexing, or q
-  and media for search. Each result pairs a settings name with a JSON input.
-- `Endpoint.new(config, search)?` selects the correct child. Call
-  `endpoint.discover()?` before using an endpoint without explicit dimensions.
-  Use `check_composite(config)?` when activating a pair of HTTP providers.
-  The caller supplies Env at construction and http.Client, Clock and Tasks
-  at embedding time. The HTTP provider decides which addresses are allowed.
-  `endpoint.embed(inputs, deadline)?` accepts JSON values, one per prompt or
-  fragment. The deadline is an optional absolute monotonic time in nanoseconds.
-  Batches contain up to ten inputs for repeated templates, one otherwise.
-  Up to forty requests share a rate limit decision per indexing call.
-  Store the returned rows with regenerate true.
-- `distribution(config)` returns an explicit distribution or the appropriate
-  model default. Pass it to `search.results` only after combining live rows.
+
+See [embedders](../embedders/README.md) for settings, templates and HTTP.
 
 ## Search projections
 
@@ -80,20 +73,101 @@ directly. Binary parts need neither projections nor original vectors.
 See the [comparison and reproduction steps](../conformance/vector/README.md)
 for the size of each part and the limitations of the scan.
 
-## Local models
+## Clustered search for generated directions
 
-Hugging Face settings have a model, revision, pooling and distribution. There
-is no local inference yet. Start with the default English BGE model and a
-pinned local tokenizer, model config and safetensors. Compare WordPiece ids,
-attention masks, intermediate tensors, pooling and final vectors against
-fixed examples. Implement the encoder with the official pure Blood BLAS
-provider and SIMD, loading weights from a read-only mapping. Reuse the
-activation buffers across layers. Reject unsupported architectures explicitly.
+Use this path only for one nonzero generated vector per document, when the
+caller accepts approximate scores. The exact parts above remain the source
+of retrievable manual vectors and the path for small live sets.
 
-For a 12-layer, 768-wide BERT with 3,072-wide feed-forward layers and a 30,522
-token vocabulary, the main weights are roughly 109 million parameters, about
-436 MB in float32 or 218 MB in float16. A batch of eight 128-token inputs
-needs about 3 MiB for one float32 hidden buffer, 12 MiB for one expanded
-buffer and 6 MiB for 12 attention heads. Allow 64–100 MiB for working
-buffers plus weights. Estimate two to four engineer weeks for this first
-encoder and parity tests, before other tokenizers, ModernBERT or XLM-R.
+- Train once per embedder generation with `train(sample, dimensions, groups,
+  leaves, rounds)?`. Supply a bounded sample of unit float32 rows in a flat
+  slice. Open the returned bytes with `Centers.open(bytes)?`. Keep the table
+  in the snapshot, shared by all its segments.
+- Use `centers.buckets(bits)?`, then `buckets.add(centers, doc, row)?` once
+  per document in global number order. Flush a bounded run with
+  `buckets.finish(mut out)`. The caller controls how many codes fit a run.
+  Use the same table when opening its bytes with `Lists.open(centers, bytes)?`.
+- `centers.plan(query)?` orders the leaves. Call `lists.spans(route, probes)?`
+  to get disjoint ranges in file order, then
+  `lists.scan(route, spans, mut search) { doc => live(doc) }?` to score the
+  matching rows into the same search used by recent exact segments.
+  Retain each segment's table while a reader can see its codes. Replacing a
+  table means starting a new generation and rerouting from the source
+  embeddings. A different table with the same shape is not interchangeable.
+- For compaction pass runs of the same table and precision to
+  `merge_lists(parts, live, write)?`. The first pass counts bytes for each
+  list. The second streams the surviving codes unchanged to the sink in
+  chunks of about one MiB. The live predicate takes the run number and global
+  document number and must select only the winning version. Newly indexed
+  documents can be searched as a small exact segment before compaction.
+- New tables at 256, 384 and 512 dimensions encode 64 bytes plus a
+  document number and two 16-bit correction factors (8 bytes). Each
+  list adds one 8-byte offset. Each group and leaf center adds dimensions
+  + 4 bytes. The mean projection adds four bytes per leaf. No original
+  vectors are retained in this mode.
+
+To opt in, pass the trained table to the index's `batch.attach(name, table)`.
+The segment writer uses one bit for a calibrated 512-dimensional table
+and two bits otherwise. It compresses only generated, nonempty,
+single-vector documents without failure flags. It keeps the whole segment
+exact if any row is manual, binary, missing, zero, a fragment or carries
+failure state. Use `clustered(bytes)` before opening an attachment. For
+compressed data call `Lists.open` with the snapshot's table. Open everything
+else with `Part.open`. An empty shared table keeps all writes exact.
+
+For explicit disk reads, pass the sorted ranges from `lists.spans` or
+`lists.filtered` to `lists.nearest(route, spans)?`. A range covering
+several leaves goes out with the closest one. Issue a batch together.
+As each response arrives a worker can call
+`lists.scan_read(route, spans, blocks, mut local) { doc => live(doc) }?`
+on just its own range. Keep the requested number of hits in each worker.
+Combine those disjoint results with `search.include(local.results(.None))`
+and shift scores only on the final result.
+
+The release fixture issues up to 16 ranges at once. Linux receives
+WillNeed for the whole batch before any worker waits for bytes, and
+Random on the readers to avoid fetching adjacent ranges. On macOS
+the readers use F_NOCACHE for the disk measurement.
+
+### Searching a live filter
+
+Prepare the physical row lookup with `lists.positions()?` once outside
+query processing. This reads the segment and sorts eight bytes per row.
+Use `lists.select(positions, sorted_live_ids)?` to intersect a filter
+with that segment. Each selection stores four bytes per matching row
+and eight bytes per list boundary. Reuse it while the filter and segment
+are unchanged. Rebuild both structures after a merge. Neither changes
+the on-disk record.
+
+Pass `lists.filtered(route, selection, target)?` to either scan method.
+The target counts selected rows. If the selection fits, the spans cover
+all its rows. Otherwise the nearest populated lists contribute all their
+selected rows until at least the target is reached. Adjacent rows share
+a span. The spans exclude unselected rows, so an unchanged filter needs
+no second membership check. This removes routing loss for small filters.
+It still scores compressed codes. Use `Search.list` on exact parts for
+full-precision scoring.
+
+
+### Residual codes
+
+At 256, 384 and 512 dimensions a newly trained table includes the mean of each
+leaf projected onto its routing direction. A signed Walsh-Hadamard rotation
+spreads the remaining variation over the coordinates. For two bits the
+encoder checks every transition between magnitudes one and three, keeping
+the direction with the largest cosine to the residual. For one bit only
+the sign remains. Use two bits throughout at 256 dimensions and one at 512.
+
+At 384 dimensions the rotation operates on three blocks of 128. Reflect
+the three corresponding coordinates across the plane perpendicular to
+(1,1,1) to mix the blocks without changing lengths. Keep two bits in the
+first block and signs of magnitude two in the other two. Include all
+three blocks when choosing the threshold for the first.
+
+For unit row x, mean c, residual r = x − c and signed code z in rotated
+coordinates, store s = (r·r)/(r·z) and b = c·r − s(c·z) as rounded bfloat16
+values. Use zero for a zero residual. The estimated cosine is q·c + b +
+s(q·z). The first term is shared across segments and computed once per
+list. Clamp to the cosine range before mapping to the public score.
+An old table without mean lengths still uses the original direction codes.
+Neither lookup nor compaction may mix layouts in a single list file.

@@ -1,0 +1,196 @@
+namespace sic.server
+
+// Answers requests: finds the place, asks whether the key opens the door, and goes to the page.
+
+/// A request on its way to its page.
+pub struct Call {
+    r: Request
+    page: Page
+    setting: str
+    /// The parts of the path that aren't fixed.
+    names: [str; 2]
+    access: sic.tasks.Access
+}
+
+/// The name of the index in the path.
+fn Call.index(c: Call) -> str fails { sic.tasks.Error } {
+    if !is_index_uid(c.names[0]) { fail sic.tasks.Error.new("invalid_index_uid", index_uid_complaint(c.names[0])) }
+    c.names[0].clone()
+}
+
+/// The place and the door of a request, if there are any.
+fn App.door(app: App, method: Method, path: [u8]) -> Option<Door> {
+    let (i, _) = find_place(app.places, path) ?? return .None
+    for d in app.places[i].doors { if d.method == method { return .Some(d.clone()) } }
+    .None
+}
+
+/// What comes of a request at the door.
+enum Entry {
+    Page { call: Call }
+    /// It's answered without a key.
+    Open { page: Page }
+    Refused { error: sic.tasks.Error }
+    /// There's no such place, or no such door. `allow` lists the others.
+    Lost { allow: str }
+}
+
+/// Finds the door and tries the key.
+fn App.enter(app: App, e: sic.tasks.Engine, r: Request) -> Entry from { r } needs { std.sys.Clock } {
+    let (i, names) = find_place(app.places, r.path) ?? return .Lost { allow: "" }
+    let p = app.places[i]
+    for d in p.doors {
+        if d.method != r.head.method { continue }
+        if d.action == "" { return .Open { page: d.page } }
+        let first = unescape(r.path[names[0].from..names[0].to], false)
+        let index: Option<str> = if p.parts[0] == "indexes" && p.parts.len() > 1 { .Some(first.clone()) } else { .None }
+        let access = try { e.authorize(token(r)?, d.action, index)? } catch { x => return .Refused { error: x } }
+        let call = Call { r, page: d.page, setting: p.setting.clone(), names: [first, unescape(r.path[names[1].from..names[1].to], false)], access }
+        return .Page { call }
+    }
+    .Lost { allow: p.methods() }
+}
+
+/// Answers what doesn't get to a page.
+fn Entry.answer(x: Entry, mut a: Answer) {
+    match x {
+        .Page { .. } => {}
+        .Open { page } => a.say(if page == .Health { "{\"status\":\"available\"}" } else { "{\"status\":\"Meilisearch is running\"}" }),
+        .Refused { error } => a.refuse(error),
+        .Lost { allow } => {
+            a.empty(if allow == "" { 404 } else { 405 })
+            if allow != "" { a.lines = "allow: $allow\r\n" }
+        }
+    }
+}
+
+/// The key a request comes with.
+priv fn token(r: Request) -> Option<str> fails { sic.tasks.Error } {
+    let line = header(r.lines, "authorization") ?? return .None
+    let text: str = std.text.from_utf8_lossy(line)
+    let words = text.split(" ")
+    if words.len() == 0 || words[0] != "Bearer" { return .None }
+    if words.len() < 2 { fail sic.tasks.Error.new("invalid_api_key", "The provided API key is invalid.") }
+    .Some(words[1].clone())
+}
+
+/// Answers a request that's all there.
+fn App.answer(app: App, e: sic.tasks.Engine, r: Request, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, http.Client, std.tasks.Tasks, std.Log } {
+    let entry = app.enter(e, r)
+    entry.answer(mut a)
+    if entry is .Page { call } { try { call.turn(app, e, mut a)? } catch { x => a.refuse(x) } }
+}
+
+priv fn Call.turn(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, http.Client, std.tasks.Tasks, std.Log } fails { sic.tasks.Error } {
+    match c.page {
+        .Version => a.say("{\"commitSha\":\"unknown\",\"commitDate\":\"unknown\",\"pkgVersion\":\"1.60.1\"}"),
+        .Stats => {
+            let p = params_like(c.r, stats_params())?
+            a.say(e.stats(c.access, text_in(p.root(), "sizeFormat") == .Some("human")))
+        }
+        .IndexStats => {
+            let p = params_like(c.r, stats_params())?
+            a.say(e.index_stats(c.index()?, text_in(p.root(), "sizeFormat") == .Some("human"))?)
+        }
+        .Indexes => {
+            let p = params_like(c.r, page_params("index"))?
+            a.say(e.indexes(whole_in(p.root(), "offset", 0), whole_in(p.root(), "limit", 20), c.access))
+        }
+        .Index => a.say(e.index(c.index()?)?),
+        .IndexNew => {
+            let b = body_like(c.r, index_form())?
+            let uid = text_in(b.root(), "uid") ?? ""
+            if !c.access.creates || !c.access.allows(uid) { fail wrong_key() }
+            c.enqueue(e, .CreateIndex { index: uid, primary: text_in(b.root(), "primaryKey") }, mut a)?
+        }
+        .IndexChange => {
+            let b = body_like(c.r, index_change_form())?
+            let uid = c.index()?
+            let name = text_in(b.root(), "uid")
+            if name is .Some(n) {
+                if !is_index_uid(n) { fail sic.tasks.Error.new("invalid_index_uid", index_uid_complaint(n)) }
+                if !c.access.allows(n) { fail wrong_key() }
+            }
+            c.enqueue(e, .UpdateIndex { index: uid, primary: text_in(b.root(), "primaryKey"), name }, mut a)?
+        }
+        .IndexDrop => c.enqueue(e, .DropIndex { index: c.index()? }, mut a)?,
+        .IndexCompact => c.enqueue(e, .CompactIndex { index: c.index()? }, mut a)?,
+        .Swap => c.swap(e, mut a)?,
+        .Search | .SearchByQuery => c.search(app, e, mut a)?,
+        .Values => c.search_values(app, e, mut a)?,
+        .Similar | .SimilarByQuery => c.similar(app, e, mut a)?,
+        .Fields => c.fields(app, e, mut a)?,
+        .SearchMany => c.search_many(app, e, mut a)?,
+        .Settings | .SettingsChange | .SettingsReset | .Setting | .SettingChange | .SettingReset => c.settings(e, mut a)?,
+        .Documents | .DocumentsFetch | .Document => c.read_documents(e, mut a)?,
+        // Those that are answered at the door, and those that go to upload.blood.
+        .Home | .Health | .DocumentsPut | .DocumentsUpdate => {}
+        .DocumentsClear | .DocumentsDrop | .DocumentsDropBy | .DocumentsEdit | .DocumentDrop => c.change_documents(e, mut a)?,
+        .Tasks | .TasksDrop | .TasksCancel | .TasksCompact | .Task | .TaskFile | .Batches | .Batch => c.history(e, mut a)?,
+        .Keys | .KeyNew | .Key | .KeyChange | .KeyDrop => c.keys(e, mut a)?,
+        .Features => a.say(e.features().json().encode()),
+        .FeaturesChange => c.change_features(e, mut a)?,
+        .Hooks | .HookNew | .Hook | .HookChange | .HookDrop => c.hooks(e, mut a)?,
+        .Rules | .RulesClear | .Rule | .RuleChange | .RuleDrop | .RuleTarget => c.rules(e, mut a)?,
+        .Chats | .Chat | .ChatDrop | .ChatSettings | .ChatSettingsChange | .ChatSettingsReset => c.chats(e, mut a)?,
+        .Export => c.export(e, mut a)?,
+        .Log | .LogStream | .LogStreamStop => c.logs(e, mut a)?,
+        .Network | .NetworkChange | .NetworkControl => c.network(e, mut a)?,
+        .Dump => c.enqueue(e, .Dump, mut a)?,
+        .Snapshot => c.enqueue(e, .Snapshot, mut a)?,
+    }
+}
+
+fn wrong_key() -> sic.tasks.Error { sic.tasks.Error.new("invalid_api_key", "The provided API key is invalid.") }
+
+/// Makes a task and answers with it.
+fn Call.enqueue(c: Call, e: sic.tasks.Engine, w: sic.tasks.Work, mut a: Answer, metadata: Option<str> = .None) needs { std.sys.Fs, std.sys.Clock } fails { sic.tasks.Error } {
+    a.say(e.enqueue(w, metadata)?)
+    a.status = 202
+}
+
+priv fn Call.swap(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock } fails { sic.tasks.Error } {
+    let b = read_body(c.r)?
+    check_lone(b, .List { of: [.Object { form: swap_form() }] }, "bad_request")?
+    let swaps: Vec<sic.tasks.Exchange> = []
+    let list = b.root()
+    for i in 0..list.len() {
+        let .Some(one) = list.at(i) else { continue }
+        let names: Vec<str> = []
+        if one.get("indexes") is .Some(all) { for j in 0..all.len() { if all.at(j) is .Some(x) { names.push(x.as_str() ?? "") } } }
+        if names.len() != 2 {
+            fail sic.tasks.Error.new("invalid_swap_indexes", "Two indexes must be given for each swap. The list `${std.json.encode(names)}` contains ${names.len()} indexes.")
+        }
+        if !c.access.allows(names[0]) || !c.access.allows(names[1]) { fail wrong_key() }
+        let rename: bool = match one.get("rename") { .Some(x) => x.as_bool() ?? false, .None => false }
+        swaps.push(sic.tasks.Exchange { a: names[0].clone(), b: names[1].clone(), rename })
+    }
+    c.enqueue(e, .Swap { swaps }, mut a)?
+}
+
+priv fn Call.change_features(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock } fails { sic.tasks.Error } {
+    let b = body_like(c.r, features_form())?
+    let f = e.features()
+    let on: Vec<bool> = [
+        f.metrics, f.logs, f.streaming, f.edits, f.contains, f.rules, f.network, f.task_files, f.compaction, f.composite, f.chat, f.multimodal, f.foreign_keys
+        f.legacy_search ?? false, f.mcp, f.ignore_embedder_failure
+    ]
+    let legacy: Option<bool> = f.legacy_search
+    for i in 0..FEATURES.len() {
+        if value_in(b.root(), FEATURES[i]) is .None { continue }
+        on[i] = is_set(b.root(), FEATURES[i])
+        if FEATURES[i] == "legacySearch" { legacy = .Some(on[i]) }
+    }
+    let new = sic.tasks.Features {
+        metrics: on[0], logs: on[1], streaming: on[2], edits: on[3], contains: on[4], rules: on[5], network: on[6], task_files: on[7], compaction: on[8]
+        composite: on[9], chat: on[10], multimodal: on[11], foreign_keys: on[12], legacy_search: legacy, mcp: on[14], ignore_embedder_failure: on[15]
+    }
+    e.set_features(new)?
+    a.say(new.json().encode())
+}
+
+/// Fails unless an experimental feature is on. `what` says what needs it, `at` where it's discussed.
+fn need_feature(on: bool, name: str, what: str, at: str) fails { sic.tasks.Error } {
+    if on { return }
+    fail sic.tasks.Error.new("feature_not_enabled", "$what requires enabling the `$name` experimental feature. See https://github.com/$at")
+}

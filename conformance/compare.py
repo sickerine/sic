@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Asks Meilisearch and another program the same random things and reports where they differ.
+
+    compare.py PATH_TO_BINARY [--seconds 60 | --cases N] [--seed TEXT] [--documents FILE [--whole]]
+    compare.py PATH_TO_BINARY --replay FAILURE.json
+
+$MEILISEARCH_BINARY (or --real) is the Meilisearch 1.60.1 to compare with. Each case makes an index
+or two with random settings and documents, asks random questions, changes something and asks again.
+A case that differs is made as small as it gets and written to a file that --replay runs again.
+With --documents, a JSON or NDJSON file such as movies.json, cases use a few hundred of its
+documents, or with --whole all of them.
+"""
+
+import argparse
+import http.client
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import cases
+from engine import Engine
+from score import WORK, program
+
+# What can't be the same twice, by where it is. The rest of an answer has to agree.
+TIMES = {"processingTimeMs", "enqueuedAt", "startedAt", "finishedAt", "duration", "createdAt", "updatedAt", "lastUpdate"}
+RANDOM = {"requestUid"}
+# Numbers of tasks differ from the first request on that only one of the two accepts.
+NUMBERS = {"taskUid", "batchUid", "uid", "from", "next", "total"}
+# How much room something takes is up to the program.
+SIZES = {"databaseSize", "usedDatabaseSize", "rawDocumentDbSize", "avgDocumentSize", "indexSize", "usedIndexSize"}
+# With several embedders, chance decides which one's bad or missing vectors are complained about.
+EMBEDDER = re.compile(r".*?(?:While embedding documents for embedder `|in `\._vectors\.)(\w+)", re.S)
+# Meilisearch 1.60.1 does this for some crops of a few words.
+PANIC = " panicked with message "
+SLOW = 60
+
+
+def hide(value, names):
+    """Replaces the values of some names by their type."""
+    if isinstance(value, dict):
+        value = {k: f"<{type(v).__name__}>" if k in names else v for k, v in value.items()}
+        # Meilisearch has none when the clock was set back meanwhile.
+        if "duration" in names and "duration" in value:
+            value["duration"] = "<time>"
+    return value
+
+
+def normal(path, body):
+    """An answer without what may differ."""
+    if not isinstance(body, dict):
+        return body
+    body = hide(body, TIMES)
+    if path == "/multi-search" or path.endswith("/search"):
+        body = hide(body, RANDOM)
+        if isinstance(body.get("results"), list):
+            body["results"] = [hide(part, TIMES | RANDOM) for part in body["results"]]
+        for part in [body, *(body.get("results") or [])]:
+            if isinstance(part, dict) and "performanceDetails" in part:
+                part["performanceDetails"] = "<timings>"
+    elif path.endswith("/similar"):
+        body = hide(body, {"performanceDetails"})
+    elif path.startswith("/tasks"):
+        body = hide(body, NUMBERS)
+        if isinstance(body.get("results"), list):
+            body["results"] = [hide(task, TIMES | NUMBERS) for task in body["results"]]
+    elif path == "/indexes" and isinstance(body.get("results"), list):
+        body["results"] = [hide(index, TIMES) for index in body["results"]]
+    elif path.endswith("/stats"):
+        body = hide(body, SIZES)
+        if isinstance(body.get("indexes"), dict):
+            body["indexes"] = {name: hide(index, SIZES) for name, index in body["indexes"].items()}
+    elif path == "/version":
+        body = hide(body, {"commitSha", "commitDate"})
+    if "taskUid" in body:
+        body = hide(body, NUMBERS)
+    return body
+
+
+def calls_out(step):
+    """Whether a request has an embedder that may send documents to a service such as OpenAI, which
+    is what one without a source does. Nothing here may leave the machine."""
+    body = step.get("body")
+    if "text" in step:
+        try:
+            body = json.loads(step["text"])
+        except ValueError:
+            return False
+    embedders = body if step["path"].endswith("/embedders") else body.get("embedders") if isinstance(body, dict) else None
+    if not isinstance(embedders, dict):
+        return False
+    return any(isinstance(one, dict) and one.get("source") != "userProvided" for one in embedders.values())
+
+
+class Side:
+    """One of the two programs, and how to talk to it."""
+
+    def __init__(self, binary, folder):
+        self.binary, self.folder, self.times = binary, folder, 0
+        self.engine = None
+        self.start()
+
+    def start(self):
+        self.stop()
+        self.times += 1
+        self.engine = Engine(self.binary, f"{self.folder}/{self.times}")
+        self.connection = http.client.HTTPConnection("127.0.0.1", self.engine.port, timeout=SLOW)
+        self.connection.connect()
+        self.send("PATCH", "/experimental-features", b'{"containsFilter":true}')
+
+    def stop(self):
+        if self.engine:
+            self.connection.close()
+            self.engine.stop()
+            shutil.rmtree(self.engine.folder, ignore_errors=True)
+            self.engine = None
+
+    def send(self, method, path, body=None, kind="application/json"):
+        try:
+            headers = {"Content-Type": kind} if body is not None and kind else {}
+            self.connection.request(method, path, body, headers)
+            response = self.connection.getresponse()
+            answer = response.read()
+        except (OSError, http.client.HTTPException) as error:
+            # The connection opens again by itself with the next request.
+            self.connection.close()
+            return {"status": f"no answer: {type(error).__name__}"}
+        kind = response.getheader("content-type")
+        try:
+            answer = json.loads(answer)
+        except ValueError:
+            answer = answer.decode(errors="replace")
+        return {"status": response.status, "type": kind, "body": answer}
+
+    def ask(self, step):
+        """The answer to a request, together with its task when that's done."""
+        path = urllib.parse.quote(step["path"], safe="/%,")
+        if step.get("query"):
+            path += "?" + urllib.parse.urlencode(step["query"])
+        body = None
+        if "body" in step:
+            body = json.dumps(step["body"], ensure_ascii=False).encode("utf-8", "surrogatepass")
+        elif "text" in step:
+            body = step["text"].encode("utf-8", "surrogatepass")
+        answer = self.send(step["method"], path, body, step.get("type", "application/json"))
+        task = answer["body"].get("taskUid") if isinstance(answer.get("body"), dict) and answer["status"] == 202 else None
+        answer["body"] = normal(step["path"], answer.get("body"))
+        if isinstance(task, int):
+            answer["task"] = self.wait(task)
+        return answer
+
+    def wait(self, task):
+        until, pause = time.monotonic() + SLOW, 0.001
+        while time.monotonic() < until:
+            answer = self.send("GET", f"/tasks/{task}")
+            if answer["status"] != 200 or not isinstance(answer["body"], dict):
+                return {"unreadable": answer}
+            if answer["body"].get("status") in ("succeeded", "failed", "canceled"):
+                return hide(answer["body"], TIMES | NUMBERS)
+            time.sleep(pause)
+            pause = min(pause * 1.5, 0.05)
+        return "never finished"
+
+
+def differences(real, other, tolerance=0, at="", found=None):
+    """Where two values differ, as (path, expected, got)."""
+    found = [] if found is None else found
+    if isinstance(real, dict) and isinstance(other, dict):
+        for name in [*real, *(name for name in other if name not in real)]:
+            inner = f"{at}.{name}" if at else name
+            if name not in other:
+                found.append((inner, real[name], "<missing>"))
+            elif name not in real:
+                found.append((inner, "<missing>", other[name]))
+            else:
+                differences(real[name], other[name], tolerance, inner, found)
+    elif isinstance(real, list) and isinstance(other, list):
+        for place, (one, two) in enumerate(zip(real, other)):
+            differences(one, two, tolerance, f"{at}[{place}]", found)
+        if len(real) != len(other):
+            place = min(len(real), len(other))
+            longer = (real[place], "<missing>") if len(real) > place else ("<missing>", other[place])
+            found.append((f"{at}[{place}]", *longer))
+    elif type(real) is not type(other) or real != other or str(real) != str(other):
+        if isinstance(real, float) and isinstance(other, float) and abs(real - other) <= tolerance:
+            return found
+        if isinstance(real, str) and isinstance(other, str):
+            one, two = EMBEDDER.match(real), EMBEDDER.match(other)
+            if one and two and one[1] != two[1]:
+                return found
+        found.append((at, real, other))
+    return found
+
+
+def with_order(value):
+    """The same value, but with the order of names in objects as something to compare."""
+    if isinstance(value, dict):
+        return {"order": list(value), **{name: with_order(inner) for name, inner in value.items()}}
+    return [with_order(inner) for inner in value] if isinstance(value, list) else value
+
+
+class Pair:
+    """Meilisearch and the other program, side by side."""
+
+    def __init__(self, real, other, folder, tolerance, order):
+        self.tolerance, self.order, self.panics = tolerance, order, 0
+        self.pool = ThreadPoolExecutor(2)
+        self.sides = list(self.pool.map(lambda side: Side(*side), [(real, f"{folder}/real"), (other, f"{folder}/other")]))
+
+    def both(self, act):
+        return list(self.pool.map(act, self.sides))
+
+    def fresh(self):
+        self.both(Side.start)
+
+    def stop(self):
+        self.both(Side.stop)
+        self.pool.shutdown()
+
+    def ask(self, step):
+        """The answers to one request, and where they differ."""
+        if calls_out(step):
+            return None, None, []
+        real, other = self.both(lambda side: side.ask(step))
+        if PANIC in str(real.get("body")):
+            # There's no right answer then.
+            self.panics += 1
+            return real, other, []
+        view = with_order if self.order else lambda value: value
+        found = differences(view(real), view(other), self.tolerance)
+        if any("no answer" in str(answer["status"]) for answer in (real, other)):
+            for side in self.sides:
+                if side.engine.process.poll() is not None:
+                    raise Ended(step, side, differences(real, other), real, other)
+        return real, other, found
+
+    def empty(self):
+        for name in "ab":
+            self.both(lambda side: side.ask({"method": "DELETE", "path": f"/indexes/{name}"}))
+
+    def run(self, steps):
+        """Yields the place and differences of each step that has any."""
+        self.empty()
+        for place, step in enumerate(steps):
+            try:
+                real, other, found = self.ask(step)
+            except Ended as ended:
+                yield place, ended.found, ended.real, ended.other
+                self.fresh()
+                return
+            if found:
+                yield place, found, real, other
+
+
+class Ended(Exception):
+    def __init__(self, step, side, found, real, other):
+        super().__init__(f"{side.binary} ended")
+        self.found, self.real, self.other = found, real, other
+
+
+def signature(step, found, real):
+    """What two failures share if they're likely to be the same."""
+    path = "/".join("*" if part in ("a", "b") else part for part in step["path"].split("/")[:5])
+    where = found[0][0]
+    parts = [part.split("[")[0] for part in where.split(".")]
+    if "hits" in parts:
+        parts = parts[: parts.index("hits") + 2]
+        if len(parts) > 1 and not parts[-1].startswith("_"):
+            parts.pop()
+    code = real["body"].get("code") if isinstance(real.get("body"), dict) else None
+    return f"{step['method']} {path}: {'.'.join(parts[:4])}" + (f" ({code})" if code else "")
+
+
+# Making a case small
+
+
+def smaller(value):
+    """Yields variants of a value with something left out, the boldest first."""
+    if isinstance(value, list):
+        size = len(value) // 2
+        while size:
+            for at in range(0, len(value), size):
+                yield value[:at] + value[at + size :]
+            size //= 2
+        if len(value) == 1:
+            yield []
+        if len(value) <= 40:
+            for at, inner in enumerate(value):
+                for less in smaller(inner):
+                    yield [*value[:at], less, *value[at + 1 :]]
+    elif isinstance(value, dict):
+        for name in value:
+            yield {k: v for k, v in value.items() if k != name}
+        for name, inner in value.items():
+            for less in smaller(inner):
+                yield {**value, name: less}
+    elif isinstance(value, str) and value:
+        words = value.split(" ")
+        if len(words) > 1:
+            for less in smaller(words):
+                yield " ".join(less)
+        elif len(value) > 1:
+            yield value[: len(value) // 2]
+            yield value[len(value) // 2 :]
+            if len(value) <= 24:
+                for at in range(len(value)):
+                    yield value[:at] + value[at + 1 :]
+
+
+def shrink(pair, steps, place, wanted, seconds):
+    """The smallest case that still differs in the same way."""
+    until = time.monotonic() + seconds
+
+    def differs(candidate):
+        # Only the first difference counts: what comes after may follow from it.
+        for at, found, real, _ in pair.run(candidate):
+            return signature(candidate[at], found, real) == wanted and at == len(candidate) - 1
+        return False
+
+    steps = steps[: place + 1]
+    if not differs(steps):
+        # An earlier difference is in the way, or it takes what earlier cases left behind.
+        writes = [step for step in steps[:-1] if not is_question(step)] + steps[-1:]
+        if not differs(writes):
+            return steps, False
+        steps = writes
+    skipped, better = 0, False
+    while time.monotonic() < until:
+        for tried, candidate in enumerate(candidates(steps)):
+            if time.monotonic() > until:
+                break
+            if tried >= skipped and differs(candidate):
+                # What was tried before this is unlikely to work now. The next round makes sure.
+                steps, skipped, better = candidate, tried, True
+                break
+        else:
+            if not better:
+                break
+            skipped, better = 0, False
+    return steps, True
+
+
+def is_question(step):
+    last = step["path"].rstrip("/").split("/")[-1]
+    return step["method"] == "GET" or last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
+
+
+def candidates(steps):
+    for less in smaller(steps[:-1]):
+        if all(isinstance(step, dict) and {"method", "path"} <= set(step) for step in less):
+            # The path and the method aren't for making smaller.
+            if all(any(step["path"] == old["path"] and step["method"] == old["method"] for old in steps) for step in less):
+                yield [*less, steps[-1]]
+    last = steps[-1]
+    for name in ("body", "query", "text"):
+        if name in last:
+            for less in smaller(last[name]):
+                yield [*steps[:-1], {**last, name: less}]
+
+
+# Reporting
+
+
+def short(value, most=300):
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= most else text[:most] + "…"
+
+
+def describe(steps, found, real, other, most=2000):
+    lines = []
+    for step in steps:
+        query = "?" + urllib.parse.urlencode(step["query"]) if step.get("query") else ""
+        body = short(step["body"], most) if "body" in step else short(step.get("text", ""), most)
+        lines.append(f"  {step['method']} {step['path']}{query} {body}")
+    for path, expected, got in found[:8]:
+        lines += [f"    {path}", f"      expected {short(expected)}", f"      got      {short(got)}"]
+    if len(found) > 8:
+        lines.append(f"    and {len(found) - 8} more")
+    return "\n".join(lines)
+
+
+class Search:
+    """Goes through cases until time, cases or patience run out."""
+
+    def __init__(self, options, documents, folder):
+        self.options, self.documents, self.folder = options, documents, folder
+        self.lock = threading.Lock()
+        self.until = time.monotonic() + options.seconds
+        self.next = self.asked = self.differing = self.taken = 0
+        self.seen, self.failures, self.panics = {}, 0, 0
+
+    def claim(self):
+        with self.lock:
+            done = self.next >= self.options.cases if self.options.cases else time.monotonic() > self.until
+            if done or self.taken >= self.options.failures:
+                return None
+            self.next += 1
+            return self.next - 1
+
+    def work(self, number):
+        pair = Pair(self.options.real, self.options.binary, f"{self.folder}/{number}", self.options.tolerance, self.options.order)
+        try:
+            while (case := self.claim()) is not None:
+                self.one(pair, case)
+        finally:
+            pair.stop()
+            with self.lock:
+                self.panics += pair.panics
+
+    def one(self, pair, case):
+        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole)
+        new, differed = [], 0
+        for place, found, real, other in pair.run(steps):
+            differed += 1
+            kind = signature(steps[place], found, real)
+            with self.lock:
+                self.seen[kind] = self.seen.get(kind, 0) + 1
+                if self.seen[kind] <= self.options.each and self.taken < self.options.failures:
+                    self.taken += 1
+                    new.append((kind, place, found, real, other))
+            if not is_question(steps[place]):
+                # From here on they may hold different things.
+                break
+        with self.lock:
+            self.asked += len(steps)
+            self.differing += bool(differed)
+        for kind, place, *first in new:
+            pair.fresh()
+            small, sure = shrink(pair, steps, place, kind, self.options.shrink)
+            pair.fresh()
+            last = None
+            for _, *last in pair.run(small):
+                pass
+            self.report(case, kind, small, first, last if sure else None)
+        if differed:
+            pair.fresh()
+
+    def report(self, case, kind, steps, first, last):
+        with self.lock:
+            self.failures += 1
+            path = self.options.out / f"{self.failures}.json"
+            path.write_text(json.dumps(steps, ensure_ascii=False, indent=1))
+            print(f"\n{self.failures}. {kind}  [case {self.options.seed}:{case}, {path}]")
+            if last:
+                print(describe(steps, *last))
+            else:
+                print(f"  after {len(steps) - 1} other requests, but not when they were asked again:")
+                print(describe(steps[-1:], *first))
+            sys.stdout.flush()
+
+
+def read_documents(path):
+    text = path.read_text()
+    if text.lstrip().startswith("["):
+        return json.loads(text)
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--real", type=Path, default=os.environ.get("MEILISEARCH_BINARY"))
+    parser.add_argument("--replay", type=Path, help="run a file with a failure again, and nothing else")
+    parser.add_argument("--seed", default=str(int(time.time())), help="the same seed gives the same cases")
+    parser.add_argument("--seconds", type=float, default=60, help="when to stop starting new cases")
+    parser.add_argument("--cases", type=int, help="how many cases, instead of a time")
+    parser.add_argument("--documents", type=Path, help="take documents from this file")
+    parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
+    parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
+    parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
+    parser.add_argument("--shrink", type=float, default=30, help="seconds for making a case small")
+    parser.add_argument("--jobs", type=int, default=2, help="pairs of programs at a time")
+    parser.add_argument("--tolerance", type=float, default=0, help="how far numbers with a fraction may be apart")
+    parser.add_argument("--order", action="store_true", help="also compare the order of names in objects")
+    parser.add_argument("--out", type=Path, help="where to write failures")
+    options = parser.parse_args()
+    if not options.real:
+        sys.exit("say where Meilisearch 1.60.1 is with --real or $MEILISEARCH_BINARY")
+    options.binary, options.real = program(options.binary), program(options.real)
+    options.out = options.out or WORK / "runs" / f"{time.strftime('%m%d-%H%M%S')}-compare-{os.getpid()}"
+    (WORK / "tmp").mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=WORK / "tmp") as folder:
+        if options.replay:
+            steps = json.loads(options.replay.read_text())
+            pair = Pair(options.real, options.binary, folder, options.tolerance, options.order)
+            differed = 0
+            try:
+                for place, found, real, other in pair.run(steps):
+                    differed += 1
+                    print(describe([steps[place]], found, real, other))
+                    print(f"  all expected {json.dumps(real, ensure_ascii=False)}\n  all got      {json.dumps(other, ensure_ascii=False)}")
+            finally:
+                pair.stop()
+            print(f"{differed} of {len(steps)} answers differ")
+            sys.exit(1 if differed else 0)
+
+        documents = read_documents(options.documents) if options.documents else None
+        options.out.mkdir(parents=True, exist_ok=True)
+        search = Search(options, documents, folder)
+        started = time.monotonic()
+        with ThreadPoolExecutor(options.jobs) as pool:
+            for job in [pool.submit(search.work, number) for number in range(options.jobs)]:
+                job.result()
+        seconds = time.monotonic() - started
+    print(f"\nseed {options.seed}: {search.next} cases with {search.asked} requests in {seconds:.0f} seconds, {search.differing} differ")
+    if search.panics:
+        print(f"{search.panics} requests made Meilisearch panic, and don't count")
+    for kind, times in sorted(search.seen.items(), key=lambda item: -item[1])[:30]:
+        print(f"{times:6}  {kind}")
+    sys.exit(1 if search.seen else 0)
+
+
+if __name__ == "__main__":
+    main()

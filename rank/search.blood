@@ -1,6 +1,11 @@
 namespace sic.rank
 
 struct Page {
+    replay: bool = false
+    kept: Set<u32> = Set.new<u32>()
+    removed: Set<u32> = Set.new<u32>()
+    rejected: Vec<Vec<Cut>> = []
+    start: u64 = 0
     offset: u64
     limit: u64
     exhaustive: bool
@@ -29,7 +34,7 @@ fn Page.new(q: Query, maximum: u64) -> Page {
 }
 
 fn Page.full(page: Page, q: Query) -> bool {
-    page.answer.hits.len() == page.limit && !(page.exhaustive && (q.threshold.is_some() || q.distinct.is_some()))
+    page.answer.hits.len() == page.limit && !(page.exhaustive && q.threshold.is_some())
 }
 
 @derive(Copy)
@@ -51,7 +56,9 @@ fn Page.take<S: ?Discard + Source>(mut page: Page, s: S, q: Query, id: u32, deta
         return
     }
     if q.distinct is .Some(field) {
-        for key in Source.groups(s, field, id) { let _ = page.seen.insert(key.clone()) }
+        let keys = Source.groups(s, field, id)
+        if page.replay && !keys.is_empty() { let _ = page.kept.insert(id) }
+        for key in keys { let _ = page.seen.insert(key.clone()) }
     }
     if page.visited >= page.offset && page.answer.hits.len() < page.limit {
         page.answer.hits.push(Hit { doc: id, score: score(details), details: details.clone() })
@@ -90,13 +97,20 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
         }
         return
     }
-    if depth == order.len {
+    let skipped = depth < order.len && page.expired(settings, mut details)
+    if depth == order.len || skipped {
+        let reject = skipped && score(details) < (q.threshold ?? 0.0)
         for row in rows {
             let id = docs[row.row].id
-            if order.len == 0 && page.full(q) {
+            if reject {
+                if page.replay { let _ = page.removed.insert(id) }
+                page.answer.total -= 1
+            }
+            else if order.len == 0 && page.full(q) {
                 if page.duplicate(s, q, id) { page.answer.total -= 1 }
             } else { page.take(s, q, id, details) }
         }
+        if skipped { let _ = try details.pop() }
         return
     }
     let rule = order[depth].clone()
@@ -114,8 +128,8 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
         else if q.distinct.is_some() { page.unranked.push(docs[row.row].id) }
     }
     if rule == "proximity" && settings.by_attribute {
-        let backward: u64 = 0
-        for r in ranked { backward |= r.win.backward }
+        let backward = Vec.filled<u64>(graph.paths.len(), 0)
+        for r in ranked { backward[r.win.index] |= r.win.backward }
         page.pairs.remember(p, graph, backward)
     }
     // Stable sorting retains increasing internal numbers on every tie.
@@ -134,6 +148,11 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
             }
             break
         }
+        if rule.starts_with("_geoPoint(") && page.duplicate(s, q, docs[ranked[start].row].id) {
+            page.answer.total -= 1
+            start += 1
+            continue
+        }
         let end = start + 1
         while end < ranked.len() && ranked[end].win.cost == ranked[start].win.cost {
             if sort && !same_sort(s, rule, docs[ranked[start].row].id, docs[ranked[end].row].id, end - start) { break }
@@ -149,8 +168,8 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
         }
         if geo { group.sort_by { a, b => a.row.cmp(b.row) } }
         if score(details) < (q.threshold ?? 0.0) {
+            if page.replay { for row in group { let _ = page.removed.insert(docs[row.row].id) } }
             page.answer.total -= group.len()
-
         } else if sort || rule == "exactness" || depth + 1 == order.len {
             page.refine(s, settings, q, p, order, graph, docs, group, mut details)
         } else {
@@ -166,22 +185,124 @@ pub fn search<S: ?Discard + Source>(s: S, settings: Settings, q: Query) -> Answe
     run(s, settings, q, 4096)
 }
 
+fn Settings.begin(settings: Settings) -> u64 {
+    if settings.cutoff_ms.is_some() { std.perf.now_ns() } else { 0u64 }
+}
+
+fn Settings.over(settings: Settings, start: u64) -> bool {
+    let .Some(ms) = settings.cutoff_ms else { return false }
+    (std.perf.now_ns() - start) / 1000000 >= ms
+}
+
 fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) -> Answer {
-    let plan = prepare(s, settings, q)
+    let start = settings.begin()
+    let parsed = parse(Source.splitter(s), q, settings)
+    if listed(s, settings, q, parsed, start) is .Some(answer) { return answer }
+    if quick(s, settings, q, parsed, capacity, start) is .Some(answer) { return answer }
+    from_plan(s, settings, q, capacity, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
+}
+
+/// The answer to a question without words that is only about sorting, which the columns can do by themselves.
+/// Places have to be told apart by their distances here.
+fn listed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64) -> Option<Answer> {
+    if !parsed.parts.is_empty() || !parsed.negatives.is_empty() || !basic(settings, q) || settings.over(start) { return .None }
+    let order = rules(settings, q, true)
+    if order.is_empty() { return .None }
+    for rule in order { if !rule.contains(":") || rule.starts_with("_geoPoint(") { return .None } }
+    let page = Page.new(q, settings.maximum)
+    let .Some((docs, total)) = Source.sorted(s, order, page.offset, page.limit, settings.maximum) else { return .None }
+    let details: Vec<Detail> = [Detail { rule: rule.clone(), rank: 1, maximum: 1 } for rule in order]
+    .Some(Answer { hits: [Hit { doc, score: 1.0, details: details.clone() } for doc in docs], total })
+}
+
+fn with_previous<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64, previous: Plan) -> Search {
+    let start = settings.begin()
+    from_plan(s, settings, q, capacity, prepare(s, settings, q, previous), start)
+}
+
+fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64, move plan: Plan, start: u64) -> Search {
     let graph = initial(s, plan, settings, q)
     let order = rules(settings, q, plan.count == 0)
     let words = anchors(s, plan, graph)
-    let job = Search { anchors: words, plan, initial: graph, order, capacity }
+    if plan.words.len() > 8 && !settings.by_attribute { plan.compact() }
+    Search { start, anchors: words, plan, initial: graph, order, capacity }
+}
+
+/// Emit the matching internal numbers of each window for facets. Threshold
+/// and distinct exclusions follow the same buckets as the returned page.
+pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: (sic.index.Window, [u32]) -> ()) -> Answer {
+    let start = settings.begin()
+    let parsed = parse(Source.splitter(s), q, settings)
+    let order = fast_order(settings, q, parsed)
+    if !order.is_empty() && Source.disk(s) is .Some(disk) {
+        let p = prepared(s, settings, parsed, Plan {}, true)
+        let job = bucket_plan(s, disk, settings, q, move p, order, 4096, start)
+        // The bitmap pass emits all windows before it can decline ranking.
+        // A fallback only has to find the page.
+        if job.buckets(s, disk, settings, q, true, emit) is .Some(answer) { return answer }
+        return from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
+    }
+    let job = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start)
+    if job.independent(settings, q) {
+        for w in 0..Source.windows(s) { emit(sic.index.Window.new(w), job.ids(s, w)) }
+        return job.execute(s, settings, q)
+    }
+    job.collect(s, settings, q, true, emit)
+}
+
+fn Search.execute<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query) -> Answer {
+    if settings.over(job.start) { return job.evaluate_all(s, settings, q) }
+    let count = job.leading(settings, q)
+    if count != 0 && !job.uniform() {
+        let page = Page.new(q, settings.maximum)
+        let x = Single.new(job, settings, page.offset + page.limit)
+        let top = x.range(job, s, settings, 0, Source.windows(s), count)
+        if settings.over(job.start) { return job.evaluate_all(s, settings, q) }
+        if top.count >= settings.maximum { return top.answer(job, settings, page) }
+    }
+    job.fallback(s, settings, q)
+}
+
+fn Search.fallback<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query) -> Answer {
+    if job.plan.count == 1 && job.plan.quoted != 0 && job.plan.negative.is_empty() &&
+        job.order.len() <= 8 && !settings.by_attribute && basic(settings, q) && !settings.over(job.start) {
+        let geo = false
+        for rule in job.order { if rule.starts_with("_geoPoint(") { geo = true } }
+        if !geo && Source.disk(s) is .Some(disk) {
+            let answer = job.phrase(s, settings, q, disk)
+            if !settings.over(job.start) { return answer }
+        }
+    }
+    if job.independent(settings, q) && !settings.over(job.start) {
+        let answer = job.direct(s, settings, q, Page.new(q, settings.maximum))
+        if !settings.over(job.start) { return answer }
+    }
+    job.evaluate_all(s, settings, q)
+}
+
+fn Search.evaluate_all<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query) -> Answer {
+    job.collect(s, settings, q, false) { w, ids => () }
+}
+
+fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, facets: bool, emit: (sic.index.Window, [u32]) -> ()) -> Answer {
+    let capacity = job.capacity
     let page = Page.new(q, settings.maximum)
-    if job.independent(settings, q) { return job.direct(s, settings, q, page) }
+    page.start = job.start
+    let distinct_tail = page.exhaustive && q.distinct.is_some() && q.threshold.is_none()
+    page.replay = distinct_tail || (facets && (q.distinct.is_some() || q.threshold.is_some()))
     let details: Vec<Detail> = []
     let pool = Pool {}
+    let ids: Vec<u32> = []
     for w in 0..Source.windows(s) {
-        for id in job.ids(s, w) {
-            let doc = read_document(s, job.plan, settings, q, id)
+        ids.clear()
+        let block = job.block(s, w)
+        for id in block.ids {
+            let doc = block.read(s, job.plan, settings, q, id)
             if !job.inside(s, settings, q, doc, []) { continue }
+            if facets && !page.replay { ids.push(id) }
             pool.add(move doc, capacity)
         }
+        if facets && !page.replay { emit(sic.index.Window.new(w), ids) }
     }
     page.answer.total = pool.count
     if pool.count <= capacity {
@@ -192,6 +313,35 @@ fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) 
     }
     for id in page.unranked {
         if page.duplicate(s, q, id) { page.answer.total -= 1 }
+    }
+    if page.replay {
+        // After the last ranked bucket, an exhaustive search resolves remaining
+        // distinct keys in internal number order, without ranking those documents.
+        let total: u64 = 0
+        for w in 0..Source.windows(s) {
+            ids.clear()
+            let block = job.block(s, w)
+            for id in block.ids {
+                if page.removed.contains(id) || (!page.kept.contains(id) && page.duplicate(s, q, id)) { continue }
+                let doc = block.read(s, job.plan, settings, q, id)
+                if !job.inside(s, settings, q, doc, []) { continue }
+                let rejected = false
+                for cuts in page.rejected {
+                    if job.inside(s, settings, q, doc, cuts) {
+                        rejected = true
+                        break
+                    }
+                }
+                if rejected { continue }
+                if distinct_tail && !page.kept.contains(id) && q.distinct is .Some(field) {
+                    for key in Source.groups(s, field, id) { let _ = page.seen.insert(key.clone()) }
+                }
+                total += 1
+                if facets { ids.push(id) }
+            }
+            if facets { emit(sic.index.Window.new(w), ids) }
+        }
+        if distinct_tail { page.answer.total = total }
     }
     page.answer.total = std.num.min(page.answer.total, settings.maximum)
     page.answer
@@ -205,4 +355,24 @@ fn same_sort<S: ?Discard + Source>(s: S, rule: str, a: u32, b: u32, size: u64) -
         return size < 1000 && ((x ?? 0.0) - (y ?? 0.0)).abs() <= 1.0
     }
     Source.order(s, rule, a, b) == .Equal
+}
+
+/// Search related queries on the same snapshot, sharing spelling and split decisions.
+pub fn batch<S: ?Discard + Source>(s: S, settings: Settings, queries: [Query]) -> Vec<Answer> {
+    let previous = Plan {}
+    let out: Vec<Answer> = []
+    for q in queries {
+        let job = with_previous(s, settings, q, 4096, previous)
+        out.push(job.execute(s, settings, q))
+        previous = job.plan
+    }
+    out
+}
+
+// Time is checked between rules. A skipped remainder contributes rank zero.
+fn Page.expired(mut page: Page, settings: Settings, mut details: Vec<Detail>) -> bool {
+    if !settings.over(page.start) { return false }
+    page.answer.degraded = true
+    details.push(Detail { rule: "skipped", rank: 0, maximum: 1 })
+    true
 }

@@ -27,9 +27,17 @@ store. A snapshot and its segment views must stay together with any cursors made
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
+- Call `store.merge(memory) { => pending() }?` between writes. Each call publishes one
+  group of neighbouring segments and returns true, or returns false if there is no
+  suitable group or new work arrived. The callback must be quick and must not write
+  to the store. Merges keep the same document numbers and leave old snapshots valid.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
-  Both insert on a miss. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
+  Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
+  or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
   `b.delete(key: str)` and `b.clear()` remove one or all. With `create` false, missing keys are counted but skipped.
+- `change.durability` is normally empty. If the directory sync fails twice after the
+  manifest rename, the write is already visible. Report this warning while using
+  the returned outcomes. A crash may lose the change until the next successful sync.
 - `change.outcomes` has one result per operation. Each file counts distinct keys. A rejected
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
   cancellation of the current write, which fails with `aborted` before publication.
@@ -50,6 +58,9 @@ s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
+Selection.new(names: [str]) -> Selection
+s.selected(doc: u32, mut pick: Selection, mut out: std.bytes.Bytes) -> bool fails { Error }
+s.attachment(name: str) -> Option<[u8]>
 s.segments() -> u64
 s.segment(i: u64) -> Segment
 s.windows() -> u64
@@ -61,7 +72,10 @@ s.bytes() -> u64
 
 Field numbers index `s.fields()` in discovery order. Nested names use dots. Search priority follows
 `s.settings().searchable` in order, with `["*"]` for discovery order. Word counts exclude stop words
-and include repeats. Documents are JSON objects with the input values and field order.
+and include repeats. Top-level fields follow discovery order. Nested objects retain their input order.
+Reuse a `Selection` across the page to fetch only the requested top-level names, including
+the primary key only when named. A missing document clears the output and returns false.
+A live document with no selected fields returns true and writes `{}`.
 `Window.new(i)` covers the ith group of 65,536 numbers. Iterate `0..s.windows()` for a full scan.
 `s.documents(w)` returns live numbers in ascending order. Holes and empty windows are possible.
 
@@ -69,31 +83,57 @@ and include repeats. Documents are JSON objects with the input values and field 
 
 ```blood
 s.df(word: str) -> u64
+s.adjacent(left: str, right: str, by_attribute: bool) -> u64
 s.prefix(word: str) -> Vec<str>
 s.typos(word: str, prefix: bool, max: u8) -> Typos
+s.typo_postings(word: str, prefix: bool, max: u8) -> Postings
 s.postings(word: str) -> Postings
 s.union(words: [str]) -> Postings
 s.prefix_postings(word: str) -> Postings
 s.positions(word: str, doc: u32) -> Vec<Position>
 
+p.is_empty() -> bool
+p.df() -> u64
+p.select(tag: u32)
+p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
+p.field_bitmap(s: Snapshot, w: Window, field: u16) -> Vec<u64>
+p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
+p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
+p.visit(s: Snapshot, w: Window, emit: (u32, u16, u16) -> ())
+p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 ```
 
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
 in byte order, up to 1,000 other words except for indexed prefixes (up to four bytes with at
 least 100 words). `prefix_postings` includes the exact word and avoids allocating the list of
-spellings. Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
+spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
+live documents containing the two words in order one position apart. In attribute mode
+it only requires both words to occur in one field.
+
+Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
 derivations survive, in byte order across all live words in the snapshot.
+
+`typo_postings` tags lists by edit cost. Clone a cursor and use `select` to keep one
+tag. `is_empty` tests for no live lists and `df` gives the sum of their physical lengths
+as an upper bound. `bitmap` returns all matching documents in a window, low bit first
+relative to its start. Pass bits in the same layout to `filtered` to read only selected
+occurrences. The callback gets document, tag, field and position in any order of traversal.
+`field_bitmap` restricts matches to one field. `first_bitmap` checks for position zero in
+one field or any field (`.None`). With `single`, the same field must contain only one word.
+All four calls ignore the cursor position and leave it unchanged.
 
 A cursor moves forward. `seek` parks on the first document at or after the requested number, or
 stays on the current one if already there or beyond. `positions` replaces the output with its
 occurrences, ordered by field then position, once each. `window` reads all remaining matches in
 the window, parking at the next match. `hits.docs: Vec<u32>` is in ascending order and
 `hits.positions(i: u64) -> [Position]` is for `hits.docs[i]`. Use `seek` to skip without decoding
-positions, `window` to get a whole union with positions at once.
+positions, `window` to get a whole union with positions at once. For a stream of
+(document, field, position) use `visit`. For distinct input words, `tagged` streams
+(document, input word index, field, position) in document order. Both advance as for `window`.
 
 ## Columns
 
@@ -111,3 +151,31 @@ bound is the first row at or after a global number, including deleted rows, or `
 `segment.live` returns 1,024 words of bits **local** to this segment starting at `w.start`, low
 bit first. The other window methods use global numbers. A document is live in at most one segment.
 The [column reader](../filter/README.md) takes a field's bytes directly.
+
+## Embeddings
+
+Give `settings.embedders` as a JSON object of effective settings keyed by embedder name,
+with dimensions resolved and secrets omitted. For stored vectors alone use `store.write`.
+To generate vectors from merged documents call
+`store.write_with(batch, memory) { rows => try complete(rows) }?`. The function takes a
+slice of `Pending { key, old, new }` and returns a `Result<Vec<Option<str>>, Error>`.
+Each answer is the complete JSON object for `_vectors`, or none to omit that field.
+Errors leave the whole batch unpublished.
+
+The old document includes stored vectors. The merged document includes any vectors
+the user supplied. On an embedder settings change the existing documents are passed
+through with identical old and new versions. Each `segment.attachment(name)` borrows
+a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
+are global. Apply the same live-row checks as for column data.
+
+## Stored documents and shared tables
+
+Each row can be read on its own. A compact list of lengths locates it in the
+segment. On the first substantial write the index learns a document model
+from a bounded sample. Smaller writes use the codec without a learned model.
+The immutable model file belongs to the generation and all its segments.
+
+Use `b.attach(name, bytes)` for an embedder's shared table. Replacing the table
+or removing it with empty bytes rebuilds the affected index in the same commit.
+`s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
+those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.

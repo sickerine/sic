@@ -12,7 +12,8 @@ from reference import server
 
 def blocks(x):
     for start in range(0, len(x), 4096):
-        yield start, x[start:start+4096].astype(np.float32) - 128
+        block = x[start:start+4096]
+        yield start, np.asarray(block) if block.dtype == np.float32 else block.astype(np.float32) - 128
 
 
 def unit(x):
@@ -57,7 +58,7 @@ def run_meili():
         empty = disk()
         start = time.perf_counter()
         for base, block in blocks(x):
-            docs = [{'id': base+i, '_vectors': {'m': row}} for i, row in enumerate(block.astype(np.int16))]
+            docs = [{'id': base+i, '_vectors': {'m': row}} for i, row in enumerate(block if args.corpus else block.astype(np.int16))]
             result = task(route+'/documents', orjson.dumps(docs, option=orjson.OPT_SERIALIZE_NUMPY))
             assert result['status'] == 'succeeded', result
         build = time.perf_counter()-start
@@ -101,7 +102,8 @@ def run_ivf():
     idx = faiss.IndexIVFFlat(faiss.IndexFlatIP(d), d, lists, faiss.METRIC_INNER_PRODUCT)
     idx.nprobe = max(1, lists//10)
     start = time.perf_counter()
-    idx.train(unit(x[:lists*40].astype(np.float32)-128))
+    sample = x[:lists*40]
+    idx.train(unit(sample if args.corpus else sample.astype(np.float32)-128))
     build = time.perf_counter()-start
     times = [0.0 for _ in queries]
     hits = [[] for _ in queries]
@@ -132,18 +134,25 @@ if __name__ == '__main__':
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--methods', nargs='+', default=['sic', 'meili', 'ivf'])
     parser.add_argument('--binary', action='store_true')
+    parser.add_argument('--corpus', type=Path)
     args = parser.parse_args()
     n, d = args.n, args.dimensions
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
         folder = Path(tmp)
-        rng = np.random.default_rng(2026)
-        x = np.memmap(folder/'data', dtype=np.uint8, mode='w+', shape=(n,d))
-        for i in range(0, n, 4096):
-            x[i:i+4096] = rng.integers(1, 256, (min(4096, n-i), d), dtype=np.uint8)
-        x.flush()
-        raw = rng.integers(1, 256, (args.queries, d), dtype=np.uint8)
-        raw.tofile(folder/'queries')
-        queries = raw.astype(np.float32) - 128
+        if args.corpus:
+            x = np.memmap(args.corpus/'data', dtype=np.float32, mode='r', shape=(n,d))
+            queries = np.fromfile(args.corpus/'queries', dtype=np.float32).reshape(-1,d)[:args.queries]
+            if any(m not in ('meili','graph','ivf') for m in args.methods):
+                parser.error('pass --methods meili ivf graph for real vectors')
+        else:
+            rng = np.random.default_rng(2026)
+            x = np.memmap(folder/'data', dtype=np.uint8, mode='w+', shape=(n,d))
+            for i in range(0, n, 4096):
+                x[i:i+4096] = rng.integers(1, 256, (min(4096, n-i), d), dtype=np.uint8)
+            x.flush()
+            raw = rng.integers(1, 256, (args.queries, d), dtype=np.uint8)
+            raw.tofile(folder/'queries')
+            queries = raw.astype(np.float32) - 128
         truth = exact(x, queries)
         for r in range(args.rounds):
             for name in args.methods:

@@ -18,7 +18,7 @@ class Reference:
             self.port = s.getsockname()[1]
         self.process = subprocess.Popen(
             [binary, "--db-path", self.dir + "/data", "--dump-dir", self.dir + "/dumps", "--snapshot-dir", self.dir + "/snapshots",
-             "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--master-key", KEY, "--max-indexing-threads", str(threads)],
+             "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--master-key", KEY, "--max-indexing-threads", str(threads), "--experimental-allowed-ip-networks", "any"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.http = http.client.HTTPConnection("127.0.0.1", self.port, timeout=600)
         for _ in range(200):
@@ -39,15 +39,17 @@ class Reference:
         self.process.wait()
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def call(self, method, path, body=None):
-        """The status and the answer."""
+    def call(self, method, path, body=None, exact=False):
+        """The status and the answer. With `exact`, objects are lists of names and values, and floats are as they're written."""
         data = body if body is None or isinstance(body, (bytes, str)) else json.dumps(body)
         if isinstance(data, str):
             data = data.encode()
         self.http.request(method, path, data, {"Content-Type": "application/json", "Authorization": "Bearer " + KEY})
         r = self.http.getresponse()
         text = r.read()
-        return r.status, json.loads(text) if text else None
+        if not text:
+            return r.status, None
+        return r.status, json.loads(text, object_pairs_hook=list, parse_float=str) if exact else json.loads(text)
 
     def write(self, method, path, body=None):
         """Sends a change and waits until it's done."""

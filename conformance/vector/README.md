@@ -1,5 +1,8 @@
 # Vector comparisons
 
+For clustered search on title and word embeddings, see [real vector measurements](scale.md).
+For combined keyword and vector quality, see [judged retrieval](judged.md).
+
 Build the fixture from the workspace root. Give the scripts absolute paths for
 the two release binaries and a private temporary directory. The measurement
 script uses Python 3.10 or later, numpy, orjson and faiss-cpu. The other scripts use the Python
@@ -7,8 +10,9 @@ standard library. The reference process always binds a fresh loopback port
 and uses a disposable database. Run measurements through the lab scheduler.
 
 ```sh
-blood build --release sic.vector.main -o "$work/sic-vector"
+blood build --release sic.embedders.main -o "$work/sic-vector"
 python3 -B conformance/vector/cases.py "$work/sic-vector" "$meili" "$work"
+python3 -B conformance/vector/provenance.py "$work/sic-vector" "$meili" "$work"
 python3 -B conformance/vector/service.py "$work/sic-vector"
 python3 -B conformance/vector/compare.py "$work/sic-vector" "$meili" "$work" 10000 384 --methods sic meili ivf graph rescore
 ```
@@ -20,8 +24,15 @@ within 1e-7. Cases include the similar-document and semantic-only test vectors,
 zero and opposite vectors, multi-vector documents, explicit nulls and binary
 quantization. For hybrid queries the harness supplies the keyword ranking
 returned by Meilisearch, then compares the merged order, original scores and
-semanticHitCount at ratios 0.2, 0.5 and 0.8. This exercises the package through its fixture. The server and
-task queue still need to bind the package to the live snapshot.
+semanticHitCount at ratios 0.2, 0.5 and 0.8. This exercises the package through its fixture. The live server also
+handles sort rules and distinct values. These comparisons do not cover
+that additional logic.
+
+`provenance.py` points the real server at a local REST stub. After each of
+13 writes and settings changes it compares all five provenance and failure
+filters and retrieveVectors with the Blood writer. The script supplies
+the task markers at this boundary. It also checks that clients cannot
+set those markers.
 
 `service.py` checks real local POST requests against a fake embedding service.
 It covers REST, OpenAI and both Ollama endpoints, dimension discovery, ten

@@ -1,0 +1,586 @@
+namespace sic.rhai
+
+// Running a script that has been read.
+
+/// Why a script doesn't go on with the next thing.
+enum Halt {
+    /// `thrown` is what the script threw itself. A `last` error can't be caught.
+    Failed { message: str, at: At, thrown: Option<Value> = .None, last: bool = false },
+    Break { value: Value },
+    Continue,
+    Return { value: Value },
+    /// The whole script ends.
+    Exit,
+}
+
+fn failed(move message: str, at: At) -> Halt { Halt.Failed { message, at } }
+
+/// An error that keeps a script from using up the machine.
+fn too_much(move message: str, at: At) -> Halt { Halt.Failed { message, at, last: true } }
+
+fn wrong_type(got: Value, wanted: str, at: At) -> Halt { failed("Data type incorrect: ${got.type_name()} (expecting $wanted)", at) }
+
+/// There's no function of this name for these arguments.
+fn not_found(name: str, args: [Value], at: At) -> Halt {
+    let kinds: Vec<str> = []
+    for x in args { kinds.push(if x.kind == .Text { "&str | ImmutableString | String" } else { x.type_name() }) }
+    failed("Function not found: $name (${std.text.join(kinds, ", ")})", at)
+}
+
+struct Slot {
+    name: str
+    value: Value
+    constant: bool = false
+}
+
+/// What to do with the place at the end of a chain.
+struct Store {
+    /// `=`, `+=` and so on.
+    sign: str
+    value: Value
+    at: At
+}
+
+/// How deep expressions, blocks and calls may be within each other, all together. It's what fits on the stack.
+priv const MAX_NESTED: u64 = 500
+priv const MAX_STEPS: u64 = 1_000_000
+priv const MAX_SLOTS: u64 = 1000
+/// How long a list or map may get.
+const MAX_ITEMS: u64 = 10_000
+
+/// A script while it runs.
+struct Run {
+    /// The variables, those of the innermost block last. The running function knows those from `base` on.
+    slots: Vec<Slot> = []
+    base: u64 = 0
+    /// The variables that closures share with the code around them. One that's in use is a `Cell` itself.
+    cells: Vec<Value> = []
+    this: Option<Value> = .None
+    /// What the innermost `catch` got.
+    caught: Value = Value {}
+    nested: u64 = 0
+    steps: u64 = 0
+}
+
+fn Run.eval(mut r: Run, s: Script, node: u32) -> Value fails { Halt } {
+    let at: At = s.nodes[node.to_u64()].at
+    r.steps += 1
+    if r.steps > MAX_STEPS { fail too_much("Too many operations", at) }
+    if r.nested >= MAX_NESTED { fail too_much("Stack overflow", at) }
+    r.nested += 1
+    let out = try r.value_of(s, s.nodes[node.to_u64()])
+    r.nested -= 1
+    out?
+}
+
+priv fn Run.value_of(mut r: Run, s: Script, n: Node) -> Value fails { Halt } {
+    let at: At = n.at
+    match n.what {
+        .Constant { value } => value.clone(),
+        .Variable { name } => r.variable(name, at)?,
+        .This => if r.this is .Some(v) { v.clone() } else { fail failed("'this' not bound", at) },
+        .List { items } => {
+            if items.len() > MAX_ITEMS { fail too_much("Size of array/BLOB too large", at) }
+            list(r.eval_all(s, items)?)
+        },
+        .Map { names, items } => {
+            let out = Value { kind: .Map }
+            for i in 0..names.len() { out.put(names[i], r.eval(s, items[i])?) }
+            out
+        },
+        .Template { parts } => {
+            let out: str = ""
+            for p in parts { out.push(r.eval(s, p)?.shown()) }
+            text(out)
+        },
+        .Chain { root, steps } => r.chain(s, root, steps, .None)?,
+        .Call { name, args } => r.call_by_name(s, name, args, at)?,
+        .Unary { sign, x } => {
+            let v: Value = r.eval(s, x)?
+            unary(sign, v, at)?
+        },
+        .Binary { sign, a, b } => r.binary(s, sign, a, b, at)?,
+        .Range { from, end, inclusive } => {
+            let (a, b): (Value, Value) = (r.eval(s, from)?, r.eval(s, end)?)
+            if a.kind != .Int || b.kind != .Int { fail not_found(if inclusive { "..=" } else { ".." }, [a, b], at) }
+            Value { kind: if inclusive { .RangeTo } else { .Range }, n: a.n, end: b.n }
+        },
+        .Closure { function, uses } => {
+            let items: Vec<Value> = []
+            for u in uses { items.push(r.share(u.name, u.at)?) }
+            Value { kind: .Function, n: function.to_i64(), items }
+        },
+        .Set { sign, target, x } => {
+            let store = Store { sign: sign.clone(), value: r.eval(s, x)?, at }
+            let place: Node = s.nodes[target.to_u64()]
+            if place.what is .Chain { root, steps } { r.chain(s, root, steps, .Some(store))? } else { r.chain(s, target, [], .Some(store))? }
+        },
+        .Let { name, x, constant } => {
+            let value: Value = if x is .Some(x) { r.eval(s, x)? } else { unit() }
+            r.push_slot(name, value, constant, at)?
+            unit()
+        },
+        .If { condition, then, other } => {
+            if r.holds(s, condition)? { r.eval(s, then)? } else if other is .Some(o) { r.eval(s, o)? } else { unit() }
+        },
+        .Switch { x, cases } => {
+            let v: Value = r.eval(s, x)?
+            for c in cases { if r.fits(s, v, c)? { return r.eval(s, c.body)? } }
+            unit()
+        },
+        .While { condition, want, first, body } => {
+            let look: bool = first
+            loop {
+                if look { if condition is .Some(c) { if r.holds(s, c)? != want { return unit() } } }
+                look = true
+                if r.turn(s, body)? is .Some(v) { return v }
+                r.steps += 1
+                if r.steps > MAX_STEPS { fail too_much("Too many operations", s.nodes[body.to_u64()].at) }
+            }
+        },
+        .For { name, counter, over, body } => r.for_each(s, name, counter, over, body, at)?,
+        .Block { items } => {
+            let known: u64 = r.slots.len()
+            let out = unit()
+            for x in items { out = r.eval(s, x)? }
+            r.slots.truncate(known)
+            out
+        },
+        .Break { x } => fail Halt.Break { value: if x is .Some(x) { r.eval(s, x)? } else { unit() } },
+        .Continue => fail Halt.Continue,
+        .Return { x } => fail Halt.Return { value: if x is .Some(x) { r.eval(s, x)? } else { unit() } },
+        .Throw { x } => {
+            // Without a value it throws again what was caught.
+            let v: Value = if x is .Some(x) { r.eval(s, x)? } else { r.caught.clone() }
+            let shown: str = v.shown()
+            fail Halt.Failed { message: if shown == "" { "Runtime error" } else { "Runtime error: $shown" }, at, thrown: .Some(v) }
+        },
+        .Try { body, name, handler } => {
+            let known: u64 = r.slots.len()
+            match move (try r.eval(s, body)) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    let .Failed { message, at: place, thrown, last } = e else { fail e }
+                    if last { fail e }
+                    r.slots.truncate(known)
+                    let v: Value = if thrown is .Some(v) { v.clone() } else { caught(message, place) }
+                    if name is .Some(n) { r.push_slot(n, v.clone(), false, at)? }
+                    let before: Value = std.mem.replace(mut r.caught, v)
+                    let out: Value = r.eval(s, handler)?
+                    r.caught = before
+                    r.slots.truncate(known)
+                    out
+                },
+            }
+        },
+    }
+}
+
+/// What a script gets to see of an error that it didn't throw itself.
+priv fn caught(message: str, at: At) -> Value {
+    let v = Value { kind: .Map }
+    v.put("message", text(message.clone()))
+    if at.line > 0 {
+        v.put("line", int(at.line.to_i64()))
+        v.put("position", int(at.column.to_i64()))
+    }
+    v
+}
+
+fn Run.eval_all(mut r: Run, s: Script, nodes: [u32]) -> Vec<Value> fails { Halt } {
+    let out: Vec<Value> = []
+    for x in nodes { out.push(r.eval(s, x)?) }
+    out
+}
+
+priv fn Run.push_slot(mut r: Run, name: str, move value: Value, constant: bool, at: At) fails { Halt } {
+    if r.slots.len() >= MAX_SLOTS { fail too_much("Too many variables defined", at) }
+    r.slots.push(Slot { name: name.clone(), value, constant })
+}
+
+/// Whether a condition holds.
+priv fn Run.holds(mut r: Run, s: Script, node: u32) -> bool fails { Halt } {
+    let v: Value = r.eval(s, node)?
+    if v.kind != .Bool { fail wrong_type(v, "bool", s.nodes[node.to_u64()].at) }
+    v.n == 1
+}
+
+/// Whether a `switch` takes this case.
+priv fn Run.fits(mut r: Run, s: Script, v: Value, c: Case) -> bool fails { Halt } {
+    let fits: bool = c.values.len() == 0
+    for x in c.values {
+        let x: Value = r.eval(s, x)?
+        if x.kind == v.kind && x.same(v) || v.kind == .Int && x.spans(v.n) { fits = true }
+    }
+    if !fits { return false }
+    if c.condition is .Some(x) { r.holds(s, x)? } else { true }
+}
+
+/// One turn of a loop. Gives the value that the loop ends with if it does.
+priv fn Run.turn(mut r: Run, s: Script, body: u32) -> Option<Value> fails { Halt } {
+    let known: u64 = r.slots.len()
+    match move (try r.eval(s, body)) {
+        .Ok(_) => .None,
+        .Err(e) => {
+            r.slots.truncate(known)
+            match e {
+                .Break { value } => .Some(value.clone()),
+                .Continue => .None,
+                _ => fail e,
+            }
+        },
+    }
+}
+
+priv fn Run.for_each(mut r: Run, s: Script, name: str, counter: Option<str>, over: u32, body: u32, at: At) -> Value fails { Halt } {
+    let v: Value = r.eval(s, over)?
+    let count: u64 = match v.kind {
+        .List => v.items.len(),
+        .Range | .RangeTo => {
+            let end: i64 = if v.kind == .RangeTo && v.end < std.i64.MAX { v.end + 1 } else { v.end }
+            if end > v.n { std.i64.wrapping_sub(end, v.n).cast_unsigned() } else { 0 }
+        },
+        .Text => {
+            v.items = characters(v.s)
+            v.items.len()
+        },
+        _ => fail failed("For loop expects iterable type", s.start_of(over)),
+    }
+    if s.nodes[body.to_u64()].what is .Block { items } { if items.len() == 0 { return unit() } }
+    let known: u64 = r.slots.len()
+    for i in 0..count {
+        r.push_slot(name, if v.items.len() > 0 { std.mem.replace(mut v.items[i], unit()) } else { int(v.n + i.to_i64()) }, false, at)?
+        if counter is .Some(c) { r.push_slot(c, count_value(i), false, at)? }
+        let end: Option<Value> = r.turn(s, body)?
+        r.slots.truncate(known)
+        if end is .Some(out) { return out.clone() }
+        r.steps += 1
+        if r.steps > MAX_STEPS { fail too_much("Too many operations", at) }
+    }
+    unit()
+}
+
+/// Where the innermost variable of a name is.
+priv fn Run.slot(r: Run, name: str, at: At) -> u64 fails { Halt } {
+    let i: u64 = r.slots.len()
+    while i > r.base {
+        i -= 1
+        if r.slots[i].name == name { return i }
+    }
+    fail failed("Variable not found: $name", at)
+}
+
+fn Run.variable(r: Run, name: str, at: At) -> Value fails { Halt } {
+    let i: u64 = r.slot(name, at)?
+    let v: Value = r.slots[i].value
+    if v.kind != .Cell { return v.clone() }
+    let shared: Value = r.cells[v.n.cast_unsigned()]
+    if shared.kind == .Cell { fail failed("Data race detected", At {}) }
+    shared.clone()
+}
+
+/// Makes a variable one that a closure shares.
+priv fn Run.share(mut r: Run, name: str, at: At) -> Value fails { Halt } {
+    let i: u64 = r.slot(name, at)?
+    if r.slots[i].value.kind != .Cell {
+        let cell = Value { kind: .Cell, n: r.cells.len().to_i64() }
+        r.cells.push(std.mem.replace(mut r.slots[i].value, cell))
+    }
+    r.slots[i].value.clone()
+}
+
+/// Takes steps from a value, and sets the place where they lead if there's a `store`.
+priv fn Run.chain(mut r: Run, s: Script, root: u32, steps: [Step], move store: Option<Store>) -> Value fails { Halt } {
+    let args: Vec<Vec<Value>> = []
+    for x in steps { args.push(r.eval_all(s, x.args)?) }
+    let start: Node = s.nodes[root.to_u64()]
+    match start.what {
+        .Variable { name } => {
+            let i: u64 = r.slot(name, start.at)?
+            let constant: bool = r.slots[i].constant
+            if constant && store is .Some(_) { fail failed("Cannot modify constant $name", start.at) }
+            let v: Value = r.take(i, name, start.at)?
+            let out = try r.walk(s, mut v, steps, mut args, 0, constant, store)
+            r.put_back(i, v)
+            out?
+        },
+        .This => {
+            let .Some(v) = std.mem.replace(mut r.this, .None) else { fail failed("'this' not bound", start.at) }
+            let v: Value = v.clone()
+            let out = try r.walk(s, mut v, steps, mut args, 0, false, store)
+            r.this = .Some(v)
+            out?
+        },
+        _ => {
+            let v: Value = r.eval(s, root)?
+            r.walk(s, mut v, steps, mut args, 0, false, store)?
+        },
+    }
+}
+
+/// Takes a variable's value to work on it. Nothing else can see it until it's put back.
+fn Run.take(mut r: Run, slot: u64, name: str, at: At) -> Value fails { Halt } {
+    if r.slots[slot].value.kind != .Cell { return std.mem.replace(mut r.slots[slot].value, unit()) }
+    let cell: u64 = r.slots[slot].value.n.cast_unsigned()
+    if r.cells[cell].kind == .Cell { fail failed("Data race detected", At {}) }
+    std.mem.replace(mut r.cells[cell], Value { kind: .Cell })
+}
+
+fn Run.put_back(mut r: Run, slot: u64, move v: Value) {
+    if r.slots[slot].value.kind == .Cell {
+        let cell: u64 = r.slots[slot].value.n.cast_unsigned()
+        r.cells[cell] = v
+    } else { r.slots[slot].value = v }
+}
+
+priv fn Run.walk(mut r: Run, s: Script, mut v: Value, steps: [Step], mut args: Vec<Vec<Value>>, i: u64, constant: bool, move store: Option<Store>) -> Value fails { Halt } {
+    if i == steps.len() {
+        let .Some(x) = store else { return v.clone() }
+        let old: Value = std.mem.replace(mut v, unit())
+        v = if x.sign == "=" { x.value.clone() } else { combine(x.sign[0..x.sign.len() - 1], old, x.value.clone(), true, x.at)? }
+        return unit()
+    }
+    let step: Step = steps[i]
+    let at: At = step.at
+    if step.lenient && v.kind == .Unit { return unit() }
+    if step.method {
+        let out: Value = r.method(s, mut v, step.name, std.mem.take(mut args[i]), constant, at)?
+        return r.walk(s, mut out, steps, mut args, i + 1, false, store)?
+    }
+    let last: bool = i + 1 == steps.len()
+    if step.name != "" {
+        if v.kind == .Map { return r.member(s, mut v, step.name, steps, mut args, i, constant, store)? }
+        if last && store is .Some(x) {
+            fail failed("No writable property '${step.name}' - a setter is not registered for type '${v.type_name()}' to handle '${x.value.type_name()}'", at)
+        }
+        let .Some(x) = property(v, step.name) else {
+            fail failed("Unknown property '${step.name}' - a getter is not registered for type '${v.type_name()}'", at)
+        }
+        let x: Value = x.clone()
+        return r.walk(s, mut x, steps, mut args, i + 1, constant, store)?
+    }
+    let index: Value = std.mem.replace(mut args[i][0], unit())
+    let place: At = s.nodes[step.args[0].to_u64()].at
+    match v.kind {
+        .Map => {
+            if index.kind != .Text { fail wrong_type(index, "string", place) }
+            r.member(s, mut v, index.s, steps, mut args, i, constant, store)?
+        },
+        .List => {
+            if index.kind != .Int { fail wrong_type(index, "i64", place) }
+            let k: u64 = index_in(v.items.len(), index.n) ?? {
+                let n: str = match v.items.len() { 0 => "array is empty", 1 => "only 1 element in array", n => "only $n elements in array" }
+                fail failed("Array index ${index.n} out of bounds: $n", place)
+            }
+            r.walk(s, mut v.items[k], steps, mut args, i + 1, constant, store)?
+        },
+        .Text => {
+            let chars: Vec<u32> = scalars(v.s)
+            if index.kind == .Range || index.kind == .RangeTo {
+                let (from, n) = index.span()
+                let from: u64 = offset_in(chars.len(), from)
+                let part: Value = text(text_of(chars[from..from + up_to(n, chars.len() - from)]))
+                return r.walk(s, mut part, steps, mut args, i + 1, constant, store)?
+            }
+            if index.kind != .Int { fail wrong_type(index, "i64", place) }
+            let k: u64 = index_in(chars.len(), index.n) ?? {
+                let n: str = match chars.len() { 0 => "string is empty", 1 => "only 1 character in string", n => "only $n characters in string" }
+                fail failed("String index ${index.n} out of bounds: $n", place)
+            }
+            let c: Value = char(chars[k])
+            let out: Value = r.walk(s, mut c, steps, mut args, i + 1, constant, store.clone())?
+            if last && store is .Some(_) {
+                if c.kind != .Char { fail wrong_type(c, "char", if store is .Some(x) { x.at } else { at }) }
+                // A negative index counts from the end for reading, but not for setting.
+                k = std.i64.unsigned_abs(index.n)
+                if k < chars.len() { chars[k] = c.n.to_u32() }
+                v.s = text_of(chars)
+            }
+            out
+        },
+        .Int => {
+            if index.kind != .Int { fail wrong_type(index, "i64", place) }
+            // An index of an integer is one of its bits.
+            let k: u64 = index_in(64, index.n) ?? fail failed("Bit-field index ${index.n} out of bounds: only 64 bits in bit-field", place)
+            let bit: Value = yes_or_no((v.n.cast_unsigned() >> k) & 1 == 1)
+            let out: Value = r.walk(s, mut bit, steps, mut args, i + 1, constant, store.clone())?
+            if last && store is .Some(x) {
+                if bit.kind != .Bool { fail wrong_type(bit, "bool", x.at) }
+                let rest: u64 = v.n.cast_unsigned() & ~(1u64 << k)
+                v.n = (rest | bit.n.cast_unsigned() << k).cast_signed()
+            }
+            out
+        },
+        _ => fail failed("Indexer unavailable: ${v.type_name()} [${index.type_name()}]", at),
+    }
+}
+
+/// Goes on from a member of a map, which is `()` if it isn't there.
+priv fn Run.member(
+    mut r: Run,
+    s: Script,
+    mut v: Value,
+    name: str,
+    steps: [Step],
+    mut args: Vec<Vec<Value>>,
+    i: u64,
+    constant: bool,
+    move store: Option<Store>,
+) -> Value fails { Halt } {
+    let (k, found) = v.place(name)
+    if !found && (i + 1 < steps.len() || store is .None) {
+        let none = unit()
+        return r.walk(s, mut none, steps, mut args, i + 1, constant, store)?
+    }
+    if !found { k = v.member(name) }
+    r.walk(s, mut v.items[k], steps, mut args, i + 1, constant, store)?
+}
+
+/// Calls a function of the script. `this` is what it works on if it's called like a method.
+fn Run.call(mut r: Run, s: Script, f: u64, move args: Vec<Value>, mut this: Option<Value>, at: At) -> Value fails { Halt } {
+    let own: Function = s.functions[f]
+    let (known, base): (u64, u64) = (r.slots.len(), r.base)
+    r.base = known
+    std.mem.swap(mut r.this, mut this)
+    for i in 0..own.params.len() { r.slots.push(Slot { name: own.params[i].clone(), value: std.mem.replace(mut args[i], unit()) }) }
+    let out = try r.eval(s, own.body)
+    std.mem.swap(mut r.this, mut this)
+    r.base = base
+    r.slots.truncate(known)
+    match move out {
+        .Ok(v) => v.clone(),
+        .Err(e) => match e {
+            .Return { value } => value.clone(),
+            .Failed { message, at: place, thrown, last } => {
+                let where_: str = if own.name == "" { "closure call" } else { "call to function '${own.name}'" }
+                fail Halt.Failed { message: "$message${place.shown()}\nin $where_", at, thrown: thrown.clone(), last }
+            },
+            _ => fail e,
+        },
+    }
+}
+
+/// The script's own function of a name with so many arguments.
+fn Script.function(s: Script, name: str, params: u64) -> Option<u64> {
+    for i in 0..s.functions.len() { if s.functions[i].name == name && s.functions[i].params.len() == params { return .Some(i) } }
+    .None
+}
+
+/// Calls something that isn't called on a value, like `len(x)`.
+priv fn Run.call_by_name(mut r: Run, s: Script, name: str, nodes: [u32], at: At) -> Value fails { Halt } {
+    if name == "is_def_var" && nodes.len() == 1 {
+        let wanted: Value = r.eval(s, nodes[0])?
+        return yes_or_no((try r.slot(wanted.s, at)) is .Ok(_))
+    }
+    let own: Option<u64> = s.function(name, nodes.len())
+    // A function of the language can change a variable that is its first argument.
+    if own is .None && nodes.len() > 0 && name != "call" {
+        if s.nodes[nodes[0].to_u64()].what is .Variable { name: variable } {
+            let args: Vec<Value> = r.eval_all(s, nodes[1..nodes.len()])?
+            let i: u64 = r.slot(variable, s.nodes[nodes[0].to_u64()].at)?
+            let constant: bool = r.slots[i].constant
+            let v: Value = r.take(i, variable, at)?
+            let out = try r.native(s, mut v, name, args, constant, at)
+            r.put_back(i, v)
+            return out?
+        }
+    }
+    let args: Vec<Value> = r.eval_all(s, nodes)?
+    if own is .Some(f) { return r.call(s, f, args, mut Option.None, at)? }
+    if args.len() == 0 {
+        match name {
+            "PI" => return float(3.141592653589793),
+            "E" => return float(2.718281828459045),
+            "exit" => fail Halt.Exit,
+            _ => fail not_found(name, args, at),
+        }
+    }
+    let first: Value = args.remove(0) ?? unit()
+    if name == "Fn" && args.len() == 0 && first.kind == .Text { return Value { kind: .Function, n: -1, s: first.s } }
+    if name == "is_def_fn" && args.len() == 1 && args[0].kind == .Int { return yes_or_no(s.function(first.s, args[0].n.cast_unsigned()) is .Some(_)) }
+    if name == "call" && first.kind == .Function { return r.call_value(s, first, args, mut Option.None, at)? }
+    r.native(s, mut first, name, args, false, at)?
+}
+
+/// Calls a method: a function of the script, one that a map holds, or one of the language.
+fn Run.method(mut r: Run, s: Script, mut v: Value, name: str, move args: Vec<Value>, constant: bool, at: At) -> Value fails { Halt } {
+    if v.kind == .Function && name == "call" { return r.call_value(s, v, args, mut Option.None, at)? }
+    let held: Option<Value> = .None
+    if v.kind == .Map {
+        let (i, found) = v.place(name)
+        if found && v.items[i].kind == .Function { held = .Some(v.items[i].clone()) }
+    }
+    let own: Option<u64> = s.function(name, args.len())
+    if own is .None && held is .None { return r.native(s, mut v, name, args, constant, at)? }
+    let this: Option<Value> = .Some(std.mem.replace(mut v, unit()))
+    let out = if own is .Some(f) { try r.call(s, f, args, mut this, at) } else { try r.call_value(s, held ?? unit(), args, mut this, at) }
+    v = this ?? unit()
+    out?
+}
+
+/// Calls a function that is a value.
+fn Run.call_value(mut r: Run, s: Script, f: Value, move args: Vec<Value>, mut this: Option<Value>, at: At) -> Value fails { Halt } {
+    let all: Vec<Value> = f.items.clone()
+    for x in args { all.push(x.clone()) }
+    if f.n >= 0 {
+        if s.functions[f.n.cast_unsigned()].params.len() != all.len() { fail not_found("anon$", all, at) }
+        return r.call(s, f.n.cast_unsigned(), all, mut this, at)?
+    }
+    if s.function(f.s, all.len()) is .Some(i) { return r.call(s, i, all, mut this, at)? }
+    if this is .Some(v) {
+        let v: Value = v.clone()
+        let out: Value = r.native(s, mut v, f.s, all, false, at)?
+        this = .Some(v)
+        return out
+    }
+    if all.len() == 0 { fail not_found(f.s, all, at) }
+    let first: Value = all.remove(0) ?? unit()
+    r.native(s, mut first, f.s, all, false, at)?
+}
+
+/// Calls a function on an item of a list or map. It may take the item as `this` or as an argument, which then
+/// comes at a place among `args`, and also the item's index.
+fn Run.on_item(mut r: Run, s: Script, f: Value, mut item: Value, move args: Vec<Value>, place: u64, index: Option<u64>, caller: str, at: At) -> Value fails { Halt } {
+    let params: u64 = args.len() + 1
+    if f.n >= 0 { params = std.u64.saturating_sub(s.functions[f.n.cast_unsigned()].params.len(), f.items.len()) } else {
+        for n in [args.len(), args.len() + 1, args.len() + 2] { if s.function(f.s, n) is .Some(_) { params = n } }
+    }
+    let as_this: bool = params == args.len()
+    // The script's own functions don't tell which function called them.
+    let own: bool = as_this || params == args.len() + 1 || index is .Some(_) && params == args.len() + 2
+    if !as_this { args.insert(place, item.clone()) ?? () }
+    if params > args.len() && index is .Some(i) { args.push(count_value(i)) }
+    let this: Option<Value> = if as_this { .Some(std.mem.replace(mut item, unit())) } else { .None }
+    let out = try r.call_value(s, f, args, mut this, at)
+    if this is .Some(v) { item = v.clone() }
+    match move out {
+        .Ok(v) => v.clone(),
+        .Err(e) => match e {
+            .Failed { message, at: inner, thrown, last } if !own => fail Halt.Failed { message: "$message${inner.shown()}\nin call to function '$caller'", at, thrown: thrown.clone(), last },
+            _ => fail e,
+        },
+    }
+}
+
+priv fn Run.binary(mut r: Run, s: Script, sign: str, a: u32, b: u32, at: At) -> Value fails { Halt } {
+    match sign {
+        "&&" => yes_or_no(r.holds(s, a)? && r.holds(s, b)?),
+        "||" => yes_or_no(r.holds(s, a)? || r.holds(s, b)?),
+        "??" => {
+            let x: Value = r.eval(s, a)?
+            if x.kind == .Unit { r.eval(s, b)? } else { x }
+        },
+        "in" | "!in" => {
+            let whole: Value = r.eval(s, b)?
+            let x: Value = r.eval(s, a)?
+            let .Some(yes) = holds_item(whole, x) else { fail not_found("contains", [whole, x], at) }
+            yes_or_no(yes == (sign == "in"))
+        },
+        _ => {
+            let (x, y): (Value, Value) = (r.eval(s, a)?, r.eval(s, b)?)
+            // An overflow that can be known without running the script has no place.
+            let known: bool = x.kind == .Int && y.kind == .Int && s.nodes[a.to_u64()].what is .Constant { .. } && s.nodes[b.to_u64()].what is .Constant { .. }
+            combine(sign, x, y, false, if known { At {} } else { at })?
+        },
+    }
+}

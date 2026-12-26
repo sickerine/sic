@@ -2,14 +2,14 @@ namespace sic.rank
 
 test "rank treats quotes, negation and trailing separators as query operators" {
     let settings = Settings { stop: ["the"] }
-    let p = parse(settings.splitter(), Query { q: "the SUN -rain \"red the blue\" -\"too hot\" the" }, true)
+    let p = parse(settings.splitter(), Query { q: "the SUN -rain \"red the blue\" -\"too hot\" the" }, settings)
     assert p.parts.len() == 3
     assert p.parts[0].words[0] == "sun" && p.parts[0].start == 1
     assert p.parts[1].words[1] == "" && p.parts[1].quoted
     assert p.parts[2].prefix && p.parts[2].words[0] == "the"
     assert p.negatives.len() == 2 && p.negatives[1].words.len() == 2
-    assert !parse(settings.splitter(), Query { q: "sun " }, true).parts[0].prefix
-    assert parse(settings.splitter(), Query { q: "one two three four five six seven eight nine ten -eleven" }, true).negatives.is_empty()
+    assert !parse(settings.splitter(), Query { q: "sun " }, settings).parts[0].prefix
+    assert parse(settings.splitter(), Query { q: "one two three four five six seven eight nine ten -eleven" }, settings).negatives.is_empty()
 }
 
 test "rank lets another document keep a joined path alive" {
@@ -85,7 +85,256 @@ test "rank shares separators and normalized synonym keys with the index" {
     assert std.text.join(synonym.words, " ") == "cafe"
     assert synonym.alternatives[0][0] == "ecole"
     assert synonym.alternatives.len() == 1
-    let p = parse(splitter, Query { q: "CAFÉ. море -ÉCOLE" }, true)
+    let p = parse(splitter, Query { q: "CAFÉ. море -ÉCOLE" }, settings)
     assert p.parts[1].start == 8 && p.negatives[0].words[0] == "ecole"
     assert edits("море", "моря", false) == 1
+}
+
+test "rank reads postings and field counts from a snapshot across edits" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        b.put("{\"id\":0,\"title\":\"red sun\",\"body\":\"red blue\"}")
+        b.put("{\"id\":1,\"title\":\"blue\",\"body\":\"yellow\"}")
+        b.put("{\"id\":2,\"title\":\"sun\",\"body\":\"\"}")
+        let _ = store.write(b, 1_000_000)?
+        let edit = sic.index.Batch.new()
+        edit.put("{\"id\":1,\"title\":\"sunrise\",\"body\":\"yellow\"}")
+        edit.delete("2")
+        let _ = store.write(edit, 1_000_000)?
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let settings = Settings { fields: [s.field("title") ?? 0, s.field("body") ?? 0] }
+        let columns = Memory.new([], settings)
+        let source: Reader<Memory> = Reader { snapshot: s, tokenizer: columns.splitter, columns }
+        let result = plain(s, Query { q: "su" })
+        assert result.total == 2
+        assert result.hits[0].doc == (s.number("1") ?? std.u32.MAX)
+        let phrase = search(source, settings, Query { q: "\"red sun\"" })
+        assert phrase.total == 1 && phrase.hits[0].score == 1.0
+        let typed = search(source, settings, Query { q: "sunrize " })
+        assert typed.total == 1 && typed.hits[0].doc == (s.number("1") ?? std.u32.MAX)
+    }
+}
+
+test "rank assigns the same priority to every field covered by the wildcard" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.put("{\"id\":0,\"title\":\"quiet\",\"body\":\"night\"}")
+        batch.put("{\"id\":1,\"title\":\"night\",\"body\":\"quiet\"}")
+        let _ = store.write(batch, 1_000_000)?
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let result = plain(s, Query { q: "night " })
+        assert result.total == 2 && result.hits[0].doc == 0
+        assert result.hits[0].score == 1.0 && result.hits[1].score == 1.0
+    }
+}
+
+test "rank remembers reverse pairs separately for each spelling path" {
+    let settings = Settings { fields: [0, 1], by_attribute: true }
+    let index = Memory.new([
+        Record { title: "ample green", body: "sunny flower" },
+        Record { title: "apple", body: "green sunny flowers" },
+        Record { title: "ample green", body: "" }
+    ], settings)
+    let q = Query { q: "apple green sunny flower " }
+    for capacity in [1u64, 4096u64] {
+        let result = run(index, settings, q, capacity)
+        assert result.hits.len() == 3 && result.hits[2].doc == 2
+        let detail = result.hits[2].details[2]
+        assert detail.rule == "proximity" && detail.rank == 3 && detail.maximum == 4
+    }
+}
+
+test "rank reuses spellings only when prefix and word boundaries agree" {
+    let settings = Settings { fields: [0, 1] }
+    let s = Memory.new([
+        Record { title: "flower", body: "apple" },
+        Record { title: "flowers", body: "green apple" },
+        Record { title: "sunflower", body: "sun flower" }
+    ], settings)
+    let qs: Vec<Query> = []
+    for text in ["flow", "flower", "flower ", "flower a", "flower ap", "apple flower ", "apple flower", "sunflower ", "sun flower ", "sun flower -pie", "s", ""] {
+        qs.push(Query { q: text.clone() })
+    }
+    let answers = batch(s, settings, qs)
+    for i in 0..qs.len() {
+        assert std.json.encode(answers[i]) == std.json.encode(search(s, settings, qs[i]))
+    }
+}
+
+test "rank skips unfinished rules and still applies the threshold" {
+    let settings = Settings { cutoff_ms: .Some(0) }
+    let m = Memory.new([Record { title: "sun rise", body: "" }, Record { title: "sun", body: "" }], settings)
+    for capacity in [1u64, 4096u64] {
+        let result = run(m, settings, Query { q: "sun " }, capacity)
+        assert result.degraded && result.total == 2
+        assert result.hits[0].doc == 0 && result.hits[0].score == 0.0
+        assert result.hits[0].details[0].rule == "skipped"
+        let reject = run(m, settings, Query { q: "sun ", threshold: .Some(0.1) }, capacity)
+        assert reject.total == 0 && reject.hits.is_empty()
+    }
+}
+
+test "rank keeps the closest point of a near tie across pool boundaries" {
+    let settings = Settings { fields: [0, 1] }
+    let q = Query { sort: ["_geoPoint(0, 0):asc", "price:asc"] }
+    let s = Memory.new([
+        Record { title: "", body: "", price: 2.0, point: .Some(Point { lat: 0.0, lng: 1.0 }) },
+        Record { title: "", body: "", price: 1.0, point: .Some(Point { lat: 0.0, lng: 1.000003 }) },
+        Record { title: "", body: "" },
+        Record { title: "", body: "", point: .Some(Point { lat: 0.0, lng: 3.0 }) }
+    ], settings)
+    let page = run(s, settings, q, 1)
+    assert page.hits[0].doc == 1 && page.hits[0].details[0].representative == .Some(0)
+    assert std.json.encode(page) == std.json.encode(search(s, settings, q))
+}
+
+test "rank lets facets see filtered and distinct candidates beyond the page" {
+    let settings = Settings { fields: [0, 1] }
+    let m = Memory.new([
+        Record { title: "red", body: "", group: "a", price: 0.0 },
+        Record { title: "red", body: "", group: "a", price: 1.0 },
+        Record { title: "red", body: "", group: "a", price: 2.0 },
+        Record { title: "red", body: "", group: "b", price: 3.0 },
+        Record { title: "", body: "red", group: "c", price: 3.0 }
+    ], settings)
+    m.minimum = .Some(1.0)
+    let q = Query { q: "red ", distinct: .Some("group"), threshold: .Some(1.0), per_page: .Some(1), page: .Some(2) }
+    let found: Vec<u32> = []
+    let result = matching(m, settings, q) { w, ids => for id in ids { found.push(id) } }
+    assert result.total == 2 && result.hits[0].doc == 3
+    assert found.len() == 2 && found[0] == 1 && found[1] == 3
+    found.clear()
+    let filtered = matching(m, settings, Query { q: "r" }) { w, ids => for id in ids { found.push(id) } }
+    assert found.len() == 4 && found[0] == 1
+    assert filtered.total == 4 && filtered.hits[0].doc == 1
+}
+
+test "rank resolves the distinct tail of an exhaustive page in document order" {
+    let settings = Settings { fields: [0, 1] }
+    let m = Memory.new([
+        Record { title: "cold", body: "red", group: "a" },
+        Record { title: "red", body: "", group: "a" },
+        Record { title: "red", body: "", group: "b" }
+    ], settings)
+    let found: Vec<u32> = []
+    let q = Query { q: "red ", distinct: .Some("group"), page: .Some(0) }
+    let answer = matching(m, settings, q) { w, ids => for id in ids { found.push(id) } }
+    assert answer.total == 2 && answer.hits.is_empty()
+    assert found.len() == 2 && found[0] == 0 && found[1] == 2
+}
+
+test "rank keeps every winning occurrence when a spelling class crosses the page" (seed: u64) {
+    let records: Vec<Record> = [Record { title: "b a", body: "bar" }, Record { title: "ba", body: "blue" }]
+    for i in 0..80 {
+        let n = std.hash.mix64(seed ^ i) % 20
+        records.push(Record { title: "ba$n blue", body: if n < 5 { "ba" } else { "bar" } })
+    }
+    let settings = Settings { fields: [0, 1], maximum: 22 }
+    let s = Memory.new(records, settings)
+    for text in ["ba", "blue ba", "blue ba2", "ba -blue"] {
+        let q = Query { q: text.clone(), offset: seed % 5, limit: 10 }
+        let fast = search(s, settings, q)
+        let plan = prepare(s, settings, q, Plan {})
+        let graph = initial(s, plan, settings, q)
+        let original = Search { start: 0, anchors: anchors(s, plan, graph), plan, initial: graph, order: rules(settings, q, false), capacity: 100 }
+        let full = original.collect(s, settings, q, false) { w, ids => () }
+        assert std.json.encode(fast) == std.json.encode(full)
+    }
+}
+
+test "rank gives the formatter overlapping joins, splits, gaps and typed lengths" {
+    let settings = Settings { stop: ["of"], synonyms: [Synonym { words: ["sun"], alternatives: [["day", "star"]] }] }
+    let s = Memory.new([Record { title: "sun flower sunflower blue sea école", body: "" }], settings)
+    let matches = terms(s, settings, Query { q: "sun flower -night \"blue of sea\" éco" })
+    assert matches.len() == 5
+    assert matches[0].phrases[0][1] == .Some("star")
+    assert matches[2].phrases[0][1].is_none()
+    assert matches[3].typed == 3 && matches[3].prefix
+    assert matches[4].first == 0 && matches[4].last == 1 && matches[4].words.contains("sunflower")
+    let split = terms(s, settings, Query { q: "sunflower " })
+    assert split[0].phrases[0][0] == .Some("sun") && split[0].phrases[0][1] == .Some("flower")
+}
+
+test "rank filters whole word and typo buckets before loading positions" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        let titles = ["the", "the red", "the red apple", "apples the", "apple the read", "the red apply",
+            "the apple red", "the red apqle", "there red app", "the blue", "the sun flower", "the sunflower"]
+        let records: Vec<Record> = []
+        for i in 0..100 {
+            let r = std.hash.mix64(seed ^ i)
+            let title = titles[r % 12]
+            let body = titles[(r / 12) % 12]
+            records.push(Record { title: title.clone(), body: body.clone(), price: ((r / 144) % 8).to_f64() })
+            b.put("{\"id\":$i,\"title\":\"$title\",\"body\":\"$body\"}")
+        }
+        let _ = store.write(b, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.maximum = 19
+        let tokenizer = settings.splitter()
+        let columns = Memory.new(records, settings)
+        let s: Reader<Memory> = Reader { snapshot, tokenizer, columns }
+        for text in ["th", "the", "the red apple", "the red a", "tgere red missing", "aplpe the missing", "the red apqle ", "the sun flower", "the violet", "the zzz app",
+            "\"the red\"", "\"the red apple\"", "\"apple apple\"", "\"the\"", "\"apple read\""] {
+            let q = Query { q: text.clone(), offset: seed % 4, limit: 9 }
+            if seed % 3 != 0 { q.sort = [if seed % 3 == 1 { "price:asc" } else { "price:desc" }] }
+            let fast = search(s, settings, q)
+            let small = run(s, settings, q, 15)
+            let ids: Vec<u32> = []
+            let facets = matching(s, settings, q) { _, rows => for id in rows { ids.push(id) } }
+            let expected: Vec<u32> = []
+            let _ = matching(columns, settings, q) { _, rows => for id in rows { expected.push(id) } }
+            assert ids == expected
+            assert std.json.encode(facets) == std.json.encode(fast)
+            q.threshold = .Some(0.0)
+            let reference = search(s, settings, q)
+            assert std.json.encode(fast) == std.json.encode(reference)
+            assert std.json.encode(small) == std.json.encode(reference)
+        }
+    }
+}
+
+test "rank takes languages from the searched fields unless the query gives its own" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings {
+            searchable: ["title", "body"]
+            localized: [sic.index.Localized { patterns: ["tit*"], locales: ["swe"] },
+                sic.index.Localized { patterns: ["title"], locales: ["eng"] }]
+        })
+        batch.put("{\"id\":0,\"title\":\"räv\",\"body\":\"fox\"}")
+        let _ = store.write(batch, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let tokenizer = settings.splitter()
+        settings.synonyms = [Synonym.new(tokenizer, "vulpes", ["räv"])]
+        let columns = Plain {}
+        let s: Reader<Plain> = Reader { snapshot, tokenizer, columns }
+        let q = Query { q: "vulpes " }
+        assert search(s, settings, q).total == 1
+        assert terms(s, settings, q)[0].phrases[0][0] == .Some("räv")
+        q.fields = .Some([settings.fields[1]])
+        assert settings.languages(q) == sic.text.Languages.none()
+        q.fields = .None
+        q.locales = .Some([])
+        assert settings.languages(q) == sic.text.Languages.none()
+        q.locales = .Some(["eng"])
+        assert terms(s, settings, q)[0].phrases[0][0] == .Some("rav")
+        assert search(s, settings, q).total == 0
+    }
 }

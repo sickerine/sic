@@ -1,0 +1,177 @@
+namespace sic.vector
+
+// Centroid file: magic, dimensions, groups, leaves per group, then group
+// centers followed by leaf centers in group order. Each center stores the
+// reciprocal length and signed bytes. Calibrated tables end with a float32
+// mean projection per leaf. Input samples are unit float32 rows.
+priv const CENTER_MAGIC: u32 = 0x31434353
+const CENTER_HEADER: u64 = 16
+
+/// Shared routing table for all segments trained together.
+pub struct Centers {
+    pub dimensions: u64
+    pub groups: u64
+    pub leaves: u64
+    priv rows: [u8]
+}
+
+/// Borrows the generation's table. All products are bounded before deriving offsets.
+pub fn Centers.open(data: [u8]) -> Centers fails { Error } {
+    if data.len() < CENTER_HEADER || std.bytes.load_u32_le(data, 0) != CENTER_MAGIC {
+        fail invalid("Invalid centroid header")
+    }
+    let d = std.bytes.load_u32_le(data, 4).to_u64()
+    let g = std.bytes.load_u32_le(data, 8).to_u64()
+    let k = std.bytes.load_u32_le(data, 12).to_u64()
+    if d == 0 || d > 131072 || g == 0 || g > 65536 || k == 0 || k > 65536 ||
+        (data.len() != CENTER_HEADER + g * (1 + k) * (d + 4) &&
+         data.len() != CENTER_HEADER + g * (1 + k) * (d + 4) + g * k * 4) { fail invalid("Invalid centroid table") }
+    Centers { dimensions: d, groups: g, leaves: k, rows: data[CENTER_HEADER..] }
+}
+
+fn Centers.count(c: Centers) -> u64 { c.groups * c.leaves }
+
+priv fn center_score(rows: [u8], i: u64, q: [u8]) -> f32 {
+    let at = i * (q.len() + 4)
+    byte_dot(q, rows, at + 4) * std.f32.from_bits(std.bytes.load_u32_le(rows, at))
+}
+
+priv fn nearest(rows: [u8], q: [u8], start: u64, count: u64) -> u64 {
+    let best = -1.0e20f32
+    let index = start
+    for j in start..start + count {
+        let score = center_score(rows, j, q)
+        if score > best { best = score; index = j }
+    }
+    index
+}
+
+fn Centers.route(c: Centers, q: [u8]) -> u64 {
+    let group = nearest(c.rows, q, 0, c.groups)
+    nearest(c.rows, q, c.groups + group * c.leaves, c.leaves) - c.groups
+}
+
+struct Probe { list: u64, score: f32 }
+
+fn Centers.order(c: Centers, q: [u8]) -> Vec<Probe> {
+    let out: Vec<Probe> = []
+    for i in 0..c.count() {
+        out.push(Probe { list: i, score: center_score(c.rows, c.groups + i, q) })
+    }
+    out.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.list.cmp(b.list) }
+    }
+    out
+}
+
+priv fn center(row: [f32], mut out: std.bytes.Bytes) {
+    let at = out.len()
+    out.push_u32_le(0)
+    let length = quantize(row, mut out)
+    let scale = if length > 0.0f32 { 1.0f32 / length.sqrt() } else { 0.0f32 }
+    let dst = out.slice_mut(at, at + 4)
+    for i in 0..4 { dst[i] = (scale.to_bits() >> (i * 8).to_u32()).to_u8() }
+}
+
+// Fit one level on a bounded sample. Cosine assignment makes the magnitude
+// of the cluster sum irrelevant. Keep the old direction for empty cells.
+priv fn fit(sample: [f32], ids: [u64], d: u64, k: u64, rounds: u64) -> std.bytes.Bytes {
+    let centers = std.bytes.Bytes.new()
+    for i in 0..k {
+        let at = ids[i * ids.len() / k] * d
+        center(sample[at..at + d], mut centers)
+    }
+    let q = std.bytes.Bytes.new()
+    for _ in 0..rounds {
+        let sums = Vec.filled<f32>(k * d, 0.0f32)
+        let counts = Vec.filled<u64>(k, 0)
+        for id in ids {
+            let at = id * d
+            q.clear()
+            let _ = quantize(sample[at..at + d], mut q)
+            let j = nearest(centers, q, 0, k)
+            counts[j] += 1
+            let base = j * d
+            for t in 0..d { sums[base + t] += sample[at + t] }
+        }
+        let next = std.bytes.Bytes.new()
+        for i in 0..k {
+            if counts[i] == 0 { next.push_bytes(centers.view_of()[i * (4 + d)..(i + 1) * (4 + d)]) }
+            else { let values: [f32] = sums; center(values[i * d..(i + 1) * d], mut next) }
+        }
+        centers = move next
+    }
+    centers
+}
+
+/// Fits two levels of spherical k-means to sampled unit rows, once per generation.
+pub fn train(sample: [f32], dimensions: u64, groups: u64, leaves: u64, rounds: u64) -> std.bytes.Bytes fails { Error } {
+    let d = dimensions
+    if d == 0 || d > 131072 || groups == 0 || groups > 65536 || leaves == 0 || leaves > 65536 ||
+        sample.len() % d != 0 || sample.len() / d < groups * leaves { fail invalid("Invalid centroid sample") }
+    let ids: Vec<u64> = []
+    for i in 0..sample.len() / d { ids.push(i) }
+    let roots = fit(sample, ids, d, groups, rounds)
+    let members: Vec<Vec<u64>> = []
+    for _ in 0..groups { members.push([]) }
+    let q = std.bytes.Bytes.new()
+    for id in ids {
+        q.clear()
+        let _ = quantize(sample[id * d..(id + 1) * d], mut q)
+        members[nearest(roots, q, 0, groups)].push(id)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(CENTER_MAGIC)
+    out.push_u32_le(d.to_u32())
+    out.push_u32_le(groups.to_u32())
+    out.push_u32_le(leaves.to_u32())
+    out.push_bytes(roots)
+    for i in 0..groups {
+        if members[i].is_empty() { members[i].push(i) }
+        let rows = fit(sample, members[i], d, leaves, rounds)
+        out.push_bytes(rows)
+    }
+    if d == 256 || d == 384 || d == 512 {
+        let lengths = radii(Centers.open(out)?, sample)
+        for length in lengths { out.push_u32_le(length.to_bits()) }
+    }
+    out
+}
+
+fn Centers.radius(c: Centers, i: u64) -> f32 {
+    let at = (c.count() + c.groups) * (c.dimensions + 4)
+    if at == c.rows.len() { 0.0f32 } else { std.f32.from_bits(std.bytes.load_u32_le(c.rows, at + i * 4)) }
+}
+
+fn Centers.mean(c: Centers, i: u64) -> Vec<f32> {
+    let at = (c.groups + i) * (c.dimensions + 4)
+    let factor = std.f32.from_bits(std.bytes.load_u32_le(c.rows, at)) * c.radius(i)
+    let out: Vec<f32> = []
+    for j in 0..c.dimensions { out.push(c.rows[at + 4 + j].to_i8().to_f32() * factor) }
+    out
+}
+
+fn Centers.corrected(c: Centers) -> bool {
+    c.rows.len() > (c.count() + c.groups) * (c.dimensions + 4)
+}
+
+// Project the sample mean onto the trained direction. Spherical routing
+// needs only the direction, but residuals also need the centroid's length.
+priv fn radii(c: Centers, sample: [f32]) -> Vec<f32> {
+    let sums = Vec.filled<f32>(c.count(), 0.0f32)
+    let sizes = Vec.filled<u64>(c.count(), 0)
+    let q = std.bytes.Bytes.new()
+    for i in 0..sample.len() / c.dimensions {
+        let at = i * c.dimensions
+        q.clear()
+        let norm = quantize(sample[at..at + c.dimensions], mut q)
+        if norm == 0.0f32 { continue }
+        let list = c.route(q)
+        sums[list] += center_score(c.rows, list + c.groups, q) / norm.sqrt()
+        sizes[list] += 1
+    }
+    for i in 0..sums.len() {
+        if sizes[i] > 0 { sums[i] /= sizes[i].to_f32() }
+    }
+    sums
+}
