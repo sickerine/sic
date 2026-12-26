@@ -22,7 +22,7 @@ def main():
         r = random.Random(seed * 1000 + n)
         settings = {"filterableAttributes": documents.RULES[n % len(documents.RULES)]}
         with tempfile.TemporaryDirectory() as dir, Reference(binary) as m:
-            b = both.Both(tool, m, dir, settings, both.batches(r, count), rebuilt=True)
+            b = both.Both(tool, m, dir, settings, both.batches(r, count), at_once=True)
             for _ in range(8):
                 orders = {r.choice(documents.FIELDS): r.choice(["alpha", "count", "sampledCount"]) for _ in range(4)}
                 if r.random() < .7:
@@ -60,7 +60,7 @@ def filters(r, m, n):
 
 
 def like(ours, theirs, orders):
-    if len(ours) != 2 or len(theirs) != 2:
+    if dict(ours).keys() != dict(theirs).keys():
         return False
     a, b = dict(ours), dict(theirs)
     if a["facetStats"] != b["facetStats"] or [k for k, _ in a["facetDistribution"]] != [k for k, _ in b["facetDistribution"]]:
@@ -76,7 +76,7 @@ def like(ours, theirs, orders):
 
 
 def show(n, q, settings, ours, theirs):
-    print("round", n, json.dumps(q)[:600], settings["faceting"])
+    print("round", n, ascii(q)[:300], settings["faceting"])
     a, b = dict(ours), dict(theirs)
     if "facetStats" not in a or "facetStats" not in b:
         print("  ours  ", json.dumps(ours)[:500], "\n  theirs", json.dumps(theirs)[:500])
