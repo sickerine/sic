@@ -80,3 +80,19 @@ For facet counts use `sic.rank.matching(reader, settings, q) { w, docs => ... }`
 the matching global document numbers in order, before pagination and the maxTotalHits cap.
 The matching set reflects threshold and distinct exclusions made by ranking. With those
 options the scorer reads the candidates again after ranking to recover this set.
+
+For highlighting and cropping, `terms(source, settings, q)` returns positive query
+terms and overlapping two- and three-word joins. Positions include the last word.
+A missing word inside a phrase marks a stop word. The formatter tries phrases
+first and then gives complete words priority over prefixes. Dropping terms while
+ranking does not remove them from the formatter's input.
+
+When words and typos come first, the index reader can keep one posting cursor
+per spelling class. In each 65,536-document window, a union per term and an
+intersection per path give the word buckets. On paths with no competing joins
+five bit planes add the edit counts for 64 documents at a time. Competing paths
+stay together because the next rule needs all their winners. Only buckets
+through the end of the page need positions, except for verifying splits. If a
+tie exceeds the bounded pool the regular bucket evaluator can read it again.
+For several windows `parallel` also distributes the dictionary walks for terms
+and their joins. The serial `search` uses the same bucket selection.

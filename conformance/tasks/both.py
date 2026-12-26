@@ -2,12 +2,14 @@
 """Gives Meilisearch and sic the same random tasks and compares everything that comes of them.
 
     both.py MEILISEARCH SIC [--rounds N] [--seed N] [--kill] [--dumps] [--keep FOLDER]
+    both.py MEILISEARCH SIC --from DUMP...
 
 Every round has a slow task first, so that both have the rest of the round in their queue before they
 look at it and have to group it alike. Then the tasks, batches, indexes, settings and documents of
 both are compared, and the answers to random questions about tasks. With --kill, sic is killed and
-started again at random moments. With --dumps, each round ends with a dump of each that a new server
-of the other kind starts from.
+started again at random moments. It then groups what's left anew, as Meilisearch does, so that batches
+aren't compared, and there are no requests that depend on what was done when they came. With --dumps, each round ends with a dump of each that a new server
+of the other kind starts from. With --from, only servers started from those dumps are compared.
 """
 
 import argparse
@@ -23,7 +25,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -74,8 +75,11 @@ class Server:
             raise
         return r.status, json.loads(text) if text else None
 
+    def busy(self):
+        return self.ask("GET", "/tasks?statuses=enqueued,processing&limit=1")[1]["total"]
+
     def settle(self):
-        while self.ask("GET", "/tasks?statuses=enqueued,processing&limit=1")[1]["total"]:
+        while self.busy():
             time.sleep(0.005)
 
     def stop(self, how=signal.SIGTERM):
@@ -145,12 +149,12 @@ def query(r, uids):
     return "&".join(f"{name}={some[name]()}" for name in r.sample(sorted(some), r.choice([1, 1, 2])))
 
 
-def request(r, uids, edits, side):
+def request(r, uids, edits, side, stable=False):
     """A random request that makes a task. Whether Meilisearch skips a document that an earlier task of
     the same batch creates depends on how the two were sent, so those of a round are either even or odd."""
     index = r.choice("aaabbcd")
     kind = r.choices(["add", "delete", "deletes", "filter", "clear", "settings", "reset", "create", "update", "drop", "swap", "cancel", "forget", "edit", "compact"],
-                     [40, 6, 6, 5, 3, 10, 2, 5, 4, 4, 4, 3, 2, 5 if edits else 0, 1])[0]
+                     [40, 6, 6, 5, 3, 10, 2, 5, 4, 4, 4, 0 if stable else 3, 0 if stable else 2, 5 if edits else 0, 1])[0]
     if kind == "add":
         more = r.choice([""] * 6 + ["?primaryKey=id", "?primaryKey=id", "?primaryKey=n", "?skipCreation=true", "?customMetadata=note"])
         bad = r.choice([0, 0, 0, 0.2])
@@ -188,23 +192,25 @@ def request(r, uids, edits, side):
 
 
 MOMENT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z")
+DUMP = re.compile(r"\d{8}-\d{9}")
 
 
-def plain(x):
-    """What has to be the same: all but moments, durations and what's about LMDB."""
+def plain(x, since=""):
+    """What has to be the same: all but durations, moments later than `since` and what's about LMDB."""
     if isinstance(x, dict):
         out = {}
         for k, v in x.items():
             if k in ("progressTrace", "writeChannelCongestion", "internalDatabaseSizes"):
                 continue
-            if k in ("duration", "preCompactionSize", "postCompactionSize"):
+            if k in ("preCompactionSize", "postCompactionSize") or k == "duration" and (x.get("startedAt") or "") >= since:
                 v = v and "some"
-            out[k] = plain(v)
+            out[k] = plain(v, since)
         return out
     if isinstance(x, list):
-        return [plain(v) for v in x]
+        return [plain(v, since) for v in x]
     if isinstance(x, str):
-        return MOMENT.sub("moment", x)
+        x = DUMP.sub(lambda m: "dump" if m[0] >= re.sub("[:-]", "", since).replace("T", "-") else m[0], x)
+        return MOMENT.sub(lambda m: "moment" if m[0] >= since else m[0], x)
     return x
 
 
@@ -233,11 +239,15 @@ class Both:
     def __init__(self, options, folder):
         self.options, self.folder = options, Path(folder)
         self.compared = self.failed = 0
-        self.real = Server(options.meilisearch, self.folder / "real")
-        self.ours = Server(options.sic, self.folder / "ours")
-        for s in (self.real, self.ours):
+        self.since = ""
+        self.servers = []
+
+    def start(self):
+        self.real = Server(self.options.meilisearch, self.folder / "real")
+        self.ours = Server(self.options.sic, self.folder / "ours")
+        self.servers = [self.real, self.ours]
+        for s in self.servers:
             s.ask("PATCH", "/experimental-features", {"editDocumentsByFunction": True})
-        self.history = []
 
     def compare(self, real, ours, method, path, body=None):
         a, b = real.ask(method, path, body), ours.ask(method, path, body)
@@ -246,7 +256,7 @@ class Both:
 
     def same(self, title, a, b):
         self.compared += 1
-        found = list(differences(plain(a), plain(b)))
+        found = list(differences(plain(a, self.since), plain(b, self.since)))
         if found:
             self.failed += 1
             print(title)
@@ -256,10 +266,14 @@ class Both:
 
     def outcomes(self, real, ours, r, imported=False):
         """Compares what's there now."""
-        good = self.compare(real, ours, "GET", "/tasks?limit=1000")
+        if self.options.kill:
+            a, b = ([{**x, "batchUid": None} for x in s.ask("GET", "/tasks?limit=1000")[1]["results"]] for s in (real, ours))
+            good = self.same("/tasks", a, b)
+        else:
+            good = self.compare(real, ours, "GET", "/tasks?limit=1000")
         # Of the batches in a dump Meilisearch leaves out those of which no count happens to be a task's uid.
         a, b = ({x["uid"]: x for x in s.ask("GET", "/batches?limit=1000")[1]["results"]} for s in (real, ours))
-        good &= self.same("/batches", list(a.values()), [x for x in b.values() if x["uid"] in a or not imported])
+        good &= self.options.kill or self.same("/batches", list(a.values()), [x for x in b.values() if x["uid"] in a or not imported])
         good &= self.compare(real, ours, "GET", "/indexes?limit=100")
         a, b = (s.ask("GET", "/stats")[1]["indexes"] for s in (real, ours))
         self.compared += 1
@@ -277,8 +291,8 @@ class Both:
                 good = False
                 self.failed += 1
                 print(f"documents of {name}\n      real {sorted(set(map(key, p)) - set(map(key, q)))[:5]}\n      ours {sorted(set(map(key, q)) - set(map(key, p)))[:5]}")
-        uids = real.ask("GET", "/tasks?limit=1")[1]["from"]
-        for _ in range(20):
+        uids = real.ask("GET", "/tasks?limit=1")[1]["from"] or 0
+        for _ in range(0 if self.options.kill else 20):
             more = r.choice(["", "&limit=3", f"&from={r.randrange(uids + 1)}&limit=5", "&reverse=true&limit=4", f"&reverse=true&from={r.randrange(uids + 1)}"])
             good &= self.compare(real, ours, "GET", f"/{'tasks' if imported else r.choice(['tasks', 'batches'])}?{query(r, uids)}{more}")
         return good
@@ -289,18 +303,22 @@ class Both:
             s.ask("POST", "/indexes/blocker/documents", "\n".join(lines).encode(), "application/x-ndjson")
         uids = self.real.ask("GET", "/tasks?limit=1")[1]["results"][0]["uid"]
         side = r.randrange(2)
-        plan = [request(r, uids + 30, not self.options.no_edits, side) for _ in range(r.choice([3, 10, 30]))]
+        plan = [request(r, uids + 30, not self.options.no_edits, side, self.options.kill) for _ in range(r.choice([3, 10, 30]))]
         answers = []
         for s in (self.real, self.ours):
-            if s is self.ours and self.options.kill:
-                killer = threading.Thread(target=self.kill, args=(r.random() * 0.5,))
-            answers.append([s.ask(*p) for p in plan])
+            killed = s is self.ours and self.options.kill
+            answers.append([])
+            for p in plan:
+                if killed and r.random() < 0.1:
+                    self.kill()
+                answers[-1].append(s.ask(*p))
             blocker = s.ask("GET", "/tasks?indexUids=blocker&limit=1")[1]["results"][0]
             if blocker["status"] not in ("enqueued", "processing"):
                 print(f"the slow task took only {blocker['duration']} with {s.program.name}: raise --block or --slow")
-            if s is self.ours and self.options.kill:
-                killer.start()
-                killer.join()
+            for i in range(8):
+                if killed and s.busy():
+                    time.sleep(r.random() * r.choice([0.01, 0.1, i]))
+                    self.kill()
         self.compared += len(plan)
         for p, a, b in zip(plan, *answers):
             found = list(differences(plain(a[1]), plain(b[1]))) if a[0] == b[0] else [("", a, b)]
@@ -316,11 +334,9 @@ class Both:
                 print(f"  {a and a.get('taskUid')} {method} {path} {json.dumps(body)[:200] if body is not None else ''}")
         return good
 
-    def kill(self, wait):
-        for _ in range(3):
-            time.sleep(wait / 3)
-            self.ours.stop(signal.SIGKILL)
-            self.ours.start()
+    def kill(self):
+        self.ours.stop(signal.SIGKILL)
+        self.ours.start()
 
     def dumps(self, r):
         """Starts a server of each kind from the dump of each. Tasks that aren't done go along."""
@@ -334,20 +350,30 @@ class Both:
                 self.failed += 1
                 print(f"no dump of {name}: {source.ask('GET', f'/tasks/{task}')}")
                 continue
-            path = source.folder / "dumps" / f"{uid}.dump"
-            pair = [Server(program, self.folder / f"{kind}-from-{name}", "--import-dump", str(path))
-                    for kind, program in (("real", self.options.meilisearch), ("ours", self.options.sic))]
-            print(f"from the dump of {name}")
-            for s in pair:
-                s.settle()
-            self.outcomes(*pair, r, imported=True)
-            for what in ("/keys?limit=100", "/experimental-features", "/webhooks", "/dynamic-search-rules"):
-                self.compare(*pair, "GET", what)
-            for s in pair:
-                s.stop()
+            self.started_from(source.folder / "dumps" / f"{uid}.dump", name, r)
+
+    def started_from(self, path, name, r):
+        """Compares a server of each kind that starts from a dump."""
+        print(f"from the dump {name}")
+        self.since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        self.servers += [Server(program, self.folder / f"{kind}-from-{name}", "--import-dump", str(path))
+                         for kind, program in (("real", self.options.meilisearch), ("ours", self.options.sic))]
+        pair = self.servers[-2:]
+        for s in pair:
+            s.settle()
+        self.outcomes(*pair, r, imported=True)
+        # Keys from before they had names and uids get new uids.
+        keys = [[{k: v for k, v in x.items() if x["name"] or k not in ("uid", "key")} for x in s.ask("GET", "/keys?limit=100")[1]["results"]] for s in pair]
+        self.same("/keys", *keys)
+        for what in ("/experimental-features", "/webhooks", "/dynamic-search-rules"):
+            self.compare(*pair, "GET", what)
+        for s in pair:
+            s.stop()
+        del self.servers[-2:]
+        self.since = ""
 
     def stop(self):
-        for s in (self.real, self.ours):
+        for s in self.servers:
             with contextlib.suppress(OSError):
                 s.stop()
 
@@ -362,6 +388,7 @@ def main():
     parser.add_argument("--slow", type=int, default=200, help="words in each, of which sic gets twelve times as many")
     parser.add_argument("--kill", action="store_true")
     parser.add_argument("--dumps", action="store_true")
+    parser.add_argument("--from", dest="files", nargs="+", type=lambda p: Path(p).expanduser().resolve(), default=[])
     parser.add_argument("--no-edits", action="store_true")
     parser.add_argument("--keep", help="a folder for the servers' files")
     options = parser.parse_args()
@@ -369,14 +396,18 @@ def main():
     both = Both(options, folder)
     bad = 0
     try:
-        for i in range(options.rounds):
+        for path in options.files:
+            both.started_from(path, path.name, random.Random(options.seed))
+        if not options.files:
+            both.start()
+        for i in range(0 if options.files else options.rounds):
             r = random.Random(options.seed * 1000 + i)
             if not both.round(r):
                 bad += 1
                 print(f"round {i} of seed {options.seed} differs\n")
                 if bad == 3:
                     break
-        if options.dumps:
+        if options.dumps and not options.files:
             both.dumps(random.Random(options.seed))
     finally:
         both.stop()
