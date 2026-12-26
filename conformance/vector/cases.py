@@ -52,6 +52,9 @@ for dist in (None, dict(mean=.998, sigma=.01)):
     if dist:
         c.update(distribution=dist)
     cases.append(dict(settings=c, vectors=[[1,3],[1,2],[2,3]], query=[1,1]))
+for ratio in (.2, .5, .8):
+    cases.append(dict(settings=dict(manual, dimensions=2), vectors=[[-1,0],[-1,-1],[1,1],[1,0]],
+                      query=[1,1], ratio=ratio))
 cases.append(dict(settings=manual, vectors=[[1,2]], query=[1,1,1]))
 cases.append(dict(settings=manual, vectors=[{'embeddings': [1,2,3]}], query=[1,1,1]))
 
@@ -69,34 +72,47 @@ def reference(case, name):
     if 'vectors' not in case:
         return call(route+'/settings')['embedders']['m']
     docs = [{'id': i, '_vectors': {'m': v}} for i,v in enumerate(case['vectors'])]
+    if 'ratio' in case:
+        names = ['Captain Planet', 'Captain Marvel', 'Some Captain at least', 'Irrelevant Capitaine']
+        for doc, title in zip(docs, names):
+            doc['title'] = title
     result = task(route+'/documents', docs)
     if result.get('status') != 'succeeded':
         return error(result, name)
     query = case['query']
     options = dict(retrieveVectors=True, showRankingScore=True)
+    if 'ratio' in case:
+        options['q'] = 'Captain Marvel'
+        keyword = call(route+'/search', options)
+        case['words'] = [dict(id=h['id'], score=h['_rankingScore']) for h in keyword['hits']]
     if isinstance(query, int):
         result = call(route+'/similar', dict(options, id=query, embedder='m'))
     else:
-        result = call(route+'/search', dict(options, vector=query, hybrid=dict(embedder='m', semanticRatio=1)))
-    return [dict(id=h['id'], score=h['_rankingScore'], vectors=h['_vectors']['m']) for h in result['hits']]
+        result = call(route+'/search', dict(options, vector=query, hybrid=dict(embedder='m', semanticRatio=case.get("ratio", 1))))
+    hits = [dict(id=h['id'], score=h['_rankingScore'], vectors=h['_vectors']['m']) for h in result['hits']]
+    if 'ratio' in case:
+        return dict(hits=hits, count=result['semanticHitCount'])
+    return hits
 
 
 def same(a,b):
+    if isinstance(a, dict) and 'hits' in a:
+        return a['count'] == b['count'] and same(a['hits'], b['hits'])
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(x['id'] == y['id'] and x['vectors'] == y['vectors']
             and abs(x['score']-y['score']) < 1e-7 for x,y in zip(a,b))
     return a == b
 
 
+with server(binary, work) as (call, task, db):
+    expected = [reference(case, 'case%d' % i) for i,case in enumerate(cases)]
 lines = subprocess.check_output([sic, 'compare'], input=json.dumps(cases), text=True).splitlines()
 assert len(lines) == len(cases)
 failed = 0
-with server(binary, work) as (call, task, db):
-    for i, case in enumerate(cases):
-        actual = json.loads(lines[i])
-        expected = reference(case, 'case%d' % i)
-        if not same(actual, expected):
-            print(i, 'expected', expected, 'got', actual)
-            failed += 1
+for i, line in enumerate(lines):
+    actual = json.loads(line)
+    if not same(actual, expected[i]):
+        print(i, 'expected', expected[i], 'got', actual)
+        failed += 1
 print(len(cases)-failed, 'passed of', len(cases))
 sys.exit(bool(failed))
