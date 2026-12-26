@@ -49,3 +49,13 @@ done
 
 Use `--count` to vary the number of questions in each category, or
 `--kinds probe` for the same short prefixes and movie searches on both indexes.
+
+For HTTP measurements on Linux, load the server with `bench/bench.py --keep` first.
+Use a separate folder for each on-disk format. The latency run pins the server
+to one core. The throughput run uses its normal CPU set and 16 clients, each
+walking the same questions in a different order. Both runs check that the hits
+stay the same. The throughput run also checks totals against the single client.
+
+```sh
+python3 -B conformance/rank/clients.py hackernews "$data" "$tmp/loaded" "$tmp/server"
+```

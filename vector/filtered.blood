@@ -1,0 +1,136 @@
+namespace sic.vector
+
+/// A segment's sorted (global document, physical row) pairs. Reuse across filters.
+pub struct Positions { priv rows: Vec<u64> }
+
+/// Builds a resident lookup once, when loading a generation for filtered search.
+pub fn Lists.positions(p: Lists) -> Positions fails { Error } {
+    let start = p.offset(0)
+    let n = (p.data.len() - start) / p.shape.width
+    if n > 4294967296 { fail invalid("Too many documents in a vector segment") }
+    let rows: Vec<u64> = []
+    for i in 0..n {
+        let doc = std.bytes.load_u32_le(p.data, start + i * p.shape.width)
+        rows.push((doc.to_u64() << 32) | i)
+    }
+    rows.sort()
+    Positions { rows }
+}
+
+/// A live filter in physical row order, with a slice per list.
+pub struct Selection {
+    priv rows: Vec<u32>
+    priv starts: Vec<u64>
+}
+
+priv fn Positions.lower(index: Positions, first: u64, doc: u32) -> u64 {
+    let lo = first
+    let hi = index.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if (index.rows[mid] >> 32) < doc.to_u64() { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Intersects sorted live document numbers with the segment. Reuse for queries
+/// sharing the same live filter. Missing documents and repeats have no effect.
+pub fn Lists.select(p: Lists, index: Positions, docs: [u32]) -> Selection fails { Error } {
+    let origin = p.offset(0)
+    if index.rows.len() != (p.data.len() - origin) / p.shape.width { fail invalid("Mismatched vector positions") }
+    let rows: Vec<u32> = []
+    let pos: u64 = 0
+    for i in 0..docs.len() {
+        let doc = docs[i]
+        if i > 0 && docs[i - 1] > doc { fail invalid("Expected sorted document numbers") }
+        if pos == index.rows.len() { break }
+        if index.rows[pos] >> 32 < doc.to_u64() { pos = index.lower(pos, doc) }
+        if pos < index.rows.len() && index.rows[pos] >> 32 == doc.to_u64() {
+            rows.push(index.rows[pos].to_u32())
+            pos += 1
+        }
+    }
+    rows.sort()
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    for i in 0..p.count + 1 {
+        let end = (p.offset(i) - origin) / p.shape.width
+        while at < rows.len() && rows[at].to_u64() < end { at += 1 }
+        starts.push(at)
+    }
+    Selection { rows, starts }
+}
+
+priv fn Lists.append_selected(p: Lists, rows: [u32], mut out: Vec<Span>) {
+    let origin = p.offset(0)
+    for row in rows {
+        let start = origin + row.to_u64() * p.shape.width
+        append_span(mut out, start, start + p.shape.width)
+    }
+}
+
+/// Scores all selected rows for small sets, otherwise probes populated lists
+/// in query order until at least target selected rows are covered.
+pub fn Lists.filtered(p: Lists, route: Route, selection: Selection, target: u64) -> Vec<Span> fails { Error } {
+    if selection.starts.len() != p.count + 1 || route.order.len() != p.count || route.values.len() != p.shape.d {
+        fail invalid("Mismatched filtered route")
+    }
+    let out: Vec<Span> = []
+    let rows: [u32] = selection.rows
+    if rows.len() <= target {
+        p.append_selected(rows, mut out)
+        return out
+    }
+    let chosen: Vec<u64> = []
+    let seen: u64 = 0
+    for probe in route.order {
+        if seen >= target { break }
+        let i = probe.list
+        let count = selection.starts[i + 1] - selection.starts[i]
+        if count > 0 { chosen.push(i); seen += count }
+    }
+    chosen.sort()
+    for i in chosen {
+        p.append_selected(rows[selection.starts[i]..selection.starts[i + 1]], mut out)
+    }
+    out
+}
+
+test "small filters find every allowed row in distant lists and skip empty lists" (seed: u64) {
+    let table = train([1.0f32,0.0f32,-1.0f32,0.0f32], 2, 1, 2, 1)?
+    let c = Centers.open(table)?
+    let b = c.buckets(2)?
+    let allowed: Vec<u32> = []
+    for i in 0..80 {
+        let doc = (i * 1000000).to_u32()
+        if i % 2 == 0 { b.add(c, doc, [1.0f32,0.0f32])? }
+        else {
+            b.add(c, doc, [-1.0f32,0.0f32])?
+            if std.hash.mix64(seed ^ i) % 3 == 0 || i == 1 { allowed.push(doc); allowed.push(doc) }
+        }
+    }
+    allowed.push(4294967295)
+    let out = std.bytes.Bytes.new()
+    b.finish(mut out)
+    let p = Lists.open(c, out)?
+    let positions = p.positions()?
+    let selection = p.select(positions, allowed)?
+    let q: Vec<f32> = [1.0,0.0]
+    let route = c.plan(q)?
+    for target in [1u64, 80] {
+        let s = Search.new(q, 100)
+        p.scan(route, p.filtered(route, selection, target)?, mut s) { _ => true }?
+        let hits = s.results(.None)
+        assert hits.len() == allowed.len() / 2
+        for j in 0..hits.len() { assert hits[j].doc == allowed[2*j] }
+    }
+    assert p.filtered(route, p.select(positions, [])?, 10)?.is_empty()
+    let both = p.select(positions, [0, 1000000, 2000000])?
+    for target in [0u64, 1, 2, 3, 100] {
+        let s = Search.new(q, 100)
+        p.scan(route, p.filtered(route, both, target)?, mut s) { _ => true }?
+        let hits = s.results(.None)
+        assert hits.len() == (if target == 0 { 0u64 } else if target <= 2 { 2u64 } else { 3u64 })
+        if target > 0 { assert hits[0].doc == 0 && hits[1].doc == 2000000 }
+    }
+}
