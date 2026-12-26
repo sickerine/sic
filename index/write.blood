@@ -45,17 +45,22 @@ priv fn Generation.retire(mut st: Generation, p: Place, fields: Fields) -> str f
     before
 }
 
-// The first occurrence of a key in a file counts, including a key skipped by create=false.
-priv fn Writer.put(mut w: Writer, mut st: Generation, doc: std.json.DocNode, json: [u8], partial: bool,
-    create: bool, first_piece: u64, mut skipped: Map<str, bool>) -> bool fails { Error } {
-    let primary = match st.info.primary {
-        .Some(name) => name.clone(),
-        .None => infer_key(doc)?,
+// Guessing a primary key also registers the first object's fields in their
+// original order. This belongs to the batch, even if this payload later fails.
+priv fn Writer.infer(mut w: Writer, mut st: Generation, doc: std.json.DocNode) fails { Error } {
+    if st.info.primary is .None {
+        let _ = w.fields.discover(mut st.info, doc)?
+        st.info.primary = .Some(infer_key(doc)?)
     }
+}
+
+// The first occurrence of a key in a file counts, including a key skipped by create=false.
+priv fn Writer.put(mut w: Writer, mut st: Generation, doc: std.json.DocNode, partial: bool,
+    create: bool, first_piece: u64, mut skipped: Map<str, bool>) -> bool fails { Error } {
+    let primary = st.info.primary ?? fail damaged("primary key")
     let key = document_key(doc, primary)?
     if doc.get("_geo") is .Some(geo) && !geo.is_null() && st.info.settings.column("_geo") { let _ = coordinates(key, geo)? }
-    w.fields.discover(mut st.info, doc)?
-    if st.info.primary is .None { st.info.primary = .Some(move primary) }
+    let ordered = w.fields.discover(mut st.info, doc)?
 
     let existing = w.pending.keys.get_cloned(key)
     let disk = if existing is .Some(_) { Option<Place>.None } else { st.lookup(key) }
@@ -78,7 +83,7 @@ priv fn Writer.put(mut w: Writer, mut st: Generation, doc: std.json.DocNode, jso
         return true
     }
     if first && (existing is .Some(_) || disk is .Some(_)) { w.change.updated += 1 }
-    let text = if partial && !before.is_empty() { patch(before, doc)? } else { std.text.from_utf8_lossy(json) }
+    let text = w.fields.object(st.info, doc, ordered, if partial { before } else { "" })?
     w.pending.size += text.len() + 160 + 2 * key.len()
     if existing is .Some(i) {
         w.pending.rows[i].json = move text
@@ -146,6 +151,16 @@ priv fn Writer.flush(mut w: Writer, mut st: Generation, store: Store) needs { st
     st.info.pieces.push(move piece)
 }
 
+priv fn next_line(src: [u8], mut at: u64) -> Option<[u8]> from { src } {
+    while at < src.len() {
+        let end = src.find_byte(at, src.len(), '\n')
+        let line = src[at..end]
+        at = end + 1
+        if line.len() != 0 && !(line.len() == 1 && line[0] == '\r') { return .Some(line) }
+    }
+    .None
+}
+
 priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, src: [u8], partial: bool, create: bool)
     -> u64 needs { std.sys.Fs } fails { Error } {
     let first_piece = st.info.pieces.len()
@@ -153,14 +168,12 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, src: [u8],
     let doc = std.json.Doc.new()
     let count: u64 = 0
     let at: u64 = 0
-    while at < src.len() {
-        let end = src.find_byte(at, src.len(), '\n')
-        let line: [u8] = src[at..end]
-        at = end + 1
-        if line.len() == 0 || (line.len() == 1 && line[0] == '\r') { continue }
-        if count % 256 == 0 { w.check(store)? }
-        parse_object(mut doc, line)?
-        if w.put(mut st, doc.root(), line, partial, create, first_piece, mut skipped)? { count += 1 }
+    let lines: u64 = 0
+    while next_line(src, mut at) is .Some(line) {
+        if lines % 256 == 0 { w.check(store)? }
+        lines += 1
+        input_object(mut doc, line)?
+        if w.put(mut st, doc.root(), partial, create, first_piece, mut skipped)? { count += 1 }
         if w.pending.size >= w.budget { w.flush(mut st, store)? }
     }
     count
@@ -173,10 +186,16 @@ priv fn fatal(e: Error) -> bool { e.code == "io_error" || e.code == "internal" |
 priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, partial: bool, create: bool)
     -> Outcome needs { std.sys.Fs } fails { Error } {
     w.flush(mut st, store)?
-    let saved = st.info.clone()
-    let (added, updated) = (w.change.added, w.change.updated)
     let map = map_file(path)?
     defer unmap(move map)
+    let at: u64 = 0
+    if st.info.primary is .None && next_line(map.view_of(), mut at) is .Some(first) {
+        let doc = std.json.Doc.new()
+        if (try input_object(mut doc, first)) is .Err(e) { return rejected(e) }
+        if (try w.infer(mut st, doc.root())) is .Err(e) { return rejected(e) }
+    }
+    let saved = st.info.clone()
+    let (added, updated) = (w.change.added, w.change.updated)
     match try w.lines(mut st, store, map.view_of(), partial, create) {
         .Ok(n) => counted(n),
         .Err(e) => {
@@ -196,10 +215,11 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
 priv fn Writer.single(mut w: Writer, mut st: Generation, json: str, partial: bool) -> Outcome fails { Error } {
     let doc = std.json.Doc.new()
     let skipped: Map<str, bool> = Map.new()
+    if (try input_object(mut doc, json)) is .Err(e) { return rejected(e) }
+    if (try w.infer(mut st, doc.root())) is .Err(e) { return rejected(e) }
     let names = st.info.names.len()
     let result = try {
-        parse_object(mut doc, json)?
-        let _ = w.put(mut st, doc.root(), json, partial, true, st.info.pieces.len(), mut skipped)?
+        let _ = w.put(mut st, doc.root(), partial, true, st.info.pieces.len(), mut skipped)?
         counted(1)
     } catch { e => {
         if fatal(e) { fail e }
@@ -224,6 +244,8 @@ priv fn Generation.evict(mut st: Generation) {
 }
 
 priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch) needs { std.sys.Fs } fails { Error } {
+    let primary_before = st.info.primary.clone()
+    let fields_before = st.info.names.len()
     let conflict: Option<Error> = .None
     if b.primary is .Some(primary) {
         if st.info.primary is .Some(old) && old != primary && (st.info.docs > 0 || b.operations.len() > 0) {
@@ -231,12 +253,14 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch) 
             conflict = .Some(key_exists(old))
         } else {
             st.info.primary = .Some(primary.clone())
+            if !primary.contains(".") { let _ = w.fields.id(mut st.info, primary)? }
         }
     }
     if b.settings is .Some(settings) && settings != st.info.settings {
         st.info.settings = settings.clone()
         if st.info.docs != 0 { w.rebuild(mut st, store)? }
     }
+    let accepted = b.operations.is_empty()
     for op in b.operations {
         let outcome = match (op, conflict) {
             (.Delete { key }, _) => counted(w.delete(mut st, key)?),
@@ -245,10 +269,16 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch) 
             (.Put { json, partial }, _) => w.single(mut st, json, partial)?,
             (.File { path, partial, create }, _) => w.file(mut st, store, path, partial, create)?,
         }
+        if outcome.error is .None { accepted = true }
         w.change.outcomes.push(move outcome)
         if w.pending.size >= w.budget { w.flush(mut st, store)? }
     }
     w.flush(mut st, store)?
+    if !accepted {
+        st.info.primary = primary_before
+        st.info.names.truncate(fields_before)
+        st.info.counts.truncate(fields_before)
+    }
     st.evict()
     w.check(store)?
     st.info.generation += 1
