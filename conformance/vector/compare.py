@@ -99,6 +99,7 @@ if __name__ == '__main__':
     parser.add_argument('work', type=Path)
     parser.add_argument('n', type=int)
     parser.add_argument('dimensions', type=int)
+    parser.add_argument('--queries', type=int, default=20)
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--methods', nargs='+', default=['sic', 'meili', 'ivf'])
     parser.add_argument('--binary', action='store_true')
@@ -111,7 +112,7 @@ if __name__ == '__main__':
         for i in range(0, n, 4096):
             x[i:i+4096] = rng.integers(1, 256, (min(4096, n-i), d), dtype=np.uint8)
         x.flush()
-        raw = rng.integers(1, 256, (20, d), dtype=np.uint8)
+        raw = rng.integers(1, 256, (args.queries, d), dtype=np.uint8)
         raw.tofile(folder/'queries')
         queries = raw.astype(np.float32) - 128
         truth = exact(x, queries)

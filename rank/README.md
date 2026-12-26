@@ -22,3 +22,15 @@ A document with title “sunflower” and body “sun flower” scores 2/3 alone
 only “sunflower” in its title. The joined spelling now wins for that document and both can use
 it for attributeRank. The first document now scores 289/324. This happens in Meilisearch 1.60.1
 even though its dictionary and the first document have not changed.
+
+`Source.union(words, window)` supplies the live document numbers of the union, in
+ascending order. Use `snapshot.union(words).window(snapshot, window).docs` with a cursor
+reused for consecutive windows. Frequency and split decisions are made before ranking.
+The scorer chooses a necessary spelling list for each path and reads their union. Small
+ties stay in memory. For larger ties it keeps one successful path per distinct condition
+sequence and reads the postings again, using the earlier costs to recognize the tie.
+
+Call `hit.details_json(settings) { rule => ... }` to obtain the score detail object. The
+callback returns the JSON fields after `order` for a sort rule, e.g. `"value":42`. A geo
+rule also needs `distance`. A rule's key is the supplied expression, so pass the canonical
+spelling when validating the sort.
