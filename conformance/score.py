@@ -39,8 +39,19 @@ def cause(failure):
         path = re.sub(r"^/(tasks|batches|keys|webhooks|dynamic-search-rules)/[^/]+", r"/\1/*", path)
         status = failure.get("response", {}).get("status", "no answer")
         where = f"{request['method']} {path} -> {status}: "
-    message = re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27}|\d+", "*", failure["message"].split("\n")[0])
-    return where + message[:120]
+    message = failure["message"].split("\n")[0]
+    try:
+        # A refusal says more than what's different about it.
+        answer = json.loads(failure.get("response", {}).get("body", ""))
+        refusal = answer["message"] if failure["response"]["status"] >= 400 else (answer.get("error") or {}).get("message")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        refusal = None
+    if "difference" in failure:
+        message = failure["difference"]
+    if refusal:
+        message = f"{refusal.splitlines()[0]} | {message}"
+    message = re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27}|\d+", "*", message)
+    return where + message[:260]
 
 
 def report(suite, options, states, area, failures, seconds, notes=(), logs=None):
@@ -76,7 +87,7 @@ def report(suite, options, states, area, failures, seconds, notes=(), logs=None)
         groups = collections.defaultdict(list)
         for failure in failures:
             groups[cause(failure)].append(failure["test"])
-        for what, tests in sorted(groups.items(), key=lambda group: -len(group[1]))[:15]:
+        for what, tests in sorted(groups.items(), key=lambda group: -len(group[1]))[:40]:
             print(f"{len(tests):5}  {what}  [{tests[0]}]")
         print("\nfailures.jsonl has what is known of each failure.")
 

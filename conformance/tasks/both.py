@@ -94,6 +94,18 @@ class Server:
 WORDS = "red blue green old new big small cat dog fish house tree river stone fire water light dark".split()
 
 
+# Whether there are vectors, which --vectors asks for.
+VECTORS = False
+
+
+def vectors(r):
+    """What a document says about its vectors, most often two numbers for the embedder `v`."""
+    pair = lambda: [r.randrange(-3, 4), r.choice([0.5, 1, 2])]
+    v = r.choice([pair, pair, pair, pair, lambda: [pair(), pair()], lambda: None, list, lambda: {"embeddings": pair(), "regenerate": False}, lambda: {"embeddings": [pair()], "regenerate": True},
+                  lambda: {"regenerate": False}, lambda: [1], lambda: "x", lambda: {"embeddings": pair()}])()
+    return r.choice([{"v": v}, {"v": v}, {"v": v, "w": pair()}, {"w": pair()}])
+
+
 def document(r, side, bad=0.0):
     """A document whose id is even or odd."""
     d = {}
@@ -106,6 +118,8 @@ def document(r, side, bad=0.0):
     for name in r.sample(["title", "text", "n", "tags", "extra"], r.randrange(5)):
         d[name] = {"title": lambda: " ".join(r.sample(WORDS, 3)), "text": lambda: " ".join(r.choices(WORDS, k=8)), "n": lambda: r.randrange(10),
                    "tags": lambda: r.sample(WORDS, 2), "extra": lambda: {"deep": r.choice([None, 1, "x"])}}[name]()
+    if VECTORS and r.random() < 0.9:
+        d["_vectors"] = vectors(r) if r.random() < 0.3 else {"v": [r.randrange(-3, 4), 1]}
     return d
 
 
@@ -131,6 +145,10 @@ def setting(r):
         "prefixSearch": lambda: r.choice(["disabled", "indexingTime", None]),
         "localizedAttributes": lambda: r.choice([[{"attributePatterns": ["t*"], "locales": ["eng"]}], None]),
     }
+    if VECTORS and r.random() < 0.4:
+        own = {"source": "userProvided", "dimensions": 2}
+        return {"embedders": r.choice([{"v": own}, {"v": own}, {"v": own, "w": own}, {"v": {**own, "binaryQuantized": True}}, {"v": {"binaryQuantized": True}}, {"v": {"distribution": {"mean": 0.5, "sigma": 0.2}}},
+                                       {"v": None}, None, {"w": None}, {"v": {"dimensions": 3}}, {"v": {**own, "binaryQuantized": False}}, {"v": {**own, "model": "x"}}, {"v": {"source": "userProvided"}}])}
     return {name: some[name]() for name in r.sample(sorted(some), r.choice([1, 1, 2, 4]))}
 
 
@@ -278,13 +296,13 @@ class Both:
         a, b = (s.ask("GET", "/stats")[1]["indexes"] for s in (real, ours))
         self.compared += 1
         for name in sorted({*a, *b} - {"blocker"}):
-            x, y = ({k: s.get(name, {}).get(k) for k in ("numberOfDocuments", "isIndexing", "fieldDistribution")} for s in (a, b))
+            x, y = ({k: s.get(name, {}).get(k) for k in ("numberOfDocuments", "isIndexing", "fieldDistribution", "numberOfEmbeddings", "numberOfEmbeddedDocuments")} for s in (a, b))
             if x != y:
                 good = False
                 self.failed += 1
                 print(f"stats of {name}\n      real {x}\n      ours {y}")
             good &= self.compare(real, ours, "GET", f"/indexes/{name}/settings")
-            p, q = (s.ask("GET", f"/indexes/{name}/documents?limit=1000")[1].get("results", []) for s in (real, ours))
+            p, q = (s.ask("GET", f"/indexes/{name}/documents?limit=1000{'&retrieveVectors=true' if VECTORS else ''}")[1].get("results", []) for s in (real, ours))
             self.compared += 1
             key = lambda d: json.dumps(d, sort_keys=True)
             if sorted(map(key, p)) != sorted(map(key, q)):
@@ -390,8 +408,11 @@ def main():
     parser.add_argument("--dumps", action="store_true")
     parser.add_argument("--from", dest="files", nargs="+", type=lambda p: Path(p).expanduser().resolve(), default=[])
     parser.add_argument("--no-edits", action="store_true")
+    parser.add_argument("--vectors", action="store_true")
     parser.add_argument("--keep", help="a folder for the servers' files")
     options = parser.parse_args()
+    global VECTORS
+    VECTORS = options.vectors
     folder = options.keep or tempfile.mkdtemp()
     both = Both(options, folder)
     bad = 0
