@@ -55,7 +55,7 @@ def main():
                 else:
                     q["limit"] = 100000
                 asked.append(q)
-            for q, a in zip(asked, b.ask(asked)):
+            for q, a in zip(asked, b.ask([{**q, "offset": 0, "limit": q["offset"] + q["limit"]} if "distinct" in q else q for q in asked])):
                 checked += 1
                 ours = json.loads(a)
                 if q["search"]:
@@ -115,8 +115,9 @@ def written(d, path):
     return out
 
 
-def again(b, field, ours):
-    """Meilisearch goes over a page's hits once more, and leaves out those with an empty text or 0.0 that an earlier one has."""
+def again(b, field, ours, offset):
+    """Meilisearch goes over the hits up to the end of a page once more, and leaves out those with an empty text or 0.0 that
+    an earlier one has."""
     seen, keys, details = set(), [], []
     for k, d in zip(ours["keys"], ours["details"]):
         w = written(b.newest[k], field)
@@ -124,13 +125,13 @@ def again(b, field, ours):
             keys.append(k)
             details.append(d)
             seen |= w
-    ours["keys"], ours["details"] = keys, details
+    ours["keys"], ours["details"] = keys[offset:], details[offset:]
 
 
 def search_like(b, shown, q, ours, theirs):
     hits = theirs["hits"]
     if "distinct" in q:
-        again(b, q["distinct"], ours)
+        again(b, q["distinct"], ours, q["offset"])
     if shown == ["*"] and [str(h["id"]) for h in hits] != ours["keys"]:
         return False
     if len(hits) != len(ours["keys"]) or ("distinct" not in q and theirs["estimatedTotalHits"] != ours["total"]):
