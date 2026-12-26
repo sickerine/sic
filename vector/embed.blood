@@ -6,6 +6,7 @@ pub struct Endpoint {
     priv key: str
     priv timeout: u64
     priv ceiling: u64
+    priv threshold: f32
     priv headers: std.json.Value
     priv template: Template
     pub dimensions: u64
@@ -28,12 +29,15 @@ pub fn Endpoint.new(config: std.json.Value, search: bool) -> Endpoint needs { st
     let c = for_use(config, search)
     let timeout = seconds("MEILI_EXPERIMENTAL_REST_EMBEDDER_TIMEOUT_SECONDS", 30)
     let ceiling = seconds("MEILI_EXPERIMENTAL_REST_EMBEDDER_MAX_RETRY_DURATION_SECONDS", 60)
+    let threshold = if search { 2.0f32 } else {
+        (std.num.parse_f64(std.sys.Env.var("MEILI_EXPERIMENTAL_EMBEDDER_ERROR_RATE_THRESHOLD") ?? "") ?? 0.20).to_f32()
+    }
     let source = text(c, "source")
     let url = text(c, "url")
     let key = text(c, "apiKey")
     let dimensions = number(c, "dimensions")
     let headers = value(c, "headers")
-    if source == "rest" { return Endpoint { url, key, headers, timeout, ceiling, dimensions, template: rest_template(c)? } }
+    if source == "rest" { return Endpoint { url, key, headers, timeout, ceiling, threshold, dimensions, template: rest_template(c)? } }
     let model = text(c, "model")
     let request = std.json.object()
     request.push("model", string(model))
@@ -62,7 +66,7 @@ pub fn Endpoint.new(config: std.json.Value, search: bool) -> Endpoint needs { st
         }
     } else { fail embedding_error("No HTTP endpoint for `$source`") }
     let template = Template.new(request.finish(), response.finish(), false)?
-    Endpoint { url, key, headers, timeout, ceiling, dimensions, template }
+    Endpoint { url, key, headers, timeout, ceiling, threshold, dimensions, template }
 }
 
 priv fn Endpoint.request(e: Endpoint, body: std.json.Value, timeout: u64) -> http.ClientRequest fails { http.InvalidHeader } {
@@ -92,12 +96,35 @@ priv fn seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     std.num.min(seconds, 86400u64) * 1000
 }
 
-priv fn Endpoint.batch(e: Endpoint, inputs: [std.json.Value], deadline: Option<u64>) -> Vec<Vec<f32>>
+// Share one rate limit decision across the workers in an indexing call.
+priv struct Rate {
+    total: std.sync.Atomic<u64>
+    limited: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<bool>
+    threshold: f32
+}
+
+priv fn Rate.new(threshold: f32) -> Rate {
+    Rate { total: std.sync.Atomic.new<u64>(0), limited: std.sync.Atomic.new<u64>(0),
+        stop: std.sync.Atomic.new<bool>(false), threshold }
+}
+
+priv fn Rate.reject(r: Rate) -> bool {
+    let errors = r.limited.fetch_add(1, .Relaxed) + 1
+    let total = r.total.load(.Relaxed).to_f32()
+    if errors.to_f32() / total < r.threshold + 1.0f32 / total.sqrt() { return false }
+    r.stop.store(true, .Relaxed)
+    true
+}
+
+priv fn Endpoint.batch(e: Endpoint, rate: Rate, inputs: [std.json.Value], deadline: Option<u64>) -> Vec<Vec<f32>>
     needs { http.Client, std.sys.Clock } fails { Error } {
     let body = e.template.body(inputs)?
     let rng = std.rand.seeded(std.sys.Clock.now())
     let backoff: u64 = 1
     for attempt in 0..11 {
+        if rate.stop.load(.Relaxed) { fail service_error(429, []) }
+        let _ = rate.total.fetch_add(1, .Relaxed)
         let now = std.sys.Clock.now()
         let until = deadline ?? std.u64.MAX
         if now >= until { fail embedding_error("runtime error: embedding deadline exceeded") }
@@ -114,6 +141,7 @@ priv fn Endpoint.batch(e: Endpoint, inputs: [std.json.Value], deadline: Option<u
                 error = embedding_error("runtime error: could not parse server response")
             } else {
                 error = service_error(code, reply.body)
+                if code == 429 && rate.reject() { fail error }
                 if code >= 400 && code < 500 && code != 429 { fail error }
                 if code == 429 || (code >= 500 && code < 600) {
                     let header = reply.headers.get("retry-after") ?? ""
@@ -138,7 +166,8 @@ pub fn Endpoint.embed(e: Endpoint, inputs: [std.json.Value], deadline: Option<u6
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let width: u64 = if e.template.multiple { 10 } else { 1 }
     if inputs.is_empty() { return [] }
-    if inputs.len() <= width { return e.batch(inputs, deadline)? }
+    let rate = Rate.new(e.threshold)
+    if inputs.len() <= width { return e.batch(rate, inputs, deadline)? }
     let start: u64 = 0
     let rows: Vec<Vec<f32>> = []
     while start < inputs.len() {
@@ -148,7 +177,7 @@ pub fn Endpoint.embed(e: Endpoint, inputs: [std.json.Value], deadline: Option<u6
             start += width
         }
         let batches = std.tasks.par_map_dynamic(offsets, 1, { at =>
-            try e.batch(inputs[at..std.num.min(at + width, inputs.len())], deadline)
+            try e.batch(rate, inputs[at..std.num.min(at + width, inputs.len())], deadline)
         })
         for result in move batches {
             let batch = (move result)?
@@ -160,7 +189,7 @@ pub fn Endpoint.embed(e: Endpoint, inputs: [std.json.Value], deadline: Option<u6
 
 /// Probes an endpoint only when settings do not already supply a dimension.
 pub fn Endpoint.discover(mut e: Endpoint) needs { http.Client, std.sys.Clock } fails { Error } {
-    if e.dimensions == 0 { e.dimensions = e.batch([string("test")], .None)?[0].len() }
+    if e.dimensions == 0 { e.dimensions = e.batch(Rate.new(2.0f32), [string("test")], .None)?[0].len() }
 }
 
 /// Checks both remote children on the same texts before publishing composite settings.

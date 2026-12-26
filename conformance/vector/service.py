@@ -26,6 +26,12 @@ class Fake(BaseHTTPRequestHandler):
                 assert body['dimensions'] == 2
             prompts = body['input']
         calls.append((self.path, prompts))
+        if prompts in (['limited'], ['unauthorized']):
+            self.send_response(429 if prompts == ['limited'] else 401)
+            self.send_header('Content-Length', '0')
+            self.send_header('Retry-After', '0')
+            self.end_headers()
+            return
         rows = [[0 if p == 'test' else int(p.split('"')[1]), -1] for p in prompts]
         result = {'/rest': {'results': [{'vec': v} for v in rows]},
                   '/openAi': {'data': [{'embedding': v} for v in rows]},
@@ -53,7 +59,8 @@ with HTTPServer(('127.0.0.1', 0), Fake) as service:
         thread.join()
     assert [json.loads(line) for line in result.splitlines()] == [[[i, -1] for i in range(12)]] * 4
     assert calls[:3] == [('/rest', ['test'])]*3
+    assert calls[3:6] == [('/rest', ['limited'])]*2 + [('/rest', ['unauthorized'])]
     for path in ['/rest', '/openAi', '/api/embed']:
-        assert sorted(len(p) for route,p in calls[3:] if route == path) == [2,10]
+        assert sorted(len(p) for route,p in calls[6:] if route == path) == [2,10]
     assert [len(p) for route,p in calls if route == '/api/embeddings'] == [1]*12
     print('Four endpoint variants, discovery, 429 and 503 retries, headers, order and batches passed')
