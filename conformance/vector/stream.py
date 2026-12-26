@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 import numpy as np
 from scale import build, normalize, sweep, truth, vectors
@@ -34,9 +35,27 @@ def main(args):
     data = Source(src/'data.f16',n)
     normalize(vectors(src/'queries',512)[:,:d]).tofile(folder/'queries')
     truth(folder,d,data)
+    started = time.monotonic()
+    # With TMPDIR on tmpfs only the compact runs and merged index touch disk.
+    with tempfile.TemporaryDirectory() as scratch:
+        (folder/'data').symlink_to(Path(scratch).resolve()/'chunk')
+        try:
+            runs = partition(args,data)
+        finally:
+            (folder/'data').unlink()
+    subprocess.run([args.binary,'combine',folder,str(len(runs))],check=True)
+    elapsed = time.monotonic()-started
+    size = sum((folder/f).stat().st_size for f in ['centers','lists'])
+    for path in runs:
+        path.unlink()
+    print('merged',n,'dimensions',d,'seconds',elapsed,'bytes/row',size/n,flush=True)
+    sweep(args.binary,folder,args.probes,False)
+
+
+def partition(args,data):
+    folder,d,n = args.output,args.dims,args.rows
     sample = min(n,24*args.groups*args.leaves)
     ids = np.arange(sample)*n//sample
-    started = time.monotonic()
     with open(folder/'data','wb') as out:
         for i in range(0,sample,4096):
             normalize(data[ids[i:i+4096],:d].astype('f4')).tofile(out)
@@ -52,14 +71,7 @@ def main(args):
         subprocess.run([args.binary,'partition',folder,str(start),str(bits),str(i)],check=True)
         runs.append(folder/f'run-{i}')
         print('indexed',end,flush=True)
-    (folder/'data').unlink()
-    subprocess.run([args.binary,'combine',folder,str(len(runs))],check=True)
-    elapsed = time.monotonic()-started
-    size = sum((folder/f).stat().st_size for f in ['centers','lists'])
-    for path in runs:
-        path.unlink()
-    print('merged',n,'dimensions',d,'seconds',elapsed,'bytes/row',size/n,flush=True)
-    sweep(args.binary,folder,args.probes,False)
+    return runs
 
 
 if __name__=='__main__':

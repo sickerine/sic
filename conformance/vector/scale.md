@@ -340,3 +340,102 @@ median of 367 logical pages for topic and 989 for random. It recovers all
 ten results of the corresponding compressed scan. The .663 float recall
 for topic is still below the unfiltered .778. Keeping a float part is
 necessary if a selective filter must be scored against the originals.
+
+## One million titles from the shared half-precision matrix
+
+These runs use the Linux PC and the first million Lattice rows of the
+512-wide half-precision matrix. Hold out 100 float32 title queries and
+normalize after cutting both inputs to the desired width. Each width
+has its own exact cosine oracle. Use `stream.py` with `--rows 1000000
+--groups 32 --leaves 32 --chunk 250000 --probes 1 4 16 64 256 1024`.
+Each of the four runs uses the same 24,576-row sample for its width.
+One build and merge took 12.38 s at 384 dimensions and 14.86 s at 512.
+The merged files took 72.422 and 72.557 bytes per row, respectively.
+The 384-dimensional run used one core. The 512-dimensional run used
+the shared timing pool. Both search one query at a time.
+
+| Lists | 384 recall | Mapped ms | Evicted ms | Pages | 512 recall | Mapped ms | Pages |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | .566 | .218 | 3.058 | 36 | .525 | .234 | 34 |
+| 4 | .708 | .559 | 5.943 | 150 | .694 | .555 | 124 |
+| 16 | .765 | 1.323 | 9.304 | 460 | .749 | 1.467 | 410.5 |
+| 64 | .779 | 4.459 | | 1624.5 | .775 | 5.008 | 1566.5 |
+| 256 | .785 | 15.013 | | 5364 | .792 | 15.790 | 5306 |
+| 1024 | .782 | 51.094 | | 17579 | .797 | 49.419 | 17579 |
+
+The mixed code uses two bits for 128 rotated coordinates and one for
+each of the remaining 256. The 512-dimensional code uses signs throughout.
+At 384 dimensions the last increase in probes allowed approximate scores
+to displace three correct hits out of 1,000. Rerunning the first three
+budgets with `scale.py --cold` returned the same ids. The p95 latencies
+under eviction were 8.28, 33.83 and 37.09 ms on the shared Linux host.
+
+### Linux baselines
+
+Rebuild the first 10,000 original float32 Lattice title rows at 384
+dimensions and query the same 100 held-out titles. This is a separate
+run on the Linux PC with 8 groups and 8 leaves for the mixed code, FAISS
+1.16.1 and Meilisearch 1.60.1. Build times are single observations on
+a shared machine. The size for Meilisearch is growth in allocated
+index database blocks. HTTP timings include serialization and transport.
+FAISS and the list search start with an in-memory query vector.
+
+| Method | Build s | B/row | Median ms | Recall@10 |
+|---|---:|---:|---:|---:|
+| Meilisearch | 15.88 | 4364.3 | 2.413 | .987 |
+| FAISS IVF | .060 | 1559.4 | .041 | .867 |
+| FAISS HNSW | .375 | 1680.0 | .085 | .984 |
+| 4 lists | .185 | 74.9 | .071 | .635 |
+| 16 lists | | | .151 | .713 |
+| 64 lists | | | .582 | .781 |
+
+## Ten million OpenAlex titles
+
+On one core of the Linux PC, extend the same title sample with additional
+works from the same snapshot. Keep the original 100 held-out queries. Cut
+the shared 512-wide float16 rows and float32 queries to 256 dimensions,
+normalize in float32 and compute the exhaustive cosine neighbors in blocks.
+Train 64 groups of 64 leaves on 98,304 evenly spaced sample rows. Write
+twenty runs of 500,000 vectors and merge. This produced 721,130,792 bytes
+including the table, directory, document numbers and factors, or 72.113
+bytes per row. No source vectors, refinement or optional filter lookup
+are in that total. The timed build including source conversion and
+compaction took 413.3 seconds once on a busy disk. This run wrote the
+expanded chunks to disk. Use `TMPDIR` on tmpfs to avoid those writes.
+A 10,000-row control produced byte-identical lists, centers and queries
+from seven such chunks and from a single disk-backed chunk.
+
+```sh
+python3 -B conformance/vector/scale.py "$work/large" 256 --binary "$work/vector" --probes 0 1 4 16 64 256 --ceiling
+python3 -B conformance/vector/scale.py "$work/large" 256 --binary "$work/vector" --probes 1 4 16 --cold
+```
+
+With `--ceiling` the driver measures overlap against one separate
+exhaustive scan of all codes. That scan recovered 829 of 1,000 exact
+neighbors. Zero probes includes the query preparation and leaf ordering
+without reading any list rows. The table reports the five-pass sweep
+with this comparison enabled.
+
+| Lists | Recall@10 | Overlap with full codes | Median ms | p95 ms | Pages | Bytes |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | | | .466 | .602 | 0 | 0 |
+| 1 | .533 | .558 | .634 | 1.094 | 79.5 | 321336 |
+| 4 | .697 | .787 | 1.013 | 2.190 | 344.5 | 1397448 |
+| 16 | .770 | .901 | 2.155 | 5.360 | 1099 | 4435308 |
+| 64 | .803 | .955 | 6.497 | 14.911 | 4054 | 16395372 |
+| 256 | .816 | .975 | 21.830 | 34.884 | 14158.5 | 57351780 |
+
+At 64 probes the search already recovers 95.5% of the full code ranking
+but only 80.3% of the exact neighbors. Larger probe budgets alone did
+not reach .95 exact recall. Only the one-list search came in under one
+millisecond and even that read 79.5 logical pages at the median.
+At 465 million rows, extrapolating the records alone gives
+465,000,000 × 72 = 33.48 GB. Add the chosen routing table, list offsets
+and any optional filter lookup (465,000,000 × 8 = 3.72 GB in memory).
+No latency or recall at 465 million was measured.
+
+Requesting file eviction before each query returned identical ids at
+one, four and sixteen probes. Median latencies were 2.768, 5.455 and
+38.643 ms, and p95 latencies were 18.491, 35.752 and 98.296 ms. These
+are measurements with other jobs using the disk. The explicit-read
+fixture used up to two workers on a single physical core in this run.
