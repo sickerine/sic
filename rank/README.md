@@ -96,3 +96,8 @@ through the end of the page need positions, except for verifying splits. If a
 tie exceeds the bounded pool the regular bucket evaluator can read it again.
 For several windows `parallel` also distributes the dictionary walks for terms
 and their joins. The serial `search` uses the same bucket selection.
+
+`Settings.languages(query)` resolves the languages for query text and synonym
+replacements. An explicit list, including an empty one, wins. Otherwise each
+searched field contributes its first matching localization rule. Synonym keys
+are normalized at configuration time, independently of query languages.
