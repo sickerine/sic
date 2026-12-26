@@ -1,0 +1,20 @@
+# format
+
+Marks and crops what a search found, for `_formatted` and `_matchesPosition`, as Meilisearch 1.60.1 does.
+
+```blood
+let finder = Finder.new(terms)                                   // what the query looks for, from `rank`
+let f = Formatter.new(move finder, wish, displayed, retrieved)   // one per search
+f.document(splitter, doc, { name => languages of the field }, mut out)
+```
+
+- **`terms`** are the query's terms with everything that counts as finding them: single words, rows of words, and for the last word its beginnings. A term says which words of the query it covers. That's `Term` in `finder.blood`.
+- **`wish`** holds `attributesToHighlight`, `attributesToCrop` (with their `:length`), `cropLength`, the tags, the marker and `showMatchesPosition`, as they were asked for.
+- **`displayed`** are the names of all fields the index has that may be shown, nested ones too (`author.name`), in the order of their numbers. **`retrieved`** are those of them that the search gets. A name that isn't among `displayed` asks for nothing.
+- **`doc`** is the document cut to its displayed fields.
+- **`document`** appends `"_formatted":{..}`, `"_matchesPosition":{..}`, both or nothing, with a comma between them, and says whether it was anything.
+- The languages are the query's if it has some, else those of the field, as for indexing.
+
+Things that look odd are Meilisearch's: numbers become strings in `_formatted`, of several values of a field only the last with matches has places, and if every match is a phrase longer than the window the whole text can be shown.
+
+`conformance/format/compare.py` compares it with a real Meilisearch on random documents, settings and searches.
