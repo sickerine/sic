@@ -54,6 +54,8 @@ s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
+Selection.new(names: [str]) -> Selection
+s.selected(doc: u32, mut pick: Selection, mut out: std.bytes.Bytes) -> bool fails { Error }
 s.attachment(name: str) -> Option<[u8]>
 s.segments() -> u64
 s.segment(i: u64) -> Segment
@@ -67,6 +69,9 @@ s.bytes() -> u64
 Field numbers index `s.fields()` in discovery order. Nested names use dots. Search priority follows
 `s.settings().searchable` in order, with `["*"]` for discovery order. Word counts exclude stop words
 and include repeats. Top-level fields follow discovery order. Nested objects retain their input order.
+Reuse a `Selection` across the page to fetch only the requested top-level names, including
+the primary key only when named. A missing document clears the output and returns false.
+A live document with no selected fields returns true and writes `{}`.
 `Window.new(i)` covers the ith group of 65,536 numbers. Iterate `0..s.windows()` for a full scan.
 `s.documents(w)` returns live numbers in ascending order. Holes and empty windows are possible.
 
