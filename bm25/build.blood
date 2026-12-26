@@ -1,0 +1,387 @@
+namespace sic.bm25
+
+// A segment is one file, little-endian. It is made of pieces, each written by one worker where
+// there was room, and ends with a list of them and sixteen bytes: where the list starts, u64, and
+// `MAGIC`. The pieces are:
+//   spans      where each record starts in the document file, u64, then each one's version, u64,
+//              then each one's length, u32
+//   norms      per text field, u8 per record: its length code
+//   parts      per part of the vocabulary, three arrays:
+//                blob      postings and positions, see `Encoder.term`
+//                records   per word in order first seen: u32 with its length and a bit per field,
+//                          then a 16-byte `Entry` for each field it belongs to, then the word
+//                slots     u32 per slot: where a word starts in `records` plus one, 0 when free
+//   columns    see `columns.blood`
+
+priv const MAGIC: u64 = 0x3630_5844_4e49_4442
+/// Source bytes one worker reads at a time.
+priv const CHUNK: u64 = 6 * 1024 * 1024
+/// Parts of the vocabulary merged independently.
+priv const PARTS: u64 = 96
+/// Bytes of an `Entry`.
+priv const ENTRY: u64 = 16
+/// Zeros after a part's slots: `Cursor.freq` reads past the last block.
+priv const SPARE: u64 = 32
+
+/// How a build went.
+pub struct Built {
+    pub docs: u64
+    pub terms: u64
+    pub tokens: u64
+    pub bytes: u64
+    /// Nanoseconds spent reading, and merging.
+    pub scan_ns: u64
+    pub merge_ns: u64
+}
+
+/// Records to index, one JSON object each.
+pub struct Source {
+    /// Where the records are, and how far into the document file that starts.
+    pub bytes: [u8]
+    pub shift: u64
+    /// Each record's place in `bytes` and version. Without any, `bytes` is all of the document
+    /// file, whole lines, with nothing in it yet but this.
+    pub records: Vec<Record>
+}
+
+@derive(Copy)
+pub struct Record {
+    pub from: u64
+    pub to: u64
+    pub version: u64
+}
+
+/// `[from, to)` of the source's bytes, or if it has them, of its records.
+@derive(Copy)
+priv struct Range {
+    priv from: u64
+    priv to: u64
+}
+
+/// Splits the source into pieces of about `CHUNK` bytes, or less if that leaves workers idle.
+priv fn chunks(s: Source, workers: u64) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let at: u64 = 0
+    if s.records.len() == 0 {
+        let step: u64 = std.num.clamp(s.bytes.len() / (workers * 2), SMALL, CHUNK)
+        while at < s.bytes.len() {
+            let to: u64 = std.num.min(at + step, s.bytes.len())
+            if to < s.bytes.len() { to = std.num.min(s.bytes.find_byte(to, s.bytes.len(), '\n') + 1, s.bytes.len()) }
+            out.push(Range { from: at, to })
+            at = to
+        }
+        return out
+    }
+    let total: u64 = 0
+    for r in s.records { total += r.to - r.from }
+    let step: u64 = std.num.clamp(total / (workers * 2), SMALL, CHUNK)
+    let sum: u64 = 0
+    for i in 0..s.records.len() {
+        sum += s.records[i].to - s.records[i].from
+        if sum < step && i + 1 < s.records.len() { continue }
+        out.push(Range { from: at, to: i + 1 })
+        at = i + 1
+        sum = 0
+    }
+    out
+}
+
+/// The least worth handing to a worker.
+priv const SMALL: u64 = 128 * 1024
+
+/// Cuts the vocabulary into parts of about equal work, judged by the words of small samples from
+/// all over the source.
+priv fn cuts_for(src: [u8], f: Folds) -> Vec<u64> {
+    if src.len() < CHUNK * 2 { return [] }
+    let seen: Vec<u64> = []
+    let word = std.bytes.Bytes.new()
+    for i in 0..SAMPLES {
+        let at: u64 = src.len() / SAMPLES * i
+        let end: u64 = at + SAMPLE
+        while at < end {
+            let k: Key = next_token(src, mut at, end, false, f, mut word)
+            if k.len != 0 { seen.push(k.k0.swap_bytes()) }
+        }
+    }
+    seen.sort_unstable()
+    let out: Vec<u64> = []
+    if seen.len() == 0 { return out }
+    for q in 1..PARTS {
+        let c: u64 = seen[seen.len() * q / PARTS]
+        if out.len() == 0 || out[out.len() - 1] < c { out.push(c) }
+    }
+    out
+}
+
+priv const SAMPLES: u64 = 64
+priv const SAMPLE: u64 = 16 * 1024
+
+/// A file that many workers add pieces to at once.
+priv struct Sink {
+    priv fd: std.os.Fd
+    priv end: std.sync.Atomic<u64>
+}
+
+/// Writes all of `bytes` at `at`.
+priv fn write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len() { done += std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()])? }
+}
+
+/// Adds a piece and returns where it went, a multiple of 8.
+priv fn put(fd: std.os.Fd, end: std.sync.Atomic<u64>, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = end.fetch_add((bytes.len() + 7) & ~7u64, std.sync.Ordering.Relaxed)
+    write_all_at(fd, at, bytes)?
+    at
+}
+
+/// A part of the vocabulary as the segment's list has it.
+@derive(Copy)
+struct Part {
+    /// The first eight bytes of the first word it could hold.
+    priv from: u64
+    priv blob: u64
+    priv records: u64
+    priv slots: u64
+    priv count: u64
+    priv terms: u64
+}
+
+priv enum Job { Spans, Norms { field: u64 }, Part { part: u64 }, Column { column: u64 } }
+priv enum Made { At { at: u64 }, Part { part: Part }, Column { column: Placed } }
+
+/// Indexes the source into the segment file `to`. `docs` is the document file.
+pub fn build(source: Source, schema: Schema, folds: Folds, to: str, docs: std.os.Fd) -> Built
+    needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError, BadRecord } {
+    let t0: u64 = std.perf.now_ns()
+    let cuts: Vec<u64> = cuts_for(source.bytes, folds)
+    let read = std.tasks.par_map_dynamic(chunks(source, std.tasks.Tasks.width()), 1, { c => read_chunk(source, c, schema, folds, cuts, docs) })
+    let runs: Vec<Run> = []
+    for r in move read {
+        match move r {
+            .Run { run } => runs.push(move run),
+            .Bad { at, why } => fail BadRecord { at, why },
+            .Io { error } => fail error,
+        }
+    }
+    let t1: u64 = std.perf.now_ns()
+
+    let all = Whole { base: [], docs: 0, texts: [] }
+    for r in runs {
+        all.base.push(all.docs)
+        all.docs += r.at.len().to_u32()
+    }
+    let tokens: u64 = 0
+    for f in 0..schema.texts.len() {
+        let s = Stats { norms: Vec.with_capacity<u8>(all.docs.to_u64()), tokens: 0, filled: 0, factors: [0.0f32; 256] }
+        for r in runs {
+            s.norms.append_copy(r.texts[f].norms)
+            s.tokens += r.texts[f].tokens
+            s.filled += r.texts[f].filled
+        }
+        s.factors = length_factors(average(s.tokens, s.filled))
+        tokens += s.tokens
+        all.texts.push(move s)
+    }
+
+    let fd = std.sys.Fs.open(to, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sync.Atomic.new(0u64)
+    let jobs: Vec<Job> = []
+    for i in 0..schema.columns.len() { jobs.push(Job.Column { column: i }) }
+    for i in 0..cuts.len() + 1 { jobs.push(Job.Part { part: i }) }
+    for i in 0..schema.texts.len() { jobs.push(Job.Norms { field: i }) }
+    jobs.push(Job.Spans)
+    let made = std.tasks.par_map_dynamic(jobs, 1, { j => try do_job(j, runs, all, cuts, source.shift, fd, end) })
+
+    let columns = std.bytes.Bytes.new()
+    let parts = std.bytes.Bytes.new()
+    let ats = std.bytes.Bytes.new()
+    let terms: u64 = 0
+    for m in move made {
+        match (move m)? {
+            .At { at } => ats.push_u64_le(at),
+            .Part { part } => {
+                for x in [part.from, part.blob, part.records, part.slots, part.count, part.terms] { parts.push_u64_le(x) }
+                terms += part.terms
+            },
+            .Column { column } => column.push_to(mut columns),
+        }
+    }
+    let list = std.bytes.Bytes.new()
+    for x in [all.docs.to_u64(), schema.texts.len(), cuts.len() + 1, schema.columns.len()] { list.push_u64_le(x) }
+    for s in all.texts {
+        list.push_u64_le(s.tokens)
+        list.push_u64_le(s.filled.to_u64())
+    }
+    list.push_bytes(ats)
+    list.push_bytes(parts)
+    list.push_bytes(columns)
+    let list_at: u64 = end.load(std.sync.Ordering.Relaxed)
+    list.push_u64_le(list_at)
+    list.push_u64_le(MAGIC)
+    write_all_at(fd, list_at, list)?
+    let bytes: u64 = list_at + list.len()
+    let _ = std.sync.Atomic.into_inner(move end)
+    Built { docs: all.docs.to_u64(), terms, tokens, bytes, scan_ns: t1 - t0, merge_ns: std.perf.now_ns() - t1 }
+}
+
+priv enum Reading { Run { run: Run }, Bad { at: u64, why: str }, Io { error: std.sys.IoError } }
+
+/// Indexes a piece of the source.
+priv fn read_chunk(s: Source, c: Range, schema: Schema, folds: Folds, cuts: Vec<u64>, docs: std.os.Fd) -> Reading needs { std.sys.Fs } {
+    let lines: bool = s.records.len() == 0
+    try {
+        let scan = if lines {
+            // Reading in bulk is cheaper than faulting the pages in one by one. The words of the
+            // last record are looked at sixteen bytes at a time.
+            let piece: std.bytes.Bytes = read_all_at(docs, c.from, std.num.min(c.to + 16, s.bytes.len()))?
+            let scan = read_lines(piece, c.to - c.from, schema, folds)?
+            for i in 0..scan.at.len() { scan.at[i] += c.from }
+            scan
+        } else {
+            read_records(s.bytes, s.records.view_of()[c.from..c.to], schema, folds)?
+        }
+        Reading.Run { run: Scan.finish(move scan, cuts) }
+    } catch {
+        BadRecord { at, why } => Reading.Bad { at: if lines { c.from + at } else { at }, why },
+        e => Reading.Io { error: e },
+    }
+}
+
+priv fn read_all_at(fd: std.os.Fd, from: u64, to: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, BadRecord } {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    while from + out.len() < to {
+        if std.sys.Fs.read_at(fd, from + out.len(), to - from - out.len(), mut out)? == 0 { fail BadRecord { at: out.len(), why: "the file got shorter" } }
+    }
+    out
+}
+
+/// The collection as a whole.
+priv struct Whole {
+    /// The first document number of each run.
+    priv base: Vec<u32>
+    priv docs: u32
+    priv texts: Vec<Stats>
+}
+
+priv fn do_job(j: Job, runs: Vec<Run>, all: Whole, cuts: Vec<u64>, shift: u64, fd: std.os.Fd, end: std.sync.Atomic<u64>) -> Made
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    match j {
+        .Spans => {
+            let b = std.bytes.Bytes.with_capacity(all.docs.to_u64() * 20)
+            for r in runs { for x in r.at { b.push_u64_le(shift + x) } }
+            for r in runs { for x in r.versions { b.push_u64_le(x) } }
+            for r in runs { for x in r.len { b.push_u32_le(x) } }
+            Made.At { at: put(fd, end, b)? }
+        },
+        .Norms { field } => Made.At { at: put(fd, end, all.texts[field].norms)? },
+        .Part { part } => Made.Part { part: merge_part(runs, all, part, if part == 0 { 0 } else { cuts[part - 1] }, fd, end)? },
+        .Column { column } => {
+            let b = std.bytes.Bytes.new()
+            let c: Placed = merge_column(runs, all, column, mut b)
+            c.at = put(fd, end, b)?
+            Made.Column { column: c }
+        },
+    }
+}
+
+/// Merges part `p` of the vocabulary, whose words start from `from`, across every run.
+priv fn merge_part(runs: Vec<Run>, all: Whole, p: u64, from: u64, fd: std.os.Fd, end: std.sync.Atomic<u64>) -> Part
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Give every word one number. `ids` has them run after run, in the order of `Run.words`.
+    let lex = Lexicon.new(1 << 12)
+    let ids: Vec<u32> = []
+    let ids_at: Vec<u64> = []
+    for r in runs {
+        ids_at.push(ids.len())
+        for i in r.parts[p].to_u64()..r.parts[p + 1].to_u64() {
+            let w: Word = r.words[i]
+            ids.push(lex.id(w.key(), r.long.view_range(w.at.to_u64(), w.at.to_u64() + (if w.len > 16 { w.len.to_u64() } else { 0 }))))
+        }
+    }
+    let n: u64 = lex.words.len()
+
+    let blob = std.bytes.Bytes.new()
+    let enc = Encoder.new()
+    let posts: Vec<u64> = []
+    let next: Vec<u32> = Vec.filled<u32>(n, 0)
+    // By field, and in a field by word number.
+    let entries: Vec<Entry> = Vec.filled<Entry>(n * all.texts.len(), Entry {})
+    for f in 0..all.texts.len() {
+        for i in 0..n { next[i] = 0 }
+        for i in 0..runs.len() {
+            let r: TextRun = runs[i].texts[f]
+            let own: u64 = runs[i].parts[p].to_u64()
+            for j in r.parts[p].to_u64()..r.parts[p + 1].to_u64() {
+                next[ids[ids_at[i] + r.words[j].to_u64() - own].to_u64()] += r.ends[j] - (if j == 0 { 0 } else { r.ends[j - 1] })
+            }
+        }
+        let sum: u32 = 0
+        for t in 1..n {
+            let c: u32 = next[t]
+            next[t] = sum
+            sum += c
+        }
+        if posts.len() < sum.to_u64() { posts = Vec.filled<u64>(sum.to_u64(), 0) }
+        for i in 0..runs.len() {
+            let r: TextRun = runs[i].texts[f]
+            let own: u64 = runs[i].parts[p].to_u64()
+            for j in r.parts[p].to_u64()..r.parts[p + 1].to_u64() {
+                let t: u64 = ids[ids_at[i] + r.words[j].to_u64() - own].to_u64()
+                next[t] = r.place(j, all.base[i], next[t], mut posts)
+            }
+        }
+        let at: u64 = 0
+        for t in 1..n {
+            let to: u64 = next[t].to_u64()
+            if to > at { entries[f * n + t] = enc.term(posts.view_of()[at..to], all.texts[f], mut blob) }
+            at = to
+        }
+    }
+
+    let records_at: u64 = blob.len()
+    let count: u64 = (n - 1) * 5 / 3 + 1
+    let slots: Vec<u32> = Vec.filled<u32>(count, 0)
+    for t in 1..n {
+        let w: Word = lex.words[t]
+        // Two slots in five are free, which keeps runs of taken ones short.
+        let i: u64 = w.key().home(count)
+        while slots[i] != 0 { i = if i + 1 == count { 0 } else { i + 1 } }
+        slots[i] = (blob.len() - records_at + 1).to_u32()
+        let fields: u32 = 0
+        for f in 0..all.texts.len() { if entries[f * n + t].df != 0 { fields |= 256u32 << f.to_u32() } }
+        blob.push_u32_le(w.len | fields)
+        for f in 0..all.texts.len() {
+            let e: Entry = entries[f * n + t]
+            if e.df == 0 { continue }
+            blob.push_u64_le(e.at)
+            blob.push_u32_le(e.df)
+            blob.push_u32_le(e.best.to_bits())
+        }
+        w.key().push_to(lex.tail(w), mut blob)
+    }
+    let slots_at: u64 = blob.len()
+    for x in slots { blob.push_u32_le(x) }
+    blob.resize(blob.len() + SPARE, 0)
+    let at: u64 = put(fd, end, blob)?
+    Part { from, blob: at, records: at + records_at, slots: at + slots_at, count, terms: n - 1 }
+}
+
+/// Copies where the run's word `j` is into `out` from `to` on, as documents counted from `base` and
+/// places in them; returns where it stopped.
+@inline
+fn TextRun.place(r: TextRun, j: u64, base: u32, to: u32, mut out: Vec<u64>) -> u32 {
+    let n: u64 = to.to_u64()
+    let offset: u64 = base.to_u64() << 32
+    for i in (if j == 0 { 0 } else { r.ends[j - 1].to_u64() })..r.ends[j].to_u64() {
+        let v: u64 = r.posts[i].to_u64()
+        out[n] = offset + r.pages[v >> PAGE] + (v & ((1u64 << PAGE) - 1))
+        n += 1
+    }
+    n.to_u32()
+}
+
+/// The slot, of `slots`, where a search for the key starts.
+@inline
+fn Key.home(k: Key, slots: u64) -> u64 requires slots <= 0xFFFF_FFFF { ((k.spread() >> 32) * slots) >> 32 }

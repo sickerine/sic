@@ -1,0 +1,228 @@
+namespace sic.bm25
+
+priv const USAGE: str = """
+    usage:
+      engine index SCHEMA SOURCE DIR           index a file, one JSON record per line
+      engine search DIR FIELD WORDS...         print the ten best documents; +word is required
+      engine bench DIR FIELD QUERIES ROUNDS    time every query in a file, one per line
+      engine dump DIR FIELD QUERIES            print the ten best scores of every query
+      engine counts DIR                        print every field's size and every column's
+      engine ask DIR QUESTIONS ROUNDS          answer every question in a file, one per line, each
+                                               after its fastest time in nanoseconds
+      engine write DIR WRITES N                write what a file says, N at a time
+      engine merge DIR                         merge segments until there are few of each size
+      engine words TEXT                        split a text into words
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        try {
+            if a.len() == 4 && a[0] == "index" {
+                index_file(a[1], a[2], a[3])?
+            } else if a.len() >= 4 && a[0] == "search" {
+                search_dir(a[1], a[2], std.text.join(a.slice(3, a.len()), " "))?
+            } else if a.len() == 5 && a[0] == "bench" {
+                bench_dir(a[1], a[2], a[3], std.num.parse_u64(a[4]) ?? 5)?
+            } else if a.len() == 4 && a[0] == "dump" {
+                dump_dir(a[1], a[2], a[3])?
+            } else if a.len() == 2 && a[0] == "counts" {
+                count_dir(a[1])?
+            } else if a.len() == 4 && a[0] == "ask" {
+                ask_dir(a[1], a[2], std.num.parse_u64(a[3]) ?? 1)?
+            } else if a.len() == 4 && a[0] == "write" {
+                write_dir(a[1], a[2], std.num.parse_u64(a[3]) ?? 1000)?
+            } else if a.len() == 2 && a[0] == "merge" {
+                merge_dir(a[1])?
+            } else if a.len() == 2 && a[0] == "words" {
+                for w in tokenize(a[1], Folds.new()) { std.sys.Stdio.write_out("${std.text.from_utf8_lossy(w)}\n")? }
+            } else {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+            0
+        } catch {
+            BadIndex { why } => {
+                std.sys.Stdio.eprintln("engine: $why")
+                1
+            },
+            BadStore { why } => {
+                std.sys.Stdio.eprintln("engine: $why")
+                1
+            },
+            BadRequest { why } => {
+                std.sys.Stdio.eprintln("engine: $why")
+                1
+            },
+            BadSchema { line, why } => {
+                std.sys.Stdio.eprintln("engine: schema line $line: $why")
+                1
+            },
+            BadRecord { at, why } => {
+                std.sys.Stdio.eprintln("engine: byte $at of the records: $why")
+                1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("engine: $path: $kind")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("engine: not UTF-8 at byte $at")
+                1
+            },
+        }
+    }
+}
+
+priv fn ms(ns: u64) -> u64 { ns / 1_000_000 }
+
+priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn close_map(move m: std.ReadMap) { let _ = try std.ReadMap.close(move m) }
+
+priv fn index_file(schema: str, from: str, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadIndex, BadSchema, BadRecord } {
+    let t0: u64 = std.perf.now_ns()
+    let (s, b) = Store.load(dir, std.sys.Fs.read_text(schema)?, from)?
+    let took: u64 = std.perf.now_ns() - t0
+    Store.close(move s)
+    std.sys.Stdio.write_out("${b.docs} documents, ${b.terms} terms, ${b.tokens} tokens, ${b.bytes / 1_000_000} MB in ${ms(took)} ms (scan ${ms(b.scan_ns)}, merge ${ms(b.merge_ns)})\n")?
+}
+
+/// The words of a query and how they combine: any of them, or all when each is marked `+`.
+pub fn parse(q: str, f: Folds) -> (Vec<Vec<u8>>, Mode) {
+    let bytes: [u8] = q
+    (tokenize(q, f), if bytes.len() > 0 && bytes[0] == '+' { Mode.All } else { Mode.Any })
+}
+
+priv fn field_of(s: Store, name: str) -> u64 fails { BadIndex } {
+    match s.schema.text(name) {
+        .Some(f) => f,
+        .None => fail BadIndex { why: "there is no text field $name" },
+    }
+}
+
+/// The ten best records for a query typed by hand.
+priv fn best_ten(s: Store, field: u64, q: str, f: Folds, mut by: Searcher) -> Vec<Hit> {
+    let (words, mode) = parse(q, f)
+    s.best(s.now, field, words, mode, 10, mut by)
+}
+
+priv fn search_dir(dir: str, field: str, q: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { BadIndex, BadStore, BadSchema, std.sys.IoError, std.Malformed } {
+    let s = Store.open(dir)?
+    defer Store.close(move s)
+    let f: u64 = field_of(s, field)?
+    let by = Searcher.new()
+    let t0: u64 = std.perf.now_ns()
+    let hits = best_ten(s, f, q, s.folds, mut by)
+    let took: u64 = std.perf.now_ns() - t0
+    for h in hits {
+        let r: std.bytes.Bytes = s.record(s.now, h)?
+        std.sys.Stdio.write_out("${h.score}  ${h.doc}  ${std.text.from_utf8_lossy(r.view_range(0, std.num.min(r.len(), 100)))}\n")?
+    }
+    std.sys.Stdio.write_out("${hits.len()} hits in ${took / 1000} us\n")?
+}
+
+priv fn dump_dir(dir: str, field: str, queries: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { BadIndex, BadStore, BadSchema, std.sys.IoError, std.Malformed } {
+    let s = Store.open(dir)?
+    defer Store.close(move s)
+    let f: u64 = field_of(s, field)?
+    let by = Searcher.new()
+    let out = std.bytes.Bytes.new()
+    for q in std.sys.Fs.read_text(queries)?.lines() {
+        out.push_str(q)
+        for h in best_ten(s, f, q, s.folds, mut by) { out.push_str("\t${h.doc}:${h.score}") }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn count_dir(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { BadIndex, BadStore, BadSchema, std.sys.IoError, std.Malformed } {
+    let s = Store.open(dir)?
+    defer Store.close(move s)
+    for n in 0..s.now.numbers.len() {
+        let seg: Segment = s.segment(s.now, n)
+        for i in 0..s.schema.texts.len() { std.sys.Stdio.write_out("${s.schema.texts[i]}\t${seg.layout.texts[i].filled}\t${seg.layout.texts[i].tokens}\n")? }
+        for i in 0..s.schema.columns.len() {
+            let c: ColumnView = seg.column(i)
+            let (from, to) = c.having(c.values)
+            std.sys.Stdio.write_out("${s.schema.columns[i].name}\t${c.values}\t${to - from} without\n")?
+        }
+    }
+}
+
+/// Runs every query `rounds` times and prints each one's fastest time in nanoseconds.
+priv fn bench_dir(dir: str, field: str, queries: str, rounds: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { BadIndex, BadStore, BadSchema, std.sys.IoError, std.Malformed } {
+    let s = Store.open(dir)?
+    defer Store.close(move s)
+    let f: u64 = field_of(s, field)?
+    let by = Searcher.new()
+    let lines = std.sys.Fs.read_text(queries)?.lines()
+    let best: Vec<u64> = Vec.filled<u64>(lines.len(), std.u64.MAX)
+    for _ in 0..rounds {
+        for i in 0..lines.len() {
+            let t0: u64 = std.perf.now_ns()
+            let hits = best_ten(s, f, lines[i], s.folds, mut by)
+            let took: u64 = std.perf.now_ns() - t0
+            let _ = hits.len().black_box()
+            best[i] = std.num.min(best[i], took)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() { out.push_str("${best[i]}\t${lines[i]}\n") }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Answers every question `rounds` times, and prints the fastest time and the answer.
+priv fn ask_dir(dir: str, questions: str, rounds: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { BadIndex, BadStore, BadSchema, BadRequest, std.sys.IoError, std.Malformed } {
+    let s = Store.open(dir)?
+    defer Store.close(move s)
+    let by = Searcher.new()
+    let lines = std.sys.Fs.read_text(questions)?.lines()
+    let best: Vec<u64> = Vec.filled<u64>(lines.len(), std.u64.MAX)
+    let told: Vec<std.bytes.Bytes> = []
+    for r in 0..rounds {
+        for i in 0..lines.len() {
+            let t0: u64 = std.perf.now_ns()
+            let q: Query = s.question(lines[i])?
+            let answer: std.bytes.Bytes = s.told(s.now, q, s.ask(s.now, q, mut by))
+            best[i] = std.num.min(best[i], std.perf.now_ns() - t0)
+            if r == 0 { told.push(move answer) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..told.len() {
+        out.push_str("${best[i]}\t")
+        out.push_bytes(told[i])
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Writes what a file says, and prints how long each batch took in microseconds.
+priv fn write_dir(dir: str, writes: str, n: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { BadIndex, BadStore, BadSchema, BadRequest, BadRecord, std.sys.IoError, std.Malformed } {
+    let s = Store.open(dir)?
+    defer Store.close(move s)
+    let map = map_file(writes)?
+    defer close_map(move map)
+    let at: u64 = 0
+    while at < map.view_of().len() {
+        let b: Batch = some_writes(map.view_of(), mut at, n)?
+        let t0: u64 = std.perf.now_ns()
+        let _ = s.write(b)?
+        let t1: u64 = std.perf.now_ns()
+        let merges: u64 = s.merge()?
+        std.sys.Stdio.write_out("${b.writes.len()} writes in ${(t1 - t0) / 1000} us, $merges merges in ${(std.perf.now_ns() - t1) / 1000} us\n")?
+    }
+    s.settle()?
+}
+
+priv fn merge_dir(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { BadIndex, BadStore, BadSchema, BadRecord, std.sys.IoError, std.Malformed } {
+    let s = Store.open(dir)?
+    defer Store.close(move s)
+    let t0: u64 = std.perf.now_ns()
+    let n: u64 = s.merge()?
+    s.settle()?
+    std.sys.Stdio.write_out("$n merges in ${ms(std.perf.now_ns() - t0)} ms, ${s.now.numbers.len()} segments\n")?
+}

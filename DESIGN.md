@@ -1,0 +1,67 @@
+# Design
+
+## What it has to do
+
+1. **Be a drop-in for Meilisearch 1.60.1.** The same routes, settings, tasks, errors and results, so that its SDKs and its own test suite can't tell the difference.
+2. **Be as fast and as small as possible.** Indexing, searching, starting cold and running warm all count, and so does disk space.
+3. **Scale to all of OpenAlex on a modest machine.** That's roughly half a billion records, on something like 4 cores, 8 to 16 GB of memory and an SSD.
+
+Where 1 and 2 pull apart, results win: anything a client can see stays the same, everything behind it is ours to choose.
+
+The third goal rules out a lot:
+
+- **Memory is a budget, not a function of the data.** Indexing works in runs of a fixed size and merges them as streams. Nothing holds a number per document in memory unless it's a bit or a byte.
+- **No query works on a bitmap of the whole collection.** Queries go through documents a window at a time (65,536 documents), segment by segment, and keep only the best so far. Small sets are lists.
+- **A cold query should need a handful of reads.** What's needed first is together and small, and says what can be skipped.
+- **Nothing is stored twice.** Meilisearch keeps every fact in the form each ranking rule wants: word to documents, word to fields, word to positions, pairs of words by distance. All of those follow from one list of where each word is.
+
+## Parts
+
+Each folder is a package of the workspace, and each may use only those above it.
+
+| Package | What it does |
+|---|---|
+| `text` | Splits text into words the way charabia does: normalizing, scripts and languages, separators, dictionaries, stop words. Also finds words again in the original text, for highlighting and cropping. |
+| `index` | One index on disk: segments, the dictionary of words, postings with positions, columns for filtering and sorting, stored documents, writing, merging, snapshots. |
+| `filter` | The filter language, facet counts, facet search, sorting by value and by distance, distinct. |
+| `vector` | Vectors: storage, quantization, nearest neighbours, embedders and their templates. |
+| `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
+| `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
+| `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
+| `bm25` | The first engine, which ranks like Lucene. Its scanner, encoder, columns and store are the starting point for `index`; what's still useful moves there. It stays for an Elasticsearch-style API later on. |
+
+`conformance/` holds the comparison with Meilisearch and `bench/` the measurements. They may use other languages; the engine may not.
+
+## Documents and numbers
+
+- Every document has an internal number, a `u32`, that it keeps when it's replaced. New documents take the lowest free numbers in the order they arrive. Meilisearch orders otherwise equal results this way, so we need it too.
+- Fields have a number each, a `u16`, given in the order they're first seen. Nested fields are flattened with dots.
+- A word's position is its place in its field, at most 65,535, where a hard separator (a full stop, the next element of a list) counts for 8. Distances of 8 or more are all the same to the ranking rules.
+
+## Segments
+
+An index is a few immutable files, plus a manifest that says which of them count. A write makes a small segment; merging keeps their number low. What a segment has:
+
+- **Dictionary**: the words in order, front-coded in blocks, with a small top level that stays in memory. One structure serves exact lookups, prefixes and typos (walking it with an automaton).
+- **Postings**: per word, the documents that have it, with what's needed to skip, and then per document the fields and positions. Common prefixes and pairs of very common words may get lists of their own where measurements show they're worth their space.
+- **Columns**: per filterable or sortable field, the distinct values in order and which documents have them.
+- **Documents**: compressed, and readable one at a time.
+
+## Ranking
+
+Meilisearch goes through its ranking rules bucket by bucket: a rule splits the documents still tied into buckets, best first, and the next rule splits each of those. In effect every document gets a list of costs, one per rule, and documents are in the order of those lists. We compute that per document, and only as far as it can still matter: a document whose first costs are already worse than the worst of the best so far needs no more work.
+
+What matches at all has to be exactly the same too, including the limits Meilisearch has on typos, prefixes, synonyms and joined words, because they're visible in the results.
+
+## Writing
+
+- Tasks are answered at once and done in the background, one batch at a time, in order.
+- A write is durable once its task says `succeeded`.
+- Readers use a snapshot: they never wait for a writer and never see half a batch.
+- Bulk loading uses all cores and a fixed amount of memory.
+
+## How we know it's right
+
+- **Meilisearch's own integration tests**, run against our binary over HTTP. Their pass rate is the score of the project.
+- **Random comparison**: the same documents, settings and queries go to a real Meilisearch and to sic, and every part of the answers has to agree.
+- **Our own tests** compare each part to the plainest possible implementation of the same thing on random input.

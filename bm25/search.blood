@@ -1,0 +1,466 @@
+namespace sic.bm25
+
+/// Documents whose scores are added up side by side when several terms matter at once: 64
+/// words of 64 bits, so one more word can say which of them are in use.
+priv const SPAN: u64 = 4096
+/// A term this many times rarer than the commonest one is worth decoding ahead.
+priv const RARE: u64 = 4
+/// The least width a window starts from, in documents.
+priv const REACH: u32 = 1024
+/// The most terms whose blocks are sure to fit when merged.
+priv const WIDEST: u64 = SPAN / BLOCK
+/// Bounds are sums of rounded numbers, so they are nudged up before being trusted.
+priv const SLACK: f32 = 1.000001
+
+@derive(Copy)
+pub struct Hit {
+    pub score: f32
+    pub doc: u32
+    /// The number of the segment the document is in.
+    pub segment: u32
+}
+
+/// A query's words, each once, and what their impacts count.
+pub struct Words {
+    priv list: Vec<Vec<u8>>
+    priv weights: Vec<f32>
+    /// How many documents hold each.
+    priv held: Vec<u32>
+}
+
+/// A query's words, to be [[Words.count]]ed in every segment and then weighed.
+pub fn Words.new(words: Vec<Vec<u8>>) -> Words {
+    let w = Words { list: [], weights: [], held: [] }
+    for i in 0..words.len() {
+        let uses: f32 = 0.0f32
+        let first: bool = true
+        for j in 0..words.len() {
+            if words[j] == words[i] {
+                uses += 1.0f32
+                if j < i { first = false }
+            }
+        }
+        if !first { continue }
+        w.list.push(words[i].clone())
+        w.weights.push(uses)
+        w.held.push(0)
+    }
+    w
+}
+
+pub fn Words.count(mut w: Words, x: Index) {
+    for i in 0..w.list.len() { if x.find(w.list[i]) is .Some(t) { w.held[i] += x.df(t) } }
+}
+
+/// Settles what each word counts; `filled` is how many documents have the field.
+pub fn Words.weigh(mut w: Words, filled: u32) {
+    for i in 0..w.list.len() { w.weights[i] *= term_weight(w.held[i], filled) }
+}
+
+/// A word in a segment: its term, how many documents have it, and what its impacts count.
+@derive(Copy)
+priv struct Term {
+    priv t: u64
+    priv df: u32
+    priv weight: f32
+}
+
+/// How a query's words combine.
+@derive(Copy, Eq)
+pub enum Mode { Any, All }
+
+/// A query engine and the memory it reuses between queries. Use one per thread.
+pub struct Searcher {
+    /// One per distinct word, rarest first. Only the first `live` belong to the current query.
+    priv cursors: Vec<Cursor>
+    priv live: u64
+    priv terms: Vec<Term>
+    /// The best hits so far, worst first out: a binary heap.
+    priv heap: Vec<Hit>
+    priv k: u64
+    priv segment: u32
+    /// The score a document has to beat.
+    priv floor: f32
+    // Documents still in the running, ascending, with what they have scored so far.
+    priv docs: Vec<u32>
+    priv scores: Vec<f32>
+    priv n: u64
+    // Where `merge` writes before swapping with the two above.
+    priv docs2: Vec<u32>
+    priv scores2: Vec<f32>
+    priv sums: Vec<f32>
+    /// A bit for every entry of `sums` in use.
+    priv seen: Vec<u64>
+    priv order: Vec<u64>
+    priv tops: Vec<f32>
+    priv rest: Vec<f32>
+    /// Per cursor: whether it is rare enough beside the others to decode ahead of need.
+    priv rare: Vec<bool>
+    /// Per cursor: a document it cannot be before, given the window's start.
+    priv next: Vec<u32>
+}
+
+pub fn Searcher.new() -> Searcher {
+    Searcher {
+        cursors: [], live: 0, terms: [], heap: [], k: 0, segment: 0, floor: 0.0f32
+        docs: Vec.filled<u32>(SPAN + BLOCK, 0)
+        scores: Vec.filled<f32>(SPAN + BLOCK, 0.0f32)
+        n: 0
+        docs2: Vec.filled<u32>(SPAN + BLOCK, 0)
+        scores2: Vec.filled<f32>(SPAN + BLOCK, 0.0f32)
+        sums: Vec.filled<f32>(SPAN, 0.0f32)
+        seen: Vec.filled<u64>(SPAN / 64, 0)
+        order: [], tops: [], rest: [], rare: [], next: []
+    }
+}
+
+@inline
+priv fn worse(a: Hit, b: Hit) -> bool { a.score < b.score || (a.score == b.score && (a.segment > b.segment || (a.segment == b.segment && a.doc > b.doc))) }
+
+/// Offers a document. Documents arrive in ascending order, so on a tie the earlier one stays.
+@inline
+fn Searcher.offer(mut s: Searcher, doc: u32, score: f32) {
+    if score > s.floor { s.keep(Hit { score, doc, segment: s.segment }) }
+}
+
+@inline(never)
+fn Searcher.keep(mut s: Searcher, h: Hit) {
+    if s.heap.len() < s.k {
+        s.heap.push(h)
+        let i: u64 = s.heap.len() - 1
+        while i > 0 && worse(s.heap[i], s.heap[(i - 1) / 2]) {
+            let t: Hit = s.heap[i]
+            s.heap[i] = s.heap[(i - 1) / 2]
+            s.heap[(i - 1) / 2] = t
+            i = (i - 1) / 2
+        }
+        if s.heap.len() == s.k { s.floor = s.heap[0].score }
+        return
+    }
+    let i: u64 = 0
+    while i * 2 + 1 < s.heap.len() {
+        let c: u64 = i * 2 + 1
+        if c + 1 < s.heap.len() && worse(s.heap[c + 1], s.heap[c]) { c += 1 }
+        if !worse(s.heap[c], h) { break }
+        s.heap[i] = s.heap[c]
+        i = c
+    }
+    s.heap[i] = h
+    s.floor = s.heap[0].score
+}
+
+/// Gets ready to find the `k` best documents of some segments.
+pub fn Searcher.begin(mut s: Searcher, k: u64) {
+    s.heap.clear()
+    s.k = k
+    s.floor = 0.0f32
+}
+
+/// Looks through a segment for documents that belong among the best: those whose bits are set in
+/// `within`, or all if that is empty.
+pub fn Searcher.search(mut s: Searcher, x: Index, segment: u32, words: Words, mode: Mode, within: [u8]) {
+    s.segment = segment
+    if !s.open(x, words, mode) { return }
+    if within.len() == 0 && (s.live == 1 || mode is .Any) {
+        // Enough documents reach a term's bar for it to be the floor before any is looked at.
+        for i in 0..s.live { s.floor = s.floor.max(s.cursors[i].bar(x, s.k) / SLACK) }
+    }
+    if s.live == 1 {
+        s.alone(x, 0, 0, x.docs - 1, within)
+    } else if mode is .All {
+        s.all(x, within)
+    } else {
+        s.any(x, within)
+    }
+}
+
+/// The best of what was looked through, best first.
+pub fn Searcher.ranked(s: Searcher) -> Vec<Hit> {
+    let out: Vec<Hit> = s.heap.clone()
+    out.sort_by { a, b => if worse(b, a) { Ordering.Less } else if worse(a, b) { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+
+/// Points a cursor at every word, rarest first. False when nothing can match.
+fn Searcher.open(mut s: Searcher, x: Index, words: Words, mode: Mode) -> bool {
+    s.terms.clear()
+    s.live = 0
+    if s.k == 0 { return false }
+    for i in 0..words.list.len() {
+        match x.find(words.list[i]) {
+            .Some(t) => s.terms.push(Term { t, df: x.df(t), weight: words.weights[i] }),
+            .None => if mode is .All { return false },
+        }
+    }
+    s.live = s.terms.len()
+    if s.live == 0 { return false }
+    s.terms.sort_by { a, b => a.df.cmp(b.df) }
+    for i in 0..s.live {
+        if i == s.cursors.len() { s.cursors.push(Cursor.new()) }
+        s.cursors[i].open(x, s.terms[i].t, s.terms[i].weight)
+    }
+    true
+}
+
+/// Offers documents `lo..=hi` when only cursor `j` can be in them: visit only the blocks whose
+/// best document could still place. The cursor's current block must be the one `lo` falls in.
+fn Searcher.alone(mut s: Searcher, x: Index, j: u64, lo: u32, hi: u32, within: [u8]) {
+    let b: u64 = s.cursors[j].b
+    s.cursors[j].seek_block(x, hi)
+    let end: u64 = std.num.min(s.cursors[j].b + 1, s.cursors[j].blocks)
+    while true {
+        b = s.cursors[j].next_block(x, b, end, s.floor)
+        if b >= end { return }
+        s.cursors[j].enter(x, b)
+        s.cursors[j].load(x)
+        s.cursors[j].load_freqs(x)
+        s.start(x, j, lo, hi, 0.0f32)
+        s.finish(within)
+        b += 1
+    }
+}
+
+/// Puts the current block of cursor `j`, from `lo` to `hi`, in the running where its score plus
+/// `rest` could still place.
+@inline
+fn Searcher.start(mut s: Searcher, x: Index, j: u64, lo: u32, hi: u32, rest: f32) {
+    s.n = s.cursors[j].gather(x, lo, hi, rest, s.floor, mut s.docs, mut s.scores)
+}
+
+/// Adds cursor `j` to every document in the running, then drops those that `rest` more could
+/// not save. With `must`, documents without the term are dropped too.
+fn Searcher.refine(mut s: Searcher, x: Index, j: u64, rest: f32, must: bool) {
+    s.n = s.cursors[j].refine(x, s.n, rest, s.floor, must, mut s.docs, mut s.scores)
+}
+
+/// Offers every document still in the running that is in `within`.
+@inline
+fn Searcher.finish(mut s: Searcher, within: [u8]) {
+    if within.len() == 0 {
+        for i in 0..s.n { s.offer(s.docs[i], s.scores[i]) }
+    } else {
+        for i in 0..s.n { if has(within, s.docs[i]) { s.offer(s.docs[i], s.scores[i]) } }
+    }
+}
+
+/// The most cursor `j` can add to any document in `lo..=hi`.
+@inline
+fn Searcher.window_top(mut s: Searcher, x: Index, j: u64, lo: u32, hi: u32) -> f32 {
+    s.cursors[j].seek_block(x, lo)
+    if hi <= s.cursors[j].last { s.cursors[j].here } else { s.cursors[j].top_until(x, hi) }
+}
+
+/// Every term required: walk the rarest and look its documents up in the others.
+fn Searcher.all(mut s: Searcher, x: Index, within: [u8]) {
+    let n: u64 = s.live
+    s.rest.clear()
+    for _ in 0..n { s.rest.push(0.0f32) }
+    let lo: u32 = 0
+    while lo < x.docs {
+        s.cursors[0].seek_block(x, lo)
+        let hi: u32 = s.cursors[0].last
+        if hi == END { return }
+        // rest[j] is the most the terms after j can add in this block.
+        let j: u64 = n - 1
+        let sum: f32 = 0.0f32
+        while j > 0 {
+            s.rest[j] = sum
+            sum += s.window_top(x, j, lo, hi)
+            j -= 1
+        }
+        s.rest[0] = sum
+        if (sum + s.cursors[0].here) * SLACK > s.floor {
+            s.cursors[0].load(x)
+            s.cursors[0].load_freqs(x)
+            s.start(x, 0, lo, hi, sum)
+            for i in 1..n {
+                if s.n == 0 { break }
+                s.refine(x, i, s.rest[i], true)
+            }
+            s.finish(within)
+        }
+        lo = hi + 1
+    }
+}
+
+/// Any term will do. In each window of documents the terms split in two: those that together
+/// could not lift a document over the floor, and the essential rest. Only documents with an
+/// essential term are looked at.
+fn Searcher.any(mut s: Searcher, x: Index, within: [u8]) {
+    let n: u64 = s.live
+    s.order.clear()
+    s.tops.clear()
+    s.rest.clear()
+    for j in 0..n {
+        s.order.push(j)
+        s.tops.push(0.0f32)
+        s.rest.push(0.0f32)
+    }
+    s.rest.push(0.0f32)
+    let most: u64 = s.cursors[n - 1].df.to_u64()
+    s.rare.clear()
+    s.next.clear()
+    for j in 0..n {
+        s.rare.push(s.cursors[j].df.to_u64() * RARE < most)
+        s.next.push(0)
+    }
+    // The shortest stretch worth leaving to a single term: a block of the commonest one.
+    let gap: u32 = (BLOCK * x.docs.to_u64() / most).to_u32()
+    let first: u64 = 0
+    let lo: u32 = 0
+    // How far a window may stretch. Wide windows skip more, but their bounds are looser.
+    let narrow: u32 = std.num.max(REACH, gap)
+    let reach: u32 = narrow
+    while lo < x.docs {
+        // Where every term but one is absent for a while, that one has the stretch to itself.
+        let hi: u32 = x.docs - 1
+        let clear: u32 = hi
+        let near: u64 = 0
+        let only: u64 = 0
+        for j in 0..n {
+            s.cursors[j].seek_block(x, lo)
+            s.next[j] = if s.rare[j] { s.cursors[j].next_doc(x, lo) } else { lo }
+            if s.next[j] > lo && s.next[j] - lo >= gap {
+                clear = std.num.min(clear, s.next[j] - 1)
+            } else {
+                near += 1
+                only = j
+            }
+        }
+        if near < 2 {
+            if near == 1 { s.alone(x, only, lo, clear, within) }
+            lo = clear + 1
+            continue
+        }
+        if hi - lo > reach { hi = lo + reach }
+        let before: u64 = first
+        hi = s.essential_end(first, hi)
+        first = s.split(x, lo, hi)
+        if first < before {
+            // The window was too wide to rule out terms that a narrower one might.
+            reach = narrow
+            hi = s.essential_end(first, std.num.min(hi, lo + reach))
+            first = s.split(x, lo, hi)
+        } else if reach < x.docs {
+            reach *= 2
+        }
+        // Some terms may have only just become essential, with blocks that end sooner.
+        hi = s.essential_end(first, hi)
+        if first == n {
+            first = n - 1
+        } else if first == n - 1 {
+            let j: u64 = s.order[first]
+            s.cursors[j].load(x)
+            s.cursors[j].load_freqs(x)
+            s.start(x, j, lo, hi, s.rest[first])
+            s.lookups(x, first, within)
+        } else {
+            if hi - lo < SPAN.to_u32() || n - first > WIDEST {
+                hi = std.num.min(hi, lo + (SPAN - 1).to_u32())
+                s.add_up(x, first, lo, hi)
+            } else {
+                s.merge(x, first, lo, hi)
+            }
+            s.lookups(x, first, within)
+        }
+        lo = hi + 1
+    }
+}
+
+/// The end of the first block to end among the essential terms present before `hi`, or `hi`.
+fn Searcher.essential_end(s: Searcher, first: u64, hi: u32) -> u32 {
+    let end: u32 = hi
+    for i in first..s.order.len() {
+        let j: u64 = s.order[i]
+        if s.next[j] <= end { end = std.num.min(end, s.cursors[j].last) }
+    }
+    end
+}
+
+/// Orders the terms by the most they can add in `lo..=hi`, and returns how many of the weakest
+/// could not lift a document over the floor together. `rest[i]` is the most the first `i` can add.
+fn Searcher.split(mut s: Searcher, x: Index, lo: u32, hi: u32) -> u64 {
+    let n: u64 = s.order.len()
+    for j in 0..n { s.tops[j] = if s.next[j] > hi { 0.0f32 } else { s.window_top(x, j, lo, hi) } }
+    for i in 1..n {
+        let j: u64 = s.order[i]
+        let p: u64 = i
+        while p > 0 && s.tops[s.order[p - 1]] > s.tops[j] {
+            s.order[p] = s.order[p - 1]
+            p -= 1
+        }
+        s.order[p] = j
+    }
+    let first: u64 = 0
+    for i in 0..n {
+        s.rest[i + 1] = s.rest[i] + s.tops[s.order[i]]
+        if s.rest[i + 1] * SLACK <= s.floor { first = i + 1 }
+    }
+    first
+}
+
+/// Finishes the documents in the running with the terms that were not essential.
+@inline
+fn Searcher.lookups(mut s: Searcher, x: Index, first: u64, within: [u8]) {
+    let i: u64 = first
+    while i > 0 && s.n > 0 {
+        i -= 1
+        s.refine(x, s.order[i], s.rest[i], false)
+    }
+    s.finish(within)
+}
+
+/// Does the work of `add_up` for a wide window with few documents, by merging the terms' lists.
+fn Searcher.merge(mut s: Searcher, x: Index, first: u64, lo: u32, hi: u32) {
+    s.n = 0
+    let last: u64 = s.order.len() - 1
+    for i in first..last + 1 {
+        let j: u64 = s.order[i]
+        let need: f32 = if i == last { s.floor / SLACK - s.rest[first] } else { -1.0f32 }
+        if s.next[j] <= hi {
+            s.cursors[j].load(x)
+            s.cursors[j].load_freqs(x)
+        }
+        s.n = s.cursors[j].merge(x, lo, hi, s.n, need, mut s.docs, s.scores, mut s.docs2, mut s.scores2)
+        std.mem.swap(mut s.docs, mut s.docs2)
+        std.mem.swap(mut s.scores, mut s.scores2)
+    }
+}
+
+/// Adds the essential terms' scores for documents `lo..=hi`, at most `SPAN` of them, and puts
+/// the promising ones in the running.
+fn Searcher.add_up(mut s: Searcher, x: Index, first: u64, lo: u32, hi: u32) {
+    // Which words of `seen` are not empty.
+    let words: u64 = 0
+    for i in first..s.order.len() {
+        let j: u64 = s.order[i]
+        if s.next[j] > hi { continue }
+        s.cursors[j].load(x)
+        s.cursors[j].load_freqs(x)
+        words |= s.cursors[j].add_block(x, lo, hi, mut s.sums, mut s.seen)
+    }
+    s.n = collect(words, lo, s.floor / SLACK - s.rest[first], mut s.seen, mut s.sums, mut s.docs, mut s.scores)
+}
+
+/// Moves the documents marked in `seen`, counted from `lo`, that score over `need` into `docs`
+/// and `scores`; returns how many. Leaves the marked words of `seen` and their `sums` at zero.
+priv fn collect(marked: u64, lo: u32, need: f32, mut seen: [u64], mut sums: [f32], mut docs: [u32], mut scores: [f32]) -> u64
+    requires seen.len() == 64 && sums.len() == 4096 && docs.len() > 4096 && scores.len() > 4096 {
+    let words: u64 = marked
+    let n: u64 = 0
+    while words != 0 {
+        let w: u64 = words.trailing_zeros() & 63
+        words &= words - 1
+        let bits: u64 = seen[w]
+        seen[w] = 0
+        while bits != 0 {
+            let at: u64 = w * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            docs[n] = lo + at.to_u32()
+            scores[n] = sums[at]
+            n += if sums[at] > need { 1 } else { 0 }
+            sums[at] = 0.0f32
+        }
+    }
+    n
+}

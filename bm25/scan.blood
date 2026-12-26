@@ -1,0 +1,569 @@
+namespace sic.bm25
+
+/// A record that is not JSON, or has no key.
+pub struct BadRecord {
+    /// Where in the source it went wrong.
+    pub at: u64
+    pub why: str
+}
+
+/// How deep the lists and objects of a record may be.
+priv const DEPTH: u64 = 64
+/// How many of a record's strings are remembered in case one comes up again.
+priv const REMEMBERED: u64 = 64
+/// Low bits of a posting that give the position within a page. Each record starts a new page.
+priv const PAGE: u64 = 8
+
+/// The words of one text field, in order, record after record. Number 0 stands between the values
+/// of a list, so that no phrase runs from one into the next.
+priv struct TextLog {
+    priv words: Vec<u32>
+    /// Where each record's words start, and the end.
+    priv starts: Vec<u32>
+    priv gaps: u32
+    priv norms: Vec<u8>
+    priv tokens: u64
+    /// How many records have the field.
+    priv filled: u32
+}
+
+/// The values of one column, record after record.
+priv struct ColumnLog {
+    priv lex: Lexicon
+    priv values: Vec<u32>
+    priv starts: Vec<u32>
+}
+
+/// A string that has been split: `[from, to)` of the source, with its closing quote, gave the words
+/// `[first, end)` of a field.
+@derive(Copy)
+priv struct Split {
+    priv head: u64
+    priv from: u64
+    priv to: u64
+    priv field: u32
+    priv first: u32
+    priv end: u32
+}
+
+/// One worker's reading of a piece of the source.
+struct Scan {
+    priv lex: Lexicon
+    priv texts: Vec<TextLog>
+    priv columns: Vec<ColumnLog>
+    /// Where each record is in the document file, and its version.
+    priv at: Vec<u64>
+    priv len: Vec<u32>
+    priv versions: Vec<u64>
+    /// This record's strings.
+    priv splits: Vec<Split>
+    priv word: std.bytes.Bytes
+    priv string: std.bytes.Bytes
+}
+
+/// The part of the vocabulary that a word starting with `key` is in, when it is cut at `cuts` into
+/// parts that are merged separately. `key` is eight bytes, the
+/// first the highest.
+@inline
+priv fn part_of(cuts: [u64], key: u64) -> u64 {
+    let lo: u64 = 0
+    let n: u64 = cuts.len()
+    while n > 0 {
+        let half: u64 = (n + 1) / 2
+        lo += if cuts[lo + half - 1] <= key { half } else { 0 }
+        n -= half
+    }
+    lo
+}
+
+fn Scan.new(x: Schema, room: u64) -> Scan {
+    let texts: Vec<TextLog> = []
+    for _ in x.texts { texts.push(TextLog { words: [], starts: [0], gaps: 0, norms: [], tokens: 0, filled: 0 }) }
+    let columns: Vec<ColumnLog> = []
+    for _ in x.columns { columns.push(ColumnLog { lex: Lexicon.new(16), values: [], starts: [0] }) }
+    Scan {
+        lex: Lexicon.new(room), texts, columns, at: [], len: [], versions: [], splits: []
+        word: std.bytes.Bytes.new(), string: std.bytes.Bytes.new()
+    }
+}
+
+/// Where the first `"` or `\` from `at` on is, or `end`.
+@inline
+priv fn string_stop(src: [u8], at: u64, end: u64) -> u64 requires end <= src.len() {
+    let i: u64 = at
+    while i + 16 <= end {
+        let v: simd<u8, 16> = std.simd.u8x16.load(src, i)
+        let hit: u32 = ((v == std.simd.u8x16.splat('"')) | (v == std.simd.u8x16.splat('\\'))).bitmask()
+        if hit != 0 { return i + hit.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < end && src[i] != '"' && src[i] != '\\' { i += 1 }
+    i
+}
+
+/// Moves `at` from inside a string to after its closing quote; returns whether it has escapes.
+@inline
+priv fn skip_string(src: [u8], mut at: u64, end: u64) -> bool fails { BadRecord } {
+    let escaped: bool = false
+    while true {
+        at = string_stop(src, at, end)
+        if at >= end { fail BadRecord { at, why: "a string does not end" } }
+        at += 1
+        if src[at - 1] == '"' { return escaped }
+        escaped = true
+        at += 1
+    }
+    escaped
+}
+
+@inline
+priv fn skip_space(src: [u8], mut at: u64, end: u64) {
+    while at < end && src[at] <= 32 { at += 1 }
+}
+
+/// Moves past the next byte that is not a space, which has to be `c`.
+@inline
+priv fn expect(src: [u8], mut at: u64, end: u64, c: u8) fails { BadRecord } {
+    skip_space(src, mut at, end)
+    if at >= end || src[at] != c { fail BadRecord { at, why: "this is not JSON" } }
+    at += 1
+}
+
+/// Moves to where a number, `true`, `false` or `null` ends.
+@inline
+@overflow(wrap)
+priv fn skip_plain(src: [u8], mut at: u64, end: u64) fails { BadRecord } {
+    let from: u64 = at
+    while at < end && (src[at] == '+' || src[at] == '-' || src[at] == '.' || CLASS[src[at].to_u64()] - 1 < 2) { at += 1 }
+    if at == from { fail BadRecord { at, why: "this is not JSON" } }
+}
+
+/// Moves past a value nobody asked for.
+priv fn skip_value(src: [u8], mut at: u64, end: u64) fails { BadRecord } {
+    let depth: u64 = 0
+    while true {
+        skip_space(src, mut at, end)
+        if at >= end { fail BadRecord { at, why: "the record is cut short" } }
+        let c: u8 = src[at]
+        if c == '"' {
+            at += 1
+            let _ = skip_string(src, mut at, end)?
+        } else if c == '{' || c == '[' {
+            depth += 1
+            at += 1
+        } else if c == '}' || c == ']' {
+            if depth == 0 { fail BadRecord { at, why: "this is not JSON" } }
+            depth -= 1
+            at += 1
+        } else if depth > 0 && (c == ',' || c == ':') {
+            at += 1
+            continue
+        } else {
+            skip_plain(src, mut at, end)?
+        }
+        if depth == 0 { return }
+    }
+}
+
+priv fn hex4(src: [u8], at: u64, end: u64) -> Option<u32> {
+    if at + 4 > end { return .None }
+    let x: u32 = 0
+    for i in 0..4 {
+        let c: u8 = src[at + i]
+        let d: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if (c | 32) >= 'a' && (c | 32) <= 'f' {
+            (c | 32) - 'a' + 10
+        } else {
+            return .None
+        }
+        x = (x << 4) | d.to_u32()
+    }
+    .Some(x)
+}
+
+/// Appends the inside of a JSON string with its escapes undone.
+priv fn unescape(s: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.len() {
+        let stop: u64 = string_stop(s, i, s.len())
+        out.push_bytes(s[i..stop])
+        if stop + 1 >= s.len() { return }
+        let c: u8 = s[stop + 1]
+        i = stop + 2
+        if c != 'u' {
+            out.push_byte(if c == 'n' { 10 } else if c == 't' { 9 } else if c == 'r' { 13 } else if c == 'b' { 8 } else if c == 'f' { 12 } else { c })
+            continue
+        }
+        let x: u32 = hex4(s, i, s.len()) ?? 0xFFFD
+        i = std.num.min(i + 4, s.len())
+        if x >= 0xD800 && x < 0xE000 {
+            let low: u32 = if x < 0xDC00 && i + 6 <= s.len() && s[i] == '\\' && s[i + 1] == 'u' { hex4(s, i + 2, s.len()) ?? 0 } else { 0 }
+            if low >= 0xDC00 && low < 0xE000 {
+                x = 0x10000 + ((x - 0xD800) << 10) + (low - 0xDC00)
+                i += 6
+            } else {
+                x = 0xFFFD
+            }
+        }
+        let _ = out.push_scalar(x)
+    }
+}
+
+/// Reads one record into the logs, moving `at` past it.
+fn Scan.record(mut s: Scan, src: [u8], mut at: u64, end: u64, x: Schema, f: Folds) fails { BadRecord } {
+    let from: u64 = at
+    s.splits.clear()
+    expect(src, mut at, end, '{')?
+    s.object(src, mut at, end, x, f, 0, 0)?
+    s.at.push(from)
+    s.len.push((at - from).to_u32())
+    for i in 0..s.columns.len() {
+        let n: u32 = s.columns[i].values.len().to_u32()
+        if i == 0 && n != s.columns[0].starts.len().to_u32() { fail BadRecord { at: from, why: "a record needs one key" } }
+        s.columns[i].starts.push(n)
+    }
+    for i in 0..s.texts.len() {
+        let all: u32 = s.texts[i].words.len().to_u32()
+        let n: u32 = all - s.texts[i].starts[s.texts[i].starts.len() - 1] - s.texts[i].gaps
+        s.texts[i].starts.push(all)
+        s.texts[i].gaps = 0
+        s.texts[i].norms.push(norm_of(n))
+        s.texts[i].tokens += n.to_u64()
+        s.texts[i].filled += if n > 0 { 1 } else { 0 }
+    }
+}
+
+/// Reads an object from after its opening brace to after its closing one.
+fn Scan.object(mut s: Scan, src: [u8], mut at: u64, end: u64, x: Schema, f: Folds, node: u64, depth: u64) fails { BadRecord } {
+    if depth == DEPTH { fail BadRecord { at, why: "the record is too deep" } }
+    skip_space(src, mut at, end)
+    if at < end && src[at] == '}' {
+        at += 1
+        return
+    }
+    // Records tend to have the same names in the same order, so the search for a name starts after
+    // the last one found.
+    let near: u64 = 0
+    let inner: [u32] = x.nodes[node].inner
+    while true {
+        expect(src, mut at, end, '"')?
+        let found: u64 = 0
+        let i: u64 = near
+        for _ in 0..inner.len() {
+            if i >= inner.len() { i = 0 }
+            let name: [u8] = x.nodes[inner[i].to_u64()].name
+            i += 1
+            if at + name.len() <= end && src[at] == name[0] && src[at..at + name.len()].eq(name) {
+                found = inner[i - 1].to_u64()
+                near = i
+                at += name.len()
+                break
+            }
+        }
+        if found == 0 {
+            let from: u64 = at
+            if skip_string(src, mut at, end)? {
+                let name = std.bytes.Bytes.new()
+                unescape(src[from..at - 1], mut name)
+                name.push_byte('"')
+                for j in inner { if x.nodes[j.to_u64()].name.view_of().eq(name) { found = j.to_u64() } }
+            }
+        }
+        expect(src, mut at, end, ':')?
+        if found == 0 { skip_value(src, mut at, end)? } else { s.value(src, mut at, end, x, f, found, depth + 1)? }
+        skip_space(src, mut at, end)
+        if at >= end { fail BadRecord { at, why: "the record is cut short" } }
+        at += 1
+        if src[at - 1] == '}' { return }
+        if src[at - 1] != ',' { fail BadRecord { at: at - 1, why: "this is not JSON" } }
+    }
+}
+
+/// Reads one value of the path `node`.
+fn Scan.value(mut s: Scan, src: [u8], mut at: u64, end: u64, x: Schema, f: Folds, node: u64, depth: u64) fails { BadRecord } {
+    if depth == DEPTH { fail BadRecord { at, why: "the record is too deep" } }
+    skip_space(src, mut at, end)
+    if at >= end { fail BadRecord { at, why: "the record is cut short" } }
+    let c: u8 = src[at]
+    if c == '{' {
+        at += 1
+        s.object(src, mut at, end, x, f, node, depth)?
+    } else if c == '[' {
+        at += 1
+        skip_space(src, mut at, end)
+        if at < end && src[at] == ']' {
+            at += 1
+            return
+        }
+        while true {
+            s.value(src, mut at, end, x, f, node, depth + 1)?
+            skip_space(src, mut at, end)
+            if at >= end { fail BadRecord { at, why: "the record is cut short" } }
+            at += 1
+            if src[at - 1] == ']' { return }
+            if src[at - 1] != ',' { fail BadRecord { at: at - 1, why: "this is not JSON" } }
+        }
+    } else if c == '"' {
+        at += 1
+        let from: u64 = at
+        let text: u32 = x.nodes[node].text
+        if text != 0 { s.text(src, mut at, end, f, (text - 1).to_u64())? }
+        if x.nodes[node].columns.len() == 0 {
+            if text == 0 { let _ = skip_string(src, mut at, end)? }
+            return
+        }
+        at = from
+        if skip_string(src, mut at, end)? {
+            let string = std.mem.replace(mut s.string, std.bytes.Bytes.new())
+            string.clear()
+            unescape(src[from..at - 1], mut string)
+            s.keep(string, x, f, node)
+            s.string = move string
+        } else {
+            s.keep(src[from..at - 1], x, f, node)
+        }
+    } else {
+        let from: u64 = at
+        skip_plain(src, mut at, end)?
+        if src[from] != 'n' { s.keep(src[from..at], x, f, node) }
+    }
+}
+
+/// Adds a value to every column of the path `node`.
+fn Scan.keep(mut s: Scan, value: [u8], x: Schema, f: Folds, node: u64) {
+    for c in x.nodes[node].columns {
+        let i: u64 = c.to_u64()
+        let id: u32 = 0
+        match x.columns[i].kind {
+            .Number => {
+                let .Some(v) = number(value) else { continue }
+                id = s.columns[i].lex.id(Key { k0: number_key(v).swap_bytes(), k1: 0, len: 8 }, value)
+            },
+            .Folded => {
+                s.word.clear()
+                f.fold(value, mut s.word)
+                id = s.columns[i].lex.id(key_of(s.word), s.word)
+            },
+            _ => id = s.columns[i].lex.id(key_of(value), value),
+        }
+        s.columns[i].values.push(id)
+    }
+}
+
+/// A number whose order among others is that of `x` among theirs.
+priv fn number_key(x: f64) -> u64 {
+    let b: u64 = (if x == 0.0 { 0.0 } else { x }).to_bits()
+    if b >> 63 == 1 { ~b } else { b | (1u64 << 63) }
+}
+
+/// A number as columns keep it.
+pub fn number_bytes(x: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(number_key(x))
+    b.into_vec()
+}
+
+/// The number that [[number_bytes]] made these of.
+fn number_of(v: [u8]) -> f64 {
+    let b: u64 = std.bytes.load_u64_le(v, 0).swap_bytes()
+    std.f64.from_bits(if b >> 63 == 1 { b & ~(1u64 << 63) } else { ~b })
+}
+
+priv fn number(s: [u8]) -> Option<f64> {
+    let n: u64 = 0
+    let at: u64 = if s.len() > 0 && s[0] == '-' { 1 } else { 0 }
+    let from: u64 = at
+    while at < s.len() && at < from + 15 && s[at] >= '0' && s[at] <= '9' {
+        n = n * 10 + (s[at] - '0').to_u64()
+        at += 1
+    }
+    if at == s.len() && at > from { return .Some(if from == 1 { -n.to_f64() } else { n.to_f64() }) }
+    match try std.text.from_utf8_slice(s) {
+        .Ok(t) => (try std.num.parse_f64(t)).ok(),
+        .Err(_) => .None,
+    }
+}
+
+/// Splits a string, from after its opening quote, into words of a field. Leaves `at` after the
+/// string.
+fn Scan.text(mut s: Scan, src: [u8], mut at: u64, end: u64, f: Folds, field: u64) fails { BadRecord } {
+    let from: u64 = at
+    // Moved out so that adding a word touches one buffer only.
+    let words = std.mem.replace(mut s.texts[field].words, [])
+    if words.len().to_u32() > s.texts[field].starts[s.texts[field].starts.len() - 1] {
+        words.push(0)
+        s.texts[field].gaps += 1
+    }
+    let first: u64 = words.len()
+    // Records repeat themselves: a title is often in a list of everything to search, too.
+    let head: u64 = if at + 8 <= end { std.bytes.load_u64_le(src, at) } else { 0 }
+    for p in s.splits {
+        if p.head == head && at + (p.to - p.from) <= end && src[p.from..p.to].eq(src[at..at + (p.to - p.from)]) {
+            if p.field.to_u64() == field {
+                for i in p.first.to_u64()..p.end.to_u64() { words.push(words[i]) }
+            } else {
+                for i in p.first.to_u64()..p.end.to_u64() { words.push(s.texts[p.field.to_u64()].words[i]) }
+            }
+            at += p.to - p.from
+            s.texts[field].words = move words
+            return
+        }
+    }
+    while true {
+        let k: Key = next_token(src, mut at, end, true, f, mut s.word)
+        if k.len == 0 { break }
+        if k.len == ESCAPED.len {
+            words.truncate(first)
+            at = from
+            let _ = skip_string(src, mut at, end)?
+            s.string.clear()
+            unescape(src[from..at - 1], mut s.string)
+            let i: u64 = 0
+            while true {
+                let k: Key = next_token(s.string, mut i, s.string.len(), false, f, mut s.word)
+                if k.len == 0 { break }
+                words.push(s.lex.id(k, s.word))
+            }
+            at -= 1
+            break
+        }
+        words.push(s.lex.id(k, s.word))
+    }
+    let last: u64 = words.len()
+    s.texts[field].words = move words
+    if at >= end || src[at] != '"' { fail BadRecord { at, why: "a string does not end" } }
+    at += 1
+    if s.splits.len() < REMEMBERED {
+        s.splits.push(Split { head, from, to: at, field: field.to_u32(), first: first.to_u32(), end: last.to_u32() })
+    }
+}
+
+/// One text field of a piece of the source, turned around: for each word, where it is.
+struct TextRun {
+    priv norms: Vec<u8>
+    priv tokens: u64
+    priv filled: u32
+    /// The record number and first position of each page, one per half.
+    priv pages: Vec<u64>
+    /// The words that occur, as places in `Run.words`.
+    priv words: Vec<u32>
+    /// Where each one's part of `posts` ends.
+    priv ends: Vec<u32>
+    priv posts: Vec<u32>
+    /// Where each part's entries of `words` start, and the end.
+    priv parts: Vec<u32>
+}
+
+/// A piece of the source, read and turned around.
+struct Run {
+    /// Where each record is in the document file, and its version.
+    priv at: Vec<u64>
+    priv len: Vec<u32>
+    priv versions: Vec<u64>
+    /// Ordered by part, and in a part in the order first seen.
+    priv words: Vec<Word>
+    priv long: std.bytes.Bytes
+    /// Where each part's `words` start, and the end.
+    priv parts: Vec<u32>
+    priv texts: Vec<TextRun>
+    priv columns: Vec<ColumnLog>
+}
+
+fn Scan.finish(move s: Scan, cuts: Vec<u64>) -> Run {
+    let n: u64 = s.lex.words.len()
+    let part: Vec<u32> = Vec.with_capacity<u32>(n)
+    let parts: Vec<u32> = Vec.filled<u32>(cuts.len() + 2, 0)
+    for w in s.lex.words {
+        let p: u64 = part_of(cuts, w.k0.swap_bytes())
+        part.push(p.to_u32())
+        parts[p + 1] += 1
+    }
+    // The first word is the gap, which has no place.
+    parts[1 + part[0].to_u64()] -= 1
+    for p in 0..cuts.len() + 1 { parts[p + 1] += parts[p] }
+    let next: Vec<u32> = parts.clone()
+    let order: Vec<u32> = Vec.filled<u32>(n - 1, 0)
+    for t in 1..n {
+        let p: u64 = part[t].to_u64()
+        order[next[p].to_u64()] = t.to_u32()
+        next[p] += 1
+    }
+    let words: Vec<Word> = Vec.with_capacity<Word>(n)
+    for t in order { words.push(s.lex.words[t.to_u64()]) }
+    let texts: Vec<TextRun> = []
+    for x in move s.texts { texts.push(turn(move x, order, parts)) }
+    // The merge goes by the words' numbers and needs no lookups.
+    for i in 0..s.columns.len() { s.columns[i].lex.slots = [] }
+    Run { at: move s.at, len: move s.len, versions: move s.versions, words, long: move s.lex.long, parts, texts, columns: move s.columns }
+}
+
+priv fn turn(move x: TextLog, order: Vec<u32>, parts: Vec<u32>) -> TextRun {
+    let next: Vec<u32> = Vec.filled<u32>(order.len() + 1, 0)
+    for w in x.words { next[w.to_u64()] += 1 }
+    let words: Vec<u32> = []
+    let ends: Vec<u32> = []
+    let own: Vec<u32> = [0]
+    let sum: u32 = 0
+    for p in 0..parts.len() - 1 {
+        for i in parts[p].to_u64()..parts[p + 1].to_u64() {
+            let t: u64 = order[i].to_u64()
+            let c: u32 = next[t]
+            if c == 0 { continue }
+            next[t] = sum
+            sum += c
+            words.push(i.to_u32())
+            ends.push(sum)
+        }
+        own.push(words.len().to_u32())
+    }
+    let posts: Vec<u32> = Vec.filled<u32>(sum.to_u64(), 0)
+    let pages: Vec<u64> = []
+    for d in 0..x.starts.len() - 1 {
+        let from: u64 = x.starts[d].to_u64()
+        let end: u64 = x.starts[d + 1].to_u64()
+        let start: u64 = pages.len() << PAGE
+        let pos: u64 = 0
+        while pos < end - from {
+            pages.push((d << 32) | pos)
+            pos += 1u64 << PAGE
+        }
+        for i in from..end {
+            let t: u64 = x.words[i].to_u64()
+            if t == 0 { continue }
+            posts[next[t].to_u64()] = (start + (i - from)).to_u32()
+            next[t] += 1
+        }
+    }
+    TextRun { norms: move x.norms, tokens: x.tokens, filled: x.filled, pages, words, ends, posts, parts: own }
+}
+
+/// Reads whole records up to `to`. Bytes beyond it may be looked at, but not used.
+priv fn read_lines(src: [u8], to: u64, x: Schema, f: Folds) -> Scan fails { BadRecord } {
+    let s = Scan.new(x, SMALLEST_LEXICON)
+    let at: u64 = 0
+    while true {
+        skip_space(src, mut at, to)
+        if at >= to { return s }
+        s.record(src, mut at, to, x, f)?
+        s.versions.push(0)
+    }
+    s
+}
+
+/// Reads some records, wherever in `src` they are.
+priv fn read_records(src: [u8], records: [Record], x: Schema, f: Folds) -> Scan fails { BadRecord } {
+    let s = Scan.new(x, SMALLEST_LEXICON)
+    for r in records {
+        let at: u64 = r.from
+        skip_space(src, mut at, r.to)
+        s.record(src, mut at, r.to, x, f)?
+        skip_space(src, mut at, r.to)
+        if at < r.to { fail BadRecord { at, why: "there is something after the record" } }
+        s.versions.push(r.version)
+    }
+    s
+}
+
+/// Slots a worker's lexicon starts with.
+priv const SMALLEST_LEXICON: u64 = 1 << 12

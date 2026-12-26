@@ -1,0 +1,591 @@
+namespace sic.bm25
+
+// A store is a directory:
+//   schema     what is indexed
+//   docs       every record as it was given, appended and never changed. What is written after the
+//              store was made comes in frames, see `Frame`, so that this is also the journal
+//   N.seg      segments
+//   manifest   which segments count, which of their records are gone, and how far into `docs` they
+//              reach; replaced as a whole. What `docs` has beyond is indexed again when opened
+
+priv const FRAME: u64 = 0x4652_414d_4544_4f43
+priv const MANIFEST: u64 = 0x3130_5453_4546_4e4d
+/// Bytes of a frame before its tables: `FRAME`, a hash of all that follows the hash, then the
+/// lengths of the tables and the records, and how many puts and drops there are.
+priv const FRAME_HEAD: u64 = 48
+/// Seconds a deleted record's version is remembered.
+priv const REMEMBER: u64 = 3600
+/// As many segments of about the same size are merged into one.
+priv const FEW_SEGMENTS: u64 = 8
+
+/// The store cannot be used as it is.
+pub struct BadStore { pub why: str }
+
+/// A segment kept open.
+pub linear struct Piece {
+    priv map: std.ReadMap
+    priv layout: Layout
+    priv number: u64
+}
+
+pub fn Piece.view_of(p: Piece) -> Segment { Segment { layout: p.layout, file: p.map.view_of() } }
+
+priv fn Piece.close(move p: Piece) {
+    let Piece { map, .. } = move p
+    close_map(move map)
+}
+
+/// What a store held at some moment: segments, by number, and what of them counts.
+pub struct Snapshot {
+    priv numbers: Vec<u64>
+    /// Per segment, the records that still count, and how many those are.
+    priv live: Vec<DocSet>
+    priv counts: Vec<u32>
+    /// Per text field.
+    pub scales: Vec<Scale>
+}
+
+pub fn Snapshot.records(s: Snapshot) -> u64 {
+    let n: u64 = 0
+    for c in s.counts { n += c.to_u64() }
+    n
+}
+
+/// A version that outlives its record, so that an older write arriving late is still refused.
+@derive(Copy)
+struct Tomb {
+    priv version: u64
+    /// When it was made, in seconds.
+    priv at: u64
+}
+
+pub linear struct Store {
+    pub schema: Schema
+    priv dir: str
+    priv folds: Folds
+    priv docs: std.os.Fd
+    /// Where the next frame goes.
+    priv end: u64
+    /// Up to where the manifest's segments reach.
+    priv settled: u64
+    /// The number of the next segment.
+    priv next: u64
+    priv tombs: Map<Vec<u8>, Tomb>
+    priv pieces: Vec<Piece>
+    pub now: Snapshot
+    /// Segments no longer needed once the manifest says so.
+    priv spent: Vec<u64>
+}
+
+/// Writes to a store, done together or not at all. If a key comes up more than once, they count one
+/// after another.
+pub struct Batch {
+    /// Where the puts' records are.
+    pub bytes: std.bytes.Bytes
+    pub writes: Vec<Write>
+}
+
+pub struct Write {
+    pub key: Vec<u8>
+    /// A write is refused if the record has a higher version.
+    pub version: u64
+    /// Where in `Batch.bytes` the record is; `.None` deletes it.
+    pub record: Option<(u64, u64)>
+}
+
+pub fn Batch.new() -> Batch { Batch { bytes: std.bytes.Bytes.new(), writes: [] } }
+
+/// Adds or replaces the record with this key.
+pub fn Batch.put(mut b: Batch, key: [u8], version: u64, record: [u8]) {
+    let from: u64 = b.bytes.len()
+    b.bytes.push_bytes(record)
+    b.writes.push(Write { key: key.to_vec(), version, record: .Some((from, b.bytes.len())) })
+}
+
+pub fn Batch.delete(mut b: Batch, key: [u8], version: u64) { b.writes.push(Write { key: key.to_vec(), version, record: .None }) }
+
+@derive(Copy, Eq)
+pub enum Outcome { Created, Updated, Deleted, Missing, Refused }
+
+/// Where a key's record is.
+@derive(Copy)
+struct Place {
+    priv piece: u32
+    priv doc: u32
+    priv version: u64
+}
+
+fn Store.path(s: Store, n: u64) -> str { "${s.dir}/$n.seg" }
+
+priv fn open_piece(path: str, number: u64) -> Piece needs { std.sys.Fs } fails { std.sys.IoError, BadIndex } {
+    let map = map_file(path)?
+    match try Layout.read(map.view_of()) {
+        .Ok(layout) => Piece { map, layout, number },
+        .Err(e) => {
+            close_map(move map)
+            fail e
+        },
+    }
+}
+
+/// Makes a store out of the records in a file, one JSON object a line. If a key comes up twice,
+/// the last one counts.
+pub fn Store.load(dir: str, schema: str, from: str) -> (Store, Built)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, BadIndex, BadSchema, BadRecord } {
+    let x = Schema.parse(schema)?
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/schema", schema)?
+    // Where the file system can, this shares the bytes instead.
+    let _ = std.sys.Fs.copy_file(from, "$dir/docs")?
+    let map = map_file("$dir/docs")?
+    defer close_map(move map)
+    let s = Store {
+        schema: x, dir: dir.clone(), folds: Folds.new(), docs: std.sys.Fs.open("$dir/docs", .ReadWrite)?, end: map.view_of().len(), settled: 0, next: 2
+        tombs: Map.new(), pieces: [], now: Snapshot { numbers: [], live: [], counts: [], scales: [] }, spent: []
+    }
+    errdefer Store.close(move s)
+    let built = build(Source { bytes: map.view_of(), shift: 0, records: [] }, s.schema, s.folds, s.path(1), s.docs)?
+    s.pieces.push(open_piece(s.path(1), 1)?)
+    let docs: u32 = s.pieces[0].layout.docs
+    let live = DocSet.every(docs)
+    let keys: ColumnView = s.pieces[0].view_of().column(0)
+    if keys.values < docs {
+        for r in 0..keys.values {
+            let (from, to) = keys.having(r)
+            for i in from..to - 1 { live.drop(keys.doc(i)) }
+        }
+    }
+    s.now = snapshot(s.pieces, [1], [live], s.schema)
+    s.settle()?
+    (s, built)
+}
+
+priv fn piece_of(pieces: Vec<Piece>, number: u64) -> u64 {
+    for i in 0..pieces.len() { if pieces[i].number == number { return i } }
+    // Only a snapshot from before a `settle` gets here.
+    pieces.len()
+}
+
+/// A segment of a snapshot, by its place there.
+fn Store.segment(s: Store, now: Snapshot, i: u64) -> Segment { s.pieces[piece_of(s.pieces, now.numbers[i])].view_of() }
+
+priv fn snapshot(pieces: Vec<Piece>, move numbers: Vec<u64>, move live: Vec<DocSet>, x: Schema) -> Snapshot {
+    let counts: Vec<u32> = []
+    for l in live { counts.push(l.count()) }
+    let scales: Vec<Scale> = []
+    for f in 0..x.texts.len() {
+        let tokens: u64 = 0
+        let filled: u32 = 0
+        for n in numbers {
+            let t: TextLayout = pieces[piece_of(pieces, n)].layout.texts[f]
+            tokens += t.tokens
+            filled += t.filled
+        }
+        scales.push(Scale.new(tokens, filled))
+    }
+    Snapshot { numbers, live, counts, scales }
+}
+
+/// A record as it was given.
+pub fn Store.record(s: Store, now: Snapshot, h: Hit) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, BadIndex } {
+    let (from, to) = s.segment(now, h.segment.to_u64()).span(h.doc)
+    try { read_all_at(s.docs, from, to)? } catch {
+        BadRecord { at, why } => fail BadIndex { why },
+        _ => ?,
+    }
+}
+
+priv fn seconds_now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { docs, pieces, .. } = move s
+    std.sys.Fs.close_quiet(move docs)
+    pieces.drain_with { move p => Piece.close(move p) }
+}
+
+/// Writes a batch: once this returns, it is on disk and new snapshots have it. Tells what became
+/// of every write.
+pub fn Store.write(mut s: Store, b: Batch) -> Vec<Outcome>
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, BadIndex, BadRecord } {
+    let head: std.bytes.Bytes = frame_head(b)
+    let at: u64 = s.end
+    // The disk takes its time, so the batch is indexed meanwhile. If its records turn out bad,
+    // what was written is cut off again.
+    errdefer { let _ = try std.sys.Fs.truncate(s.docs, at) }
+    let docs = s.docs
+    let bytes: [u8] = b.bytes
+    let ready: Ready = scope {
+        let save = fork { save_frame(docs, at, head, bytes)? }
+        let prepared = s.try_prepare(b, at + head.len())
+        match std.tasks.Task.join(move save) {
+            .Ok(_) => match move prepared {
+                .Ready { ready } => move ready,
+                .Bad { at, why } => fail BadRecord { at, why },
+                .Broken { why } => fail BadIndex { why },
+                .Io { error } => fail error,
+            },
+            .Err(e) => {
+                match move prepared {
+                    .Ready { ready } => Ready.drop_it(move ready),
+                    .Bad { .. } => (),
+                    .Broken { .. } => (),
+                    .Io { .. } => (),
+                }
+                fail e
+            },
+        }
+    }
+    s.end = at + head.len() + b.bytes.len()
+    s.publish(b, move ready)
+}
+
+priv fn save_frame(docs: std.os.Fd, at: u64, head: [u8], records: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_all_at(docs, at, head)?
+    write_all_at(docs, at + head.len(), records)?
+    std.sys.Fs.sync(docs, .Stable)?
+}
+
+/// A batch as `docs` keeps it, up to its records. The hash covers those too, so that a frame cut
+/// short by a crash can be told from a whole one.
+priv fn frame_head(b: Batch) -> std.bytes.Bytes {
+    let table = std.bytes.Bytes.new()
+    for w in b.writes {
+        table.push_u64_le(w.version)
+        let (from, to) = w.record ?? (std.u64.MAX, 0)
+        table.push_u64_le(from)
+        table.push_u64_le(to)
+        table.push_u64_le(w.key.len())
+    }
+    for w in b.writes { table.push_bytes(w.key) }
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEAD + table.len())
+    out.push_u64_le(FRAME)
+    out.push_u64_le(frame_hash(table, b.bytes))
+    for x in [table.len(), b.bytes.len(), b.writes.len(), 0] { out.push_u64_le(x) }
+    out.push_bytes(table)
+    out
+}
+
+priv fn frame_hash(table: [u8], records: [u8]) -> u64 { std.hash.wyhash(records, std.hash.wyhash(table, FRAME)) }
+
+/// The batch at `at` of `docs`, and where the next one starts. Nothing if there is no whole one.
+priv fn read_frame(docs: [u8], at: u64) -> Option<(Batch, u64, u64)> {
+    if at + FRAME_HEAD > docs.len() || std.bytes.load_u64_le(docs, at) != FRAME { return .None }
+    let left: u64 = docs.len() - at - FRAME_HEAD
+    let (table, records, writes) = (std.bytes.load_u64_le(docs, at + 16), std.bytes.load_u64_le(docs, at + 24), std.bytes.load_u64_le(docs, at + 32))
+    if table > left || records > left - table || writes > table / 32 { return .None }
+    let t: [u8] = docs[at + FRAME_HEAD..at + FRAME_HEAD + table]
+    let from: u64 = at + FRAME_HEAD + table
+    let bytes: [u8] = docs[from..from + records]
+    if frame_hash(t, bytes) != std.bytes.load_u64_le(docs, at + 8) { return .None }
+    let b = Batch { bytes: std.bytes.Bytes.new(), writes: [] }
+    b.bytes.push_bytes(bytes)
+    let key: u64 = writes * 32
+    for i in 0..writes {
+        let (from, to, len) = (std.bytes.load_u64_le(t, i * 32 + 8), std.bytes.load_u64_le(t, i * 32 + 16), std.bytes.load_u64_le(t, i * 32 + 24))
+        b.writes.push(Write {
+            key: t[key..key + len].to_vec(), version: std.bytes.load_u64_le(t, i * 32)
+            record: if from == std.u64.MAX { .None } else { .Some((from, to)) }
+        })
+        key += len
+    }
+    .Some((b, from, from + records))
+}
+
+/// What a batch comes to, indexed but not yet part of the store.
+linear struct Ready {
+    priv outcomes: Vec<Outcome>
+    /// The records that are replaced or deleted.
+    priv gone: Vec<Place>
+    /// The writes that are the last of their key, and count.
+    priv last: Vec<u32>
+    /// The records to be added, if any.
+    priv piece: Option<Piece>
+}
+
+priv linear enum Prepared { Ready { ready: Ready }, Bad { at: u64, why: str }, Broken { why: str }, Io { error: std.sys.IoError } }
+
+/// `prepare`, with its failures as a value, for they have to wait until the frame is written.
+priv fn Store.try_prepare(s: Store, b: Batch, shift: u64) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    try { Prepared.Ready { ready: s.prepare(b, shift)? } } catch {
+        BadRecord { at, why } => Prepared.Bad { at, why },
+        BadIndex { why } => Prepared.Broken { why },
+        e => Prepared.Io { error: e },
+    }
+}
+
+priv fn Ready.drop_it(move r: Ready) {
+    let Ready { piece, .. } = move r
+    match move piece { .Some(p) => Piece.close(move p), .None => () }
+}
+
+/// Decides every write of a batch and indexes the records that remain, which `docs` has from
+/// `shift` on.
+priv fn Store.prepare(s: Store, b: Batch, shift: u64) -> Ready
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, BadIndex, BadRecord } {
+    let order: Vec<u32> = []
+    for i in 0..b.writes.len() { order.push(i.to_u32()) }
+    order.sort_by { i, j =>
+        match std.bytes.cmp(b.writes[i.to_u64()].key, b.writes[j.to_u64()].key) { .Equal => i.cmp(j), o => o }
+    }
+    let places: Vec<Option<Place>> = s.find_all(b, order)
+    let outcomes: Vec<Outcome> = Vec.filled<Outcome>(b.writes.len(), Outcome.Refused)
+    let gone: Vec<Place> = []
+    let last: Vec<u32> = []
+    let records: Vec<Record> = []
+    let at: u64 = 0
+    while at < order.len() {
+        let key: [u8] = b.writes[order[at].to_u64()].key
+        let there: bool = places[at] is .Some(_)
+        let version: u64 = match places[at] {
+            .Some(p) => p.version,
+            .None => match s.tombs.get_view(key.to_vec()) { .Some(t) => t.version, .None => 0 },
+        }
+        let first: u64 = at
+        let counts: Option<u32> = .None
+        while at < order.len() && b.writes[order[at].to_u64()].key.view_of().eq(key) {
+            let i: u32 = order[at]
+            let w: Write = b.writes[i.to_u64()]
+            at += 1
+            if w.version < version { continue }
+            version = w.version
+            outcomes[i.to_u64()] = if w.record is .Some(_) {
+                if there { .Updated } else { .Created }
+            } else {
+                if there { .Deleted } else { .Missing }
+            }
+            there = w.record is .Some(_)
+            counts = .Some(i)
+        }
+        let .Some(i) = counts else { continue }
+        last.push(i)
+        if places[first] is .Some(p) { gone.push(p) }
+        if b.writes[i.to_u64()].record is .Some((from, to)) { records.push(Record { from, to, version }) }
+    }
+    if records.len() == 0 { return Ready { outcomes, gone, last, piece: .None } }
+    let path: str = s.path(s.next)
+    let _ = build(Source { bytes: b.bytes, shift, records }, s.schema, s.folds, path, s.docs)?
+    let piece = open_piece(path, s.next)?
+    let keys: ColumnView = piece.view_of().column(0)
+    let d: u64 = 0
+    for i in last {
+        let w: Write = b.writes[i.to_u64()]
+        let .Some((from, _)) = w.record else { continue }
+        if !keys.value(keys.rank(d)).eq(w.key) {
+            Piece.close(move piece)
+            fail BadRecord { at: from, why: "the record has another key than its write" }
+        }
+        d += 1
+    }
+    Ready { outcomes, gone, last, piece: .Some(move piece) }
+}
+
+/// Where the records of a batch's keys are. `order` puts the keys in order.
+fn Store.find_all(s: Store, b: Batch, order: Vec<u32>) -> Vec<Option<Place>> {
+    let out: Vec<Option<Place>> = Vec.filled<Option<Place>>(order.len(), .None)
+    for i in 0..s.now.numbers.len() {
+        let seg: Segment = s.segment(s.now, i)
+        let keys: ColumnView = seg.column(0)
+        for j in 0..order.len() {
+            if out[j] is .Some(_) { continue }
+            let .Some(r) = keys.find(b.writes[order[j].to_u64()].key) else { continue }
+            let (from, to) = keys.having(r)
+            for k in from..to {
+                let d: u32 = keys.doc(k)
+                if s.now.live[i].has(d) { out[j] = .Some(Place { piece: i.to_u32(), doc: d, version: seg.version(d) }) }
+            }
+        }
+    }
+    out
+}
+
+/// Makes a prepared batch part of the store.
+priv fn Store.publish(mut s: Store, b: Batch, move ready: Ready) -> Vec<Outcome> needs { std.sys.Clock } {
+    let Ready { outcomes, gone, last, piece } = move ready
+    let seconds: u64 = seconds_now()
+    for i in last {
+        let w: Write = b.writes[i.to_u64()]
+        if w.record is .Some(_) { let _ = s.tombs.remove(w.key) } else { s.tombs.insert(w.key.clone(), Tomb { version: w.version, at: seconds }) }
+    }
+    let numbers: Vec<u64> = s.now.numbers.clone()
+    let live: Vec<DocSet> = s.now.live.clone()
+    for p in gone { live[p.piece.to_u64()].drop(p.doc) }
+    match move piece {
+        .Some(p) => {
+            s.next += 1
+            live.push(DocSet.every(p.layout.docs))
+            numbers.push(p.number)
+            s.pieces.push(move p)
+        },
+        .None => (),
+    }
+    s.replace(numbers, live)
+    outcomes
+}
+
+/// Gives the store new contents. Segments with nothing left in them are dropped.
+fn Store.replace(mut s: Store, numbers: Vec<u64>, live: Vec<DocSet>) {
+    let kept: Vec<u64> = []
+    let sets: Vec<DocSet> = []
+    for i in 0..numbers.len() {
+        if live[i].count() == 0 {
+            s.spent.push(numbers[i])
+        } else {
+            kept.push(numbers[i])
+            sets.push(live[i].clone())
+        }
+    }
+    s.now = snapshot(s.pieces, move kept, move sets, s.schema)
+}
+
+/// Merges segments until there are few of each size. Returns how many merges that took.
+pub fn Store.merge(mut s: Store) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, BadIndex, BadRecord } {
+    let n: u64 = 0
+    while true {
+        let chosen: Vec<u64> = s.now.crowd()
+        if chosen.len() == 0 { return n }
+        s.merge_pieces(chosen)?
+        n += 1
+    }
+    n
+}
+
+/// `FEW_SEGMENTS` or more segments of about the same size, if there are.
+fn Snapshot.crowd(s: Snapshot) -> Vec<u64> {
+    for size in 0..11 {
+        let out: Vec<u64> = []
+        // A segment that lost half its records or more counts as that much smaller.
+        for i in 0..s.counts.len() { if (63 - (s.counts[i].to_u64() | 1).leading_zeros()) / 3 <= size { out.push(i) } }
+        if out.len() >= FEW_SEGMENTS { return out }
+    }
+    []
+}
+
+/// Replaces some segments with one that has what is left of their records, in order of key.
+priv fn Store.merge_pieces(mut s: Store, chosen: Vec<u64>)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, BadIndex, BadRecord } {
+    let records: Vec<Record> = s.gather(chosen)
+    let path: str = s.path(s.next)
+    let docs = map_file("${s.dir}/docs")?
+    defer close_map(move docs)
+    let _ = build(Source { bytes: docs.view_of(), shift: 0, records }, s.schema, s.folds, path, s.docs)?
+    let piece = open_piece(path, s.next)?
+    s.next += 1
+    let numbers: Vec<u64> = s.now.numbers.clone()
+    let live: Vec<DocSet> = s.now.live.clone()
+    for i in chosen { live[i] = DocSet.none(0) }
+    live.push(DocSet.every(piece.layout.docs))
+    numbers.push(piece.number)
+    s.pieces.push(move piece)
+    s.replace(numbers, live)
+}
+
+/// The records left in some segments, in order of key.
+fn Store.gather(s: Store, chosen: Vec<u64>) -> Vec<Record> {
+    let found: Vec<(Vec<u8>, Record)> = []
+    for i in chosen {
+        let seg: Segment = s.segment(s.now, i)
+        let keys: ColumnView = seg.column(0)
+        for d in s.now.live[i].list() {
+            let (from, to) = seg.span(d)
+            found.push((keys.value(keys.rank(d.to_u64())).to_vec(), Record { from, to, version: seg.version(d) }))
+        }
+    }
+    found.sort_unstable_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let out: Vec<Record> = []
+    for f in found { out.push(f.1) }
+    out
+}
+
+/// Writes the manifest, so that opening the store need not index again what was written so far.
+pub fn Store.settle(mut s: Store) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let seconds: u64 = seconds_now()
+    let b = std.bytes.Bytes.new()
+    for x in [MANIFEST, s.end, s.next] { b.push_u64_le(x) }
+    b.push_u64_le(s.now.numbers.len())
+    for i in 0..s.now.numbers.len() {
+        b.push_u64_le(s.now.numbers[i])
+        b.push_u64_le(s.segment(s.now, i).layout.docs.to_u64())
+        b.push_bytes(s.now.live[i].view())
+    }
+    let kept: Map<Vec<u8>, Tomb> = Map.new()
+    s.tombs.for_each { k, t => if t.at + REMEMBER > seconds { kept.insert(k.clone(), t) } }
+    b.push_u64_le(kept.len())
+    kept.for_each { k, t =>
+        for x in [t.version, t.at, k.len()] { b.push_u64_le(x) }
+        b.push_bytes(k)
+    }
+    s.tombs = move kept
+    b.push_u64_le(std.hash.wyhash(b, MANIFEST))
+    for n in s.now.numbers {
+        let fd = std.sys.Fs.open(s.path(n), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    std.sys.Fs.sync(s.docs, .Ordered)?
+    std.sys.Fs.write_durable("${s.dir}/manifest", b, .Stable)?
+    s.settled = s.end
+    for n in std.mem.take(mut s.spent) {
+        let i: u64 = piece_of(s.pieces, n)
+        match try s.pieces.swap_remove(i) { .Ok(p) => Piece.close(move p), .Err(_) => () }
+        let _ = try std.sys.Fs.remove(s.path(n))
+    }
+}
+
+/// Opens a store, taking in whatever was written after its manifest.
+pub fn Store.open(dir: str) -> Store
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed, BadIndex, BadSchema, BadStore } {
+    let x = Schema.parse(std.sys.Fs.read_text("$dir/schema")?)?
+    let m: Vec<u8> = std.sys.Fs.read("$dir/manifest")?
+    let n: u64 = m.len()
+    if n < 48 || std.bytes.load_u64_le(m, 0) != MANIFEST || std.bytes.load_u64_le(m, n - 8) != std.hash.wyhash(m.view_of()[0..n - 8], MANIFEST) {
+        fail BadStore { why: "the manifest is damaged" }
+    }
+    let at: u64 = 8
+    let end: u64 = word_at(m, mut at)
+    let next: u64 = word_at(m, mut at)
+    let s = Store {
+        schema: x, dir: dir.clone(), folds: Folds.new(), docs: std.sys.Fs.open("$dir/docs", .ReadWrite)?, end, settled: end, next, tombs: Map.new()
+        pieces: [], now: Snapshot { numbers: [], live: [], counts: [], scales: [] }, spent: []
+    }
+    errdefer Store.close(move s)
+    let numbers: Vec<u64> = []
+    let live: Vec<DocSet> = []
+    for _ in 0..word_at(m, mut at) {
+        let number: u64 = word_at(m, mut at)
+        let docs: u32 = word_at(m, mut at).to_u32()
+        let set = DocSet.none(docs)
+        set.add_all(m.view_of()[at..at + set_size(docs)])
+        at += set_size(docs)
+        live.push(move set)
+        numbers.push(number)
+        s.pieces.push(open_piece(s.path(number), number)?)
+    }
+    s.now = snapshot(s.pieces, move numbers, move live, s.schema)
+    for _ in 0..word_at(m, mut at) {
+        let t = Tomb { version: word_at(m, mut at), at: word_at(m, mut at) }
+        let len: u64 = word_at(m, mut at)
+        s.tombs.insert(m.view_of()[at..at + len].to_vec(), t)
+        at += len
+    }
+    s.replay()?
+    s
+}
+
+/// Indexes what `docs` has beyond the manifest.
+priv fn Store.replay(mut s: Store) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, BadIndex } {
+    let docs = map_file("${s.dir}/docs")?
+    defer close_map(move docs)
+    while read_frame(docs.view_of(), s.end) is .Some((b, shift, end)) {
+        try {
+            let ready = s.prepare(b, shift)?
+            let _ = s.publish(b, move ready)
+        } catch {
+            // It was refused then, too, only the crash came before it was cut off.
+            BadRecord { at, why } => (),
+            _ => ?,
+        }
+        s.end = end
+    }
+    std.sys.Fs.truncate(s.docs, s.end)?
+}

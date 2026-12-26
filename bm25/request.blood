@@ -1,0 +1,257 @@
+namespace sic.bm25
+
+// Questions and answers as JSON. A question is an object with any of:
+//   "search"   {"in": FIELD, "text": WORDS, "all": true}; without `all` any of the words will do
+//   "filter"   a condition, one of
+//                {"is": {COLUMN: VALUE or [VALUE, ...]}}
+//                {"range": {COLUMN: {"from": V, "to": V, "over": V, "under": V}}}
+//                {"has": COLUMN}
+//                {"all": [CONDITION, ...]}, and likewise "any" and "not"
+//   "sort"     {"by": COLUMN, "down": true}
+//   "after"    {"value": V or null, "key": KEY}: goes on from there; "before" the other way
+//   "limit"    how many records to give, 10 if left out
+//   "facets"   [{"of": COLUMN, "limit": 10, "by_value": true}, ...]
+// Writes come in lines: {"put": KEY, "version": N} and then the record on a line of its own, or
+// {"delete": KEY, "version": N}.
+
+/// A question that makes no sense, or not for this store.
+pub struct BadRequest { pub why: str }
+
+priv fn json(text: str) -> std.json.Value fails { BadRequest } {
+    match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(e) => fail BadRequest { why: e.format() },
+    }
+}
+
+/// The members of an object, all of which must be among `known`.
+priv fn members(v: std.json.Value, what: str, known: [str]) -> Vec<(str, std.json.Value)> fails { BadRequest } {
+    let .Object { keys, values } = v else { fail BadRequest { why: "$what is not an object" } }
+    let out: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        if known.len() > 0 {
+            let found: bool = false
+            for k in known { if k == keys[i] { found = true } }
+            if !found { fail BadRequest { why: "$what has no ${keys[i]}" } }
+        }
+        out.push((keys[i].clone(), values[i].clone()))
+    }
+    out
+}
+
+priv fn string(v: std.json.Value, what: str) -> str fails { BadRequest } {
+    v.as_str() ?? fail BadRequest { why: "$what is not a string" }
+}
+
+priv fn count_of(v: std.json.Value, what: str) -> u64 fails { BadRequest } {
+    v.as_u64() ?? fail BadRequest { why: "$what is not a whole number" }
+}
+
+priv fn flag(v: std.json.Value, what: str) -> bool fails { BadRequest } {
+    v.as_bool() ?? fail BadRequest { why: "$what is neither true nor false" }
+}
+
+/// What to call things in a store.
+priv struct Names {
+    priv schema: view Schema
+    priv folds: view Folds
+}
+
+fn Names.column(n: Names, name: str) -> u64 fails { BadRequest } {
+    match n.schema.column(name) {
+        .Some(c) => c,
+        .None => fail BadRequest { why: "there is no column $name" },
+    }
+}
+
+/// A value the way column `c` keeps it.
+fn Names.value(n: Names, c: u64, v: std.json.Value) -> Vec<u8> fails { BadRequest } {
+    let name: str = n.schema.columns[c].name.clone()
+    if n.schema.columns[c].kind is .Number { return number_bytes(v.as_f64() ?? fail BadRequest { why: "$name takes numbers" }) }
+    let text: str = match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        _ => fail BadRequest { why: "$name takes single values" },
+    }
+    if !(n.schema.columns[c].kind is .Folded) { return std.bytes.of_str(text) }
+    let out = std.bytes.Bytes.new()
+    n.folds.fold(std.bytes.of_str(text), mut out)
+    out.into_vec()
+}
+
+fn Names.filter(n: Names, v: std.json.Value) -> Filter fails { BadRequest } {
+    let of: Vec<(str, std.json.Value)> = members(v, "a condition", ["is", "range", "has", "all", "any", "not"])?
+    if of.len() != 1 { fail BadRequest { why: "a condition is one of is, range, has, all, any and not" } }
+    let what: str = of[0].0.clone()
+    let inner: std.json.Value = of[0].1.clone()
+    if what == "has" { return Filter.Present { column: n.column(string(inner, "has")?)? } }
+    if what == "is" || what == "range" {
+        let all: Vec<Filter> = []
+        for m in members(inner, what, [])? {
+            let column: u64 = n.column(m.0)?
+            if what == "range" {
+                let (from, to): (Option<Bound>, Option<Bound>) = (.None, .None)
+                for e in members(m.1, "a range", ["from", "to", "over", "under"])? {
+                    let end = Bound { value: n.value(column, e.1)?, closed: e.0 == "from" || e.0 == "to" }
+                    if e.0 == "from" || e.0 == "over" { from = .Some(move end) } else { to = .Some(move end) }
+                }
+                all.push(Filter.Between { column, from, to })
+                continue
+            }
+            let values: Vec<Vec<u8>> = []
+            match m.1 {
+                .List { items } => for x in items.view_of() { values.push(n.value(column, x)?) },
+                x => values.push(n.value(column, x)?),
+            }
+            all.push(Filter.In { column, values })
+        }
+        return Filter.All { of: all }
+    }
+    let .List { items } = inner else { fail BadRequest { why: "$what takes a list" } }
+    let of: Vec<Filter> = []
+    for x in items.view_of() { of.push(n.filter(x)?) }
+    if what == "all" { Filter.All { of } } else if what == "any" { Filter.Any { of } } else { Filter.Not { of } }
+}
+
+/// Reads a question.
+pub fn Store.question(s: Store, text: str) -> Query fails { BadRequest } {
+    let n = Names { schema: s.schema, folds: s.folds }
+    let q = Query { words: .None, filter: Filter.All { of: [] }, sort: .None, mark: .None, back: false, k: 10, facets: [] }
+    let marks: Vec<(str, std.json.Value)> = []
+    for m in members(json(text)?, "a question", ["search", "filter", "sort", "after", "before", "limit", "facets"])? {
+        if m.0 == "search" {
+            let w = Wanted { field: std.u64.MAX, words: [], mode: .Any }
+            for x in members(m.1, "search", ["in", "text", "all"])? {
+                if x.0 == "in" {
+                    let name: str = string(x.1, "in")?
+                    w.field = s.schema.text(name) ?? fail BadRequest { why: "there is no text field $name" }
+                } else if x.0 == "text" {
+                    w.words = tokenize(string(x.1, "text")?, s.folds)
+                } else if flag(x.1, "all")? {
+                    w.mode = .All
+                }
+            }
+            if w.field == std.u64.MAX { fail BadRequest { why: "search needs a field to look in" } }
+            q.words = .Some(move w)
+        } else if m.0 == "filter" {
+            q.filter = n.filter(m.1)?
+        } else if m.0 == "sort" {
+            let by = Sort { column: std.u64.MAX, down: false }
+            for x in members(m.1, "sort", ["by", "down"])? { if x.0 == "by" { by.column = n.column(string(x.1, "by")?)? } else { by.down = flag(x.1, "down")? } }
+            if by.column == std.u64.MAX { fail BadRequest { why: "sort needs a column" } }
+            q.sort = .Some(move by)
+        } else if m.0 == "limit" {
+            q.k = count_of(m.1, "limit")?
+        } else if m.0 == "facets" {
+            let .List { items } = m.1 else { fail BadRequest { why: "facets is not a list" } }
+            for f in items.view_of() {
+                let facet = Facet { column: std.u64.MAX, k: 10, by_value: false }
+                for x in members(f, "a facet", ["of", "limit", "by_value"])? {
+                    if x.0 == "of" { facet.column = n.column(string(x.1, "of")?)? } else if x.0 == "limit" { facet.k = count_of(x.1, "limit")? } else { facet.by_value = flag(x.1, "by_value")? }
+                }
+                if facet.column == std.u64.MAX { fail BadRequest { why: "a facet needs a column" } }
+                q.facets.push(facet)
+            }
+        } else {
+            marks.push(m.clone())
+        }
+    }
+    if marks.len() > 1 { fail BadRequest { why: "after and before do not go together" } }
+    for m in marks {
+        if q.sort is .None && q.words is .Some(_) { fail BadRequest { why: "an order by score has no places to go on from" } }
+        let column: u64 = match q.sort { .Some(by) => by.column, .None => 0 }
+        let mark = Mark { value: .None, key: [] }
+        for x in members(m.1, m.0, ["value", "key"])? {
+            if x.0 == "key" { mark.key = std.bytes.of_str(string(x.1, "key")?) } else if !(x.1 is .Null) { mark.value = .Some(n.value(column, x.1)?) }
+        }
+        if q.sort is .None { mark.value = .Some(mark.key.clone()) }
+        q.mark = .Some(move mark)
+        q.back = m.0 == "before"
+    }
+    q
+}
+
+/// Writes an answer as JSON.
+pub fn Store.told(s: Store, now: Snapshot, q: Query, a: Answer) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"total\":${a.total},\"records\":[")
+    for i in 0..a.records.len() {
+        let h: Hit = a.records[i]
+        let keys: ColumnView = s.segment(now, h.segment.to_u64()).column(0)
+        out.push_str(if i == 0 { "{\"key\":" } else { ",{\"key\":" })
+        std.json.push_str_bytes(mut out, keys.value(keys.rank(h.doc.to_u64())))
+        if h.score > 0.0f32 { out.push_str(",\"score\":${h.score}") }
+        out.push_byte('}')
+    }
+    out.push_str("],\"facets\":[")
+    for f in 0..a.facets.len() {
+        out.push_str("${if f == 0 { "" } else { "," }}{\"distinct\":${a.facets[f].distinct},\"values\":[")
+        for i in 0..a.facets[f].values.len() {
+            let v: Count = a.facets[f].values[i]
+            out.push_str(if i == 0 { "[" } else { ",[" })
+            if s.schema.columns[q.facets[f].column].kind is .Number {
+                out.push_str("${number_of(v.value)}")
+            } else {
+                std.json.push_str_bytes(mut out, v.value)
+            }
+            out.push_str(",${v.count}]")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out
+}
+
+/// The writes in some lines, `most` of them or what there is from `at` on.
+pub fn some_writes(lines: [u8], mut at: u64, most: u64) -> Batch fails { BadRequest } {
+    let b = Batch.new()
+    while at < lines.len() && b.writes.len() < most {
+        let head: [u8] = line_of(lines, mut at)
+        if head.len() == 0 { continue }
+        let version: u64 = 0
+        let (put, key): (bool, str) = (false, "")
+        let n: u64 = 0
+        for m in members(json(std.text.from_utf8_lossy(head))?, "a write", ["put", "delete", "version"])? {
+            if m.0 == "version" {
+                version = count_of(m.1, "version")?
+            } else {
+                put = m.0 == "put"
+                key = string(m.1, m.0)?
+                n += 1
+            }
+        }
+        if n != 1 { fail BadRequest { why: "a write is either put or delete" } }
+        if put { b.put(std.bytes.of_str(key), version, line_of(lines, mut at)) } else { b.delete(std.bytes.of_str(key), version) }
+    }
+    b
+}
+
+/// The line at `at`, and moves there past it.
+priv fn line_of(lines: [u8], mut at: u64) -> [u8] {
+    let from: u64 = at
+    let to: u64 = std.num.min(lines.find_byte(at, lines.len(), '\n'), lines.len())
+    at = to + 1
+    lines[from..to]
+}
+
+test "a question that makes no sense is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.write_text("q.ndjson", "{\"id\":\"a\",\"t\":\"red fox\",\"n\":1}\n{\"id\":\"b\",\"t\":\"red hen\",\"n\":2}\n")?
+        let (s, _) = Store.load("q", "key key id\nt text t\nn number n", "q.ndjson")?
+        defer Store.close(move s)
+        let by = Searcher.new()
+        for (good, total) in [
+            ("{}", 2u64), ("{\"search\":{\"in\":\"t\",\"text\":\"FOX\"}}", 1), ("{\"filter\":{\"is\":{\"n\":[2,3]}}}", 1)
+            ("{\"filter\":{\"range\":{\"n\":{\"over\":1}}},\"sort\":{\"by\":\"n\"},\"after\":{\"value\":0,\"key\":\"\"}}", 1)
+        ] {
+            assert s.ask(s.now, s.question(good)?, mut by).total == total
+        }
+        for bad in [
+            "", "[]", "{\"serach\":{}}", "{\"search\":{\"text\":\"a\"}}", "{\"search\":{\"in\":\"n\",\"text\":\"a\"}}", "{\"filter\":{}}"
+            "{\"filter\":{\"is\":{\"n\":\"x\"}}}", "{\"sort\":{}}", "{\"limit\":-1}", "{\"facets\":[{}]}", "{\"after\":{},\"before\":{}}"
+        ] {
+            assert (try s.question(bad)) is .Err(_)
+        }
+    }
+}

@@ -1,0 +1,375 @@
+namespace sic.bm25
+
+// Splits text into words the way Elasticsearch's `icu_tokenizer` with `icu_folding` does, except
+// that a run of Chinese, Japanese, Thai, Lao, Khmer or Burmese gives one word per character.
+
+/// Words of this many bytes or more are dropped.
+pub const MAX_TOKEN: u64 = 256
+
+priv const SPACES: u64 = 0x2020_2020_2020_2020
+priv const ONES: u64 = 0x0101_0101_0101_0101
+priv const TOPS_OF_BYTES: u64 = 0x8080_8080_8080_8080
+
+// What a byte is. The three word classes come first after 0, so that one comparison finds them.
+priv const LETTER: u8 = 1
+priv const DIGIT: u8 = 2
+priv const UNDERSCORE: u8 = 3
+/// Joins what is on both sides of it, or separates words; see `joins`.
+priv const JOINER: u8 = 4
+/// Starts or continues a character outside ASCII.
+priv const WIDE: u8 = 5
+priv const QUOTE: u8 = 6
+priv const BACKSLASH: u8 = 7
+
+priv const CLASS: [u8; 256] = classes()
+
+priv fn classes() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0..256 {
+        if i >= 128 {
+            t[i] = WIDE
+        } else if i >= 48 && i < 58 {
+            t[i] = DIGIT
+        } else if (i >= 65 && i < 91) || (i >= 97 && i < 123) {
+            t[i] = LETTER
+        }
+    }
+    t[95] = UNDERSCORE
+    for c in [39u64, 44, 46, 58, 59] { t[c] = JOINER }
+    t[34] = QUOTE
+    t[92] = BACKSLASH
+    t
+}
+
+/// Whether a joining character of kind `c` keeps `a` and `b` in one word. Letters are joined by
+/// `.` `:` `'` and digits by `.` `,` `;` `'`, and what is like them outside ASCII.
+@inline
+priv fn joins(a: u8, c: u8, b: u8) -> bool {
+    if a == LETTER && b == LETTER { return c != JOINS_DIGITS }
+    a == DIGIT && b == DIGIT && c != JOINS_LETTERS
+}
+
+/// The kind of an ASCII `JOINER`.
+@inline
+priv fn joiner_kind(c: u8) -> u8 {
+    if c == '.' || c == '\'' { JOINS } else if c == ':' { JOINS_LETTERS } else { JOINS_DIGITS }
+}
+
+/// A string to look up. Up to 16 bytes, `k0` and `k1` are the string itself, padded with zeros. A
+/// longer one is kept in a buffer; here it is its first eight bytes and a 64-bit hash of it all,
+/// which is taken as proof that two strings are the same.
+@derive(Copy, Eq)
+struct Key {
+    priv k0: u64
+    priv k1: u64
+    priv len: u64
+}
+
+/// There are no more words.
+priv const NO_KEY: Key = Key { k0: 0, k1: 0, len: 0 }
+/// The text has a `\\u` escape, so it has to be decoded before it can be split.
+priv const ESCAPED: Key = Key { k0: 0, k1: 0, len: 0xFFFF_FFFF }
+
+@inline
+priv fn low_bytes(x: u64, n: u64) -> u64 {
+    if n >= 8 { x } else { x & ((1u64 << (n * 8)) - 1) }
+}
+
+priv fn key_of(s: [u8]) -> Key {
+    let k0: u64 = 0
+    let k1: u64 = 0
+    if s.len() > 16 { return Key { k0: std.bytes.load_u64_le(s, 0), k1: std.hash.wyhash(s, 0), len: s.len() } }
+    if s.len() >= 8 {
+        k0 = std.bytes.load_u64_le(s, 0)
+        if s.len() > 8 { k1 = std.bytes.load_u64_le(s, s.len() - 8) >> ((16 - s.len()) * 8) }
+        return Key { k0, k1, len: s.len() }
+    }
+    for i in 0..s.len() { k0 |= s[i].to_u64() << (i * 8) }
+    Key { k0, k1, len: s.len() }
+}
+
+/// Lowers eight word bytes: setting bit 5 lowers a letter and leaves a digit or joiner alone,
+/// but turns `_` into 127, which is turned back.
+@inline
+@overflow(wrap)
+priv fn lower_word(x: u64) -> u64 {
+    let y: u64 = x | SPACES
+    y ^ (((y + ONES) & TOPS_OF_BYTES) >> 2)
+}
+
+@inline
+priv fn ascii_key(src: [u8], at: u64, n: u64) -> Key requires at + 16 <= src.len() && n > 0 {
+    let k0: u64 = lower_word(low_bytes(std.bytes.load_u64_le(src, at), n))
+    let k1: u64 = 0
+    if n > 8 {
+        k1 = low_bytes(lower_word(low_bytes(std.bytes.load_u64_le(src, at + 8), n - 8)), n - 8)
+    } else {
+        k0 = low_bytes(k0, n)
+    }
+    Key { k0, k1, len: n }
+}
+
+@inline
+@overflow(wrap)
+fn Key.spread(k: Key) -> u64 {
+    let x: u64 = (k.k0 ^ (k.k1.rotate_left(29)) ^ (k.len << 56)) * 0x9E37_79B9_7F4A_7C15
+    (x ^ (x >> 32)) * 0xD6E8_FEB8_6659_FD93
+}
+
+/// The scalar at `src[at..end]` and its byte length; `.None` where the bytes are not UTF-8.
+priv fn scalar(src: [u8], at: u64, end: u64) -> Option<(u32, u64)> {
+    let b0: u32 = src[at].to_u32()
+    if b0 < 0x80 { return .Some((b0, 1)) }
+    let (n, first): (u64, u32) = if b0 >= 0xF0 && b0 < 0xF5 {
+        (4, b0 & 7)
+    } else if b0 >= 0xE0 {
+        (3, b0 & 15)
+    } else if b0 >= 0xC2 {
+        (2, b0 & 31)
+    } else {
+        return .None
+    }
+    if b0 >= 0xF5 || at + n > end { return .None }
+    let c: u32 = first
+    for i in 1..n {
+        let b: u32 = src[at + i].to_u32()
+        if b & 0xC0 != 0x80 { return .None }
+        c = (c << 6) | (b & 63)
+    }
+    if c >= 0xD800 && c < 0xE000 { return .None }
+    if c > 0x10FFFF || (n == 3 && c < 0x800) || (n == 4 && c < 0x10000) { return .None }
+    .Some((c, n))
+}
+
+priv const FOLDED: u64 = 0x20000
+
+// Kinds of character, besides 0, which separates words, and `LETTER` and `DIGIT`.
+/// An accent or an invisible character: stays in the word it follows.
+priv const EXTENDS: u8 = 3
+priv const JOINS: u8 = 4
+/// A word by itself.
+priv const ALONE: u8 = 5
+priv const JOINS_LETTERS: u8 = 6
+priv const JOINS_DIGITS: u8 = 7
+/// The number of the Latin script. 0 is for characters that go with any script.
+priv const LATIN: u16 = 1
+
+/// How characters outside ASCII are split and folded, unpacked for looking up.
+pub struct Folds {
+    /// Per character, its script, shifted left 3, and its kind.
+    priv kinds: Vec<u16>
+    /// Per character, where its folded form starts in `bytes`, shifted left 8, and its length;
+    /// `KEEP` when it stays as it is.
+    priv to: Vec<u32>
+    priv bytes: std.bytes.Bytes
+}
+
+priv const KEEP: u32 = 0xFFFF_FFFF
+
+pub fn Folds.new() -> Folds {
+    let kinds: Vec<u16> = Vec.filled<u16>(FOLDED * 2, 0)
+    for i in 0..KINDS.len() {
+        let end: u64 = if i + 1 < KINDS.len() { (KINDS[i + 1] >> 11).to_u64() } else { FOLDED * 2 }
+        for c in (KINDS[i] >> 11).to_u64()..end { kinds[c] = (KINDS[i] & 2047).to_u16() }
+    }
+    let to: Vec<u32> = Vec.filled<u32>(FOLDED, KEEP)
+    for i in 0..FOLD_FROM.len() { to[FOLD_FROM[i].to_u64()] = FOLD_TO[i] }
+    let bytes = std.bytes.Bytes.new()
+    for w in FOLD_BYTES { bytes.push_u32_le(w) }
+    Folds { kinds, to, bytes }
+}
+
+/// The script of `c`, shifted left 3, and its kind.
+@inline
+fn Folds.traits(f: Folds, c: u32) -> u16 {
+    if c < 128 {
+        let k: u8 = CLASS[c.to_u64()]
+        if k == LETTER { return (LATIN << 3) | LETTER.to_u16() }
+        if k == JOINER { return joiner_kind(c.to_u8()).to_u16() }
+        return if k == UNDERSCORE { LETTER.to_u16() } else if k == DIGIT { DIGIT.to_u16() } else { 0 }
+    }
+    if c.to_u64() < f.kinds.len() { f.kinds[c.to_u64()] } else { 0 }
+}
+
+/// Appends the folded form of the character `c`, whose own bytes are `raw`.
+@inline
+fn Folds.push(f: Folds, c: u32, raw: [u8], mut out: std.bytes.Bytes) {
+    if c < 128 {
+        out.push_byte(if c >= 65 && c < 91 { (c + 32).to_u8() } else { c.to_u8() })
+        return
+    }
+    let to: u32 = if c.to_u64() < FOLDED { f.to[c.to_u64()] } else { KEEP }
+    if to == KEEP { out.push_bytes(raw) } else { out.push_bytes(f.bytes.view_range((to >> 8).to_u64(), ((to >> 8) + (to & 255)).to_u64())) }
+}
+
+/// Reads the word that starts at `src[at]` one character at a time into `out`, folded.
+/// Returns where the word ends, which is `at` when there is none.
+priv fn wide_token(src: [u8], at: u64, end: u64, f: Folds, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    let i: u64 = at
+    let before: u8 = 0
+    let script: u16 = 0
+    while i < end {
+        let .Some((c, n)) = scalar(src, i, end) else { return i }
+        let t: u16 = f.traits(c)
+        let k: u8 = (t & 7).to_u8()
+        if k == ALONE {
+            if i > at { return i }
+            f.push(c, src[i..i + n], mut out)
+            return i + n
+        }
+        if k == 0 || (before == 0 && k > DIGIT) { return i }
+        if k == LETTER || k == DIGIT {
+            if t >> 3 != 0 {
+                if script != 0 && script != t >> 3 { return i }
+                script = t >> 3
+            }
+            before = k
+        } else if k != EXTENDS {
+            if i + n >= end { return i }
+            let .Some((d, _)) = scalar(src, i + n, end) else { return i }
+            let next: u16 = f.traits(d)
+            if !joins(before, k, (next & 7).to_u8()) || (next >> 3 != 0 && script != 0 && next >> 3 != script) { return i }
+        }
+        if out.len() < MAX_TOKEN { f.push(c, src[i..i + n], mut out) }
+        i += n
+    }
+    i
+}
+
+/// The next word of the text at `src[at..end]`, leaving `at` after it. When the key's `len` is over
+/// 16, `scratch` holds the whole word, folded. With `json`, the text is the inside of a JSON
+/// string and stops at its closing quote; an escape separates words, except that `\\u` gives `ESCAPED`.
+@inline(always)
+@overflow(wrap)
+priv fn next_token(src: [u8], mut at: u64, end: u64, json: bool, f: Folds, mut scratch: std.bytes.Bytes) -> Key requires end <= src.len() {
+    let i: u64 = at
+    while i < end {
+        let class: u8 = CLASS[src[i].to_u64()]
+        if class == 0 || class == JOINER {
+            i += 1
+            continue
+        }
+        if class >= QUOTE {
+            if !json {
+                i += 1
+            } else if class == QUOTE {
+                break
+            } else {
+                if i + 1 < end && src[i + 1] == 'u' { return ESCAPED }
+                i += 2
+            }
+            continue
+        }
+        let from: u64 = i
+        // A word of ASCII only, which is nearly all of them.
+        if class != WIDE {
+            let last: u8 = class
+            i += 1
+            while i < end {
+                let c: u8 = CLASS[src[i].to_u64()]
+                if c - 1 < 3 {
+                    last = c
+                    i += 1
+                    continue
+                }
+                if c == JOINER && i + 1 < end {
+                    let next: u8 = CLASS[src[i + 1].to_u64()]
+                    if joins(last, joiner_kind(src[i]), next) {
+                        last = next
+                        i += 2
+                        continue
+                    }
+                    if next == WIDE { class = WIDE }
+                } else if c == WIDE {
+                    class = WIDE
+                }
+                break
+            }
+        }
+        let n: u64 = i - from
+        if class == WIDE || n > 16 || from + 16 > src.len() {
+            i = wide_token(src, from, end, f, mut scratch)
+            // Not part of a word, or a stray byte: step over it.
+            if i == from {
+                i += 1
+            } else if scratch.len() > 0 && scratch.len() < MAX_TOKEN && !(scratch.len() == 1 && scratch.byte(0) == '_') {
+                at = i
+                return key_of(scratch)
+            }
+        } else if n > 1 || class != UNDERSCORE {
+            at = i
+            return ascii_key(src, from, n)
+        }
+    }
+    at = i
+    NO_KEY
+}
+
+/// Appends the bytes a key stands for; `long` as [[next_token]] left it.
+@inline
+fn Key.push_to(k: Key, long: [u8], mut out: std.bytes.Bytes) {
+    if k.len > 16 {
+        out.push_bytes(long)
+        return
+    }
+    let end: u64 = out.len() + k.len
+    out.push_u64_le(k.k0)
+    out.push_u64_le(k.k1)
+    out.truncate(end)
+}
+
+/// Every word of `s`, folded.
+pub fn tokenize(s: str, f: Folds) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let scratch = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    let at: u64 = 0
+    while true {
+        let k: Key = next_token(bytes, mut at, bytes.len(), false, f, mut scratch)
+        if k.len == 0 { return out }
+        let word = std.bytes.Bytes.new()
+        k.push_to(scratch, mut word)
+        out.push(word.into_vec())
+    }
+    out
+}
+
+priv fn words(s: str) -> str {
+    let out: Vec<str> = []
+    for w in tokenize(s, Folds.new()) { out.push(std.text.from_utf8_lossy(w)) }
+    std.text.join(out, "|")
+}
+
+// What Elasticsearch 9.5.5 answers for the same text, apart from scripts without spaces.
+test "words are split and folded as Elasticsearch does" {
+    assert words("don't e.g. U.S. www.asor.org/pubs a:b 3.14 1,000 1;2 3:4") == "don't|e.g|u.s|www.asor.org|pubs|a:b|3.14|1,000|1;2|3|4"
+    assert words("a_b _x_ __ _ x- c++ C# AT&T o’neil l'été") == "a_b|_x_|__|x|c|c|at|t|o'neil|l'ete"
+    assert words("a.1 1.a 1a.b a,b x''y x.'y a..b .5 5. '90s rock'n'roll foo@bar.com") == "a|1|1|a|1a.b|a|b|x|y|x|y|a|b|5|5|90s|rock'n'roll|foo|bar.com"
+    assert words("Déjà STRAßE ﬁne Ångström İstanbul ｆｕｌｌ １２ Ελλάδα Привет йод đại") == "deja|strasse|fine|angstrom|istanbul|full|12|ελλαδα|привет|иод|dai"
+    assert words("한국어 교육 تعليم العَرَبِيَّة हिन्दी α-helix H₂O №5 ½") == "한국어|교육|تعليم|العربيه|हिनदी|α|helix|h|o|5"
+    assert words("Aβ1 μg κB fr:Église œuvre Þór ʃə professionnel·les a:б б:в") == "a|β1|μ|g|κ|b|fr:eglise|oeuvre|thor|ʃa|professionnelles|a|б|б:в"
+    assert words("co\u{ad}operate non\u{a0}break ABCDEFGHIJKLMNOPQRSTUVWXYZ_ABCDEFGHIJK") == "cooperate|non|break|abcdefghijklmnopqrstuvwxyz_abcdefghijk"
+    assert words("") == "" && words(" ... _ ") == ""
+}
+
+test "an odd ending does not run past the text" {
+    let long = "x".repeat(255)
+    assert tokenize("a $long b", Folds.new()).len() == 3
+    assert tokenize("a ${long}x b", Folds.new()).len() == 2
+    assert words("it.") == "it" && words("it'") == "it" && words("été'") == "ete"
+}
+
+/// Appends all of `s`, folded but not split.
+fn Folds.fold(f: Folds, s: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.len() {
+        match scalar(s, i, s.len()) {
+            .Some((c, n)) => {
+                f.push(c, s[i..i + n], mut out)
+                i += n
+            },
+            .None => i += 1,
+        }
+    }
+}
