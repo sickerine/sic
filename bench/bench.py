@@ -184,30 +184,30 @@ def main():
         took = []
         try:
             for body in bodies:
-                if sum(took) > 20_000:
+                if sum(t for t, _ in took) > 20_000:
                     print(f"{kind}: stopped after {len(took)} of {len(bodies)} questions")
                     break
                 body = json.dumps(body)
                 began = time.perf_counter()
                 client.ask("POST", "/indexes/docs/search", body)
-                took.append((time.perf_counter() - began) * 1000)
+                took.append(((time.perf_counter() - began) * 1000, body))
         except SystemExit as refusal:
             print(f"{kind}: left out, {refusal}")
             continue
         if not took:
             continue
-        first, took = took[0], sorted(took)
+        slowest, first, took = max(took)[1], took[0][0], sorted(t for t, _ in took)
         result["searches"][kind] = {"first": round(first, 3), "p50": round(took[len(took) // 2], 3),
-                                    "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3)}
+                                    "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3), "slowest": slowest}
     result["search_cpu_seconds"], result["search_memory_bytes"] = stop(process)
     if not a.keep:
         shutil.rmtree(folder)
     for name, value in result.items():
         if name != "searches":
             print(f"{name:20} {value / 1e6:.1f} MB" if name.endswith("bytes") else f"{name:20} {value}")
-    print(f"{'milliseconds':20} {'first':>9} {'p50':>9} {'p95':>9} {'max':>9}")
+    print(f"{'milliseconds':20} {'first':>9} {'p50':>9} {'p95':>9} {'max':>9}  slowest")
     for kind, t in result["searches"].items():
-        print(f"{kind:20} {t['first']:9.2f} {t['p50']:9.2f} {t['p95']:9.2f} {t['max']:9.2f}")
+        print(f"{kind:20} {t['first']:9.2f} {t['p50']:9.2f} {t['p95']:9.2f} {t['max']:9.2f}  {t['slowest']}")
     if a.out:
         json.dump(result, open(a.out, "w"), indent=1)
 

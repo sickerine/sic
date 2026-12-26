@@ -54,6 +54,8 @@ s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
+Selection.new(names: [str]) -> Selection
+s.selected(doc: u32, mut pick: Selection, mut out: std.bytes.Bytes) -> bool fails { Error }
 s.attachment(name: str) -> Option<[u8]>
 s.segments() -> u64
 s.segment(i: u64) -> Segment
@@ -67,6 +69,9 @@ s.bytes() -> u64
 Field numbers index `s.fields()` in discovery order. Nested names use dots. Search priority follows
 `s.settings().searchable` in order, with `["*"]` for discovery order. Word counts exclude stop words
 and include repeats. Top-level fields follow discovery order. Nested objects retain their input order.
+Reuse a `Selection` across the page to fetch only the requested top-level names, including
+the primary key only when named. A missing document clears the output and returns false.
+A live document with no selected fields returns true and writes `{}`.
 `Window.new(i)` covers the ith group of 65,536 numbers. Iterate `0..s.windows()` for a full scan.
 `s.documents(w)` returns live numbers in ascending order. Holes and empty windows are possible.
 
@@ -87,6 +92,7 @@ p.is_empty() -> bool
 p.df() -> u64
 p.select(tag: u32)
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
+p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
@@ -108,7 +114,9 @@ derivations survive, in byte order across all live words in the snapshot.
 `typo_postings` tags lists by edit cost. Clone a cursor and use `select` to keep one
 tag. `is_empty` tests for no live lists and `df` gives the sum of their physical lengths
 as an upper bound. `bitmap` returns all matching documents in a window, low bit first
-relative to its start. It ignores the cursor position and leaves it unchanged.
+relative to its start. Pass bits in the same layout to `filtered` to read only selected
+occurrences. The callback gets document, tag, field and position in any order of traversal.
+Both calls ignore the cursor position and leave it unchanged.
 
 A cursor moves forward. `seek` parks on the first document at or after the requested number, or
 stays on the current one if already there or beyond. `positions` replaces the output with its

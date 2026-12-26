@@ -3,9 +3,12 @@ namespace sic.vector
 // One embedder per part. The header holds magic, dimensions and mode.
 // Fixed rows in document order start with document, fragment, flags and squared
 // length, then little-endian floats or positive bits rounded up to 64 bits.
+// Sealed attachments group the first eight bytes of all rows before the
+// remaining bytes. Streaming writers may still flush complete rows.
 
 const HEADER: u64 = 12
 priv const MAGIC: u32 = 0x31564353
+priv const SEALED: u32 = 0x32564353
 
 /// Identifies one vector. An empty row still records the decision to regenerate.
 @derive(Copy)
@@ -30,7 +33,11 @@ priv fn Format.stride(f: Format) -> u64 {
 /// Starts a part in the supplied output buffer.
 pub fn Format.begin(f: Format, mut out: std.bytes.Bytes) fails { Error } {
     if f.dimensions == 0 || (f.projection && (f.binary || f.dimensions > 131072)) { fail Error { why: "Expected a positive number of dimensions" } }
-    out.push_u32_le(MAGIC)
+    f.header(MAGIC, mut out)
+}
+
+priv fn Format.header(f: Format, magic: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_le(magic)
     out.push_u32_le(f.dimensions)
     out.push_u32_le(if f.binary { 1 } else if f.projection { 2 } else { 0 })
 }
@@ -82,24 +89,47 @@ pub fn Format.append(f: Format, entry: Entry, values: [f32], mut out: std.bytes.
 }
 
 /// A borrowed mapping. Document numbers are global within the snapshot.
-pub struct Part { pub format: Format, data: [u8], width: u64 }
+pub struct Part {
+    pub format: Format
+    data: [u8]
+    width: u64
+    priv meta: [u8]
+    priv step: u64
+}
 
 /// Checks the header and row boundaries without faulting in the body.
 pub fn Part.open(bytes: [u8]) -> Part fails { Error } {
-    if bytes.len() < HEADER || std.bytes.load_u32_le(bytes, 0) != MAGIC ||
+    if bytes.len() < HEADER { fail Error { why: "Incomplete vector header" } }
+    let tag = std.bytes.load_u32_le(bytes, 0)
+    if (tag != MAGIC && tag != SEALED) ||
         std.bytes.load_u32_le(bytes, 4) == 0 || std.bytes.load_u32_le(bytes, 8) > 2 || (bytes[8] == 2 && std.bytes.load_u32_le(bytes, 4) > 131072) {
         fail Error { why: "Invalid vector header" }
     }
     let format = Format { dimensions: std.bytes.load_u32_le(bytes, 4), binary: bytes[8] == 1, projection: bytes[8] == 2 }
     let width = format.stride()
     if (bytes.len() - HEADER) % width != 0 { fail Error { why: "Incomplete vector row" } }
-    Part { format, data: bytes[HEADER..bytes.len()], width }
+    let body = bytes[HEADER..]
+    if tag == SEALED {
+        let end = body.len() / width * 8
+        return Part { format, meta: body[0..end], step: 8, data: body[end..], width: width - 8 }
+    }
+    let start = if body.is_empty() { 0u64 } else { 8u64 }
+    Part { format, meta: body, step: width, data: body[start..], width }
 }
 
 /// Number of rows including empty ones.
-pub fn Part.len(p: Part) -> u64 { p.data.len() / p.width }
+pub fn Part.len(p: Part) -> u64 { p.meta.len() / p.step }
 
-fn Part.doc(p: Part, i: u64) -> u32 { std.bytes.load_u32_le(p.data, i * p.width) }
+fn Part.doc(p: Part, i: u64) -> u32 { std.bytes.load_u32_le(p.meta, i * p.step) }
+
+fn Part.present(p: Part, i: u64) -> bool { p.meta[i * p.step + 7] != 0 }
+
+fn Part.seal(p: Part, mut out: std.bytes.Bytes) {
+    p.format.header(SEALED, mut out)
+    for i in 0..p.len() { out.push_bytes(p.meta[i * p.step..i * p.step + 8]) }
+    let size = p.format.stride() - 8
+    for i in 0..p.len() { out.push_bytes(p.data[i * p.width..i * p.width + size]) }
+}
 
 /// Finds the first row at or past a document number.
 pub fn Part.lower(p: Part, doc: u32) -> u64 {
@@ -114,9 +144,9 @@ pub fn Part.lower(p: Part, doc: u32) -> u64 {
 
 /// Reads the document, fragment and regeneration flag at a row.
 pub fn Part.entry(p: Part, i: u64) -> Entry {
-    let at = i * p.width
-    let flags = p.data[at + 6]
-    Entry { doc: p.doc(i), fragment: std.bytes.load_u16_le(p.data, at + 4),
+    let at = i * p.step
+    let flags = p.meta[at + 6]
+    Entry { doc: p.doc(i), fragment: std.bytes.load_u16_le(p.meta, at + 4),
         regenerate: flags & 1 != 0, provided: flags & 2 != 0,
         rendering_error: flags & 4 != 0, embedding_error: flags & 8 != 0 }
 }
@@ -146,7 +176,7 @@ pub fn Part.matches(p: Part, doc: u32, which: Presence, fragmented: bool = false
 /// Whether one row is enough for its document to match.
 pub fn Part.row_matches(p: Part, i: u64, which: Presence, fragmented: bool) -> bool {
     let entry = p.entry(i)
-    let present = p.data[i * p.width + 7] != 0
+    let present = p.present(i)
     match which {
         .Any => present,
         .Fragment { slot } => present && !entry.provided && entry.fragment == slot,
@@ -162,7 +192,7 @@ pub fn Part.row_matches(p: Part, i: u64, which: Presence, fragmented: bool) -> b
 pub fn Part.has(p: Part, doc: u32, fragment: Option<u16>) -> bool {
     let i = p.lower(doc)
     while i < p.len() && p.doc(i) == doc {
-        if p.data[i * p.width + 7] != 0 && (fragment.is_none() || fragment == .Some(p.entry(i).fragment)) { return true }
+        if p.present(i) && (fragment.is_none() || fragment == .Some(p.entry(i).fragment)) { return true }
         i += 1
     }
     false
@@ -170,8 +200,8 @@ pub fn Part.has(p: Part, doc: u32, fragment: Option<u16>) -> bool {
 
 /// Returns the client-visible components for one row.
 pub fn Part.values(p: Part, i: u64) -> Vec<f32> {
-    if p.data[i * p.width + 7] == 0 { return [] }
-    let at = i * p.width + HEADER
+    if !p.present(i) { return [] }
+    let at = i * p.width + 4
     let out: Vec<f32> = []
     for j in 0..p.format.dimensions.to_u64() {
         if p.format.projection {
@@ -190,5 +220,49 @@ pub fn Part.copy_document(p: Part, doc: u32, mut out: std.bytes.Bytes) {
     let start = p.lower(doc)
     let end = start
     while end < p.len() && p.doc(end) == doc { end += 1 }
-    out.push_bytes(p.data[start * p.width..end * p.width])
+    let size = p.format.stride() - 8
+    for i in start..end {
+        out.push_bytes(p.meta[i * p.step..i * p.step + 8])
+        out.push_bytes(p.data[i * p.width..i * p.width + size])
+    }
+}
+
+test "attachment headers alone suffice to filter fragments and recover rows during a merge" (seed: u64) {
+    for binary in [true, false] {
+        let config = "{\"e\":{\"source\":\"userProvided\",\"binaryQuantized\":$binary,\"dimensions\":3}}"
+        let list = writers(config)?
+        let row = std.json.Doc.parse(r#"{"_vectors":{"e":[[1,0,0],[0,1,0]]}}"#)?
+        let empty = std.json.Doc.parse(r#"{"_vectors":{"e":null}}"#)?
+        for i in 0..40 {
+            let doc = if std.hash.mix64(seed ^ i) % 4 == 0 { empty.root() } else { row.root() }
+            list[0].add((i * 2).to_u32(), "d", doc)?
+        }
+        let bytes = std.bytes.Bytes.new()
+        list[0].finish([], mut bytes)?
+        let p = Part.open(bytes)?
+        let output = std.bytes.Bytes.new()
+        p.format.begin(mut output)?
+        for i in 0..40 {
+            let doc = (i * 2).to_u32()
+            let present = std.hash.mix64(seed ^ i) % 4 != 0
+            assert p.has(doc, .Some(1)) == present
+            assert p.matches(doc, .Any) == present
+            p.copy_document(doc, mut output)
+        }
+        let merged = Part.open(output)?
+        assert merged.len() == p.len()
+        let q: Vec<f32> = [1.0, 0.0, 0.0]
+        let a = Search.new(q, 40)
+        let b = Search.new(q, 40)
+        a.scan(p, 0, 80) { _ => true }?
+        b.scan(merged, 0, 80) { _ => true }?
+        let left = a.results(.None)
+        let right = b.results(.None)
+        assert left.len() == right.len()
+        for i in 0..left.len() { assert left[i].doc == right[i].doc && left[i].score == right[i].score }
+        for i in 0..p.len() {
+            assert p.values(i) == merged.values(i)
+            assert std.bytes.load_u32_le(bytes, HEADER + 8 * i) == p.entry(i).doc
+        }
+    }
 }
