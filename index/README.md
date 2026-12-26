@@ -61,7 +61,7 @@ s.bytes() -> u64
 
 Field numbers index `s.fields()` in discovery order. Nested names use dots. Search priority follows
 `s.settings().searchable` in order, with `["*"]` for discovery order. Word counts exclude stop words
-and include repeats. Documents are JSON objects with the input values and field order.
+and include repeats. Top-level fields follow discovery order. Nested objects retain their input order.
 `Window.new(i)` covers the ith group of 65,536 numbers. Iterate `0..s.windows()` for a full scan.
 `s.documents(w)` returns live numbers in ascending order. Holes and empty windows are possible.
 
