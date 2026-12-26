@@ -41,8 +41,13 @@ if __name__=='__main__':
     ids = [[hit['id'] for hit in row] for row in words]
     print('keyword',*each(ids,judged).mean(axis=0))
     exact = read(a.runs/f'{a.dataset}.exact.npz')
+    dense = [[hit['id'] for hit in row] for row in exact]
+    scores = each(dense,judged)
     for ratio in a.ratios:
-        baseline = each(blend(a.binary,words,exact,ratio),judged)
+        merged = blend(a.binary,words,exact,ratio)
+        baseline = each(merged,judged)
+        same = [sum(x[:k]==y[:k] for x,y in zip(merged,dense,strict=True)) for k in (10,100)]
+        print(ratio,'same as dense at 10 and 100',*same,'delta',*gap(baseline[:,0],scores[:,0]))
         print(ratio,'exact',*baseline.mean(axis=0),flush=True)
         for file in sorted(a.runs.glob(f'{a.dataset}.[0-9]*.npz')):
             result = each(blend(a.binary,words,read(file),ratio),judged)
