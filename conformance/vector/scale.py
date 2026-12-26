@@ -34,15 +34,19 @@ def prepare(src, dst, width, d, n):
         (dst/'published').write_bytes((src/'neighbors').read_bytes())
 
 
-def truth(folder, d):
-    x, q = (vectors(folder/name, d) for name in ('data','queries'))
+def truth(folder, d, source=None):
+    x = vectors(folder/'data', d) if source is None else source
+    q = vectors(folder/'queries', d)
     masks = {f.name: np.fromfile(f, dtype='u1') for f in folder.iterdir()
              if f.name.startswith(('topic','random'))}
     masks['all'] = np.ones(len(x), dtype='u1')
     # Only the best 10 from previous blocks and one block of scores are live.
     best = {m: (np.empty((len(q),0),dtype='f4'), np.empty((len(q),0),dtype='i4')) for m in masks}
     for i in range(0, len(x), 8192):
-        scores = q @ x[i:i+8192].T
+        block = x[i:i+8192]
+        if source is not None:
+            block = normalize(block[:,:d].astype('f4'))
+        scores = q @ block.T
         for m,mask in masks.items():
             ids = np.flatnonzero(mask[i:i+8192])
             if not len(ids):
