@@ -1,5 +1,11 @@
 # Keyword ranking
 
+For default keyword or placeholder search without sort or distinct, call
+`sic.rank.plain(snapshot, query)`. Read each hit with `snapshot.document(hit.doc)`.
+`sic.rank.Settings.of(snapshot)` resolves searchable attributes and the index text settings.
+The wildcard gives all fields equal priority. A named parent gives all its descendants
+the same priority.
+
 Call `sic.rank.search(source, settings, query)` with a validated query. The source borrows
 one snapshot. Field numbers in `Settings.fields` are in searchable priority order.
 `Query.fields` restricts matching without renumbering fields. Sort rules use the validated
