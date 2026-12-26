@@ -9,6 +9,7 @@ and uses a disposable database. Run measurements through the lab scheduler.
 ```sh
 blood build --release sic.embedders.main -o "$work/sic-vector"
 python3 -B conformance/vector/cases.py "$work/sic-vector" "$meili" "$work"
+python3 -B conformance/vector/provenance.py "$work/sic-vector" "$meili" "$work"
 python3 -B conformance/vector/service.py "$work/sic-vector"
 python3 -B conformance/vector/compare.py "$work/sic-vector" "$meili" "$work" 10000 384 --methods sic meili ivf graph rescore
 ```
@@ -22,6 +23,12 @@ quantization. For hybrid queries the harness supplies the keyword ranking
 returned by Meilisearch, then compares the merged order, original scores and
 semanticHitCount at ratios 0.2, 0.5 and 0.8. This exercises the package through its fixture. The server and
 task queue still need to bind the package to the live snapshot.
+
+`provenance.py` points the real server at a local REST stub. After each of
+13 writes and settings changes it compares all five provenance and failure
+filters and retrieveVectors with the Blood writer. The script supplies
+the task markers at this boundary. It also checks that clients cannot
+set those markers.
 
 `service.py` checks real local POST requests against a fake embedding service.
 It covers REST, OpenAI and both Ollama endpoints, dimension discovery, ten
