@@ -47,8 +47,8 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 An index is a few immutable files, plus a manifest that says which of them count. A write makes a small segment; merging keeps their number low. What a segment has:
 
-- **Dictionary**: the words in order, front-coded in blocks, with a small top level that stays in memory. One structure serves exact lookups, prefixes and typos (walking it with an automaton).
-- **Postings**: per word, the documents that have it, with what's needed to skip, and then per document the fields and positions. Common prefixes and pairs of very common words may get lists of their own where measurements show they're worth their space.
+- **Dictionary**: each block of 32 spellings starts with a whole word. The others keep only the suffix that changed. The block directory locates both the spellings and their postings. Exact lookup compares suffixes in place. Prefix and typo searches walk the same dictionary.
+- **Postings**: each block of up to 128 documents stores packed gaps or a bitmap, whichever takes less room. A skip gives the last row and the offsets of the block and its positions. A count or an intersection can leave positions unread. Positions count from the start of the document, with fields laid end to end. Field lengths include holes left by punctuation, stop words and arrays, so the index keeps the word count separately when it differs. Common prefixes and pairs of very common words may get lists of their own where measurements show they're worth their space.
 - **Columns**: per filterable or sortable field, the distinct values in order and which documents have them.
 - **Documents**: compressed, and readable one at a time.
 
