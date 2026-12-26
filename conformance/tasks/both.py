@@ -7,7 +7,8 @@
 Every round has a slow task first, so that both have the rest of the round in their queue before they
 look at it and have to group it alike. Then the tasks, batches, indexes, settings and documents of
 both are compared, and the answers to random questions about tasks. With --kill, sic is killed and
-started again at random moments. With --dumps, each round ends with a dump of each that a new server
+started again at random moments. It then groups what's left anew, as Meilisearch does, so that batches
+aren't compared, and there are no requests that depend on what was done when they came. With --dumps, each round ends with a dump of each that a new server
 of the other kind starts from. With --from, only servers started from those dumps are compared.
 """
 
@@ -24,7 +25,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -75,8 +75,11 @@ class Server:
             raise
         return r.status, json.loads(text) if text else None
 
+    def busy(self):
+        return self.ask("GET", "/tasks?statuses=enqueued,processing&limit=1")[1]["total"]
+
     def settle(self):
-        while self.ask("GET", "/tasks?statuses=enqueued,processing&limit=1")[1]["total"]:
+        while self.busy():
             time.sleep(0.005)
 
     def stop(self, how=signal.SIGTERM):
@@ -146,12 +149,12 @@ def query(r, uids):
     return "&".join(f"{name}={some[name]()}" for name in r.sample(sorted(some), r.choice([1, 1, 2])))
 
 
-def request(r, uids, edits, side):
+def request(r, uids, edits, side, stable=False):
     """A random request that makes a task. Whether Meilisearch skips a document that an earlier task of
     the same batch creates depends on how the two were sent, so those of a round are either even or odd."""
     index = r.choice("aaabbcd")
     kind = r.choices(["add", "delete", "deletes", "filter", "clear", "settings", "reset", "create", "update", "drop", "swap", "cancel", "forget", "edit", "compact"],
-                     [40, 6, 6, 5, 3, 10, 2, 5, 4, 4, 4, 3, 2, 5 if edits else 0, 1])[0]
+                     [40, 6, 6, 5, 3, 10, 2, 5, 4, 4, 4, 0 if stable else 3, 0 if stable else 2, 5 if edits else 0, 1])[0]
     if kind == "add":
         more = r.choice([""] * 6 + ["?primaryKey=id", "?primaryKey=id", "?primaryKey=n", "?skipCreation=true", "?customMetadata=note"])
         bad = r.choice([0, 0, 0, 0.2])
@@ -263,10 +266,14 @@ class Both:
 
     def outcomes(self, real, ours, r, imported=False):
         """Compares what's there now."""
-        good = self.compare(real, ours, "GET", "/tasks?limit=1000")
+        if self.options.kill:
+            a, b = ([{**x, "batchUid": None} for x in s.ask("GET", "/tasks?limit=1000")[1]["results"]] for s in (real, ours))
+            good = self.same("/tasks", a, b)
+        else:
+            good = self.compare(real, ours, "GET", "/tasks?limit=1000")
         # Of the batches in a dump Meilisearch leaves out those of which no count happens to be a task's uid.
         a, b = ({x["uid"]: x for x in s.ask("GET", "/batches?limit=1000")[1]["results"]} for s in (real, ours))
-        good &= self.same("/batches", list(a.values()), [x for x in b.values() if x["uid"] in a or not imported])
+        good &= self.options.kill or self.same("/batches", list(a.values()), [x for x in b.values() if x["uid"] in a or not imported])
         good &= self.compare(real, ours, "GET", "/indexes?limit=100")
         a, b = (s.ask("GET", "/stats")[1]["indexes"] for s in (real, ours))
         self.compared += 1
@@ -285,7 +292,7 @@ class Both:
                 self.failed += 1
                 print(f"documents of {name}\n      real {sorted(set(map(key, p)) - set(map(key, q)))[:5]}\n      ours {sorted(set(map(key, q)) - set(map(key, p)))[:5]}")
         uids = real.ask("GET", "/tasks?limit=1")[1]["from"] or 0
-        for _ in range(20):
+        for _ in range(0 if self.options.kill else 20):
             more = r.choice(["", "&limit=3", f"&from={r.randrange(uids + 1)}&limit=5", "&reverse=true&limit=4", f"&reverse=true&from={r.randrange(uids + 1)}"])
             good &= self.compare(real, ours, "GET", f"/{'tasks' if imported else r.choice(['tasks', 'batches'])}?{query(r, uids)}{more}")
         return good
@@ -296,18 +303,22 @@ class Both:
             s.ask("POST", "/indexes/blocker/documents", "\n".join(lines).encode(), "application/x-ndjson")
         uids = self.real.ask("GET", "/tasks?limit=1")[1]["results"][0]["uid"]
         side = r.randrange(2)
-        plan = [request(r, uids + 30, not self.options.no_edits, side) for _ in range(r.choice([3, 10, 30]))]
+        plan = [request(r, uids + 30, not self.options.no_edits, side, self.options.kill) for _ in range(r.choice([3, 10, 30]))]
         answers = []
         for s in (self.real, self.ours):
-            if s is self.ours and self.options.kill:
-                killer = threading.Thread(target=self.kill, args=(r.random() * 0.5,))
-            answers.append([s.ask(*p) for p in plan])
+            killed = s is self.ours and self.options.kill
+            answers.append([])
+            for p in plan:
+                if killed and r.random() < 0.1:
+                    self.kill()
+                answers[-1].append(s.ask(*p))
             blocker = s.ask("GET", "/tasks?indexUids=blocker&limit=1")[1]["results"][0]
             if blocker["status"] not in ("enqueued", "processing"):
                 print(f"the slow task took only {blocker['duration']} with {s.program.name}: raise --block or --slow")
-            if s is self.ours and self.options.kill:
-                killer.start()
-                killer.join()
+            for i in range(8):
+                if killed and s.busy():
+                    time.sleep(r.random() * r.choice([0.01, 0.1, i]))
+                    self.kill()
         self.compared += len(plan)
         for p, a, b in zip(plan, *answers):
             found = list(differences(plain(a[1]), plain(b[1]))) if a[0] == b[0] else [("", a, b)]
@@ -323,11 +334,9 @@ class Both:
                 print(f"  {a and a.get('taskUid')} {method} {path} {json.dumps(body)[:200] if body is not None else ''}")
         return good
 
-    def kill(self, wait):
-        for _ in range(3):
-            time.sleep(wait / 3)
-            self.ours.stop(signal.SIGKILL)
-            self.ours.start()
+    def kill(self):
+        self.ours.stop(signal.SIGKILL)
+        self.ours.start()
 
     def dumps(self, r):
         """Starts a server of each kind from the dump of each. Tasks that aren't done go along."""
