@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measures one engine on one data set, a step at a time, so that others can use the machine in between.
 
-    run.py ENGINE SET STEP [--files N] [--flat DIR] [--raw DIR] [--work DIR]
+    run.py ENGINE SET STEP [--files N] [--limit SECONDS] [--flat DIR] [--raw DIR] [--work DIR]
 
 ENGINE is one of those in engines.py, SET one of those in questions.py. The steps, in order: `load` (exits with 75 when its
 time is up: call it again until it's done), `warm`, `cold`, `clean`. Results are added to WORK/results/ENGINE-SET-N.json.
@@ -12,10 +12,10 @@ from engines import ENGINES
 from questions import KINDS, SETS, questions
 import machine
 
-HOME, LIMIT = os.path.expanduser("~/.cache/sic/work/engines"), 240
+HOME = os.path.expanduser("~/.cache/sic/work/engines")
 
 
-def load(engine, files, result, save):
+def load(engine, files, result, save, limit):
     state = result.setdefault("load", {"files": 0, "seconds": 0, "cpu": 0, "peak": 0, "resident": 0})
     if state.get("done"):
         return
@@ -29,13 +29,13 @@ def load(engine, files, result, save):
     engine.start()
     if not state["files"]:
         engine.setup()
-    while state["files"] < len(files) and time.perf_counter() - start < LIMIT:
+    while state["files"] < len(files) and time.perf_counter() - start < limit:
         began = time.perf_counter()
         engine.load(files[state["files"]])
         state["seconds"] += time.perf_counter() - began
         state["files"] += 1
         print(state["files"], round(state["seconds"], 1), flush=True)
-    done = state["files"] == len(files) and time.perf_counter() - start < LIMIT
+    done = state["files"] == len(files) and time.perf_counter() - start < limit
     if done:
         began = time.perf_counter()
         engine.refresh()
@@ -124,6 +124,7 @@ def cold(engine, asked, result, save):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("engine", choices=ENGINES), p.add_argument("set", choices=SETS), p.add_argument("step", choices=["load", "warm", "cold", "clean"])
+    p.add_argument("--limit", type=float, default=1e9, help="seconds after which load stops for now")
     p.add_argument("--files", type=int), p.add_argument("--work", default=HOME)
     p.add_argument("--flat", default=HOME + "/flat"), p.add_argument("--raw", default=HOME + "/in")
     a = p.parse_args()
@@ -138,7 +139,7 @@ def main():
     if a.step == "clean":
         if a.engine == "vespa":
             ENGINES["vespa"].docker(None, "rm", "-f", "-v", ENGINES["vespa"].box)
-        return shutil.rmtree(folder)
+        return shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder, exist_ok=True), os.makedirs(a.work + "/results", exist_ok=True)
     result = json.load(open(path)) if os.path.exists(path) else {"engine": a.engine, "set": a.set, "input": sum(map(os.path.getsize, files))}
     engine = kind(a.set, folder)
@@ -147,7 +148,7 @@ def main():
         json.dump(result, open(path, "w"), indent=1)
     try:
         if a.step == "load":
-            load(engine, files, result, save)
+            load(engine, files, result, save, a.limit)
         else:
             {"warm": warm, "cold": cold}[a.step](engine, questions(a.set, f"{a.flat}/{a.set}/00.ndjson", 100), result, save)
     finally:

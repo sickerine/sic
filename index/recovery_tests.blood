@@ -1,0 +1,173 @@
+namespace sic.index
+
+priv fn record(id: u64, word: str) -> str { "{\"id\":$id,\"text\":\"$word\",\"tag\":\"hidden\"}" }
+
+priv fn populate(store: Store, n: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let batch = Batch.new()
+    for id in 0..n { batch.put(record(id, "old")) }
+    let _ = store.write(batch, 1)?
+}
+
+priv fn revise(n: u64) -> Batch {
+    let batch = Batch.new()
+    batch.settings = .Some(Settings { searchable: ["text"] })
+    batch.delete("0")
+    for id in 1..n - 1 { batch.put(record(id, "new")) }
+    batch.put(record(n, "new"))
+    batch
+}
+
+priv fn intact(s: Snapshot, n: u64) -> bool fails { Error } {
+    let changed = s.generation() == 2
+    if (!changed && s.generation() != 1) || s.len() != n { return false }
+    if s.settings() != (if changed { Settings { searchable: ["text"] } } else { Settings {} }) { return false }
+    if s.df("hidden") != (if changed { 0 } else { n }) { return false }
+    if s.df("new") != (if changed { n - 1 } else { 0 }) { return false }
+    for id in 0..n + 1 {
+        let present = id != (if changed { 0 } else { n })
+        let word = if changed && id != n - 1 { "new" } else { "old" }
+        let doc = id.to_u32()
+        if present {
+            if s.number("$id") != .Some(doc) || s.document(doc)? != .Some(record(id, word)) { return false }
+        } else if s.number("$id") is .Some(_) || s.document(doc)? is .Some(_) { return false }
+    }
+    true
+}
+
+priv fn observe(handles: Mutex<Store>, n: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let reader = handles.with { mut store => store.share() }
+    defer Store.close(move reader)
+    let generation = 1u64
+    for _ in 0..2 * n {
+        let s = reader.snapshot()?
+        defer Snapshot.close(move s)
+        if s.generation() < generation || !intact(s, n)? { return false }
+        generation = s.generation()
+    }
+    true
+}
+
+test "concurrent readers keep whole snapshots across replacement and close" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let n = 3 + rng.below(5)
+        let held = {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            populate(store, n)?
+            let old = store.snapshot()?
+            errdefer Snapshot.close(move old)
+            let handles = Mutex.new(move store.share())
+            defer Store.close(move Mutex.into_inner(move handles))
+            scope {
+                let a = fork { observe(handles, n)? }
+                let b = fork { observe(handles, n)? }
+                let written = try store.write(revise(n), 1)
+                let first = std.tasks.Task.join(move a)
+                let second = std.tasks.Task.join(move b)
+                assert first? && second?
+                assert written?.generation == 2
+            }
+            let current = store.snapshot()?
+            defer Snapshot.close(move current)
+            assert current.generation() == 2 && intact(current, n)?
+            move old
+        }
+        defer Snapshot.close(move held)
+        assert held.generation() == 1 && intact(held, n)?
+    }
+}
+
+test "stopping a write during embedding discards its runs and permits a retry" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let n = 3 + rng.below(5)
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            populate(store, n)?
+            let other = store.share()
+            defer Store.close(move other)
+            let batch = revise(n)
+            batch.settings = .Some(Settings { embedders: r#"{"e":{"source":"userProvided","dimensions":2}}"# })
+            let result = try store.write_with(batch, 1) { rows =>
+                for row in rows { if row.key == "$n" { other.stop() } }
+                .Ok(Vec.filled<Option<str>>(rows.len(), .Some(r#"{"e":[1,2]}"#)))
+            }
+            assert result is .Err(e) && e.code == "aborted"
+            let s = other.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.generation() == 1 && intact(s, n)?
+            let _ = store.write(revise(n), 1)?
+        }
+        let reopened = Store.open("db")?
+        defer Store.close(move reopened)
+        let s = reopened.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.generation() == 2 && intact(s, n)?
+    }
+}
+
+test "a power cut preserves one complete generation through a settings rebuild" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let n = 3 + rng.below(5)
+    let at = 0u64
+    for pass in 0..2 {
+        provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+            let committed = provide { std.sys.SimFs } {
+                let store = Store.open("/db")?
+                defer Store.close(move store)
+                populate(store, n)?
+                let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })?
+                (try store.write(revise(n), 1)) is .Ok(change) && change.durability is .None
+            }
+            // Count the actual writes and syncs on the first pass, then cut one of them.
+            let state = std.sim.Disk.run(.CutState)?
+            if pass == 0 {
+                assert committed
+                if state is .Cut { edges, .. } { at = 1 + rng.below(edges) }
+            } else { assert state is .Cut { hit: true, .. } }
+            let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+            provide { std.sys.SimFs } {
+                let store = Store.open("/db")?
+                defer Store.close(move store)
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert (!committed || s.generation() == 2) && intact(s, n)?
+            }
+        }
+    }
+}
+
+test "opening a truncated manifest or segment fails" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            populate(store, 1)?
+        }
+        let files: Vec<str> = ["db/manifest"]
+        for entry in std.sys.Fs.list("db")? {
+            if std.text.ends_with(entry.name, ".seg") { files.push("db/${entry.name}") }
+        }
+        assert files.len() > 1
+        for file in files {
+            let bytes = std.sys.Fs.read(file)?
+            for len in [0u64, rng.below(bytes.len()), bytes.len() - 1] {
+                let short = bytes.clone()
+                short.truncate(len)
+                std.sys.Fs.write(file, short)?
+                let rejected = match try Store.open("db") {
+                    .Err(_) => true,
+                    .Ok(store) => {
+                        Store.close(move store)
+                        false
+                    },
+                }
+                assert rejected
+            }
+            std.sys.Fs.write(file, bytes)?
+        }
+    }
+}
