@@ -1,107 +1,148 @@
 namespace sic.server
 
-// Searches in one index.
+// Searches in one index, and several at once.
 
-/// What a search asks for, from either kind of request.
-priv struct Wish {
-    q: str
-    offset: u64
-    limit: u64
-    page: Option<u64>
-    per_page: Option<u64>
-    retrieve: Option<Vec<str>>
-    vectors: bool
-    score: bool
-    details: bool
-    strategy: str
-    among: Option<Vec<str>>
-    threshold: Option<f64>
-    locales: Option<Vec<str>>
-}
-
-/// Parameters that aren't answered yet.
-priv const LATER: [str; 16] = [
-    "attributesToCrop", "attributesToHighlight", "showMatchesPosition", "filter", "sort", "distinct", "facets", "hybrid", "hybridEmbedder", "vector"
-    "media", "personalize", "personalizeUserContext", "useNetwork", "showPerformanceDetails", "inlineRule"
-]
-
-priv fn wish_of(p: std.json.Doc) -> Wish fails { sic.tasks.Error } {
-    for name in LATER {
-        let .Some(n) = p.root().get(name) else { continue }
-        if !n.is_null() && n.as_bool() != .Some(false) && n.as_str() != .Some("false") { fail sic.tasks.Error.new("internal", "`$name` isn't there yet.") }
-    }
-    let page: Option<u64> = if value_in(p, "page") is .Some(_) { .Some(whole_in(p, "page", 1)) } else { .None }
-    let per_page: Option<u64> = if value_in(p, "hitsPerPage") is .Some(_) { .Some(whole_in(p, "hitsPerPage", 20)) } else { .None }
-    Wish {
-        q: text_in(p, "q") ?? "", offset: whole_in(p, "offset", 0), limit: whole_in(p, "limit", 20), page, per_page
-        retrieve: list_in(p, "attributesToRetrieve"), vectors: is_set(p, "retrieveVectors"), score: is_set(p, "showRankingScore")
-        details: is_set(p, "showRankingScoreDetails"), strategy: text_in(p, "matchingStrategy") ?? "last", among: list_in(p, "attributesToSearchOn")
-        threshold: number_in(p.root(), "rankingScoreThreshold"), locales: list_in(p, "locales")
-    }
-}
-
-fn Call.search(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sic.tasks.Error } {
+fn Call.search(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sic.tasks.Error } {
     let start = std.sys.Clock.wall().ns
-    let w = if c.page == .SearchByQuery { wish_of(params_like(c.r, app.forms.params)?)? } else { wish_of(body_like(c.r, app.forms.search)?)? }
-    let reader = e.read(c.index()?)?
-    defer sic.tasks.Reader.close(move reader)
-    let s = reader.snapshot
-    let most: u64 = member(member(reader.settings, "pagination"), "maxTotalHits").as_u64() ?? 1000
-    let paged = w.page is .Some(_) || w.per_page is .Some(_)
-    let each = w.per_page ?? 20
-    let page = w.page ?? 1
-    let offset = std.num.min(if !paged { w.offset } else if page == 0 { 0 } else { each * (page - 1) }, most)
-    let limit = std.num.min(if !paged { w.limit } else if page == 0 { 0 } else { each }, most - offset)
-    let q = sic.rank.Query { q: w.q.clone(), locales: w.locales.clone(), strategy: w.strategy.clone(), threshold: w.threshold, offset, limit }
-    if w.among is .Some(names) {
-        let among: Vec<u16> = []
-        for n in names { if s.field(n) is .Some(i) { among.push(i) } }
-        q.fields = .Some(among)
-    }
-    let found = sic.rank.plain(s, q)
-    let shown = texts_of(member(reader.settings, "displayedAttributes"))
-    let pick = Pick.shown(w.retrieve, shown, w.vectors, s)
-    let settings = sic.rank.Settings.of(s)
-    a.body.push_str("{\"hits\":[")
-    for i in 0..found.hits.len() {
-        let hit = found.hits[i]
-        if i > 0 { a.body.push_byte(',') }
-        push_document(s, hit.doc, pick, mut a.body)?
-        if !w.score && !w.details { continue }
-        // The scores go into the same object as the document.
-        a.body.truncate(a.body.len() - 1)
-        let more = a.body.view_of()[a.body.len() - 1] != '{'
-        if w.score {
-            a.body.push_str(if more { ",\"_rankingScore\":" } else { "\"_rankingScore\":" })
-            push_f64(mut a.body, hit.score)
-            more = true
+    let doc = if c.page == .SearchByQuery { params_like(c.r, app.forms.params)? } else { body_like(c.r, app.forms.search)? }
+    let w = Wish.read(doc.root(), c.index()?)?
+    let filters = [c.filter_of(w, e.features())?]
+    c.push_alone(e, w, filters, start, "", mut a) catch { x => fail x.error }
+}
+
+/// The filter of a search with that of the token.
+priv fn Call.filter_of(c: Call, w: Wish, on: sic.tasks.Features) -> Option<sic.filter.Filter> fails { sic.tasks.Error } {
+    let .Some(f) = joined_filters(w.filter, c.access.filter(w.uid)) else { return .None }
+    read_filter(f, on, "invalid_search_filter")?
+}
+
+/// Adds the answer to one search. `lead` is what comes first in it.
+priv fn Call.push_alone(c: Call, e: sic.tasks.Engine, w: Wish, filters: [Option<sic.filter.Filter>], start: i64, lead: str, mut a: Answer)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stuck }
+{
+    let b = w.alone()
+    a.body.push_byte('{')
+    a.body.push_str(lead)
+    a.body.push_str("\"hits\":")
+    let found = b.find(e, [w.clone()], filters, mut a.body)?
+    a.body.push_str(",\"query\":")
+    a.body.push_str(std.json.encode<str>(w.q ?? ""))
+    push_totals(b, found, start, mut a.body)
+    for f in found.facets { push_facets(f.1, "facetDistribution", "facetStats", mut a.body) }
+    c.push_names([w.clone()], found, false, mut a.body)
+    a.body.push_byte('}')
+}
+
+/// Several searches, each with its own answer or with one for all.
+fn Call.search_many(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sic.tasks.Error } {
+    try { c.answer_many(app, e, mut a)? } catch {
+        x => {
+            let message: str = if x.query is .Some(i) { "Inside `.queries[$i]`: ${x.error.message}" } else { x.error.message.clone() }
+            a.refuse(sic.tasks.Error.new(x.error.code, message))
+            // It isn't the path that leads nowhere.
+            if x.error.code == "index_not_found" { a.status = 400 }
         }
-        if w.details {
-            a.body.push_str(if more { ",\"_rankingScoreDetails\":" } else { "\"_rankingScoreDetails\":" })
-            a.body.push_str(hit.details_json(settings) { _, _ => "" })
+    }
+}
+
+priv fn Call.answer_many(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Stuck } {
+    let start = std.sys.Clock.wall().ns
+    let doc = body_like(c.r, app.forms.many) catch { x => fail Stuck { error: x } }
+    let .Some(queries) = doc.root().get("queries") else { return }
+    let together: Option<Blend> = match doc.root().get("federation") { .Some(f) => if f.is_null() { .None } else { .Some(Blend.read(f)) }, .None => .None }
+    let wishes: Vec<Wish> = []
+    let own: Vec<bool> = []
+    for i in 0..queries.len() {
+        let .Some(n) = queries.at(i) else { continue }
+        let w = Wish.read(n, text_in(n, "indexUid") ?? "") catch { x => fail Stuck { error: x, query: .Some(i) } }
+        if !c.access.allows(w.uid) { fail Stuck { error: wrong_key(), query: .Some(i) } }
+        wishes.push(w)
+        own.push(value_in(n, "federationOptions") is .Some(_))
+    }
+    let on = e.features()
+    let filters: Vec<Option<sic.filter.Filter>> = []
+    for i in 0..wishes.len() { filters.push(c.filter_of(wishes[i], on) catch { x => fail Stuck { error: x, query: .Some(i) } }) }
+    let .Some(b) = together else {
+        a.body.push_str("{\"results\":[")
+        for i in 0..wishes.len() {
+            if own[i] {
+                fail Stuck {
+                    error: sic.tasks.Error.new("invalid_multi_search_federation_options", "Using `federationOptions` is not allowed in a non-federated search.\n - Hint: remove `federationOptions` from the query or add `federation` to the request.")
+                    query: .Some(i)
+                }
+            }
+            if i > 0 { a.body.push_byte(',') }
+            c.push_alone(e, wishes[i], filters.view_of()[i..i + 1], std.sys.Clock.wall().ns, "\"indexUid\":\"${wishes[i].uid}\",", mut a) catch { x => fail Stuck { error: x.error, query: .Some(i) } }
+        }
+        a.body.push_str("]}")
+        return
+    }
+    for i in 0..wishes.len() { if wishes[i].misplaced(b) is .Some(x) { fail Stuck { error: x, query: .Some(i) } } }
+    a.body.push_str("{\"hits\":")
+    let found = b.find(e, wishes, filters, mut a.body)?
+    push_totals(b, found, start, mut a.body)
+    if found.merged is .Some(all) { push_facets(all, "facetDistribution", "facetStats", mut a.body) }
+    if found.facets.len() > 0 {
+        a.body.push_str(",\"facetsByIndex\":{")
+        for i in 0..found.facets.len() {
+            if i > 0 { a.body.push_byte(',') }
+            a.body.push_str("\"${found.facets[i].0}\":{\"distribution\":${sic.filter.distribution_json(found.facets[i].1)},\"stats\":${sic.filter.stats_json(found.facets[i].1)}}")
         }
         a.body.push_byte('}')
     }
-    a.body.push_str("],\"query\":")
-    a.body.push_str(std.json.Value.Str { value: w.q.clone() }.encode())
-    let total = std.num.min(found.total, most)
-    a.body.push_str(",\"processingTimeMs\":${(std.sys.Clock.wall().ns - start) / 1_000_000}")
-    if paged {
-        a.body.push_str(",\"hitsPerPage\":$each,\"page\":$page,\"totalPages\":${if each == 0 { 0 } else { (total + each - 1) / each }},\"totalHits\":$total")
-    } else {
-        a.body.push_str(",\"limit\":${w.limit},\"offset\":$offset,\"estimatedTotalHits\":$total")
+    c.push_names(wishes, found, true, mut a.body)
+    a.body.push_byte('}')
+}
+
+/// What a search can't ask for if its hits are to be mixed with others.
+priv fn Wish.misplaced(w: Wish, b: Blend) -> Option<sic.tasks.Error> {
+    let hint = " or remove `federation` from the request"
+    for (there, name) in [(w.offset is .Some(_), "offset"), (w.limit is .Some(_), "limit"), (w.page is .Some(_), "page"), (w.per_page is .Some(_), "hitsPerPage")] {
+        if there {
+            return .Some(sic.tasks.Error.new("invalid_multi_search_query_pagination", "Using pagination options is not allowed in federated queries.\n - Hint: remove `$name` from the query$hint\n - Hint: pass `federation.limit` and `federation.offset` for pagination in federated search"))
+        }
     }
-    a.body.push_str(",\"requestUid\":\"${(std.Uuid.v7() ?? std.Uuid.nil()).text()}\"}")
+    if w.facets is .Some(f) {
+        if f.len() > 0 {
+            return .Some(sic.tasks.Error.new("invalid_multi_search_query_facets", "Using facet options is not allowed in federated queries.\n - Hint: remove `facets` from the query$hint\n - Hint: pass `federation.facetsByIndex.${w.uid}: ${std.json.encode(f)}` for facets in federated search"))
+        }
+    }
+    if w.distinct is .Some(_) && b.distinct is .Some(_) {
+        return .Some(sic.tasks.Error.new("invalid_multi_search_distinct", "Using `distinct` options is not allowed in federated queries when it also appears in `.federation.distinct`.\n - Hint: remove `distinct` from the query$hint\n  - Note: `distinct` at the query level is discouraged in federated search."))
+    }
+    .None
 }
 
-/// A list of texts, or the words of a parameter.
-fn list_in(p: std.json.Doc, name: str) -> Option<Vec<str>> {
-    if text_in(p, name) is .Some(s) { return .Some(split_words(s)) }
-    texts_in(p, name)
+/// Adds how long it took and which part of the hits this is.
+priv fn push_totals(b: Blend, found: Found, start: i64, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    let total = found.total
+    out.push_str(",\"processingTimeMs\":${(std.sys.Clock.wall().ns - start) / 1_000_000}")
+    if b.paged() {
+        let each = b.per_page ?? 20
+        out.push_str(",\"hitsPerPage\":$each,\"page\":${b.page ?? 1},\"totalPages\":${if each == 0 { 0 } else { std.u64.saturating_add(total, each - 1) / each }},\"totalHits\":$total")
+    } else {
+        out.push_str(",\"limit\":${b.limit},\"offset\":${b.offset},\"estimatedTotalHits\":$total")
+    }
 }
 
-fn texts_of(v: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
-    if v is .List { items } { for i in 0..items.len() { if items[i].as_str() is .Some(s) { out.push(s.clone()) } } }
-    out
+priv fn push_facets(facets: [sic.filter.Facet], counts: str, ranges: str, mut out: std.bytes.Bytes) {
+    out.push_str(",\"$counts\":${sic.filter.distribution_json(facets)},\"$ranges\":${sic.filter.stats_json(facets)}")
 }
+
+/// Adds the number of the request, and what each search was about if a header asks for that.
+priv fn Call.push_names(c: Call, wishes: [Wish], found: Found, many: bool, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } {
+    out.push_str(",\"requestUid\":\"${new_uuid()}\"")
+    let .Some(line) = header(c.r.lines, "meili-include-metadata") else { return }
+    if !same(line, "true") && !same(line, "1") { return }
+    out.push_str(if many { ",\"metadata\":[" } else { ",\"metadata\":" })
+    for i in 0..wishes.len() {
+        out.push_str(if i > 0 { ",{" } else { "{" })
+        if wishes[i].q is .Some(q) { out.push_str("\"query\":${std.json.encode<str>(q)},") }
+        out.push_str("\"queryUid\":\"${new_uuid()}\",\"indexUid\":\"${wishes[i].uid}\"")
+        for k in found.keys { if k.0 == wishes[i].uid && k.1 is .Some(name) { out.push_str(",\"primaryKey\":${std.json.encode<str>(name)}") } }
+        out.push_byte('}')
+    }
+    if many { out.push_byte(']') }
+}
+
+priv fn new_uuid() -> str needs { std.sys.Clock, std.sys.Random } { (std.Uuid.v7() ?? std.Uuid.nil()).text() }

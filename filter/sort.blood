@@ -1,0 +1,248 @@
+namespace sic.filter
+
+/// The rules of a sort, made ready for the documents of a snapshot.
+pub struct Sort {
+    rules: Vec<By>
+}
+
+/// Documents are sorted by a field, or by how far they are from a place.
+struct By { name: str, down: bool, what: Of }
+
+enum Of {
+    Field { field: Option<u16> }
+    Point { center: Place, at: Option<(u16, u16)> }
+}
+
+/// Reads `field:asc`, `field:desc` and `_geoPoint(lat, lng):asc`, whose form has been checked before.
+pub fn Sort.prepare(s: sic.index.Snapshot, rules: [str]) -> Sort {
+    let all: Vec<By> = []
+    for r in rules {
+        let down = r.ends_with(":desc")
+        let name = r[0..r.len() - (if down { 5 } else { 4 })].clone()
+        let what = if place_in(name) is .Some(center) {
+            let (lat, lng) = (s.field("_geo.lat"), s.field("_geo.lng"))
+            Of.Point { center, at: if lat is .Some(a) && lng is .Some(b) { .Some((a, b)) } else { .None } }
+        } else { Of.Field { field: s.field(name) } }
+        all.push(By { name: r.clone(), down, what })
+    }
+    Sort { rules: all }
+}
+
+/// The place in `_geoPoint(lat, lng)`.
+fn place_in(name: str) -> Option<Place> {
+    if !name.starts_with("_geoPoint(") || !name.ends_with(")") { return .None }
+    let inside = name[10..name.len() - 1]
+    let comma = inside.find(",") ?? return .None
+    let lat = std.num.parse_f64(inside[0..comma].trim()) catch { _ => return .None }
+    let lng = std.num.parse_f64(inside[comma + 1..inside.len()].trim()) catch { _ => return .None }
+    .Some(Place { lat, lng })
+}
+
+/// How Meilisearch writes a rule in the details of a score.
+pub fn rule_name(rule: str) -> str {
+    let end = if rule.ends_with(":desc") { 5u64 } else { 4 }
+    if rule.len() < end { return rule.clone() }
+    let .Some(p) = place_in(rule[0..rule.len() - end].clone()) else { return rule.clone() }
+    "_geoPoint(${plain(p.lat)}, ${plain(p.lng)})${rule[rule.len() - end..rule.len()]}"
+}
+
+/// Checks the parameter `sort` of a search. `ranking` has the ranking rules, and `shown` the fields that may be shown, if not all.
+/// The server puts "Index `NAME`: " before the message.
+pub fn check_search_sort(s: sic.index.Snapshot, rules: [str], ranking: [str], shown: Option<Vec<str>>) fails { sic.index.Error } {
+    if rules.len() == 0 { return }
+    let there = false
+    for r in ranking { there = there || r == "sort" }
+    if !there { fail bad_sort("You must specify where `sort` is listed in the rankingRules setting to use the sort parameter at search time.") }
+    let .Some(name) = unsortable(s, rules) else { return }
+    let (names, hidden) = visible(sorted_names(s.settings().sortable.clone()), shown)
+    fail bad_sort(if names.is_empty() { "Attribute `$name` is not sortable. This index does not have configured sortable attributes." }
+        else { "Attribute `$name` is not sortable. Available sortable attributes are: `${std.text.join(names, ", ")}$hidden`." })
+}
+
+/// Checks the parameter `sort` for reading documents.
+pub fn check_documents_sort(s: sic.index.Snapshot, rules: [str]) fails { sic.index.Error } {
+    let name = unsortable(s, rules)
+    if name is .None {
+        // Without any place there's nothing to sort by, and Meilisearch blames the setting.
+        for r in rules { if r.starts_with("_geoPoint(") && s.field("_geo.lat").is_none() { name = .Some("_geo") } }
+    }
+    let .Some(name) = name else { return }
+    let names = sorted_names(s.settings().sortable.clone())
+    fail bad_sort(if names.is_empty() { "Attribute `$name` is not sortable. This index does not have configured sortable attributes." }
+        else { "Attribute `$name` is not sortable. Available sortable attributes are: `${std.text.join(names, ", ")}`." })
+}
+
+/// The server puts the name of its own parameter for this code.
+fn bad_sort(message: str) -> sic.index.Error { sic.index.Error { code: "invalid_sort", message: message.clone() } }
+
+/// The first field that sorting by isn't allowed for.
+fn unsortable(s: sic.index.Snapshot, rules: [str]) -> Option<str> {
+    let sortable = s.settings().sortable.clone()
+    for r in rules {
+        if r.starts_with("_geoPoint(") {
+            if !sortable.contains("_geo") { return .Some("_geo") }
+            continue
+        }
+        let name = r[0..r.len() - (if r.ends_with(":desc") { 5 } else { 4 })].clone()
+        let fits = false
+        for x in sortable { fits = fits || sic.index.matches_field(name, x) }
+        if !fits { return .Some(name) }
+    }
+    .None
+}
+
+/// Those of the names that may be shown, and what stands for the others.
+fn visible(names: Vec<str>, shown: Option<Vec<str>>) -> (Vec<str>, str) {
+    let .Some(shown) = shown else { return (names.clone(), "") }
+    let out: Vec<str> = []
+    for n in names { if shown.contains(n) { out.push(n.clone()) } }
+    let hidden = if out.len() < names.len() { ", <..hidden-attributes>" } else { "" }
+    (move out, hidden)
+}
+
+// ---- values ----
+
+/// What a rule sorts a document by. Numbers come before texts, and those before no value, whichever the direction.
+struct Value { kind: Kind, number: f64, text: std.bytes.Bytes }
+
+@derive(Copy, Eq, Ord)
+enum Kind { Number, Text, Nothing }
+
+fn Value.none() -> Value { Value { kind: .Nothing, number: 0.0, text: std.bytes.Bytes.new() } }
+
+/// Which row of which segment has a document.
+fn row_of(s: sic.index.Snapshot, doc: u32) -> Option<(u64, u32)> {
+    for i in 0..s.segments() {
+        let segment = s.segment(i)
+        let row = segment.lower_bound(doc)
+        if row >= segment.docs || segment.global(row) != doc { continue }
+        let removed = segment.removed()
+        if removed.len() > 0 && (removed[(row >> 6).to_u64()] >> (row & 63)) & 1 == 1 { continue }
+        return .Some((i, row))
+    }
+    .None
+}
+
+fn By.value(b: By, s: sic.index.Segment, row: u32) -> Value {
+    match b.what {
+        .Field { field } => {
+            let .Some(f) = field else { return Value.none() }
+            let .Some(column) = open(s, f) else { return Value.none() }
+            let p = place_for(column, b.down, row)
+            if p >= column.values { return Value.none() }
+            let w = column.walk(p)
+            if p < column.numbers { Value { kind: .Number, number: w.number, text: std.bytes.Bytes.new() } } else { Value { kind: .Text, number: 0.0, text: w.key } }
+        }
+        .Point { center, at } => {
+            if b.position(s, row) is .Some(p) { Value { kind: .Number, number: distance(center, p), text: std.bytes.Bytes.new() } } else { Value.none() }
+        }
+    }
+}
+
+fn By.position(b: By, s: sic.index.Segment, row: u32) -> Option<Place> {
+    let .Point { at, .. } = b.what else { return .None }
+    let .Some((lat, lng)) = at else { return .None }
+    let (.Some(lat), .Some(lng)) = (open(s, lat), open(s, lng)) else { return .None }
+    place_of(lat, lng, row)
+}
+
+/// The place of the value that a document is sorted by: its least number, or its greatest if the order is `down`, or its least or
+/// greatest text if it has no number. If it has no value, that's the place after the last.
+fn place_for(c: sic.index.Column, down: bool, row: u32) -> u32 {
+    let (from, to) = c.of(row)
+    if from == to { return c.values }
+    let p = c.entry(from)
+    if !down || to == from + 1 { return p }
+    let e = to - 1
+    if p < c.numbers { while c.entry(e) >= c.numbers { e -= 1 } }
+    c.entry(e)
+}
+
+fn By.compare(b: By, x: Value, y: Value) -> Ordering {
+    if x.kind != y.kind { return x.kind.cmp(y.kind) }
+    let how = match x.kind {
+        .Nothing => return .Equal
+        .Text => std.bytes.cmp(x.text, y.text)
+        .Number => if b.what is .Point { .. } { x.number.floor().to_u64().cmp(y.number.floor().to_u64()) } else { sic.index.sortable(x.number).cmp(sic.index.sortable(y.number)) }
+    }
+    if b.down { how.reverse() } else { how }
+}
+
+fn Sort.rule(x: Sort, name: str) -> Option<view By> {
+    for i in 0..x.rules.len() { if x.rules[i].name == name { return .Some(x.rules[i]) } }
+    .None
+}
+
+fn Sort.value(x: Sort, s: sic.index.Snapshot, rule: str, doc: u32) -> Value {
+    let .Some((i, row)) = row_of(s, doc) else { return Value.none() }
+    if x.rule(rule) is .Some(b) { b.value(s.segment(i), row) } else { Value.none() }
+}
+
+/// Which of two documents comes first by one of the rules, given as in [[Sort.prepare]]. Distances count in whole metres, and
+/// among those with the same Meilisearch starts from the lowest document, or the highest going down.
+pub fn Sort.order(x: Sort, s: sic.index.Snapshot, rule: str, a: u32, b: u32) -> Ordering {
+    let .Some(by) = x.rule(rule) else { return .Equal }
+    let v = x.value(s, rule, a)
+    let how = by.compare(v, x.value(s, rule, b))
+    if how != .Equal || v.kind == .Nothing || by.what is .Field { .. } { return how }
+    if by.down { b.cmp(a) } else { a.cmp(b) }
+}
+
+/// How many metres a document is from the place in a rule, if it has a place itself.
+pub fn Sort.distance(x: Sort, s: sic.index.Snapshot, rule: str, doc: u32) -> Option<f64> {
+    let v = x.value(s, rule, doc)
+    if v.kind == .Number { .Some(v.number) } else { .None }
+}
+
+/// What the details of a score say about a document and a rule: `"value":` and for a place also `"distance":`.
+pub fn Sort.details_json(x: Sort, s: sic.index.Snapshot, rule: str, doc: u32) -> str {
+    let out = "\"value\":"
+    let v = x.value(s, rule, doc)
+    if x.rule(rule) is .Some(b) && b.what is .Point { .. } {
+        let at: Option<Place> = if row_of(s, doc) is .Some((i, row)) { b.position(s.segment(i), row) } else { .None }
+        if at is .Some(p) {
+            out.push("{\"lat\":")
+            sic.index.push_float(mut out, p.lat)
+            out.push(",\"lng\":")
+            sic.index.push_float(mut out, p.lng)
+            out.push("},\"distance\":")
+            sic.index.push_float(mut out, v.number)
+        } else { out.push("null,\"distance\":null") }
+        return out
+    }
+    match v.kind {
+        .Nothing => out.push("null")
+        .Number => sic.index.push_float(mut out, v.number)
+        .Text => out.push(std.json.encode<str>(std.text.from_utf8_lossy(v.text)))
+    }
+    out
+}
+
+/// What a document has in a field, for telling whether two have a value in common. Empty if it has nothing, for which Meilisearch
+/// takes an empty text too, although it then drops some of those hits from a page without putting others in their place.
+pub fn distinct_keys(s: sic.index.Snapshot, field: str, doc: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(f) = s.field(field) else { return out }
+    let .Some((i, row)) = row_of(s, doc) else { return out }
+    let .Some(c) = open(s.segment(i), f) else { return out }
+    let (from, to) = c.of(row)
+    for e in from..to {
+        let p = c.entry(e)
+        if p >= c.values { break }
+        let w = c.walk(p)
+        out.push(if p < c.numbers { "#${sic.index.sortable(if w.number == 0.0 { 0.0 } else { w.number })}" } else { "\"${std.text.from_utf8_lossy(w.key)}" })
+    }
+    out
+}
+
+/// Checks the parameter `distinct` of a search, see [[check_search_sort]].
+pub fn Rules.check_distinct(r: Rules, field: str, shown: Option<Vec<str>>) fails { sic.index.Error } {
+    let i = r.of(field)
+    if i is .Some(i) && r.rules[i].filters() { return }
+    let (names, hidden) = visible(r.names(false), shown)
+    let more = if i is .Some(i) {
+        "Note: this attribute matches rule #$i in filterableAttributes, but this rule does not enable filtering.\nHint: enable filtering in rule #$i by adding appropriate filter features.\nHint: prepend another rule matching $field with filter features before rule #$i"
+    } else if names.is_empty() { "This index does not have configured filterable attributes." }
+    else { "Available filterable attributes patterns are: `${std.text.join(names, ", ")}$hidden`." }
+    fail sic.index.Error { code: "invalid_search_distinct", message: "Attribute `$field` is not filterable and thus, cannot be used as distinct attribute. $more" }
+}

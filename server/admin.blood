@@ -1,0 +1,245 @@
+namespace sic.server
+
+// Webhooks, search rules, chat workspaces, exports, logs and the network.
+
+fn Call.hooks(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Random } fails { sic.tasks.Error } {
+    if c.page == .Hooks { return a.say(e.webhooks()) }
+    if c.page == .HookNew {
+        a.say(e.add_webhook(body_like(c.r, hook_form())?.root().to_value())?)
+        a.status = 201
+        return
+    }
+    // The body is read before the name is looked at.
+    let change: std.json.Value = if c.page == .HookChange { body_like(c.r, hook_form())?.root().to_value() } else { .Null }
+    let uid = parse_uuid(c.names[0]) ?? fail sic.tasks.Error.new("invalid_webhook_uuid", "Invalid UUID: ${uuid_complaint(c.names[0]) ?? ""}")
+    if c.page == .Hook { return a.say(e.webhook(uid)?) }
+    if c.page == .HookChange { return a.say(e.change_webhook(uid, change)?) }
+    e.drop_webhook(uid)?
+    a.empty(204)
+}
+
+fn Call.rules(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock } fails { sic.tasks.Error } {
+    let named = c.page != .Rules && c.page != .RulesClear
+    let on = e.features()
+    let using = "Using the `/dynamic-search-rules` routes"
+    if named && !is_index_uid(c.names[0]) {
+        a.status = 404
+        a.kind = "text/plain; charset=utf-8"
+        return a.say(index_uid_complaint(c.names[0]))
+    }
+    match c.page {
+        .Rules => {
+            let b = body_like(c.r, rules_form())?
+            need_rules(on, "Calling the `POST /dynamic-search-rules` route")?
+            if is_set(b.root(), "showTarget") { fail sic.tasks.Error.new("requires_enterprise_edition", "fetching the target state of the dynamic search rules requires the Enterprise Edition") }
+            let filter: std.json.Value = value_in(b.root(), "filter") ?? .Null
+            let found: Vec<std.json.Value> = []
+            let words: Vec<str> = []
+            for w in std.text.ascii_lower_str(member(filter, "query").as_str() ?? "").split(" ") { if w != "" { words.push(w.clone()) } }
+            for r in e.rules() {
+                if member(filter, "active").as_bool() is .Some(want) { if member(r, "active").as_bool() != .Some(want) { continue } }
+                if words.len() > 0 && !mentions(r, words) { continue }
+                found.push(r.clone())
+            }
+            let (offset, limit) = (whole_in(b.root(), "offset", 0), whole_in(b.root(), "limit", 20))
+            a.say("{\"results\":[")
+            for i in 0..found.len() {
+                if i < offset || i - offset >= limit { continue }
+                if i > offset { a.say(",") }
+                a.say(found[i].encode())
+            }
+            a.say("],\"offset\":$offset,\"limit\":$limit,\"total\":${found.len()}}")
+        }
+        .Rule => {
+            need_rules(on, "Calling the `GET /dynamic-search-rules/{:ruleUid}` route")?
+            let uid = c.names[0].clone()
+            for r in e.rules() { if (member(r, "uid").as_str() ?? "") == uid { return a.say(r.encode()) } }
+            fail sic.tasks.Error.new("dynamic_search_rule_not_found", "Dynamic search rule `$uid` not found.")
+        }
+        .RuleTarget => {
+            need_rules(on, "Calling the `GET /dynamic-search-rules/{:ruleUid}/target` route")?
+            fail sic.tasks.Error.new("requires_enterprise_edition", "fetching the target of a rule requires the Enterprise Edition")
+        }
+        .RuleChange => {
+            let p = params_like(c.r, metadata_params())?
+            let b = body_like(c.r, rule_form())?
+            need_rules(on, using)?
+            let change = b.root().to_value()
+            check_scales(member(member(change, "actions"), "scale"))?
+            if c.names[0] == "__meilisearch_metadata" { fail sic.tasks.Error.new("invalid_dynamic_search_rule_uid", "`${c.names[0]}` is reserved and cannot be used as a rule uid. Use a different uid.") }
+            c.enqueue(e, .Rule { uid: c.names[0].clone(), change: .Some(change) }, mut a, text_in(p.root(), "customMetadata"))?
+        }
+        _ => {
+            let p = params_like(c.r, metadata_params())?
+            need_rules(on, using)?
+            let work: sic.tasks.Work = if c.page == .RulesClear { .ClearRules } else { .Rule { uid: c.names[0].clone(), change: .None } }
+            c.enqueue(e, work, mut a, text_in(p.root(), "customMetadata"))?
+        }
+    }
+}
+
+priv fn need_rules(on: sic.tasks.Features, what: str) fails { sic.tasks.Error } {
+    need_feature(on.rules, "dynamic search rules", what, "orgs/meilisearch/discussions/884")?
+}
+
+/// Whether the first of the words starts one in the description of a rule or in the words it's about.
+priv fn mentions(rule: std.json.Value, words: [str]) -> bool {
+    let text = "${member(rule, "description").as_str() ?? ""} ${member(member(member(rule, "conditions"), "query"), "words").as_str() ?? ""}"
+    for w in std.text.ascii_lower_str(text).split(" ") { if w == words[0] || words.len() == 1 && w.starts_with(words[0]) { return true } }
+    false
+}
+
+/// Every scaling of a rule has to say which documents it's about.
+priv fn check_scales(scales: std.json.Value) fails { sic.tasks.Error } {
+    let .List { items } = scales else { return }
+    for i in 0..items.len() {
+        let wanted = member(items[i], "filter")
+        let filter: Option<sic.filter.Filter> = if wanted.is_null() { .None } else {
+            // Whether everything a filter may hold is switched on isn't asked here.
+            try { sic.filter.Filter.read(wanted.encode(), sic.filter.Features { contains: true, foreign: true, network: true })? } catch {
+                x => fail sic.tasks.Error.new("invalid_dynamic_search_rule_actions", "invalid `.actions.scale[$i].filter`: ${x.message}")
+            }
+        }
+        if filter is .None && texts_of(member(items[i], "ids")).len() == 0 {
+            fail sic.tasks.Error.new("invalid_dynamic_search_rule_actions", "invalid `.actions.scale[$i]`: one of `filter` or `ids` must be a non-empty valid value.")
+        }
+    }
+}
+
+/// What a chat workspace says to a model until it's told otherwise.
+priv const PROMPTS: [(str, str); 5] = [
+    ("system", "You are a highly capable research assistant with access to powerful search tools. IMPORTANT INSTRUCTIONS:1. When answering questions, you MUST make multiple tool calls (at least 2-3) to gather comprehensive information.2. Use different search queries for each tool call - vary keywords, rephrase questions, and explore different semantic angles to ensure broad coverage.3. Always explicitly announce BEFORE making each tool call by saying: \"I'll search for [specific information] now.\"4. Combine information from ALL tool calls to provide complete, nuanced answers rather than relying on a single source.5. For complex topics, break down your research into multiple targeted queries rather than using a single generic search. Meilisearch doesn't use the colon (:) syntax to filter but rather the equal (=) one. Separate filters from query and keep the q parameter empty if needed. Same for the filter parameter: keep it empty if need be. If you need to find documents that CONTAINS keywords simply put the keywords in the q parameter do no use a filter for this purpose. Whenever you get an error, read the error message and fix your error. ")
+    ("searchDescription", "Query: 'best story about Rust before 2018' with year: 2018, 2020, 2021\nlabel: analysis, golang, javascript\ntype: story, link\nvote: 300, 298, 278\n: {\"q\": \"\", \"filter\": \"category = Rust AND type = story AND year < 2018 AND vote > 100\"}\nQuery: 'A black or green car that can go fast with red brakes' with maxspeed_kmh: 200, 150, 130\ncolor: black, grey, red, green\nbrand: Toyota, Renault, Jeep, Ferrari\n: {\"q\": \"red brakes\", \"filter\": \"maxspeed_kmh > 150 AND color IN ['black', green]\"}\nQuery: 'Superman movie released in 2018 or after' with year: 2018, 2020, 2021\ngenres: Drama, Comedy, Adventure, Fiction\n: {\"q\":\"Superman\",\"filter\":\"genres IN [Adventure, Fiction] AND year >= 2018\"}")
+    ("searchQParam", "The search query string used to find relevant documents in the index. This should contain keywords or phrases that best represent what the user is looking for. More specific queries will yield more precise results.")
+    ("searchFilterParam", "The search filter string used to find relevant documents in the index. It supports parentheses, `=`, `!=`, `>=`, `>`, `<=`, `<`, `IN`, `NOT IN`, `TO`, `EXISTS`, `NOT EXISTS`, `IS NULL`, `IS NOT NULL`, `IS EMPTY`, `IS NOT EMPTY`, `_geoRadius`, or `_geoBoundingBox`. Here is an example: \"price > 100 AND category = 'electronics'\". The following is a list of fields that can be filtered on: ")
+    ("searchIndexUidParam", "The name of the index to search within. An index is a collection of documents organized for search. Selecting the right index ensures the most relevant results for the user query.")
+]
+
+priv const CHAT: [str; 6] = ["orgId", "projectId", "apiVersion", "deploymentId", "baseUrl", "apiKey"]
+
+fn Call.chats(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let what: str = match c.page { .Chats => "listing the chats", .Chat => "displaying a chat", .ChatDrop => "deleting a chat", _ => "using the /chats/settings route" }
+    let p = if c.page == .Chats { params_like(c.r, page_params("index"))? } else { std.json.Doc.new() }
+    let b = if c.page == .ChatSettingsChange { body_like(c.r, chat_form())? } else { std.json.Doc.new() }
+    need_feature(e.features().chat, "chat completions", what, "orgs/meilisearch/discussions/835")?
+    let uid: str = c.names[0].clone()
+    let old = e.chat(uid)
+    match c.page {
+        .Chats => {
+            let all = e.chats()
+            let (offset, limit) = (whole_in(p.root(), "offset", 0), whole_in(p.root(), "limit", 20))
+            a.say("{\"results\":[")
+            for i in 0..all.len() {
+                if i < offset || i - offset >= limit { continue }
+                if i > offset { a.say(",") }
+                a.say("{\"uid\":${std.json.encode(all[i])}}")
+            }
+            a.say("],\"offset\":$offset,\"limit\":$limit,\"total\":${all.len()}}")
+        }
+        .Chat => {
+            if !is_index_uid(uid) { fail sic.tasks.Error.new("invalid_index_uid", index_uid_complaint(uid)) }
+            if old is .None { fail sic.tasks.Error.new("chat_not_found", "chat $uid not found") }
+            a.say("{\"uid\":\"$uid\"}")
+        }
+        .ChatDrop => {
+            if old is .None { fail sic.tasks.Error.new("chat_not_found", "chat $uid not found") }
+            e.set_chat(uid, .None)?
+            a.empty(204)
+        }
+        .ChatSettingsChange => {
+            let new = chat_settings(old ?? .Null, b.root().to_value())
+            let source = member(new, "source").as_str() ?? ""
+            if source == "azureOpenAi" && (member(new, "baseUrl").is_null() || member(new, "deploymentId").is_null() || member(new, "apiVersion").is_null()) {
+                fail sic.tasks.Error.new("bad_request", "azureOpenAi requires setting a valid `baseUrl`, `deploymentId`, and `apiVersion`")
+            }
+            if source == "vLlm" && member(new, "baseUrl").is_null() { fail sic.tasks.Error.new("bad_request", "vLlm requires setting a valid `baseUrl`") }
+            a.say(without_key(new).encode())
+            e.set_chat(uid, .Some(new))?
+        }
+        _ => {
+            let .Some(now) = old else { fail sic.tasks.Error.new("chat_not_found", "Chat `$uid` not found") }
+            if c.page == .ChatSettings { return a.say(without_key(now).encode()) }
+            let new = chat_settings(.Null, .Null)
+            a.say(new.encode())
+            e.set_chat(uid, .Some(new))?
+        }
+    }
+}
+
+/// What the settings of a workspace become with a change: null makes one what it was at first.
+priv fn chat_settings(old: std.json.Value, change: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let source: std.json.Value = .Str { value: "openAi" }
+    out.push("source", after_change(old, change, "source", source))
+    for name in CHAT { out.push(name, after_change(old, change, name, .Null)) }
+    let prompts = std.json.object()
+    let reset = change.get_view("prompts") is .Some(x) && x.is_null()
+    for (name, text) in PROMPTS {
+        prompts.push(name, after_change(if reset { .Null } else { member(old, "prompts") }, member(change, "prompts"), name, .Str { value: text.clone() }))
+    }
+    out.push("prompts", std.json.ObjectBuilder.finish(move prompts))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn after_change(old: std.json.Value, change: std.json.Value, name: str, first: std.json.Value) -> std.json.Value {
+    if change.get_view(name) is .Some(x) { return if x.is_null() { first.clone() } else { x.to_owned() } }
+    if old.get_view(name) is .Some(x) { return x.to_owned() }
+    first.clone()
+}
+
+/// The settings with all but the start of the key left out.
+priv fn without_key(settings: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = settings else { return settings.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let v = values[i].clone()
+        if keys[i] == "apiKey" { if v.as_str() is .Some(s) { v = .Str { value: sic.tasks.masked(s) } } }
+        out.push(keys[i], v)
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn Call.export(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock } fails { sic.tasks.Error } {
+    let b = body_like(c.r, export_form())?
+    let payload: Option<u64> = match value_in(b.root(), "payloadSize") {
+        .Some(v) => match v.as_str() { .Some(s) => .Some(parse_size(s) ?? 0), .None => v.as_u64() },
+        .None => .None,
+    }
+    let indexes: Vec<sic.tasks.Exported> = []
+    if value_in(b.root(), "indexes") is .Some(v) {
+        if v is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let filter = member(values[i], "filter")
+                indexes.push(sic.tasks.Exported {
+                    pattern: keys[i].clone(), filter: if filter.is_null() { .None } else { .Some(filter) }
+                    settings: member(values[i], "overrideSettings").as_bool() ?? false
+                })
+            }
+        }
+        indexes.sort_by { x, y => x.pattern.cmp(y.pattern) }
+    } else {
+        indexes.push(sic.tasks.Exported { pattern: "*" })
+    }
+    c.enqueue(e, .Export { url: text_in(b.root(), "url") ?? "", key: text_in(b.root(), "apiKey"), payload, indexes }, mut a)?
+    a.status = 200
+}
+
+fn Call.logs(c: Call, e: sic.tasks.Engine, mut a: Answer) fails { sic.tasks.Error } {
+    if c.page != .LogStreamStop { let _ = body_like(c.r, if c.page == .Log { log_form() } else { log_stream_form() })? }
+    need_feature(e.features().logs, "logs route", "Modifying logs through the `/logs/*` routes", "orgs/meilisearch/discussions/721")?
+    if c.page == .LogStream { fail sic.tasks.Error.new("internal", "Streaming logs isn't there yet.") }
+    // Nothing is logged, whatever the level.
+    a.empty(204)
+}
+
+/// The network as an instance without one describes it. Joining one isn't there yet.
+fn Call.network(c: Call, e: sic.tasks.Engine, mut a: Answer) fails { sic.tasks.Error } {
+    let at = "orgs/meilisearch/discussions/805"
+    let what = if c.page == .NetworkControl { "Using the /network/control route" } else { "Using the /network route" }
+    let b = if c.page == .Network { std.json.Doc.new() } else { read_body(c.r)? }
+    need_feature(e.features().network, "network", what, at)?
+    if c.page == .Network { return a.say("{\"self\":null,\"remotes\":{},\"shards\":{},\"leader\":null,\"version\":\"00000000-0000-0000-0000-000000000000\"}") }
+    if c.page == .NetworkControl { fail sic.tasks.Error.new("requires_enterprise_edition", "Meilisearch Enterprise Edition is required to call this route") }
+    if text_in(b.root(), "leader") is .Some(_) { fail sic.tasks.Error.new("requires_enterprise_edition", "Meilisearch Enterprise Edition is required to set `network.leader`") }
+    fail sic.tasks.Error.new("internal", "Changing the network isn't there yet.")
+}
