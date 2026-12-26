@@ -30,7 +30,13 @@ The scorer chooses a necessary spelling list for each path and reads their union
 ties stay in memory. For larger ties it keeps one successful path per distinct condition
 sequence and reads the postings again, using the earlier costs to recognize the tie.
 
-Call `hit.details_json(settings) { rule => ... }` to obtain the score detail object. The
+Call `hit.details_json(settings) { rule, representative => ... }` to obtain the score detail object. The
 callback returns the JSON fields after `order` for a sort rule, e.g. `"value":42`. A geo
-rule also needs `distance`. A rule's key is the supplied expression, so pass the canonical
+rule also needs `distance`. Use the representative document for its value and distance.
+`Source.distance` returns metres to millimetre precision, or None for a missing point. A rule's key is the supplied expression, so pass the canonical
 spelling when validating the sort.
+
+Build the splitter once with `settings.splitter()` and return a view from `Source.splitter`.
+Document indexing and queries must use the same dictionary, stop words and separators.
+For settings supplied as strings, use `Synonym.new(splitter, key, replacements)` to get
+normalized word sequences. `Query.locales` accepts language codes checked by the caller.

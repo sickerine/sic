@@ -3,10 +3,11 @@
 set -eu
 cd "$(dirname "$0")/../.."
 out=${1:?pass a scratch directory}
-mkdir -p "$out/rank" "$out/index"
+mkdir -p "$out/rank" "$out/index" "$out/text"
 cp rank/*.blood conformance/rank/main.blood "$out/rank/"
 mv "$out/rank/memory_tests.blood" "$out/rank/memory.blood"
+cp text/*.blood "$out/text/"
 cp index/*.blood "$out/index/"
-printf '%s\n' 'Workspace { members: ["index", "rank"], toolchain: "0.0.23" }' > "$out/workspace.blood"
+printf '%s\n' 'Workspace { members: ["index", "rank", "text"], toolchain: "0.0.23" }' > "$out/workspace.blood"
 cd "$out"
 blood build --release sic.rank.main -o ./compare

@@ -117,6 +117,10 @@ def run(args):
         for mode in args.modes.split(","):
             for _ in range(args.datasets):
                 records = corpus(rng, args.size)
+                if mode == "unicode":
+                    for doc in records:
+                        doc["title"] += rng.choice([" café", " résumé", " été", " Αθήνα", " море", " العمل", ""])
+                        doc["body"] += rng.choice([". café", " école", " Αθήνα", " море", ""])
                 if mode == "geo":
                     for doc in records:
                         if rng.randrange(4):
@@ -127,6 +131,9 @@ def run(args):
                         settings, patch = config(mode, rules)
                         server.write("PATCH", "/settings", patch if not i else {"rankingRules": rules})
                         queries = questions(rng, args.queries, rules, not args.simple)
+                        if mode == "unicode":
+                            for q in queries:
+                                q["q"] = rng.choice(["Café ", "cafe", "résumé", "ÉCOLE", "été", "éT", "Афины", "море", "Αθήνα", "العمل", "red, café", "sun -café", "café. école", "CafÉ -море", "red école", "résumè", "ÉCOLÈ "])
                         if mode == "geo" and "sort" in rules:
                             for q in queries:
                                 q["sort"] = [rng.choice(["_geoPoint(0, 0):asc", "_geoPoint(0, 0):desc"]), "price:asc"]
@@ -164,5 +171,5 @@ if __name__ == "__main__":
     parser.add_argument("--orders", type=int, default=0, help="5760 tests every ordering of both lists")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--simple", action="store_true")
-    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact")
+    parser.add_argument("--modes", default="default,attribute,stop,synonyms,disabled,exact,geo,unicode")
     sys.exit(run(parser.parse_args()))
