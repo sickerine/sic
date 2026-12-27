@@ -41,7 +41,7 @@ A search with a mistake is refused with status 400 and the code `invalid_search_
 
 ## Searches from other databases
 
-`boolean` also takes a search as it stands in Ovid, PubMed, Scopus, Web of Science, Embase, the Cochrane Library or EBSCO, with its codes and numbered lines:
+`boolean` also takes a search as it stands in Ovid, PubMed, Scopus, Web of Science, Embase, the Cochrane Library, EBSCO or the ACM Digital Library, with its codes and numbered lines:
 
 ```
 1. exp Heart Failure/
@@ -65,7 +65,7 @@ The reply then says how it was read:
 
 `boolean` in there finds the same records when it's sent instead. In a `/multi-search` with `federation`, `booleansRead` has one of these for each such search, by its number.
 
-- **A search counts as another database's only by signs that our own language can't have**, such as `[tiab]`, `.ti,ab.`, `TITLE-ABS-KEY(`, `TS=`, `/exp` or lines that name each other. Two are needed if one could be chance. `heart and lung` stays what it is above. If a search fits two databases and would find something else in the other, a note says so.
+- **A search counts as another database's only by signs that our own language can't have**, such as `[tiab]`, `[All: heart]`, `.ti,ab.`, `TITLE-ABS-KEY(`, `TS=`, `/exp` or lines that name each other. Two are needed if one could be chance. `heart and lung` stays what it is above. If a search fits two databases and would find something else in the other, a note says so.
 - **What can't be read is an error** that names the place, as above. That goes for lines without anything that joins them, a line that isn't there, and a bracket that's never closed.
 - **Everything left out or widened has a note.** Limits by year, language or kind of publication are left out, because `filter` is for them. In a `NOT` they take along what stands with them, which would leave out more alone. Headings are searched as a phrase in all attributes, and those about humans and animals are left out. A limit to an attribute that the index doesn't have is left out too. `title`, `abstract` and `keywords` are the names it looks for.
 
@@ -78,6 +78,9 @@ The reply then says how it was read:
 | Embase | from left to right | `AND` | three words between |
 | Cochrane Library | `AND` | `AND` | three words between |
 | EBSCO | `AND` | a phrase | three words between |
+| ACM Digital Library | `AND` | `OR` | |
+
+The ACM Digital Library shows a search as `[[Abstract: heart] OR [All: lung]] AND [Publication Title: care]`. It doesn't say what goes first there, and guides disagree about words side by side, so a note says so where it matters.
 
 Of 1,208 searches that reviews published, 1,052 are read and 144 refused, mostly because a bracket, a quote, an operator or a line is missing in print. 12 have none of the signs. We compared 100 of those read, drawn at random after the reader was written, with the rules of their databases. 90 were read as they were meant, and eight of the faults are fixed since.
 
