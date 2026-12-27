@@ -50,6 +50,8 @@ priv struct Vectors {
     generated: bool = true
     unrendered: bool = false
     unembedded: bool = false
+    /// When Liquid can use the clock, later reads must use this same instant.
+    rendered_at: Option<i64> = .None
 }
 
 /// What was sent for one embedder.
@@ -278,6 +280,7 @@ priv fn says(node: std.json.DocNode, key: str) -> bool { match node.get(key) { .
 priv fn Vectors.read(node: std.json.DocNode, fragments: u64) -> Vectors {
     let v = Vectors { regenerate: says(node, "regenerate"), generated: says(node, "generated"), unrendered: says(node, "renderingError"), unembedded: says(node, "embeddingError") }
     if node.get("embeddings") is .Some(x) { v.rows = raw_rows(x) }
+    if node.get("renderedAt") is .Some(x) { v.rendered_at = x.as_i64() }
     if node.get("slots") is .Some(all) { for i in 0..all.len() { if all.at(i) is .Some(x) { v.slots.push(x.as_u64() ?? 0) } } } else { for i in 0..v.rows.len() { v.slots.push(i) } }
     v
 }
@@ -287,6 +290,7 @@ priv fn Vectors.json(v: Vectors, fragments: u64) -> str {
     let out: str = "{\"embeddings\":[${std.text.join(v.rows, ",")}],\"regenerate\":${v.regenerate}"
     if v.generated {
         out.push(",\"generated\":true")
+        if v.rendered_at is .Some(t) { out.push(",\"renderedAt\":$t") }
         if v.unrendered { out.push(",\"renderingError\":true") }
         if v.unembedded { out.push(",\"embeddingError\":true") }
         if fragments > 0 && v.rows.len() != fragments {
@@ -347,6 +351,10 @@ priv fn Maker.rebuilt(m: Maker, f: Filler, p: sic.index.Pending, doc: u64, had: 
     m.updated(f, p.key, p.new, p.new, true, doc, v, mut needs)?
 }
 
+priv fn Maker.instant(m: Maker, time: i64) -> Option<i64> {
+    if member_text(m.config, "source") == "builtIn" && member_text(m.config, "documentTemplate").contains("date") { .Some(time) } else { .None }
+}
+
 /// Makes all vectors of a document. Those it had stay if they can't be made, unless they're to be cleared.
 priv fn Maker.remade(m: Maker, f: Filler, id: str, json: str, doc: u64, had: Vectors, clear: bool, mut needs: Vec<Need>) -> Vectors fails { sic.index.Error } {
     let v: Vectors = had.clone()
@@ -362,6 +370,7 @@ priv fn Maker.remade(m: Maker, f: Filler, id: str, json: str, doc: u64, had: Vec
     match made {
         .Ok(s) => {
             v.unrendered = false
+            v.rendered_at = m.instant(f.time)
             needs.push(Need { doc, slot: 0, input: text(s) })
         },
         .Err(x) => {
@@ -395,13 +404,17 @@ priv fn Maker.updated(m: Maker, f: Filler, id: str, old: str, new: str, settings
         }
         return v
     }
-    let earlier = if settings { try m.prompt_before.document(before, f.time) { key => is_searchable(f.searchable_before, key) } } else { try m.prompt.document(before, f.time) { key => is_searchable(f.searchable, key) } }
+    let instant = had.rendered_at ?? f.time
+    let earlier = if settings { try m.prompt_before.document(before, instant) { key => is_searchable(f.searchable_before, key) } } else { try m.prompt.document(before, instant) { key => is_searchable(f.searchable, key) } }
     let old_text: Option<str> = match move earlier { .Ok(s) => .Some(s), .Err(_) => .None }
     let made = try m.prompt.document(after, f.time) { key => is_searchable(f.searchable, key) }
     match made {
         .Ok(s) => {
             v.unrendered = false
-            if !(old_text is .Some(o) && o == s) {
+            v.rendered_at = m.instant(f.time)
+            if old_text is .Some(o) && o == s {
+                if member_text(m.config, "source") == "builtIn" { v.generated = had.generated }
+            } else {
                 if !had.generated { v.rows.clear(); v.slots.clear() }
                 needs.push(Need { doc, slot: 0, input: text(s) })
             }
@@ -530,12 +543,12 @@ priv fn similar(names: Map<str, u64>, wanted: str) -> Vec<(str, u64)> {
 }
 
 /// The embedders of an index, and whether they have fragments.
-fn embedders_of(s: sic.index.Settings) -> Vec<(str, bool)> {
-    [(m.0.clone(), fragments_of(m.1).len() > 0) for m in members(std.json.decode<std.json.Value>(s.embedders) ?? object_of([]))]
+fn embedders_of(s: sic.index.Settings) -> Vec<(str, bool, bool)> {
+    [(m.0.clone(), fragments_of(m.1).len() > 0, member_text(m.1, "source") == "builtIn") for m in members(std.json.decode<std.json.Value>(s.embedders) ?? object_of([]))]
 }
 
 /// A document of an index as others can read it: of its vectors only what may come with documents.
-fn portable(json: str, embedders: [(str, bool)]) -> str {
+fn portable(json: str, embedders: [(str, bool, bool)]) -> str {
     if embedders.is_empty() { return json.clone() }
     let doc = std.json.Doc.parse(json) ?? return json.clone()
     let all: Option<std.json.DocNode> = doc.root().get("_vectors")
@@ -546,9 +559,13 @@ fn portable(json: str, embedders: [(str, bool)]) -> str {
         let .Some(x) = all else { continue }
         if x.get(name) is .Some(v) { parts.push("${std.json.encode(name)}:${std.text.from_utf8_lossy(v.raw_bytes())}") }
     }
-    for (name, fragments) in embedders {
+    for (name, fragments, local) in embedders {
         let v = Vectors { regenerate: false }
         if all is .Some(x) { if x.get(name) is .Some(node) { v = Vectors.read(node, 0) } }
+        if local && v.generated && v.regenerate {
+            parts.push("${std.json.encode(name)}:{\"regenerate\":true}")
+            continue
+        }
         // Meilisearch takes vectors that come with documents as those of no fragment, and would make all of them again.
         parts.push("${std.json.encode(name)}:{\"embeddings\":[${std.text.join(v.rows, ",")}],\"regenerate\":${v.regenerate && !fragments}}")
     }
@@ -564,7 +581,7 @@ fn portable(json: str, embedders: [(str, bool)]) -> str {
 }
 
 /// A document without the vectors that belong to embedders.
-fn without_vectors(doc: std.json.Value, embedders: [(str, bool)]) -> std.json.Value {
+fn without_vectors(doc: std.json.Value, embedders: [(str, bool, bool)]) -> std.json.Value {
     let .Some(all) = value_of(doc, "_vectors") else { return doc.clone() }
     let kept: Vec<(str, std.json.Value)> = members(all)
     kept.retain { m => !embedders.any({ e => e.0 == m.0 }) }
@@ -616,4 +633,28 @@ priv fn mark(mut seen: Vec<u64>, doc: u32) -> u64 {
     let new: bool = seen[at] & bit == 0
     seen[at] = seen[at] | bit
     if new { 1 } else { 0 }
+}
+
+/// Only the pinned local model can reproduce a generated vector on demand.
+/// Use the same prompt and searchable fields as the task that indexed it.
+pub fn local_vectors(s: sic.index.Snapshot, numbers: [u32], name: str, models: str) -> Vec<Vec<f32>>
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
+    let config = value_of(whole_of(s.settings().embedders), name) ?? std.json.Value.Null
+    if member_text(config, "source") != "builtIn" { fail sic.vector.Error { why: "Expected the built-in model" } }
+    let prompt = prompt_of(config)?
+    let inputs: Vec<std.json.Value> = []
+    for number in numbers {
+        let raw = s.document(number, false) catch { e => fail sic.vector.Error { why: e.message.clone() } }
+        let root = whole_of(raw ?? fail sic.vector.Error { why: "Missing generated document" })
+        let values = value_of(root, "_vectors") ?? std.json.Value.Null
+        let item = value_of(values, name) ?? std.json.Value.Null
+        let instant = (value_of(item, "renderedAt") ?? std.json.Value.Null).as_i64() ?? 0
+        let input = prompt.document(root, instant) { key => is_searchable(s.settings().searchable, key) }?
+        inputs.push(text(input))
+    }
+    let endpoint = sic.embedders.Endpoint.new(config, false, models)?
+    endpoint.dimensions = number_of(config, "dimensions") ?? 0
+    let rows = endpoint.embed(inputs, .None)?
+    if rows.len() != numbers.len() { fail sic.vector.Error { why: "Missing local vector" } }
+    rows
 }

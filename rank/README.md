@@ -115,9 +115,10 @@ document lacks and how many the last one does. It costs nothing on the first pag
 search on a later page whose hits all lack words. A join isn't searched for typos either if the
 page was full before the search got to it, or if no document was left there that it hadn't found
 yet. `terms` finds out which documents these are, so its source needs the filter of the search;
-only the few joins that have typos cost these searches. With a sort before words Meilisearch
+only the few joins that have typos need that, and what each word is in is
+read once a window for all of these questions. With a sort before words Meilisearch
 starts over for each group of documents that sort the same, while `terms` takes all as one group,
-so there a join's typo is sometimes still marked differently. Without such a sort it was in 2 of 24,000
+so there a join's typo is sometimes still marked differently. Without such a sort it was in 4 of 40,000
 made-up searches that repeat words.
 Which of a term's words a beginning belongs to, and so how much of it is marked, depends on the
 order in which Meilisearch came across them. The words with a beginning that 100 words share
@@ -148,6 +149,20 @@ remaining intersections. With trailing drops only the first word has to
 be covered until the total and the fallback page are safe. After that,
 a page that kept three words, for example, rules out any path keeping
 just one or two. Large unions keep the ordinary window bitmaps.
+
+A filter can supply the document numbers when its estimated count is
+smaller than the cheapest word. The estimate only chooses the order
+of work. If a word supplies the numbers, ask the filter about matches
+for the complete query, or the first term when trailing words may be
+dropped. Sources with extra restrictions retain their window masks.
+
+With all words required, a sparse intersection can also settle which
+splits need counting. Include every viable cut in the initial unions.
+If none of a word's cuts occurs in the surviving documents, drop them
+all. If only one cut is possible, check adjacency as usual. Otherwise
+even one occurrence calls for a count across the whole index. A join
+can split back into its two original words and win that count, in
+which case none of its other cuts may match.
 
 For each split, the rarer half bounds the number of adjacent pairs.
 Count the pair with the largest bound last, stopping as soon as it
@@ -201,6 +216,11 @@ higher than the initial allowance, repeat with the larger bound. Without
 that proof, consider every remaining match. If position is also perfect
 and only exactness remains, a later document needs the last word literally
 to win. It may still need an extension for proximity in another field.
+
+For two words with a sort right after field rank, first read only the
+documents with both words in the best field. A full page of neighbours
+among them can't be beaten by the others. An eighth of the first 65,536
+rows shows whether it's likely to fill; if not, read all matches as usual.
 
 When only a whole field can improve the last hit, check the field
 lengths of the rarest literal. Every literal must occur in that field.

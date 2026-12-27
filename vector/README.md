@@ -4,7 +4,7 @@ Use `Dep { name: "sic.vector" }`. Keep one part per embedder per segment.
 Pass the segment attachment bytes to `Part.open(bytes)?` for the life of
 the mapping. For bounded segments, call `writers(embedders_json)?` with
 resolved dimensions, then `writer.add(number, key, doc.root())?` in global
-document order and `writer.finish([], mut out)?`. Store the result under
+document order and `writer.finish(mut out)?`. Store the result under
 `writer.name`. The document must contain each embedder's materialized
 `_vectors` value. For each materialized object tasks set `generated: true` only
 when the source is the embedder, independently of `regenerate`. A supplied
@@ -106,14 +106,25 @@ of retrievable manual vectors and the path for small live sets.
   + 4 bytes. The mean projection adds four bytes per leaf. No original
   vectors are retained in this mode.
 
-To opt in, pass the trained table to the index's `batch.attach(name, table)`.
-The segment writer uses one bit for a calibrated 512-dimensional table
-and two bits otherwise. It compresses only generated, nonempty,
-single-vector documents without failure flags. It keeps the whole segment
-exact if any row is manual, binary, missing, zero, a fragment or carries
-failure state. Use `clustered(bytes)` before opening an attachment. For
-compressed data call `Lists.open` with the snapshot's table. Open everything
-else with `Part.open`. An empty shared table keeps all writes exact.
+With a `{"source":"builtIn"}` embedder, the index trains one table from
+up to 98,304 generated vectors in the first run. Only its two models use
+paired lists (`SCL2`). The list count
+depends on that sample, up to 4,096. A small first write may therefore
+leave few lists. With at most 128 lists every query scans all of them,
+72 MB for a million vectors. The table stays until the embedder is removed
+or gets another `model`.
+The index keeps user-supplied vectors, remote results, binary values
+and failed rows in ordinary parts. It separates those rows even when
+they arrive with local results in the same batch. Check `clustered`
+before opening a part with `Lists.open` or `Part.open`.
+
+For local results the server requests 128 lists and refines up to
+200 vector hits before the standard hybrid merge. A small filter
+selects all matching rows directly. Similarity reconstructs a query
+direction from both parts. Public vector retrieval runs the local
+model again on the original prompt, in batches for document pages.
+Dumps carry `regenerate: true` for these rows. Snapshots keep both
+files. The model cache is separate and may need to be restored too.
 
 For explicit disk reads, pass the sorted ranges from `lists.spans` or
 `lists.filtered` to `lists.nearest(route, spans)?`. A range covering
@@ -171,3 +182,32 @@ s(q·z). The first term is shared across segments and computed once per
 list. Clamp to the cosine range before mapping to the public score.
 An old table without mean lengths still uses the original direction codes.
 Neither lookup nor compaction may mix layouts in a single list file.
+
+### Refining a mixed ranking
+
+For 384-dimensional unit vectors, `centers.buckets(2, true)?` makes two
+files in the same list order. Write the ordinary lists with `finish` and
+the second file with `finish_details`. Publish both in the same generation.
+Use `merge_lists` and `merge_details` with identical input order and the same
+live predicate. Each input pair needs the same centroid table. The byte
+count catches a truncated file but cannot identify a different file with
+the same number of rows.
+
+A list row still takes 72 bytes. The first 128 rotated coordinates keep a
+sign and one magnitude bit. The remaining 256 keep only their signs.
+The other file stores two more magnitude bits per coordinate and its own
+two bfloat16 factors. That adds 100 bytes per row. The first pass reads
+only the lists. Neither file holds the original vector.
+
+Use `blend` on two descending prefixes of unique documents. Each prefix
+is scaled to [0, 1] before weighting. For each segment, pass the same
+`shortlist()` to `lists.details` with the filter positions. This also
+locates documents found only by words. Fetch each returned range from
+the second file, then call `lists.refine_read` and `Blend.finish` on the
+combined scores. The best 200 can change places. Later ranks stay put.
+
+With one live physical row per document, the second file receives at
+most 200 100-byte reads. A record can straddle two pages, and a word-only
+hit can also fault in the upper bits from the primary lists. The shared
+filter lookup takes eight bytes of memory per vector. The server refines
+this way but joins the two lists with `hybrid`, as Meilisearch does.
