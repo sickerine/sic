@@ -82,8 +82,11 @@ A missing word inside a phrase marks a stop word. The formatter tries phrases
 first and then gives complete words priority over prefixes. Dropping terms while
 ranking does not remove them from the formatter's input.
 
-When words and typos come first, the index reader can keep one posting cursor
-per spelling class. In each 65,536-document window, a union per term and an
+The index reader can keep one posting cursor per spelling class when words
+and typos come first. With `all`, no word can be dropped, so the first rule
+is typo and there is no words score. With `frequency`, each document counts
+once per word, even when a spelling and a join both cover that word. The
+counts come from the unions of the covering terms before filtering. In each 65,536-document window, a union per term and an
 intersection per path give the word buckets. On paths with no competing joins
 five bit planes add the edit counts for 64 documents at a time. Competing paths
 stay together because the next rule needs all their winners. Only buckets
@@ -98,7 +101,15 @@ paths that won on words. Other ties go back to the regular bucket evaluator.
 For one prefix, enough literal matches at position zero in the highest
 priority field can settle a page. An extension can promote a literal match
 in another field. Only check extensions for such a document when a tie or
-a whole-field match can still put it on the page.
+a whole-field match can still put it on the page. For a frequent short prefix,
+intersect the stored sets for membership, best field and position zero. The
+field and position may come from different occurrences.
+
+If a column sorts before word position, read a page of column values with
+extra rows and rank just those documents. This settles the page only when
+the last winner has the best possible costs before sort and beats the final
+column value strictly, or the column scan returned every allowed document.
+Otherwise the normal scan includes all ties.
 
 `Settings.languages(query)` resolves the languages for query text and synonym
 replacements. An explicit list, including an empty one, wins. Otherwise each

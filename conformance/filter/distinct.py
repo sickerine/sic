@@ -1,5 +1,5 @@
 """Compares searches with distinct values in indexes with more documents than a search looks at one by one, written in several
-parts: the hits, how many there are, and the facets.
+parts: the hits, their scores, how many there are, and the facets.
 
     python3 conformance/filter/distinct.py SIC MEILISEARCH [ROUNDS] [DOCUMENTS] [QUESTIONS] [SEED]
 """
@@ -73,12 +73,12 @@ def main():
                     c.wait(c.ask("PATCH", "/indexes/i/settings", json.dumps(settings))["taskUid"])
                     for b in batches:
                         c.wait(c.ask("POST", "/indexes/i/documents", json.dumps(b))["taskUid"])
-                    said.append([c.ask("POST", "/indexes/i/search", json.dumps({**q, "attributesToRetrieve": ["id"]})) for q in asked])
+                    said.append([c.ask("POST", "/indexes/i/search", json.dumps({**q, "attributesToRetrieve": ["id"], "showRankingScore": True})) for q in asked])
                 finally:
                     bench.stop(p)
         for q, a, b in zip(asked, *said):
             checked += 1
-            a, b = [{"hits": [h["id"] for h in x.get("hits", [])], "total": x.get("estimatedTotalHits", x.get("totalHits")), "facets": x.get("facetDistribution"), "code": x.get("code")} for x in (a, b)]
+            a, b = [{"hits": [h["id"] for h in x.get("hits", [])], "total": x.get("estimatedTotalHits", x.get("totalHits")), "facets": x.get("facetDistribution"), "scores": [round(h["_rankingScore"], 9) for h in x.get("hits", [])], "code": x.get("code")} for x in (a, b)]
             differ = [k for k in a if a[k] != b[k]]
             if differ:
                 wrong += 1
