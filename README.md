@@ -32,26 +32,28 @@ It isn't usable yet: no release, and its files may still change. [DESIGN.md](DES
 
 ## What each can do
 
-| | sic | Meilisearch 1.60.1 | Elasticsearch 9.5 |
-|---|---|---|---|
-| **sic can, and one of them can't** | | | |
-| Works with Meilisearch's SDKs, settings and dumps | yes | yes | no |
-| Finds words with typos and unfinished words without being told | yes | yes | asked for in each query |
-| Ranking by BM25, for questions | yes, experimental | no | yes |
-| Finds other forms of a word (*study*, *studies*) | English, experimental | no | many languages |
-| Runs as one program without anything else | 39 MB | 356 MB (9.1×) | needs Java, which it brings along |
-| **All three can** | | | |
-| Facets, filters, sorting, places on a map, several indexes at once | yes | yes | yes |
-| Ranking by meaning, alone or mixed with words | yes | yes | yes |
-| A model for that inside the server | yes | yes | with the right subscription |
-| **sic can't yet** | | | |
-| Boolean search: AND, OR, NOT, brackets, wildcards, distance | being built | no | yes |
-| Splitting German compounds | no | yes | with a word list of your own |
-| TLS in the server | no | yes | yes |
-| Snapshots straight to S3 | no | Enterprise Edition | yes |
-| A page to try searches in | no | yes | Kibana, a program of its own |
-| Counts and groups of any kind | facets, smallest and largest | facets, smallest and largest | yes |
-| One index over several machines | no | Enterprise Edition | yes |
+| | sic | Meilisearch | Elasticsearch |
+|---|:---:|:---:|:---:|
+| Works with Meilisearch's SDKs, settings and dumps | ✅ | ✅ | ❌ |
+| Finds misspelled and unfinished words by default | ✅ | ✅ | ❌ |
+| Facets, filters and sorting | ✅ | ✅ | ✅ |
+| Places on a map | ✅ | ✅ | ✅ |
+| Several indexes in one search | ✅ | ✅ | ✅ |
+| Ranking by meaning, alone or mixed with words | ✅ | ✅ | ✅ |
+| A model for that inside the server | ✅ | ✅ | ✅ ¹ |
+| Runs as one program without anything else | ✅ | ✅ | ❌ |
+| Ranking by BM25, for questions | ✅ ² | ❌ | ✅ |
+| Finds other forms of an English word (*study*, *studies*) | ✅ ² | ❌ | ✅ |
+| The same in other languages | ❌ | ❌ | ✅ |
+| Boolean search with brackets, wildcards and distance | ❌ ³ | ❌ | ✅ |
+| Counts and groups of any kind, beyond facets | ❌ | ❌ | ✅ |
+| Splits German compounds | ❌ | ✅ | ✅ ⁴ |
+| TLS in the server | ❌ | ✅ | ✅ |
+| A page to try searches in | ❌ | ✅ | ✅ ⁵ |
+| Snapshots straight to S3 | ❌ | ✅ ⁶ | ✅ |
+| One index over several machines | ❌ | ✅ ⁶ | ✅ |
+
+Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ Being built now. ⁴ With a word list of your own. ⁵ Kibana, a program of its own. ⁶ Only in the Enterprise Edition.
 
 The word lists in [dictionaries](dictionaries/README.md) come from PyThaiNLP, ICU, jieba, UniDic and mecab-ko-dic, each under its own licence.
 
