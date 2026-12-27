@@ -115,7 +115,8 @@ document lacks and how many the last one does. It costs nothing on the first pag
 search on a later page whose hits all lack words. A join isn't searched for typos either if the
 page was full before the search got to it, or if no document was left there that it hadn't found
 yet. `terms` finds out which documents these are, so its source needs the filter of the search;
-only the few joins that have typos cost these searches. With a sort before words Meilisearch
+only the few joins that have typos need that, and what each word is in is
+read once a window for all of these questions. With a sort before words Meilisearch
 starts over for each group of documents that sort the same, while `terms` takes all as one group,
 so there a join's typo is sometimes still marked differently. Without such a sort it was in 4 of 40,000
 made-up searches that repeat words.
