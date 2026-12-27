@@ -40,7 +40,7 @@ Concurrent questions borrow separate read-only mappings to the same files. The o
 
 `Cache.find` answers a `Clause`: words, word beginnings, phrases and words near each other, joined by and, or and not to any depth. The number of records it returns is exact. `matches` gives the same records as a filter, for asking about them in another order.
 
-A segment is gone through in stretches of 65,536 rows, with a bit for each. What only takes the rows of words is settled first, the rarest part of a conjunction before the others. Phrases, `Near` and words in only some fields take the places of words, which are read for the rows that nothing else has decided. Stretches without the rarest part are skipped.
+A segment is gone through in stretches of 65,536 rows, with a bit for each. What only takes the rows of words is settled first, the rarest part of a conjunction before the others. Phrases, `Near` and words in only some fields take the places of words, which are read for the rows that nothing else has decided, in one pass over each list. Stretches without the rarest part are skipped. If the lists weren't in memory, all pages that the places are on are asked for at once before the search begins.
 
 The score is the sum of the leaves' points, as for a question. A phrase weighs as much as its words together and counts as often as it's there. What's under a `Not` adds nothing. Bounds of blocks and stretches rule out records that can't come among the best, which never changes the order or the number. Without records to list, no `.seg.ask` file is read or made.
 
