@@ -13,14 +13,20 @@ fn allowed(q: Query, field: u16) -> bool {
     true
 }
 
-fn Document.contains(d: Document, f: Form, settings: Settings, q: Query, derived: bool) -> bool {
+fn derived_allowed(settings: Settings, q: Query, field: u16) -> bool {
+    !settings.exact.contains(field) && (q.fields.is_some() || !settings.inherited_exact.contains(field))
+}
+
+fn Document.contains(d: Document, p: Plan, f: Form, settings: Settings, q: Query, derived: bool) -> bool {
+    // Attribute pairs use only the searched fields. Keep every occurrence
+    // in the document for word position and exactness.
     for i in 0..f.words.len() {
         let word = f.words[i]
         if word == GAP { continue }
         let found = false
         for pos in d.positions[word] {
             if !allowed(q, pos.field) { continue }
-            if derived && !f.phrase && (settings.exact.contains(pos.field) || q.fields.is_none() && settings.inherited_exact.contains(pos.field)) { continue }
+            if derived && !f.phrase && !derived_allowed(settings, q, pos.field) { continue }
             found = true
             break
         }
@@ -30,8 +36,8 @@ fn Document.contains(d: Document, f: Form, settings: Settings, q: Query, derived
         for j in i + 1..std.num.min(i + 3, f.words.len()) {
             let next = f.words[j]
             if next == GAP { continue }
-            if adjacent(d.positions[word], d.positions[next], 1, settings.by_attribute) { continue }
-            if j == i + 2 && adjacent(d.positions[word], d.positions[next], 2, false) { continue }
+            if adjacent(d.positions[word], d.positions[next], 1, p.together) { continue }
+            if !settings.by_attribute && j == i + 2 && adjacent(d.positions[word], d.positions[next], 2, .None) { continue }
             return false
         }
     }
@@ -50,23 +56,18 @@ fn Block.read<S: ?Discard + Source>(block: Block, s: S, p: Plan, settings: Setti
 }
 
 fn Document.match_terms(mut d: Document, p: Plan, settings: Settings, q: Query) {
-    // At attribute precision both phrase matching and proximity read
-    // the per-field lists, which exclude fields outside the search.
-    if settings.by_attribute && q.fields is .Some(fields) {
-        for positions in mut d.positions { positions.retain { x => fields.contains(x.field) } }
-    }
     for j in 0..p.terms.len() {
         let t: view Term = p.terms[j]
         if j == d.matches.len() { d.matches.push([]) }
         else { d.matches[j].clear() }
         for i in 0..t.forms.len() {
-            if d.contains(t.forms[i], settings, q, t.size > 1 || t.forms[i].edits > 0) { d.matches[j].push(i) }
+            if d.contains(p, t.forms[i], settings, q, t.size > 1 || t.forms[i].edits > 0) { d.matches[j].push(i) }
         }
     }
 }
 
 fn Document.excluded(d: Document, p: Plan, settings: Settings, q: Query) -> bool {
-    for f in p.negative { if d.contains(f, settings, q, false) { return true } }
+    for f in p.negative { if d.contains(p, f, settings, q, false) { return true } }
     false
 }
 
@@ -77,20 +78,73 @@ fn frequencies<S: ?Discard + Source>(s: S, p: Plan, settings: Settings, q: Query
     counts
 }
 
+// A spelling may satisfy several query terms. Count each query slot
+// just once per document, even when a join and its parts both match.
+// Only phrases need their positions after the occurrence has been read.
+struct Coverage {
+    plain: u64 = 0
+    derived: u64 = 0
+    phrase: bool = false
+}
+
+struct Tally {
+    counts: [u64; 10] = [0; 10]
+    mask: u64 = 0
+    document: Document
+    touched: Vec<u64> = []
+}
+
+fn Tally.finish(mut t: Tally, p: Plan, settings: Settings, q: Query, phrases: [(u64, u64, u64)]) {
+    if !t.touched.is_empty() {
+        for (i, j, mask) in phrases {
+            if t.mask & mask != mask && t.document.contains(p, p.terms[i].forms[j], settings, q, false) { t.mask |= mask }
+        }
+        for slot in t.touched { t.document.positions[slot].clear() }
+        t.touched.clear()
+    }
+    while t.mask != 0 {
+        t.counts[t.mask.trailing_zeros()] += 1
+        t.mask &= t.mask - 1
+    }
+}
+
 fn scanned_counts<S: ?Discard + Source>(s: S, p: Plan, settings: Settings, q: Query) -> [u64; 10] {
-    let counts: [u64; 10] = [0; 10]
-    for w in 0..Source.windows(s) {
-        for id in Source.union(s, p.words, sic.index.Window.new(w)) {
-            let d = Block {}.read(s, p, settings, q, id)
-            let seen: [bool; 10] = [false; 10]
-            for i in 0..p.terms.len() {
-                if d.matches[i].is_empty() { continue }
-                for j in p.terms[i].first..p.terms[i].first + p.terms[i].size { seen[j] = true }
-            }
-            for j in 0..p.count { if seen[j] { counts[j] += 1 } }
+    let slots = Vec.filled<Coverage>(p.words.len(), Coverage {})
+    let phrases: Vec<(u64, u64, u64)> = []
+    for i in 0..p.terms.len() {
+        let term: view Term = p.terms[i]
+        let mask = ((1u64 << term.size) - 1) << term.first
+        for j in 0..term.forms.len() {
+            let f: view Form = term.forms[j]
+            if f.phrase {
+                phrases.push((i, j, mask))
+                for w in f.words { if w != GAP { slots[w].phrase = true } }
+            } else if term.size > 1 || f.edits != 0 { slots[f.words[0]].derived |= mask }
+            else { slots[f.words[0]].plain |= mask }
         }
     }
-    counts
+    let tally = Tally { document: Document { id: 0, positions: Vec.filled<Vec<sic.index.Position>>(p.words.len(), []) } }
+    for w in 0..Source.windows(s) {
+        Source.tagged(s, p.words, sic.index.Window.new(w)) { id, tag, field, at =>
+            if id != tally.document.id {
+                tally.finish(p, settings, q, phrases)
+                tally.document.id = id
+            }
+            let word = tag.to_u64()
+            let slot: view Coverage = slots[word]
+            let keep = allowed(q, field)
+            if keep {
+                tally.mask |= slot.plain
+                if slot.derived != 0 && derived_allowed(settings, q, field) { tally.mask |= slot.derived }
+            }
+            if slot.phrase && (keep || !settings.by_attribute) {
+                if tally.document.positions[word].is_empty() { tally.touched.push(word) }
+                tally.document.positions[word].push(sic.index.Position { field, at })
+            }
+        }
+    }
+    tally.finish(p, settings, q, phrases)
+    tally.counts
 }
 
 // At byAttribute precision milli caches each ordered pair in the universe
