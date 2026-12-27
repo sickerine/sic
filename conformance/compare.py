@@ -41,6 +41,8 @@ EMBEDDER = re.compile(r".*?(?:While embedding documents for embedder `|in `\._ve
 # Meilisearch 1.60.1 does this for some crops of a few words.
 PANIC = " panicked with message "
 SLOW = 60
+# An answer that takes this many seconds, and this many times as long as Meilisearch's, is a difference too.
+LONG_WAIT, TIMES_LONGER = 3, 50
 
 
 def hide(value, names):
@@ -149,7 +151,9 @@ class Side:
             body = json.dumps(step["body"], ensure_ascii=False).encode("utf-8", "surrogatepass")
         elif "text" in step:
             body = step["text"].encode("utf-8", "surrogatepass")
+        started = time.monotonic()
         answer = self.send(step["method"], path, body, step.get("type", "application/json"))
+        self.took = time.monotonic() - started
         task = answer["body"].get("taskUid") if isinstance(answer.get("body"), dict) and answer["status"] == 202 else None
         answer["body"] = normal(step["path"], answer.get("body"))
         if isinstance(task, int):
@@ -257,6 +261,9 @@ class Pair:
             return real, other, []
         view = with_order if self.order else lambda value: value
         found = differences(view(real), view(untie(real, other) if self.ties else other), self.tolerance)
+        fast, slow = (side.took for side in self.sides)
+        if not found and slow > max(LONG_WAIT, fast * TIMES_LONGER):
+            found = [("seconds", round(fast, 3), round(slow, 3))]
         if any("no answer" in str(answer["status"]) for answer in (real, other)):
             for side in self.sides:
                 if side.engine.process.poll() is not None:
