@@ -83,7 +83,7 @@ The tests named here count as failures in the scores.
 - A tenant token that isn't made of a JSON object is refused with the same status and code, but another text after `Could not decode tenant token`.
 - A batch with documents of several tasks, of which one has a bad `_geo`: in sic only that task fails, as it would by itself. In Meilisearch all of them can.
 - Several tasks that each set embedders and end up in one batch: Meilisearch only does what the last of them says, and an embedder that an earlier one added is gone though its task succeeded. In sic each of them counts, as when they come one by one.
-- A document that two tasks of a batch write: Meilisearch only looks at the vectors of the last version. sic also checks, and embeds, the one before, so wrong vectors there fail the batch.
+- A document that two tasks of a batch write: Meilisearch only looks at the vectors of the last version. sic also checks, and embeds, the one before, so wrong vectors there fail the batch. When no embedder has the names and both tasks update the document with vectors of different names, Meilisearch only keeps those of the last task, though it keeps both when the tasks come in two batches. sic always keeps both.
 - When the `dimensions` of an embedder change, the vectors that documents brought themselves don't fit any more. sic drops them, and `embeddings` is empty until the document comes with new ones. Meilisearch goes on showing and counting them, refuses searches of the new length until a document with such a vector comes, and then also finds the documents with old ones.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
 
