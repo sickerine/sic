@@ -74,8 +74,7 @@ fn Settings.geo(s: Settings) -> bool { s.filterable.contains("_geo") || s.sortab
 fn Settings.geojson(s: Settings) -> bool { s.filterable.contains("_geojson") }
 
 struct Extract {
-    // New rows read straight from the file still need checking for
-    // duplicate names, even inside nested objects.
+    /// Whether the rows come straight from the file.
     fresh: bool = false
     vectors: Vec<sic.vector.Writer>
     shapes: sic.geo.Writer
@@ -85,8 +84,10 @@ struct Extract {
     by_field: Vec<Option<u64>>
     /// By field, whether to look for values in it.
     looks: Vec<bool>
+    /// By field, whether nothing in it is searched or has a column. Its names still count as fields.
+    unused: Vec<bool> = []
     last: Vec<u32>
-    children: Vec<Map<str, u16>> = []
+    children: Vec<Map<Vec<u8>, u16>> = []
 }
 
 fn Settings.vector_writers(s: Settings) -> Vec<sic.vector.Writer> fails { Error } {
@@ -106,6 +107,8 @@ fn Extract.looks_at(mut x: Extract, m: Manifest, field: u16) -> bool {
         let n = x.by_field.len()
         let chosen = m.settings.column(m.names[n])
         x.looks.push(chosen || m.settings.inside(m.names[n]))
+        x.unused.push(!x.looks[n] && m.settings.priority(m.names[n]) == std.u64.MAX &&
+            !m.settings.searchable.any({ f => matches_field(f, m.names[n]) }))
         if chosen {
             x.by_field.push(.Some(x.columns.len()))
             x.numbers.push(n.to_u16())
@@ -146,22 +149,70 @@ priv fn add_value(mut c: ColumnWriter, value: std.json.DocNode, direct: bool) {
     }
 }
 
+// Goes through the names of an object. Most objects have them in the order in which they were first seen, so the next one
+// is tried before it's looked up. A name that comes twice can't be past all before it.
+priv struct Names {
+    /// The place after the last name, and the one after the furthest.
+    next: u64 = 0
+    top: u64 = 0
+    seen: u64 = 0
+    /// Whether a name may have come twice.
+    twice: bool = false
+}
+
 // Repeated objects in an array share their parent's field number. Build
 // each dotted path once per block, even if the parent is itself dotted.
-priv fn Extract.child(mut x: Extract, mut fields: Fields, mut m: Manifest, parent: u16, f: std.json.DocField)
+priv fn Extract.child(mut x: Extract, mut fields: Fields, mut m: Manifest, parent: u16, f: std.json.DocField, mut at: Names)
     -> u16 fails { Error } {
     let i = parent.to_u64()
     while x.children.len() <= i { x.children.push(Map.new()) }
-    if x.children[i].lookup_bytes(f.key()) is .Some(id) { return id }
-    let key = f.key_str()
-    let name = if m.names[i].is_empty() { key.clone() } else { "${m.names[i]}.$key" }
-    let id = fields.id(mut m, name)?
-    x.children[i].insert(move key, id)
-    id
+    let place = at.next
+    if place >= x.children[i].len() || !x.children[i].keys_view()[place].view_of().eq(f.key()) {
+        if x.children[i].index_of_slice_opt(f.key()) is .Some(k) { place = k } else {
+            let name = if m.names[i].is_empty() { f.key_str() } else { "${m.names[i]}.${f.key_str()}" }
+            let id = fields.id(mut m, name)?
+            place = x.children[i].ensure(f.key().to_vec(), id)
+        }
+    }
+    let bit = 1u64 << (place & 63)
+    if place < at.top { at.twice = at.twice || at.seen & bit != 0 } else { at.top = place + 1 }
+    at.seen |= bit
+    at.next = place + 1
+    x.children[i].values_view()[place]
+}
+
+// New rows read straight from the file still need checking for names that come twice, inside nested objects too.
+priv fn Extract.check(x: Extract, at: Names, value: std.json.DocNode) fails { Error } {
+    if !x.fresh || !at.twice { return }
+    let out = std.bytes.Bytes.new()
+    if sic.documents.normalize(value, mut out) ?? true { fail damaged("duplicate name") }
+}
+
+// Finds the names in a field that nothing else is wanted of.
+priv fn Extract.name(mut x: Extract, mut fields: Fields, mut m: Manifest, field: u16, value: std.json.DocNode) fails { Error } {
+    if value.is_array() {
+        let items = value.elems()
+        while items.next(value) is .Some(item) {
+            if item.is_object() || item.is_array() { x.name(mut fields, mut m, field, item)? }
+        }
+        return
+    }
+    let it = value.fields()
+    let at = Names {}
+    while it.next(value) is .Some(f) {
+        let nested = x.child(mut fields, mut m, field, f, mut at)?
+        if f.value.is_object() || f.value.is_array() { x.name(mut fields, mut m, nested, f.value)? }
+    }
+    x.check(at, value)?
 }
 
 fn Extract.visit(mut x: Extract, mut fields: Fields, mut m: Manifest, local: u32,
     field: u16, value: std.json.DocNode, direct: bool, look: bool) fails { Error } {
+    let _ = x.looks_at(m, field)
+    if x.unused[field.to_u64()] {
+        if value.is_object() || value.is_array() { x.name(mut fields, mut m, field, value)? }
+        return
+    }
     if look && x.begin(m, field, local) is .Some(c) { add_value(mut x.columns[c], value, direct) }
     if (value.is_array() || value.is_object()) && value.len() == 0 { x.inverted.value(m, local, field, value)? }
     if value.is_array() {
@@ -169,24 +220,13 @@ fn Extract.visit(mut x: Extract, mut fields: Fields, mut m: Manifest, local: u32
         while items.next(value) is .Some(item) { x.visit(mut fields, mut m, local, field, item, false, look)? }
     } else if value.is_object() {
         let it = value.fields()
-        let seen = 0u64
-        let check = x.fresh
+        let at = Names {}
         while it.next(value) is .Some(f) {
-            let nested = x.child(mut fields, mut m, field, f)?
-            // Children of this object have distinct field numbers unless
-            // the same name occurred twice. Check collisions in full.
-            if check {
-                let bit = 1u64 << (nested.to_u64() & 63)
-                if seen & bit != 0 {
-                    let out = std.bytes.Bytes.new()
-                    if sic.documents.normalize(value, mut out) ?? true { fail damaged("duplicate name") }
-                    check = false
-                }
-                seen |= bit
-            }
+            let nested = x.child(mut fields, mut m, field, f, mut at)?
             if f.value.is_object() || f.value.is_array() { x.inverted.value(m, local, nested, f.value)? }
             x.visit(mut fields, mut m, local, nested, f.value, true, look && x.looks_at(m, nested))?
         }
+        x.check(at, value)?
     } else {
         x.inverted.value(m, local, field, value)?
     }
@@ -245,17 +285,30 @@ priv fn Extract.top(mut x: Extract, mut fields: Fields, mut m: Manifest, local: 
 // Columns in field number order, followed by (field: u16, start: u64) pairs, the end and count.
 // File offsets are relative to the start of the section.
 fn store_columns(columns: [EncodedColumn], mut out: std.bytes.Bytes) {
-    let start = out.len()
-    let offsets = std.bytes.Bytes.new()
+    let list = ColumnList {}
     for c in columns {
-        offsets.push_u16_le(c.field)
-        offsets.push_u64_le(out.len() - start)
+        list.add(c)
         out.push_bytes(c.bytes)
     }
-    let n = offsets.len() / 10
-    offsets.push_u64_le(out.len() - start)
-    offsets.push_u32_le(n.to_u32())
-    out.push_bytes(offsets)
+    list.finish(mut out)
+}
+
+/// The end of the section, for columns that are written one after another.
+struct ColumnList {
+    offsets: std.bytes.Bytes = std.bytes.Bytes.new()
+    size: u64 = 0
+}
+
+fn ColumnList.add(mut l: ColumnList, c: EncodedColumn) {
+    l.offsets.push_u16_le(c.field)
+    l.offsets.push_u64_le(l.size)
+    l.size += c.bytes.len()
+}
+
+fn ColumnList.finish(l: ColumnList, mut out: std.bytes.Bytes) {
+    out.push_bytes(l.offsets)
+    out.push_u64_le(l.size)
+    out.push_u32_le((l.offsets.len() / 10).to_u32())
 }
 
 fn find_column(bytes: [u8], field: u16) -> Option<(u64, u64)> {

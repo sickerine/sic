@@ -1,93 +1,382 @@
 namespace sic.rank
 
-/// All documents that reach the threshold, if no rule is about sorting and
-/// there's one way at most to have the words that are left. The rules then mean the same for some documents as for all, so
-/// these can be ranked a few at a time, and only where the number of words and typos doesn't decide it. With distinct values
-/// it's the best document of each, best first, and the page.
-fn reaching<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, threshold: f64, start: u64) -> Option<(Answer, Vec<u32>)> {
+/// How many documents can be ranked in one go here.
+const TOGETHER: u64 = 65536
+
+/// All documents that reach the threshold, if no rule is about sorting. Where there's one way at most to have the words that
+/// are left the rules mean the same for some documents as for all, so these can be ranked a few at a time, and only where the
+/// number of words and typos doesn't decide it. Where there are several, few enough are ranked in one go. With distinct values
+/// it's the best document of each, best first, the page, and how many come before or equal to its last. With `kept` it's what comes
+/// after these hits, and with `first` nothing beyond what's equal to the last. None too if it takes ranking more than `most`.
+fn reaching<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, threshold: f64, start: u64, most: u64 = std.u64.MAX, kept: Option<view Kept> = .None, first: bool = false) -> Option<(Answer, Vec<u32>, u64)> {
     let plain = q.clone()
     plain.threshold = .None
     plain.distinct = .None
     plain.page = .None
     plain.per_page = .None
     plain.offset = 0
-    if q.strategy != "last" || parsed.parts.is_empty() || !parsed.negatives.is_empty() || !plain_order(settings, plain) || parsed.uses_synonyms(settings) { return .None }
+    if q.strategy == "frequency" || parsed.parts.is_empty() || !parsed.negatives.is_empty() || !plain_order(settings, plain) || parsed.uses_synonyms(settings) { return .None }
     if settings.by_attribute && parsed.parts.len() > 1 { return .None }
     for part in parsed.parts { if part.quoted || part.words[0].len() > sic.text.MAX_WORD { return .None } }
     let order = rules(settings, plain, false)
-    if order.any({ rule => rule.contains(":") }) { return .None }
+    if order.is_empty() || order[0].contains(":") || sorts_first(order) { return .None }
+    // Places a metre apart can be equal, depending on which come between them.
+    if order.any({ rule => rule.starts_with("_geoPoint(") }) { return .None }
+    let sorts: Vec<str> = [rule.clone() for rule in order if rule.contains(":")]
     let p = skeleton(parsed, true)
     p.derive(s, settings, Plan {}, mut Counts {})
     if p.loose(settings) { return .None }
     let job = bucket_plan(s, disk, settings, plain, move p, order, 4096, start)
-    let (words, typo) = (order.contains("words"), order.contains("typo"))
-    let (tiers, wins) = job.tiers(s, disk, settings, plain, words, typo)
-    let ranked: Vec<(u64, u64, u32)> = []
-    for t in tiers {
-        let paths: Vec<Path> = [path for path in wins if order[0] != "words" || path.dropped == t.dropped]
-        if paths.len() != 1 { return .None }
-        let (low, high) = job.bounds(settings, t, paths[0])
-        if high < threshold { continue }
-        let ids = members_of(t.windows)
-        if low >= threshold && q.distinct.is_none() {
-            for d in ids { ranked.push((t.dropped, 0, d)) }
-            continue
-        }
-        // A path has one maximum, so another one means that a rule saw more than this path.
-        let tie: Option<u64> = .None
-        for from in 0..(ids.len() + job.capacity - 1) / job.capacity {
-            if settings.over(start) { return .None }
-            let some: Vec<u32> = ids.slice(from * job.capacity, std.num.min(ids.len(), (from + 1) * job.capacity))
-            let .Some(answer) = job.alone(s, disk, settings, plain, wins, some, if words && t.dropped != 0 { 0 } else { some.len() }) else { return .None }
-            for h in answer.hits {
-                let (rank, maximum) = (1u64, 1u64)
-                for d in h.details {
-                    rank = (rank - 1) * d.maximum + d.rank
-                    maximum *= d.maximum
+    let words = order[0] == "words"
+    // Then no document of a tier comes before one of an earlier tier.
+    let apart = if words { order.len() > 1 && order[1] == "typo" } else { order[0] == "typo" && !order.contains("words") }
+    let (tiers, wins) = job.tiers(s, disk, settings, plain, words, apart)
+    let typo_last = true
+    let met = false
+    for rule in order { if met && !rule.contains(":") { typo_last = false }; met = met || rule == "typo" }
+    let all: Vec<u32> = []
+    let left = most
+    let ranked: Vec<(u64, u32)> = []
+    // Those ranked together, as not even the page can be ranked without the others.
+    let together: Vec<Hit> = []
+    let places: Map<u32, u64> = Map.new<u32, u64>()
+    let page = Page.new(s, q, settings.maximum)
+    let want = page.offset + page.limit
+    if kept is .Some(k) { page.seen = k.seen.clone() }
+    let firsts = Firsts { want }
+    // A path has one maximum, so another one means that a rule saw more than this path.
+    let tie: Option<u64> = .None
+    for i in 0..tiers.len() {
+        let dropped = tiers[i].dropped
+        let paths: Vec<Path> = [path for path in wins if !words || path.dropped == dropped]
+        // Words that are joined are a typo.
+        let clean: Vec<Path> = if apart && tiers[i].edits == 0 { [path for path in paths if path.terms.all({ k => k == 0 || job.plan.terms[k.to_u64() - 1].size == 1 })] } else { paths.clone() }
+        // Which of several words has the typo is one of many ways too, for the rules after it.
+        let single = clean.len() == 1 && (typo_last || (apart && tiers[i].edits == 0) || [k for k in clean[0].terms if k != 0].len() == 1)
+        // The graph that the rule after `words` starts with.
+        let graph = if words { Graph { paths: paths.clone(), words: job.initial.words } } else { job.initial.clone() }
+        let (low, high) = job.bounds(settings, tiers[i], graph, apart)
+        if high >= threshold {
+            if low >= threshold && q.distinct.is_none() {
+                for d in members_of(tiers[i].windows) { all.push(d) }
+            } else {
+                let begun = false
+                if kept is .Some(k) { begun = k.hits.any({ h => holds(tiers[i].windows, h.doc) }) }
+                if (kept.is_some() || !firsts.all.is_empty()) && q.distinct.is_some() {
+                    page.seen.strike_all(disk, mut tiers[i].windows)
+                    if kept is .Some(k) { let _ = strike_out(mut tiers[i].windows, k.blank) }
+                    tiers[i].count = count_of(tiers[i].windows)
                 }
-                if tie.is_some() && tie != .Some(maximum) { return .None }
-                tie = .Some(maximum)
-                if h.score >= threshold { ranked.push((t.dropped, maximum - rank, h.doc)) }
+                // What's left of it could rank differently without the others.
+                if begun && !single && tiers[i].count != 0 { return .None }
+                if q.distinct.is_some() && apart && single && tiers[i].count > 64 && job.openers(disk, tiers[i], clean[0]) is .Some(some) && (some.count <= TOGETHER || job.plan.count == 1) {
+                    // These come before all others, so nothing else with their values is of interest.
+                    let top: Vec<(u64, u32)> = []
+                    let others = some
+                    // Where nothing else may be ranked, a few of them tell whether they're likely to be enough.
+                    if left == 0 && others.count > 512 {
+                        let few = others.split(others.count / 8)
+                        if job.each_rank(s, disk, settings, plain, few, graph, clean[0], threshold, true, { behind, before, d => if before { top.push((behind, d)) } }) && top.len() * 8 < want { return .None }
+                    }
+                    if job.each_rank(s, disk, settings, plain, others, graph, clean[0], threshold, true, { behind, before, d => if before { top.push((behind, d)) } }) {
+                        if settings.over(start) { return .None }
+                        sort_ranked(s, sorts, mut top)
+                        for r in top { firsts.add(s, q, mut page, r, !words || dropped == 0) }
+                        firsts.last = .None
+                        if first && firsts.all.len() >= want { break }
+                        page.seen.strike_all(disk, mut tiers[i].windows)
+                        let _ = strike_out(mut tiers[i].windows, [r.1 for r in top])
+                        tiers[i].count = count_of(tiers[i].windows)
+                    }
+                }
+                if tiers[i].count > (if single { left } else { std.num.min(left, TOGETHER) }) { return .None }
+                left -= tiers[i].count
+                let quick = apart && single && job.each_rank(s, disk, settings, plain, tiers[i], graph, clean[0], threshold, q.distinct.is_some()) { behind, _, d => ranked.push((behind, d)) }
+                if settings.over(start) { return .None }
+                let ids: Vec<u32> = if quick { [] } else { members_of(tiers[i].windows) }
+                let size = if single { job.capacity } else { TOGETHER }
+                for from in 0..(ids.len() + size - 1) / size {
+                    if settings.over(start) { return .None }
+                    let some: Vec<u32> = ids.slice(from * size, std.num.min(ids.len(), (from + 1) * size))
+                    // Where they're ranked together, a rule sees the ways of those left without a seen value.
+                    let own = plain.clone()
+                    if !single { own.distinct = q.distinct.clone() }
+                    let .Some(answer) = job.alone(s, disk, settings, own, wins, some, if words && dropped != 0 { 0 } else { some.len() }, page.seen) else { return .None }
+                    if !single {
+                        for j in 0..answer.hits.len() {
+                            let h = answer.hits[j].clone()
+                            if h.score < threshold { break }
+                            let equal = j != 0 && h.score == answer.hits[j - 1].score
+                            ranked.push((if equal { ranked[ranked.len() - 1].0 } else { j }, h.doc))
+                            if q.distinct.is_some() { let _ = places.insert(h.doc, together.len()); together.push(move h) }
+                        }
+                        continue
+                    }
+                    for h in answer.hits {
+                        let place = Standing {}
+                        for d in h.details { if !d.rule.contains(":") { place.add(d.maximum, d.maximum - d.rank) } }
+                        if tie.is_some() && tie != .Some(place.maximum) { return .None }
+                        tie = .Some(place.maximum)
+                        if h.score >= threshold { ranked.push((place.maximum - place.rank, h.doc)) }
+                    }
+                }
+                if q.distinct.is_none() {
+                    for r in ranked { all.push(r.1) }
+                    ranked.clear()
+                }
             }
         }
+        sort_ranked(s, sorts, mut ranked)
+        for j in 0..ranked.len() {
+            let r = ranked[j]
+            // The first ones often have most of the values, and leaving out all others with these is faster than asking for each.
+            if apart && j == 256 && ranked.len() > 2048 { page.seen.strike_all(disk, mut tiers[i].windows) }
+            if apart && j >= 256 && ranked.len() > 2048 && !holds(tiers[i].windows, r.1) { continue }
+            firsts.add(s, q, mut page, r, !words || dropped == 0)
+        }
+        ranked.clear()
+        firsts.last = .None
+        tie = .None
+        if first && firsts.all.len() >= want { break }
     }
-    if q.distinct.is_none() { return .Some((Answer {}, [r.2 for r in ranked])) }
-    ranked.sort_unstable()
-    let page = Page.new(s, q, settings.maximum)
-    let kept: Vec<u32> = []
-    let complete = 0u64
-    for r in ranked {
-        if page.duplicate(s, q, r.2) { continue }
-        Source.keep(s, mut page.seen, r.2)
-        if !words || r.0 == 0 { complete += 1 }
-        kept.push(r.2)
+    if q.distinct.is_none() { return .Some((Answer {}, all, 0)) }
+    let Firsts { all, level, complete, .. } = move firsts
+    let shown: Vec<u32> = all.slice(std.num.min(page.offset, all.len()), std.num.min(page.offset + page.limit, all.len()))
+    let .Some(answer) = job.alone(s, disk, settings, plain, wins, shown, std.num.min(shown.len(), complete.saturating_sub(page.offset)), page.seen) else { return .None }
+    if !together.is_empty() {
+        let hits: Vec<Hit> = []
+        for d in shown {
+            if places.lookup(d) is .Some(at) { hits.push(together[at].clone()) }
+            else { for h in answer.hits { if h.doc == d { hits.push(h.clone()) } } }
+        }
+        answer.hits = move hits
     }
-    let shown: Vec<u32> = kept.slice(std.num.min(page.offset, kept.len()), std.num.min(page.offset + page.limit, kept.len()))
-    let .Some(answer) = job.alone(s, disk, settings, plain, wins, shown, std.num.min(shown.len(), complete.saturating_sub(page.offset))) else { return .None }
-    answer.total = std.num.min(kept.len(), settings.maximum)
-    .Some((answer, kept))
+    answer.total = std.num.min(all.len(), settings.maximum)
+    .Some((answer, all, level))
 }
 
-/// Ranks only these, of which the first ones dropped no word. None if time runs out.
-fn Search.alone<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, wins: Vec<Path>, ids: [u32], complete: u64) -> Option<Answer> {
+/// Sorts these by place, then by these rules, and gives those that are equal in both the same number.
+fn sort_ranked<S: ?Discard + Source>(s: S, sorts: [str], mut ranked: Vec<(u64, u32)>) {
+    ranked.sort_unstable()
+    for rule in sorts {
+        let keys = Source.ranks(s, rule, [r.1 for r in ranked])
+        let next: Vec<(u64, u64, u32)> = [(ranked[i].0, keys[i], ranked[i].1) for i in 0..ranked.len()]
+        next.sort_unstable()
+        let place = 0u64
+        for i in 0..next.len() {
+            if i != 0 && (next[i].0, next[i].1) != (next[i - 1].0, next[i - 1].1) { place = i }
+            ranked[i] = (place, next[i].2)
+        }
+    }
+}
+
+/// The first documents of each value, best first.
+struct Firsts {
+    all: Vec<u32> = []
+    want: u64
+    /// How many come before or equal to the last that's wanted, and that one's place.
+    level: u64 = 0
+    last: Option<u64> = .None
+    /// How many of them have every word.
+    complete: u64 = 0
+}
+
+/// Adds the next document, with its place, unless its value was seen before.
+fn Firsts.add<S: ?Discard + Source>(mut x: Firsts, s: S, q: Query, mut page: Page, next: (u64, u32), complete: bool) {
+    if page.duplicate(s, q, next.1) { return }
+    Source.keep(s, mut page.seen, next.1)
+    x.all.push(next.1)
+    if x.all.len() == x.want { x.last = .Some(next.0) }
+    if x.all.len() < x.want || x.last == .Some(next.0) { x.level = x.all.len() }
+    if complete { x.complete += 1 }
+}
+
+/// Takes out the first documents, about so many.
+fn Tier.split(mut t: Tier, count: u64) -> Tier {
+    let out = Tier { dropped: t.dropped, edits: t.edits, windows: Vec.filled<Vec<u64>>(t.windows.len(), []) }
+    for n in 0..t.windows.len() {
+        for j in 0..t.windows[n].len() {
+            if out.count >= count { return out }
+            let bits = t.windows[n][j]
+            if bits == 0 { continue }
+            out.add(n, j, bits)
+            t.windows[n][j] = 0
+            t.count -= bits.popcount()
+        }
+    }
+    out
+}
+
+fn holds(windows: [Vec<u64>], d: u32) -> bool {
+    let bits: view Vec<u64> = windows[(d >> 16).to_u64()]
+    !bits.is_empty() && bits[((d & 65535) >> 6).to_u64()] & (1u64 << (d & 63)) != 0
+}
+
+/// The answer to a question with `distinct` from everything it finds, ranked once. Without `most`, how much may be ranked, only
+/// where the values may well run out before the page is full. With `all` also what finds the documents that count.
+fn run_out<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64, all: bool, most: Option<u64> = .None) -> Option<(Answer, Option<sic.filter.Finder>)> {
+    let .Some(field) = q.distinct else { return .None }
+    let .Some(disk) = Source.disk(s) else { return .None }
+    let page = Page.new(s, q, settings.maximum)
+    let want = page.offset + page.limit
+    if q.threshold.is_some() || page.limit == 0 || (most.is_none() && page.seen.largest(disk) >= want) { return .None }
+    let .Some((answer, kept, level)) = reaching(s, disk, settings, q, parsed, 0.0, start, most ?? std.u64.MAX, .None, true) else { return .None }
+    let seen = Source.unseen(s, field)
+    // Those equal to the last hit have shown their values too.
+    for d in kept.slice(0, level) { Source.keep(s, mut seen, d) }
+    let (total, finder) = rest(disk, mut seen, found(s, disk, settings, q, parsed, start), page.exhaustive, all, if all { std.u64.MAX } else { settings.maximum + want })
+    answer.total = total
+    .Some((answer, finder))
+}
+
+/// The same where that's worth trying before anything else: if there are far fewer values than wanted, or where most documents have
+/// several words and just those at the top of every rule are enough.
+fn ranked_first<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64, all: bool) -> Option<(Answer, Option<sic.filter.Finder>)> {
+    let .Some(field) = q.distinct else { return .None }
+    let .Some(disk) = Source.disk(s) else { return .None }
+    let page = Page.new(s, q, settings.maximum)
+    let want = page.offset + page.limit
+    let several = parsed.parts.len() > 1
+    if Source.unseen(s, field).largest(disk) <= want / 2 { return run_out(s, settings, q, parsed, start, all, .Some(if several { TOGETHER } else { std.u64.MAX })) }
+    if several && Source.unseen(s, field).largest(disk) > want * 4 && often(s, parsed, disk.len() / 2) { run_out(s, settings, q, parsed, start, all, .Some(0)) } else { .None }
+}
+
+/// Where the rules so far put a document among all places they tell apart.
+@derive(Copy)
+struct Standing {
+    rank: u64 = 1
+    maximum: u64 = 1
+}
+
+fn Standing.add(mut x: Standing, maximum: u64, cost: u64) {
+    x.rank = x.rank * maximum - cost
+    x.maximum *= maximum
+}
+
+/// Whether the threshold is reached or not, whatever the rules after these say. None if it's up to them.
+fn Standing.reaches(x: Standing, threshold: f64) -> Option<bool> {
+    if x.rank.to_f64() / x.maximum.to_f64() < threshold { return .Some(false) }
+    if (x.rank - 1).to_f64() / x.maximum.to_f64() >= threshold { return .Some(true) }
+    .None
+}
+
+/// Those of a tier without typos that have the first word at the start of a field. No other can come before one of them whose
+/// words are all in their places.
+fn Search.openers(job: Search, disk: sic.index.Snapshot, t: Tier, path: Path) -> Option<Tier> {
+    let term: view Term = job.plan.terms[path.terms[0].to_u64() - 1]
+    if t.edits != 0 || term.start != 0 || term.parts.len() != 1 || !job.order.contains("wordPosition") { return .None }
+    let cursor = if term.prefix { disk.prefix_postings(term.parts[0]) } else { disk.postings(term.parts[0]) }
+    if cursor.df() / 8 > t.count { return .None }
+    let some = Tier { dropped: t.dropped, edits: 0, windows: [] }
+    let others: Vec<(u16, sic.index.Postings)> = []
+    for k in path.terms {
+        if k == 0 { continue }
+        let next: view Term = job.plan.terms[k.to_u64() - 1]
+        if next.start == 0 || next.start > 3 || next.parts.len() != 1 { continue }
+        others.push((next.start.to_u16(), if next.prefix { disk.prefix_postings(next.parts[0]) } else { disk.postings(next.parts[0]) }))
+    }
+    for n in 0..t.windows.len() {
+        let w = sic.index.Window.new(n)
+        let bits: Vec<u64> = if t.windows[n].is_empty() { [] } else { cursor.first_bitmap(disk, w, .None, false, t.windows[n]) }
+        for j in 0..bits.len() { bits[j] &= t.windows[n][j] }
+        // The others that come right after it have to be in their places too.
+        for c in others { if !bits.is_empty() { let near = c.1.first_bitmap(disk, w, .None, false, bits, c.0); for j in 0..bits.len() { bits[j] &= near[j] } } }
+        for b in bits { some.count += b.popcount() }
+        some.windows.push(bits)
+    }
+    if some.count < t.count / 2 { .Some(some) } else { .None }
+}
+
+/// Those of a tier without typos that reach the threshold, and with `exact` how many places each is behind the first and whether
+/// no rule up to the places of the words puts it behind another. The words are the same in all of them, so each document is ranked by
+/// itself. False if there's more to it than that.
+fn Search.each_rank<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, t: Tier, graph: Graph, path: Path, threshold: f64, exact: bool, use: (u64, bool, u32) -> ()) -> bool {
+    let order: Vec<str> = [rule.clone() for rule in job.order if !rule.contains(":")]
+    if t.edits != 0 || t.windows.is_empty() || order.len() > MOST_RULES { return false }
+    let first = Standing {}
+    if order[0] == "words" { first.add(graph.words, t.dropped) }
+    first.add(graph.maximum(job.plan, settings, "typo"), 0)
+    let begin: u64 = if order[0] == "words" { 2 } else { 1 }
+    let places = begin
+    while places < order.len() && order[places] != "wordPosition" { places += 1 }
+    let term: view Term = job.plan.terms[0]
+    if job.plan.count == t.dropped + 1 && path.terms[0] == 1 && term.start == 0 && (t.dropped == 0 || term.forms[0].exact) && !term.forms.any({ f => f.phrase && f.edits == 0 }) {
+        let word = term.parts[0].clone()
+        let cursor = if term.prefix { disk.prefix_postings(word) } else { disk.postings(word) }
+        let only = Search { start: job.start, plan: job.plan.clone(), initial: Graph { words: job.initial.words, paths: [path] }, order: order.clone(), anchors: [move word], capacity: job.capacity }
+        let x = Single.new(only, settings, 1)
+        let weights = settings.by_field()
+        let rows = Vec.filled<Minimum>(65536, Minimum {})
+        for n in 0..t.windows.len() {
+            if t.windows[n].is_empty() { continue }
+            if settings.over(job.start) { return true }
+            x.rows(s, disk, settings, weights, sic.index.Window.new(n), t.windows[n], cursor, term.forms[0].exact, true, mut rows) { row, id =>
+                let c = x.candidate(row, id)
+                let (place, best) = (first, true)
+                for i in begin..order.len() { best = best && (i > places || c.costs[i] == 0); place.add(c.maxima[i].to_u64(), c.costs[i].to_u64()) }
+                if place.reaches(threshold) != .Some(false) { use(place.maximum - place.rank, best, id) }
+            }
+        }
+        return true
+    }
+    let p = job.plan.spellings(job.plan.count - t.dropped, .Some(path), false)
+    if p.count == 0 || p.terms.len() != p.count || p.terms.any({ x => x.forms.is_empty() || x.forms.any({ f => f.edits != 0 || f.words.len() != 1 }) }) { return false }
+    // After this rule a prefix may count no longer.
+    if order.slice(0, order.len() - 1).contains("exactWords") && p.terms.any({ x => x.forms.len() > 1 }) { return false }
+    let own = Path {}
+    for i in 0..p.count {
+        own.terms[p.terms[i].first] = (i + 1).to_u8()
+        own.modes[p.terms[i].first] = 2
+    }
+    let one = Graph { paths: [own] }
+    let maxima = [one.maximum(p, settings, rule) for rule in order]
+    let literal = one.literal(p)
+    let pairs = Pairs { used: Set.new<u64>() }
+    for n in 0..t.windows.len() {
+        if t.windows[n].is_empty() { continue }
+        if settings.over(job.start) { return true }
+        p.visit(disk, sic.index.Window.new(n), t.windows[n]) { mut d =>
+            d.match_terms(p, settings, q)
+            let (place, best) = (first, true)
+            let decided = place.reaches(threshold)
+            for i in begin..order.len() {
+                if decided == .Some(false) || (decided.is_some() && !exact) { break }
+                let cost = evaluate(s, settings, q, p, one, d, order[i], literal, pairs).cost
+                best = best && (i > places || cost == 0)
+                place.add(maxima[i], cost)
+                decided = place.reaches(threshold)
+            }
+            if decided != .Some(false) { use(place.maximum - place.rank, best, d.id) }
+        }
+    }
+    true
+}
+
+/// Ranks only these, of which the first ones dropped no word, and with `distinct` only those without a seen value. None if time
+/// runs out.
+fn Search.alone<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, wins: Vec<Path>, ids: [u32], complete: u64, seen: sic.filter.Seen) -> Option<Answer> {
     let plain = q.clone()
     plain.limit = ids.len
     let page = Page.new(s, plain, ids.len)
     page.start = job.start
     page.wins = wins.clone()
+    page.seen = seen.clone()
     let .Some(pool) = job.pooled(disk, settings, plain, ids, complete) else { return .None }
     page.refine(s, settings, plain, job.plan, job.order, job.initial, pool.docs, pool.rows, mut [])
     if page.answer.degraded { .None } else { .Some(page.answer) }
 }
 
 /// The scores of a tier's documents are above the first and at most the second.
-fn Search.bounds(job: Search, settings: Settings, t: Tier, path: Path) -> (f64, f64) {
-    let (rank, maximum) = (1u64, 1u64)
+fn Search.bounds(job: Search, settings: Settings, t: Tier, graph: Graph, typo: bool) -> (f64, f64) {
+    let place = Standing {}
+    let low: Option<f64> = .None
     for rule in job.order {
-        if rule != "words" && (rule != "typo" || t.edits == COSTS) { break }
-        let most = if rule == "words" { job.initial.words } else { Graph { paths: [path] }.maximum(job.plan, settings, rule) }
-        rank = rank * most - (if rule == "words" { t.dropped } else { t.edits })
-        maximum *= most
+        if rule != "words" && !(typo && rule == "typo") { break }
+        let most = graph.maximum(job.plan, settings, rule)
+        // Some number of them is at least one.
+        if rule == "typo" && t.edits == COSTS { low = .Some((place.rank - 1).to_f64() / place.maximum.to_f64()) }
+        place.add(most, if rule == "words" { t.dropped } else if t.edits == COSTS { std.num.min(1, most - 1) } else { t.edits })
+        if low.is_some() { break }
     }
-    ((rank - 1).to_f64() / maximum.to_f64(), rank.to_f64() / maximum.to_f64())
+    (low ?? ((place.rank - 1).to_f64() / place.maximum.to_f64()), place.rank.to_f64() / place.maximum.to_f64())
 }
