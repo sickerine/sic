@@ -1,262 +1,372 @@
 namespace sic.bm25
 
-// Questions of so many words that in any few documents a block of one of them ends. Stretches have the same length whatever
-// the blocks, a word needed there adds up all its blocks that reach in, and a family's lists are never merged.
+// Questions of many words. The most that all their words can add says little about any one document, so few can be skipped
+// that way. Instead this goes through the documents in stretches of `SPAN` and adds up points that are rounded up, which is
+// quick, the rare words first. As soon as few documents are left, it looks up the other words for those alone. Exact scores
+// are only worked out for the documents whose rounded points are enough.
 
 /// A question with more words than this is long.
 const LONG: u64 = 32
-/// More often in a record than the bounds can say.
-priv const UNBOUNDED: u32 = 1 << 24
+/// Counts from this one on share an entry of a word's table.
+priv const MANY: u8 = 15
+/// Documents over which the most a list can add is worked out at once.
+priv const BOUNDED: u32 = 65536
+/// Adding up a list with fewer documents than this in a stretch is cheaper than first counting who's left.
+priv const WORTH: u64 = 300
+/// Looking up a document in a list takes as long as adding up this many of the list's documents.
+priv const LOOK: u64 = 6
+/// So many documents get their exact scores together.
+priv const BATCH: u64 = 16
 
-/// A word of a long question: which cursors are its spellings' and the most points it can add in the stretch.
-@derive(Copy)
-priv struct Family {
-    first: u64
-    end: u64
-    weight: f32
-    top: i64 = 0
+/// The list of one spelling in a segment.
+struct Reader {
+    rows: sic.index.Rows
+    word: u64 = 0
+    blocks: u64 = 0
+    /// Where the bounds of its blocks start, if it has more than one.
+    tops_at: u64 = 0
+    /// The most rounded points it can add in the current reach, and about how many documents it has in a stretch.
+    top: u32 = 0
+    usual: u64 = 0
+    /// The current block, the last document it holds, and where the reader was when it came to the stretch at `came`.
+    b: u64 = 0
+    last: u32 = 0
+    start: u64 = 0
+    came: u32 = END
+    loaded: u64 = UNLOADED
+    n: u64 = 0
+    /// Ascending; entries past `n` are `END`.
+    docs: [u32; 128] = [END; 128]
+    more: [u8; 136] = [0; 136]
 }
 
 struct Long {
     best: Best
-    /// One list for each spelling the segment has.
-    lists: Vec<Posting>
-    cursors: Vec<Cursor>
-    families: Vec<Family>
-    /// The families by the most they can add, least first, and `rest[i]` is the most the first `i` can add together.
+    weights: Vec<f32>
+    /// Rounded points for one point of score.
+    unit: f32
+    /// For each word the rounded points for every length code and up to `MANY` repetitions.
+    tables: Vec<u16>
+    /// For each spelling the segment has, those of a word together.
+    readers: Vec<Reader>
+    /// The readers in the order they're added, and the most that all from the i-th on can add.
     order: Vec<u64>
-    rest: Vec<i64>
-    sums: Vec<i64>
-    seen: Vec<u64>
-    counts: Vec<u32>
-    marks: Vec<u64>
+    left: Vec<u32>
+    sums: Vec<u32>
+    norms: Vec<u8>
+    open: Vec<u64>
+    // Documents still in the running, ascending, with their rounded points.
     docs: Vec<u32>
-    scores: Vec<i64>
+    points: Vec<u32>
     n: u64
 }
 
-fn Long.new() -> Long {
+/// For words that weigh so much and have so many spellings.
+fn Long.new(scale: Scale, groups: [Vec<str>], weights: [f32]) -> Long {
+    let (most, all) = (0.0f64, 0.0f64)
+    for i in 0..groups.len() {
+        most = std.num.max(most, weights[i].to_f64())
+        all += weights[i].to_f64() * groups[i].len().to_f64()
+    }
+    // An entry fits into 16 bits, and all the most a document can get into 32.
+    let unit = std.num.min(60_000.0 / most, 2_000_000_000.0 / all).to_f32()
+    let tables = Vec.with_capacity<u16>(groups.len() << 12)
+    for w in weights {
+        for norm in 0..256 {
+            for more in 0..MANY.to_u32() { tables.push(round_up(w * scale.value(norm.to_u8(), more) * unit)) }
+            tables.push(round_up(w * unit))
+        }
+    }
     Long {
-        best: Best {}, lists: [], cursors: [], families: [], order: [], rest: []
-        sums: Vec.filled<i64>(SPAN, 0), seen: Vec.filled<u64>(SPAN / 64, 0)
-        counts: Vec.filled<u32>(SPAN, 0), marks: Vec.filled<u64>(SPAN / 64, 0)
-        docs: Vec.filled<u32>(SPAN + 1, 0), scores: Vec.filled<i64>(SPAN + 1, 0), n: 0
+        best: Best {}, weights: weights.to_vec(), unit, tables, readers: [], order: [], left: []
+        sums: Vec.filled<u32>(SPAN, 0), norms: Vec.filled<u8>(SPAN, 0), open: Vec.filled<u64>(SPAN / 64, 0)
+        docs: Vec.filled<u32>(SPAN, 0), points: Vec.filled<u32>(SPAN, 0), n: 0
     }
 }
 
+/// Never below the number before it was rounded to 32 bits.
+@inline
+priv fn round_up(x: f32) -> u16 { (x.to_u32() + 2).to_u16() }
+
+/// A document with no more rounded points than this can't have a score above the floor.
+priv fn Long.needed(s: Long) -> i64 { ((s.best.floor / SLACK).to_f64() * s.unit.to_f64()).to_i64() }
+
 /// Points at the lists of a segment, where `groups` are the spellings of each word.
-fn Long.open(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, groups: [Vec<str>], weights: [f32]) {
-    s.lists.clear()
-    s.families.clear()
+fn Long.open(mut s: Long, part: sic.index.Segment, table: Table, groups: [Vec<str>]) {
+    s.readers.clear()
     s.order.clear()
-    s.rest.clear()
-    s.rest.push(0)
+    s.left.clear()
     for i in 0..groups.len() {
-        let first = s.lists.len()
-        for word in groups[i] { if part.rows(word) is .Some(r) { s.lists.push(Posting { rows: .Some(r) }) } }
-        if s.lists.len() == first { continue }
-        s.order.push(s.families.len())
-        s.rest.push(0)
-        s.families.push(Family { first, end: s.lists.len(), weight: weights[i] })
-    }
-    let x = Index { from: 0, docs: part.docs, part, table, scale, lists: s.lists }
-    for f in s.families {
-        for i in f.first..f.end {
-            if i == s.cursors.len() { s.cursors.push(Cursor.new()) }
-            s.cursors[i].open(x, i, f.weight)
+        for word in groups[i] {
+            if part.rows(word) is .Some(rows) {
+                let r = Reader { rows, word: i, blocks: (rows.len() + BLOCK - 1) / BLOCK, usual: rows.len() * SPAN / part.docs.to_u64() }
+                if r.blocks == 1 { r.load(part) } else { r.tops_at = table.start(rows.place()) }
+                r.last = r.block_last(part, 0)
+                s.order.push(s.readers.len())
+                s.left.push(0)
+                s.readers.push(move r)
+            }
         }
     }
+    s.left.push(0)
+    // What adds the most for the least work comes first.
+    let worth: Vec<f32> = [s.weights[r.word] / r.rows.len().to_f32() for r in s.readers]
+    s.order.sort_by { a, b => if worth[a] > worth[b] { Ordering.Less } else if worth[a] < worth[b] { Ordering.Greater } else { a.cmp(b) } }
 }
 
 /// Offers the best documents `from..end` of the segment, or those of them whose bits are set in `within` if it isn't empty.
 /// Later calls have to go on from there.
 fn Long.search(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, from: u32, end: u32, within: [u8]) {
     if s.best.k == 0 { return }
-    let lists = std.mem.replace(mut s.lists, [])
-    let x = Index { from, docs: end, part, table, scale, lists }
-    let lo = from
+    let (lo, reached) = (from, from)
     while lo < end {
         let hi = lo + std.num.min(SPAN.to_u32(), end - lo) - 1
-        let first = s.split(x, lo, hi)
-        let words = 0u64
-        for i in first..s.order.len() { words |= s.add(x, s.families[s.order[i]], lo, hi) }
-        if !within.is_empty() { words = s.keep(within, (lo - from).to_u64(), words) }
-        if words != 0 {
-            s.n = collect(words, lo, scale.needed(s.best.floor) - s.rest[first], mut s.seen, mut s.sums, mut s.docs, mut s.scores)
-            let i = first
-            while i > 0 && s.n > 0 {
-                i -= 1
-                s.refine(x, s.families[s.order[i]], scale.needed(s.best.floor) - s.rest[i])
-            }
-            for i in 0..s.n {
-                let score = scale.score(s.scores[i])
-                if score > s.best.floor { s.best.keep(Hit { score, doc: s.docs[i], segment: 0 }) }
-            }
+        if lo == reached {
+            reached = lo + std.num.min(BOUNDED, end - lo)
+            s.bound(part, table, scale, lo, reached - 1)
         }
+        let live = s.allow(within, (lo - from).to_u64(), (hi - lo + 1).to_u64())
+        if live > 0 { s.stretch(part, table, scale, lo, hi, live) }
         lo = hi + 1
     }
-    s.lists = move lists
 }
 
-/// Orders the families by the most they can add in `lo..=hi`, and returns how many of the weakest
-/// could not lift a document over the floor together.
-priv fn Long.split(mut s: Long, x: Index, lo: u32, hi: u32) -> u64 {
-    for j in 0..s.families.len() { s.families[j].top = s.most(x, s.families[j], lo, hi) }
-    for i in 1..s.order.len() {
+/// Works out the most each reader can add in `lo..=hi`.
+priv fn Long.bound(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, lo: u32, hi: u32) {
+    let i = s.order.len()
+    while i > 0 {
+        i -= 1
+        let top = s.most(part, table, scale, s.order[i], lo, hi)
+        s.left[i] = s.left[i + 1] + top
+    }
+}
+
+priv fn Long.most(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, j: u64, lo: u32, hi: u32) -> u32 {
+    s.readers[j].seek(part, lo)
+    let (b, blocks, at) = (s.readers[j].b, s.readers[j].blocks, s.readers[j].tops_at)
+    let top = 0u32
+    if b < blocks {
+        let weight = s.weights[s.readers[j].word]
+        let (shortest, most) = (255u8, 0u8)
+        while blocks > 1 {
+            shortest = std.num.min(shortest, table.bounds[at + 2 * b])
+            most = std.num.max(most, table.bounds[at + 2 * b + 1])
+            if b + 1 == blocks || s.readers[j].block_last(part, b) >= hi { break }
+            b += 1
+        }
+        // The bounds of a single block aren't kept, and 255 stands for more than that.
+        let value = if blocks == 1 || most == 255 { 1.0f32 } else { scale.value(shortest, most.to_u32()) * SLACK }
+        top = round_up(weight * std.num.min(value, 1.0f32) * s.unit).to_u32()
+    }
+    s.readers[j].top = top
+    top
+}
+
+/// Sets the bits of the rows to look at among the next `n`, and returns how many that are.
+priv fn Long.allow(mut s: Long, within: [u8], start: u64, n: u64) -> u64 {
+    let live = 0u64
+    for w in 0..SPAN / 64 {
+        let bits = if n >= (w + 1) * 64 { std.u64.MAX } else if n <= w * 64 { 0 } else { (1u64 << (n - w * 64)) - 1 }
+        if bits != 0 && !within.is_empty() { bits &= std.bytes.load_u64_le(within, (start >> 3) + w * 8) }
+        s.open[w] = bits
+        live += bits.popcount()
+    }
+    live
+}
+
+priv fn Long.stretch(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, lo: u32, hi: u32, live: u64) {
+    let need = s.needed()
+    let m = s.order.len()
+    if s.left[0].to_i64() <= need { return }
+    let work = 0u64
+    for r in s.readers { work += r.usual }
+    start(table.norms[lo.to_u64()..hi.to_u64() + 1], mut s.norms, mut s.sums)
+    let i = 0u64
+    while i < m {
         let j = s.order[i]
-        let p = i
-        while p > 0 && s.families[s.order[p - 1]].top > s.families[j].top {
-            s.order[p] = s.order[p - 1]
-            p -= 1
+        if s.readers[j].usual >= WORTH || i % 16 == 0 {
+            let rest = need - s.left[i].to_i64()
+            let many = if rest < 0 { live } else { over(s.sums, rest.to_u32(), s.open) }
+            if many == 0 { return }
+            if many * (m - i) * LOOK < work { break }
         }
-        s.order[p] = j
+        work -= s.readers[j].usual
+        let word = s.readers[j].word
+        s.readers[j].add(part, lo, hi, s.tables[word << 12..(word + 1) << 12], s.norms, mut s.sums)
+        i += 1
     }
-    let first = 0u64
-    let need = x.scale.needed(s.best.floor)
-    for i in 0..s.order.len() {
-        s.rest[i + 1] = s.rest[i] + s.families[s.order[i]].top
-        if s.rest[i + 1] <= need { first = i + 1 }
+    s.gather(lo, need - s.left[i].to_i64())
+    while i < m && s.n > 0 {
+        let j = s.order[i]
+        i += 1
+        s.look_up(part, table, j, need - s.left[i].to_i64(), lo)
     }
-    first
+    s.finish(part, table, scale, lo)
 }
 
-/// The most points a family can add to any document in `lo..=hi`.
-@inline
-priv fn Long.most(mut s: Long, x: Index, f: Family, lo: u32, hi: u32) -> i64 {
-    let (shortest, times) = (255u8, 0u32)
-    for i in f.first..f.end {
-        let (norm, n) = s.cursors[i].extremes(x, lo, hi)
-        shortest = std.num.min(shortest, norm)
-        times += n
-    }
-    if times == 0 { return 0 }
-    x.scale.whole(if times >= UNBOUNDED { f.weight } else { f.weight * x.scale.value(shortest, times - 1) * SLACK })
+priv fn start(table: [u8], mut norms: [u8], mut sums: [u32]) requires table.len() <= 4096 && norms.len() == 4096 && sums.len() == 4096 {
+    for i in 0..table.len() { norms[i] = table[i] }
+    for i in 0..4096 { sums[i] = 0 }
 }
 
-/// The least length code and the greatest count in `lo..=hi`, 0 if the term isn't there. Moves to the first block that can be.
-priv fn Cursor.extremes(mut c: Cursor, x: Index, lo: u32, hi: u32) -> (u8, u32) {
-    c.seek_block(x, lo)
-    let (shortest, times) = (255u8, 0u32)
-    if c.b >= c.blocks { return (shortest, times) }
-    if c.is_small() {
-        for i in c.find(lo)..std.num.min(c.n, 128) {
-            if c.docs[i] > hi { break }
-            shortest = std.num.min(shortest, x.table.norms[c.docs[i].to_u64()])
-            times = std.num.max(times, c.more[i] + 1)
-        }
-        return (shortest, times)
+/// How many of the open rows have more than `need` points.
+@inline(never)
+priv fn over(sums: [u32], need: u32, open: [u64]) -> u64 requires sums.len() == 4096 && open.len() == 64 {
+    let (n, limit) = (0u64, std.simd.u32x8.splat(need))
+    for w in 0..64 {
+        let bits = 0u64
+        for i in 0..8 { bits |= std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(sums, w * 64 + i * 8) > limit).to_u64() << (8 * i) }
+        n += (bits & open[w]).popcount()
     }
-    let b = c.b
-    while true {
-        let at = c.tops_at + 2 * b
-        shortest = std.num.min(shortest, x.table.bounds[at])
-        let more = x.table.bounds[at + 1]
-        times = std.num.max(times, if more == 255 { UNBOUNDED } else { more.to_u32() + 1 })
-        if c.block_last(x, b) >= hi || b + 1 == c.blocks { break }
-        b += 1
-    }
-    (shortest, times)
+    n
 }
 
-/// Adds a family's points for the documents `lo..=hi` to `sums`. Returns which words of `seen` it touched.
-priv fn Long.add(mut s: Long, x: Index, f: Family, lo: u32, hi: u32) -> u64 {
-    if f.top == 0 { return 0 }
-    if f.end == f.first + 1 { return s.cursors[f.first].add_blocks(x, lo, hi, mut s.sums, mut s.seen) }
-    // A document with several spellings scores once, for how often it has any of them.
-    let words = 0u64
-    for i in f.first..f.end { words |= s.cursors[i].count_blocks(x, lo, hi, mut s.counts, mut s.marks) }
-    settle(words, lo, x, f.weight, mut s.counts, mut s.marks, mut s.sums, mut s.seen)
-    words
-}
-
-/// Turns the counts of the marked documents into points, and leaves counts and marks at zero.
-priv fn settle(marked: u64, lo: u32, x: Index, weight: f32, mut counts: [u32], mut marks: [u64], mut sums: [i64], mut seen: [u64])
-    requires counts.len() == 4096 && marks.len() == 64 && sums.len() == 4096 && seen.len() == 64 {
-    let words = marked
-    while words != 0 {
-        let w = words.trailing_zeros() & 63
-        words &= words - 1
-        let bits = marks[w]
-        marks[w] = 0
-        seen[w] |= bits
+/// Puts the open rows with more than `need` points in the running.
+priv fn Long.gather(mut s: Long, lo: u32, need: i64) {
+    s.n = 0
+    for w in 0..64 {
+        let bits = s.open[w]
         while bits != 0 {
             let at = w * 64 + bits.trailing_zeros()
             bits &= bits - 1
-            sums[at] += x.scale.points_of(weight, x.table.norms[lo.to_u64() + at], counts[at] - 1)
-            counts[at] = 0
+            s.docs[s.n & 4095] = lo + at.to_u32()
+            s.points[s.n & 4095] = s.sums[at]
+            s.n += if s.sums[at].to_i64() > need { 1 } else { 0 }
         }
     }
 }
 
-/// Adds how often the term is in the documents `lo..=hi` to `counts`, and marks them.
-priv fn Cursor.count_blocks(mut c: Cursor, x: Index, lo: u32, hi: u32, mut counts: [u32], mut marks: [u64]) -> u64
-    requires counts.len() == 4096 && marks.len() == 64 {
-    let words = 0u64
-    while c.b < c.blocks {
-        c.load(x)
-        for i in c.find(lo)..std.num.min(c.n, 128) {
-            let d = c.docs[i]
-            if d > hi { break }
-            let at = (d - lo).to_u64() & 4095
-            counts[at] += c.more[i] + 1
-            marks[at >> 6] |= 1u64 << (at & 63)
-            words |= 1u64 << (at >> 6)
-        }
-        if c.last >= hi || c.b + 1 == c.blocks { break }
-        c.enter(x, c.b + 1)
-    }
-    words
-}
-
-/// Takes out the documents that aren't in `within`, whose bit `start` stands for the first of the stretch.
-priv fn Long.keep(mut s: Long, within: [u8], start: u64, marked: u64) -> u64 {
-    let (words, left) = (marked, 0u64)
-    while words != 0 {
-        let w = words.trailing_zeros() & 63
-        words &= words - 1
-        let allowed = std.bytes.load_u64_le(within, (start >> 3) + w * 8)
-        let gone = s.seen[w] & ~allowed
-        s.seen[w] &= allowed
-        if s.seen[w] != 0 { left |= 1u64 << w }
-        while gone != 0 {
-            s.sums[w * 64 + gone.trailing_zeros()] = 0
-            gone &= gone - 1
-        }
-    }
-    left
-}
-
-/// Adds a family to the documents in the running, and keeps those that then have more than `need` points.
-priv fn Long.refine(mut s: Long, x: Index, f: Family, need: i64) {
-    if f.top == 0 || f.end == f.first + 1 {
-        s.n = s.cursors[f.first].refine(x, s.n, need, false, mut s.docs, mut s.scores)
-        return
-    }
+/// Adds a list to the documents in the running, and keeps those that then have more than `need` points.
+priv fn Long.look_up(mut s: Long, part: sic.index.Segment, table: Table, j: u64, need: i64, lo: u32) {
+    s.readers[j].come(part, lo)
+    let word = s.readers[j].word
     let n = 0u64
     for i in 0..s.n {
-        s.docs[n] = s.docs[i]
-        s.scores[n] = s.scores[i]
-        n += if s.scores[i] + f.top > need { 1 } else { 0 }
+        let (d, points) = (s.docs[i], s.points[i])
+        if s.readers[j].place(part, d) is .Some(p) {
+            points += s.tables[(word << 12) | (table.norms[d.to_u64()].to_u64() << 4) | std.num.min(s.readers[j].more[p], MANY).to_u64()].to_u32()
+        }
+        s.docs[n] = d
+        s.points[n] = points
+        n += if points.to_i64() > need { 1 } else { 0 }
     }
-    for j in f.first..f.end { s.cursors[j].count_at(x, n, s.docs, mut s.counts) }
-    s.n = 0
-    for i in 0..n {
-        let (d, score) = (s.docs[i], s.scores[i])
-        if s.counts[i] > 0 { score += x.scale.points_of(f.weight, x.table.norms[d.to_u64()], s.counts[i] - 1) }
-        s.counts[i] = 0
-        s.docs[s.n] = d
-        s.scores[s.n] = score
-        s.n += if score > need { 1 } else { 0 }
+    s.n = n
+}
+
+/// Offers the documents in the running with their exact scores, those with the most rounded points first.
+priv fn Long.finish(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, lo: u32) {
+    if s.n == 0 { return }
+    let order: Vec<u64> = [i for i in 0..s.n]
+    if s.n > BATCH { order.sort_unstable_by { a, b => s.points[b].cmp(s.points[a]) } }
+    let at = 0u64
+    while at < s.n {
+        let need = s.needed()
+        let docs: Vec<u32> = []
+        while at < s.n && docs.len() < BATCH && s.points[order[at]].to_i64() > need { docs.push(s.docs[order[at]]); at += 1 }
+        if docs.is_empty() { return }
+        docs.sort_unstable()
+        let scores = Vec.filled<i64>(docs.len(), 0)
+        let counts = Vec.filled<u32>(docs.len(), 0)
+        for j in 0..s.readers.len() {
+            s.readers[j].come(part, lo)
+            for i in 0..docs.len() { if s.readers[j].place(part, docs[i]) is .Some(p) { counts[i] += s.readers[j].count(part, p) } }
+            // A document with several spellings of a word scores once, for how often it has any of them.
+            let word = s.readers[j].word
+            if j + 1 < s.readers.len() && s.readers[j + 1].word == word { continue }
+            for i in 0..docs.len() {
+                if counts[i] > 0 { scores[i] += scale.points_of(s.weights[word], table.norms[docs[i].to_u64()], counts[i] - 1) }
+                counts[i] = 0
+            }
+        }
+        for i in 0..docs.len() { s.best.offer(Hit { score: scale.score(scores[i]), doc: docs[i], segment: 0 }) }
     }
 }
 
-/// Adds how often the term is in each of the first `n` documents, which ascend, to `counts`.
-priv fn Cursor.count_at(mut c: Cursor, x: Index, n: u64, docs: [u32], mut counts: [u32]) {
-    for i in 0..n {
-        c.seek_block(x, docs[i])
-        if c.b >= c.blocks { return }
-        c.load(x)
-        let p = c.find(docs[i])
-        if c.docs[p] == docs[i] { counts[i] += c.more[p] + 1 }
+@inline
+priv fn Reader.block_last(r: Reader, part: sic.index.Segment, b: u64) -> u32 {
+    if b >= r.blocks { END } else if r.blocks == 1 { r.docs[(r.n - 1) & 127] } else { r.rows.last(part, b) }
+}
+
+/// Moves on to the first block that could hold `d`.
+@inline
+priv fn Reader.seek(mut r: Reader, part: sic.index.Segment, d: u32) {
+    while r.last < d {
+        r.b += 1
+        r.last = r.block_last(part, r.b)
+    }
+}
+
+/// Goes to the first block that reaches into the stretch from `lo` on, also back to it.
+priv fn Reader.come(mut r: Reader, part: sic.index.Segment, lo: u32) {
+    if r.came == lo {
+        r.b = r.start
+        r.last = r.block_last(part, r.b)
+        return
+    }
+    r.seek(part, lo)
+    r.start = r.b
+    r.came = lo
+}
+
+priv fn Reader.load(mut r: Reader, part: sic.index.Segment) {
+    if r.loaded == r.b { return }
+    r.n = r.rows.skim(part, r.b, mut r.docs, mut r.more)
+    for i in r.n..128 { r.docs[i] = END }
+    r.loaded = r.b
+}
+
+/// Where `d` is in its block, if the list has it. The documents asked for have to ascend.
+@inline
+priv fn Reader.place(mut r: Reader, part: sic.index.Segment, d: u32) -> Option<u64> {
+    r.seek(part, d)
+    if r.b >= r.blocks { return .None }
+    r.load(part)
+    let p = first_from(r.docs, d)
+    if r.docs[p] == d { .Some(p) } else { .None }
+}
+
+/// How often the document at `p` has the word.
+priv fn Reader.count(r: Reader, part: sic.index.Segment, p: u64) -> u32 {
+    if r.more[p] < sic.index.SKIMMED { return r.more[p].to_u32() + 1 }
+    let (docs, more) = ([0u32; 128], [0u32; 128])
+    let _ = r.rows.read(part, r.b, mut docs, mut more)
+    more[p] + 1
+}
+
+/// The first place whose document isn't below `d`, or the last one.
+@inline
+@overflow(wrap)
+priv fn first_from(docs: [u32; 128], d: u32) -> u64 {
+    let (i, step) = (0u64, 64u64)
+    while step > 0 {
+        // The compiler may make a branch of an `if`, and which way it goes can't be guessed.
+        i += (((docs[(i + step - 1) & 127].to_i64() - d.to_i64()) >> 63) & step.to_i64()).to_u64()
+        step >>= 1
+    }
+    i & 127
+}
+
+/// Adds the points of the list's documents in `lo..=hi` to `sums`.
+priv fn Reader.add(mut r: Reader, part: sic.index.Segment, lo: u32, hi: u32, points: [u16], norms: [u8], mut sums: [u32]) {
+    r.come(part, lo)
+    while r.b < r.blocks {
+        r.load(part)
+        let from = if r.docs[0] >= lo { 0u64 } else { first_from(r.docs, lo) }
+        let to = if r.last <= hi { r.n } else { first_from(r.docs, hi + 1) }
+        add_rows(r.docs, r.more, from, to, lo, points, norms, mut sums)
+        if r.last >= hi { return }
+        r.b += 1
+        r.last = r.block_last(part, r.b)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn add_rows(docs: [u32; 128], more: [u8; 136], from: u64, to: u64, lo: u32, points: [u16], norms: [u8], mut sums: [u32])
+    requires points.len() == 4096 && norms.len() == 4096 && sums.len() == 4096 && to <= 128 {
+    for i in from..to {
+        let at = (docs[i] - lo).to_u64() & 4095
+        let times = if more[i] < MANY { more[i] } else { MANY }
+        sums[at] += points[(norms[at].to_u64() << 4) | times.to_u64()].to_u32()
     }
 }
