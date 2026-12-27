@@ -6,8 +6,9 @@
 WORDS is a folder made by `layouts.py read` from all files, FLAT the first file of flat.py, BIN the folder of PISA's programs
 and OUT an empty folder for its index. Asks the questions `word`, `all` and `any` of questions.py for 10 results. Needs numpy.
 """
-import json, os, subprocess, sys, time
+import json, os, subprocess, sys
 import numpy as np
+import machine
 from layouts import changes, runs
 from questions import questions
 
@@ -43,9 +44,9 @@ os.remove(out + "/part")
 
 
 def run(program, *a):
-    began = time.perf_counter()
+    began = machine.now()
     said = subprocess.run([f"{programs}/{program}", *a], check=True, capture_output=True, text=True).stdout
-    return said, time.perf_counter() - began
+    return said, machine.now() - began
 
 
 scorer = ["-s", "bm25", "--bm25-k1", "1.2", "--bm25-b", "0.75"]

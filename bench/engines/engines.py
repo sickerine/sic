@@ -63,14 +63,14 @@ class Engine:
 
     def start(self):
         log = open(self.folder + "/log", "a")
-        began = time.perf_counter()
+        began = machine.now()
         self.process = self.run(self.command, stdout=log, stderr=log)
         self.http = Http(self.port, self.headers)
         while not self.up():
             if self.process.poll() is not None:
                 raise SystemExit(open(self.folder + "/log").read()[-3000:])
             time.sleep(0.005)
-        self.took = time.perf_counter() - began
+        self.took = machine.now() - began
 
     def env(self):
         return {}
@@ -143,6 +143,10 @@ class Engine:
     def settle(self):
         pass
 
+    def rest(self):
+        """Gives it time to clear away files before they are measured."""
+        time.sleep(2)
+
     def setup(self):
         pass
 
@@ -203,6 +207,12 @@ class Elasticsearch(Engine):
         self.http.ask("POST", "/docs/_forcemerge?max_num_segments=1&wait_for_completion=true")
         self.http.ask("POST", "/docs/_flush?force=true&wait_if_ongoing=true")
 
+    def rest(self):
+        """The log of writes is only cut at what was known to be safe, which is written down every five seconds."""
+        time.sleep(8)
+        self.http.ask("POST", "/docs/_flush?force=true&wait_if_ongoing=true")
+        time.sleep(2)
+
     def files(self):
         return [f for f in machine.files(self.data) if "/indices/" in f]
 
@@ -236,10 +246,10 @@ class Tantivy(Engine):
     able, program = ALL, f"{APPS}/tantivy/release/tantivy-bench"
 
     def start(self):
-        began = time.perf_counter()
+        began = machine.now()
         self.process = self.run([self.program, "serve", self.data], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.process.stdout.readline()
-        self.took = time.perf_counter() - began
+        self.took = machine.now() - began
 
     def bulk(self, files):
         said, used = self.whole([self.program, "load", self.data, *files])
@@ -296,10 +306,10 @@ class Quickwit(Engine):
         self.start()
         self.setup()
         self.stop()
-        began = time.perf_counter()
+        began = machine.now()
         feed = "cat " + " ".join(files) + f" | {self.home}/quickwit tool local-ingest --index docs --config {self.config}"
         _, used = self.whole(["bash", "-c", "set -o pipefail; " + feed], stderr=subprocess.STDOUT)
-        took = time.perf_counter() - began
+        took = machine.now() - began
         return {"searchable": took, "settled": took, **used}
 
     def files(self):
@@ -449,7 +459,7 @@ class Vespa(Engine):
             subprocess.run(["cp", "-a", self.root + "/opt/vespa/var/.", self.data], check=True)
         open(self.root + "/etc/hosts", "w").write("127.0.0.1 vespa localhost\n")
         settings = 'PATH=/opt/vespa/bin:/opt/vespa-deps/bin:/usr/bin:/bin VESPA_CLI_HOME=/tmp/.vespa VESPA_CONFIGSERVER_JVMARGS="-Xms32M -Xmx192M" VESPA_CONFIGPROXY_JVMARGS="-Xms32M -Xmx32M"'
-        began = time.perf_counter()
+        began = machine.now()
         self.process = self.run(["unshare", "--mount", "--uts", "--pid", "--fork", "--kill-child=TERM", "bash", "-c", f"""
             hostname vespa; cd {self.root}; mount --bind {self.data} opt/vespa/var; mount -t proc proc proc; mount --rbind /dev dev; mount --rbind /sys sys
             exec chroot --userspec=vespa:vespa . env -i {settings} /usr/local/bin/start-container.sh"""], stdout=open(self.folder + "/log", "a"), stderr=subprocess.STDOUT)
@@ -466,7 +476,7 @@ class Vespa(Engine):
         while not self.up():
             time.sleep(0.05)
         self.ready = True
-        self.took = time.perf_counter() - began
+        self.took = machine.now() - began
 
     def inside(self, *command, **how):
         """Runs one of its own programs next to it."""

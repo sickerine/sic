@@ -6,7 +6,6 @@
 use serde_json::{json, Value as Json};
 use std::io::{BufRead, Write};
 use std::ops::Bound;
-use std::time::Instant;
 use tantivy::aggregation::{agg_req::Aggregations, AggContextParams, AggregationCollector};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::merge_policy::NoMergePolicy;
@@ -34,12 +33,19 @@ fn schema() -> Schema {
     s.build()
 }
 
+/// Seconds by the processor's own counter, which no time server changes. See machine.py.
+fn now() -> f64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
+    t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+}
+
 fn load(folder: &str, files: &[String]) -> tantivy::Result<()> {
     std::fs::create_dir_all(folder)?;
     let settings = IndexSettings { docstore_compression: Compressor::Zstd(ZstdCompressor::default()), ..Default::default() };
     let schema = schema();
     let index = Index::builder().schema(schema.clone()).settings(settings).create_in_dir(folder)?;
-    let began = Instant::now();
+    let began = now();
     let mut writer = index.writer(2_000_000_000)?;
     let id = schema.get_field("id")?;
     let (send, receive) = std::sync::mpsc::sync_channel::<Vec<String>>(16);
@@ -69,7 +75,7 @@ fn load(folder: &str, files: &[String]) -> tantivy::Result<()> {
         drop(send);
     });
     writer.commit()?;
-    let searchable = began.elapsed().as_secs_f64();
+    let searchable = now() - began;
     writer.wait_merging_threads()?;
     let segments = index.searchable_segment_ids()?;
     if segments.len() > 1 {
@@ -78,7 +84,7 @@ fn load(folder: &str, files: &[String]) -> tantivy::Result<()> {
         writer.merge(&segments).wait()?;
         writer.garbage_collect_files().wait()?;
     }
-    println!("{}", json!({"searchable": searchable, "settled": began.elapsed().as_secs_f64(), "segments": segments.len()}));
+    println!("{}", json!({"searchable": searchable, "settled": (now() - began), "segments": segments.len()}));
     Ok(())
 }
 
@@ -131,7 +137,7 @@ fn serve(folder: &str) -> tantivy::Result<()> {
     println!("ready");
     for line in std::io::stdin().lock().lines() {
         let ask: Json = serde_json::from_str(&line?).unwrap();
-        let began = Instant::now();
+        let began = now();
         let searcher = reader.searcher();
         let query = query(&schema, &ask)?;
         let mut facets = Json::Null;
@@ -156,7 +162,7 @@ fn serve(folder: &str) -> tantivy::Result<()> {
             let field = if ask["docs"].as_bool().unwrap_or(false) { source } else { id };
             hits.push(doc.get_first(field).unwrap().as_str().unwrap().to_string());
         }
-        let took = began.elapsed().as_secs_f64() * 1000.0;
+        let took = (now() - began) * 1000.0;
         let count = if ask["count"].as_bool().unwrap_or(false) { json!(searcher.search(&query, &Count)?) } else { Json::Null };
         println!("{}", json!({"took": took, "hits": hits, "count": count, "facets": facets}));
         std::io::stdout().flush()?;

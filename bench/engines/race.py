@@ -194,9 +194,9 @@ class Elastic(Elasticsearch):
 
         def ask(row, q):
             request = self.request(row, q)
-            began = time.perf_counter()
+            began = machine.now()
             status, data = http.raw(*request)
-            took = (time.perf_counter() - began) * 1000
+            took = (machine.now() - began) * 1000
             if status != 200:
                 raise SystemExit(data[:500])
             return took
@@ -289,7 +289,7 @@ class Ours(Sic):
         return a["estimatedTotalHits"], [h["by"] for h in a["hits"]], [h["id"] for h in a["hits"]], a.get("facetDistribution", {})
 
     def program_asker(self):
-        """Starts the program, which answers one question at a time and says how long it took."""
+        """Starts the program, which answers one question at a time. Asking returns the answer and the time until it was there."""
         p = subprocess.Popen([LUCENE, "answer", self.store(), self.data + "/side", json.dumps(FILTERABLE), os.environ.get("AHEAD", "rows")], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True, preexec_fn=self.group.enter)
         p.stdout.readline()
@@ -297,13 +297,16 @@ class Ours(Sic):
         def ask(row, q, tell=False):
             p.stdin.write(json.dumps({"text": " ".join(q["words"]), "any": row["any"], "count": bool(row.get("total") or tell), "tell": tell,
                                       "filter": self.filter(q) if row.get("filter") else None}) + "\n")
+            began = machine.now()
             p.stdin.flush()
-            return json.loads(p.stdout.readline())
+            answer = p.stdout.readline()
+            took = (machine.now() - began) * 1000
+            return json.loads(answer), took
         return ask
 
     def asker(self):
         over, inside = super_asker(self), self.program_asker()
-        return lambda row, q: inside(row, q)["took"] / 1e6 if row.get("top") else over(row, q)
+        return lambda row, q: inside(row, q)[1] if row.get("top") else over(row, q)
 
 
 super_asker = Elastic.asker
@@ -319,18 +322,18 @@ def load(side, files):
         while not over.wait(1):
             peak[0] = max(peak[0], sum(machine.sizes(side.files()).values()))
     threading.Thread(target=watch, daemon=True).start()
-    began = time.perf_counter()
+    began = machine.now()
     side.load(files)
-    out = {"files": len(files), "heap": HEAP, "clients": CLIENTS, "bulk": BULK, "sent": time.perf_counter() - began}
+    out = {"files": len(files), "heap": HEAP, "clients": CLIENTS, "bulk": BULK, "sent": machine.now() - began}
     side.refresh()
-    out["searchable"] = time.perf_counter() - began
+    out["searchable"] = machine.now() - began
     side.quiet()
-    out |= {"settled": time.perf_counter() - began, "disk": sum(machine.sizes(side.files()).values()), "cpu": side.group.cpu(), "sent_peak": peak[0]}
+    out |= {"settled": machine.now() - began, "disk": sum(machine.sizes(side.files()).values()), "cpu": side.group.cpu(), "sent_peak": peak[0]}
     print(json.dumps(out), flush=True)
     if side.kind != "sic":
         out["segments"] = len(side.http.ask("GET", "/_cat/segments/docs?format=json"))
         side.settle()
-        out |= {"merged": time.perf_counter() - began, "merged_disk": sum(machine.sizes(side.files()).values()),
+        out |= {"merged": machine.now() - began, "merged_disk": sum(machine.sizes(side.files()).values()),
                 "usage": side.http.ask("POST", "/docs/_disk_usage?run_expensive_tasks=true")["docs"]}
     over.set()
     out |= {"disk_peak": peak[0], **{k + "_used": v for k, v in side.stop().items()}}
@@ -350,7 +353,7 @@ def check():
         for q in asked if "any" in row or "filter" in row else asked[:1]:
             total, by, keys, groups = theirs.told(row, theirs.http.raw(*theirs.request(row, q, True))[1])
             if row.get("top"):
-                a = inside(row, q, True)
+                a = inside(row, q, True)[0]
                 mine = a["count"], [s for _, s in a["hits"]], [k for k, _ in a["hits"]], {}
                 if by and ratio is None:
                     ratio = by[0] / mine[1][0] if mine[1] else 1
@@ -383,9 +386,9 @@ def begin(side):
     side.start()
     floor = []
     for _ in range(500):
-        began = time.perf_counter()
+        began = machine.now()
         side.floor()
-        floor.append((time.perf_counter() - began) * 1000)
+        floor.append((machine.now() - began) * 1000)
     return {"start": side.took, "floor": statistics.median(floor)}
 
 
@@ -394,8 +397,8 @@ def warm(side, asked):
     ask = side.asker()
     for name, row in ROWS.items():
         some = asked if "any" in row or "filter" in row else asked[:1] * 20
-        until = time.perf_counter() + 5
-        while time.perf_counter() < until:
+        until = machine.now() + 5
+        while machine.now() < until:
             for q in some:
                 ask(row, q)
         rounds = [[ask(row, q) for q in some] for _ in range(5)]
@@ -425,10 +428,10 @@ def many(side, asked):
         ask, chance, times = side.asker(), random.Random(seed), []
         for q in chance.sample(asked, min(20, len(asked))):
             ask(row, q)
-        began = time.perf_counter()
-        while time.perf_counter() - began < seconds:
+        began = machine.now()
+        while machine.now() - began < seconds:
             times.append(ask(row, chance.choice(asked)))
-        results.put((times, time.perf_counter() - began))
+        results.put((times, machine.now() - began))
     out = begin(side)
     for name, row in ROWS.items():
         results = multiprocessing.Queue()
