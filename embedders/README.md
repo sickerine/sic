@@ -43,9 +43,9 @@ Later calls only map that file, so nothing stays in memory between them but
 pages that the system can drop. Calls that come while a model is being fetched
 wait for it. To move a model to a computer without internet, copy its file.
 
-- `model` can be of the kind `bert` with a WordPiece tokenizer for lower case,
-  or `xlm-roberta`. ModernBERT and tokenizers that keep case are refused with
-  a message, and so are models that need an account.
+- `model` can be of the kind `bert`, `xlm-roberta` or `modernbert`, with the
+  tokenizers that [embed](../embed/README.md) lists. Others are refused with a
+  message, and so are models that need an account.
 - `revision` is a commit, a branch or a tag, `main` if none is given. What a
   branch pointed to when the model was fetched stays until its file is deleted.
 - Vectors are those of Meilisearch: not scaled to length 1, without the
@@ -56,5 +56,6 @@ wait for it. To move a model to a computer without internet, copy its file.
 - On a computer that can't reach the Hub, whatever needs the model fails with a
   message that names the file to copy, a start with `--import-dump` included.
   Dumps and snapshots don't have the models in them. Something half fetched is
-  never used: after a crash it's deleted and fetched again.
+  never used: after a crash it's deleted and fetched again. So is a file from
+  another version of this program that keeps models differently.
 - Fetching takes about 80 MB of memory for any model, since it comes in pieces.

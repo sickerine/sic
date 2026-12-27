@@ -3,13 +3,13 @@
 set -eu
 cd "$(dirname "$0")/../.."
 out=${1:?pass a scratch directory}
-members=
-for name in packed index rank text documents filter vector geo dictionaries; do
-    mkdir -p "$out/$name"
-    cp $name/*.blood "$out/$name/"
-    members="$members\"$name\", "
+for manifest in */package.blood; do
+    package=${manifest%/*}
+    mkdir -p "$out/$package"
+    cp "$package"/*.blood "$out/$package/"
 done
 cp "conformance/rank/${2:-main}.blood" "$out/rank/main.blood"
-printf '%s\n' "Workspace { members: [${members%, }], toolchain: \"0.0.24\" }" > "$out/workspace.blood"
+sed 's/^Package {/Package { entry: "sic.rank.main",/' rank/package.blood > "$out/rank/package.blood"
+cp workspace.blood package.lock "$out/"
 cd "$out"
 blood build --release sic.rank.main -o ./compare

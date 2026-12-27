@@ -16,10 +16,16 @@ namespace sic.index
 //             they are written is in the head, see `Kind`
 //   index     5 bytes per group of 32 values: where it starts in `values`. Texts start a new group
 //   values    see `Encoder`, written as [[Letters]]
+//   signs     for one in 16 groups of texts, if there are many: how many there are, for each a u32 where its sign ends and
+//             the u32 number of the group, then the signs. A sign is the shortest beginning of the group's first key that
+//             comes after the last key of the group before
 
 priv const HEAD: u64 = 16
 /// Values per group in `values`.
 priv const RUN: u32 = 32
+/// Groups from one sign to the next, and how many groups of texts have to be there for any.
+priv const SIGNS: u32 = 16
+priv const MANY_GROUPS: u32 = 64
 /// Entries per block that a value's list names.
 priv const BLOCK: u32 = 4096
 /// A power of ten that says numbers are kept as they are.
@@ -418,7 +424,7 @@ priv fn Column.seek_number(c: Column, x: f64, beyond: bool) -> Walk {
 
 /// The same for the first text whose key isn't before `key`.
 priv fn Column.seek_key(c: Column, key: [u8], beyond: bool) -> Walk {
-    let (lo, hi) = (c.number_groups(), c.groups())
+    let (lo, hi) = c.near(key)
     while hi - lo > 1 {
         let mid: u32 = (lo + hi) / 2
         if c.starts_before(mid, key, beyond) { lo = mid } else { hi = mid }
@@ -431,6 +437,22 @@ priv fn Column.seek_key(c: Column, key: [u8], beyond: bool) -> Walk {
         w.place += 1
     }
     w
+}
+
+/// As far as the signs tell, the groups `[lo, hi)` where the first text is that isn't before a key, or it starts the group `hi`.
+priv fn Column.near(c: Column, key: [u8]) -> (u32, u32) {
+    let first: u32 = c.number_groups()
+    if c.signs.len() == 0 { return (first, c.groups()) }
+    let n: u64 = std.bytes.load_u32_le(c.signs, 0).to_u64()
+    // How many signs don't come after the key.
+    let (from, to) = (0u64, n)
+    while from < to {
+        let i: u64 = (from + to) / 2
+        let start: u64 = if i == 0 { 0 } else { std.bytes.load_u32_le(c.signs, i * 8 - 4).to_u64() }
+        let sign: [u8] = c.signs[4 + n * 8 + start..4 + n * 8 + std.bytes.load_u32_le(c.signs, 4 + i * 8).to_u64()]
+        if std.bytes.cmp(sign, key) == .Greater { to = i } else { from = i + 1 }
+    }
+    (if from == 0 { first } else { first + std.bytes.load_u32_le(c.signs, from * 8) }, if from == n { c.groups() } else { first + std.bytes.load_u32_le(c.signs, from * 8 + 8) })
 }
 
 /// Whether a group's first key is before `key`. Reads no more of it than that takes.
@@ -729,13 +751,16 @@ priv struct Layout {
     before: std.bytes.Bytes
     firsts: Vec<u64>
     repeated: bool
+    signs: std.bytes.Bytes
+    /// Where each sign ends, and its group.
+    signed: Vec<(u32, u32)>
 }
 
 priv fn Layout.new(docs: u32, values: u32, numbers: u32) -> Layout {
     Layout {
         docs, values, numbers, having: [], many: [], entries: [], bare: [], nulls: [], empties: [], several: false
         sparse: false, plan: Plan { layers: [], bits: 0 }, total: 0, counts: [], from: [], blocks: [], encoder: Encoder.new(0), next: 0
-        before: std.bytes.Bytes.new(), firsts: [], repeated: false
+        before: std.bytes.Bytes.new(), firsts: [], repeated: false, signs: std.bytes.Bytes.new(), signed: []
     }
 }
 
@@ -823,10 +848,20 @@ priv fn Layout.text(mut l: Layout, key: [u8], text: [u8]) {
     let p: u64 = l.next.to_u64()
     if l.next == l.numbers { l.encoder.flush() }
     if l.next == l.numbers || !l.before.view_of().eq(key) { set_bit(mut l.firsts, p) } else { l.repeated = true }
+    if (l.next - l.numbers) % RUN == 0 { l.sign(key) }
     l.encoder.text(key, text, l.counts[p], l.blocks.view_of()[l.from[p].to_u64()..l.from[p + 1].to_u64()])
     l.before.clear()
     l.before.push_bytes(key)
     l.next += 1
+}
+
+/// Adds a sign for the group that starts with this key, if it's time for one. A group that goes on with the key before gets none.
+priv fn Layout.sign(mut l: Layout, key: [u8]) {
+    let g: u32 = (l.next - l.numbers) / RUN
+    let last: u32 = if l.signed.is_empty() { 0 } else { l.signed[l.signed.len() - 1].1 }
+    if g < last + SIGNS || l.before.view_of().eq(key) { return }
+    l.signs.push_bytes(key[0..std.bytes.common_prefix_len(l.before, key) + 1])
+    l.signed.push((l.signs.len().to_u32(), g))
 }
 
 priv fn push_words(mut out: std.bytes.Bytes, b: [u64]) { for x in b { out.push_u64_le(x) } }
@@ -912,6 +947,15 @@ priv fn Layout.finish(mut l: Layout, mut out: std.bytes.Bytes) {
     l.encoder.out.finish(mut out, mut values)
     at.push(out.len() - base)
     out.push_bytes(values)
+    at.push(out.len() - base)
+    if l.values - l.numbers >= MANY_GROUPS * RUN {
+        out.push_u32_le(l.signed.len().to_u32())
+        for x in l.signed {
+            out.push_u32_le(x.0)
+            out.push_u32_le(x.1)
+        }
+        out.push_bytes(l.signs)
+    }
 
     let head: Vec<u64> = [
         l.docs.to_u64() | (l.values.to_u64() << 32), l.numbers.to_u64() | ((bare | (nulls << 2) | (empties << 4)) << 32), l.entries.len(), out.len() - base
@@ -946,17 +990,18 @@ pub struct Column {
     priv empties: Docs
     priv index: [u8]
     priv letters: Letters
+    priv signs: [u8]
 }
 
 pub fn Column.open(b: [u8]) -> Column {
     let h: [u64; 16] = [0u64; 16]
-    for i in 0..15 { h[i] = std.bytes.load_u64_le(b, i * 8) }
+    for i in 0..16 { h[i] = std.bytes.load_u64_le(b, i * 8) }
     Column {
         docs: h[0].to_u32(), values: (h[0] >> 32).to_u32(), numbers: h[1].to_u32(), entries: h[2]
         present: b[h[4]..h[5]], ranks: b[h[5]..h[6]], ends: b[h[6]..h[7]], starts: b[h[7]..h[8]]
         planes: Planes.open(b[h[8]..h[9]]), firsts: b[h[9]..h[10]]
         bare: Docs { how: (h[1] >> 32) & 3, bytes: b[h[10]..h[11]] }, nulls: Docs { how: (h[1] >> 34) & 3, bytes: b[h[11]..h[12]] }
-        empties: Docs { how: (h[1] >> 36) & 3, bytes: b[h[12]..h[13]] }, index: b[h[13]..h[14]], letters: Letters.open(b[h[14]..h[3]])
+        empties: Docs { how: (h[1] >> 36) & 3, bytes: b[h[12]..h[13]] }, index: b[h[13]..h[14]], letters: Letters.open(b[h[14]..h[15]]), signs: b[h[15]..h[3]]
     }
 }
 
