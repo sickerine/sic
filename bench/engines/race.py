@@ -16,7 +16,7 @@ bench/bm25/build.sh makes, without HTTP.
 WORK, SIC and LUCENE in the environment are the folder to work in and the two programs. MEMORY (bytes), HEAP (such as 4g),
 CLIENTS, BULK (megabytes) and SETTINGS (JSON, for the index of Elasticsearch) change how it's run. Linux, as root, see machine.py. Results go to WORK/results.json.
 """
-import json, math, multiprocessing, os, random, statistics, subprocess, sys, threading, time
+import http.client, json, math, multiprocessing, os, random, statistics, subprocess, sys, threading, time
 import machine
 from engines import Elasticsearch, Http, Sic
 
@@ -38,6 +38,10 @@ ROWS = {
     "filter: total": {"filter": True, "total": True}, "filter: sorted": {"filter": True, "sort": True},
     "groups: types and years": {"groups": [TYPE, YEAR]}, "groups: sources": {"groups": [SOURCE]}, "groups: authors": {"groups": [AUTHOR]},
 }
+
+
+class Refused(Exception):
+    """An answer that isn't one, such as running out of memory."""
 
 
 def opened(file):
@@ -203,7 +207,7 @@ class Elastic(Elasticsearch):
             status, data = http.raw(*request)
             took = (machine.now() - began) * 1000
             if status != 200:
-                raise SystemExit(data[:500])
+                raise Refused(data[:500])
             return took
         return ask
 
@@ -425,56 +429,70 @@ def begin(side):
     return {"start": side.took, "floor": statistics.median(floor)}
 
 
-def warm(side, asked):
-    out = begin(side)
-    ask = side.asker()
+def each_row(out, measure):
+    """Measures every row and notes those that fail, as they may with little memory."""
     for name, row in ROWS.items():
+        try:
+            out[name] = measure(row)
+            print(f"{name:26} {out[name]['p50']:9.3f} {out[name]['p95']:9.3f} ms", *(f"{k} {v:.0f}" for k, v in out[name].items() if k not in ("p50", "p95", "mean")), flush=True)
+        except (Refused, OSError, ValueError, http.client.HTTPException) as e:
+            out[name] = {"failed": repr(e)}
+            print(f"{name:26} failed: {e!r}", flush=True)
+    return out
+
+
+def warm(side, asked):
+    def measure(row):
         some = asked if "any" in row or "filter" in row else asked[:1] * 20
         until = machine.now() + 5
         while machine.now() < until:
             for q in some:
                 ask(row, q)
         rounds = [[ask(row, q) for q in some] for _ in range(5)]
-        out[name] = summary([statistics.median(t) for t in zip(*rounds)])
-        print(f"{name:26} {out[name]['p50']:9.3f} {out[name]['p95']:9.3f} ms", flush=True)
-    return out
+        return summary([statistics.median(t) for t in zip(*rounds)])
+    out = begin(side)
+    ask = side.asker()
+    return each_row(out, measure)
 
 
 def cold(side, asked):
-    out = begin(side)
-    ask = side.asker()
-    for name, row in ROWS.items():
+    def measure(row):
         times, reads, left = [], [], 0
         for q in asked[-50:] if "any" in row or "filter" in row else asked[:10]:
             left = max(left, side.evict())
             before = side.read()
             times.append(ask(row, q))
             reads.append([b - a for a, b in zip(before, side.read())])
-        out[name] = {**summary(times), "read": statistics.median(r[0] for r in reads), "reads": statistics.median(r[1] for r in reads), "left": left}
-        print(f"{name:26} {out[name]['p50']:9.2f} {out[name]['p95']:9.2f} ms {out[name]['read'] / 1024:9.0f} KB in {out[name]['reads']:5.0f}", flush=True)
-    return out
+        return {**summary(times), "read": statistics.median(r[0] for r in reads), "reads": statistics.median(r[1] for r in reads), "left": left}
+    out = begin(side)
+    ask = side.asker()
+    return each_row(out, measure)
 
 
 def many(side, asked):
     """Sixteen clients, each with its own process, as fast as they are answered."""
     def client(row, seed, seconds, results):
-        ask, chance, times = side.asker(), random.Random(seed), []
-        for q in chance.sample(asked, min(20, len(asked))):
-            ask(row, q)
-        began = machine.now()
-        while machine.now() - began < seconds:
-            times.append(ask(row, chance.choice(asked)))
-        results.put((times, machine.now() - began))
-    out = begin(side)
-    for name, row in ROWS.items():
+        try:
+            ask, chance, times = side.asker(), random.Random(seed), []
+            for q in chance.sample(asked, min(20, len(asked))):
+                ask(row, q)
+            began = machine.now()
+            while machine.now() - began < seconds:
+                times.append(ask(row, chance.choice(asked)))
+            results.put((times, machine.now() - began))
+        except Exception as e:
+            results.put((repr(e), 0))
+
+    def measure(row):
         results = multiprocessing.Queue()
         clients = [multiprocessing.Process(target=client, args=(row, i, 5, results)) for i in range(16)]
         [c.start() for c in clients]
         found = [results.get() for _ in clients]
         [c.join() for c in clients]
-        out[name] = {**summary([t for times, _ in found for t in times]), "a_second": sum(len(times) / s for times, s in found)}
-        print(f"{name:26} {out[name]['p50']:9.3f} {out[name]['p95']:9.3f} ms {out[name]['a_second']:9.0f} a second", flush=True)
-    return out
+        if failed := [t for t, s in found if not s]:
+            raise Refused(failed[0])
+        return {**summary([t for times, _ in found for t in times]), "a_second": sum(len(times) / s for times, s in found)}
+    return each_row(begin(side), measure)
 
 
 def main():
