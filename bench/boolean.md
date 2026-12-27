@@ -11,6 +11,8 @@
 
 **sic's slow questions are slower.** The time that 95 of 100 stay under is longer than Elasticsearch's in 11 of 12 kinds, by 1.1 to 3.4 times without the phrases of common words.
 
+**The columns for asked once and nothing in memory are being measured again.** Other programs had the files of sic's index open, which keeps them in memory, so sic's times there may be too good. Elasticsearch's aren't affected.
+
 **With nothing in memory Elasticsearch leads** for words, groups, NOT, NEAR and beginnings, by 1.5 to 1.9 times. sic leads when long searches are counted, filtered or sorted by year.
 
 **With 16 clients sic answers more** in nine kinds, 1.2 to 3.8 times as many, and fewer with phrases (0.9), NEAR (0.7) and phrases of common words (0.4).
