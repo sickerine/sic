@@ -48,7 +48,7 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
                 loop {
                     let opened: u64 = Shared.with_mutex(e.shelf) { mut s => s.opened }
-                    for large in [false, true] {
+                    for large in e.sizes() {
                         let patience: u64 = e.patience(large)
                         if patience == 0 || !f.wait_timeout(patience) { e.rest(f, room, large) }
                     }
@@ -92,11 +92,15 @@ fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, large: b
         }
     }
     if !bell.is_set() {
-        Shared.with_mutex(e.busy) { mut b => b.wasted[size(large)] = 0 }
+        Shared.with_mutex(e.busy) { mut b => if large { b.wasted = [0, 0] } else { b.wasted[0] = 0 } }
     }
 }
 
 priv fn size(large: bool) -> u64 { if large { 1 } else { 0 } }
+
+/// Which merges to make in a pause, small ones or all. Small ones are only made first while the others have to wait, or
+/// what a load leaves would be merged twice.
+fn Engine.sizes(e: Engine) -> Vec<bool> { if e.patience() == 0 { [true] } else { [false, true] } }
 
 /// How many nanoseconds nothing should come before it's worth to merge again. Without that a large merge would be begun
 /// and thrown away in every pause between small uploads. Small ones are done in time, so that the next batch hasn't to wait
@@ -191,12 +195,29 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
     let end = try e.attempt(g, mut r)
     let dir: Option<u32> = Shared.with_mutex(e.busy) { mut b => b.dir }
     match end {
-        .Ok(_) => (),
+        .Ok(_) => Shared.with_mutex(e.busy) { mut b => b.hindered = false },
         .Err(x) => {
             e.take_back(dir)
             if x.code == "aborted" {
                 Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() }
                 return .None
+            }
+            let own: bool = e.lies_in_a_task(x)
+            if own && g.uids.len() > 1 {
+                // None of the others may fail with it. Nothing of the batch is left, so each of them is done as if it had come alone.
+                // While an embedder doesn't answer each would wait for it, and halves find the one with fewer waits.
+                Shared.with_mutex(e.busy) { mut b =>
+                    b.parted = runs_of(g.uids)
+                    b.most = if b.hindered { g.uids.len() / 2 } else { 1 }
+                }
+                Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() }
+                return .None
+            }
+            if !own {
+                Shared.with_mutex(e.busy) { mut b =>
+                    b.parted = []
+                    b.hindered = true
+                }
             }
             // All of them fail together. Only a new index stays, as it was before anything was written to it.
             r.effects = Effects { changes: if r.made is .Some(_) { [r.effects.changes[0].clone()] } else { [] } }
@@ -206,6 +227,13 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
     }
     r.stats.append_move(move e.asked_so_far())
     .Some(Done { group: g.clone(), result: r, started, dir })
+}
+
+/// Whether a batch failed because of what one of its tasks asks for, and not because of the disk, an embedder or ourselves.
+priv fn Engine.lies_in_a_task(e: Engine, x: Error) -> bool {
+    if x.group() == "system" { return false }
+    let misasked: bool = Shared.with_mutex(e.asked) { mut t => t.misasked }
+    misasked || (x.group() != "internal" && x.code != "vector_embedding_error" && x.code != "index_not_found")
 }
 
 /// Does the next batch, if there is one.
@@ -310,7 +338,7 @@ priv fn Engine.make_room(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { 
 
 /// The tasks to do next. The last cancelation comes first, then what's about more than one index.
 fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Error } {
-    let single: bool = e.one_at_a_time()
+    let most: Option<u64> = e.at_a_time()
     // Whether the group is complete, or only tells the index.
     let first: Option<(Group, bool)> = Shared.with_mutex(e.ledger.queue) { mut q =>
         if q.open.len() == 0 { return .None }
@@ -327,7 +355,7 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
                 g.uids.push(u)
                 let (job, _) = q.load(q.rows[i])?
                 g.jobs.push(job)
-                if (!all || single) && step != .Cancel { break }
+                if (!all || most == .Some(1)) && step != .Cancel { break }
             }
             g.index = g.jobs[0].index() ?? ""
             g.reason = if all { same_kind(kind) } else { alone(g.uids[0], kind) }
@@ -347,7 +375,7 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
     let entry: Option<Entry> = e.entry(index)
     let (all, exists): (u64, bool) = (Shared.with_mutex(e.ledger.queue) { mut q => q.open.len() }, entry is .Some(_) || (index == RULES_INDEX && e.has_rules()))
     let key: Option<str> = match entry { .Some(x) => x.primary.clone(), .None => .None }
-    let limits = Limits { tasks: if e.options.batching && !single { std.num.max(e.options.batch_tasks, 1) } else { 1 }, bytes: e.options.batch_bytes ?? std.num.min(e.options.memory / 2, 10 << 30) }
+    let limits = Limits { tasks: if e.options.batching { std.num.min(std.num.max(e.options.batch_tasks, 1), most ?? std.u64.MAX) } else { 1 }, bytes: e.options.batch_bytes ?? std.num.min(e.options.memory / 2, 10 << 30) }
     let at: u64 = 0
     group(index, exists, key, limits, all) { =>
         let next: Option<(u32, Job, u64)> = Shared.with_mutex(e.ledger.queue) { mut q => q.next_about(index, mut at)? }
@@ -655,7 +683,11 @@ priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.
             defer sic.index.Snapshot.close(move s)
             s.settings().to_owned()
         }
-        let embedders: str = index_embedders(settings, now_set.embedders, e.models()) catch { x => fail Error.new(x.code, "Index `${g.index}`: ${x.why}") }
+        let embedders: str = index_embedders(settings, now_set.embedders, e.models()) catch { x => {
+            // Only new embedders are tried here, so it's the task that brings one.
+            Shared.with_mutex(e.asked) { mut t => t.misasked = true }
+            fail Error.new(x.code, "Index `${g.index}`: ${x.why}")
+        } }
         let wanted: sic.index.Settings = index_settings(settings, embedders)?
         if wanted != now_set { b.settings = .Some(wanted) }
     }
