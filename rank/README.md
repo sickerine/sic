@@ -124,11 +124,14 @@ pool, try filling the page with the cheapest spelling of each remaining
 word on a single path. The scorer keeps only the best hits from each
 window while preserving the typo maximum from all paths that won on
 words. A small page with hundreds of unedited matches on one unjoined
-path can use this approach even if the tie fits in the pool. For a large frequency tie, the winning paths
-can omit different words. Keep those paths, exclude documents already
-ranked and read positions only for the tie in each window. This lets
-the regular bucket evaluator resume at typo with the original word
-positions, without recounting frequencies.
+path can use this approach even if the tie fits in the pool.
+
+When the cheapest spellings leave the page short after dropping words,
+keep all paths that won the words rule. A frequency tie needs these
+paths from the start because they can omit different words. Exclude
+documents already ranked and read positions only for the tie in each
+window. The regular bucket evaluator then resumes at typo with the
+original word positions, without recounting frequencies.
 
 For one prefix, enough literal matches at position zero in the highest
 priority field can settle a page. An extension can promote a literal match
