@@ -17,6 +17,7 @@ dump of their own and are asked once more, to see whether one of them contradict
 A life is a list of requests as in cases.py, with a few more things in it:
 
     "bearer"             the key or token that asks, instead of the master key
+    "packed"             how the body is compressed
     "kill": SECONDS      kills sic so long after the request, and starts it again
     HOLD, GO             tasks between these wait for each other, and nobody waits for them
     RESTART              ends both servers and starts them again, or with "kill" only kills sic
@@ -27,6 +28,7 @@ A life is a list of requests as in cases.py, with a few more things in it:
 import argparse
 import contextlib
 import csv
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -43,6 +45,7 @@ import time
 import traceback
 import urllib.parse
 import uuid
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -168,7 +171,7 @@ class Home(cases.Maker):
     def begin(self):
         """The first settings and documents, in either order."""
         settings = {"method": "PATCH", "path": "/indexes/a/settings", "body": self.settings()}
-        adds = [self.reform(self.add(self.pick(1, 5, 20, 60))) for _ in range(self.pick(1, 1, 2))]
+        adds = [self.reform(self.add(self.pick(1, 5, 20, 60, 300))) for _ in range(self.pick(1, 1, 2))]
         self.begun = True
         if self.chance(0.3):
             settings["body"].get("typoTolerance", {}).pop("disableOnNumbers", None)
@@ -261,6 +264,10 @@ class Life:
         if self.held and isinstance(step.get("query"), dict):
             # Whether a document is there already depends on how Meilisearch puts tasks together.
             step["query"].pop("skipCreation", None)
+        if step["path"].endswith("/documents") and isinstance(step.get("query", {}), dict) and self.chance(0.05):
+            step["query"] = {**step.get("query", {}), "customMetadata": self.pick("a note", "é", "")}
+        if ("body" in step or "text" in step) and self.chance(0.05):
+            step["packed"] = self.pick("gzip", "deflate")
         if not self.held and self.chance(0.08):
             step["kill"] = round(self.random.random() * self.pick(0.002, 0.02, 0.1), 4)
         elif self.keys and self.chance(0.04):
@@ -413,6 +420,9 @@ class Side(both.Server):
         headers = {"Authorization": f"Bearer {step.get('bearer', both.KEY)}"}
         if body is not None and step.get("type", "json"):
             headers["Content-Type"] = step.get("type", "application/json")
+        if "packed" in step and body is not None:
+            headers["Content-Encoding"] = step["packed"]
+            body = gzip.compress(body) if step["packed"] == "gzip" else zlib.compress(body)
         if not self.asking:
             self.asking = http.client.HTTPConnection("127.0.0.1", self.port, timeout=SLOW)
         try:
