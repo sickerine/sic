@@ -23,15 +23,17 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 | Package | What it does |
 |---|---|
+| `dictionaries` | The words of languages that don't put spaces between them. |
 | `text` | Splits text into words the way charabia does: normalizing, scripts and languages, separators, dictionaries, stop words. Also finds words again in the original text, for highlighting and cropping. |
 | `documents` | Stored documents: a model learned from a sample, and each document as one short string of bits that can be read alone. |
 | `index` | One index on disk: segments, the dictionary of words, postings with positions, columns for filtering and sorting, stored documents, writing, merging, snapshots. |
 | `filter` | The filter language, facet counts, facet search, sorting by value and by distance, distinct. |
 | `embed` | Turns text into vectors on the processor. |
 | `vector` | Vector storage, quantization, nearest neighbours and hybrid ranking. |
+| `rhai` | Reads and runs scripts in Rhai, the language in which a function edits documents. |
+| `liquid` | Reads and fills in templates in Liquid, the language in which a document becomes a text for an embedder. |
 | `embedders` | Embedder settings, templates, fragments and calls to embedding services. |
 | `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
-| `rhai` | Reads and runs scripts in Rhai, the language in which a function edits documents. |
 | `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
 | `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
 | `bm25` | The first engine, which ranks like Lucene. Its scanner, encoder, columns and store are the starting point for `index`; what's still useful moves there. It stays for an Elasticsearch-style API later on. |

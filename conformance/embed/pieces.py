@@ -26,6 +26,7 @@ def random_texts():
     r = random.Random(1)
     words = [w[2:] if w.startswith("##") else w for w in original.get_vocab()]
     # Mostly characters that something happens to.
+    special = [t.content for t in original.get_added_tokens_decoder().values()]
     odd = [c for c in characters if ord(c) < 0x3100 or c.isupper() or not c.isalnum() and ord(c) < 0x20000]
     for _ in range(200_000):
         parts = []
@@ -41,11 +42,11 @@ def random_texts():
             elif k < 0.85:
                 parts.append(chr(r.randrange(0xAC00, 0xD7A4)))
             elif k < 0.9:
-                parts.append(r.choice(["[SEP]", "[CLS]", "[UNK]", "[MASK]", "[PAD]", "[sep]", "[", "]"]))
+                parts.append(r.choice([*special, "[sep]", "[", "]", "<", "<s"]))
             else:
                 parts.append(r.choice(" \t\n\r.,-()'\"#"))
             if r.random() < 0.4:
-                parts.append(" ")
+                parts.append(" " * r.choice([1, 1, 1, 2, 3]))
         yield "".join(parts)
 
 

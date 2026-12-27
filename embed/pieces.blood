@@ -1,12 +1,9 @@
 namespace sic.embed
 
-// Cuts text into the word pieces a model knows, as the tokenizer it was trained with does: the
-// WordPiece of BERT, uncased. Text is lowered and loses its accents, is split at white space and
+// Cuts text into the word pieces a model knows, as the tokenizer it was trained with does. Here is
+// the WordPiece of BERT, uncased. Text is lowered and loses its accents, is split at white space and
 // around each punctuation mark and Chinese character, and every word becomes the longest piece
 // the vocabulary has for its start, then the longest that continues it, and so on.
-
-/// A model file that can't be used, and why.
-pub struct Error { pub why: str }
 
 // Kinds of character, as in `CHARS`.
 priv const SAME: u32 = 0
@@ -17,58 +14,29 @@ priv const ALONE: u32 = 4
 
 /// A word with more characters than this is unknown.
 priv const LONGEST: u64 = 100
-priv const NONE: u32 = 0xFFFF_FFFF
+/// The bytes of a word in the table of whole words: its key and its number.
+priv const SLOT: u64 = 24
 
-@derive(Copy)
-priv struct Slot { key: sic.text.Key, id: u32 }
-
-/// A state while a piece is read. The one after the byte `b` is at `base + b`, if its `from` is this one.
-@derive(Copy)
-priv struct Node { base: u32, from: u32, id: u32 }
-
-// Where reading starts, for a piece that starts a word and for one that continues it.
+// The states where reading starts, for a piece that starts a word and for one that continues it.
 priv const START: u32 = 0
 priv const CONTINUE: u32 = 1
-
-/// What a model's `tokenizer.json` says. Shared by all threads.
-pub struct Tokenizer {
-    /// The pieces of up to 16 bytes that start a word, to find whole words at once.
-    priv slots: Vec<Slot>
-    priv nodes: Vec<Node>
-    /// The pieces of single ASCII characters.
-    priv marks: [u32; 128]
-    /// Strings like `[SEP]`, which stand for themselves wherever they are in a text.
-    priv special: Vec<(Vec<u8>, u32)>
-    priv size: u32
-    /// The piece for words that can't be put together.
-    pub unknown: u32
-}
 
 /// The pieces of a text, reused from one text to the next.
 pub struct Pieces {
     /// The numbers of the pieces.
     pub ids: Vec<u32>
-    /// The word being read, when it isn't plain ASCII.
-    priv word: std.bytes.Bytes
+    /// WordPiece: the word being read, when it isn't plain ASCII. Unigram: the text as it's cut.
+    word: std.bytes.Bytes
     priv chars: u64
+    /// Unigram: the likeliest way to each place in a word.
+    ways: Vec<Way>
 }
 
-pub fn Pieces.new() -> Pieces { Pieces { ids: [], word: std.bytes.Bytes.new(), chars: 0 } }
+pub fn Pieces.new() -> Pieces { Pieces { ids: [], word: std.bytes.Bytes.new(), chars: 0, ways: [] } }
 
-priv fn bad(why: str) -> Error { Error { why: "tokenizer.json: $why" } }
-
-/// Reads a `tokenizer.json`. Anything but uncased WordPiece is refused.
-pub fn Tokenizer.open(json: [u8]) -> Tokenizer fails { Error } {
-    try { read_tokenizer(json)? } catch {
-        std.json.Bad { .. } => fail bad("not the JSON of a tokenizer"),
-        _ => ?,
-    }
-}
-
-priv fn read_tokenizer(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
-    let file = std.json.Cursor.new(json)
-    let model = file.field("model")?
-    if model.str_or("type", "WordPiece")? != "WordPiece" { fail bad("only WordPiece is supported") }
+/// Lays out uncased WordPiece, the only kind that's supported.
+fn pack_words(file: std.json.Cursor, model: std.json.Cursor) -> Packed fails { Error, std.json.Bad } {
+    if model.str_or("type", "WordPiece")? != "WordPiece" { fail bad("only WordPiece and Unigram are supported") }
     if model.str_or("continuing_subword_prefix", "##")? != "##" || model.u64_or("max_input_chars_per_word", LONGEST)? != LONGEST {
         fail bad("not the WordPiece of BERT")
     }
@@ -78,92 +46,44 @@ priv fn read_tokenizer(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
         || !normal.bool_or("clean_text", true)? || !normal.bool_or("handle_chinese_chars", true)? || split.str_or("type", "")? != "BertPreTokenizer" {
         fail bad("only the uncased text of BERT is supported")
     }
-    let pieces: Vec<(Vec<u8>, u32)> = []
+    let name: str = model.str_or("unk_token", "[UNK]")?
+    let unknown: u32 = NONE
+    let size: u32 = 0
+    // Those that start a word, and without their `##` those that continue one.
+    let sets: Vec<Vec<(Vec<u8>, u32)>> = [[], []]
     let vocab = model.field("vocab")?
-    while vocab.next_field()? is .Some(f) { pieces.push((std.bytes.of_str(f.key_str()?), f.value.as_u64()?.to_u32())) }
-    let special: Vec<(Vec<u8>, u32)> = []
-    if file.opt_field("added_tokens")? is .Some(found) {
-        let added = found
-        while added.next_elem()? is .Some(a) { special.push((std.bytes.of_str(a.field("content")?.as_str()?), a.field("id")?.as_u64()?.to_u32())) }
-    }
-    let name = std.bytes.of_str(model.str_or("unk_token", "[UNK]")?)
-    let .Some(at) = pieces.find_index({ p => p.0 == name }) else { fail bad("the piece for unknown words is missing") }
-    let unknown: u32 = pieces[at].1
-    Tokenizer.build(move pieces, move special, unknown)?
-}
-
-priv fn Tokenizer.build(move pieces: Vec<(Vec<u8>, u32)>, move special: Vec<(Vec<u8>, u32)>, unknown: u32) -> Tokenizer fails { Error } {
-    let n: u64 = 1024
-    while n < pieces.len() * 2 { n *= 2 }
-    let t = Tokenizer {
-        slots: Vec.filled<Slot>(n, Slot { key: sic.text.Key.of(b""), id: 0 }), nodes: [], marks: [unknown; 128], special: move special, size: 0, unknown,
-    }
-    // Without their `##`, those that continue a word come after all that start one.
-    let sorted: Vec<(Vec<u8>, u32)> = []
-    let more: Vec<(Vec<u8>, u32)> = []
-    for (piece, id) in move pieces {
+    while vocab.next_field()? is .Some(f) {
+        let piece: str = f.key_str()?
+        let id: u32 = f.value.as_u64()?.to_u32()
         if id == NONE { fail bad("a piece has too high a number") }
-        t.size = std.num.max(t.size, id + 1)
-        if piece.len() > 2 && piece[0] == '#' && piece[1] == '#' {
-            more.push((piece[2..].to_vec(), id))
-            continue
-        }
-        if piece.len() == 1 && piece[0] < 128 { t.marks[piece[0].to_u64()] = id }
-        if piece.len() > 0 && piece.len() <= 16 { t.learn(sic.text.Key.of(piece), id) }
-        sorted.push((move piece, id))
+        size = std.num.max(size, id + 1)
+        if piece == name { unknown = id }
+        if piece.len() > 2 && piece.starts_with("##") { sets[1].push((std.bytes.of_str(piece[2..]), id)) } else { sets[0].push((std.bytes.of_str(piece), id)) }
     }
-    let first: u64 = sorted.len()
-    sorted.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
-    more.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
-    for x in move more { sorted.push(move x) }
-    let free = Node { base: 0, from: NONE, id: NONE }
-    t.nodes = Vec.filled<Node>(1024, free)
-    // Nodes still to be given their next bytes: the node, its pieces in `sorted`, and its depth.
-    let open: Vec<(u32, u64, u64, u64)> = [(START, 0, first, 0), (CONTINUE, first, sorted.len(), 0)]
-    let low: u64 = 2
-    while open.len() > 0 {
-        let (node, from, to, depth) = open[open.len() - 1]
-        open.truncate(open.len() - 1)
-        let i: u64 = from
-        while i < to && sorted[i].0.len() == depth {
-            t.nodes[node.to_u64()].id = sorted[i].1
-            i += 1
-        }
-        if i == to { continue }
-        let next: Vec<(u8, u64)> = []
-        for j in i..to { if j == i || sorted[j].0[depth] != sorted[j - 1].0[depth] { next.push((sorted[j].0[depth], j)) } }
-        while t.nodes[low].from != NONE { low += 1 }
-        let base: u64 = std.num.max(low, next[0].0.to_u64() + 2) - next[0].0.to_u64()
-        while true {
-            if base + 512 > t.nodes.len() { for _ in 0..t.nodes.len() { t.nodes.push(free) } }
-            let fits: bool = true
-            for x in next { if t.nodes[base + x.0.to_u64()].from != NONE { fits = false } }
-            if fits { break }
-            base += 1
-        }
-        t.nodes[node.to_u64()].base = base.to_u32()
-        for k in 0..next.len() {
-            let child: u64 = base + next[k].0.to_u64()
-            t.nodes[child].from = node
-            open.push((child.to_u32(), next[k].1, if k + 1 < next.len() { next[k + 1].1 } else { to }, depth + 1))
-        }
+    if unknown == NONE { fail bad("the piece for unknown words is missing") }
+    let count: u64 = 1024
+    while count < sets[0].len() * 2 { count *= 2 }
+    let slots: Vec<(sic.text.Key, u32)> = Vec.filled<(sic.text.Key, u32)>(count, (sic.text.Key.of(b""), 0))
+    let marks: Vec<u32> = Vec.filled<u32>(128, unknown)
+    for (piece, id) in sets[0] {
+        if piece.len() == 1 && piece[0] < 128 { marks[piece[0].to_u64()] = id }
+        if piece.len() == 0 || piece.len() > 16 { continue }
+        let key = sic.text.Key.of(piece)
+        let i: u64 = key.spread() & (count - 1)
+        while slots[i].0.len != 0 { i = (i + 1) & (count - 1) }
+        slots[i] = (key, id)
     }
-    t
-}
-
-priv fn Tokenizer.learn(mut t: Tokenizer, key: sic.text.Key, id: u32) {
-    let i: u64 = key.spread() & (t.slots.len() - 1)
-    while t.slots[i].key.len != 0 { i = (i + 1) & (t.slots.len() - 1) }
-    t.slots[i] = Slot { key, id }
-}
-
-/// How many pieces there are: one more than the highest number.
-pub fn Tokenizer.len(t: Tokenizer) -> u64 { t.size.to_u64() }
-
-/// The number of a piece that stands for itself, such as `[SEP]`.
-fn Tokenizer.special(t: Tokenizer, name: str) -> u32 fails { Error } {
-    for s in t.special { if std.bytes.eq(s.0, std.bytes.of_str(name)) { return s.1 } }
-    fail Error { why: "tokenizer.json: `$name` is missing" }
+    let table = std.bytes.Bytes.with_capacity(count * SLOT)
+    for (key, id) in slots {
+        table.push_u64_le(key.k0)
+        table.push_u64_le(key.k1)
+        table.push_u32_le(key.len.to_u32())
+        table.push_u32_le(id)
+    }
+    let ascii = std.bytes.Bytes.new()
+    for id in marks { ascii.push_u32_le(id) }
+    for i in 0..2 { sets[i].sort_by({ a, b => std.bytes.cmp(a.0, b.0) }) }
+    Packed { size, unknown, trie: build_trie(sets), table, marks: ascii }
 }
 
 // What an ASCII byte is.
@@ -187,6 +107,10 @@ priv fn byte_kinds() -> [u8; 256] {
 /// Replaces `ids` with the pieces of `text`. Bytes that aren't UTF-8 are left out.
 pub fn Pieces.read(mut p: Pieces, t: Tokenizer, text: [u8]) {
     p.ids.clear()
+    if t.method == .Unigram { p.read_likely(t, text) } else { p.read_words(t, text) }
+}
+
+priv fn Pieces.read_words(mut p: Pieces, t: Tokenizer, text: [u8]) {
     let at: u64 = 0
     while at < text.len() {
         let kind: u8 = BYTES[text[at].to_u64()]
@@ -195,12 +119,12 @@ pub fn Pieces.read(mut p: Pieces, t: Tokenizer, text: [u8]) {
             continue
         }
         if kind == MARK {
-            if text[at] == '[' && t.special_at(text, at) is .Some((id, n)) {
+            if text[at] == '[' && t.special_at(text, at) is .Some((id, n, _)) {
                 p.ids.push(id)
                 at += n
                 continue
             }
-            p.ids.push(t.marks[text[at].to_u64()])
+            p.ids.push(whole(t.marks, text[at].to_u64()))
             at += 1
             continue
         }
@@ -284,10 +208,15 @@ priv fn Pieces.letter(mut p: Pieces, c: u32) {
 /// The number of a piece that is a whole word.
 @inline
 priv fn Tokenizer.whole(t: Tokenizer, key: sic.text.Key) -> Option<u32> {
-    let mask: u64 = t.slots.len() - 1
+    let mask: u64 = t.table.len() / SLOT - 1
     let i: u64 = key.spread() & mask
-    while t.slots[i].key.len != 0 {
-        if t.slots[i].key == key { return .Some(t.slots[i].id) }
+    while true {
+        let at: u64 = i * SLOT
+        let len: u64 = std.bytes.load_u32_le(t.table, at + 16).to_u64()
+        if len == 0 { return .None }
+        if len == key.len && std.bytes.load_u64_le(t.table, at) == key.k0 && std.bytes.load_u64_le(t.table, at + 8) == key.k1 {
+            return .Some(std.bytes.load_u32_le(t.table, at + 20))
+        }
         i = (i + 1) & mask
     }
     .None
@@ -302,12 +231,11 @@ priv fn Tokenizer.cut(t: Tokenizer, word: [u8], mut ids: Vec<u32>) {
         let found: u32 = NONE
         let end: u64 = at
         for i in at..word.len() {
-            let next: u32 = t.nodes[node.to_u64()].base + word[i].to_u32()
-            let x: Node = t.nodes[next.to_u64()]
-            if x.from != node { break }
-            node = next
-            if x.id != NONE {
-                found = x.id
+            node = step(t.trie, node, word[i])
+            if node == NONE { break }
+            let id: u32 = found_at(t.trie, node)
+            if id != NONE {
+                found = id
                 end = i + 1
             }
         }
@@ -319,11 +247,4 @@ priv fn Tokenizer.cut(t: Tokenizer, word: [u8], mut ids: Vec<u32>) {
         ids.push(found)
         at = end
     }
-}
-
-/// The special string at `at`, and its length.
-@cold
-priv fn Tokenizer.special_at(t: Tokenizer, text: [u8], at: u64) -> Option<(u32, u64)> {
-    for (s, id) in t.special { if text.len() - at >= s.len() && text[at..at + s.len()] == s { return .Some((id, s.len())) } }
-    .None
 }

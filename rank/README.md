@@ -76,11 +76,21 @@ the matching global document numbers in order, before pagination and the maxTota
 The matching set reflects threshold and distinct exclusions made by ranking. With those
 options the scorer reads the candidates again after ranking to recover this set.
 
-For highlighting and cropping, `terms(source, settings, q)` returns positive query
+For highlighting and cropping, `terms(source, settings, q, lacking)` returns positive query
 terms and overlapping two- and three-word joins. Positions include the last word.
 A missing word inside a phrase marks a stop word. The formatter tries phrases
 first and then gives complete words priority over prefixes. Dropping terms while
 ranking does not remove them from the formatter's input.
+
+Meilisearch marks words with typos only for terms whose typos the search looked for. With
+the strategy `last` that ends at the first word that no document has together with all words
+before it, so `lacking(source, settings, q, answer)` reads from the hits how many words the
+best document lacks. It costs nothing on the first page, and one more search on a later page
+whose hits all lack words. Which of a term's words a beginning belongs to, and so how much of it
+is marked, depends on the order in which Meilisearch came across them. The words with a
+beginning that 100 words share aren't marked at all, unless that beginning is a word itself.
+In `conformance/format/searches.py` 7 of 578,000 hits are still marked differently, mostly because of
+joins that skip a word that documents have, but not together with the words before it.
 
 The index reader can keep one posting cursor per spelling class when words
 and typos come first. With `all`, no word can be dropped, so the first rule
@@ -105,10 +115,11 @@ a whole-field match can still put it on the page. For a frequent short prefix,
 intersect the stored sets for membership, best field and position zero. The
 field and position may come from different occurrences.
 
-If a column sorts before word position, read a page of column values with
-extra rows and rank just those documents. This settles the page only when
-the last winner has the best possible costs before sort and beats the final
-column value strictly, or the column scan returned every allowed document.
+If a column sorts before word position, restrict the column sort to the
+matching documents. Read a page with extra rows and rank just those hits.
+This settles the page only when the last winner has the best possible costs
+before sort and beats the final column value strictly, or the column scan
+returned every matching document.
 Otherwise the normal scan includes all ties.
 
 `Settings.languages(query)` resolves the languages for query text and synonym
