@@ -22,6 +22,7 @@ It isn't usable yet: no release, and its files may still change. [DESIGN.md](DES
 | processor time to load them all | 1,541 s | 700 s |
 | **All of OpenAlex on a small machine** | | |
 | most papers in one index so far | 10.3 million | 465 million |
+| searches once a few papers were deleted or replaced | 3 to 9 times as slow | at most 10% slower |
 
 ¹ The other 22 can't run against another server. ² None is wrong. 39 take longer than the limit of 1.5 s, one didn't end within 30 s, and in 4 Meilisearch is the slow one.
 
