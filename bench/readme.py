@@ -6,6 +6,7 @@
 
 DATA is the folder that bench.py takes. A round loads and searches each set in a new database. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
+boolean.json is written by boolean/race.py.
 """
 import argparse, datetime, json, os, re, statistics, subprocess, sys, tempfile
 
@@ -115,17 +116,37 @@ def short():
                  [[name, f"{number(o)} {unit}", f"{number(m)} {unit}", than(m, o, WORDS.get(name, ("faster", "slower")))] for name, unit, o, m in rows])
 
 
+WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 at once"}
+
+
+def against(searches):
+    """sic and Elasticsearch: how they compare in each kind of search, and all numbers."""
+    rows = searches.items()
+    return (table(["sic answers a typical search", *WAYS.values()],
+                  [[name, *(than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed") for w in WAYS)] for name, r in rows]),
+            folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows]) for w, text in WAYS.items() if w != "clients"),
+                   table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)])))
+
+
 def elasticsearch():
     all = json.load(open(kept("elasticsearch")))
-    ways = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 at once"}
-    rows = all["searches"].items()
+    compared, numbers = against(all["searches"])
     return "\n\n".join([
-        table(["sic answers a typical search", *ways.values()],
-              [[name, *(than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed") for w in ways)] for name, r in rows]),
+        compared,
         table(["sic loads", "", "Elasticsearch", "sic"],
               [[name, than(m, o, WORDS[name]), f"{number(o)} {unit}", f"{number(m)} {unit}"] for name, (unit, o, m) in all["loads"].items()]),
-        folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows]) for w, text in ways.items() if w != "clients"),
-               table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)]))])
+        numbers])
+
+
+def boolean():
+    all = json.load(open(kept("boolean")))
+    compared, numbers = against(all["searches"])
+    space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory, {who}", "MB", "most memory", all["memory_mb"][who]) for who in ("one client", "16 clients"))]
+    return "\n\n".join([
+        compared,
+        table(["sic takes", "", "Elasticsearch", "sic"],
+              [[name, than(x["sic"], x["elasticsearch"], WORDS[words]), f"{number(x['elasticsearch'])} {unit}", f"{number(x['sic'])} {unit}"] for name, unit, words, x in space]),
+        numbers])
 
 
 def engines():
@@ -154,7 +175,7 @@ def engines():
 
 def write():
     readme = open(README).read()
-    for name, text in (("short", short), ("elasticsearch", elasticsearch), ("meilisearch", meilisearch), ("engines", engines)):
+    for name, text in (("short", short), ("elasticsearch", elasticsearch), ("boolean", boolean), ("meilisearch", meilisearch), ("engines", engines)):
         readme, n = re.subn(rf"(<!-- {name} -->\n).*?(<!-- end -->)", lambda m: m[1] + text() + "\n" + m[2], readme, flags=re.S)
         if n != 1:
             raise SystemExit(f"README.md has no place for {name}")
