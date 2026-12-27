@@ -98,9 +98,10 @@ A live document with no selected fields returns true and writes `{}`.
 
 Every page that a search touches would be a wait of its own, so the pages are requested ahead,
 many at once. That costs time too, so first each step looks at up to 48 of the pages it's about to read,
-which a search in memory reads anyway. If two take more than 20 µs, all of the step's are requested, and
+which a search in memory reads anyway, and at places in long lists. If two take more than 20 µs, all of the step's are requested, and
 those of all later steps. `s.prefetch(page, maximum) { words }` does this for the lists of the words as written.
-It returns true if it had to wait. These are for that case:
+It returns true if those two were half of what it had looked at. Finding out what comes next takes as much work as the search
+itself, so these are for that case only:
 
 ```blood
 s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits and splits reads.
@@ -110,7 +111,7 @@ s.prefetch_documents(docs: [u32])                     // The stored records of a
 s.prefetch_model()                                    // What reading records of any kind needs, all of it.
 ```
 
-`prefetch_documents` is for every search. They only ask the kernel, and never change what a search finds. Where one read tells the place of the next,
+`prefetch_documents` is for every search, `prefetch_model` for those that read many records. They only ask the kernel, and never change what a search finds. Where one read tells the place of the next,
 they do one step for all words in all segments before the next step. `sic.rank.ahead` says which of the first
 three a search needs.
 
