@@ -4,7 +4,8 @@
     endurance.py BINARY [--minutes 60] [--records 50000] [--clients 8] [--out FILE]
 
 Records come and go, but their number and their kind stay the same, so whatever keeps growing is a leak. Every minute the load
-pauses for a fixed set of searches. In the end every document is compared with what was sent. BINARY may be Meilisearch."""
+pauses for a fixed set of searches. In the end every document is compared with what was sent. A second server with the same records
+gets nothing but a minute of searches at the start and at the end: what gets slower there too is the machine. BINARY may be Meilisearch."""
 import argparse, collections, http.client, json, os, random, re, shutil, socket, statistics, struct, subprocess, sys, tempfile, threading, time
 
 p = argparse.ArgumentParser()
@@ -33,11 +34,11 @@ def record(r, i):
 
 class Client:
     """A connection that says what went wrong. `good` are the answers that are right."""
-    def __init__(self): self.c = None
+    def __init__(self, port=a.port): self.c, self.port = None, port
     def ask(self, method, path, body=None, good=(200, 201, 202, 204), note=True):
         begin = time.perf_counter()
         try:
-            self.c = self.c or http.client.HTTPConnection("127.0.0.1", a.port, timeout=60)
+            self.c = self.c or http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
             self.c.request(method, path, None if body is None else json.dumps(body), {"content-type": "application/json"})
             r = self.c.getresponse(); data = r.read(); status = r.status
         except (OSError, http.client.HTTPException) as x:
@@ -65,13 +66,22 @@ def search(r):
     return "POST", live + "/search", b
 
 
-def searcher(n):
-    r, c = random.Random(a.seed * 1000 + n), Client()
+def searcher(n, port, took, over):
+    r, c = random.Random(a.seed * 1000 + n), Client(port)
     while not over.is_set():
         calm.wait(); begin = time.time()
         took.append(c.ask(*search(r))[1]); count["searches"] += 1
-        if r.random() < 0.01: c = Client()
+        if r.random() < 0.01: c = Client(port)
         time.sleep(max(0, r.uniform(0, 2 / a.rate) - (time.time() - begin)))
+
+
+def quiet_minute(when):
+    """The same searches on both servers while nothing else happens, the used one first and last."""
+    for name, port in (("used", a.port), ("idle", a.port + 1), ("idle", a.port + 1), ("used", a.port)):
+        end, times = threading.Event(), []
+        clients = [threading.Thread(target=searcher, args=(n, port, times, end)) for n in range(a.clients)]
+        [t.start() for t in clients]; time.sleep(30); end.set(); [t.join() for t in clients]; times.sort()
+        print(f"{when}, {name} server: p50 {times[len(times) // 2] * 1000:.1f} ms, p95 {times[len(times) * 95 // 100] * 1000:.1f} ms of {len(times)} searches", flush=True)
 
 
 def vanisher():
@@ -129,7 +139,7 @@ def state(pid):
             text = open(f"/proc/{q}/status").read(); memory += int(re.search(r"RssAnon:\s+(\d+)", text)[1]) / 1024; threads += int(re.search(r"Threads:\s+(\d+)", text)[1])
             fds = [os.readlink(f"/proc/{q}/fd/{x}") for x in os.listdir(f"/proc/{q}/fd") if os.path.lexists(f"/proc/{q}/fd/{x}")]; files += len(fds); conns += sum(x.startswith("socket") for x in fds)
     sizes = {}
-    for base, _, names in os.walk(f"{folder}/data"):
+    for base, _, names in os.walk(f"{folder}/used/data"):
         for n in names:
             try: sizes[os.path.join(base, n)] = os.stat(os.path.join(base, n)).st_blocks / 2048
             except OSError: pass
@@ -144,20 +154,26 @@ def settled(c, limit=600):
     wrong["tasks don't end"] += 1
 
 
-server = subprocess.Popen([a.server, "--db-path", f"{folder}/data", "--http-addr", f"127.0.0.1:{a.port}", "--no-analytics", "--dump-dir", f"{folder}/dumps", "--snapshot-dir", f"{folder}/snapshots"], cwd=folder, stdout=subprocess.DEVNULL, stderr=open(f"{folder}/log", "w"))
+def start(name, port):
+    d = f"{folder}/{name}"; os.makedirs(d)
+    return subprocess.Popen([a.server, "--db-path", f"{d}/data", "--http-addr", f"127.0.0.1:{port}", "--no-analytics", "--dump-dir", f"{folder}/dumps", "--snapshot-dir", f"{folder}/snapshots"], cwd=d, stdout=subprocess.DEVNULL, stderr=open(f"{d}/log", "w"))
+
+
+server, idle = start("used", a.port), start("idle", a.port + 1)
 try:
-    c = Client()
-    while c.ask("GET", "/health", note=False)[0] is None: time.sleep(0.05)
-    model = {i: record(R, i) for i in range(a.records)}; some = list(model.values())
-    for uid, docs in (("live", some), ("one", some[:5000]), ("two", some[5000:10_000])):
-        c.ask("PATCH", f"/indexes/{uid}/settings", {"filterableAttributes": ["group", "genres", "price", "_geo"], "sortableAttributes": ["price", "_geo"], "embedders": {"own": {"source": "userProvided", "dimensions": 8}}})
-        for i in range(0, len(docs), 5000): c.ask("POST", f"/indexes/{uid}/documents?primaryKey=id", docs[i : i + 5000])
-    settled(c)
+    c = Client(); model = {i: record(R, i) for i in range(a.records)}; some = list(model.values())
+    for x in (Client(a.port + 1), c):
+        while x.ask("GET", "/health", note=False)[0] is None: time.sleep(0.05)
+        for uid, docs in (("live", some), ("one", some[:5000]), ("two", some[5000:10_000])):
+            x.ask("PATCH", f"/indexes/{uid}/settings", {"filterableAttributes": ["group", "genres", "price", "_geo"], "sortableAttributes": ["price", "_geo"], "embedders": {"own": {"source": "userProvided", "dimensions": 8}}})
+            for i in range(0, len(docs), 5000): x.ask("POST", f"/indexes/{uid}/documents?primaryKey=id", docs[i : i + 5000])
+        settled(x)
+    quiet_minute("at the start"); count.clear()
     r = random.Random(3); fixed = []
     while len(fixed) < 100:
         x = search(r)
         if x[1].startswith(("/indexes/live/s", "/multi")) and x[0] == "POST": fixed.append(x)
-    threads = [threading.Thread(target=searcher, args=(n,), daemon=True) for n in range(a.clients)] + [threading.Thread(target=vanisher, daemon=True), threading.Thread(target=writer, args=(model,), daemon=True)]
+    threads = [threading.Thread(target=searcher, args=(n, a.port, took, over), daemon=True) for n in range(a.clients)] + [threading.Thread(target=vanisher, daemon=True), threading.Thread(target=writer, args=(model,), daemon=True)]
     [t.start() for t in threads]
     rows, alone, begin = [], [], time.time()
     print("minute  " + "".join(f"{x:>9}" for x in ("memory", "files", "conns", "threads", "disk", "indexes", "pieces", "queued", "p50 ms", "p95 ms", "load p95", "searches", "writes", "wrong")), flush=True)
@@ -171,6 +187,7 @@ try:
         calm.set(); rows.append(row); alone.append(each)
         print(f"{(time.time() - begin) / 60:6.1f}  " + "".join(f"{x:9.1f}" if isinstance(x, float) else f"{x:9}" for x in row.values()) + f"{count['searches']:9}{count['writes']:9}{sum(wrong.values()):9}", flush=True)
     over.set(); calm.set(); [t.join(70) for t in threads]; settled(c)
+    quiet_minute("at the end")
     failed = c.ask("GET", "/tasks?statuses=failed&limit=1000")[0]
     for t in failed["results"]: wrong[f"task {t['type']}: {t['error']['message'][:200]}"] += 1
     there = {}
@@ -184,7 +201,7 @@ try:
     for k, n in wrong.most_common(): print(f"WRONG {n} times: {k}")
     if a.out: json.dump({"rows": rows, "fixed": fixed, "times": alone}, open(a.out, "w"))
 finally:
-    over.set(); calm.set(); server.terminate(); server.wait()
-    if wrong: print("the log is", shutil.copy(f"{folder}/log", tempfile.mkdtemp(prefix="endurance-log-")))
+    over.set(); calm.set(); [(x.terminate(), x.wait()) for x in (server, idle)]
+    if wrong: print("the log is", shutil.copy(f"{folder}/used/log", tempfile.mkdtemp(prefix="endurance-log-")))
     shutil.rmtree(folder, ignore_errors=True)
 sys.exit(bool(wrong))
