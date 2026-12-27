@@ -78,6 +78,70 @@ priv fn weight(clause: Clause, df: [u64], filled: u64, mut word: u64) -> f32 {
     }
 }
 
+/// Asks the filter and a tree about one stretch of rows after another.
+struct Asker {
+    /// Whether the filter comes first, because it finds less than the tree does.
+    before: bool = false
+    room: sic.filter.Room = sic.filter.Room.new()
+    run: Vec<u8> = []
+    all: Vec<u64> = Vec.filled<u64>(1024, 0)
+    /// The rows found in the last stretch, and how many.
+    bits: Vec<u64> = Vec.filled<u64>(1024, 0)
+    count: u64 = 0
+}
+
+fn Asker.begin(mut a: Asker, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, t: Tree) {
+    let size = t.sizes[t.top]
+    a.before = if finder is .Some(f) { size > STEP.to_u64() && f.estimate(s, size) < size } else { false }
+}
+
+fn Asker.ask(mut a: Asker, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, segment: u64, t: Tree, mut w: Work, x: Place) {
+    let left = (x.part.docs - x.from).to_u64()
+    let dead = x.part.removed()
+    for i in 0..1024 {
+        let row = 64 * i
+        a.all[i] = if row + 64 <= left { std.u64.MAX } else if row >= left { 0 } else { (1u64 << (left - row)) - 1 }
+        if !dead.is_empty() && row < left { a.all[i] &= ~dead[(x.from.to_u64() >> 6) + i] }
+    }
+    if a.before && finder is .Some(f) {
+        f.rows(s, segment, x.from, std.num.min(left, 65536).to_u32(), mut a.room, mut a.run)
+        for i in 0..1024 { a.all[i] &= if i * 8 < a.run.len() { std.bytes.load_u64_le(a.run, i * 8) } else { 0 } }
+    }
+    w.find(t, x, t.top, a.all, mut a.bits)
+    a.count = 0
+    for word in a.bits { a.count += word.popcount() }
+    if a.count > 0 && !a.before && finder is .Some(f) {
+        let rows: Vec<u32> = []
+        list_rows(a.bits, x.from, mut rows)
+        f.keep_rows(s, segment, mut rows)
+        clear(mut a.bits)
+        set_rows(rows, x.from, mut a.bits)
+        a.count = rows.len()
+    }
+}
+
+priv const STEP: u32 = 65536
+
+/// Finds what a clause and the filter find, for asking about it in other ways.
+pub fn matches(s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>) -> sic.filter.Finder {
+    let Prepared { trees, work, .. } = Prepared.new(s, clause, false)
+    let a = Asker {}
+    let parts: Vec<Vec<u64>> = []
+    for i in 0..trees.len() {
+        let part = s.segment(i)
+        let t: view Tree = trees[i]
+        if t.nodes[t.top] is .Nothing { parts.push([]); continue }
+        a.begin(s, finder, t)
+        let bits = Vec.filled<u64>((part.docs.to_u64() + 63) / 64, 0)
+        for n in 0..(part.docs.to_u64() + 65535) / 65536 {
+            a.ask(s, finder, i, t, mut work[i], Place { part, from: (n << 16).to_u32() })
+            for j in 0..std.num.min(1024, bits.len() - 1024 * n) { bits[1024 * n + j] = a.bits[j] }
+        }
+        parts.push(move bits)
+    }
+    sic.filter.Finder.marked(move parts)
+}
+
 priv fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, tables: [Table], k: u64) -> Found {
     let Prepared { clause, trees, work, census } = move q
     let found = Found {}
@@ -93,64 +157,40 @@ priv fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic
     let scale = Scale.new(tokens, filled, weights.len())
     let best = Searcher.new()
     best.begin(k)
-    let room = sic.filter.Room.new()
-    let (run, all, bits) = (Vec.new<u8>(), Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0))
+    let a = Asker {}
     let (rows, counts, points) = (Vec.new<u32>(), Vec.new<u32>(), Vec.new<i64>())
     for i in 0..trees.len() {
         let part = s.segment(i)
-        let dead = part.removed()
         let t: view Tree = trees[i]
         if t.nodes[t.top] is .Nothing { continue }
-        let first_filter = if finder is .Some(f) { t.sizes[t.top] > 65536 && f.estimate(s, t.sizes[t.top]) < t.sizes[t.top] } else { false }
-        let from = 0u32
-        while from < part.docs {
-            let n = std.num.min(STEP, part.docs - from)
-            let x = Place { part, from }
-            for j in 0..1024 {
-                let row = 64 * j
-                all[j] = if row + 64 <= n.to_u64() { std.u64.MAX } else if row >= n.to_u64() { 0 } else { (1u64 << (n.to_u64() - row)) - 1 }
-                if !dead.is_empty() && row < n.to_u64() { all[j] &= ~dead[(from.to_u64() >> 6) + j] }
-            }
-            if first_filter && finder is .Some(f) {
-                f.rows(s, i, from, n, mut room, mut run)
-                for j in 0..(n.to_u64() + 63) / 64 { all[j] &= std.bytes.load_u64_le(run, 8 * j) }
-            }
-            work[i].find(t, x, t.top, all, mut bits)
+        a.begin(s, finder, t)
+        for n in 0..(part.docs.to_u64() + 65535) / 65536 {
+            let x = Place { part, from: (n << 16).to_u32() }
+            a.ask(s, finder, i, t, mut work[i], x)
+            found.total += a.count
+            if a.count == 0 || k == 0 { continue }
             rows.clear()
-            let total = 0u64
-            for word in bits { total += word.popcount() }
-            if total > 0 && !first_filter && finder is .Some(f) {
-                list_rows(bits, from, mut rows)
-                f.keep_rows(s, i, mut rows)
-                total = rows.len()
-            }
-            found.total += total
-            if total > 0 && k > 0 {
-                if rows.is_empty() { list_rows(bits, from, mut rows) }
-                points.clear()
-                for _ in rows { points.push(0) }
-                let norms = tables[i].norms
-                for (leaf, node) in t.leaves {
-                    counts.clear()
-                    for _ in rows { counts.push(0) }
-                    work[i].count(t, x, node, rows, mut counts)
-                    for j in 0..rows.len() {
-                        if counts[j] > 0 { points[j] += scale.points_of(weights[leaf], norms[rows[j].to_u64()], counts[j] - 1) }
-                    }
-                }
+            list_rows(a.bits, x.from, mut rows)
+            points.clear()
+            for _ in rows { points.push(0) }
+            let norms = tables[i].norms
+            for (leaf, node) in t.leaves {
+                counts.clear()
+                for _ in rows { counts.push(0) }
+                work[i].count(t, x, node, rows, mut counts)
                 for j in 0..rows.len() {
-                    let h = Hit { score: scale.score(points[j]), doc: part.global(rows[j]), segment: 0 }
-                    if best.heap.len() < k || worse(best.heap[0], h) { best.keep(h) }
+                    if counts[j] > 0 { points[j] += scale.points_of(weights[leaf], norms[rows[j].to_u64()], counts[j] - 1) }
                 }
             }
-            from += n
+            for j in 0..rows.len() {
+                let h = Hit { score: scale.score(points[j]), doc: part.global(rows[j]), segment: 0 }
+                if best.heap.len() < k || worse(best.heap[0], h) { best.keep(h) }
+            }
         }
     }
     found.hits = best.ranked()
     found
 }
-
-priv const STEP: u32 = 65536
 
 /// Sets how often a leaf is in each of the rows.
 priv fn Work.count(mut w: Work, t: Tree, x: Place, n: u64, rows: [u32], mut counts: Vec<u32>) {
