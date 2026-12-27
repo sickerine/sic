@@ -25,7 +25,6 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
         let over: bool = Shared.with_mutex(e.busy) { mut b =>
             b.called_off = b.over
             b.dir = .None
-            b.done = 0
             b.written = 0
             b.over
         }
@@ -49,7 +48,10 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
                 loop {
                     let opened: u64 = Shared.with_mutex(e.shelf) { mut s => s.opened }
-                    e.rest(f, room)
+                    for large in [false, true] {
+                        let patience: u64 = e.patience(large)
+                        if patience == 0 || !f.wait_timeout(patience) { e.rest(f, room, large) }
+                    }
                     if f.is_set() || (Shared.with_mutex(e.shelf) { mut s => s.fall_asleep(opened) }) { break }
                 }
                 let _ = f.wait_timeout(if e.crowded() { AGAIN } else { 3_600_000_000_000 })
@@ -77,7 +79,7 @@ priv fn Engine.crowded(e: Engine) -> bool needs { std.sys.Clock } {
 
 // The queue is empty and the last batch is durable. An enqueue or shutdown
 // rings the same bell that wakes the worker from its wait.
-fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, large: bool = true) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
     for dir in open {
         if bell.is_set() { return }
@@ -86,10 +88,20 @@ fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool) needs { 
         let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
         if move held is .Some(store) {
             defer sic.index.Store.close(move store)
-            if (try e.merge(store, dir, e.options.memory, bell, room, true)) is .Err(x) { std.Log.error("Merging segments: ${x.message}") }
+            if (try e.merge(store, dir, if large { e.options.memory } else { std.num.min(LITTLE, e.options.memory) }, bell, room, large)) is .Err(x) { std.Log.error("Merging segments: ${x.message}") }
         }
     }
+    if !bell.is_set() {
+        Shared.with_mutex(e.busy) { mut b => b.wasted[size(large)] = 0 }
+    }
 }
+
+priv fn size(large: bool) -> u64 { if large { 1 } else { 0 } }
+
+/// How many nanoseconds nothing should come before it's worth to merge again. Without that a large merge would be begun
+/// and thrown away in every pause between small uploads. Small ones are done in time, so that the next batch hasn't to wait
+/// for them.
+fn Engine.patience(e: Engine, large: bool = true) -> u64 { Shared.with_mutex(e.busy) { mut b => b.wasted[size(large)].saturating_mul(2) } }
 
 /// Between batches segments are merged once there are more than this many that can be. Small batches only get as much
 /// memory for it as makes small merges, so that the next one doesn't wait for long. The others get some for each document.
@@ -98,7 +110,7 @@ priv const LITTLE: u64 = 16 << 20
 priv const FOR_EACH: u64 = 20_000
 
 /// Merges what batches leave, as long as tasks keep coming.
-priv fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let (.Some(dir), written) = Shared.with_mutex(e.busy) { mut b => (b.dir, b.written) } else { return }
     let memory: u64 = std.num.min(e.options.memory, std.num.max(LITTLE, written.saturating_mul(FOR_EACH)))
     let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
@@ -118,8 +130,13 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
     if e.crowded() { return }
     loop {
         let first = e.first_new(store)?
+        let began: u64 = std.sys.Clock.now()
         let changed = store.merge_with_room(memory, bell, { bytes => e.asks(bytes, room) }, e.options.broke_down, idle) catch { x => fail from_index(x) }
-        if !changed { break }
+        if !changed {
+            let ran: u64 = std.sys.Clock.now().saturating_sub(began)
+            if bell.is_set() { Shared.with_mutex(e.busy) { mut b => b.wasted[size(idle)] += ran } }
+            break
+        }
         e.note_merge(store, dir, first)?
     }
 }
