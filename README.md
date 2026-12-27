@@ -42,7 +42,9 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 | All of OpenAlex on a small machine | now | goal | still to go |
 |---|---:|---:|---:|
-| papers in one index | 10.3 million | 465 million | 45× more |
+| papers in one index | 50 million | 465 million | 9.3× more |
+
+The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s.
 
 ¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 44 take longer than the limit of 1.5 s, one didn't end within 30 s, and in 4 Meilisearch is the slow one. ³ 95 of 100 take less. These are searches asked for the first time, on one core.
 
