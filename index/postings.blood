@@ -179,23 +179,47 @@ pub fn Postings.select(mut p: Postings, tag: u32) {
 /// All matching documents in the window, low bit first relative to its start.
 /// The cursor can still be used to read positions after this call.
 pub fn Postings.bitmap(p: Postings, s: Snapshot, w: Window) -> Vec<u64> {
-    p.rows(s, w, false)
+    p.rows(s, w, false, { => false })
+}
+
+/// Whether a scan can avoid reopening a large number of lists in the next window.
+pub fn Postings.many(p: Postings) -> bool { p.cursors.len() >= 1024 }
+
+/// Like bitmap, polling stop between groups of lists. An interrupted scan
+/// discards all partial matches and returns an empty vector.
+pub fn Postings.bitmap_until(p: Postings, s: Snapshot, w: Window, stop: () -> bool) -> Vec<u64> {
+    p.rows(s, w, false, stop)
 }
 
 /// Matches in blocks that may contain the only word in a field.
 /// Check the actual field length before treating a hit as a whole field.
 pub fn Postings.possible_whole(p: Postings, s: Snapshot, w: Window) -> Vec<u64> {
-    p.rows(s, w, true)
+    p.rows(s, w, true, { => false })
 }
 
-priv fn Postings.rows(p: Postings, s: Snapshot, w: Window, whole: bool) -> Vec<u64> {
+priv fn Postings.rows(p: Postings, s: Snapshot, w: Window, whole: bool, stop: () -> bool) -> Vec<u64> {
     let base = w.start.to_u64()
     let end = std.num.min(END_DOC, w.end)
     if end <= base { return [] }
     let result = Vec.filled<u64>((end - base + 63) / 64, 0)
-    for c in p.covering(s, w.start, end) { c.list.bitmap(s.segment(c.piece), w.start, end, mut result, whole) }
+    let done = p.lists_in(s, w.start, end, stop) { c =>
+        c.list.bitmap(s.segment(c.piece), w.start, end, mut result, whole)
+    }
+    if !done { return [] }
     for a in p.summaries { a.bitmap(s.segment(a.piece), w.start, end, 0, mut result) }
     result
+}
+
+priv fn Postings.lists_in(p: Postings, s: Snapshot, start: u32, end: u64, stop: () -> bool, visit: (Cursor) -> ()) -> bool {
+    let lists = p.covering(s, start, end)
+    let i = 0u64
+    while i < lists.len {
+        let next = std.num.min(i + 512, lists.len)
+        for c in lists[i..next] { visit(c) }
+        if next < lists.len && stop() { return false }
+        i = next
+    }
+    true
 }
 
 /// Visit selected rows' positions with fields laid end to end, relative
@@ -211,12 +235,18 @@ pub fn Postings.combined(p: Postings, s: Snapshot, w: Window, bits: [u64], emit:
 /// Visit occurrences in selected rows in any order without moving the cursor.
 /// Bits are relative to the window start. Arguments are document, tag, field and position.
 pub fn Postings.filtered(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ()) {
-    p.chosen(s, w, bits, false) { doc, tag, field, at, _ => emit(doc, tag, field, at) }
+    let _ = p.filtered_until(s, w, bits, { => false }, emit)
+}
+
+/// Like filtered, polling stop between groups of lists. On false the
+/// caller must discard any occurrences already emitted.
+pub fn Postings.filtered_until(p: Postings, s: Snapshot, w: Window, bits: [u64], stop: () -> bool, emit: (u32, u32, u16, u16) -> ()) -> bool {
+    p.chosen(s, w, bits, false, stop) { doc, tag, field, at, _ => emit(doc, tag, field, at) }
 }
 
 /// Like filtered, with the field's word count after the position.
 pub fn Postings.counted(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ()) {
-    p.chosen(s, w, bits, true, emit)
+    let _ = p.chosen(s, w, bits, true, { => false }, emit)
 }
 
 priv fn Window.covered(w: Window, bits: [u64]) -> Option<Window> {
@@ -232,11 +262,11 @@ priv fn Window.covered(w: Window, bits: [u64]) -> Option<Window> {
     .Some(Window { start: start.to_u32(), end })
 }
 
-priv fn Postings.chosen(p: Postings, s: Snapshot, w: Window, bits: [u64], counted: bool, emit: (u32, u32, u16, u16, u32) -> ()) {
-    let .Some(range) = w.covered(bits) else { return }
+priv fn Postings.chosen(p: Postings, s: Snapshot, w: Window, bits: [u64], counted: bool, stop: () -> bool, emit: (u32, u32, u16, u16, u32) -> ()) -> bool {
+    let .Some(range) = w.covered(bits) else { return true }
     let expand = !p.summaries.is_empty() && !p.replay(s, w.start, range.end, bits, 256, emit)
     let steps = Steps {}
-    p.scan(s, range.start, range.end, expand, w.start.to_u64(), bits) { c, segment =>
+    p.scan_until(s, range.start, range.end, expand, w.start.to_u64(), bits, stop) { c, segment =>
         steps.read(c, segment, counted) { field, at, count => emit(c.doc.to_u32(), c.tag, field, at, count) }
     }
 }
@@ -268,19 +298,26 @@ priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u
 // These probes visit one spelling at a time, avoiding a merge of large unions.
 fn Postings.scan(p: Postings, s: Snapshot, start: u32, end: u64, expand: bool,
     base: u64 = 0, bits: [u64] = [], hit: (Cursor, Segment) -> ()) {
+    let _ = p.scan_until(s, start, end, expand, base, bits, { => false }, hit)
+}
+
+priv fn Postings.scan_until(p: Postings, s: Snapshot, start: u32, end: u64, expand: bool,
+    base: u64, bits: [u64], stop: () -> bool, hit: (Cursor, Segment) -> ()) -> bool {
     let gaps: [u32; 128] = [0; 128]
-    for list in p.covering(s, start, end) {
+    let done = p.lists_in(s, start, end, stop) { list =>
         let c = list.list.cursor(list.piece, list.tag)
         c.scan(s.segment(list.piece), start, end, base, bits, mut gaps, hit)
     }
-    if !expand { return }
+    if !done || !expand { return done }
     for a in p.summaries {
+        if stop() { return false }
         let seg = s.segment(a.piece)
         if seg.global(0).to_u64() >= end || seg.global(seg.docs - 1) < start { continue }
         let open = s.take_opened(a.piece, p.prefix) ?? seg.open(a.piece, p.prefix)
         open.scan(seg, start, end, base, bits, mut gaps, hit)
         Shared.with_mutex(s.opened) { mut all => all.push(move open) }
     }
+    true
 }
 
 // Taken out while in use, so that what a hit leads to can read the same prefix.
