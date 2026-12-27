@@ -3,11 +3,13 @@
 
     race.py questions FILE...                    make WORK/questions.json from the titles in FILE
     race.py load elastic|plain|sic FILE...       load files (.ndjson or .ndjson.zst)
-    race.py check                                compare the answers of `elastic` and sic
+    race.py merge plain                          make one segment of what `plain` left
+    race.py check elastic|plain                  compare its answers with those of sic
     race.py warm|cold|many elastic|plain|sic     search times, one question at a time or, with `many`, 16
 
 `elastic` gets each record with sic's own words for it as `text`, so that both sides find and score the same, and is merged to
-one segment. `plain` gets the records as they are, splits them itself and stays the way it's left, for load time and size.
+one segment. `plain` gets the records as they are, splits them itself and stays the way it's left, for load time and size, until
+`merge`. Its words aren't quite those of sic, so for questions with words `check` says how far the totals are apart.
 sic answers over HTTP, except for what it can't do there yet: scores as Lucene has them come from the program that
 bench/bm25/build.sh makes, without HTTP.
 
@@ -145,6 +147,9 @@ class Elastic(Elasticsearch):
         if any(c.exitcode for c in clients):
             raise SystemExit("a client failed")
 
+    def segments(self):
+        return len(self.http.ask("GET", "/_cat/segments/docs?format=json"))
+
     def quiet(self):
         """Waits for the merges Elasticsearch starts by itself."""
         self.http.ask("POST", "/docs/_flush?force=true&wait_if_ongoing=true")
@@ -243,12 +248,12 @@ class Ours(Sic):
             "faceting": {"maxValuesPerFacet": 100, "sortFacetValuesBy": {"*": "count"}}}))
 
     def load(self, files):
-        """Three files wait at most: the server keeps each on disk, unpacked, until it has been taken in."""
+        """Eight files wait at most: the server keeps each on disk, unpacked, until it has been taken in."""
         sent = []
         for file in files:
             sent.append(json.loads(self.http.raw("POST", "/indexes/docs/documents", opened(file).stdout, "application/x-ndjson")[1]))
-            if len(sent) > 3:
-                self.wait(sent[-4])
+            if len(sent) > 8:
+                self.wait(sent[-9])
         self.wait(sent[-1])
 
     def refresh(self):
@@ -261,6 +266,9 @@ class Ours(Sic):
             time.sleep(2)
             if self.group.cpu() - before < 0.02:
                 return
+
+    def segments(self):
+        return sum(f.endswith(".seg") for f in os.listdir(self.store()))
 
     def store(self):
         return next(d for d, _, files in os.walk(self.data) if "manifest" in files)
@@ -334,7 +342,7 @@ def load(side, files):
     out |= {"settled": machine.now() - began, "disk": sum(machine.sizes(side.files()).values()), "cpu": side.group.cpu(), "sent_peak": peak[0]}
     print(json.dumps(out), flush=True)
     if side.kind != "sic":
-        out["segments"] = len(side.http.ask("GET", "/_cat/segments/docs?format=json"))
+        out["segments"] = side.segments()
         side.settle()
         out["merged"] = machine.now() - began
         side.rest()
@@ -347,14 +355,26 @@ def load(side, files):
     print(json.dumps({k: v for k, v in out.items() if k != "usage"}))
 
 
-def check():
+def merge(side):
+    side.start()
+    began, used = machine.now(), side.group.cpu()
+    Elasticsearch.settle(side)
+    out = {"seconds": machine.now() - began, "cpu": side.group.cpu() - used}
+    side.rest()
+    out |= {"segments": side.segments(), "disk": sum(machine.sizes(side.files()).values()),
+            "usage": side.http.ask("POST", "/docs/_disk_usage?run_expensive_tasks=true")["docs"]}
+    keep(side.kind, {"merge": out})
+    print(json.dumps({k: v for k, v in out.items() if k != "usage"}))
+
+
+def check(kind):
     """Totals, scores, sort values and counts have to agree; hits that tie at the edge may differ and are counted."""
     asked, out = json.load(open(WORK + "/questions.json")), {}
-    ours, theirs = Ours(), Elastic()
+    ours, theirs = Ours(), SIDES[kind]()
     ours.start(), theirs.start()
     inside, ok = ours.program_asker(), True
     for name, row in ROWS.items():
-        wrong, ties, ratio = [], 0, None
+        wrong, ties, ratio, near = [], 0, None, []
         for q in asked if "any" in row or "filter" in row else asked[:1]:
             total, by, keys, groups = theirs.told(row, theirs.http.raw(*theirs.request(row, q, True))[1])
             if row.get("top"):
@@ -365,6 +385,9 @@ def check():
                 by = [b / ratio for b in by]
             else:
                 mine = ours.told(row, ours.http.raw(*ours.request(row, q, True))[1])
+            if kind == "plain" and "any" in row:
+                near.append([total, mine[0], len(set(keys) & set(mine[2]))])
+                continue
             fine = total == mine[0] and len(by) == len(mine[1]) and all(a == b or (a or 0) and abs(a - b) <= 1e-5 * abs(a) for a, b in zip(by, mine[1]))
             if fine and groups:
                 fine = all(sorted(groups[f].values()) == sorted(mine[3][f].values()) for f in groups)
@@ -374,10 +397,15 @@ def check():
             if not fine:
                 wrong.append({"question": q, "elastic": [total, by, keys, groups], "sic": mine})
         out[name] = {"asked": len(asked) if "any" in row or "filter" in row else 1, "wrong": len(wrong), "ties": ties, "ratio": ratio, "examples": wrong[:5]}
+        if near:
+            apart = sorted(abs(a - b) / max(a, b, 1) for a, b, _ in near)
+            out[name] = {"asked": len(near), "same_totals": sum(a == b for a, b, _ in near), "apart_p50": apart[len(apart) // 2],
+                         "apart_p95": apart[len(apart) * 95 // 100], "elastic": sum(a for a, _, _ in near), "sic": sum(b for _, b, _ in near),
+                         "shared_hits": statistics.fmean(n for _, _, n in near)}
         ok = ok and not wrong
         print(name, {k: v for k, v in out[name].items() if k != "examples"}, *map(json.dumps, wrong[:2]), flush=True)
     ours.stop(), theirs.stop()
-    keep("check", out)
+    keep("check " + kind, out)
     sys.exit(not ok)
 
 
@@ -455,14 +483,16 @@ def main():
     if step == "questions":
         return make_questions(rest)
     if step == "check":
-        return check()
+        return check(rest[0])
     side = SIDES[rest[0]]()
     try:
         if step == "load":
             return load(side, rest[1:])
+        if step == "merge":
+            return merge(side)
         asked = json.load(open(WORK + "/questions.json"))[:200]
         out = {"warm": warm, "cold": cold, "many": many}[step](side, asked)
-        keep(side.kind, {f"{step}, {machine.MEMORY / (1 << 30):g} GB": {**out, "used": side.stop()}})
+        keep(side.kind, {f"{step}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": {**out, "used": side.stop()}})
     finally:
         side.stop()
 
