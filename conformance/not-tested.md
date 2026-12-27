@@ -51,6 +51,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - networks of more than two servers, and servers that answer slowly or stop while they do;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;
 - `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
+- `rankingScoreThreshold` with such documents: `totalHits` then depends on `hitsPerPage` in Meilisearch, 11 for one per page and 26 for sixty. With one vector each it doesn't;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
 - searches right after a change of settings that changes the words, when 100 words or more begin the same way: Meilisearch keeps the documents and positions it noted for that beginning. With no searchable field left it still counts 1,000 hits, and shows none. `--large` switches `prefixSearch` off and on again after such a change, which puts it right;

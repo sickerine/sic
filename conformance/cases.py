@@ -491,7 +491,7 @@ class Maker:
         some(0.2, "showMatchesPosition", lambda: True)
         some(0.5, "showRankingScore", lambda: True)
         some(0.5, "showRankingScoreDetails", lambda: True)
-        some(0.08, "rankingScoreThreshold", lambda: self.pick(0, 0.2, 0.5, 0.9, 1))
+        some(0 if self.several else 0.08, "rankingScoreThreshold", lambda: self.pick(0, 0.2, 0.5, 0.9, 1))
         some(0.05, "locales", lambda: self.some(self.locales, 0, 2))
         some(0.02, "showPerformanceDetails", lambda: True)
         if self.dimensions and self.chance(0.4):
