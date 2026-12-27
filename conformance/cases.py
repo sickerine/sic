@@ -78,10 +78,12 @@ class Maker:
     def __init__(self, seed, documents=None, whole=False, skip=()):
         self.random = random.Random(seed)
         self.given, self.whole = documents, whole
-        # Meilisearch finds no values of a field that could be sorted by before it could be filtered by.
+        # Meilisearch finds no values of a field it could sort by, or tell apart, before it could filter by it.
         self.unfindable = set()
         # And `documents/fetch` loses documents whose field to sort by is there but empty.
         self.hollow = set()
+        # Once there are documents, a change of `disableOnNumbers` leaves some of their words behind.
+        self.begun = False
         self.topics = [topic for topic in WORDS if topic not in skip]
         self.words, self.known, self.used = [], {}, []
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
@@ -198,6 +200,8 @@ class Maker:
             "count": lambda: self.random.randint(0, 100000),
         }
         names = self.some(kinds, 2, 9)
+        if "author" in names and "author.name" in names and self.chance(0.9):
+            names.remove("author.name")
         return {name: (kinds[name], self.pick(1, 1, 1, 0.8, 0.4)) for name in names}
 
     def vector(self, name):
@@ -307,7 +311,7 @@ class Maker:
         if name == "typoTolerance":
             return self.parts({
                 "enabled": self.chance(0.7), "disableOnWords": words(3), "disableOnAttributes": self.some(self.names, 0, 2),
-                "disableOnNumbers": self.chance(0.5),
+                **({} if self.begun else {"disableOnNumbers": self.chance(0.5)}),
                 "minWordSizeForTypos": self.parts({"oneTypo": size(0, 6), "twoTypos": size(4, 10)})})
         if name == "wordPosition":
             return self.parts({"enabled": self.chance(0.5)})
@@ -338,7 +342,8 @@ class Maker:
     def set(self, name):
         """A new value for a setting of index `a`."""
         if name == "filterableAttributes":
-            self.unfindable |= set(self.allowed("sortableAttributes")) - set(self.allowed(name))
+            before = self.allowed("sortableAttributes") + [self.current.get("distinctAttribute")]
+            self.unfindable |= set(filter(None, before)) - set(self.allowed(name))
         self.current[name] = self.setting(name)
         return self.current[name]
 
@@ -715,7 +720,11 @@ class Maker:
         else:
             adds = [self.add(self.pick(1, 5, 20, 60, 150)) for _ in range(self.pick(1, 1, 1, 2, 3))]
         # Settings mostly come first, but have to do the same when documents are there already.
-        self.steps = [settings, *adds] if self.chance(0.7) else [*adds, settings]
+        self.steps = [settings, *adds]
+        if self.chance(0.3):
+            self.steps = [*adds, settings]
+            settings["body"].get("typoTolerance", {}).pop("disableOnNumbers", None)
+        self.begun = True
         if self.chance(0.4):
             self.steps += [{"method": "PATCH", "path": "/indexes/b/settings", "body": self.settings("b")}]
             self.other = True
