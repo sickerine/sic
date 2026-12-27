@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Counts what two builds of sic have the processor do: for loads, and for each kind of search.
+
+    count.py BEFORE AFTER DATA
+
+DATA is a folder with two of bench.py's sets: papers of `openalex` and the made-up `changes`. Both builds load and answer the
+same in turns, with one processor and one client. The lower of two rounds counts, as work in the background only adds.
+With four processors both sets go at once. Instructions hardly depend on the machine or on what else it does: 1% is a real difference. Cycles contain
+waiting for memory and wrong guesses at branches, and are good to a few percent. Neither says anything about the disk,
+several threads or stores much larger than the caches. The last line names what got worse. It needs a Linux that lets
+the processor's counters be read: GitHub's ARM machines do, the others don't.
+"""
+import argparse, concurrent.futures, ctypes, glob, itertools, json, os, random, struct, tempfile, time
+from bench import SETS, disk, questions, start, stop
+
+SEARCHES = 50
+ROUNDS = 2
+MARK = 2
+YEARS = {"openalex": "publication_year", "changes": "year"}
+EVENTS = (1, 0)  # instructions, cycles
+
+
+def opened(event, children):
+    """A counter of what this thread does outside of the kernel, and with `children` also of all it starts from now on."""
+    attributes = struct.pack("IIQQQQQ", 0, 112, event, 0, 0, 0, children << 1 | 1 << 5 | 1 << 6) + bytes(64)
+    call = {"x86_64": 298, "aarch64": 241}[os.uname().machine]
+    libc = ctypes.CDLL(None, use_errno=True)
+    counter = libc.syscall(call, ctypes.create_string_buffer(attributes), 0, -1, -1, 0)
+    if counter < 0:
+        raise SystemExit(f"no counters here: {os.strerror(ctypes.get_errno())}")
+    return counter
+
+
+def more(plan, year, asked, chance):
+    """Kinds that bench.py doesn't have."""
+    typed, words = ([q["q"] for q in asked[kind]] for kind in ("typing", "words"))
+    since = [f"{year} >= {chance.randint(1990, 2024)}" for _ in typed]
+    last = [f"{plan['sort'].split(':')[0]} <= {chance.randint(0, 50)}" for _ in typed]
+    text = plan["settings"]["searchableAttributes"][0]
+    return {
+        "filter_sort": [{"q": "", "filter": f, "sort": [plan["sort"]]} for f in since],
+        "filter_sort_last": [{"q": "", "filter": f, "sort": [plan["sort"]]} for f in last],
+        "count": [{"q": "", "filter": f, "limit": 0} for f in since],
+        "distinct": [{"q": q, "distinct": year} for q in typed],
+        "marks": [{"q": q, "attributesToHighlight": ["*"], "attributesToCrop": [text]} for q in typed],
+        "page": [{"q": q, "offset": 200} for q in typed],
+        "boolean": [{"boolean": f"({' OR '.join(q.split()[:-1])}) NOT {q.split()[-1]}"} for q in words],
+        "ask": [{"q": q} for q in words],
+        "ask_filter": [{"q": q, "filter": f} for q, f in zip(words, since)],
+    }
+
+
+def run(server, plan, files, asked):
+    """Instructions and cycles of each part, and the bytes on disk and in memory."""
+    counters = [(opened(e, True), opened(e, False)) for e in EVENTS]
+    found = {}
+
+    def count():
+        return [struct.unpack("Q", os.read(whole, 8))[0] - struct.unpack("Q", os.read(own, 8))[0] for whole, own in counters]
+
+    def note(kind, before, after, times=1):
+        found[kind] = [(b - a) / times for a, b in zip(before, after)]
+
+    def settled(tenths=5):
+        """The count once joining is done, which goes on after the last task."""
+        last, quiet = count(), 0
+        while quiet < tenths:
+            time.sleep(0.1)
+            now = count()
+            quiet = quiet + 1 if now[0] - last[0] < 1_000_000 else 0
+            last = now
+        return last
+
+    ours = os.sched_getaffinity(0)
+    with tempfile.TemporaryDirectory() as folder:
+        os.sched_setaffinity(0, {max(ours)})
+        process, client, _ = start(server, folder)
+        os.sched_setaffinity(0, ours - {max(ours)} or ours)
+        client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
+        client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(plan["settings"]))["taskUid"])
+        before = settled()
+        for file in files:
+            with open(file, "rb") as body:
+                task = client.ask("POST", "/indexes/docs/documents" + ("/delete-batch" if file.endswith(".delete.json") else ""), body,
+                                  "application/json" if file.endswith(".json") else "application/x-ndjson")
+        client.wait(task["taskUid"])
+        note("load", before, settled())
+        client.send("POST", "/indexes/docs/search", '{"q": "a"}')
+        for kind, bodies in asked.items():
+            route = "/indexes/docs/ask" if kind.startswith("ask") else "/indexes/docs/search"
+            before = count()
+            for body in bodies:
+                client.send("POST", route, json.dumps(body))
+            note(kind, before, count(), len(bodies))
+        found["bytes on disk"] = [disk(folder)]
+        # One after the other, since what goes into one batch or is joined with the last one depends on time.
+        before = count()
+        with open(files[0], "rb") as lines:
+            for _ in range(10):
+                part = b"".join(itertools.islice(lines, 50))
+                client.wait(client.ask("POST", "/indexes/docs/documents", part, "application/x-ndjson")["taskUid"])
+                after = settled(2)
+        note("small loads", before, after, 10)
+        found["bytes in memory"] = [stop(process)[1]]
+    os.sched_setaffinity(0, ours)
+    for counter in itertools.chain(*counters):
+        os.close(counter)
+    return found
+
+
+def compared(servers, name, data, processors):
+    """Both builds with one set: a row's text for each part, what got worse, and how far apart rounds of the same build were."""
+    os.sched_setaffinity(0, processors)
+    plan = SETS[name]
+    # So that it can be filtered by what it's sorted by.
+    settings = plan["settings"]
+    plan = {**plan, "settings": {**settings, "filterableAttributes": list(dict.fromkeys(settings["filterableAttributes"] + settings["sortableAttributes"]))}}
+    files = sorted(glob.glob(os.path.join(data, plan["files"])), key=lambda f: int(os.path.basename(f).split(".")[0]))
+    asked = questions(plan, files, SEARCHES)
+    asked.update(more(plan, YEARS[name], asked, random.Random(1)))
+    sides = ([], [])
+    for i in range(ROUNDS):
+        for side in (0, 1) if i % 2 == 0 else (1, 0):
+            sides[side].append(run(servers[side], plan, files, asked))
+    rows, worse, spread = {}, [], (0, "")
+    for kind, values in sides[0][0].items():
+        was, now = ([min(r[kind][i] for r in side) for i in range(len(values))] for side in sides)
+        change, *cycles = ((b / a - 1) * 100 for a, b in zip(was, now))
+        # Memory depends on when joins happen to run.
+        mark = abs(change) > MARK and kind != "bytes in memory"
+        rows[kind] = f"{was[0] / 1000:11,.0f}{now[0] / 1000:11,.0f}{change:+7.1f}%{'!' if mark else ' '}" + (f"{cycles[0]:+6.1f}%" if cycles else " " * 7)
+        if mark and change > 0:
+            worse.append(f"{kind} {change:+.1f}%")
+        if not kind.startswith("bytes"):
+            spread = max(spread, *((max(r[kind][0] for r in side) / least * 100 - 100, kind) for side, least in zip(sides, (was[0], now[0]))))
+    return rows, worse, spread
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("before"), p.add_argument("after"), p.add_argument("data")
+    a = p.parse_args()
+    os.environ["MEILI_EXPERIMENTAL_ASK"] = "true"
+    servers, processors = [os.path.abspath(a.before), os.path.abspath(a.after)], sorted(os.sched_getaffinity(0))
+    places = [processors[:2], processors[2:4]] if len(processors) > 3 else [processors] * 2
+    with concurrent.futures.ProcessPoolExecutor(len(set(map(tuple, places)))) as both:
+        papers, made = both.map(compared, [servers] * 2, YEARS, [a.data] * 2, places)
+    print(f"{'thousands of instructions':26}{'papers':>11}{'now':>11}{'change':>8} {'cycles':>7}  {'made up':>11}{'now':>11}{'change':>8} {'cycles':>7}")
+    for kind, row in papers[0].items():
+        print(f"{kind:26}{row}  {made[0][kind]}")
+    print(f"! is more than {MARK}%. Rounds of the same build were at most {papers[2][0]:.1f}% ({papers[2][1]}) and {made[2][0]:.1f}% ({made[2][1]}) apart.")
+    worse = [f"{what} ({name})" for name, side in (("papers", papers), ("made up", made)) for what in side[1]]
+    print(f"More than {MARK}% worse: {', '.join(worse) or 'nothing'}")
+
+
+if __name__ == "__main__":
+    main()
