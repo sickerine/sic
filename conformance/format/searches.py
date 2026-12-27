@@ -12,7 +12,7 @@ import argparse, collections, json, random, sys
 from compare import Server, differences
 
 LETTERS = "aabcdeeilmnoorrsttu"
-OTHERS = ["こ", "の", "度", "クーポン", "で", "無料", "頂きました", "化妆", "包", "中国", "人民", "한국어", "의", "형태", "ภาษา", "ไทย", "jump。", "Ærø", "straße", "ﬁt"]
+OTHERS = ["こ", "の", "度", "クーポン", "で", "無料", "スパゲッティー", "カンー", "ラッーメン", "ガラス", "頂きました", "化妆", "包", "中国", "人民", "한국어", "의", "형태", "ภาษา", "ไทย", "jump。", "Ærø", "straße", "ﬁt"]
 BETWEEN = [" "] * 14 + [", ", ". ", "-", "'", "。", "\n"]
 
 
@@ -37,7 +37,7 @@ def main():
     words = ["".join(r.choice(LETTERS) for _ in range(r.randint(2, 10))) for _ in range(40)]
     # Words that are close to one another.
     words += [change(r, w) for w in words for _ in range(3)]
-    words += [r.choice(words) + r.choice(words) for _ in range(20)] + OTHERS
+    words += [r.choice(words) + r.choice(words) for _ in range(20)] + OTHERS * r.choice([1, 1, 8])
 
     def text():
         return "".join(r.choice(words) + r.choice(BETWEEN) for _ in range(r.choice([2, 6, 20])))

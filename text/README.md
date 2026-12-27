@@ -32,7 +32,7 @@ place = words.place()                                    // for the field's next
 
 - `facet_key(value, mut out)` appends the form in which facet values are compared (`normalize_facet` in milli).
 - `facet_search_key(value, languages, mut out)` appends the one that facet search looks in (`normalize_facet_string`). Cutting it to its longest length is up to the caller.
-- `plain_form(word, mut out)` appends a word of the settings (stop words, synonyms) as Meilisearch keeps it.
+- `plain_form(word, mut out)` appends a stop word as Meilisearch keeps it. Synonyms aren't kept like that: split them as they are, like a query.
 
 ## Languages without spaces
 
