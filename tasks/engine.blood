@@ -21,6 +21,8 @@ pub linear struct Engine {
     notices: Shared<std.sync.Channel<Notice>>
     /// Numbers the files of documents.
     priv files: Shared<std.sync.Atomic<u64>>
+    /// Files with lower numbers are from before the start.
+    priv old_files: u64 = 0
 }
 
 struct Busy {
@@ -63,7 +65,7 @@ priv fn assembled(options: Options, move ledger: Ledger) -> Engine needs { std.s
 }
 
 pub fn Engine.share(e: Engine) -> Engine {
-    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), asked: e.asked.share(), notices: e.notices.share(), files: e.files.share() }
+    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), asked: e.asked.share(), notices: e.notices.share(), files: e.files.share(), old_files: e.old_files }
 }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
@@ -77,8 +79,8 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
 }
 
 /// Lets `work` return. The batch it's at is done again after the next start.
-pub fn Engine.stop(e: Engine) needs { std.sys.Fs } {
-    e.excuse()
+pub fn Engine.stop(e: Engine) {
+    Shared.with_mutex(e.busy) { mut b => b.over = true }
     e.call_off()
     Shared.with_mutex(e.ledger.queue) { mut q => q.tell([]) }
 }
@@ -101,7 +103,8 @@ fn Engine.go_on(e: Engine) fails { Error } {
 fn aborted() -> Error { Error.new("aborted", "Aborted task") }
 
 /// Removes what no task and no index needs. A crash can leave such files.
-priv fn Engine.sweep(e: Engine) needs { std.sys.Fs } {
+priv fn Engine.sweep(mut e: Engine) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree("${e.options.dir}/scratch")
     let used: Map<str, bool> = Map.new()
     Shared.with_mutex(e.ledger.queue) { mut q =>
         for u in q.open {
@@ -110,10 +113,9 @@ priv fn Engine.sweep(e: Engine) needs { std.sys.Fs } {
         }
     }
     let files: str = "${e.options.dir}/files"
-    let next: u64 = 0
-    for x in std.sys.Fs.list(files) ?? [] {
-        if used.contains(x.name) { next = std.num.max(next, (std.num.parse_u64(x.name) ?? 0) + 1) } else { let _ = try std.sys.Fs.remove("$files/${x.name}") }
-    }
+    for x in std.sys.Fs.list(files) ?? [] { if !used.contains(x.name) { let _ = try std.sys.Fs.remove("$files/${x.name}") } }
+    for name in used.keys() { e.old_files = std.num.max(e.old_files, (std.num.parse_u64(name) ?? 0) + 1) }
+    let next: u64 = e.old_files
     e.files.with { a => a.store(next, .Relaxed) }
     let dirs: Map<str, bool> = Map.new()
     Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { dirs.insert("${x.dir}", true) } }
@@ -133,6 +135,21 @@ pub fn Engine.models(e: Engine) -> str { e.options.models() }
 fn Options.models(o: Options) -> str { "${o.dir}/models" }
 
 fn Engine.file_path(e: Engine, name: str) -> str { "${e.options.dir}/files/$name" }
+
+/// The path of a task's documents. A file whose documents are in the log as well was never synced, so after a start
+/// it's written again.
+fn Engine.documents(e: Engine, uid: u32, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path: str = e.file_path(name)
+    if (std.num.parse_u64(name) ?? 0) < e.old_files {
+        let body: std.bytes.Bytes = Shared.with_mutex(e.ledger.queue) { mut q => match q.find(uid) { .Some(i) => q.body(q.rows[i])?, .None => std.bytes.Bytes.new() } }
+        if body.len() > 0 { write_quickly(path, body)? }
+    }
+    path
+}
+
+/// Up to how many bytes of documents go into the log with their task. They're written twice then, but one sync
+/// makes all safe that arrives at the same time, where a file takes two of its own.
+priv const IN_LOG: u64 = 128 << 10
 
 /// A path for the documents of a request, one JSON object a line.
 pub fn Engine.new_file(e: Engine) -> str {
@@ -162,11 +179,16 @@ pub fn Engine.enqueue(e: Engine, w: Work, metadata: Option<str>) -> str needs { 
         _ => w.clone(),
     }
     // The documents have to be there after a crash if the task is, and so does the name of their file.
+    let body: Vec<u8> = []
     if work is .Add { file, .. } {
-        sync_file(e.file_path(file))?
-        sync_dir(e.file_path(file))?
+        let path: str = e.file_path(file)
+        let size: u64 = (std.sys.Fs.stat(path) catch { x => fail from_io(x) }).len
+        if size > 0 && size <= IN_LOG { body = std.sys.Fs.read(path) catch { x => fail from_io(x) } } else {
+            sync_file(path)?
+            sync_dir(path)?
+        }
     }
-    let (uid, at, job) = e.ledger.add(metadata) { _, _ => Job.Do { work: work.clone() } }?
+    let (uid, at, job) = e.ledger.add(metadata, body) { _, _ => Job.Do { work: work.clone() } }?
     summary(uid, at, job, metadata)
 }
 
@@ -192,7 +214,7 @@ fn quoted(names: [str]) -> str {
 
 /// Cancels the tasks of a query. `text` is the query as it was sent.
 pub fn Engine.cancel(e: Engine, query: Query, text: str, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let (uid, at, job) = e.ledger.add(.None) { q, _ => Job.Cancel { query: text.clone(), tasks: q.matches(query, a) } }?
+    let (uid, at, job) = e.ledger.add(.None, []) { q, _ => Job.Cancel { query: text.clone(), tasks: q.matches(query, a) } }?
     // If it's about the tasks at hand, there's no use in finishing them.
     if job is .Cancel { tasks, .. } {
         let at_hand: bool = Shared.with_mutex(e.ledger.queue) { mut q => q.is_doing(tasks) }
@@ -203,7 +225,7 @@ pub fn Engine.cancel(e: Engine, query: Query, text: str, a: Access) -> str needs
 
 /// Removes the tasks of a query, as far as they are over.
 pub fn Engine.forget(e: Engine, query: Query, text: str, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let (uid, at, job) = e.ledger.add(.None) { q, _ => Job.Forget { query: text.clone(), tasks: q.matches(query, a) } }?
+    let (uid, at, job) = e.ledger.add(.None, []) { q, _ => Job.Forget { query: text.clone(), tasks: q.matches(query, a) } }?
     summary(uid, at, job, .None)
 }
 
@@ -293,27 +315,7 @@ pub fn Engine.task_file(e: Engine, uid: u32, a: Access) -> str needs { std.sys.F
         let r: Row = q.the_task(uid, a)?
         if r.is_over() { .None } else { q.load(r)?.0.file() }
     }
-    match name { .Some(n) => e.file_path(n), .None => fail missing }
-}
-
-/// How many tasks there are per status, kind and index.
-pub fn Engine.metrics(e: Engine) -> Metrics {
-    Shared.with_mutex(e.ledger.queue) { mut q =>
-        let kinds: Vec<u64> = Vec.filled<u64>(KINDS.len(), 0)
-        let statuses: Vec<u64> = Vec.filled<u64>(STATUSES.len(), 0)
-        let indexes: Vec<u64> = Vec.filled<u64>(q.names.len(), 0)
-        for r in q.rows {
-            kinds[r.kind.number()] += 1
-            statuses[r.status.number()] += 1
-            for i in [r.index, r.other] { if i != NONE { indexes[i.to_u64()] += 1 } }
-        }
-        let m = Metrics { statuses: [], kinds: [], indexes: [] }
-        for i in 0..STATUSES.len() { m.statuses.push((STATUSES[i].clone(), statuses[i])) }
-        for i in 0..KINDS.len() { m.kinds.push((KINDS[i].clone(), kinds[i])) }
-        for i in 0..indexes.len() { if indexes[i] > 0 { m.indexes.push((q.names[i].clone(), indexes[i])) } }
-        m.indexes.sort_by { a, b => a.0.cmp(b.0) }
-        m
-    }
+    match name { .Some(n) => e.documents(uid, n)?, .None => fail missing }
 }
 
 /// The tasks whose status changed after a point, waiting up to `wait` milliseconds for the first.

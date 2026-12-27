@@ -98,6 +98,8 @@ class Maker:
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
         self.current, self.other = {}, False
         self.dimensions = {}
+        # An embedder keeps its number of dimensions: Meilisearch keeps vectors that don't fit a new one, and goes by the first it finds.
+        self.lengths = {name: self.random.randint(3, 8) for name in ("default", "other")}
         self.steps = []
 
     def chance(self, share):
@@ -330,7 +332,7 @@ class Maker:
         if name == "pagination":
             return {"maxTotalHits": size(0, 30)}
         if name == "embedders":
-            self.dimensions = {name: size(3, 8) for name in self.pick(["default"], ["default", "other"])}
+            self.dimensions = {name: self.lengths[name] for name in self.pick(["default"], ["default", "other"])}
             return {name: {"source": "userProvided", "dimensions": count,
                            **self.parts({"distribution": {"mean": 0.5, "sigma": self.pick(0.1, 0.3)}}, 0.2)}
                     for name, count in self.dimensions.items()}
@@ -423,6 +425,8 @@ class Maker:
         if kind < 0.9:
             word = self.value(path)
             return f"{name} {self.pick('CONTAINS', 'NOT CONTAINS', 'STARTS WITH', 'NOT STARTS WITH')} {word}"
+        if path in self.unfindable:
+            return f"{name} {self.pick('EXISTS', 'NOT EXISTS', 'IS NULL', 'IS NOT NULL')}"
         return f"{name} {self.pick('EXISTS', 'NOT EXISTS', 'IS NULL', 'IS NOT NULL', 'IS EMPTY', 'IS NOT EMPTY')}"
 
     def expression(self, depth=2):

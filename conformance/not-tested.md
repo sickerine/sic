@@ -44,15 +44,22 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 
 `compare.py` asks for everything a search or an index can do, except:
 
-- keys and tenant tokens, dumps, snapshots, webhooks, logs, metrics, batches, cancelling and deleting tasks: only the integration tests;
+- keys and tenant tokens, dumps, snapshots, webhooks, logs, batches, cancelling and deleting tasks: only the integration tests, and `server/metrics.py` and `server/logs.py` for the metrics and the stream of logs;
 - embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, personalization, chat: the integration tests have the ones with a server;
+<<<<<<< HEAD
 - search rules, foreign keys, editing documents by function, and other experimental features than `containsFilter` and, with `--network`, `network`;
 - `documents/fetch` with `useNetwork`, sorted by distance: putting together what the servers send, Meilisearch takes the farther document first, also when the nearest are asked for, and goes by the type of `_geo` when some coordinates are strings. sic does the same for numbers, and goes by the distance for strings too;
+=======
+- search rules, foreign keys and editing documents by function, which `server/rules.py`, `server/foreign.py` and `tasks/scripts.py` compare; other experimental features than `containsFilter` and, with `--network`, `network`;
+- `documents/fetch` with `useNetwork`, sorted by distance: Meilisearch puts together what the servers send by the values of `_geo` and not by distance. The nearest documents of one server can come after the farthest of another;
+>>>>>>> origin/main
 - networks of more than two servers, and servers that answer slowly or stop while they do;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;
 - `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
 - `rankingScoreThreshold` with such documents: `totalHits` then depends on `hitsPerPage` in Meilisearch, 11 for one per page and 26 for sixty. With one vector each it doesn't;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
+- `IS EMPTY` for such fields: Meilisearch finds no document with `[]` or `{}` there;
+- another number of `dimensions` for an embedder with documents: Meilisearch keeps the old vectors, and refuses searches of the new length until the first new vector comes. sic drops those that don't fit;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
 - searches right after a change of settings that changes the words, when 100 words or more begin the same way: Meilisearch keeps the documents and positions it noted for that beginning. With no searchable field left it still counts 1,000 hits, and shows none. `--large` switches `prefixSearch` off and on again after such a change, which puts it right;
 - documents with both `"deep": {"key": …}` and `"deep.key"`: Meilisearch counts the words of `deep.key` in the order of the document, until settings or a part of the document change. Then both start at the first position. sic goes by which form its index saw first;
@@ -82,6 +89,14 @@ The tests named here count as failures in the scores.
 - What `documents/fetch` and `/facet-search` lose in Meilisearch (see part 3), sic returns.
 - In a federated search with `distinct`, when an index has no facets in `facetsByIndex`, Meilisearch leaves values out of the others' `facetDistribution`, even those of documents it shows. sic counts them.
 - `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` differ for the same reason: Meilisearch splits `hause` in two, and doesn't find `house`.
+- `tasks::webhook::` (three tests) read the body of a webhook only if it comes as `transfer-encoding: chunked`. sic sends it with a `content-length`, which every other receiver takes. Address, headers, compression and lines are the same.
+- `vector::openai::tokenize_long_text`: when OpenAI refuses a text, Meilisearch counts its tokens and sends the first 8,191 as numbers. sic doesn't have OpenAI's vocabulary. It sends the first 32,764 bytes, then the first 16,382, then 8,191, until one is taken. English has about 4 bytes to a token, so the cut is close there, and in other languages more of the text goes.
+- A tenant token that isn't made of a JSON object is refused with the same status and code, but another text after `Could not decode tenant token`.
+- A batch with documents of several tasks, of which one has a bad `_geo`: in sic only that task fails, as it would by itself. In Meilisearch all of them can.
+- Several tasks that each set embedders and end up in one batch: Meilisearch only does what the last of them says, and an embedder that an earlier one added is gone though its task succeeded. In sic each of them counts, as when they come one by one.
+- A document that two tasks of a batch write: Meilisearch only looks at the vectors of the last version. sic also checks, and embeds, the one before, so wrong vectors there fail the batch.
+- When the `dimensions` of an embedder change, the vectors that documents brought themselves don't fit any more. sic drops them, and `embeddings` is empty until the document comes with new ones. Meilisearch goes on showing and counting them, refuses searches of the new length until a document with such a vector comes, and then also finds the documents with old ones.
+- A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
 
 Copied on purpose, though it looks like a fault: words that start like the last word of a search aren't marked if 100 or more words of the index share that beginning, which has up to four bytes, unless the beginning is a word itself. Typing `st` in a large index then marks nothing.
 
