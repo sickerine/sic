@@ -66,3 +66,21 @@ wait for it. To move a model to a computer without internet, copy its file.
   never used: after a crash it's deleted and fetched again. So is a file from
   another version of this program that keeps models differently.
 - Fetching takes about 80 MB of memory for any model, since it comes in pieces.
+
+The source `builtIn` is ours and not in Meilisearch. No index uses it unless
+its settings name it, and until then nothing of it is fetched, kept or shown.
+`model` chooses one of two, each at one revision:
+
+| `model` | runs | licence |
+|---|---|---|
+| `english`, if none is given | [mdbr-leaf-ir](https://huggingface.co/MongoDB/mdbr-leaf-ir) | Apache 2.0 |
+| `multilingual` | [bekko-embedding-v1-a8m](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m) | MIT |
+
+[embed/quality.md](../embed/quality.md) says how they were chosen. Vectors
+have 384 numbers and length 1. mdbr-leaf-ir is used in full here: with its last
+layer and with its prefix in front of questions. The 768 numbers of that layer
+only have 384 directions, so 384 numbers keep the angles between them.
+Besides `model` only `documentTemplate` and `documentTemplateMaxBytes` can be
+set. The index keeps these vectors in [172 bytes](../vector/README.md) and
+runs the model again for `retrieveVectors`. Another `model` makes all of them
+again.
