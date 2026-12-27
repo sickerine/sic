@@ -34,8 +34,6 @@ w.size()                      // bytes of memory so far
 w.finish(docs, mut out)       // docs: how many the segment has, with or without the field
 ```
 
-Merging: `merge_columns(parts, docs, mut out)`, where a `Part` is an open column and, for each of its documents, the number in the new segment, or `std.u32.MAX` if it's gone. It holds one column at a time in memory, about 12 bytes per entry and 24 per distinct value.
-
 Reading: `Column.open(bytes)`, once per segment and query. It copies nothing.
 
 ### Documents' numbers

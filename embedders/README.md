@@ -7,7 +7,9 @@ Use `Dep { name: "sic.embedders" }` and the HTTP capabilities listed in [package
 Call `settings(name, previous, patch, features.composite, features.multimodal)?`
 with the JSON of one embedder. Pass null for a new embedder. The result holds
 the full private `config`, a `quantize` flag for the one-way transition to
-binary, and a `change` decision. Keep the secret in storage. The tasks package
+binary, and a `change` decision. `check(name, patch)?` refuses what's wrong with a
+patch alone, before there's a task, and `listed(config)` puts the fields in the
+order Meilisearch shows them. Keep the secret in storage. The tasks package
 owns redaction on output. The caller handles deletion of an embedder and the
 map of embedder names. Errors carry `code` and `why`, before any index prefix.
 
@@ -16,9 +18,9 @@ map of embedder names. Errors carry `code` and `why`, before any index prefix.
   the named indexing fragments. Changes to secrets, search fragments and
   score distributions alone leave indexing alone.
 - For text, pass the indexing child's documentTemplate and documentTemplateMaxBytes
-  to `Prompt.parse` once per batch, then call `prompt.document(doc) { key =>
-  searchable(key) }?`. For multimodal data use `render_fragments(config,
-  context, search)?` with a doc object in the context for indexing, or q
+  to `Prompt.parse` once per batch, then call `prompt.document(doc, now) { key
+  => searchable(key) }?`. For multimodal data use `render_fragments(config,
+  context, now, search)?` with a doc object in the context for indexing, or q
   and media for search. Each result pairs a settings name with a JSON input.
 - `Endpoint.new(config, search, models)?` selects the correct child. `models`
   is the folder where models that run here are kept. Call
@@ -30,6 +32,11 @@ map of embedder names. Errors carry `code` and `why`, before any index prefix.
   fragment. The deadline is an optional absolute monotonic time in nanoseconds.
   Batches contain up to ten inputs for repeated templates, one otherwise.
   Up to forty requests share a rate limit decision per indexing call.
+  `endpoint.embed_with(inputs, deadline, tally)?` also counts requests and
+  failures in a `Tally`, which a batch shows as its `embedderRequests`, and
+  gives up once too many are turned away.
+  A text that OpenAI finds too long is sent again cut to 32,764 bytes, then
+  to half and a quarter of that.
   Store the returned rows with regenerate true.
 - `distribution(config)` returns an explicit distribution or the appropriate
   model default. Pass it to `search.results` only after combining live rows.

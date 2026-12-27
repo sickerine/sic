@@ -1,6 +1,6 @@
 # Which model, and how small its vectors can be
 
-Measured to choose how to search all of OpenAlex by meaning. The choice: [mdbr-leaf-ir](https://huggingface.co/MongoDB/mdbr-leaf-ir) for documents in English, 384 numbers, kept in 64 bytes for finding and 96 more for a second look at the best 200, together with words.
+Measured to choose how to search all of OpenAlex by meaning. The choice: [mdbr-leaf-ir](https://huggingface.co/MongoDB/mdbr-leaf-ir) for documents in English, 384 numbers, kept in 64 bytes for finding and 96 more for a second look at the best 200, together with words. Other languages need another model.
 
 ## How it was measured
 
@@ -24,6 +24,28 @@ Records of the crowd that answer a question weren't judged and count as wrong. S
 | both, words 0.3, against leaf-ir | +2.4 ±0.7 | +1.2 ±0.6 |
 
 Words lose more than meaning as the crowd grows, so they should count less than half.
+
+## Mixed in one search
+
+The table above adds up two long lists. A search with `hybrid` does what Meilisearch does instead: it takes the best 20 of each, multiplies the scores by words with 1 − `semanticRatio` and those by meaning with `semanticRatio`, and sorts. Its words are ranked by Meilisearch's rules, not by BM25. Every question was asked of the server, one million, 20 results; the rows with BM25 were computed:
+
+| | scifact | nfcorpus | scidocs | litsearch | trec-covid | mean | against added up |
+|---|---|---|---|---|---|---|---|
+| BM25 and leaf-ir added up, words 0.3 | 60.6 | 16.2 | 14.3 | 52.1 | 82.9 | 45.2 | |
+| words alone, Meilisearch's rules | 25.2 | 12.1 | 3.0 | 0.9 | 15.5 | 11.3 | −33.9 ±1.8 |
+| words alone, BM25 | 56.2 | 13.3 | 10.9 | 41.3 | 61.1 | 36.5 | −8.7 ±1.4 |
+| ratio 0.3 | 35.2 | 13.2 | 6.6 | 1.6 | 15.5 | 14.4 | −30.8 ±1.8 |
+| ratio 0.5, the default | 52.9 | 17.6 | 12.7 | 37.5 | 50.2 | 34.2 | −11.0 ±1.8 |
+| ratio 0.7 | 56.0 | 15.4 | 13.5 | 48.9 | 80.5 | 42.9 | −2.4 ±0.7 |
+| ratio 0.5, `distribution` 0.70 and 0.02 | 56.1 | 18.0 | 13.5 | 47.9 | 76.7 | 42.4 | −2.8 ±1.0 |
+| ratio 0.7, `distribution` 0.78 and 0.15 | 56.1 | 17.7 | 13.5 | 48.6 | 80.3 | 43.2 | −2.0 ±0.7 |
+
+- The two kinds of score can't be compared. leaf-ir's best 20 lie between 0.7 and 0.8 whatever the question, and scores by words go from 0 to 1. From ratio 0.6 on, all 20 results come from the vectors and words no longer count.
+- A `distribution` hardly helps. The two in the table are the best of 117 tried, chosen on these same questions.
+- Meilisearch leaves the vectors out when all 20 scores by words are good enough. That's so for 28% of the questions at ratio 0.3 and 8% at 0.5.
+- Adding up long lists wouldn't help either with these words: with Meilisearch's ranking instead of BM25 it reaches 42.7, no more than the vectors alone.
+- For whole sentences `matchingStrategy: frequency` finds more than the default `last`: by words alone 36.2 instead of 25.2 on scifact, 5.2 instead of 3.0 on scidocs, 15.1 instead of 11.3 on average.
+- The row for ratio 0.3 was worked out from the server's lists. Asked with other work on the computer, the server gave 24.9 on trec-covid: searches stopped by `searchCutoffMs` have lower scores by words, so vectors come in. With the cutoff at 50 ms it's 57.7. For all other rows the server and the lists agree within 0.1.
 
 ## Smaller vectors
 
@@ -62,7 +84,27 @@ About half of OpenAlex has no abstract. With all abstracts taken from the judged
 
 ## Other languages
 
-About a third of the records isn't marked as English. Here the question is a title and the answer its own abstract, among 100,416 records, about 400 questions for each of 15 languages. A number is how often the answer is among the first ten.
+leaf-ir is a model for English. In most other languages it finds little, and mixed in it pushes out what words found. Of the 18 below it helps words only in English, French, German, Spanish, Finnish and Yoruba, and bekko does better in all of those but English.
+
+NeuCLIRTech has 110 questions about 395,927 abstracts of Chinese papers, judged at NIST and asked in Chinese or in English. MIRACL has passages of Wikipedia judged by native speakers; here 200 questions for each language (119 for Yoruba), among at most 50,000 passages. The mean is over its 17 languages other than English. Words are BM25, with pairs of characters for Chinese, Japanese and Thai. "+" means with words at 0.3.
+
+| | Chinese papers | the same, asked in English | Wikipedia, 17 languages |
+|---|---|---|---|
+| words | 31.6 | 1.3 | 39.4 |
+| leaf-ir | 1.5 | 5.8 | 17.2 |
+| leaf-ir + | 2.3 | 6.0 | 22.3 |
+| multilingual-e5-small | 22.7 | 4.7 | 67.5 |
+| multilingual-e5-small + | 29.4 | 3.3 | 69.1 |
+| bekko-a8m | 30.2 | 20.4 | 62.1 |
+| bekko-a8m + | 34.4 | 20.3 | 64.0 |
+| bekko-a25m | 32.7 | 21.5 | 67.7 |
+| bekko-a25m + | 36.0 | 21.4 | 68.5 |
+
+bekko-a8m with words is better than words by 2.8 ±2.5 on Chinese papers and by 24.6 ±1.1 on Wikipedia, there in every language. bekko-a25m is about three times as large; with words it adds 1.6 ±1.9 and 4.6 ±0.7. multilingual-e5-small was trained on other questions of MIRACL, and bekko on articles of Wikipedia in some of these languages, which helps them there. On the papers multilingual-e5-small is far behind.
+
+So documents in other languages need a second model, and most questions in other languages shouldn't go to leaf-ir. Using bekko for everything would cost English: 37.1 instead of 42.9 (bekko-a25m, one million). How to choose the model for a question, and how to join the lists of two models, hasn't been measured. Chinese is the only language other than English with judged papers here.
+
+An easier test covers more languages with papers: the question is a title and the answer its own abstract, among 100,416 records of OpenAlex, about 400 questions for each of 15 languages. A number is how often the answer is among the first ten.
 
 | | English | mean of 14 others | with words |
 |---|---|---|---|
@@ -72,4 +114,4 @@ About a third of the records isn't marked as English. Here the question is a tit
 | bekko-a8m | 88.8 | 80.9 | 79.5 |
 | bekko-a25m | 90.2 | 84.1 | 82.0 |
 
-leaf-ir finds next to nothing in Ukrainian (7.0) and Arabic (11.5), and little in Russian (25.5), Korean (26.1) and Japanese (30.2). A title and its abstract share words more than a question and its answer do, so this test is an easy one, and it doesn't replace questions judged by people in those languages.
+leaf-ir finds next to nothing in Ukrainian (7.0) and Arabic (11.5), and little in Russian (25.5), Korean (26.1) and Japanese (30.2). A title and its abstract share words more than a question and its answer do, so words do better here than with real questions.
