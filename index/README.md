@@ -294,29 +294,36 @@ segment alone. A bulk load that fits can settle in one pass even with dozens of 
 
 Bytes per live document in SEG7, using the settings and files in [bench.py](../bench/bench.py).
 SEG8 changes the values of existing header bytes and adds no bytes per document.
-Movies has 31,944 rows, OpenAlex the first 100,000 rows and Hacker News one million.
-The column headings give the number of segments, first after loading and then after
-calling `merge` with a 1 GiB budget until it returned false. Movies already fit in one.
+The first five columns cover 31,944 movies, the first 100,000 OpenAlex records and
+one million Hacker News records. The last number in each heading is the segment count.
+OpenAlex and Hacker News each show sizes after loading and after calling `merge`
+with a 1 GiB budget until it returned false. Movies already fit in one segment.
 
-| Part | Movies 1 | OpenAlex 8 | OpenAlex 1 | Hacker News 10 | Hacker News 1 |
-|---|---:|---:|---:|---:|---:|
-| Manifest | 0.022 | 0.081 | 0.073 | 0.002 | 0.001 |
-| Document models | 12.507 | 23.884 | 23.884 | 0.918 | 0.918 |
-| Keys and numbers | 2.921 | 4.953 | 5.083 | 3.803 | 3.903 |
-| Stored documents | 166.183 | 483.202 | 483.202 | 149.804 | 149.804 |
-| Record lengths | 1.610 | 1.937 | 1.937 | 1.709 | 1.708 |
-| Columns | 4.300 | 10.864 | 10.547 | 7.346 | 7.902 |
-| Prefixes and literal starts | 9.280 | 11.165 | 11.168 | 2.304 | 2.309 |
-| First-field spans | 1.125 | 1.125 | 1.125 | 0 | 0 |
-| Word counts and other fields | 3.092 | 5.052 | 5.052 | 0.437 | 0.437 |
-| Count offsets | 0.876 | 1.001 | 1.000 | 0.798 | 0.798 |
-| Posting lists and skips | 58.992 | 69.826 | 72.734 | 2.502 | 2.562 |
-| Positions | 60.423 | 85.378 | 85.496 | 0.935 | 0.886 |
-| Spellings and list lengths | 9.707 | 46.496 | 24.371 | 0.996 | 0.365 |
-| Block heads | 1.423 | 6.609 | 3.581 | 0.144 | 0.051 |
-| Directory | 0.012 | 0.054 | 0.027 | 0.002 | 0.000 |
-| Segment footer | 0.001 | 0.003 | 0.000 | 0.000 | 0.000 |
-| **Total** | **332.474** | **751.631** | **729.280** | **171.700** | **171.645** |
+The last column covers 100 consecutive OpenAlex uploads with the same settings and
+budget. Each upload waited for the previous one's merges to finish. The 10,300,310
+records took 93,479,410,815 bytes as JSON lines. The five segments, one shared model
+and manifest took 6,799,509,360 bytes. This 660-byte average is for the older
+SEG7 store. We have yet to measure a fresh load of all 10,300,310 records in SEG8.
+
+| Part | Movies 1 | OpenAlex 8 | OpenAlex 1 | Hacker News 10 | Hacker News 1 | OpenAlex 10M, 5 |
+|---|---:|---:|---:|---:|---:|---:|
+| Manifest | 0.022 | 0.081 | 0.073 | 0.002 | 0.001 | 0.001 |
+| Document models | 12.507 | 23.884 | 23.884 | 0.918 | 0.918 | 1.343 |
+| Keys and numbers | 2.921 | 4.953 | 5.083 | 3.803 | 3.903 | 5.213 |
+| Stored documents | 166.183 | 483.202 | 483.202 | 149.804 | 149.804 | 432.530 |
+| Record lengths | 1.610 | 1.937 | 1.937 | 1.709 | 1.708 | 1.840 |
+| Columns | 4.300 | 10.864 | 10.547 | 7.346 | 7.902 | 8.897 |
+| Prefixes and literal starts | 9.280 | 11.165 | 11.168 | 2.304 | 2.309 | 11.095 |
+| First-field spans | 1.125 | 1.125 | 1.125 | 0 | 0 | 1.125 |
+| Word counts and other fields | 3.092 | 5.052 | 5.052 | 0.437 | 0.437 | 4.701 |
+| Count offsets | 0.876 | 1.001 | 1.000 | 0.798 | 0.798 | 0.984 |
+| Posting lists and skips | 58.992 | 69.826 | 72.734 | 2.502 | 2.562 | 84.935 |
+| Positions | 60.423 | 85.378 | 85.496 | 0.935 | 0.886 | 96.172 |
+| Spellings and list lengths | 9.707 | 46.496 | 24.371 | 0.996 | 0.365 | 9.790 |
+| Block heads | 1.423 | 6.609 | 3.581 | 0.144 | 0.051 | 1.489 |
+| Directory | 0.012 | 0.054 | 0.027 | 0.002 | 0.000 | 0.011 |
+| Segment footer | 0.001 | 0.003 | 0.000 | 0.000 | 0.000 | 0.000 |
+| **Total** | **332.474** | **751.631** | **729.280** | **171.700** | **171.645** | **660.127** |
 
 Totals use file lengths before rounding. Count each file in the manifest once, plus the
 manifest itself. [cold.py](../bench/cold.py) gives the section boundaries in `parts`.
