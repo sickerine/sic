@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "eng
 import machine
 from bench import SETS, questions
 
-FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8", b"SIC.S9.3", b"SIC.N9.3"}
+FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8", b"SIC.S9.1", b"SIC.N9.1", b"SIC.S9.2", b"SIC.N9.2", b"SIC.S9.3", b"SIC.N9.3"}
 SHIM = """
 #define _GNU_SOURCE
 #include <sys/mman.h>
@@ -49,8 +49,11 @@ def parts(path):
         documents, columns, words, vectors, _ = u64s(size - 40, 5)
         table = u64s(columns - 8, 1)[0]
         inside = [words + x for x in u64s(vectors - 56, 6)]
-        rows = u64s(inside[0], 1)[0]
+        header = u64s(inside[0], 1)[0]
+        rows = header & ((1 << 63) - 1)
         prefix = u64s(inside[0] + 8, 1)[0] if rows else 0
+        if header >> 63:
+            prefix >>= 30
         spans = 0
         start, zero, ends, rest = u64s(inside[0] + 8, 4) if inside[1] - inside[0] >= 48 else (0, 1, 0, 0)
         columns_of_counts = zero == 0
@@ -62,7 +65,7 @@ def parts(path):
                 spans = rows + (rows + 7) // 8
         if spans > prefix or words + prefix > inside[0]:
             raise SystemExit(f"{path}: invalid start of word counts")
-        sums = u64s(size - 56, 1)[0] if magic in (b"SIC.S9.3", b"SIC.N9.3") else size - 40
+        sums = u64s(size - 56, 1)[0] if magic in (b"SIC.S9.2", b"SIC.N9.2", b"SIC.S9.3", b"SIC.N9.3") else size - 40
     names = ["count table", "lists", "positions", "spellings", "heads", "directory"]
     return [(0, "keys"), (documents, "records"), (documents + table, "record table"), (columns, "columns"),
             (words, "prefixes"), (words + prefix - spans, "field spans"),

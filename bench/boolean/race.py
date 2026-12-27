@@ -4,7 +4,7 @@
     race.py questions RAW                make WORK/boolean.json from what questions.py wrote
     race.py check                        compare the counts of both sides
     race.py warm|cold|once|many SIDE...  times of `elastic`, `sic` or both in turns. `once` asks each question a single time on a
-                                         fresh server whose files aren't in memory
+                                         fresh server whose files aren't in memory, three times over
     race.py tables SIC NAME              write the numbers to ../boolean.json and print them as tables. SIC is its commit, and
                                          the Elasticsearch measured under NAME is the one that counts
 
@@ -328,14 +328,22 @@ def main():
     for kind in kinds:
         others = [q for k in asked if k.split(",")[0] != kind.split(",")[0] and k != "hard phrases" for q in asked[k]]
         others = random.Random(7).sample(others, 300)
-        for side in sides:
-            try:
-                times, refused, more = {"warm": warm, "cold": cold, "once": once, "many": many}[step](side, asked[kind], others)
-                out = {**race.summary(times), "worst": max(times), "times": times, **more} if times else {}
-                keep(side.kind + (f", {NAME}" if NAME and side.kind == "elastic" else ""), step, {kind: {**out, "refused": refused, "used": side.stop()}})
-            finally:
-                side.stop()
-            if times:
+        rounds = {side.kind: [] for side in sides}
+        # Asked once is a single time that much can disturb, so all of it is done three times.
+        for turn in range(3 if step == "once" else 1):
+            for side in sides:
+                try:
+                    times, refused, more = {"warm": warm, "cold": cold, "once": once, "many": many}[step](side, asked[kind], others)
+                    used = side.stop()
+                finally:
+                    side.stop()
+                if not times:
+                    continue
+                rounds[side.kind].append(times)
+                if turn:
+                    times = [statistics.median(t) for t in zip(*rounds[side.kind])]
+                out = {**race.summary(times), "worst": max(times), "times": times, **more}
+                keep(side.kind + (f", {NAME}" if NAME and side.kind == "elastic" else ""), step, {kind: {**out, "refused": refused, "used": used, "rounds": turn + 1}})
                 print(f"{kind:20} {side.kind:8} {out['p50']:9.2f} {out['p95']:9.2f} {out['worst']:9.2f} ms", *(f"{k} {v:.0f}" for k, v in more.items()), f"refused {refused}" * (refused > 0), flush=True)
 
 
