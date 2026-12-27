@@ -43,7 +43,7 @@ def main():
     # the last piece included, as Meilisearch has it.
     tokenizer, model = Tokenizer.from_file(folder + '/tokenizer.json'), AutoModel.from_pretrained(folder, dtype=torch.float32).eval()
     tokenizer.no_padding()
-    longest = model.config.max_position_embeddings - (0 if model.config.model_type == 'bert' else 2)
+    longest = model.config.max_position_embeddings - (2 if model.config.model_type == 'xlm-roberta' else 0)
     path = folder + '/1_Pooling/config.json'
     first = os.path.exists(path) and json.load(open(path))['pooling_mode_cls_token']
     theirs = []
