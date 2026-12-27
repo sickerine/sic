@@ -4,11 +4,11 @@ Three ways to find out how close a program is to Meilisearch 1.60.1. All take th
 
 | Command | What it does | Meilisearch itself |
 |---|---|---|
-| `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1153 of 1153, 2 minutes |
+| `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1179 of 1179, 2 minutes |
 | `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no differences |
 
-They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `js.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`.
+They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `js.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
 
 | Variable | For |
 |---|---|
@@ -37,9 +37,10 @@ How it works: [official/prepare.py](official/prepare.py) takes a checkout of Mei
     ./compare.py BINARY --documents movies.json
     ./compare.py BINARY --documents movies.json --whole --cases 1
     ./compare.py BINARY --large --seconds 600
+    ./compare.py BINARY --network both --seconds 600
     ./compare.py BINARY --replay FAILURE.json
 
-Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--large` has thousands of documents that come in several parts, for what a program only does then. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet.
+Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--large` has 10,000 documents that come in several parts, and `--large 1000000` a million, for what a program only does then. Above 20,000 it makes only the question small and not the documents; `--seed SEED --case NUMBER` runs one case again. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. `--network` compares two networks of two servers: `both` puts Meilisearch's against the program's, `near` has the program ask a Meilisearch, and `far` has a Meilisearch ask the program. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet.
 
 ## Checking the checks
 
