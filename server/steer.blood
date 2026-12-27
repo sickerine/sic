@@ -1,0 +1,372 @@
+namespace sic.server
+
+// Dynamic search rules: which of them a search calls for, and what they do to its hits.
+
+/// A rule, read.
+priv struct Steer {
+    uid: str
+    active: bool
+    precedence: Option<u64>
+    /// The days of its first and last moment.
+    from: Option<str>
+    to: Option<str>
+    empty: Option<bool>
+    words: Vec<str>
+    pins: Vec<PinWish>
+    scales: Vec<ScaleWish>
+}
+
+/// A document to put in a place, given by its key.
+priv struct PinWish { index: Option<str>, key: str, position: u64 }
+
+/// Documents whose scores to multiply, given by their keys, by a filter, or by both.
+priv struct ScaleWish { index: Option<str>, keys: Option<Vec<str>>, filter: Option<sic.filter.Filter>, weight: f64 }
+
+/// All rules in the order in which they count, kept from one search to the next.
+struct Steering {
+    /// Which state of the rules this is.
+    version: Option<u64> = .None
+    rules: Vec<Steer> = []
+    needs: Vec<sic.filter.Need> = []
+}
+
+/// The rules that a search calls for, with what they say about its index.
+struct Called { rules: Vec<Steer> = [] }
+
+/// What a rule did to a hit.
+enum Act {
+    Pinned { position: u64, precedence: Option<u64>, rule: str }
+    /// Its score was multiplied by these.
+    Scaled { by: Vec<(str, f64)> }
+}
+
+/// What the rules have a search do: the documents it's among, those that get a place of their own, and those whose scores change.
+struct Moves {
+    finder: sic.filter.Finder
+    /// By place.
+    pins: Vec<Ranked>
+    scales: Vec<Scale>
+}
+
+priv struct Scale { finder: sic.filter.Finder, weight: f64, rule: str }
+
+/// Meilisearch's limits: rules that count, documents with a place, scalings, and searches for combinations of those.
+priv const MOST_RULES: u64 = 1000
+priv const MOST_PINS: u64 = 100
+priv const MOST_SCALES: u64 = 10
+priv const MOST_PARTS: u64 = 10
+/// A rule with more words than this counts as one without any.
+priv const MOST_WORDS: u64 = 30
+
+priv fn Steering.new(version: u64, all: [std.json.Value]) -> Steering {
+    let rules: Vec<(Steer, sic.filter.Need)> = []
+    let splitter = sic.text.Splitter.new(sic.text.Settings {})
+    for r in all {
+        let conditions = member(r, "conditions")
+        let (time, query) = (member(conditions, "time"), member(conditions, "query"))
+        let words: Vec<str> = []
+        for t in splitter.tokens(member(query, "words").as_str() ?? "", sic.text.Languages.none()) { if t.kind == .Word && t.word != "" { words.push(t.word.clone()) } }
+        if words.len() > MOST_WORDS { words = [] }
+        let pins: Vec<PinWish> = []
+        for p in members_of(member(member(r, "actions"), "pin")) {
+            pins.push(PinWish { index: member(p, "indexUid").as_str(), key: member(p, "id").as_str() ?? "", position: member(p, "position").as_u64() ?? 0 })
+        }
+        let scales: Vec<ScaleWish> = []
+        for x in members_of(member(member(r, "actions"), "scale")) {
+            let ids = member(x, "ids")
+            let filter = sic.filter.Filter.read(member(x, "filter").encode(), sic.filter.Features { contains: true, network: true, multimodal: true }) ?? .None
+            scales.push(ScaleWish { index: member(x, "indexUid").as_str(), keys: if ids.is_null() { .None } else { .Some(texts_of(ids)) }, filter, weight: member(x, "weight").as_f64() ?? 1.0 })
+        }
+        rules.push((Steer {
+            uid: member(r, "uid").as_str() ?? "", active: member(r, "active").as_bool() ?? true, precedence: member(r, "precedence").as_u64()
+            from: day_of(member(time, "start")), to: day_of(member(time, "end")), empty: member(query, "isEmpty").as_bool(), words, pins, scales
+        }, sic.filter.Need.read(member(member(conditions, "filter"), "values"))))
+    }
+    rules.sort_by { a, b => compare_precedence(a.0.precedence, b.0.precedence) }
+    Steering { version: .Some(version), rules: [r.0.clone() for r in rules], needs: [r.1.clone() for r in rules] }
+}
+
+priv fn members_of(v: std.json.Value) -> Vec<std.json.Value> {
+    if v is .List { items } { [items[i].clone() for i in 0..items.len()] } else { [] }
+}
+
+priv fn day_of(moment: std.json.Value) -> Option<str> {
+    let .Some(text) = moment.as_str() else { return .None }
+    .Some(text[0..std.num.min(text.len(), 10)].clone())
+}
+
+/// The lower one comes first, and none at all comes last.
+priv fn compare_precedence(a: Option<u64>, b: Option<u64>) -> Ordering {
+    let .Some(x) = a else { return if b is .None { .Equal } else { .Greater } }
+    let .Some(y) = b else { return .Less }
+    x.cmp(y)
+}
+
+/// Finds the rules that a search calls for. `version` tells the state the rules are in.
+fn App.called(app: App, e: sic.tasks.Engine, version: u64, s: Subject, w: Wish, guide: Guide, filter: Option<sic.filter.Filter>) -> Called needs { std.sys.Clock } {
+    let q = sic.rank.Query { q: if guide == .Meaning { "" } else { (w.q ?? "").clone() }, locales: w.locales.clone() }
+    let words: Vec<str> = if q.q == "" { [] } else { sic.rank.typed_words(s.tuned.splitter, s.tuned.rank, q) }
+    let today = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%d")
+    app.steering.with({ mut kept =>
+        if kept.version != .Some(version) {
+            let (now, rules) = e.rules_as_made()
+            kept = Steering.new(now, rules)
+        }
+        let open: Vec<bool> = [r.active && r.fits(words, today) for r in kept.rules]
+        if !open.contains(true) { return Called {} }
+        sic.filter.meet(filter, kept.needs, mut open)
+        let out = Called {}
+        for i in 0..open.len() {
+            if !open[i] { continue }
+            if out.rules.len() == MOST_RULES { break }
+            let r = kept.rules[i].clone()
+            r.pins.retain { p => (p.index ?? w.uid) == w.uid }
+            r.scales.retain { x => (x.index ?? w.uid) == w.uid }
+            out.rules.push(r)
+        }
+        out.rules.retain { r => r.pins.len() + r.scales.len() > 0 }
+        out
+    })
+}
+
+/// Whether the words of a search and the day are what a rule asks for.
+///
+/// Meilisearch compares moments as texts, one with a small `t` after the day and one with a large one. So a rule starts on
+/// the day after its first moment, and holds until the end of the day of its last one.
+priv fn Steer.fits(r: Steer, words: [str], today: str) -> bool {
+    if r.from is .Some(day) { if day >= today { return false } }
+    if r.to is .Some(day) { if day < today { return false } }
+    if r.empty is .Some(empty) { if empty != words.is_empty() { return false } }
+    // A word that's there twice asks for two words, of which there's only one.
+    let met: u64 = 0
+    for w in words { if r.words.contains(w) { met += 1 } }
+    met >= r.words.len()
+}
+
+/// Looks up the documents that the rules are about, among those of `finder`, which loses the ones to hide. None if
+/// the rest needs no more than a search does by itself.
+fn Called.moves(c: Called, s: Subject, mut finder: Option<sic.filter.Finder>) -> Option<Moves> {
+    if c.rules.is_empty() { return .None }
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let base = (finder ?? sic.filter.Finder.all(snapshot)).clone()
+    let pins: Vec<Ranked> = []
+    let scales: Vec<Scale> = []
+    let hidden: Vec<sic.filter.Finder> = []
+    for r in c.rules {
+        for p in r.pins {
+            if pins.len() == MOST_PINS { break }
+            let .Some(doc) = snapshot.number(p.key) else { continue }
+            if pins.any({ x => x.hit.doc == doc }) || !sic.filter.Finder.of(snapshot, [doc]).and(base).any(snapshot) { continue }
+            pins.push(Ranked { index: 0, query: 0, hit: sic.rank.Hit { doc, score: 1.0, details: [] }, act: .Some(.Pinned { position: p.position, precedence: r.precedence, rule: r.uid.clone() }) })
+        }
+        for x in r.scales {
+            if scales.len() + hidden.len() == MOST_SCALES { break }
+            let .Some(some) = x.finder(s) else { continue }
+            if x.weight == 0.0 { hidden.push(some) } else { scales.push(Scale { finder: some, weight: x.weight, rule: r.uid.clone() }) }
+        }
+    }
+    for h in hidden { base = base.without(h) }
+    if hidden.len() > 0 { finder = .Some(base.clone()) }
+    if pins.len() + scales.len() == 0 { return .None }
+    if pins.len() > 0 { base = base.without(sic.filter.Finder.of(snapshot, [p.hit.doc for p in pins])) }
+    sort_pins(mut pins)
+    .Some(Moves { finder: base, pins, scales })
+}
+
+/// The documents to scale, if there are any. A filter that this index can't answer has none.
+priv fn ScaleWish.finder(x: ScaleWish, s: Subject) -> Option<sic.filter.Finder> {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let out: Option<sic.filter.Finder> = .None
+    if x.keys is .Some(keys) {
+        let docs: Vec<u32> = []
+        for k in keys { if snapshot.number(k) is .Some(d) { docs.push(d) } }
+        out = .Some(sic.filter.Finder.of(snapshot, docs))
+    }
+    if x.filter is .Some(f) {
+        let some = f.prepare(snapshot, s.tuned.rules) catch { _ => return .None }
+        out = .Some(if out is .Some(by_key) { by_key.and(some) } else { some })
+    }
+    let .Some(found) = out else { return .None }
+    if found.any(snapshot) { .Some(found) } else { .None }
+}
+
+/// What the score of a hit is multiplied by.
+fn weight_of(act: Option<Act>) -> f64 {
+    let out = 1.0
+    if act is .Some(.Scaled { by }) { for b in by { out *= b.1 } }
+    out
+}
+
+/// The place of a pinned hit, and the precedence of the rule that gave it.
+priv fn place_of(r: Ranked) -> (u64, Option<u64>) { if r.act is .Some(.Pinned { position, precedence, .. }) { (position, precedence) } else { (0, .None) } }
+
+/// Puts pinned hits in the order of their places. Of those with the same place that of the rule that counts more is first.
+fn sort_pins(mut pins: Vec<Ranked>) {
+    pins.sort_by { a, b =>
+        let (x, y) = (place_of(a), place_of(b))
+        x.0.cmp(y.0).then(compare_precedence(x.1, y.1)).then(a.index.cmp(b.index)).then(a.hit.doc.cmp(b.hit.doc))
+    }
+}
+
+/// Keeps one of the pinned hits for each document, that of the rule that counts most, and puts them in order.
+fn keep_first_pins(mut pins: Vec<Ranked>) {
+    pins.sort_by { a, b =>
+        let (x, y) = (place_of(a), place_of(b))
+        compare_precedence(x.1, y.1).then(x.0.cmp(y.0))
+    }
+    let known: Set<u32> = Set.new<u32>()
+    pins.retain { p => known.insert(p.hit.doc) }
+    sort_pins(mut pins)
+}
+
+/// Takes the pinned hits out of a list.
+fn pull_pins(mut rows: Vec<Ranked>) -> Vec<Ranked> {
+    let out: Vec<Ranked> = [r.clone() for r in rows if r.act is .Some(.Pinned { .. })]
+    if out.len() > 0 { rows.retain { r => !(r.act is .Some(.Pinned { .. })) } }
+    out
+}
+
+/// The first `end` hits, with each pinned one in its place, or before it if there aren't enough others.
+fn with_pins(rows: [Ranked], pins: [Ranked], end: u64) -> Vec<Ranked> {
+    let out: Vec<Ranked> = []
+    let (i, j) = (0u64, 0u64)
+    while out.len() < end && (i < rows.len() || j < pins.len()) {
+        let pin = j < pins.len() && (i == rows.len() || place_of(pins[j]).0 <= out.len())
+        out.push(if pin { pins[j].clone() } else { rows[i].clone() })
+        if pin { j += 1 } else { i += 1 }
+    }
+    out
+}
+
+/// One half of a search, by words or by meaning, the way the rules want it. All documents that were found go to `some`.
+///
+/// Documents that are scaled alike are searched for by themselves, those with the most scalings first, and what isn't scaled
+/// at the end.
+fn Subject.steered(s: Subject, w: Wish, guide: Guide, config: std.json.Value, q: sic.rank.Query, vector: [f32], b: Bounds, m: Moves, mut some: Chosen) -> Finding fails { sic.tasks.Error } {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let left = m.finder.clone()
+    let found = Chosen {}
+    let parts: Vec<Vec<Ranked>> = []
+    let degraded = false
+    for by in combinations(m.scales.len()) {
+        if parts.len() == MOST_PARTS || degraded || !left.any(snapshot) { break }
+        let among = left.clone()
+        for i in by { among = among.and(m.scales[i].finder) }
+        let act: Act = .Scaled([(m.scales[i].rule.clone(), m.scales[i].weight) for i in by])
+        let own = Chosen {}
+        let answer = s.half(w, guide, config, q, vector, b.among(.Some(among)), true, mut own)?
+        degraded = answer.degraded
+        parts.push([s.moved(h, .Some(act.clone()), b) for h in answer.hits])
+        if own.len() == 0 { continue }
+        left = left.without(sic.filter.Finder.of(snapshot, own.numbers()))
+        found.add_chosen(own)
+    }
+    if left.any(snapshot) {
+        let answer = s.half(w, guide, config, q, vector, b.among(.Some(left)), true, mut found)?
+        parts.push([s.moved(h, .None, b) for h in answer.hits])
+    }
+    let rows = merge_parts(parts)
+    let out: Vec<Ranked> = []
+    let seen: Set<str> = Set.new<str>()
+    let next: Option<Ranked> = .None
+    let (i, j) = (0u64, 0u64)
+    while out.len() < b.take {
+        while next is .None && i < rows.len() {
+            i += 1
+            if b.distinct is .Some(field) { if !is_new(sic.filter.distinct_keys(snapshot, field, rows[i - 1].hit.doc), mut seen) { continue } }
+            next = .Some(rows[i - 1].clone())
+        }
+        if j < m.pins.len() && (next is .None || place_of(m.pins[j]).0 <= out.len()) { out.push(m.pins[j].clone()); j += 1; continue }
+        let .Some(r) = next else { break }
+        out.push(r.clone())
+        next = .None
+    }
+    // What shares a value with a hit doesn't count, and neither does the hit.
+    if b.distinct is .Some(field) { for d in found.numbers() { if has_any(sic.filter.distinct_keys(snapshot, field, d), seen) { found.remove(d) } } }
+    for p in m.pins { found.add(sic.index.Window.new((p.hit.doc >> 16).to_u64()), [p.hit.doc]) }
+    some.add_chosen(found)
+    Finding { answer: sic.rank.Answer { hits: [r.hit.clone() for r in out], total: found.len(), degraded }, acts: [r.act.clone() for r in out] }
+}
+
+priv fn Subject.moved(s: Subject, h: sic.rank.Hit, act: Option<Act>, b: Bounds) -> Ranked {
+    Ranked { index: 0, query: 0, marks: marks_of(h, weight_of(act), b.sort, s.reader.snapshot), hit: h.clone(), act: act.clone() }
+}
+
+/// All ways to take some of `n` things, first those that take the most.
+priv fn combinations(n: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for k in 0..n {
+        let size = n - k
+        let some: Vec<u64> = [i for i in 0..size]
+        while true {
+            if out.len() == MOST_PARTS { return out }
+            out.push(some.clone())
+            // The last one that can still move does, and those after it follow.
+            let at = size
+            while at > 0 && some[at - 1] == n - size + at - 1 { at -= 1 }
+            if at == 0 { break }
+            some[at - 1] += 1
+            for i in at..size { some[i] = some[i - 1] + 1 }
+        }
+    }
+    out
+}
+
+/// Brings the parts of a search together, the greater scores first. Which of two equal hits comes first follows from
+/// Meilisearch's heap, whose steps these are.
+priv fn merge_parts(parts: [Vec<Ranked>]) -> Vec<Ranked> {
+    let heap: Vec<u64> = [i for i in 0..parts.len() if parts[i].len() > 0]
+    let at: Vec<u64> = [0 for p in parts]
+    let out: Vec<Ranked> = []
+    for i in 0..heap.len() / 2 { settle(parts, at, mut heap, heap.len() / 2 - 1 - i) }
+    while heap.len() > 0 {
+        let top = heap[0]
+        out.push(parts[top][at[top]].clone())
+        at[top] += 1
+        if at[top] == parts[top].len() { let _ = heap.swap_remove(0) ?? 0 }
+        settle(parts, at, mut heap, 0)
+    }
+    out
+}
+
+/// Moves a part down the heap until none below it goes before it.
+priv fn settle(parts: [Vec<Ranked>], at: [u64], mut heap: Vec<u64>, from: u64) {
+    let pos = from
+    while true {
+        let child = 2 * pos + 1
+        if child >= heap.len() { return }
+        if child + 1 < heap.len() && goes_before(parts, at, heap[child + 1], heap[child]) { child += 1 }
+        if !goes_before(parts, at, heap[child], heap[pos]) { return }
+        heap.swap(pos, child)
+        pos = child
+    }
+}
+
+priv fn goes_before(parts: [Vec<Ranked>], at: [u64], a: u64, b: u64) -> bool {
+    let how: Option<Ordering> = compare_lists(parts[a][at[a]].marks, parts[b][at[b]].marks)
+    how is .Some(o) && o != .Less
+}
+
+/// What rules did to a hit as details of its score, without the brackets around.
+fn Act.details_json(a: Act) -> str {
+    match a {
+        .Pinned { position, precedence, rule } => {
+            let order: str = if precedence is .Some(p) { "$p" } else { "null" }
+            "\"pin\":{\"order\":0,\"position\":$position,\"precedence\":$order,\"ruleUid\":${std.json.encode<str>(rule)}}"
+        }
+        .Scaled { by } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("\"scale\":{\"order\":0,\"actions\":[")
+            for i in 0..by.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"ruleUid\":${std.json.encode<str>(by[i].0)},\"weight\":")
+                push_f64(mut out, by[i].1)
+                out.push_byte('}')
+            }
+            out.push_str("],\"totalWeight\":")
+            push_f64(mut out, weight_of(.Some(a.clone())))
+            out.push_byte('}')
+            std.text.from_utf8_lossy(out.view_of())
+        }
+    }
+}
