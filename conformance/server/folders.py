@@ -84,7 +84,7 @@ def check(name, good, why=""):
 
 def untouched(name, original, says, *args):
     """A start that has to be refused and leave everything as it was."""
-    data = original.parent / "tried"
+    data = original.parent / "copy"
     shutil.copytree(original, data)
     before = state(data)
     s = Server(SIC, data, *args)
@@ -127,7 +127,9 @@ with tempfile.TemporaryDirectory(prefix="folders-") as at:
     for name, folder, says in [("Meilisearch's data", theirs, "is Meilisearch's"), ("a folder of something else", letters, "isn't sic's"), ("our data without its log", no_log, "is missing, but"),
                                ("our data with an empty log", blank_log, "ends at byte 0, but"), ("our data with a damaged log", bad_log, "is damaged at byte 0"), ("our data without its log and VERSION", old_no_log, "isn't sic's")]:
         for way, args in ways.items():
-            untouched(f"{name}, started {way}", folder, says, *args)
+            # With a log, whatever is in it, an import only goes on to read it if it's told to leave a database that exists.
+            taken = folder in [blank_log, bad_log] and "from a" in way and "with leave" not in way
+            untouched(f"{name}, started {way}", folder, "database already exists" if taken else says, *args)
 
     # An import that fails in a folder of ours leaves what was there.
     for kind in ["dump", "snapshot"]:
