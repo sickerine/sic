@@ -117,6 +117,19 @@ def check(binary, folder):
         assert [h["id"] for h in a["hits"]] == [2], a
         a = c.call("POST", ask, {"q": "run", "limit": 1, "offset": 1})
         assert a["estimatedTotalHits"] == 3 and len(a["hits"]) == 1, a
+        question = {"q": "running quickly", "showRankingScore": True}
+        any_word = c.call("POST", ask, question)
+        for strategy in ("last", "frequency"):
+            assert c.call("POST", ask, dict(question, matchingStrategy=strategy))["hits"] == any_word["hits"]
+        required = dict(question, matchingStrategy="all")
+        all_words = c.call("POST", ask, required)
+        assert all_words["estimatedTotalHits"] == 1
+        assert all_words["hits"] == [hit for hit in any_word["hits"] if hit["id"] == 2]
+        assert c.call("POST", ask, dict(required, wordForms=False))["hits"] == []
+        assert c.call("POST", ask, dict(required, q="running unobtainium"))["estimatedTotalHits"] == 0
+        assert c.call("POST", ask, dict(required, limit=0))["estimatedTotalHits"] == 1
+        assert tenant.call("POST", ask, required)["hits"] == []
+        c.call("POST", ask, {"matchingStrategy": "some"}, 400)
         for bad in [{"facets": ["owner"]}, {"wordForms": "false"}, {"q": 3}, {"filter": "wrong = 3"}]:
             c.call("POST", ask, bad, 400)
         after = c.call("POST", path + "/search", {"q": "run"})
