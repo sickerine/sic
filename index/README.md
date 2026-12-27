@@ -98,9 +98,9 @@ A live document with no selected fields returns true and writes `{}`.
 
 Every page that a search touches would be a wait of its own, so the pages are requested ahead,
 many at once. That costs time too, so first each step looks at up to 48 of the pages it's about to read,
-which a search in memory reads anyway. If one takes more than 20 µs, all of the step's are requested, and
+which a search in memory reads anyway. If two take more than 20 µs, all of the step's are requested, and
 those of all later steps. `s.prefetch(page, maximum) { words }` does this for the lists of the words as written.
-It returns true if a search had to wait, this one or one of the last 32. These are for that case:
+It returns true if it had to wait. These are for that case:
 
 ```blood
 s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits and splits reads.
