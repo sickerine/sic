@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Boolean searches in Elasticsearch and sic, over the same words of the same records, each counted exactly.
 
-    race.py questions RAW                make WORK/boolean.json from what questions.py wrote
+    race.py questions RAW PUBLISHED      make WORK/boolean.json from what questions.py wrote, and from a JSON list of searches as they stand
+                                         in articles, with the codes of other databases
     race.py check                        compare the counts of both sides
     race.py warm|cold|once|many SIDE...  times of `elastic`, `sic`, `until` (Elasticsearch counting up to 10,000) and `before` (an older
-                                         sic, BEFORE in the environment) in turns. `once` asks each question a single time on a
-                                         fresh server whose files aren't in memory, three times over
+                                         sic, BEFORE in the environment), one after the other. `once` asks each question a single time on
+                                         a fresh server whose files aren't in memory. Ask for it three times: each goes first once
+    race.py again STEP SIDE              measure a side once more, keep nothing, and end with 1 if it's more than 15% from what is kept
     race.py tables SIC NAME              write the numbers to ../boolean.json and print them as tables. SIC is its commit, and
                                          the Elasticsearch measured under NAME is the one that counts
 
@@ -13,10 +15,13 @@ Both are asked over HTTP and give 10 whole records by relevance, or 100 by year,
 of a search, Elasticsearch the same tree as its own queries: `term`, `prefix`, `wildcard`, `match_phrase`, `intervals` and
 `bool`. Its index has sic's words at sic's places, so the numbers have to be the same.
 
+A side that's measured isn't measured again until its program, files, memory or questions change. So a new sic can be raced
+without the hours that Elasticsearch takes, after `again` has shown that the machine is still as it was.
+
 KINDS in the environment has the kinds of questions to ask, with `;` between them. WORK, SIC and BOOLEAN there are the folder of engines/race.py, sic, and the program that sic.boolean.main builds.
 The rest is as in engines/race.py. Results go to WORK/boolean-results.json.
 """
-import datetime, itertools, json, multiprocessing, os, random, statistics, subprocess, sys
+import datetime, hashlib, itertools, json, multiprocessing, os, random, statistics, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../engines"))
 import machine, race
 from engines import Http
@@ -36,7 +41,7 @@ HARD = ['"quality of life" OR "standard of care" OR "point of care" OR "end of l
 NAMES = {"words": "2 to 4 words joined by AND", "groups": "groups of OR joined by AND", "not a common word": "NOT a common word", "phrases": "a phrase",
          "near": "two words with NEAR/3", "beginnings": "a beginning of a word and a word", "hard phrases": "phrases of common words",
          "small reviews": "search for a review, 5 to 19 terms", "reviews": "search for a review, 20 to 183 terms", "reviews, count": "the same, only counted",
-         "reviews, filter": "the same with a filter", "reviews, sort": "the same, newest 100"}
+         "reviews, filter": "the same with a filter", "reviews, sort": "the same, newest 100", "published": "searches of other databases"}
 
 
 def leaves(t):
@@ -52,13 +57,13 @@ def places(t):
     return set().union(*map(places, inside)) if kind in ("all", "any", "near") else set(t["in"])
 
 
-def trees(texts):
+def trees(texts, how="trees", names=race.SEARCHABLE):
     lines = "".join(json.dumps(t) + "\n" for t in texts).encode()
-    out = subprocess.run([BOOLEAN, "trees", *race.SEARCHABLE], input=lines, stdout=subprocess.PIPE, check=True).stdout
+    out = subprocess.run([BOOLEAN, how, *names], input=lines, stdout=subprocess.PIPE, check=True).stdout
     return [json.loads(l) for l in out.splitlines()]
 
 
-def make_questions(raw):
+def make_questions(raw, published):
     chance, raw, out = random.Random(3), json.load(open(raw)), {}
     asked = raw["titles"]
     pool = sorted({w for q in asked for w in q["words"] if len(w) > 3 and w not in COMMON})
@@ -78,17 +83,23 @@ def make_questions(raw):
     read = [(text, tree) for text, tree in zip(reviews, trees(reviews)) if "error" not in tree and tree not in ({"all": []}, {"any": []}) and places(tree) <= {"title"}]
     texts["small reviews"] = [t for t, tree in read if 5 <= leaves(tree) < 20]
     texts["reviews"] = [t for t, tree in read if 20 <= leaves(tree) <= 200]
+    # Elasticsearch has the words of the title by themselves, but not those of title and abstract. Without an `abstract` a search
+    # for either is one in everything, for both sides.
+    ours = [x["boolean"] for x in trees(json.load(open(published)), "paste", ["title"]) if x and "boolean" in x]
+    ours = [t for t, tree in zip(ours, trees(ours)) if "error" not in tree and places(tree) <= {"title"}]
     filters = [q["filter"] for q in asked]
     for kind, some in texts.items():
         some = list(dict.fromkeys(some))[:200]
         out[kind] = [{"text": t, "tree": tree, "filter": f} for t, tree, f in zip(some, trees(some), filters)]
+    ours = list(dict.fromkeys(random.Random(4).sample(ours, len(ours))))
+    out["published"] = [{"text": t, "tree": tree} for t, tree in zip(ours, trees(ours))]
     for more in "count", "filter", "sort":
         out["reviews, " + more] = [{**q, "row": more} for q in out["reviews"]]
     json.dump(out, open(WORK + "/boolean.json", "w"), indent=0)
     for kind, some in out.items():
         n = sorted(leaves(q["tree"]) for q in some)
         print(f"{kind:20} {len(some):4} questions, {n[0]} to {n[-1]} terms, half have up to {n[len(n) // 2]}")
-    print(f"{len(read)} of {len(reviews)} reviews could be read")
+    print(f"{len(read)} of {len(reviews)} reviews could be read, and {len(ours)} published searches")
 
 
 def field(t):
@@ -107,7 +118,8 @@ def query(t, scored):
     """A tree as a query of Elasticsearch. A place without a word is a `.` there."""
     kind, inside = next(iter(t.items()))
     if kind == "word":
-        return single(inside[0], field(t))
+        some = [single(w, field(t)) for w in inside]
+        return some[0] if len(some) == 1 else {"bool": {"should": some, "minimum_should_match": 1}}
     if kind == "beginning":
         return {"prefix": {field(t): {"value": inside}}}
     if kind == "all":
@@ -117,7 +129,7 @@ def query(t, scored):
         return {"bool": {"should": [query(x, scored) for x in inside], "minimum_should_match": 1}}
     if kind == "not":
         return {"bool": {"must_not": [query(inside, False)]}}
-    if kind == "phrase" and all("word" in p and not is_open(p["word"][0]) for p in inside):
+    if kind == "phrase" and all(len(p.get("word", [])) == 1 and not is_open(p["word"][0]) for p in inside):
         words = ["."] * (inside[-1]["at"] + 1)
         for p in inside:
             words[p["at"]] = p["word"][0]
@@ -128,7 +140,8 @@ def query(t, scored):
 def intervals(t):
     kind, inside = next(iter(t.items()))
     if kind == "word":
-        return {"wildcard": {"pattern": inside[0]}} if is_open(inside[0]) else {"match": {"query": inside[0] + "\n"}}
+        some = [{"wildcard": {"pattern": w}} if is_open(w) else {"match": {"query": w + "\n"}} for w in inside]
+        return some[0] if len(some) == 1 else {"any_of": {"intervals": some}}
     if kind == "beginning":
         return {"prefix": {"prefix": inside}}
     if kind == "any":
@@ -141,6 +154,10 @@ def intervals(t):
 
 class Elastic(race.Elastic):
     label, exact = "elastic", True
+
+    def state(self):
+        files = [f for f in machine.files(self.data) if os.path.basename(f).startswith("_")]
+        return [self.home, race.HEAP, sorted((os.path.basename(f), n) for f, n in machine.sizes(files).items())]
 
     def request(self, row, q, tell=False):
         row = q.get("row")
@@ -168,6 +185,10 @@ class Ours(race.Ours):
     def prepare(self):
         pass
 
+    def state(self):
+        files = [f for f in machine.files(self.data) if f.endswith(".seg")]
+        return [hashlib.sha1(open(self.program, "rb").read()).hexdigest(), sorted((os.path.basename(f), n) for f, n in machine.sizes(files).items())]
+
     def request(self, row, q, tell=False):
         row = q.get("row")
         body = {"boolean": q["text"], "limit": 0 if tell or row == "count" else 100 if row == "sort" else 10}
@@ -191,11 +212,15 @@ class Before(Ours):
 SIDES = {"elastic": Elastic, "until": Until, "sic": Ours, "before": Before}
 
 
-def keep(side, how, out):
+def kept():
     path = WORK + "/boolean-results.json"
-    all = json.load(open(path)) if os.path.exists(path) else {}
+    return json.load(open(path)) if os.path.exists(path) else {}
+
+
+def keep(side, how, out):
+    all = kept()
     all.setdefault(side, {}).setdefault(how, {}).update(out)
-    json.dump(all, open(path, "w"), indent=1)
+    json.dump(all, open(WORK + "/boolean-results.json", "w"), indent=1)
 
 
 def check(asked):
@@ -301,32 +326,89 @@ def many(side, some, others):
     return [t for times, _, _ in found for t in times], len(some) - len(asked), {"a_second": sum(len(t) / s for t, _, s in found), "busy": len(busy)}
 
 
-def close(found):
-    """Whether two sides are too near each other for one round to say which is faster. The same side differs by up to a half from one round to the next."""
-    return any(max(a[k], b[k]) < 1.5 * min(a[k], b[k]) for a, b in itertools.combinations(found, 2) for k in ("p50", "p95"))
+def near(a, b, times):
+    return any(max(a[k], b[k]) < times * min(a[k], b[k]) for k in ("p50", "p95"))
+
+
+def measured(side, step, kind, some):
+    """What is kept of a side, if it's still the same that would be measured now."""
+    side.name = side.label + (f", {NAME}" if NAME and side.kind == "elastic" else "")
+    side.of = hashlib.sha1(json.dumps([side.state(), [side.request(None, q)[2] for q in some]]).encode()).hexdigest()
+    x = kept().get(side.name, {}).get(step, {}).get(kind, {})
+    return x if x.get("of") == side.of else {}
+
+
+def one_round(side, step, some, others):
+    try:
+        times, refused, more = {"warm": warm, "cold": cold, "once": once, "many": many}[step](side, some, others)
+        return {"times": times, "refused": refused, "more": more, "used": side.stop(), "date": datetime.date.today().isoformat()}
+    finally:
+        side.stop()
+
+
+def summed(rounds):
+    """The middle of each question's times over all rounds."""
+    times = rounds[0]["times"] if len(rounds) == 1 else [statistics.median(t) for t in zip(*[r["times"] for r in rounds])]
+    more = {k: statistics.fmean(r["more"][k] for r in rounds) for k in rounds[0]["more"]}
+    return {**race.summary(times), "worst": max(times), "times": times, **more, "refused": rounds[-1]["refused"], "used": max((r["used"] for r in rounds), key=lambda u: u["peak"])}
+
+
+def told(kind, name, out):
+    print(f"{kind:20} {name:32} {out['p50']:9.2f} {out['p95']:9.2f} {out['worst']:9.2f} ms", *(f"{k} {out[k]:.0f}" for k in ("read", "reads", "a_second", "busy") if k in out), f"refused {out['refused']}" * (out["refused"] > 0), flush=True)
+
+
+def turn(sides, step, kind, some, others):
+    """One round of the sides that need one. Asked once is a single time that much can disturb, so there are three rounds, unless the
+    first shows that all sides are far apart. The same side differs by up to a half from one to the next."""
+    have = {side: measured(side, step, kind, some) for side in sides}
+    known = [x for x in have.values() if x]
+    apart = len(known) == len(sides) and not any(near(a, b, 1.5) for a, b in itertools.combinations(known, 2))
+    most = max(len(x.get("rounds", [])) for x in have.values()) % len(sides)
+    for side in sides[most:] + sides[:most]:
+        rounds = have[side].get("rounds", [])
+        if rounds and (step != "once" or apart or len(rounds) > 2):
+            continue
+        found = one_round(side, step, some, others)
+        if not found["times"]:
+            print(f"{kind:20} {side.name:32} refused all", flush=True)
+            continue
+        out = {**summed(rounds + [found]), "of": side.of, "rounds": rounds + [found]}
+        keep(side.name, step, {kind: out})
+        told(kind, side.name, summed([found]))
+
+
+def again(side, step, kind, some, others):
+    """Whether a side is as fast as when it was measured."""
+    before = measured(side, step, kind, some)
+    if not before:
+        sys.exit(f"{side.name} isn't measured for {kind}")
+    now = summed([one_round(side, step, some, others)])
+    [told(kind, side.name, x) for x in (before, now)]
+    return all(max(before[k], now[k]) <= 1.15 * min(before[k], now[k]) for k in ("p50", "p95"))
 
 
 def tables(commit, state):
     """`state` is the NAME of the Elasticsearch that goes by that name alone; others keep theirs too."""
-    kept = json.load(open(WORK + "/boolean-results.json"))
-    names = {side: "elasticsearch" if side == "elastic, " + state else side.replace("elastic", "elasticsearch") for side in kept if side != "check"}
-    searches, memory, worst = {}, {}, {}
+    all = kept()
+    names = {side: "elasticsearch" if side == "elastic, " + state else side.replace("elastic", "elasticsearch") for side in all if side != "check"}
+    searches, memory, worst, dates = {}, {}, {}, {}
     for side, name in names.items():
-        for step, kinds in kept[side].items():
+        for step, kinds in all[side].items():
             how = "clients" if step == "many" else step
             for kind, text in NAMES.items():
                 x = kinds.get(kind, {})
                 if "p50" in x:
+                    dates.setdefault(name, set()).update(r["date"] for r in x["rounds"])
                     searches.setdefault(text, {}).setdefault(name, {})[how] = [round(x["a_second"]), None] if step == "many" else [round(x["p50"], 2), round(x["p95"], 2)]
                     worst.setdefault(text, {}).setdefault(name, {})[how] = round(x["worst"], 1)
                     # Megabytes besides cached files.
                     most = memory.setdefault("16 clients" if step == "many" else "one client", {})
                     most[name] = max(most.get(name, 0), round(x["used"]["peak"] / 1e6))
-    counts = {NAMES[kind]: {k: x[k] for k in ("asked", "refused", "same")} for some in kept.get("check", {}).values() for kind, x in some.items()}
+    counts = {NAMES[kind]: {k: x[k] for k in ("asked", "refused", "same")} for some in all.get("check", {}).values() for kind, x in some.items()}
     folders = {"sic": f"{WORK}/sic/data", "elasticsearch": f"{WORK}/elastic/data"}
     disk = {name: round(sum(machine.sizes(machine.files(os.path.realpath(folder))).values()) / 1e9, 2) for name, folder in folders.items()}
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../boolean.json"), "w") as f:
-        json.dump({"sic": commit, "date": datetime.date.today().isoformat(), "searches": searches, "worst": worst, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
+        json.dump({"sic": commit, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
     print("memory", memory, "disk", disk)
     for how in ("once", "warm", "cold", "clients"):
         print(f"\n{how}\n\n| | " + " | ".join(names.values()) + " |\n|---|" + "---:|" * len(names))
@@ -345,35 +427,27 @@ def main():
     if step == "tables":
         return tables(*rest)
     if step == "questions":
-        return make_questions(rest[0])
+        return make_questions(*rest)
     asked = json.load(open(WORK + "/boolean.json"))
     kinds = [k for k in asked if k in os.environ.get("KINDS", k).split(";")]
     if step == "check":
         return check({k: asked[k] for k in kinds})
-    sides = [SIDES[name]() for name in rest]
+    repeat = step == "again"
+    if repeat:
+        step, *rest = rest
+    sides, same = [SIDES[name]() for name in rest], True
     print("==", step, *rest, NAME, flush=True)
     for kind in kinds:
+        # All published searches are counted, and as many timed as of the other kinds.
+        some = asked[kind][:200]
         others = [q for k in asked if k.split(",")[0] != kind.split(",")[0] and k != "hard phrases" for q in asked[k]]
         others = random.Random(7).sample(others, 300)
-        rounds = {side.label: [] for side in sides}
-        # Asked once is a single time that much can disturb, so all of it is done three times unless the sides are far apart.
-        for turn in range(3 if step == "once" else 1):
-            if turn and not close([race.summary([statistics.median(t) for t in zip(*r)]) for r in rounds.values() if r]):
-                break
-            for side in sides[turn:] + sides[:turn]:
-                try:
-                    times, refused, more = {"warm": warm, "cold": cold, "once": once, "many": many}[step](side, asked[kind], others)
-                    used = side.stop()
-                finally:
-                    side.stop()
-                if not times:
-                    continue
-                rounds[side.label].append(times)
-                if turn:
-                    times = [statistics.median(t) for t in zip(*rounds[side.label])]
-                out = {**race.summary(times), "worst": max(times), "times": times, **more}
-                keep(side.label + (f", {NAME}" if NAME and side.kind == "elastic" else ""), step, {kind: {**out, "refused": refused, "used": used, "rounds": turn + 1}})
-                print(f"{kind:20} {side.label:18} {out['p50']:9.2f} {out['p95']:9.2f} {out['worst']:9.2f} ms", *(f"{k} {v:.0f}" for k, v in more.items()), f"refused {refused}" * (refused > 0), flush=True)
+        if repeat:
+            same = again(sides[0], step, kind, some, others) and same
+        else:
+            turn(sides, step, kind, some, others)
+    if not same:
+        sys.exit("The machine isn't as it was")
 
 
 if __name__ == "__main__":
