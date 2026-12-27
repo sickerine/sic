@@ -12,7 +12,7 @@ Meilisearch 1.60.1 itself gets 100% of what's counted. This is what isn't counte
 | `search::search_queue::` | Takes and drops permits of the queue for searches in a set order, as a library. What a client sees of it, a 503 when too many searches wait, has no test. |
 | `milli::search::query_criteria::criteria_ascdesc` | Its documents have no `id`, so nothing gets indexed and nothing is tested. |
 
-Meilisearch's authors have switched off five more (`#[ignore]`): `settings::vectors::bad_parameters` and `bad_parameters_2`, `vector::fragments::set_fragments_then_document_template`, `search::errors::search_with_personalization_invalid_api_key` and `dynamic_search_rules::search_distinct_deduplicates_pinned_documents`.
+Meilisearch's authors have switched off nine more (`#[ignore]`): `settings::vectors::bad_parameters` and `bad_parameters_2`, `vector::fragments::set_fragments_then_document_template`, `search::errors::search_with_personalization_invalid_api_key` `dynamic_search_rules::search_distinct_deduplicates_pinned_documents`, and of `search::multi::proxy`: `error_remote_404`, `error_remote_does_not_answer`, `error_remote_timeout` and `remote_search_distinct_deduplicates_pinned_documents`. Those four fail against Meilisearch too, two of them because they expect the network as an older version showed it. sic gives the same answers as Meilisearch where they stop.
 
 [js-left-out.txt](js-left-out.txt) has the tests of the JavaScript SDK that need the Enterprise Edition, which the SDK's authors test with, and those that need a key for Voyage.
 
@@ -104,11 +104,11 @@ In what the server itself does:
 
 - Chat completions: a token whose filter doesn't fit the index makes Meilisearch drop the connection, and sic answers with a 400 that says why. An unusable `baseUrl` ends Meilisearch's stream without a word, and sic's with an error event. A message written as a list instead of an object is refused in other words, and a redirected request has no `Referer`. sic answers at most 64 chats at once, then 503, and drops a client that takes nothing for a minute.
 - Searches in other instances: one that sends its answer too slowly ends in `remote_timeout`, not `bad_response`, and a hit from it whose `indexUid` is `null` isn't shown.
-- Bodies: sic also takes `Content-Encoding: zstd`, which Meilisearch ignores. It refuses a deflate or Brotli body that's cut off, where Meilisearch goes on with what it could read.
+- Bodies: sic also takes `Content-Encoding: zstd`, which Meilisearch ignores, and gzip in several parts, which it refuses. It refuses a deflate or Brotli body that's cut off, where Meilisearch goes on with what it could read.
 - `/tasks/stream` sends each change once.
-- Meilisearch closes a connection with 408 if the head of the first request isn't there after 5 seconds. sic keeps it.
 - Starting: sic refuses to start with the options for snapshots in S3 (`--s3-…`) or for TLS (`--ssl-…`), which it doesn't have yet. A mistake in the configuration file is told with the name of the option instead of its line. An unknown word in `--experimental-config-embedder-failure-modes` is refused like any wrong value, where Meilisearch panics.
 - `/mcp`: the tools are described in other words and without `inlineRule`, and the last digits of a number may differ.
+- `writeChannelCongestion` in the statistics of a batch is there when documents were written, always without waits. Meilisearch also has it for a change of settings that makes it index again.
 - `/version` doesn't know its commit, `internalDatabaseSizes` has one part, and the steps in `showPerformanceDetails` and in batches have names of their own.
 
 Copied on purpose, though it looks like a fault: words that start like the last word of a search aren't marked if 100 or more words of the index share that beginning, which has up to four bytes, unless the beginning is a word itself. Typing `st` in a large index then marks nothing.
