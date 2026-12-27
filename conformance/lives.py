@@ -122,8 +122,17 @@ class Home(cases.Maker):
 
     def reform(self, step):
         """Sends documents in another form."""
-        kind, documents = self.random.random(), step.get("body")
-        if not isinstance(documents, list) or not documents or not all(isinstance(one, dict) for one in documents) or kind < 0.55:
+        documents = step.get("body")
+        if not isinstance(documents, list) or not documents or not all(isinstance(one, dict) for one in documents):
+            return step
+        if self.chance(0.12):
+            # A document twice, the same or another version.
+            step = {**step, "body": list(documents)}
+            documents, one = step["body"], self.random.choice(documents)
+            again = self.document(one["id"]) if "id" in one and self.chance(0.6) else one
+            documents.insert(self.random.randint(0, len(documents)), again)
+        kind = self.random.random()
+        if kind < 0.55:
             return step
         rest = {name: value for name, value in step.items() if name != "body"}
         if kind < 0.65:
@@ -261,9 +270,6 @@ class Life:
         uid = self.random.choice(list(self.homes) or ["a"])
         home = self.homes.get(uid) or self.home(uid)
         step = called(home.change(), uid)
-        if self.held and isinstance(step.get("query"), dict):
-            # Whether a document is there already depends on how Meilisearch puts tasks together.
-            step["query"].pop("skipCreation", None)
         if step["path"].endswith("/documents") and isinstance(step.get("query", {}), dict) and self.chance(0.05):
             step["query"] = {**step.get("query", {}), "customMetadata": self.pick("a note", "é", "")}
         if ("body" in step or "text" in step) and self.chance(0.05):
@@ -338,6 +344,8 @@ class Life:
                 self.say(*self.pick(("POST", "/tasks/cancel"), ("DELETE", "/tasks")), query=self.about(self.pick("tasks", "batches")))
             else:
                 self.arrange() if kind < 0.25 else self.write()
+        for _ in range(self.pick(0, 1, 3)):
+            self.steps.append(self.watch())
         self.questions(self.pick(0, 0, 3))
         self.say("GO", "/")
         self.held = False
@@ -351,14 +359,18 @@ class Life:
             query.pop("indexUids", None)
         return query
 
+    def watch(self):
+        """A question about tasks or batches."""
+        what = self.pick("tasks", "batches")
+        return {"method": "GET", "path": f"/{what}", "query": {**self.about(what), **self.pick({}, {"limit": 3}, {"reverse": "true", "limit": 4}, {"from": 5})}}
+
     def questions(self, count):
         for _ in range(count if self.homes else 0):
             uid = self.random.choice(list(self.homes))
             home = self.homes[uid]
             kind = self.random.random()
             if kind < 0.04:
-                what = self.pick("tasks", "batches")
-                step = {"method": "GET", "path": f"/{what}", "query": {**self.about(what), **self.pick({}, {"limit": 3}, {"reverse": "true", "limit": 4}, {"from": 5})}}
+                step = self.watch()
             elif kind < 0.06:
                 step = {"method": "GET", "path": self.pick("/keys", "/indexes", "/stats", "/health", "/webhooks", "/network", *(f"/keys/{key['uid']}" for key in self.keys[:3]))}
             else:
@@ -471,10 +483,12 @@ class Side(both.Server):
         return out
 
     def settle(self):
-        """Waits until nothing is left to do."""
+        """Waits until nothing is left to do, and asks meanwhile for what's being done."""
         until, pause = time.monotonic() + SLOW_TASK, 0.001
         while time.monotonic() < until:
             left = self.get("/tasks", statuses="enqueued,processing", limit=1)
+            if left["status"] == 200 and left["body"]["total"]:
+                left = next((answer for path in ("/batches", "/stats") if (answer := self.get(path))["status"] != 200), left)
             if left["status"] != 200:
                 return left
             if not left["body"]["total"]:
