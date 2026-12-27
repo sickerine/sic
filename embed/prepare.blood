@@ -5,11 +5,12 @@ namespace sic.embed
 // and the tokenizer's tables. The file is mapped, so its pages are the system's to keep or drop.
 //
 // After 64 bytes that start with FORMAT come sections: eight numbers (width, inner width, heads,
-// layers, most pieces, width of a last matrix or 0, pooling, the least spread), the tokenizer, the
-// vectors of the pieces, those of the places, and then the parts in the order a text goes through.
+// layers, most pieces, width of a last matrix or 0, pooling, the least spread) and for ModernBERT two more, those
+// of `Modern`, the tokenizer, the vectors of the pieces, what belongs to the places, and then the parts in the
+// order a text goes through.
 
 /// `sicmodel` as a number, plus the version.
-const FORMAT: u64 = 0x6c65_646f_6d63_6973 + 1
+const FORMAT: u64 = 0x6c65_646f_6d63_6973 + 2
 /// How much is collected before it's written.
 priv const BLOCK: u64 = 4 << 20
 
@@ -27,7 +28,13 @@ pub struct Files {
     pub dense: [u8] = []
 }
 
-priv struct Config { size: u64, wide: u64, heads: u64, layers: u64, places: u64, skipped: u64, kinds: u64, least: f32 }
+priv struct Config {
+    size: u64, wide: u64, heads: u64, layers: u64, places: u64, skipped: u64 = 0, kinds: u64 = 0, least: f32
+    modern: Option<ModernConfig> = .None
+}
+
+/// Of so many layers one reads everything, how far the others read, and for both how slowly the slowest angle grows.
+priv struct ModernConfig { every: u64, reach: u64, slow: f64, slow_near: f64 }
 
 /// Writes the file for [[Encoder.open]]. Only a whole one appears at `path`.
 pub fn prepare(files: Files, path: str) needs { std.sys.Fs } fails { Error } {
@@ -56,14 +63,16 @@ priv fn write_model(files: Files, file: std.sys.AtomicFile) needs { std.sys.Fs }
     let out = std.bytes.Bytes.new()
     out.push_u64_le(FORMAT)
     out.resize(64, 0)
-    begin_section(mut out, 32)
+    begin_section(mut out, if c.modern is .Some(_) { 40 } else { 32 })
     for x in [n, c.wide, c.heads, c.layers, c.places - c.skipped, after, read_pooling(files.pooling)?] { out.push_u32_le(x.to_u32()) }
     out.push_u32_le(c.least.to_bits())
+    if c.modern is .Some(o) { for x in [o.every, o.reach] { out.push_u32_le(x.to_u32()) } }
     end_section(mut out)
     add_section(mut out, tokenizer)
-    let rows: u64 = w.rows("embeddings.word_embeddings.weight")
+    let table: str = if c.modern is .Some(_) { "embeddings.tok_embeddings.weight" } else { "embeddings.word_embeddings.weight" }
+    let rows: u64 = w.rows(table)
     if rows < t.len() { fail missing("a vector for each piece") }
-    let words: Tensor = w.sized("embeddings.word_embeddings.weight", rows * n)?
+    let words: Tensor = w.sized(table, rows * n)?
     begin_section(mut out, rows * n * 4)
     for i in 0..rows {
         for d in 0..n { out.push_u32_le(words.number(from, i * n + d).to_bits()) }
@@ -71,6 +80,15 @@ priv fn write_model(files: Files, file: std.sys.AtomicFile) needs { std.sys.Fs }
         if out.len() >= BLOCK && out.len() % 64 == 0 { flush(mut out, file)? }
     }
     end_section(mut out)
+    match c.modern { .Some(o) => w.add_modern(mut out, files, file, c, o)?, .None => w.add_bert(mut out, files, file, c)? }
+    if after > 0 { Weights.open(files.dense)?.add_linear(mut out, files.dense, "linear", n, after)? }
+    flush(mut out, file)?
+}
+
+/// Everything of BERT or XLM-RoBERTa after the vectors of the pieces.
+priv fn Weights.add_bert(w: Weights, mut out: std.bytes.Bytes, files: Files, file: std.sys.AtomicFile, c: Config) needs { std.sys.Fs } fails { Error } {
+    let from: [u8] = files.weights
+    let n: u64 = c.size
     // Every text here is the first of its kind, so what's added for that is added to the places.
     let places: Vec<f32> = w.numbers(from, "embeddings.position_embeddings.weight", c.places * n)?
     let kinds: Vec<f32> = w.numbers(from, "embeddings.token_type_embeddings.weight", c.kinds * n)?
@@ -88,8 +106,43 @@ priv fn write_model(files: Files, file: std.sys.AtomicFile) needs { std.sys.Fs }
         w.add_norm(mut out, from, "$at.output.LayerNorm", n)?
         flush(mut out, file)?
     }
-    if after > 0 { Weights.open(files.dense)?.add_linear(mut out, files.dense, "linear", n, after)? }
-    flush(mut out, file)?
+}
+
+/// Everything of ModernBERT after the vectors of the pieces. Nothing in it is shifted.
+priv fn Weights.add_modern(w: Weights, mut out: std.bytes.Bytes, files: Files, file: std.sys.AtomicFile, c: Config, o: ModernConfig) needs { std.sys.Fs } fails { Error } {
+    let from: [u8] = files.weights
+    let n: u64 = c.size
+    let part: u64 = n / c.heads
+    // The angles in single precision, as the original has them.
+    begin_section(mut out, 2 * c.places * part * 4)
+    for slow in [o.slow, o.slow_near] {
+        let speeds: Vec<f32> = [1.0f32 / slow.pow((2 * k).to_f64() / part.to_f64()).to_f32() for k in 0..part / 2]
+        for i in 0..c.places {
+            for v in speeds { out.push_u32_le((i.to_f32() * v).to_f64().cos().to_f32().to_bits()) }
+            for v in speeds { out.push_u32_le((i.to_f32() * v).to_f64().sin().to_f32().to_bits()) }
+        }
+    }
+    end_section(mut out)
+    let still: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    add_numbers(mut out, w.numbers(from, "embeddings.norm.weight", n)?)
+    add_numbers(mut out, still)
+    for i in 0..c.layers {
+        let at: str = "layers.$i"
+        let three: Vec<f32> = w.numbers(from, "$at.attn.Wqkv.weight", 3 * n * n)?
+        for k in 0..3 { add_matrix(mut out, n, n, three[k * n * n..(k + 1) * n * n], []) }
+        add_matrix(mut out, n, n, w.numbers(from, "$at.attn.Wo.weight", n * n)?, [])
+        // The first layer has none, since what it reads is normalised already.
+        let first: Vec<f32> = if w.named("$at.attn_norm.weight") is .Some(_) { w.numbers(from, "$at.attn_norm.weight", n)? } else { [] }
+        add_numbers(mut out, first)
+        add_numbers(mut out, still[..first.len()])
+        add_matrix(mut out, n, 2 * c.wide, w.numbers(from, "$at.mlp.Wi.weight", n * 2 * c.wide)?, [])
+        add_matrix(mut out, c.wide, n, w.numbers(from, "$at.mlp.Wo.weight", c.wide * n)?, [])
+        add_numbers(mut out, w.numbers(from, "$at.mlp_norm.weight", n)?)
+        add_numbers(mut out, still)
+        flush(mut out, file)?
+    }
+    add_numbers(mut out, w.numbers(from, "final_norm.weight", n)?)
+    add_numbers(mut out, still)
 }
 
 priv fn flush(mut out: std.bytes.Bytes, file: std.sys.AtomicFile) needs { std.sys.Fs } fails { Error } {
@@ -102,8 +155,9 @@ priv fn missing(what: str) -> Error { Error { why: "the model has no $what" } }
 priv fn read_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
     let c = std.json.Cursor.new(json)
     let kind: str = c.str_or("model_type", "")?
-    if kind != "bert" && kind != "xlm-roberta" { fail Error { why: "models of the kind `$kind` can't be run, only `bert` and `xlm-roberta`" } }
-    let act: str = c.str_or("hidden_act", "gelu")?
+    let modern: bool = kind == "modernbert"
+    if !modern && kind != "bert" && kind != "xlm-roberta" { fail Error { why: "models of the kind `$kind` can't be run, only `bert`, `xlm-roberta` and `modernbert`" } }
+    let act: str = c.str_or(if modern { "hidden_activation" } else { "hidden_act" }, "gelu")?
     if act != "gelu" { fail Error { why: "models with the function `$act` can't be run, only `gelu`" } }
     let x = Config {
         size: c.field("hidden_size")?.as_u64()?
@@ -112,13 +166,20 @@ priv fn read_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
         layers: c.field("num_hidden_layers")?.as_u64()?
         places: c.field("max_position_embeddings")?.as_u64()?
         // The first places of XLM-RoBERTa aren't used: one for padding, and those before it.
-        skipped: if kind == "bert" { 0 } else { c.u64_or("pad_token_id", 1)? + 1 }
-        kinds: c.field("type_vocab_size")?.as_u64()?
+        skipped: if kind == "xlm-roberta" { c.u64_or("pad_token_id", 1)? + 1 } else { 0 }
+        kinds: if modern { 1 } else { c.field("type_vocab_size")?.as_u64()? }
         least: c.field("layer_norm_eps")?.as_f64()?.to_f32()
+    }
+    if modern {
+        x.modern = .Some(ModernConfig {
+            every: c.field("global_attn_every_n_layers")?.as_u64()?, reach: c.field("local_attention")?.as_u64()? / 2
+            slow: c.field("global_rope_theta")?.as_f64()?, slow_near: c.field("local_rope_theta")?.as_f64()?
+        })
     }
     let most: u64 = 1 << 20
     let sizes: [u64; 6] = [x.size, x.wide, x.heads, x.layers, x.places, x.kinds]
     for v in sizes { if v == 0 || v > most { fail Error { why: "config.json: a size is out of range" } } }
+    if x.modern is .Some(o) { if o.every == 0 || o.every > most || o.reach > most || x.size / x.heads % 2 != 0 { fail Error { why: "config.json: a size is out of range" } } }
     if x.size % x.heads != 0 || x.skipped > most || x.places < x.skipped + 3 { fail Error { why: "config.json: the sizes don't fit together" } }
     x
 }
@@ -139,7 +200,7 @@ priv fn read_pooling(json: [u8]) -> u64 fails { Error } {
 /// the two parts of a norm otherwise.
 priv fn Weights.named(w: Weights, name: str) -> Option<Tensor> {
     let old: str = name.replace("LayerNorm.weight", "LayerNorm.gamma").replace("LayerNorm.bias", "LayerNorm.beta")
-    for x in [name.clone(), old] { for before in ["", "bert.", "roberta."] {
+    for x in [name.clone(), old] { for before in ["", "bert.", "roberta.", "model."] {
         if w.tensors.lookup("$before$x") is .Some(t) { return .Some(t) }
     } }
     .None
@@ -171,11 +232,14 @@ priv fn add_numbers(mut out: std.bytes.Bytes, all: [f32]) {
 }
 
 priv fn Weights.add_linear(w: Weights, mut out: std.bytes.Bytes, file: [u8], name: str, from: u64, to: u64) fails { Error } {
-    let all: Vec<f32> = w.numbers(file, "$name.weight", from * to)?
+    add_matrix(mut out, from, to, w.numbers(file, "$name.weight", from * to)?, w.numbers(file, "$name.bias", to)?)
+}
+
+priv fn add_matrix(mut out: std.bytes.Bytes, from: u64, to: u64, matrix: [f32], plus: [f32]) {
     let cells: Vec<u8> = []
-    lay_out(from, to, all, 0, 1, from, mut cells)
+    lay_out(from, to, matrix, 0, 1, from, mut cells)
     add_section(mut out, cells)
-    add_numbers(mut out, w.numbers(file, "$name.bias", to)?)
+    add_numbers(mut out, plus)
 }
 
 priv fn Weights.add_norm(w: Weights, mut out: std.bytes.Bytes, file: [u8], name: str, n: u64) fails { Error } {

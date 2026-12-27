@@ -99,15 +99,18 @@ A missing word inside a phrase marks a stop word. The formatter tries phrases
 first and then gives complete words priority over prefixes. Dropping terms while
 ranking does not remove them from the formatter's input.
 
-Meilisearch marks words with typos only for terms whose typos the search looked for. With
-the strategy `last` that ends at the first word that no document has together with all words
-before it, so `lacking(source, settings, q, answer)` reads from the hits how many words the
-best document lacks. It costs nothing on the first page, and one more search on a later page
-whose hits all lack words. Which of a term's words a beginning belongs to, and so how much of it
-is marked, depends on the order in which Meilisearch came across them. The words with a
-beginning that 100 words share aren't marked at all, unless that beginning is a word itself.
-In `conformance/format/searches.py` 7 of 578,000 hits are still marked differently, mostly because of
-joins that skip a word that documents have, but not together with the words before it.
+Meilisearch marks words with typos only for terms whose typos the search looked for. With the
+strategy `last` that ends at the first word that no document has together with all words before
+it, so `lacking(source, settings, q, answer)` reads from the hits how many words the best
+document lacks. It costs nothing on the first page, and one more search on a later page whose
+hits all lack words. A join that is looked at last isn't searched for typos either if no
+document is left that the words by themselves didn't find. `terms` counts them, so its source
+needs the filter of the search; only the few joins that have typos cost these two searches.
+Which of a term's words a beginning belongs to, and so how much of it is marked, depends on the
+order in which Meilisearch came across them. The words with a beginning that 100 words share
+aren't marked at all, unless that beginning is a word itself.
+In `conformance/format/searches.py` one of 674,000 hits is still marked differently, on a later page
+of a search that ranks by sort and proximity before words.
 
 The index reader can keep one posting cursor per spelling class when words
 and typos come first. With `all`, no word can be dropped, so the first rule
@@ -119,11 +122,21 @@ five bit planes add the edit counts for 64 documents at a time. Competing paths
 stay together because the next rule needs all their winners. Only buckets
 through the end of the page need positions, except for verifying splits.
 For a broad union the reader scans the lists once and decodes positions
-only where the selection bitmap has a bit set. If the tie is too large
-for the pool, a full page made from the cheapest spelling of each
-remaining word can have a single surviving path. The scorer keeps the
-best hits from each window while preserving the typo maximum from all
-paths that won on words. Other ties go back to the regular bucket evaluator.
+only where the selection bitmap has a bit set. When a tie overflows the
+pool, try filling the page with the cheapest spelling of each remaining
+word on a single path. The scorer keeps only the best hits from each
+window while preserving the typo maximum from all paths that won on
+words. A small page with hundreds of unedited matches on one unjoined
+path can use this approach even if the tie fits in the pool. In that
+case all its document numbers are known and already filtered, so seek
+straight to their positions.
+
+When the cheapest spellings leave the page short after dropping words,
+keep all paths that won the words rule. A frequency tie needs these
+paths from the start because they can omit different words. Exclude
+documents already ranked and read positions only for the tie in each
+window. The regular bucket evaluator then resumes at typo with the
+original word positions, without recounting frequencies.
 
 For one prefix, enough literal matches at position zero in the highest
 priority field can settle a page. An extension can promote a literal match

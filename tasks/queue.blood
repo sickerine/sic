@@ -4,8 +4,8 @@ namespace sic.tasks
 // the rest in the log. Three records are its own:
 //
 //   TASK     u32 uid, u8 kind, i64 enqueued, text index, text new name, u8 whether there's metadata,
-//            text metadata, text job as JSON
-//   PAST     what TASK has, then u8 status, u32 canceled by, i64 started, i64 finished, u32 batch,
+//            text metadata, text job as JSON, text the task's documents if they aren't many
+//   PAST     what TASK has but no documents, then u8 status, u32 canceled by, i64 started, i64 finished, u32 batch,
 //            text details, text error: a task that was over when this was written
 //   BATCH    u32 uid, i64 started, i64 finished, i64 first and last enqueued, u32 kinds, u8 statuses,
 //            u32 how many indexes, their texts, text effects as JSON, text shown, u32 how many
@@ -41,6 +41,8 @@ struct Row {
     size: u32 = 0
     done_size: u32 = 0
     done: u64 = 0
+    /// How many bytes of documents follow the task in the log.
+    body: u32 = 0
 }
 
 fn Row.is_over(r: Row) -> bool { r.status is .Succeeded | .Failed | .Canceled }
@@ -105,6 +107,7 @@ linear struct Queue {
     /// Counts changes of tasks' status, and the last of them.
     changes: u64
     recent: std.VecDeque<u32>
+    commits: Commits
     /// How many records were written, for `Flusher`.
     written: u64
     /// Set at the next change, then replaced.
@@ -115,7 +118,7 @@ priv const RECENT: u64 = 100_000
 
 fn Queue.new(move log: Log) -> Queue {
     Queue {
-        log: move log, rows: [], batches: [], names: [], places: Map.new(), swaps: Map.new(), open: [], waiting: Vec.filled<u64>(KINDS.len(), 0), doing: .None, changes: 0, recent: std.VecDeque.new(), written: 0
+        log: move log, rows: [], batches: [], names: [], places: Map.new(), swaps: Map.new(), open: [], waiting: Vec.filled<u64>(KINDS.len(), 0), doing: .None, changes: 0, recent: std.VecDeque.new(), commits: Commits.new(), written: 0
         bell: Shared.new(std.sync.WaitFlag.new())
     }
 }
@@ -178,10 +181,12 @@ fn Queue.next_uid(q: Queue) -> u32 { if q.rows.len() == 0 { 0 } else { q.rows[q.
 
 fn Queue.next_batch(q: Queue) -> u32 { if q.batches.len() == 0 { 0 } else { q.batches[q.batches.len() - 1].uid + 1 } }
 
-/// Adds a task. It counts as enqueued at once, and survives a crash after the next sync.
-fn Queue.add(mut q: Queue, uid: u32, job: Job, metadata: Option<str>, enqueued: i64) needs { std.sys.Fs } fails { Error } {
+/// Adds a task. It counts as enqueued at once, and survives a crash after the next sync, as does the `body` with its
+/// documents if it's given.
+fn Queue.add(mut q: Queue, uid: u32, job: Job, metadata: Option<str>, enqueued: i64, body: [u8] = []) needs { std.sys.Fs } fails { Error } {
     let b = std.bytes.Bytes.new()
     push_task(mut b, TASK, Row { uid, kind: job.kind(), enqueued, noted: metadata is .Some(_) }, job.index() ?? "", job.new_name() ?? "", metadata ?? "", std.json.encode(job))
+    push_body(mut b, body)
     let at: u64 = q.append(b)?
     q.take_task(b, at)
     q.open.push(uid)
@@ -216,6 +221,14 @@ priv fn push_task(mut b: std.bytes.Bytes, tag: u8, r: Row, index: str, other: st
     push_text(mut b, job)
 }
 
+priv fn push_body(mut b: std.bytes.Bytes, body: [u8]) {
+    b.push_u32_le(body.len().to_u32())
+    b.push_bytes(body)
+}
+
+/// The documents that the log has with a task.
+fn Queue.body(q: Queue, r: Row) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } { q.log.read(r.at + r.size.to_u64() + 4, r.body.to_u64())? }
+
 priv fn push_past(mut b: std.bytes.Bytes, r: Row, details: str, error: str) {
     b.push_byte(r.status.number().to_u8())
     b.push_u32_le(r.canceled_by)
@@ -247,7 +260,7 @@ fn Queue.take_task(mut q: Queue, record: [u8], at: u64) {
         row.batch = f.small()
         row.done = at + f.r.pos()
         row.done_size = (record.len() - f.r.pos()).to_u32()
-    }
+    } else { row.body = f.small() }
     q.rows.push(row)
 }
 
@@ -266,14 +279,13 @@ priv fn Queue.note_swaps(mut q: Queue, uid: u32, job: str) {
 /// Marks tasks as being processed. Nothing of that is written, for after a crash they start again.
 fn Queue.begin(mut q: Queue, uids: [u32], started: i64, strategy: str) -> u32 {
     let uid: u32 = q.next_batch()
-    let b = BatchRow { uid, started, first: std.i64.MAX, last: std.i64.MIN, kinds: 0, indexes: [] }
+    let b = BatchRow.new(uid, started)
     for u in uids {
         let .Some(i) = q.find(u) else { continue }
         q.rows[i].status = .Processing
         q.rows[i].batch = uid
         q.rows[i].started = started
-        b.include(q.rows[i])
-        for n in q.swaps.lookup(u) ?? [] { b.touch(n) }
+        q.include(mut b, q.rows[i])
     }
     q.batches.push(b)
     q.doing = .Some(Doing { uid, started, uids: uids.to_vec(), strategy: strategy.clone() })
@@ -281,11 +293,15 @@ fn Queue.begin(mut q: Queue, uids: [u32], started: i64, strategy: str) -> u32 {
     uid
 }
 
-priv fn BatchRow.include(mut b: BatchRow, r: Row) {
+priv fn BatchRow.new(uid: u32, started: i64) -> BatchRow { BatchRow { uid, started, first: std.i64.MAX, last: std.i64.MIN, kinds: 0, indexes: [] } }
+
+/// Adds what a task is about to a batch.
+priv fn Queue.include(q: Queue, mut b: BatchRow, r: Row) {
     b.first = std.num.min(b.first, r.enqueued)
     b.last = std.num.max(b.last, r.enqueued)
     b.kinds = b.kinds | (1u32 << r.kind.number().to_u32())
     for i in [r.index, r.other] { if i != NONE { b.touch(i) } }
+    if r.kind == .IndexSwap { for n in q.swaps.lookup(r.uid) ?? [] { b.touch(n) } }
 }
 
 priv fn BatchRow.touch(mut b: BatchRow, index: u32) { if !b.indexes.contains(index) { b.indexes.push(index) } }
@@ -320,7 +336,7 @@ fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64
         let .Some(r) = q.find(e.uid) else { continue }
         let row: Row = q.rows[r]
         // Canceled tasks join the batch of their cancelation.
-        batch.include(row)
+        q.include(mut batch, row)
         row.status = e.status
         rows.push(row)
         details.push(e.details.clone())
@@ -334,12 +350,14 @@ fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64
     b.push_u32_le((endings.len() + amended.len()).to_u32())
     for e in endings { push_entry(mut b, e, 0) }
     for e in amended { push_entry(mut b, e, AMENDED) }
+    q.log_commits(false)?
     let at: u64 = q.append(b)?
     (b, at)
 }
 
 /// Shows what `finish` wrote.
 fn Queue.publish(mut q: Queue, record: [u8], at: u64) -> Effects {
+    q.logged()
     q.doing = .None
     q.batches.truncate(q.batches.len() - 1)
     let (effects, over) = q.take_batch(record, at)
@@ -366,14 +384,32 @@ fn Queue.reopen(mut q: Queue) {
 }
 
 /// Drops tasks, and the batches that have no tasks left. A dump can have batches that never had any; those stay.
+/// Other batches are no longer found by what only their deleted tasks were about.
 priv fn Queue.forget(mut q: Queue, runs: [u32]) {
-    let emptied: Map<u32, bool> = Map.new()
-    let last: u32 = NONE
-    for r in q.rows { if r.batch != last && in_runs(runs, r.uid) { emptied.insert(r.batch, true); last = r.batch } }
+    let places: Map<u32, u64> = Map.new()
+    // What all deleted tasks were about, and per batch what those left are.
+    let gone = BatchRow.new(NONE, 0)
+    let left: Vec<BatchRow> = []
+    for r in q.rows {
+        if !in_runs(runs, r.uid) { continue }
+        q.include(mut gone, r)
+        if places.contains(r.batch) { continue }
+        places.insert(r.batch, left.len())
+        left.push(BatchRow.new(r.batch, 0))
+    }
     q.rows.retain { r => !in_runs(runs, r.uid) }
-    last = NONE
-    for r in q.rows { if r.batch != last { let _ = emptied.remove(r.batch); last = r.batch } }
-    q.batches.retain { b => !emptied.contains(b.uid) }
+    for r in q.rows {
+        let .Some(i) = places.lookup(r.batch) else { continue }
+        q.include(mut left[i], r)
+        left[i].statuses = left[i].statuses | (1u8 << r.status.number().to_u8())
+    }
+    q.batches.retain { b => match places.lookup(b.uid) { .Some(i) => left[i].kinds != 0, .None => true } }
+    for b in mut q.batches {
+        let .Some(i) = places.lookup(b.uid) else { continue }
+        b.kinds = b.kinds & left[i].kinds
+        b.statuses = b.statuses & left[i].statuses
+        b.indexes.retain { n => !gone.indexes.contains(n) || left[i].indexes.contains(n) }
+    }
     for u in q.swaps.keys() { if in_runs(runs, u) { let _ = q.swaps.remove(u) } }
 }
 
@@ -488,8 +524,8 @@ priv fn Queue.rename(mut q: Queue, s: Exchange, before: u32) {
 
 /// Bytes of the log that rows point to.
 fn Queue.living(q: Queue) -> u64 {
-    let n: u64 = 0
-    for r in q.rows { n += (r.size + r.done_size).to_u64() }
+    let n: u64 = q.commits.size()
+    for r in q.rows { n += (r.size + r.done_size + if r.is_over() { 0 } else { r.body }).to_u64() }
     for b in q.batches { n += b.size.to_u64() }
     n
 }
@@ -510,7 +546,7 @@ fn Queue.write_to(q: Queue, mut log: Log) needs { std.sys.Fs } fails { Error } {
         if r.is_over() {
             let e = Fields.new(q.log.read(r.done, r.done_size.to_u64())?)
             push_past(mut b, r, e.text(), e.text())
-        }
+        } else { push_body(mut b, q.body(r)?) }
         let _ = log.append(b)?
     }
     for row in q.batches {

@@ -27,7 +27,19 @@ from score import WORK, arguments, program, report
 HERE = Path(__file__).resolve().parent
 OFFICIAL = HERE / "official"
 SOURCE = os.environ.get("MEILISEARCH_SOURCE", "https://github.com/meilisearch/meilisearch")
-CHECKOUT = WORK / "meilisearch"
+
+
+def version():
+    """Tells apart what has been changed for the tests, so that worktrees don't rebuild each other's."""
+    seen = hashlib.sha256()
+    for path in sorted(OFFICIAL.rglob("*")):
+        if path.is_file() and path.name != "left-out.txt" and "__pycache__" not in path.parts:
+            seen.update(str(path.relative_to(OFFICIAL)).encode() + b"\0" + path.read_bytes())
+    return seen.hexdigest()[:12]
+
+
+CHECKOUT = WORK / f"meilisearch-{version()}"
+BIN = CHECKOUT / "built"
 
 # Test programs: package, name of the target, and what goes before the names of its tests.
 PROGRAMS = [
@@ -42,26 +54,14 @@ TOO_LATE = re.compile(r"^(task \d+ doesn't finish|the test took more than|.* got
 
 
 def set_up():
-    """Fetches, patches and builds, unless that's done. The lock it returns keeps others from
-    changing the checkout during a run."""
+    """Fetches, patches and builds, unless that's done."""
+    if BIN.exists():
+        return
     WORK.mkdir(parents=True, exist_ok=True)
-    version = hashlib.sha256()
-    for path in sorted(OFFICIAL.rglob("*")):
-        if path.is_file() and path.name != "left-out.txt" and "__pycache__" not in path.parts:
-            version.update(str(path.relative_to(OFFICIAL)).encode() + b"\0" + path.read_bytes())
-    version = version.hexdigest()
-    built = WORK / "built"
-    lock = open(WORK / "lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_SH)
-    if built.exists() and built.read_text() == version:
-        return lock
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    if not (built.exists() and built.read_text() == version):
-        built.unlink(missing_ok=True)
-        build()
-        built.write_text(version)
-    fcntl.flock(lock, fcntl.LOCK_SH)
-    return lock
+    with open(WORK / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not BIN.exists():
+            build()
 
 
 def build():
@@ -76,12 +76,14 @@ def build():
     subprocess.run([*git, "clean", "-fdq", "crates"], check=True)
     subprocess.run([sys.executable, str(OFFICIAL / "prepare.py"), str(CHECKOUT)], check=True)
     print("building the tests", file=sys.stderr)
-    (WORK / "bin").mkdir(exist_ok=True)
+    built = CHECKOUT / "built.new"
+    shutil.rmtree(built, ignore_errors=True)
+    built.mkdir()
     wanted = {(package, target) for package, target, _ in PROGRAMS}
     for package in dict.fromkeys(package for package, _, _ in PROGRAMS):
         # Apart, because together they'd get each other's features of shared libraries.
         command = ["cargo", "test", "--locked", "-p", package, "--no-run", "--message-format=json"]
-        environment = {**os.environ, "CARGO_TARGET_DIR": str(WORK / "target")}
+        environment = {**os.environ, "CARGO_TARGET_DIR": str(CHECKOUT / "target")}
         environment.setdefault("CARGO_BUILD_JOBS", "6")
         environment |= {"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_INCREMENTAL": "0"}
         done = subprocess.run(command, cwd=CHECKOUT, env=environment, stdout=subprocess.PIPE, text=True)
@@ -90,9 +92,10 @@ def build():
             sys.exit("".join(m["message"]["rendered"] or "" for m in messages if m["reason"] == "compiler-message"))
         for message in messages:
             if message.get("executable") and (package, message["target"]["name"]) in wanted:
-                shutil.copy2(message["executable"], WORK / "bin" / f"{package}-{message['target']['name']}")
+                shutil.copy2(message["executable"], built / f"{package}-{message['target']['name']}")
     # Many gigabytes, and of no use until the patch changes.
-    shutil.rmtree(WORK / "target")
+    shutil.rmtree(CHECKOUT / "target")
+    built.rename(BIN)
 
 
 def left_out():
@@ -127,7 +130,7 @@ def run_program(program, names, binary, jobs, folder):
         "NO_COLOR": "1",
     }
     environment.pop("RUST_BACKTRACE", None)
-    command = [str(WORK / "bin" / f"{package}-{target}"), "--test-threads", str(jobs), "--exact"]
+    command = [str(BIN / f"{package}-{target}"), "--test-threads", str(jobs), "--exact"]
     command += [name.removeprefix(prefix) for name in names]
     results, output, reading = {}, collections.defaultdict(list), None
     process = subprocess.Popen(
@@ -191,13 +194,13 @@ def main():
     parser.add_argument("--left-out", action="store_true", help="also run what left-out.txt leaves out")
     options = parser.parse_args()
     options.binary = program(options.binary)
-    lock = set_up()
+    set_up()
 
     rules = {} if options.left_out else left_out()
     results, selected = {}, []
     for tests in PROGRAMS:
         package, target, prefix = tests
-        listing = [str(WORK / "bin" / f"{package}-{target}"), "--list", "--format", "terse"]
+        listing = [str(BIN / f"{package}-{target}"), "--list", "--format", "terse"]
         listing = subprocess.run(listing, check=True, capture_output=True, text=True).stdout
         names = [prefix + line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
         names = [name for name in names if options.filter in name]
@@ -225,7 +228,6 @@ def main():
                 unsteady += [name for name in suspects if again[name][0] == "passed"]
                 found |= again
             results |= found
-    lock.close()
     seconds = time.monotonic() - started
 
     states = {name: state for name, (state, _) in results.items()}
