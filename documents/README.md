@@ -38,6 +38,8 @@ sic.documents.write_lengths(lengths, mut table)
   end in the concatenation. Check the end against its length before slicing.
 - `model.decode(record: [u8], mut out: std.bytes.Bytes)` replaces out with one
   JSON object. Walk the local numbers in order to scan a segment.
+  `model.append(record: [u8], mut out: std.bytes.Bytes)` appends it instead,
+  preserving earlier records and separators in a response buffer.
 - `model.field(record: [u8], name: str, mut out: std.bytes.Bytes) -> bool`
   returns the JSON value of a top-level key, including null. Absence empties
   the buffer and returns false. For a known object layout the reader skips
