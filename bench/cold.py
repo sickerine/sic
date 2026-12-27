@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "eng
 import machine
 from bench import SETS, questions
 
-FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8", b"SIC.S9.2", b"SIC.N9.2"}
+FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8", b"SIC.S9.1", b"SIC.N9.1", b"SIC.S9.2", b"SIC.N9.2"}
 SHIM = """
 #define _GNU_SOURCE
 #include <sys/mman.h>
@@ -49,8 +49,11 @@ def parts(path):
         documents, columns, words, vectors, _ = u64s(size - 40, 5)
         table = u64s(columns - 8, 1)[0]
         inside = [words + x for x in u64s(vectors - 56, 6)]
-        rows = u64s(inside[0], 1)[0]
+        header = u64s(inside[0], 1)[0]
+        rows = header & ((1 << 63) - 1)
         prefix = u64s(inside[0] + 8, 1)[0] if rows else 0
+        if header >> 63:
+            prefix >>= 30
         spans = 0
         if prefix and not magic.endswith(b"6.1"):
             f.seek(words + 2)

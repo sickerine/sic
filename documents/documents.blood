@@ -7,30 +7,43 @@ pub enum Error { Json, Size, Model, Record, Table }
 const SAMPLE_LIMIT: u64 = 1024 * 1024
 const TREE_LIMIT: u64 = 6 * 1024 * 1024
 const LIMIT: u64 = 100 * 1024 * 1024
-const FORMAT: u64 = 0x42434f44434953
+// Older models can still be read. The first has heads of four bytes, both spell as in older.blood.
+const FIRST: u64 = 0x42434f44434953
+const SECOND: u64 = 0x43434f44434953
+const FORMAT: u64 = 0x44434f44434953
 
 /// A checked model's identity, kept with the mapping that contains it.
 @derive(Copy)
 pub struct Prepared {
     priv size: u64
     priv hash: u64
+    priv format: u64 = FIRST
 }
 
 /// A dictionary borrowed by any number of readers or writers.
 pub struct Model {
     priv bytes: [u8]
+    // Whether a record begins with a short length, and whether records can be written.
+    priv compact: bool = false
+    priv current: bool = true
+    priv summed: bool = true
     priv hash: u64
 }
 
 /// Checks the whole model once, when opening its file.
 pub fn Prepared.read(bytes: [u8]) -> Prepared fails { Error } {
-    if bytes.len() == 0 { return Prepared { size: 0, hash: FORMAT } }
-    if bytes.len() < 16 || std.bytes.load_u64_le(bytes, 0) != FORMAT { fail Error.Model }
-    let hash = std.hash.wyhash(bytes[16..], FORMAT)
+    if bytes.len() == 0 { return Prepared { size: 0, hash: FIRST } }
+    if bytes.len() < 16 { fail Error.Model }
+    let format = std.bytes.load_u64_le(bytes, 0)
+    if format != FORMAT && format != SECOND && format != FIRST { fail Error.Model }
+    let hash = std.hash.wyhash(bytes[16..], format)
     if hash != std.bytes.load_u64_le(bytes, 8) { fail Error.Model }
-    validate(bytes[16..])?
-    Prepared { size: bytes.len(), hash }
+    validate(bytes[16..], format != FORMAT)?
+    Prepared { size: bytes.len(), hash, format }
 }
+
+/// Whether records can be written with this model. An older one can only be read.
+pub fn Prepared.writes(p: Prepared) -> bool { p.size == 0 || p.format == FORMAT }
 
 /// The size of the model it was read from.
 pub fn Prepared.bytes(p: Prepared) -> u64 { p.size }
@@ -39,13 +52,19 @@ pub fn Prepared.bytes(p: Prepared) -> u64 { p.size }
 pub fn Prepared.model(p: Prepared, bytes: [u8]) -> Model from { bytes } fails { Error } {
     if bytes.len() != p.size { fail Error.Model }
     if bytes.len() == 0 { return Model { bytes, hash: p.hash } }
-    if std.bytes.load_u64_le(bytes, 0) != FORMAT || std.bytes.load_u64_le(bytes, 8) != p.hash { fail Error.Model }
-    Model { bytes: bytes[16..], hash: p.hash }
+    if std.bytes.load_u64_le(bytes, 0) != p.format || std.bytes.load_u64_le(bytes, 8) != p.hash { fail Error.Model }
+    Model { bytes: bytes[16..], hash: p.hash, compact: p.format != FIRST, current: p.writes() }
 }
 
 /// Checks and borrows a model. Empty bytes need no training.
 pub fn Model.open(bytes: [u8]) -> Model fails { Error } {
     Prepared.read(bytes)?.model(bytes)?
+}
+
+/// The same model for records without a checksum, whose bytes somebody else checks.
+/// Reading a damaged one fails or gives wrong bytes.
+pub fn Model.unsummed(m: Model) -> Model from { m } {
+    Model { bytes: m.bytes, hash: m.hash, compact: m.compact, current: m.current, summed: false }
 }
 
 /// Appends one independent record. On error leaves the destination unchanged.
@@ -58,17 +77,8 @@ pub fn Model.encode(m: Model, json: [u8], mut out: std.bytes.Bytes) fails { Erro
 /// Appends a validated JSON object after normalize has resolved duplicate keys.
 /// The caller must have checked syntax, depth and surrogate pairs.
 pub fn Model.encode_clean(m: Model, json: [u8], mut out: std.bytes.Bytes) fails { Error } {
-    if json.len() > LIMIT { fail Error.Size }
-    let src = json
-    let start = out.len()
-    out.push_u32_le(src.len().to_u32())
-    if m.bytes.len() != 0 && src.len() <= TREE_LIMIT { compress(m.bytes, src, mut out) }
-    if out.len() == start + 4 || out.len() - start >= src.len() + 4 {
-        out.truncate(start + 4)
-        out.push_bytes(src)
-    }
-    let hash = std.hash.wyhash(out.view_range(start, out.len()), m.hash)
-    out.push_u64_le(hash)
+    let e = Encoder.new()
+    e.encode(m, Symbols.new(), json, mut out)?
 }
 
 /// Replaces out with the JSON object in one record.
@@ -79,33 +89,43 @@ pub fn Model.decode(m: Model, record: [u8], mut out: std.bytes.Bytes) fails { Er
 
 /// Append one JSON object after any bytes already in out.
 pub fn Model.append(m: Model, record: [u8], mut out: std.bytes.Bytes) fails { Error } {
-    let n = m.length(record)?
-    let body = record[..record.len() - 8]
-    if n == body.len() - 4 { out.push_bytes(body[4..]) }
-    else if out.len() <= std.u32.MAX.to_u64() - n { expand(m.bytes, body[4..], n, mut out)? }
+    let (n, head) = m.length(record)?
+    let data = m.body(record)[head..]
+    if n == data.len() { out.push_bytes(data) }
+    else if out.len() <= std.u32.MAX.to_u64() - n { expand(m.bytes, data, n, mut out)? }
     else {
         // Copy references within a record use 32-bit offsets.
         let temp = std.bytes.Bytes.new()
-        expand(m.bytes, body[4..], n, mut temp)?
+        expand(m.bytes, data, n, mut temp)?
         out.push_bytes(temp)
     }
 }
 
-priv fn Model.length(m: Model, record: [u8]) -> u64 fails { Error } {
+@inline
+priv fn Model.body(m: Model, record: [u8]) -> [u8] from { record } { if m.summed { record[..record.len() - 8] } else { record } }
+
+// The JSON's length, and where the body begins.
+priv fn Model.length(m: Model, record: [u8]) -> (u64, u64) fails { Error } {
     let end = record.len()
-    if end < 12 || end > LIMIT + 12 { fail Error.Record }
-    let body = record[..end - 8]
-    if std.hash.wyhash(body, m.hash) != std.bytes.load_u64_le(record, end - 8) { fail Error.Record }
-    let n = std.bytes.load_u32_le(body, 0).to_u64()
-    if n < 2 || n > LIMIT { fail Error.Record }
-    n
+    if end < (if m.summed { 12 } else { 4 }) || end > LIMIT + 14 { fail Error.Record }
+    let body = m.body(record)
+    if m.summed && std.hash.wyhash(body, m.hash) != std.bytes.load_u64_le(record, end - 8) { fail Error.Record }
+    let head = if m.compact { 2u64 } else { 4u64 }
+    let n = if m.compact { word16(body, 0) } else { word32(body, 0) }
+    if m.compact && n == 65535 {
+        if body.len() < 6 { fail Error.Record }
+        head = 6
+        n = word32(body, 2)
+    }
+    if n < 2 || n > LIMIT || body.len() - head > n { fail Error.Record }
+    (n, head)
 }
 
 /// Replaces out with one top-level JSON value, or empties it and returns false on a miss.
 pub fn Model.field(m: Model, record: [u8], name: str, mut out: std.bytes.Bytes) -> bool fails { Error } {
     out.clear()
-    let n = m.length(record)?
-    let data = record[4..record.len() - 8]
+    let (n, head) = m.length(record)?
+    let data = m.body(record)[head..]
     if n != data.len() { return select_field(m.bytes, data, n, name, mut out)? }
     select_raw(data, name, mut out)?
 }
@@ -133,8 +153,8 @@ priv fn locate(json: [u8], name: str) -> (u64, u64) fails { std.json.Bad } {
 /// Replaces out with a JSON object of selected top-level fields in stored order.
 pub fn Model.fields(m: Model, record: [u8], mut pick: Selection, mut out: std.bytes.Bytes) fails { Error } {
     out.clear()
-    let n = m.length(record)?
-    let data = record[4..record.len() - 8]
+    let (n, head) = m.length(record)?
+    let data = m.body(record)[head..]
     out.push_byte('{')
     if data.len() == n {
         try { pick.raw(data, mut out)? } catch { _ => fail Error.Record }
