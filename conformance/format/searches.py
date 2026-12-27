@@ -1,13 +1,14 @@
 """Compares what two servers mark, crop and place in the hits of the same searches, with typos and
 beginnings of words, where it depends on the words that a search takes for matches.
 
-usage: searches.py MEILISEARCH SIC FOLDER [--seed N] [--documents N] [--words N] [--queries N] [--show N]
+usage: searches.py MEILISEARCH SIC FOLDER [--seed N] [--documents N] [--words N] [--queries N] [--show N] [--texts FILE]
 
 Both are started on free ports with their databases in FOLDER, which has to be new or empty. Only
-hits that both found are compared.
+hits that both found are compared. Texts are made up, or taken from FILE, a JSON string to a line, with searches for
+parts of them, also with other widths, Kana and typos.
 """
 
-import argparse, json, random, sys, urllib.error
+import argparse, json, random, sys, unicodedata, urllib.error
 
 from compare import Server, differences
 
@@ -24,6 +25,23 @@ def change(r, w):
     return w[:r.randint(1, len(w))] if r.random() < 0.3 else w
 
 
+def part(r, text):
+    """A few letters of a text, as somebody else might write them."""
+    i = r.randrange(len(text) or 1)
+    w = text[i:i + r.randint(1, 8)] or "a"
+    way = r.randrange(8)
+    if way == 0:
+        w = unicodedata.normalize("NFKC", w)
+    elif way == 1:
+        w = "".join(chr(ord(c) + 0x60) if "ぁ" <= c <= "ゖ" else chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in w)
+    elif way == 2:
+        w = "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in w)
+    elif way == 3 and len(w) > 2:
+        i = r.randrange(len(w))
+        w = r.choice([w[:i] + w[i + 1:], w[:i] + w[i:i + 2][::-1] + w[i + 2:], w[:i] + r.choice(text) + w[i:], w[:i] + " " + w[i:]])
+    return w
+
+
 def main():
     a = argparse.ArgumentParser()
     for x in ("meilisearch", "sic", "folder"):
@@ -33,6 +51,7 @@ def main():
     a.add_argument("--words", type=int, default=40, help="how many different words; from about 1500 on many beginnings are common")
     a.add_argument("--queries", type=int, default=2000)
     a.add_argument("--show", type=int, default=3)
+    a.add_argument("--texts")
     a = a.parse_args()
     r = random.Random(a.seed)
     words = ["".join(r.choice(LETTERS) for _ in range(r.randint(2, 10))) for _ in range(a.words)]
@@ -40,7 +59,13 @@ def main():
     words += [change(r, w) for w in words for _ in range(3)]
     words += [r.choice(words) + r.choice(words) for _ in range(20)] + OTHERS * r.choice([1, 1, 8])
 
+    texts = [x for x in map(json.loads, open(a.texts)) if x] if a.texts else []
+    if texts:
+        words = [part(r, r.choice(texts)) for _ in words]
+
     def text():
+        if texts:
+            return r.choice(texts)[:r.choice([60, 300, 1000])]
         return "".join(r.choice(words) + r.choice(BETWEEN) for _ in range(r.choice([2, 6, 20])))
 
     documents = [{"id": i, "n": r.randrange(6), "t": text(), "u": [text() for _ in range(r.randint(0, 2))]} for i in range(a.documents)]
@@ -66,6 +91,8 @@ def main():
                 there = r.choice(documents)["t"].split(" ")
                 i = r.randrange(len(there))
                 q = " ".join(r.choice([w, w, change(r, w or "a")]) for w in there[i:i + r.randint(2, 4)])
+            if texts and r.random() < 0.7:
+                q = " ".join(part(r, r.choice(documents)["t"]) for _ in range(r.randint(1, 3)))
             if r.random() < 0.1:
                 q = f'"{q}"'
             if r.random() < 0.2:
