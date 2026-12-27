@@ -12,8 +12,7 @@ sic answers over HTTP, except for what it can't do there yet: scores as Lucene h
 bench/bm25/build.sh makes, without HTTP.
 
 WORK, SIC and LUCENE in the environment are the folder to work in and the two programs. MEMORY (bytes), HEAP (such as 4g),
-CLIENTS, BULK (megabytes), SETTINGS (JSON, for the index of Elasticsearch) and AHEAD (see `lucene`) change how it's run.
-Linux, as root, see machine.py. Results go to WORK/results.json.
+CLIENTS, BULK (megabytes) and SETTINGS (JSON, for the index of Elasticsearch) change how it's run. Linux, as root, see machine.py. Results go to WORK/results.json.
 """
 import json, math, multiprocessing, os, random, statistics, subprocess, sys, threading, time
 import machine
@@ -294,7 +293,7 @@ class Ours(Sic):
 
     def program_asker(self):
         """Starts the program, which answers one question at a time. Asking returns the answer and the time until it was there."""
-        p = subprocess.Popen([LUCENE, "answer", self.store(), self.data + "/side", json.dumps(FILTERABLE), os.environ.get("AHEAD", "rows")], stdin=subprocess.PIPE,
+        p = subprocess.Popen([LUCENE, "answer", self.store(), self.data + "/side", json.dumps(FILTERABLE)], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True, preexec_fn=self.group.enter)
         p.stdout.readline()
 
