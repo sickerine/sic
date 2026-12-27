@@ -116,7 +116,10 @@ search on a later page whose hits all lack words. A join isn't searched for typo
 page was full before the search got to it, or if no document was left there that it hadn't found
 yet. `terms` finds out which documents these are, so its source needs the filter of the search;
 only the few joins that have typos need that, and what each word is in is
-read once a window for all of these questions. With a sort before words Meilisearch
+read once a window for all of these questions. With the words of the page that is to be marked, which
+the server gives if they're at most 64 KB, `terms` only looks up typos and cuts of terms that have one
+there, and takes a document with all words before one as proof that the search got to it. Where the
+page can't tell, all is looked up as without it. With a sort before words Meilisearch
 starts over for each group of documents that sort the same, while `terms` takes all as one group,
 so there a join's typo is sometimes still marked differently. Without such a sort it was in 4 of 40,000
 made-up searches that repeat words.

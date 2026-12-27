@@ -20,6 +20,9 @@ pub fn Segment.each_word(s: Segment, prefix: [u8], emit: ([u8], Rows) -> ()) {
     }
 }
 
+/// Visits the rows of every word beginning with the prefix, itself included.
+pub fn Segment.each_beginning(s: Segment, prefix: [u8], emit: (Rows) -> ()) { s.dictionary().prefix_lists(prefix) { list, _ => emit(Rows { list }) } }
+
 /// How many words a row has in all its fields.
 pub fn Segment.words_of(s: Segment, row: u32) -> u32 {
     let (at, end) = s.count_range(row)
@@ -35,6 +38,16 @@ pub fn Segment.words_of(s: Segment, row: u32) -> u32 {
 
 /// Number of rows, including any removed since the segment was written.
 pub fn Rows.len(r: Rows) -> u64 { r.list.df }
+
+/// Number of rows that haven't been removed.
+pub fn Rows.live(r: Rows, s: Segment) -> u64 {
+    if !s.has_deletions() { return r.list.df }
+    let n = 0u64
+    let (b, rows) = (s.words(), [0u32; 128])
+    let c = r.list.cursor(0)
+    for block in 0..r.list.blocks() { for i in 0..c.read_rows(b, block, mut rows) { if s.alive(rows[i]) { n += 1 } } }
+    n
+}
 
 /// Identifies a posting list within this segment, in dictionary order.
 pub fn Rows.place(r: Rows) -> u64 { r.list.docs }
@@ -79,4 +92,200 @@ pub fn Rows.mark_contiguous(r: Rows, s: Segment, from: u32, end: u32, mut bits: 
     if !s.dense() { return false }
     r.list.bitmap(s, s.global(from), s.global(end - 1).to_u64() + 1, mut bits, false)
     true
+}
+
+/// A place in a list that only moves forward, for reading it one stretch of rows after another.
+@derive(Copy)
+pub struct RowReader {
+    priv list: List
+    /// The first block that can have a row that wasn't asked for yet.
+    priv block: u64 = 0
+}
+
+/// How many rows a stretch has at most.
+pub const STRETCH: u32 = 65536
+
+pub fn Rows.reader(r: Rows) -> RowReader { RowReader { list: r.list } }
+
+/// The last row of the block, or the greatest number if only the block itself can tell.
+@inline
+priv fn RowReader.last(w: RowReader, b: [u8], block: u64) -> u32 {
+    if w.list.width == 0 { std.u32.MAX } else { load32(b, w.list.docs + block * w.list.width.to_u64()).to_u32() }
+}
+
+/// Moves to the first block that reaches `row`. False if there is none.
+@inline
+priv fn RowReader.seek(mut w: RowReader, b: [u8], row: u32) -> bool {
+    let n = w.list.blocks()
+    if w.block >= n { return false }
+    if w.last(b, w.block) >= row { return true }
+    let step = 1u64
+    let lo = w.block + 1
+    let hi = lo
+    while hi < n && w.last(b, hi) < row {
+        lo = hi + 1
+        hi += step
+        step *= 2
+    }
+    hi = std.num.min(hi, n)
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if w.last(b, mid) < row { lo = mid + 1 } else { hi = mid }
+    }
+    w.block = lo
+    lo < n
+}
+
+/// A row from `from` on that isn't past the list's next one, or none if there are no more.
+fn RowReader.next(mut w: RowReader, s: Segment, from: u32) -> Option<u32> {
+    let b = s.words()
+    if !w.seek(b, from) { return .None }
+    .Some(if w.block == 0 { from } else { std.num.max(from, w.last(b, w.block - 1) + 1) })
+}
+
+/// Whether any bit from `lo` to `hi`, both included, is set.
+@inline
+priv fn any_between(bits: [u64], lo: u64, hi: u64) -> bool requires bits.len() == 1024 && lo <= hi && hi < 65536 {
+    let (i, j) = (lo >> 6, hi >> 6)
+    let first = std.u64.MAX << (lo & 63)
+    let last = std.u64.MAX >> (63 - (hi & 63))
+    if i == j { return bits[i] & first & last != 0 }
+    if bits[i] & first != 0 || bits[j] & last != 0 { return true }
+    for k in i + 1..j { if bits[k] != 0 { return true } }
+    false
+}
+
+/// Sets the bits of the list's rows in the stretch that begins with `from`, removed ones too. If there are bits in `among`,
+/// blocks with none of those rows may be left out, and so are those that aren't `wanted`.
+pub fn RowReader.mark(mut w: RowReader, s: Segment, from: u32, among: [u64], mut bits: [u64], wanted: (u64) -> bool)
+    requires bits.len() == 1024 && (among.len() == 0 || among.len() == 1024)
+{
+    let b = s.words()
+    if w.list.single {
+        let at = w.list.docs
+        let row = read_var(b, mut at)
+        if row >= from.to_u64() && row - from.to_u64() < 65536 { bits[(row - from.to_u64()) >> 6] |= 1u64 << ((row - from.to_u64()) & 63) }
+        return
+    }
+    if !w.seek(b, from) { return }
+    let (start, end) = (from.to_u64(), from.to_u64() + 65536)
+    let blocks = w.list.blocks()
+    let rows: [u32; 128] = [0; 128]
+    for block in w.block..blocks {
+        let first = if block == 0 { 0u64 } else { w.last(b, block - 1).to_u64() + 1 }
+        if first >= end { return }
+        let last = w.last(b, block).to_u64()
+        if wanted(block) && (among.is_empty() || any_between(among, std.num.max(first, start) - start, std.num.min(last, end - 1) - start)) {
+            let c = w.list.cursor(0)
+            c.next = block * POSTING_BLOCK
+            let size = c.block(b, false)
+            if c.width == DENSE { add_dense(b, c.at, size, first, start, mut bits) }
+            else {
+                let n = c.read_rows(b, block, mut rows)
+                let (i, j) = (0u64, n)
+                if first < start { while i < j && rows[i] < from { i += 1 } }
+                if last >= end { while i < j && rows[j - 1].to_u64() >= end { j -= 1 } }
+                add_rows(rows, i, j, from, mut bits)
+            }
+        }
+        if last >= end - 1 { return }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn add_rows(rows: [u32; 128], i: u64, j: u64, from: u32, mut bits: [u64]) requires bits.len() == 1024 && j <= 128 {
+    for i in i..j {
+        let bit = rows[i] - from
+        bits[(bit >> 6).to_u64() & 1023] |= 1u64 << (bit & 63).to_u64()
+    }
+}
+
+/// Adds the bits of a block whose first one stands for the row `first`, and which has `size` bytes of them.
+@inline
+priv fn add_dense(b: [u8], at: u64, size: u64, first: u64, start: u64, mut bits: [u64]) requires bits.len() == 1024 {
+    let row = first
+    let left = size
+    let at = at
+    while left != 0 {
+        let word = std.bytes.load_u64_le(b, at)
+        if left < 8 { word &= (1u64 << (8 * left)) - 1 }
+        if row + 64 > start && row < start + 65536 {
+            if row < start { bits[0] |= word >> (start - row) }
+            else {
+                let bit = row - start
+                bits[bit >> 6] |= word << (bit & 63)
+                if bit & 63 != 0 && (bit >> 6) < 1023 { bits[(bit >> 6) + 1] |= word >> (64 - (bit & 63)) }
+            }
+        }
+        row += 64
+        at += 8
+        left -= std.num.min(left, 8)
+    }
+}
+
+/// Adds the list's rows in the stretch that have a bit in `among`, in order.
+fn RowReader.pick(mut w: RowReader, s: Segment, from: u32, among: [u64], mut out: Vec<u32>) requires among.len() == 1024 {
+    let b = s.words()
+    if !w.seek(b, from) { return }
+    let (start, end) = (from.to_u64(), from.to_u64() + 65536)
+    let rows: [u32; 128] = [0; 128]
+    for block in w.block..w.list.blocks() {
+        let first = if block == 0 { 0u64 } else { w.last(b, block - 1).to_u64() + 1 }
+        if first >= end { return }
+        let last = w.last(b, block).to_u64()
+        if !any_between(among, std.num.max(first, start) - start, std.num.min(last, end - 1) - start) { continue }
+        let c = w.list.cursor(0)
+        for i in 0..c.read_rows(b, block, mut rows) {
+            let row = rows[i]
+            if row < from || row.to_u64() >= end { continue }
+            if among[((row - from) >> 6).to_u64()] & (1u64 << ((row - from) & 63).to_u64()) != 0 { out.push(row) }
+        }
+    }
+}
+
+/// Visits those of the rows, which are in order and in the stretch, that the list has, by their place in `rows`.
+@inline
+fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], places: bool, hit: (u64, Cursor) -> ()) {
+    let b = s.words()
+    if !w.seek(b, from) { return }
+    let r = w
+    let own: [u32; 128] = [0; 128]
+    let i = 0u64
+    while i < rows.len {
+        if !r.seek(b, rows[i]) { return }
+        let last = r.last(b, r.block)
+        let c = r.list.cursor(0)
+        c.next = r.block * POSTING_BLOCK
+        let _ = c.block(b, places)
+        // A common word's bits tell without unpacking them.
+        let dense = c.width == DENSE
+        let rest = r.list.cursor(0)
+        let n = if dense { 0u64 } else { rest.read_rows(b, r.block, mut own) }
+        let (j, word) = (0u64, 0u64)
+        while i < rows.len && rows[i] <= last {
+            let row = rows[i]
+            let (there, index) = (false, 0u64)
+            if dense {
+                if row.to_u64() >= c.bits {
+                    let bit = row.to_u64() - c.bits
+                    while word < bit >> 6 { j += std.bytes.load_u64_le(b, c.at + 8 * word).popcount(); word += 1 }
+                    let bits = std.bytes.load_u64_le(b, c.at + 8 * word)
+                    let one = 1u64 << (bit & 63)
+                    there = bits & one != 0
+                    index = j + (bits & (one - 1)).popcount()
+                }
+            } else {
+                while j < n && own[j] < row { j += 1 }
+                there = j < n && own[j] == row
+                index = j
+            }
+            if there {
+                if places { c.select(b, index) }
+                c.row = row
+                hit(i, c)
+            }
+            i += 1
+        }
+    }
 }

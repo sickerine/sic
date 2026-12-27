@@ -122,13 +122,16 @@ def cold(engine, asked, result, save):
     for kind in KINDS:
         if kind not in engine.able or kind not in asked:
             continue
-        times, reads, left = [], [], 0
+        times, reads, kept, left = [], [], [], 0
         for q in asked[kind][-15:]:
             left = max(left, engine.evict())
             before = engine.read()
             times.append(timed(engine, q)[0])
             reads.append([b - a for a, b in zip(before, engine.read())])
-        out[kind] = {**summary(times), "read": statistics.median(r[0] for r in reads), "reads": statistics.median(r[1] for r in reads), "left": left}
+            kept.append(machine.cached_by_kind(engine.data))
+        by = {k: statistics.median(c.get(k, 0) for c in kept) for k in set().union(*kept)}
+        out[kind] = {**summary(times), "read": statistics.median(r[0] for r in reads), "reads": statistics.median(r[1] for r in reads), "left": left,
+                     "by file": {k: v for k, v in sorted(by.items(), key=lambda x: -x[1]) if v}}
         print(f"{kind:12} {out[kind]['p50']:9.2f} {out[kind]['max']:9.2f} ms {out[kind]['read'] / 1024:10.0f} KB in {out[kind]['reads']:4.0f} {left / 1024:8.0f} KB stayed", flush=True)
     engine.stop()
     save()
