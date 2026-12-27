@@ -1,8 +1,10 @@
 namespace sic.documents
 
 // A word can select a short alphabet for the next word. Each header
-// holds the escape weight, first interval and count. Intervals are in
-// word order so both directions can search the same eight-byte entries.
+// holds the escape weight, the place of the first interval and their count.
+// Intervals are in word order, eight bytes each. A longer alphabet has the
+// number of its buckets above the count. They are right before the intervals
+// and each has the number of the interval where its share of 65,536 begins.
 // Zero in the word directory or a spelling means no prediction.
 const PAIRS: u64 = 12
 
@@ -42,6 +44,9 @@ priv fn frequency(s: Sample, word: u64) -> u64 {
     s.counts[RARE + group].get_cloned(word) ?? 0
 }
 
+// Always four or a multiple of it, so that intervals stay at multiples of eight.
+priv fn pair_buckets(n: u64) -> u64 { if n < 6 { 0u64 } else { (n + 15) / 16 * 4 } }
+
 priv struct Next { prev: u64, word: u64, hits: u64, gain: f64 }
 
 // Price the escape as well as each predicted word. Charge for the
@@ -64,14 +69,12 @@ fn Pairs.write(pairs: Pairs, s: Sample, codes: [u64], mut out: std.bytes.Bytes) 
         choices.push(Next { prev, word: code, hits: p.hits, gain: p.hits.to_f64() * ratio.ln() })
     }
     choices.sort_unstable_by { a, b => if a.prev == b.prev { a.word.cmp(b.word) } else { a.prev.cmp(b.prev) } }
-    let headers = std.bytes.Bytes.new()
-    let entries = std.bytes.Bytes.new()
-    let sources: Vec<u64> = []
+    // Where each word's choices are, how often it came, and the weight of all others.
+    let lists: Vec<(u64, u64, u64)> = []
     let charge = 8.0 * 2.0f64.ln() / pairs.scale.to_f64()
-    let lookups: u64 = 0
     let saved: f64 = 0.0
     let i: u64 = 0
-    while i < choices.len() && sources.len() < 65535 {
+    while i < choices.len() {
         let first = i
         let prev = choices[i].prev
         let sum = frequency(s, prev) + 8
@@ -88,34 +91,46 @@ fn Pairs.write(pairs: Pairs, s: Sample, codes: [u64], mut out: std.bytes.Bytes) 
         gain -= (PAIRS + 8 * n).to_f64() * charge
         // Skip alphabets saving less than two bits per lookup.
         if gain <= 2.0f64.ln() * 0.5 * sum.to_f64() { continue }
-        lookups += sum - 8
         saved += gain
-        sources.push(codes[prev - TEXT])
+        lists.push((first, sum, miss))
+    }
+    if saved < 8.0 * 2.0f64.ln() * pairs.rows.to_f64() { return }
+    // What's read together is close together.
+    lists.sort_by { a, b => b.1.cmp(a.1) }
+    lists.truncate(65535)
+    let start = out.len()
+    let headers = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    for l in 0..lists.len() {
+        let (first, sum, miss) = lists[l]
+        let i = first
+        while i < choices.len() && choices[i].prev == choices[first].prev { i += 1 }
+        let n = i - first
+        out.put_u16_le(codes[choices[first].prev - TEXT] - TEXT + 2, (l + 1).to_u16())
         let weight = miss
         let low = 1 + (65535 - n) * weight / sum
+        let size = pair_buckets(n)
+        let table = entries.len()
         headers.push_u32_le(low.to_u32())
-        headers.push_u32_le(entries.len().to_u32())
-        headers.push_u32_le(n.to_u32())
+        headers.push_u32_le((start + PAIRS * lists.len() + table + 2 * size).to_u32())
+        headers.push_u32_le((n | (size << 16)).to_u32())
+        entries.resize(table + 2 * size, 0)
+        let bucket: u64 = 0
         for j in first..i {
             weight += choices[j].hits
             let high = 2 + j - first + (65535 - n) * weight / sum
             entries.push_u16_le(low.to_u16())
             entries.push_u16_le((high - low).to_u16())
             entries.push_u32_le(choices[j].word.to_u32())
+            while bucket < size && bucket * 65536 < high * size {
+                entries.put_u16_le(table + 2 * bucket, (j - first).to_u16())
+                bucket += 1
+            }
             low = high
         }
     }
-    
-    if saved < 8.0 * 2.0f64.ln() * pairs.rows.to_f64() { return }
-    let start = out.len()
-    for j in 0..sources.len() {
-        out.put_u16_le(sources[j] - TEXT + 2, (j + 1).to_u16())
-        let at = j * PAIRS + 4
-        let pos = word32(headers, at)
-        headers.put_u32_le(at, (start + headers.len() + pos).to_u32())
-    }
     out.put_u32_le(directory(WORD) + 36, start.to_u32())
-    out.put_u32_le(directory(WORD) + 40, sources.len().to_u32())
+    out.put_u32_le(directory(WORD) + 40, lists.len().to_u32())
     out.push_bytes(headers)
     out.push_bytes(entries)
 }
@@ -128,30 +143,30 @@ fn context(b: [u8], table: u64, word: u64) -> u64 {
     table + PAIRS * (id - 1)
 }
 
-@inline(always)
-fn Writer.pair(mut w: Writer, b: [u8], table: u64, id: u64, word: u64) -> bool {
+// The place of a word's interval after another, or zero.
+fn find_pair(b: [u8], table: u64, id: u64, word: u64) -> u64 {
     let at = table + PAIRS * (id - 1)
-    let first = word32(b, at + 4)
-    let low = first
-    let end = first + 8 * word32(b, at + 8)
+    let low = word32(b, at + 4)
+    let end = low + 8 * word16(b, at + 8)
     while end - low > 32 {
         let mid = low + ((end - low) / 16) * 8
         let code = word32(b, mid + 4)
-        if code == word {
-            let _ = w.put(symbol(b, mid))
-            return true
-        }
+        if code == word { return mid }
         if code < word { low = mid + 8 } else { end = mid }
     }
     while low < end {
-        if word32(b, low + 4) == word {
-            let _ = w.put(symbol(b, low))
-            return true
-        }
+        if word32(b, low + 4) == word { return low }
         low += 8
     }
-    w.codes.push((word32(b, at) << 16).to_u32())
-    false
+    0
+}
+
+// Writes a word by the one before it, or that it's none of the usual ones.
+@inline(always)
+fn Writer.pair(mut w: Writer, b: [u8], s: Symbols, table: u64, id: u64, word: u64) -> bool {
+    let at = if word == 0 { 0u64 } else { s.pair(b, table, id, word) }
+    w.codes.push(if at == 0 { word32(b, table + PAIRS * (id - 1)) << 16 } else { word32(b, at) }.to_u32())
+    at != 0
 }
 
 @inline(always)
@@ -163,10 +178,14 @@ fn Reader.pair(mut r: Reader, b: [u8], data: [u8], at: u64) -> u64 fails { Error
         return 0
     }
     let low = word32(b, at + 4)
-    let end = low + 8 * word32(b, at + 8)
-    while end - low > 40 {
-        let mid = low + ((end - low) / 16) * 8
-        if word16(b, mid) <= fraction { low = mid } else { end = mid }
+    let size = word16(b, at + 10)
+    if size != 0 { low += 8 * word16(b, low - 2 * size + 2 * ((fraction * size) >> 16)) }
+    else {
+        let end = low + 8 * word16(b, at + 8)
+        while end - low > 40 {
+            let mid = low + ((end - low) / 16) * 8
+            if word16(b, mid) <= fraction { low = mid } else { end = mid }
+        }
     }
     let code = word32(b, low)
     while fraction >= (code & 65535) + (code >> 16) {
@@ -186,10 +205,14 @@ fn validate_pairs(b: [u8], pool: u64) fails { Error } {
     for i in 0..n {
         let at = start + PAIRS * i
         let total = word32(b, at)
-        let size = word32(b, at + 8)
+        let size = word16(b, at + 8)
+        let buckets = word16(b, at + 10)
+        let table = pos
+        pos += 2 * buckets
         if total == 0 || word32(b, at + 4) != pos || size == 0 || pos + 8 * size > b.len() { fail Error.Model }
         let last: u64 = 0
-        for _ in 0..size {
+        let bucket: u64 = 0
+        for j in 0..size {
             let code = word32(b, pos + 4)
             if word16(b, pos) != total || word16(b, pos + 2) == 0 || code <= last { fail Error.Model }
             if code != 1 {
@@ -199,6 +222,10 @@ fn validate_pairs(b: [u8], pool: u64) fails { Error } {
             }
             last = code
             total += word16(b, pos + 2)
+            while bucket < buckets && bucket * 65536 < total * buckets {
+                if word16(b, table + 2 * bucket) != j { fail Error.Model }
+                bucket += 1
+            }
             pos += 8
         }
         if total != 65536 { fail Error.Model }
