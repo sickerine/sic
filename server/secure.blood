@@ -1,0 +1,265 @@
+namespace sic.server
+
+// HTTPS. Threads of their own take the connections of clients, and give the server one end of a pair of sockets for each,
+// where the same bytes come and go as without TLS. So nothing else knows about it, and plain HTTP doesn't pass here.
+// All cryptography is in Blood's `tls`, which only speaks TLS 1.3.
+
+/// How the program was asked to speak TLS: the paths of the certificates and the key.
+pub struct Papers {
+    pub chain: Option<str> = .None
+    pub key: Option<str> = .None
+}
+
+/// Bytes read from the server at once.
+priv const HANDFUL: u64 = 1 << 16
+/// How many turns a connection has before others have theirs.
+priv const TURNS: u64 = 16
+/// Nanoseconds a client has until the encryption is agreed on, as in Meilisearch.
+priv const GREETING_TIME: u64 = 3_000_000_000
+/// How often it's looked who took longer.
+priv const LOOKS: u64 = 250_000_000
+/// The token of the listener. Those of connections are smaller.
+priv const DOOR: std.sys.Token = std.sys.Token { raw: 0xffff_ffff_ffff_0000 }
+
+/// How far a client's connection is.
+priv enum Outside {
+    Greeting { hands: tls.io.Handshake }
+    Open { stream: tls.io.Stream }
+    Closing { closing: tls.io.Closing }
+    Gone
+}
+
+/// A client's connection, and our end of the pair whose other end the server has.
+priv struct Link {
+    outside: Outside
+    inside: Option<std.os.Fd> = .None
+    /// What came from the client and the server hasn't taken yet.
+    up: std.bytes.Bytes
+    down: std.bytes.Bytes
+    /// Whether the client, or the server, has said all it had to say.
+    asked: bool = false
+    answered: bool = false
+}
+
+/// Reads the certificates and the key.
+fn Papers.read(p: Papers) -> Option<tls.TlsServer> needs { std.sys.Fs } fails { Refusal } {
+    let chain_at = p.chain ?? return .None
+    let key_at = p.key ?? return .None
+    let chain: Vec<u8> = std.sys.Fs.read(chain_at) ?? fail Refusal { message: "Error: cannot open certificate file" }
+    let key: Vec<u8> = std.sys.Fs.read(key_at) ?? fail Refusal { message: "Error: cannot open private key file" }
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let certificates = blocks_of(chain, ["CERTIFICATE"], true)
+    // The order in which Meilisearch takes one if a file has several.
+    let private = blocks_of(key, ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"], false)
+    defer private.zeroize()
+    if private.is_empty() { fail Refusal { message: "Error: the private key file has no key that isn't encrypted" } }
+    let identity = tls.ServerIdentity.from_pem(certificates.view_of(), private.view_of(), []) catch { e => fail Refusal { message: "Error: bad certificates/private key: ${flaw(e)}" } }
+    let config = tls.ServerConfig { identities: [move identity], fallback: .Some(0), alpn: ["http/1.1"] }
+    .Some(tls.TlsServer.from_config(move config) catch { e => fail Refusal { message: "Error: bad certificates/private key: ${flaw(e)}" } })
+}
+
+/// The blocks of a PEM file that have one of these labels, all of them or the first with the first label that's there.
+fn blocks_of(pem: [u8], labels: [str], all: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(pem.len() + 1)
+    for label in labels {
+        let (begin, end) = ("-----BEGIN $label-----", "-----END $label-----")
+        let inside = false
+        let at: u64 = 0
+        while at < pem.len() {
+            let next = std.bytes.find_byte(pem, at, pem.len(), '\n')
+            let line = pem[at..next].trim_ascii()
+            if line.eq(begin) { inside = true }
+            if inside {
+                out.push_bytes(line)
+                out.push_byte('\n')
+            }
+            if line.eq(end) {
+                inside = false
+                if !all { return out }
+            }
+            at = next + 1
+        }
+    }
+    out
+}
+
+/// What's wrong with certificates, for whoever has to make better ones.
+priv fn flaw(e: tls.ServerConfigError) -> str {
+    match e {
+        .EmptyChain => "the certificate file has no certificate"
+        .ChainTooLarge => "the certificates are too large"
+        .EncryptedKey => "the key is encrypted"
+        .UnsupportedKey => "only keys of the kinds Ed25519, P-256, P-384 and RSA with 2,048 to 4,096 bits can be used"
+        .KeyMismatch => "the key belongs to another certificate"
+        .BadChain { fault: .CaAsLeaf, .. } => "the first certificate is that of an authority (CA:TRUE), not of a server"
+        .BadChain { fault: .UnknownIssuer, .. } => "each certificate has to be followed by the one of its issuer"
+        .BadChain { fault, depth } => "certificate ${depth + 1} can't be used ($fault)"
+        _ => "a file isn't PEM"
+    }
+}
+
+/// Speaks TLS with the clients of a listener. It doesn't return.
+fn App.speak_tls(app: App, server: tls.TlsServer, listener: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register(mut poll, listener, DOOR, std.sys.Interest.of(.Readable))?
+    let links: std.SlotMap<Link> = std.SlotMap.new()
+    defer Vec.drain_with(std.SlotMap.into_values(move links)) { move l => l.close() }
+    let events: Vec<std.sys.PollEvent> = []
+    // Those that stopped because it was somebody else's turn, and those that came lately, with the end of their time.
+    let again: Vec<std.SlotMap.Key<Link>> = []
+    let greeting: Vec<(u64, std.SlotMap.Key<Link>)> = []
+    let look: u64 = 0
+    while true {
+        let wait: Option<u64> = if again.len() > 0 { .Some(0) } else if greeting.len() > 0 { .Some(LOOKS) } else { .None }
+        let _ = std.sys.Poll.wait(mut poll, mut events, wait)?
+        let turns = std.mem.replace(mut again, [])
+        for e in events {
+            if e.token.raw != DOOR.raw {
+                if std.SlotMap.Key.from_raw<Link>(e.token.raw) is .Some(k) { turns.push(k) }
+            } else if (try let_in(server, listener, mut poll, mut links)) is .Ok(k) {
+                greeting.push((std.sys.Clock.now() + GREETING_TIME, k))
+                turns.push(k)
+            }
+        }
+        for k in turns {
+            let (more, over) = (false, false)
+            let _ = try links.update(k) { mut l =>
+                if l.greet() { if std.mem.replace(mut l.inside, app.guest(mut poll, k)) is .Some(old) { std.sys.Net.close_quiet(move old) } }
+                more = l.carry()
+                over = l.is_over()
+            }
+            if over { if links.remove(k) is .Some(l) { l.close() } } else if more { again.push(k) }
+        }
+        let now = std.sys.Clock.now()
+        if greeting.len() > 0 && now >= look {
+            for (due, k) in greeting {
+                if due > now { continue }
+                let slow = match links.get_view(k) { .Some(l) => l.outside is .Greeting { .. }, .None => false }
+                if slow { if links.remove(k) is .Some(l) { l.close() } }
+            }
+            greeting.retain { g => g.0 > now }
+            look = now + LOOKS
+        }
+    }
+}
+
+/// Accepts a client's connection.
+priv fn let_in(server: tls.TlsServer, listener: i32, mut poll: std.sys.Poller, mut links: std.SlotMap<Link>) -> std.SlotMap.Key<Link> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let door = std.os.from_raw(listener)
+    let came = try std.sys.Net.accept_nonblocking(door)
+    let _ = std.os.into_raw(move door)
+    let client = match move came { .Ok(c) => move c, .Err(e) => fail e }
+    ask_if_there(client) ?? ()
+    let seed = std.sys.Random.bytes(32) ?? { std.sys.Net.close_quiet(move client); fail std.sys.IoError { path: "random", kind: .Invalid } }
+    let fd = client.borrow().raw_fd()
+    let hands = tls.io.Handshake.server_manual(server, move client, tls.array32(seed))
+    std.crypto.Wipe.wipe_in_place(mut seed)
+    let k = links.insert(Link { outside: .Greeting { hands: move hands }, up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() })
+    std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: k.raw() }, std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)) catch { e => {
+        if links.remove(k) is .Some(l) { l.close() }
+        fail e
+    } }
+    k
+}
+
+/// Gives the server a new connection, and us its other end.
+priv fn App.guest(app: App, mut poll: std.sys.Poller, k: std.SlotMap.Key<Link>) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+    let (ours, theirs) = std.os.unix_pair_nonblocking() ?? return .None
+    if (try std.sys.Poll.register(mut poll, ours.borrow().raw_fd(), std.sys.Token { raw: k.raw() }, std.sys.Interest.of(.Readable).with(.Writable).with(.Edge))) is .Err(_) {
+        std.sys.Net.close_quiet(move ours)
+        std.sys.Net.close_quiet(move theirs)
+        return .None
+    }
+    app.receive(move theirs)
+    .Some(move ours)
+}
+
+/// Goes on agreeing on the encryption, and tells whether that's done.
+priv fn Link.greet(mut l: Link) -> bool needs { std.sys.Net } {
+    let hands = match l.take() { .Greeting { hands } => move hands, other => { l.put(move other); return false } }
+    match try hands.advance() {
+        .Ok(.Waiting { hs }) => { l.put(move .Greeting { hands: move hs }); false }
+        .Ok(.Open { stream }) => { l.put(move .Open { stream: move stream }); true }
+        .Err(_) => false
+    }
+}
+
+/// Carries what there is both ways until nothing moves, and tells whether it stopped before that.
+priv fn Link.carry(mut l: Link) -> bool needs { std.sys.Net } {
+    if l.outside is .Greeting { .. } { return false }
+    for _ in 0..TURNS { if !l.carry_once() { return false } }
+    true
+}
+
+priv fn Link.carry_once(mut l: Link) -> bool needs { std.sys.Net } {
+    let stream = match l.take() {
+        .Open { stream } => move stream
+        .Closing { closing } => {
+            if closing.finish() is .Pending { closing } { l.put(move .Closing { closing: move closing }) }
+            return false
+        }
+        other => { l.put(move other); return false }
+    }
+    let .Some(inside) = l.inside else { stream.close(); return false }
+    let moved = false
+    if l.up.is_empty() && !l.asked {
+        let (s, flow) = stream.read(mut l.up)
+        stream = move s
+        match flow {
+            .Moved { .. } => { moved = true }
+            .Blocked => {}
+            .Ended => { l.asked = true; std.sys.Net.shutdown_write(inside) ?? () }
+            .Failed { .. } => { stream.close(); return false }
+        }
+    }
+    if !l.up.is_empty() {
+        match try std.sys.Net.send_from(inside, l.up, 0) {
+            .Ok(n) => { l.up.consume(n); moved = true }
+            // The server doesn't want the rest, but may have said something.
+            .Err(e) => if e.kind != .WouldBlock { l.up.clear(); l.asked = true }
+        }
+    }
+    if stream.wants_write() && stream.flush() is .Failed { .. } { stream.close(); return false }
+    if !stream.wants_write() {
+        if !l.answered {
+            match try std.sys.Net.recv_upto(inside, mut l.down, HANDFUL) {
+                .Ok(n) => { if n == 0 { l.answered = true } }
+                .Err(e) => if e.kind != .WouldBlock { l.answered = true }
+            }
+        }
+        if !l.down.is_empty() {
+            let (s, flow) = stream.write(l.down.view_of())
+            stream = move s
+            l.down.clear()
+            if flow is .Failed { .. } { stream.close(); return false }
+            moved = true
+        } else if l.answered {
+            if stream.shutdown_write() is .Pending { closing } { l.put(move .Closing { closing: move closing }) }
+            return false
+        }
+    }
+    l.put(move .Open { stream: move stream })
+    moved
+}
+
+priv fn Link.take(mut l: Link) -> Outside { std.mem.replace(mut l.outside, move Outside.Gone) }
+
+priv fn Link.put(mut l: Link, move o: Outside) needs { std.sys.Net } { std.mem.replace(mut l.outside, move o).close() }
+
+priv fn Outside.close(move o: Outside) needs { std.sys.Net } {
+    match move o {
+        .Greeting { hands } => hands.close()
+        .Open { stream } => stream.close()
+        .Closing { closing } => closing.close()
+        .Gone => {}
+    }
+}
+
+priv fn Link.is_over(l: Link) -> bool { l.outside is .Gone }
+
+priv fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { outside, inside, .. } = move l
+    outside.close()
+    if move inside is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
