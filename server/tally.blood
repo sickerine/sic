@@ -1,0 +1,144 @@
+namespace sic.server
+
+/// Up to how many nanoseconds a request takes to be counted with each step, and how that's written.
+priv const STEPS: [(u64, str); 14] = [
+    (5_000_000, "0.005"), (10_000_000, "0.01"), (25_000_000, "0.025"), (50_000_000, "0.05"), (75_000_000, "0.075"), (100_000_000, "0.1")
+    (250_000_000, "0.25"), (500_000_000, "0.5"), (750_000_000, "0.75"), (1_000_000_000, "1"), (2_500_000_000, "2.5"), (5_000_000_000, "5")
+    (7_500_000_000, "7.5"), (10_000_000_000, "10")
+]
+
+/// How many paths that lead nowhere are kept, and models. Anybody can ask for as many as they like.
+priv const LOST: u64 = 1000
+
+/// Counts answers since the start.
+struct Tally {
+    /// By place, as in `App.places`.
+    priv answers: Vec<Vec<Answers>>
+    priv times: Vec<Vec<Times>>
+    /// Those to paths that lead nowhere.
+    priv lost: Map<str, Vec<Answers>>
+    /// The searches that models asked for, and what the chats cost.
+    searches: u64 = 0
+    priv costs: Vec<Cost> = []
+}
+
+/// The tokens a model counted in the chats of a workspace: those it was given, those it said, and all.
+priv struct Cost { workspace: str, model: str, tokens: [u64; 3] }
+
+@derive(Copy)
+priv struct Answers { method: Method, status: u16, count: u64 }
+
+/// How long the answers to a method took.
+@derive(Copy)
+priv struct Times {
+    method: Method
+    /// How many took no longer than each step, but longer than the one before.
+    steps: [u64; 14]
+    count: u64
+    sum: u64
+}
+
+fn Tally.new(places: [Place]) -> Tally {
+    let t = Tally { answers: [], times: [], lost: Map.new() }
+    for _ in places { t.answers.push([]); t.times.push([]) }
+    t
+}
+
+/// When a request began, and who wants to know: the metrics, and the logs.
+@derive(Copy)
+struct Begun { at: u64 = 0, measured: bool = false, logged: bool = false }
+
+/// Begins a request.
+fn App.begin(app: App, e: sic.tasks.Engine, r: Request) -> Begun needs { std.sys.Clock } {
+    let logged = app.heard.load(.Relaxed)
+    let measured = r.way is .Some(_) && e.is_measured()
+    if !measured && !logged { return Begun {} }
+    if measured && r.way is .Some((i, _)) { app.tally.with({ mut t => let _ = t.time_of(i, r.head.method) }) }
+    Begun { at: std.sys.Clock.now(), measured, logged }
+}
+
+/// Ends a request, for the counts and the logs.
+fn App.end(app: App, r: Request, b: Begun, a: Answer) needs { std.sys.Clock } {
+    let took: u64 = if b.measured || b.logged { std.sys.Clock.now() - b.at } else { 0 }
+    app.tally.with({ mut t => t.end(r, a.status, if b.measured { .Some(took) } else { .None }) })
+    if b.logged { app.log_request(r, a, took) }
+}
+
+/// Which of the times of a place is a method's.
+priv fn Tally.time_of(mut t: Tally, place: u64, method: Method) -> u64 {
+    for i in 0..t.times[place].len() { if t.times[place][i].method == method { return i } }
+    t.times[place].push(Times { method, steps: [0; 14], count: 0, sum: 0 })
+    t.times[place].len() - 1
+}
+
+/// Counts an answer, and the nanoseconds it took if that's measured.
+fn Tally.end(mut t: Tally, r: Request, status: u16, took: Option<u64>) {
+    let method = r.head.method
+    let Some(way) = r.way else {
+        let path: str = std.text.from_utf8_lossy(r.path)
+        let seen: Vec<Answers> = t.lost.remove(path) ?? []
+        if seen.len() == 0 && t.lost.len() == LOST { return }
+        count(mut seen, method, status)
+        t.lost.insert(path, move seen)
+        return
+    }
+    count(mut t.answers[way.0], method, status)
+    let ns = took ?? return
+    let i = t.time_of(way.0, method)
+    t.times[way.0][i].count += 1
+    t.times[way.0][i].sum += ns
+    for s in 0..STEPS.len() { if ns <= STEPS[s].0 { t.times[way.0][i].steps[s] += 1; break } }
+}
+
+priv fn count(mut all: Vec<Answers>, method: Method, status: u16) {
+    for i in 0..all.len() { if all[i].method == method && all[i].status == status { all[i].count += 1; return } }
+    all.push(Answers { method, status, count: 1 })
+}
+
+/// Adds the tokens of an answer, as the model tells them.
+fn Tally.pay(mut t: Tally, workspace: str, model: str, usage: std.json.Value) {
+    let tokens: [u64; 3] = [member(usage, "prompt_tokens").as_u64() ?? 0, member(usage, "completion_tokens").as_u64() ?? 0, member(usage, "total_tokens").as_u64() ?? 0]
+    for i in 0..t.costs.len() {
+        if t.costs[i].workspace != workspace || t.costs[i].model != model { continue }
+        for j in 0..3 { t.costs[i].tokens[j] += tokens[j] }
+        return
+    }
+    if t.costs.len() < LOST { t.costs.push(Cost { workspace: workspace.clone(), model: model.clone(), tokens }) }
+}
+
+/// Writes down what's counted of chats.
+fn Tally.show_chats(t: Tally, mut s: Sheet) {
+    let by = ["model", "workspace"]
+    s.add("chat_completion_tokens_total", "counter", "Total number of completion tokens consumed", by, t.paid(1))
+    s.add("chat_prompt_tokens_total", "counter", "Total number of prompt tokens consumed", by, t.paid(0))
+    if t.searches > 0 { s.add("chat_searches_total", "counter", "Total number of searches performed by the chat route", ["type"], [sample(["internal"], "${t.searches}")]) }
+    s.add("chat_tokens_total", "counter", "Total number of tokens consumed (prompt + completion)", by, t.paid(2))
+}
+
+priv fn Tally.paid(t: Tally, which: u64) -> Vec<Sample> { [sample([c.model.clone(), c.workspace.clone()], "${c.tokens[which]}") for c in t.costs] }
+
+/// Writes the counts of requests down.
+fn Tally.show(t: Tally, places: [Place], mut s: Sheet) {
+    let rows: Vec<Sample> = []
+    for i in 0..places.len() { for a in t.answers[i] { rows.push(a.sample(places[i].shown())) } }
+    for (path, all) in t.lost.entries() { for a in all { rows.push(a.sample(path.clone())) } }
+    s.add("http_requests_total", "counter", "Meilisearch HTTP requests total", ["method", "path", "status"], move rows)
+    let times: Vec<Sample> = []
+    for i in 0..places.len() {
+        for x in t.times[i] {
+            let lines: Vec<(str, str, str)> = []
+            let sum: u64 = 0
+            for j in 0..STEPS.len() {
+                sum += x.steps[j]
+                lines.push(("_bucket", STEPS[j].1.clone(), "$sum"))
+            }
+            lines.push(("_bucket", "+Inf", "${x.count}"))
+            lines.push(("_sum", "", seconds(x.sum)))
+            lines.push(("_count", "", "${x.count}"))
+            times.push(Sample { labels: [x.method.name(), places[i].shown()], lines })
+        }
+    }
+    s.add("http_response_time_seconds", "histogram", "Meilisearch HTTP response times", ["method", "path"], move times)
+}
+
+priv fn Answers.sample(a: Answers, move path: str) -> Sample { sample([a.method.name(), path, "${a.status}"], "${a.count}") }

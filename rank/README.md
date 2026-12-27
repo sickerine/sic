@@ -104,15 +104,18 @@ A missing word inside a phrase marks a stop word. The formatter tries phrases
 first and then gives complete words priority over prefixes. Dropping terms while
 ranking does not remove them from the formatter's input.
 
-Meilisearch marks words with typos only for terms whose typos the search looked for. With
-the strategy `last` that ends at the first word that no document has together with all words
-before it, so `lacking(source, settings, q, answer)` reads from the hits how many words the
-best document lacks. It costs nothing on the first page, and one more search on a later page
-whose hits all lack words. Which of a term's words a beginning belongs to, and so how much of it
-is marked, depends on the order in which Meilisearch came across them. The words with a
-beginning that 100 words share aren't marked at all, unless that beginning is a word itself.
-In `conformance/format/searches.py` 7 of 578,000 hits are still marked differently, mostly because of
-joins that skip a word that documents have, but not together with the words before it.
+Meilisearch marks words with typos only for terms whose typos the search looked for. With the
+strategy `last` that ends at the first word that no document has together with all words before
+it, so `lacking(source, settings, q, answer)` reads from the hits how many words the best
+document lacks. It costs nothing on the first page, and one more search on a later page whose
+hits all lack words. A join that is looked at last isn't searched for typos either if no
+document is left that the words by themselves didn't find. `terms` counts them, so its source
+needs the filter of the search; only the few joins that have typos cost these two searches.
+Which of a term's words a beginning belongs to, and so how much of it is marked, depends on the
+order in which Meilisearch came across them. The words with a beginning that 100 words share
+aren't marked at all, unless that beginning is a word itself.
+In `conformance/format/searches.py` one of 674,000 hits is still marked differently, on a later page
+of a search that ranks by sort and proximity before words.
 
 The index reader can keep one posting cursor per spelling class when words
 and typos come first. With `all`, no word can be dropped, so the first rule

@@ -32,10 +32,10 @@ store. A snapshot and its segment views must stay together with any cursors made
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
-- Call `store.merge(memory) { => pending() }?` between writes. Each call publishes a
-  new model or merges a group of segments. It returns false if there is no
-  suitable group or new work arrived. The callback must be quick and must not write
-  to the store. Merges keep the same document numbers and leave old snapshots valid.
+- Call `store.merge(memory)?` between writes. Each call publishes a new model or
+  merges a group of segments. Pass a `std.sync.WaitFlag` as the second argument to
+  interrupt the merge when a write arrives. It returns false if interrupted or no
+  group can merge. Document numbers and old snapshots stay valid.
   After ninefold growth, training samples live rows across every segment
   once the new sample fits at least four times as many rows as the last one.
   After 81-fold growth, training can use a smaller sample within the budget.
@@ -189,6 +189,12 @@ bound is the first row at or after a global number, including deleted rows, or `
 bit first. The other window methods use global numbers. A document is live in at most one segment.
 The [column reader](../filter/README.md) takes a field's bytes directly.
 
+Merging follows the same order of surviving documents as the stored records and
+embeddings. A segment can omit a field. When a segment contains deletions, only
+values still used by live rows enter the merged dictionary. A heap orders those
+values once and remembers one source per distinct value. After counting the
+rows in each block, the encoder revisits just those sources in order.
+
 ## Embeddings
 
 Give `settings.embedders` as a JSON object of effective settings keyed by embedder name,
@@ -244,10 +250,10 @@ calling `merge` with a 1 GiB budget until it returned false. Movies already fit 
 | Part | Movies 1 | OpenAlex 8 | OpenAlex 1 | Hacker News 10 | Hacker News 1 |
 |---|---:|---:|---:|---:|---:|
 | Manifest | 0.022 | 0.081 | 0.073 | 0.002 | 0.001 |
-| Document models | 12.507 | 23.884 | 23.884 | 0.918 | 1.920 |
+| Document models | 12.507 | 23.884 | 23.884 | 0.918 | 0.918 |
 | Keys and numbers | 2.921 | 4.953 | 5.083 | 3.803 | 3.903 |
-| Stored documents | 166.183 | 483.202 | 483.202 | 149.804 | 145.030 |
-| Record lengths | 1.610 | 1.937 | 1.937 | 1.709 | 1.702 |
+| Stored documents | 166.183 | 483.202 | 483.202 | 149.804 | 149.804 |
+| Record lengths | 1.610 | 1.937 | 1.937 | 1.709 | 1.708 |
 | Columns | 4.300 | 10.864 | 10.547 | 7.346 | 7.902 |
 | Prefixes and literal starts | 9.280 | 11.165 | 11.168 | 2.304 | 2.309 |
 | First-field spans | 1.125 | 1.125 | 1.125 | 0 | 0 |
@@ -259,10 +265,11 @@ calling `merge` with a 1 GiB budget until it returned false. Movies already fit 
 | Block heads | 1.423 | 6.609 | 3.581 | 0.144 | 0.051 |
 | Directory | 0.012 | 0.054 | 0.027 | 0.002 | 0.000 |
 | Segment footer | 0.001 | 0.003 | 0.000 | 0.000 | 0.000 |
-| **Total** | **332.474** | **751.631** | **729.280** | **171.700** | **167.867** |
+| **Total** | **332.474** | **751.631** | **729.280** | **171.700** | **171.645** |
 
 Totals use file lengths before rounding. Count each file in the manifest once, plus the
 manifest itself. [cold.py](../bench/cold.py) gives the section boundaries in `parts`.
 The task log and HTTP uploads are outside the index. These loads have no embeddings.
 On OpenAlex, merging removes repeated spellings but increases the gaps in the lists.
-On Hacker News the idle writer also learns a new model from a larger sample.
+Hacker News keeps its first model. A 50,000-row sample would only be 2.5 times
+the original sample of 20,000 rows.
