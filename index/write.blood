@@ -148,23 +148,29 @@ fn Manifest.key(m: Manifest, doc: std.json.DocNode) -> str fails { Error } {
     key
 }
 
-// A file starts a fresh run. Only the first mention of each key in that file counts.
+// Only the first mention of each key in that file counts.
 priv fn Writer.put(mut w: Writer, mut st: Generation, doc: std.json.DocNode, partial: bool,
     create: bool, first_piece: u64, hint: Hint = Hint {}) -> bool fails { Error } {
     let key = st.info.key(doc)?
     let ordered = w.fields.discover(mut st.info, doc)?
     let a = w.assign(mut st, key, hint)?
-    if !a.live && !create {
-        let first = a.first(first_piece)
-        if first { w.remember(a, move key, "") }
-        return first
-    }
     // Check the operation before it retires an old row. Once rows spill, a
     // failure can no longer be attributed to just this operation.
-    if !w.validators.is_empty() && (!partial || !a.live || doc.get("_vectors") is .Some(_)) {
-        for v in w.validators { try { v.check(key, doc, true)? } catch { e => fail vector_error(e) } }
-    }
-    w.accept(mut st, a, move key, .Object { doc, ordered, partial }, first_piece)?
+    if a.live || create { w.check(key, doc, partial && a.live)? }
+    w.take(mut st, a, move key, .Object { doc, ordered, partial }, create, first_piece)?
+}
+
+priv fn Writer.take(mut w: Writer, mut st: Generation, a: Assignment, move key: str, move value: Incoming,
+    create: bool, first_piece: u64) -> bool fails { Error } {
+    if a.live || create { return w.accept(mut st, a, move key, move value, first_piece)? }
+    let first = a.first(first_piece)
+    if first { w.remember(a, move key, "") }
+    first
+}
+
+priv fn Writer.check(w: Writer, key: str, doc: std.json.DocNode, update: bool) fails { Error } {
+    if w.validators.is_empty() || (update && doc.get("_vectors") is .None) { return }
+    for v in w.validators { try { v.check(key, doc, true)? } catch { e => fail vector_error(e) } }
 }
 
 priv fn Writer.awaits(w: Writer, json: str) -> bool { w.fill || (w.sparse && json.contains("\"_vectors\"")) }
@@ -655,8 +661,10 @@ priv fn fatal(e: Error) -> bool { e.code == "io_error" || e.code == "no_space_le
 priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, partial: bool, create: bool, last: bool,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>)
     -> Outcome needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let size = Files.size(path)?
+    if size <= FEW { return w.few(mut st, path, size, partial, create)? }
     w.flush(mut st, store, complete)?
-    if st.info.latest_model() == 0 { w.source = Files.size(path)? }
+    if st.info.latest_model() == 0 { w.source = size }
     let input = Input { path: path.clone(), last }
     while st.info.primary is .None && input.read(w.budget)? {
         let at: u64 = 0
@@ -694,26 +702,75 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     }
 }
 
+// A file of at most this many bytes joins the operations around it. A larger one starts a run of its own.
+priv const FEW: u64 = 1 << 16
+
+// Checks all documents of a small file before it changes anything, so that there's nothing to take back.
+priv fn Writer.few(mut w: Writer, mut st: Generation, path: str, size: u64, partial: bool, create: bool)
+    -> Outcome needs { Files } fails { Error } {
+    let src = std.bytes.Bytes.new()
+    while Files.read(path, src.len(), size + 1, mut src)? != 0 {}
+    let docs: Vec<(std.json.Doc, bool)> = []
+    let keys: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let names = st.info.names.len()
+    let at: u64 = 0
+    try {
+        while next_line(src, mut at) is .Some(line) {
+            let doc = std.json.Doc.new()
+            input_object(mut doc, line)?
+            if docs.is_empty() {
+                let result = try w.infer(mut st, doc.root())
+                names = st.info.names.len()
+                result?
+            }
+            let key = st.info.key(doc.root())?
+            let ordered = w.fields.discover(mut st.info, doc.root())?
+            if !w.validators.is_empty() {
+                let live = create && seen.contains(key) || w.has(st, key)
+                if live || create { w.check(key, doc.root(), partial && live)? }
+            }
+            seen.insert(key.clone(), true)
+            keys.push(move key)
+            docs.push((move doc, ordered))
+        }
+    } catch { e => return w.refuse(mut st, e, names, st.info.free)? }
+    let checked = st.info.pieces.len()
+    let places = st.lookup_many(keys, w.origin)
+    for i in 0..docs.len() {
+        let a = w.assign(mut st, keys[i], Hint { checked, found: places[i] })?
+        let key = std.mem.replace(mut keys[i], "")
+        let _ = w.take(mut st, a, move key, .Object { doc: docs[i].0.root(), ordered: docs[i].1, partial }, create, checked)?
+    }
+    counted(seen.len())
+}
+
+priv fn Writer.has(w: Writer, st: Generation, key: str) -> bool {
+    if w.pending.keys.get_cloned(key) is .Some(i) { return !w.pending.rows[i].json.is_empty() }
+    match st.lookup(key, w.origin) { .Some(p) => st.segment(p.piece).alive(p.local), .None => false }
+}
+
+priv fn Writer.refuse(mut w: Writer, mut st: Generation, e: Error, names: u64, free: u64) -> Outcome fails { Error } {
+    if w.abort || fatal(e) { fail e.clone() }
+    st.info.free = free
+    if names != st.info.names.len() {
+        st.info.names.truncate(names)
+        st.info.counts.truncate(names)
+        w.fields = Fields.new(st.info.names)
+    }
+    rejected(e)
+}
+
 priv fn Writer.single(mut w: Writer, mut st: Generation, json: str, partial: bool, hint: Hint) -> Outcome fails { Error } {
     let doc = std.json.Doc.new()
     if (try input_object(mut doc, json)) is .Err(e) { return rejected(e) }
     if (try w.infer(mut st, doc.root())) is .Err(e) { return rejected(e) }
     let names = st.info.names.len()
     let free = st.info.free
-    let result = try {
+    try {
         let _ = w.put(mut st, doc.root(), partial, true, st.info.pieces.len(), hint)?
         counted(1)
-    } catch { e => {
-        if w.abort || fatal(e) { fail e }
-        st.info.free = free
-        if names != st.info.names.len() {
-            st.info.names.truncate(names)
-            st.info.counts.truncate(names)
-            w.fields = Fields.new(st.info.names)
-        }
-        rejected(e)
-    } }
-    result
+    } catch { e => w.refuse(mut st, e, names, free)? }
 }
 
 priv fn Generation.evict(mut st: Generation) {
