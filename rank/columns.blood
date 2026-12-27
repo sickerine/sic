@@ -112,8 +112,9 @@ fn Tier.put(mut t: Tier, disk: sic.index.Snapshot, window: u64, j: u64, bits: u6
 fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, all: bool) -> Option<(Answer, Option<sic.filter.Finder>)> {
     if !parsed.negatives.is_empty() || !plain_order(settings, q) || (settings.by_attribute && parsed.parts.len() > 1) || !settings.synonyms.is_empty() { return .None }
     for part in parsed.parts { if part.quoted || part.words[0].len() > sic.text.MAX_WORD { return .None } }
-    // Other ways are better at few documents.
-    if q.distinct.is_none() && !fast_order(settings, q, parsed).is_empty() && (parsed.parts.len() < 2 || !often(s, parsed, 4096)) { return .None }
+    // Other ways are better at few documents, and at many if most of them come after those that the sort is about.
+    let guess = q.distinct.is_none() && !fast_order(settings, q, parsed).is_empty()
+    if guess && (parsed.parts.len() < 2 || !often(s, parsed, 4096)) { return .None }
     let order = rules(settings, q, parsed.parts.is_empty())
     let .Some(run) = sort_run(settings, order, parsed.parts.len()) else { return .None }
     let .Some(disk) = Source.disk(s) else { return .None }
@@ -128,12 +129,13 @@ fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
         if !full {
             // Enough documents without typos make it needless to look for others.
             let page = Page.new(s, q, settings.maximum)
-            if all || !typo || q.strategy != "last" || !p.settled(s, disk, settings, page.offset + page.limit, start, mut counts) { continue }
+            if all || !typo || q.strategy != "last" || !p.settled(s, disk, settings, page.offset + page.limit, start, mut counts) { if guess && !all { return .None }; continue }
         } else {
             p.derive(s, settings, Plan {}, mut counts)
             if p.loose(settings) { return .None }
         }
         let job = bucket_plan(s, disk, settings, q, move p, order, capacity, start)
+        if guess && run.reading && !job.promising(s, disk, settings, q, run) { return .None }
         let (tiers, wins) = job.tiers(s, disk, q, words, typo)
         if !full { tiers.retain { t => t.dropped == 0 && t.edits == 0 } }
         let sorter = Sorter { run, page: Page.new(s, q, settings.maximum), most }
@@ -271,27 +273,7 @@ fn Sorter.first<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: si
         for rule in rules { if rule.starts_with("_geoPoint(") && Source.distance(s, rule, last).is_none() { place = false } }
         while !ids.is_empty() && (if place { list.nearest[ids.len() - 1] == list.nearest[most - 1] } else { same_run(s, rules, ids[ids.len() - 1], last) }) { let _ = try ids.pop() }
     }
-    let short = Search { start: job.start, plan: job.plan.clone(), initial: job.initial.clone(), order: job.order.slice(0, x.run.first), anchors: [], capacity: job.capacity }
-    let plain = q.clone()
-    plain.distinct = .None
-    plain.offset = 0
-    plain.limit = ids.len()
-    plain.page = .None
-    plain.per_page = .None
-    let all = Sorter { run: x.run, page: Page.new(s, plain, ids.len()), most: 0 }
-    all.page.start = x.page.start
-    all.page.wins = x.page.wins.clone()
-    if !all.read(short, s, disk, settings, plain, ids, t.dropped == 0, .None) { return false }
-    let best = settings.weightings()[0] * (job.plan.count - t.dropped)
-    let good: Vec<u32> = []
-    for h in all.page.answer.hits {
-        let first = true
-        for d in h.details {
-            if d.rule == "words" || d.rule == "typo" { continue }
-            if d.maximum - d.rank > (if d.rule == "attributeRank" { best } else { 0 }) { first = false }
-        }
-        if first { good.push(h.doc) }
-    }
+    let .Some(good) = job.leaders(s, disk, settings, q, x.run, x.page.wins, ids, t.dropped) else { return false }
     if good.is_empty() { return true }
     let _ = strike_out(mut t.windows, good)
     let some = Vec.filled<Vec<u64>>(t.windows.len(), [])
@@ -301,6 +283,58 @@ fn Sorter.first<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: si
         some[n][((id & 0xffff) >> 6).to_u64()] |= 1u64 << (id & 63)
     }
     x.sorted(job, s, disk, settings, q, parsed, mut some, t.dropped == 0)
+}
+
+/// Those of the documents, which leave out `dropped` words, that no rule before the sort can put after another. None if time runs out.
+fn Search.leaders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, run: Sorts, wins: Vec<Path>, ids: [u32], dropped: u64) -> Option<Vec<u32>> {
+    let short = Search { start: job.start, plan: job.plan.clone(), initial: job.initial.clone(), order: job.order.slice(0, run.first), anchors: [], capacity: job.capacity }
+    let plain = q.clone()
+    plain.distinct = .None
+    plain.offset = 0
+    plain.limit = ids.len
+    plain.page = .None
+    plain.per_page = .None
+    let all = Sorter { run, page: Page.new(s, plain, ids.len), most: 0 }
+    all.page.start = job.start
+    all.page.wins = wins.clone()
+    if !all.read(short, s, disk, settings, plain, ids, dropped == 0, .None) { return .None }
+    let best = settings.weightings()[0] * (job.plan.count - dropped)
+    let good: Vec<u32> = []
+    for h in all.page.answer.hits {
+        let first = true
+        for d in h.details {
+            if d.rule == "words" || d.rule == "typo" { continue }
+            if d.maximum - d.rank > (if d.rule == "attributeRank" { best } else { 0 }) { first = false }
+        }
+        if first { good.push(h.doc) }
+    }
+    .Some(good)
+}
+
+/// Whether the first 1,024 of the sort are likely to have a page of documents that no rule before it can put after another, judged
+/// by 64 with all words.
+fn Search.promising<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, run: Sorts) -> bool {
+    let w = sic.index.Window.new(disk.windows() / 2)
+    let allowed: Vec<u64> = []
+    if !Source.allows(s, w, mut allowed) { return false }
+    let members = job.plan.members(disk, w)
+    let bits = Vec.filled<u64>(1024, std.u64.MAX)
+    for i in 0..members.len() {
+        if job.plan.terms[i].size != 1 { continue }
+        for j in 0..1024 {
+            bits[j] &= members[i].any[j]
+            if !members[i].one.is_empty() { bits[j] &= ~members[i].one[j] }
+            if !members[i].two.is_empty() { bits[j] &= ~members[i].two[j] }
+        }
+    }
+    if !allowed.is_empty() { for j in 0..1024 { bits[j] &= allowed[j] } }
+    let ids = members_of([bits])
+    if ids.len() < 64 { return false }
+    let some: Vec<u32> = [w.start + ids[ids.len() * i / 64] for i in 0..64]
+    let paths: Vec<Path> = [path for path in job.initial.paths if path.dropped == 0]
+    let .Some(good) = job.leaders(s, disk, settings, q, run, paths, some, 0) else { return false }
+    let page = Page.new(s, q, settings.maximum)
+    good.len() * 8 >= page.offset + page.limit
 }
 
 /// The documents whose bits are given.
