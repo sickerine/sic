@@ -5,7 +5,8 @@
 
 FILTER is a part of a test file's name, such as `documents`. The first run fetches the SDK from
 $MEILISEARCH_JS_SOURCE, a URL or a folder, into $SIC_CONFORMANCE_DIR (~/.cache/sic-conformance)
-and installs what it needs with pnpm.
+and installs what it needs with pnpm. Services on other machines that the tests name are replaced
+by one here.
 """
 
 import fcntl
@@ -20,12 +21,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from elsewhere import Elsewhere
 from engine import Engine
 from score import WORK, arguments, program, report
 
 SOURCE = os.environ.get("MEILISEARCH_JS_SOURCE", "https://github.com/meilisearch/meilisearch-js")
 COMMIT = "869e64df0cb94d3c1597ef71e6b14b62b3d176cf"  # 0.64.2, which is for Meilisearch 1.60
 CHECKOUT = WORK / f"meilisearch-js-{COMMIT[:7]}"
+# Addresses the tests have a server call.
+OUTSIDE = re.compile(r'"https://(?:example\.com|baseurl\.com|api\.openai\.com)([^"]*)"')
 CLUTTER = re.compile(r"\n +at .*node_modules.*|" + re.escape(f"{CHECKOUT}/"))
 
 
@@ -33,19 +37,27 @@ def set_up():
     WORK.mkdir(parents=True, exist_ok=True)
     with open(WORK / "lock-js", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if CHECKOUT.exists():
-            return
-        print("fetching the SDK", file=sys.stderr)
-        source = Path(SOURCE).expanduser()
-        source = f"file://{source.resolve()}" if source.exists() else SOURCE
-        new = CHECKOUT.with_suffix(".new")
-        shutil.rmtree(new, ignore_errors=True)
-        subprocess.run(["git", "init", "-q", str(new)], check=True)
-        subprocess.run(["git", "-C", str(new), "fetch", "-q", "--depth", "1", source, COMMIT], check=True)
-        subprocess.run(["git", "-C", str(new), "checkout", "-q", COMMIT], check=True)
-        install = ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--filter", "meilisearch"]
-        subprocess.run(install, cwd=new, check=True, stdout=sys.stderr)
-        new.rename(CHECKOUT)
+        if not CHECKOUT.exists():
+            fetch()
+        for path in (CHECKOUT / "tests").glob("*.test.ts"):
+            text = path.read_text()
+            here = OUTSIDE.sub(r"`${process.env.ELSEWHERE}\1`", text)
+            if here != text:
+                path.write_text(here)
+
+
+def fetch():
+    print("fetching the SDK", file=sys.stderr)
+    source = Path(SOURCE).expanduser()
+    source = f"file://{source.resolve()}" if source.exists() else SOURCE
+    new = CHECKOUT.with_suffix(".new")
+    shutil.rmtree(new, ignore_errors=True)
+    subprocess.run(["git", "init", "-q", str(new)], check=True)
+    subprocess.run(["git", "-C", str(new), "fetch", "-q", "--depth", "1", source, COMMIT], check=True)
+    subprocess.run(["git", "-C", str(new), "checkout", "-q", COMMIT], check=True)
+    install = ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--filter", "meilisearch"]
+    subprocess.run(install, cwd=new, check=True, stdout=sys.stderr)
+    new.rename(CHECKOUT)
 
 
 def left_out():
@@ -57,14 +69,17 @@ def run(binary, files, folder):
     """Runs test files, one after the other, with a server of their own."""
     # The key and the option are what the SDK's own set-up has.
     engine = Engine(binary, folder, "--master-key", "masterKey", "--experimental-allowed-ip-networks", "any")
+    elsewhere = Elsewhere()
     results = Path(folder) / "results.json"
     environment = {**os.environ, "MEILISEARCH_URL": f"http://127.0.0.1:{engine.port}", "NO_COLOR": "1"}
+    environment["ELSEWHERE"] = elsewhere.address
     environment.pop("VOYAGE_API_KEY", None)
     command = ["pnpm", "exec", "vitest", "run", "--reporter=json", f"--outputFile={results}", *files]
     try:
         done = subprocess.run(command, cwd=CHECKOUT, env=environment, capture_output=True, text=True)
     finally:
         engine.stop()
+        elsewhere.stop()
     if not results.exists():
         sys.exit(done.stdout + done.stderr)
     return json.loads(results.read_text())["testResults"]
