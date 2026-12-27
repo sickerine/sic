@@ -80,9 +80,9 @@ BATCH = 50000
 class Maker:
     """Makes one case."""
 
-    def __init__(self, seed, documents=None, whole=False, skip=(), large=0, network=False):
+    def __init__(self, seed, documents=None, whole=False, skip=(), large=0, network=False, often=()):
         self.random = random.Random(seed)
-        self.given, self.whole, self.large, self.network = documents, whole, large, network
+        self.given, self.whole, self.large, self.network, self.often = documents, whole, large, network, often
         # Meilisearch finds no values of a field it could sort by, or tell apart, before it could filter by it.
         self.unfindable = set()
         # And `documents/fetch` loses documents whose field to sort by is there but empty.
@@ -469,12 +469,13 @@ class Maker:
     def search(self, plain=False):
         """The parameters of a search. `plain` leaves out what a federated search refuses."""
         body = {"q": self.query()} if self.chance(0.93) else {}
-        some = lambda share, name, make: body.update({name: make()}) if self.chance(share) else None
-        can = lambda setting, share, name, make: body.update({name: make()}) if self.able(setting, share) else None
+        wanted = lambda share, *names: 0.7 if share and any(name in self.often for name in names) else share
+        some = lambda share, name, make: body.update({name: make()}) if self.chance(wanted(share, name)) else None
+        can = lambda setting, share, name, make: body.update({name: make()}) if self.able(setting, wanted(share, name)) else None
         size = self.random.randint
         attributes = lambda: self.pick(["*"], [self.pattern() for _ in range(size(0, 3))], self.some(self.names, 0, 3))
         if not plain:
-            if self.chance(0.12):
+            if self.chance(wanted(0.12, "page", "hitsPerPage")):
                 some(0.8, "page", lambda: size(0, 4))
                 some(0.8, "hitsPerPage", lambda: size(0, 6))
             else:
@@ -811,7 +812,8 @@ def kebab(name):
     return "".join("-" + letter.lower() if letter.isupper() else letter for letter in name)
 
 
-def make(seed, documents=None, whole=False, skip=(), large=0, network=False):
+def make(seed, documents=None, whole=False, skip=(), large=0, network=False, often=()):
     """`skip` has names of WORDS to do without, `large` is about how many documents to have, or 0.
-    With `network`, some requests are for another server, which has an index `a` of its own."""
-    return Maker(seed, documents, whole, skip, large, network).make()
+    With `network`, some requests are for another server, which has an index `a` of its own.
+    `often` has names of parameters that most searches should have."""
+    return Maker(seed, documents, whole, skip, large, network, often).make()
