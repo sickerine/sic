@@ -580,7 +580,7 @@ class Maker:
             body["filter"] = self.filter()
         if self.able("sortableAttributes", 0.3):
             body["sort"] = [key for key in self.sort() if key.rpartition(":")[0] not in self.hollow]
-        # Meilisearch merges documents of several servers by the value of `_geo` and not by distance.
+        # Meilisearch merges documents of several servers by the type of their coordinates before the distance.
         if self.network and "_geo" not in str(body.get("sort")) and self.chance(0.4):
             body["useNetwork"] = True
         if self.chance(0.3):

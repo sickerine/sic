@@ -47,7 +47,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - keys and tenant tokens, dumps, snapshots, webhooks, logs, metrics, batches, cancelling and deleting tasks: only the integration tests;
 - embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, personalization, chat: the integration tests have the ones with a server;
 - search rules, foreign keys, editing documents by function, and other experimental features than `containsFilter` and, with `--network`, `network`;
-- `documents/fetch` with `useNetwork`, sorted by distance: Meilisearch puts together what the servers send by the values of `_geo` and not by distance. The nearest documents of one server can come after the farthest of another;
+- `documents/fetch` with `useNetwork`, sorted by distance: putting together what the servers send, Meilisearch takes the farther document first, also when the nearest are asked for, and goes by the type of `_geo` when some coordinates are strings. sic does the same for numbers, and goes by the distance for strings too;
 - networks of more than two servers, and servers that answer slowly or stop while they do;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;
 - `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
