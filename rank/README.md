@@ -141,6 +141,14 @@ must also reach the cap on total hits after filtering. With trailing
 drops the first word alone can reach that cap. With `all` it takes the
 intersection. A count with no page needs only the second check.
 
+For sparse matches, start with the cheapest word that every winning path
+has to cover. Include each join that spans it and the rarer half of each
+split. Use the resulting sorted document numbers as the bits of the
+remaining intersections. With trailing drops only the first word has to
+be covered until the total and the fallback page are safe. After that,
+a page that kept three words, for example, rules out any path keeping
+just one or two. Large unions keep the ordinary window bitmaps.
+
 For each split, the rarer half bounds the number of adjacent pairs.
 Count the pair with the largest bound last, stopping as soon as it
 beats the other splits. On a tie the earlier boundary wins. To test a
