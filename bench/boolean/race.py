@@ -251,10 +251,11 @@ def cold(side, some, others, always=True):
     side.start()
     ask, times, reads, refused = side.asker(), [], [], 0
     possible(ask, others)
-    side.evict()
+    # What another program has mapped stays in memory, so the files have to be this race's own.
+    left = side.evict()
     for q in some[-50:] if always else some:
         if always:
-            side.evict()
+            left = max(left, side.evict())
         before = side.read()
         try:
             times.append(ask(None, q))
@@ -262,7 +263,7 @@ def cold(side, some, others, always=True):
             refused += 1
             continue
         reads.append([b - a for a, b in zip(before, side.read())])
-    return times, refused, {"read": statistics.fmean(r[0] for r in reads), "reads": statistics.fmean(r[1] for r in reads)} if reads else {}
+    return times, refused, {"read": statistics.fmean(r[0] for r in reads), "reads": statistics.fmean(r[1] for r in reads), "left": left} if reads else {}
 
 
 def once(side, some, others):
@@ -346,7 +347,7 @@ def main():
         rounds = {side.label: [] for side in sides}
         # Asked once is a single time that much can disturb, so all of it is done three times.
         for turn in range(3 if step == "once" else 1):
-            for side in sides:
+            for side in sides[turn:] + sides[:turn]:
                 try:
                     times, refused, more = {"warm": warm, "cold": cold, "once": once, "many": many}[step](side, asked[kind], others)
                     used = side.stop()
