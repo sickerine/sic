@@ -107,13 +107,30 @@ def upload(i, rows):
     return head.encode() + b"\r\n", body
 
 
+def connected(room=None):
+    """A new connection. macOS resets those beyond the 128 that the server hasn't accepted yet, so they're tried again."""
+    for last in [False] * 20 + [True]:
+        s = socket.socket()
+        s.settimeout(30)
+        if room:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, room)
+        try:
+            s.connect(("127.0.0.1", port))
+            return s
+        except ConnectionResetError:
+            s.close()
+            if last:
+                raise
+            time.sleep(0.01)
+
+
 def hold(rows):
     """Sends all but the end of an upload on every connection."""
     out = []
 
     def one(i):
         head, body = upload(i, rows)
-        s = socket.create_connection(("127.0.0.1", port), timeout=30)
+        s = connected()
         cut = random.Random(i).randrange(len(body) // 2, len(body) - 8)
         try:
             s.sendall(head + body[:cut])
@@ -184,9 +201,7 @@ for rows, name in ((20, "short"), (20_000, "long")):
 
 held = []
 for i in range(a.held):
-    s = socket.socket()
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    s.connect(("127.0.0.1", port))
+    s = connected(4096)
     s.sendall(b"GET /indexes/films/documents?limit=4000 HTTP/1.1\r\nhost: a\r\n\r\n")
     held.append(s)
 time.sleep(1)
