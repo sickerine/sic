@@ -61,7 +61,48 @@ priv fn Generation.group(st: Generation, memory: u64) -> Option<(u64, u64)> need
         }
         if stop > start { return .Some((start, stop)) }
     }
+    st.full_group(memory)
+}
+
+// Segments that got too large for the joins above are joined once more, when there are enough that each record is
+// only copied once for it. This goes by the memory that a join really takes, so they can become much larger.
+priv fn Generation.full_group(st: Generation, memory: u64) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
+    let m = st.info
+    if m.pieces.len() < FULL { return .None }
+    let limit = join_limit(memory) / 8 * 7
+    let costs: Vec<u64> = [st.join_memory(i) + cursor_bytes() for i in 0..m.pieces.len()]
+    for start in 0..m.pieces.len() + 1 - FULL {
+        let (left, size, largest, stop) = (limit, 0u64, 0u64, start)
+        for i in start..m.pieces.len() {
+            if start != i && m.settings.embedders != "{}" && !st.same_vectors(start, i) { break }
+            if costs[i] > left { break }
+            left -= costs[i]
+            let rows = m.pieces[i].docs.to_u64()
+            size += rows
+            largest = std.num.max(largest, rows)
+            if largest * FULL <= size { stop = i + 1 }
+        }
+        if stop > start { return .Some((start, stop)) }
+    }
     .None
+}
+
+/// How many segments of the same size are joined once more.
+priv const FULL: u64 = 5
+
+// Per row there's its new number, the length of its word counts and those counts all the time, and besides them in turn
+// the keys with 8 bytes to sort them, the largest column, and 17 bytes for where fields are and up to 18 for beginnings.
+priv fn Generation.join_memory(st: Generation, i: u64) -> u64 {
+    let p: view Piece = st.info.pieces[i]
+    let b: view Sections = st.files[i].sections
+    let s = st.segment(i)
+    let rows = p.docs.to_u64()
+    let most = std.num.max(b.records + 8 * rows, 35 * rows + s.extra_starts())
+    s.each_column { bytes => most = std.num.max(most, Column.open(bytes).join_cost(bytes.len())) }
+    // A row between those of another segment, or after a removed one, starts a stretch of its own.
+    let mixed = (i > 0 && st.info.pieces[i - 1].last >= p.first) || (i + 1 < st.info.pieces.len() && st.info.pieces[i + 1].first <= p.last)
+    let stretches = if mixed { rows } else { p.removed.to_u64() }
+    8 * rows + (b.lists - b.counts) + most + 24 * stretches + 4 * (p.bytes - b.end) + 3 * st.info.detail_bytes(p.id)
 }
 
 /// Learns a model or joins one group. Pass a flag set when new work arrives.
@@ -230,18 +271,13 @@ priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
     let documents = bytes.len()
     if pending() { return .None }
     file.write_all(bytes) catch { e => fail io(e) }
-    bytes.clear()
+    bytes = std.bytes.Bytes.new()
     let .Some(size) = st.recode(runs, memory, pending, file)? else { return .None }
     let writers = st.combine_vectors(start, end, runs)?
     let columns = documents + size
     if pending() { return .None }
-    let cols = st.combine_columns(start, end, runs, bell)
-    if pending() { return .None }
-    store_columns(cols, mut bytes)
-    if pending() { return .None }
-    let words = columns + bytes.len()
-    file.write_all(bytes) catch { e => fail io(e) }
-    bytes = std.bytes.Bytes.new()
+    let .Some(all) = st.combine_columns(start, end, runs, memory, bell, pending, file)? else { return .None }
+    let words = columns + all
     let .Some(written) = st.combine_words(start, numbers, mut writer, memory, bell, pending, path, file)? else { return .None }
     let vectors = words + written
     if !writers.is_empty() {
@@ -254,15 +290,43 @@ priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
     .Some(move piece)
 }
 
-priv fn Generation.combine_columns(st: Generation, start: u64, end: u64, runs: [Stretch],
-    bell: std.sync.WaitFlag)
-    -> Vec<EncodedColumn> needs { std.tasks.Tasks } {
-    let fields: Vec<u16> = []
+// Writes the columns in the order of their fields, as many at a time as there's memory for, and returns their size.
+priv fn Generation.combine_columns(st: Generation, start: u64, end: u64, runs: [Stretch], memory: u64,
+    bell: std.sync.WaitFlag, pending: || -> bool, file: std.sys.AtomicFile)
+    -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let fields: Vec<(u16, u64)> = []
     for f in 0..st.info.names.len() {
+        let cost = 0u64
         for i in start..end {
-            if st.segment(i).column_bytes(f.to_u16()) is .Some(_) { fields.push(f.to_u16()); break }
+            if st.segment(i).column_bytes(f.to_u16()) is .Some(bytes) { cost += Column.open(bytes).join_cost(bytes.len()) }
+        }
+        if cost > 0 { fields.push((f.to_u16(), cost)) }
+    }
+    let list = ColumnList {}
+    let next = 0u64
+    while next < fields.len() {
+        let some: Vec<u16> = []
+        let left = join_limit(memory) / 2
+        while next < fields.len() && (some.is_empty() || fields[next].1 <= left) {
+            some.push(fields[next].0)
+            left = left.saturating_sub(fields[next].1)
+            next += 1
+        }
+        let columns = st.join_columns(start, end, runs, some, bell)
+        if pending() { return .None }
+        for c in columns {
+            list.add(c)
+            file.write_all(c.bytes) catch { e => fail io(e) }
         }
     }
+    let bytes = std.bytes.Bytes.new()
+    list.finish(mut bytes)
+    file.write_all(bytes) catch { e => fail io(e) }
+    .Some(list.size + bytes.len())
+}
+
+priv fn Generation.join_columns(st: Generation, start: u64, end: u64, runs: [Stretch], fields: [u16], bell: std.sync.WaitFlag)
+    -> Vec<EncodedColumn> needs { std.tasks.Tasks } {
     std.tasks.par_map_dynamic(fields, 1, { field =>
         if bell.is_set() { return EncodedColumn { field } }
         let column = ColumnMerge.new(start, end - start)
