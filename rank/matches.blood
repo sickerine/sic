@@ -13,14 +13,20 @@ fn allowed(q: Query, field: u16) -> bool {
     true
 }
 
-fn Document.contains(d: Document, f: Form, settings: Settings, q: Query, derived: bool) -> bool {
+fn derived_allowed(settings: Settings, q: Query, field: u16) -> bool {
+    !settings.exact.contains(field) && (q.fields.is_some() || !settings.inherited_exact.contains(field))
+}
+
+fn Document.contains(d: Document, p: Plan, f: Form, settings: Settings, q: Query, derived: bool) -> bool {
+    // Attribute pairs use only the searched fields. Keep every occurrence
+    // in the document for word position and exactness.
     for i in 0..f.words.len() {
         let word = f.words[i]
         if word == GAP { continue }
         let found = false
         for pos in d.positions[word] {
             if !allowed(q, pos.field) { continue }
-            if derived && !f.phrase && (settings.exact.contains(pos.field) || q.fields.is_none() && settings.inherited_exact.contains(pos.field)) { continue }
+            if derived && !f.phrase && !derived_allowed(settings, q, pos.field) { continue }
             found = true
             break
         }
@@ -30,8 +36,8 @@ fn Document.contains(d: Document, f: Form, settings: Settings, q: Query, derived
         for j in i + 1..std.num.min(i + 3, f.words.len()) {
             let next = f.words[j]
             if next == GAP { continue }
-            if adjacent(d.positions[word], d.positions[next], 1, settings.by_attribute) { continue }
-            if j == i + 2 && adjacent(d.positions[word], d.positions[next], 2, false) { continue }
+            if adjacent(d.positions[word], d.positions[next], 1, p.together) { continue }
+            if !settings.by_attribute && j == i + 2 && adjacent(d.positions[word], d.positions[next], 2, .None) { continue }
             return false
         }
     }
@@ -55,13 +61,13 @@ fn Document.match_terms(mut d: Document, p: Plan, settings: Settings, q: Query) 
         if j == d.matches.len() { d.matches.push([]) }
         else { d.matches[j].clear() }
         for i in 0..t.forms.len() {
-            if d.contains(t.forms[i], settings, q, t.size > 1 || t.forms[i].edits > 0) { d.matches[j].push(i) }
+            if d.contains(p, t.forms[i], settings, q, t.size > 1 || t.forms[i].edits > 0) { d.matches[j].push(i) }
         }
     }
 }
 
 fn Document.excluded(d: Document, p: Plan, settings: Settings, q: Query) -> bool {
-    for f in p.negative { if d.contains(f, settings, q, false) { return true } }
+    for f in p.negative { if d.contains(p, f, settings, q, false) { return true } }
     false
 }
 
@@ -72,20 +78,73 @@ fn frequencies<S: ?Discard + Source>(s: S, p: Plan, settings: Settings, q: Query
     counts
 }
 
+// A spelling may satisfy several query terms. Count each query slot
+// just once per document, even when a join and its parts both match.
+// Only phrases need their positions after the occurrence has been read.
+struct Coverage {
+    plain: u64 = 0
+    derived: u64 = 0
+    phrase: bool = false
+}
+
+struct Tally {
+    counts: [u64; 10] = [0; 10]
+    mask: u64 = 0
+    document: Document
+    touched: Vec<u64> = []
+}
+
+fn Tally.finish(mut t: Tally, p: Plan, settings: Settings, q: Query, phrases: [(u64, u64, u64)]) {
+    if !t.touched.is_empty() {
+        for (i, j, mask) in phrases {
+            if t.mask & mask != mask && t.document.contains(p, p.terms[i].forms[j], settings, q, false) { t.mask |= mask }
+        }
+        for slot in t.touched { t.document.positions[slot].clear() }
+        t.touched.clear()
+    }
+    while t.mask != 0 {
+        t.counts[t.mask.trailing_zeros()] += 1
+        t.mask &= t.mask - 1
+    }
+}
+
 fn scanned_counts<S: ?Discard + Source>(s: S, p: Plan, settings: Settings, q: Query) -> [u64; 10] {
-    let counts: [u64; 10] = [0; 10]
-    for w in 0..Source.windows(s) {
-        for id in Source.union(s, p.words, sic.index.Window.new(w)) {
-            let d = Block {}.read(s, p, settings, q, id)
-            let seen: [bool; 10] = [false; 10]
-            for i in 0..p.terms.len() {
-                if d.matches[i].is_empty() { continue }
-                for j in p.terms[i].first..p.terms[i].first + p.terms[i].size { seen[j] = true }
-            }
-            for j in 0..p.count { if seen[j] { counts[j] += 1 } }
+    let slots = Vec.filled<Coverage>(p.words.len(), Coverage {})
+    let phrases: Vec<(u64, u64, u64)> = []
+    for i in 0..p.terms.len() {
+        let term: view Term = p.terms[i]
+        let mask = ((1u64 << term.size) - 1) << term.first
+        for j in 0..term.forms.len() {
+            let f: view Form = term.forms[j]
+            if f.phrase {
+                phrases.push((i, j, mask))
+                for w in f.words { if w != GAP { slots[w].phrase = true } }
+            } else if term.size > 1 || f.edits != 0 { slots[f.words[0]].derived |= mask }
+            else { slots[f.words[0]].plain |= mask }
         }
     }
-    counts
+    let tally = Tally { document: Document { id: 0, positions: Vec.filled<Vec<sic.index.Position>>(p.words.len(), []) } }
+    for w in 0..Source.windows(s) {
+        Source.tagged(s, p.words, sic.index.Window.new(w)) { id, tag, field, at =>
+            if id != tally.document.id {
+                tally.finish(p, settings, q, phrases)
+                tally.document.id = id
+            }
+            let word = tag.to_u64()
+            let slot: view Coverage = slots[word]
+            let keep = allowed(q, field)
+            if keep {
+                tally.mask |= slot.plain
+                if slot.derived != 0 && derived_allowed(settings, q, field) { tally.mask |= slot.derived }
+            }
+            if slot.phrase && (keep || !settings.by_attribute) {
+                if tally.document.positions[word].is_empty() { tally.touched.push(word) }
+                tally.document.positions[word].push(sic.index.Position { field, at })
+            }
+        }
+    }
+    tally.finish(p, settings, q, phrases)
+    tally.counts
 }
 
 // At byAttribute precision milli caches each ordered pair in the universe
@@ -106,8 +165,11 @@ fn Plan.needs_visible(p: Plan, q: Query) -> bool {
     let phrase = false
     for t in p.terms {
         for f in t.forms {
-            if f.forward_only && phrase { return true }
-            if f.phrase { phrase = true }
+            if f.indexed_prefix && phrase { return true }
+            if f.phrase {
+                if p.together.is_some() { return true }
+                phrase = true
+            }
         }
     }
     false
@@ -155,7 +217,7 @@ fn Term.multiple(t: Term, mode: u8, by_attribute: bool) -> bool {
     let count: u64 = 0
     let split = false
     for f in t.forms {
-        if !accepts(mode, f) || f.forward_only { continue }
+        if !accepts(mode, f) || f.indexed_prefix { continue }
         if f.edits == 1 && f.phrase { split = true }
         count += 1
         if count > 1 { return true }
@@ -193,7 +255,10 @@ fn Unjoined.observe(mut words: Unjoined, d: Document, p: Plan) {
 }
 
 fn Unjoined.joins(words: Unjoined, p: Plan) -> u64 {
-    if words.fewest >= words.most { return 0 }
+    // If even the best row drops a word, the words rule first tries
+    // a join across the gap, including in a one-document sort bucket.
+    if words.fewest >= p.count { return 0 }
+    if words.fewest == words.most { return std.u64.MAX }
     // An empty condition inside the query cuts off paths through it.
     // The last pair before that gap can still be tried as a join.
     // If the preceding word survives in a shorter match, the next
@@ -209,19 +274,23 @@ fn Pairs.primed(pairs: Pairs, p: Plan, a: u64, b: u64) -> bool {
 }
 
 fn Pairs.remember(mut pairs: Pairs, p: Plan, g: Graph, seen: Probes) {
+    if seen.present.is_empty() { return }
     for k in 0..g.paths.len() {
         let path = g.paths[k]
         let prior: u64 = GAP
-        let first = true
+        let remaining = 0u64
+        for t in path.terms { if t != 0 { remaining += 1 } }
         for i in 0..p.count {
             if path.terms[i] == 0 { continue }
+            remaining -= 1
             let right = path.terms[i].to_u64() - 1
             if prior != GAP {
                 let left = path.terms[prior].to_u64() - 1
                 if p.terms[left].end == p.terms[right].start {
                     let multiple = p.terms[right].multiple(path.modes[i], true)
-                    let later = first && seen.first[k] < seen.last
-                    first = false
+                    // A later bucket can try a more expensive first
+                    // edge when only one further edge remains.
+                    let later = remaining == 1 && seen.first[k] < seen.last
                     for j in 0..p.terms[left].forms.len() {
                         let a: view Form = p.terms[left].forms[j]
                         if !accepts(path.modes[prior], a) { continue }
@@ -230,13 +299,15 @@ fn Pairs.remember(mut pairs: Pairs, p: Plan, g: Graph, seen: Probes) {
                         // On a later probe only spellings still present
                         // in the smaller universe can prime a reverse pair.
                         let back = seen.backward[k] & (1u64 << i) != 0 || later && (!multiple || (last ?? 0) > seen.first[k])
-                        for b in p.terms[right].forms {
+                        for n in 0..p.terms[right].forms.len() {
+                            let b: view Form = p.terms[right].forms[n]
                             if !accepts(path.modes[i], b) { continue }
+                            if b.phrase && seen.present.lookup(pair_key(right, n)).is_none() { continue }
                             let x = a.words[a.words.len() - 1]
                             let y = b.words[0]
                             if x != GAP && y != GAP {
                                 if !pairs.primed(p, x, y) { let _ = pairs.used.insert(pair_key(x, y)) }
-                                if back && !a.phrase && !b.phrase && !b.forward_only && !pairs.primed(p, y, x) {
+                                if back && !a.phrase && !b.phrase && !b.indexed_prefix && !pairs.primed(p, y, x) {
                                     let _ = pairs.used.insert(pair_key(y, x))
                                 }
                             }

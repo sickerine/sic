@@ -1,62 +1,60 @@
 # filter
 
-Filters, facet counts, facet search, sorting by value and by distance, distinct.
+Filters, facet counts, facet search, sorting by value and by distance, distinct values. It answers from columns, which
+[`index/column.blood`](../index/column.blood) writes, merges and reads. That file starts with the format.
 
-## What it needs from `index`
+## Columns
 
-### Columns
-
-Every field that's filterable, sortable, or the distinct field has a column in each segment. The format, its writer, its merge and its reader are one file, `index/column.blood`, which works on plain bytes and knows nothing about segments or files. `filter` supplies it; `index` calls it and stores what it returns as one piece of a segment.
-
-What a column says about a document:
+Every field that's filterable, sortable or distinct has a column in each segment. What it says about a document:
 
 | Fact | When |
 |---|---|
 | exists | the field was seen at all, even as `null`, `[]`, `{}` or inside an object in a list |
-| null | the value itself is `null` (not one inside a list) |
+| null | the value itself is `null`, not one inside a list |
 | empty | the value itself is `""`, `[]` or `{}` |
-| numbers | each distinct number, as `f64`; `-0` is `0` |
-| strings | each distinct string by its *key*, with the text it was written as. `true` and `false` are strings. Empty strings aren't kept |
+| numbers | each distinct number, as `f64`. `-0` is one of its own, right after `0` |
+| texts | each distinct text by its *key*, with the spelling it had. `true` and `false` are texts. Empty ones aren't kept |
 
-The key of a string is `text`'s compatibility decomposition of the trimmed text, lowercased, cut at a character to at most 468 bytes. If a document has two strings with one key, the later text stays.
+The key of a text is its decomposed form in lower case, without space around it and at most 468 bytes. If a document has two
+texts with one key, the later one stays. `_geo` gives two columns, `_geo.lat` and `_geo.lng`.
 
-`_geo` gives two columns, `_geo.lat` and `_geo.lng`, with a number each.
+A segment's distinct values are in order, numbers first, and a value's number in that order is its **place**. A document's
+values are kept as places, once: there's no list of documents per value. Comparing a window with a value or a range
+goes through the places of 128 documents at a time and gives bits.
 
-Writing, for one segment, documents in ascending order of their number in it:
+## Filters
 
 ```blood
-let w = ColumnWriter.new()
-w.begin(doc)                  // a document that has the field; others are left out
-w.null()  w.empty()           // at most once each
-w.number(x)                   // any number of times, any order, repeats allowed
-w.text(text)                  // the text as written; the key is derived. Empty texts are ignored
-w.size()                      // bytes of memory so far
-w.finish(docs, mut out)       // docs: how many the segment has, with or without the field
+let .Some(f) = sic.filter.Filter.read(json, features)? else { ... }   // what the request says: text or lists
+let found = f.prepare(snapshot, rules)?                               // checked, and made ready: a Finder
+found.find(snapshot, window, mut room, mut bits)                      // one window of 65,536 documents as bits
 ```
 
-Merging: `merge_columns(parts, docs, mut out)`, where a `Part` is an open column and, for each of its documents, the number in the new segment, or `std.u32.MAX` if it's gone. It holds one column at a time in memory, about 12 bytes per entry and 24 per distinct value.
+No step needs a bitmap of the whole index. `found.settled(snapshot)` looks for the documents once and keeps their numbers if
+they're few; use it if a finder is asked several times. `Finder.of`, `among`, `and`, `or` and `without` make new ones.
 
-Reading: `Column.open(bytes)`, once per segment and query. It copies nothing.
+Conditions on other indexes (`_foreign`) are asked first: `Filter.joins` says what to ask, `with_joins` puts in what was found.
 
-### Documents' numbers
+## Lists
 
-Columns count documents from 0 within a segment, in the order of the global numbers, without gaps: that's what lets them have no list of documents. If postings use the global numbers instead, then `index` needs a way to go from one to the other for a whole window; it's best if both use the segment's.
+`found.list(snapshot, Page { rules, distinct, offset, limit, .. })` gives a page of what's found, how many there are and a
+finder for them. Each segment keeps its best rows and passes over whole windows that have nothing better.
 
-### Calls on a snapshot
+- Rules are written `price:asc` or `_geoPoint(1, 2):desc`. Documents without a value come last either way.
+- As in Meilisearch, places count as equally far up to a metre from the first of them, and at most a thousand at a time.
+- `distinct` keeps the first document of each value and goes on to the end of the last tie. The count is what's left
+  when everything that has a value of a kept document is taken out. `whole` does this for all that's found, as pages with
+  `hitsPerPage` need it.
 
-- the segments; per segment, how many documents it has, the live ones as bits for a window of 65,536, and the global number of a document,
-- the bytes of field `f`'s column in a segment, if it has one,
-- the number of a field by name and the names of all fields,
-- the stored `_geojson` of a document.
+`Seen` holds the values that were met. A segment knows them by their places, so a value's text is looked for at most once in
+each segment. Ranking uses it for searches with words.
 
-## The column format
+## Facets
 
-Values are the distinct numbers in order, then the distinct strings by key and then by text. A document's values are kept as places in that order, once:
+`rules.count(snapshot, faceting, patterns, found)` counts the values of the documents found, and `find_values` looks for values
+by their beginning, with typos. Both ask the windows from several threads.
 
-- **Places**, bit by bit: 128 documents' lowest bits, then their next bits, and so on. Comparing a window with a value or a range takes as many steps as a place has bits, for 128 documents at a time, and gives the matching documents as bits. Reading one document's place touches one short run of bytes.
-- With several values per document, the same over all values one after another, plus a bit that marks each document's last.
-- **Where a value is**, only as blocks of 4,096 documents: enough to skip, and the block itself has the rest. A value that's in most blocks has no list.
-- **The values**: numbers as whole numbers over a power of ten where that's exact, strings front-coded, texts as their difference from the key.
-- The documents without the field, with `null` and with an empty value, as bits, left out where there are none.
+## Comparing with Meilisearch
 
-So nothing is there twice: there's no list of documents per value besides the places.
+The scripts in [`conformance/filter`](../conformance/filter) send random documents and questions to both servers over HTTP.
+What's deliberately different is noted where the code does it.

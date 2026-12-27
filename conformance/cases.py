@@ -98,6 +98,8 @@ class Maker:
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
         self.current, self.other = {}, False
         self.dimensions = {}
+        # An embedder keeps its number of dimensions: Meilisearch keeps vectors that don't fit a new one, and goes by the first it finds.
+        self.lengths = {name: self.random.randint(3, 8) for name in ("default", "other")}
         self.steps = []
 
     def chance(self, share):
@@ -325,12 +327,12 @@ class Maker:
         if name == "wordPosition":
             return self.parts({"enabled": self.chance(0.5)})
         if name == "faceting":
-            return self.parts({"maxValuesPerFacet": size(0, 6),
+            return self.parts({"maxValuesPerFacet": size(1 if self.large else 0, 6),
                                "sortFacetValuesBy": {self.pattern(): self.pick("alpha", "count") for _ in range(size(0, 3))}})
         if name == "pagination":
             return {"maxTotalHits": size(0, 30)}
         if name == "embedders":
-            self.dimensions = {name: size(3, 8) for name in self.pick(["default"], ["default", "other"])}
+            self.dimensions = {name: self.lengths[name] for name in self.pick(["default"], ["default", "other"])}
             return {name: {"source": "userProvided", "dimensions": count,
                            **self.parts({"distribution": {"mean": 0.5, "sigma": self.pick(0.1, 0.3)}}, 0.2)}
                     for name, count in self.dimensions.items()}
@@ -423,6 +425,8 @@ class Maker:
         if kind < 0.9:
             word = self.value(path)
             return f"{name} {self.pick('CONTAINS', 'NOT CONTAINS', 'STARTS WITH', 'NOT STARTS WITH')} {word}"
+        if path in self.unfindable:
+            return f"{name} {self.pick('EXISTS', 'NOT EXISTS', 'IS NULL', 'IS NOT NULL')}"
         return f"{name} {self.pick('EXISTS', 'NOT EXISTS', 'IS NULL', 'IS NOT NULL', 'IS EMPTY', 'IS NOT EMPTY')}"
 
     def expression(self, depth=2):
@@ -491,7 +495,7 @@ class Maker:
         some(0.2, "showMatchesPosition", lambda: True)
         some(0.5, "showRankingScore", lambda: True)
         some(0.5, "showRankingScoreDetails", lambda: True)
-        some(0.08, "rankingScoreThreshold", lambda: self.pick(0, 0.2, 0.5, 0.9, 1))
+        some(0 if self.several else 0.08, "rankingScoreThreshold", lambda: self.pick(0, 0.2, 0.5, 0.9, 1))
         some(0.05, "locales", lambda: self.some(self.locales, 0, 2))
         some(0.02, "showPerformanceDetails", lambda: True)
         if self.dimensions and self.chance(0.4):
@@ -580,7 +584,7 @@ class Maker:
             body["filter"] = self.filter()
         if self.able("sortableAttributes", 0.3):
             body["sort"] = [key for key in self.sort() if key.rpartition(":")[0] not in self.hollow]
-        # Meilisearch merges documents of several servers by the value of `_geo` and not by distance.
+        # Meilisearch merges documents of several servers by the type of their coordinates before the distance.
         if self.network and "_geo" not in str(body.get("sort")) and self.chance(0.4):
             body["useNetwork"] = True
         if self.chance(0.3):
@@ -734,6 +738,12 @@ class Maker:
             step = self.question()
             self.steps.append(self.spoil(step) if self.chance(0.08) else step)
 
+    def renew_prefixes(self):
+        """Meilisearch keeps what it knows of the beginnings of 100 words or more when settings change what words there are."""
+        if self.large and "/settings" in self.steps[-1]["path"] and self.current.get("prefixSearch") != "disabled":
+            path = "/indexes/a/settings/prefix-search"
+            self.steps += [{"method": "PUT", "path": path, "body": value} for value in ("disabled", "indexingTime")]
+
     def make(self):
         self.texts = []
         self.geo = self.chance(0.3)
@@ -773,6 +783,7 @@ class Maker:
         if self.chance(0.3):
             self.steps = [*adds, settings]
             settings["body"].get("typoTolerance", {}).pop("disableOnNumbers", None)
+            self.renew_prefixes()
         self.begun = True
         if self.chance(0.4):
             self.steps += [{"method": "PATCH", "path": "/indexes/b/settings", "body": self.settings("b")}]
@@ -785,6 +796,7 @@ class Maker:
         if not self.given:
             for _ in range(self.pick(0, 1, 2, 4)):
                 self.steps.append(self.change())
+                self.renew_prefixes()
                 self.questions(12)
         return self.steps
 

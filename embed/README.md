@@ -3,7 +3,7 @@
 Use `Dep { name: "sic.embed" }`. A transformer is first prepared: `prepare` makes one file from those
 that the model has on the Hugging Face Hub, and that file is then used from a mapping. Opening it
 takes under a millisecond, so nobody has to keep it open or share it, and its pages are the system's
-to drop when memory is short. Each thread has its own `Work` or `Sum`. Calls fail with
+to drop when memory is short. Each thread has its own `Work`. Calls fail with
 `sic.embed.Error`, whose `why` says what's wrong with which file.
 
 ```blood
@@ -24,10 +24,6 @@ model.embed("Represent this sentence for searching relevant passages: $question"
   front of questions, as above, is the caller's to add. Text beyond the tokenizer's limit or
   `longest` pieces is cut off. The vector is as long as the model makes it.
 - `Encoder.pooling` says how the pieces' vectors become one, and can be set to another way.
-- `Static.open(tokenizer, weights, dimensions)` reads a model that is only a table of vectors, in the
-  form of Sentence Transformers or model2vec, keeping the first `dimensions` numbers of each. Its
-  vectors have length 1.
-- `Static.embed(text, mut sum, mut out) -> bool` is false for a text without a known piece.
 - `Tokenizer.pack(json)` lays out a tokenizer, and `Tokenizer.open(bytes)` uses it from there.
   `Pieces.read(tokenizer, text)` gives the numbers of the word pieces alone.
 

@@ -1,10 +1,21 @@
 namespace sic.server
 
-// The body of a request while it's still arriving, read by a thread that may wait.
+// The body of a request while it's still arriving. When nothing more is there, whoever reads it stops
+// with `Stalled` and is asked again once the client has sent something, so nobody waits for a client.
 
 /// How a body was packed.
 @derive(Copy, Eq)
 priv enum Packing { None, Gzip, Deflate, Brotli, Zstd }
+
+/// The rest of a body isn't there yet, or it's somebody else's turn.
+pub struct Stalled {}
+
+/// The most bytes that are read of one body before others get their turn.
+priv const TURN: u64 = 1 << 23
+/// A body that comes fast is waited for, since it's there sooner than another thread would be. Every so many bytes earn a pause.
+priv const EARNS: u64 = 1 << 16
+/// The longest pause, in milliseconds.
+priv const MOMENT: i32 = 2
 
 pub struct Source {
     /// What has arrived and hasn't been looked at, from `at` on. The next request may follow.
@@ -14,9 +25,16 @@ pub struct Source {
     priv chunks: Option<Chunks>
     priv packing: Packing
     priv unzip: std.compress.gzip.Decoder
+    /// What has arrived of a body that can only be unpacked whole.
+    priv raw: std.bytes.Bytes
     /// The most bytes the body may have once unpacked, and how many there were.
     priv limit: u64
     priv given: u64 = 0
+    /// Bytes read in this turn, and past the end of what anybody wants.
+    priv turn: u64 = 0
+    priv skipped: u64 = 0
+    /// How often it's worth waiting a moment for more.
+    priv pauses: u64 = 0
     /// Whether the client still waits for our word to send the body.
     priv waits: bool
     /// Whether the body is documents, for which Meilisearch has other words when it can't be unpacked.
@@ -33,6 +51,7 @@ pub fn Source.new(move rx: std.bytes.Bytes, head: Head, limit: u64, documents: b
         chunks: if head.chunked { .Some(Chunks {}) } else { .None }
         packing
         unzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+        raw: std.bytes.Bytes.new()
         limit
         waits: head.waits
         documents
@@ -52,8 +71,11 @@ pub fn Source.ended(s: Source) -> bool {
     if s.chunks is .Some(c) { c.done() } else { s.left == 0 }
 }
 
+/// Begins another turn.
+pub fn Source.resume(mut s: Source) { s.turn = 0 }
+
 /// Adds some more of the body to `out`. False at its end.
-pub fn Source.read(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { sic.tasks.Error } {
+pub fn Source.read(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
     let before = out.len()
     match s.packing {
         .None => {
@@ -81,8 +103,15 @@ pub fn Source.read(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -> bo
         }
         _ => {
             if s.ended() { return false }
-            let raw = std.bytes.Bytes.new()
-            while s.receive(fd, mut raw)? {}
+            let raw = std.mem.replace(mut s.raw, move std.bytes.Bytes.new())
+            let more = true
+            while more && raw.len() <= s.limit {
+                more = s.receive(fd, mut raw) catch {
+                    Stalled { .. } => { s.raw = move raw; fail Stalled {} }
+                    _ => ?
+                }
+            }
+            if more { fail too_large(s.limit) }
             let most = s.limit + 1
             let plain: Vec<u8> = match s.packing {
                 .Brotli => try { brotli.decompress(raw.view_of(), most)? } catch { brotli.Error.OutputTooLarge => fail too_large(s.limit), _ => fail s.corrupted("Invalid Data") }
@@ -98,7 +127,7 @@ pub fn Source.read(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -> bo
 }
 
 /// Adds some more of the body as it was sent.
-priv fn Source.receive(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { sic.tasks.Error } {
+priv fn Source.receive(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
     if s.ended() { return false }
     if s.at == s.rx.len() {
         if s.waits {
@@ -107,7 +136,25 @@ priv fn Source.receive(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -
         }
         s.rx.clear()
         s.at = 0
-        if (std.sys.Net.recv_upto(fd, mut s.rx, 1 << 18) ?? 0) == 0 {
+        let n: u64 = 0
+        while s.turn < TURN {
+            n = std.sys.Net.recv_upto(fd, mut s.rx, 1 << 18) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => {
+                    if s.pauses == 0 || std.os.term_poll(fd.borrow().raw_fd(), std.os.POLLIN, MOMENT) <= 0 { s.turn = TURN } else { s.pauses -= 1 }
+                    continue
+                }
+                std.sys.IoError { .. } => 0
+            }
+            break
+        }
+        s.pauses = std.num.min(8, s.pauses + n / EARNS)
+        if n == 0 && s.turn >= TURN {
+            // It may take long, and there may be many like it.
+            s.rx = std.bytes.Bytes.new()
+            fail Stalled {}
+        }
+        s.turn += n
+        if n == 0 {
             fail sic.tasks.Error.new("bad_request", "The provided payload is incomplete and cannot be parsed")
         }
     }
@@ -126,21 +173,24 @@ priv fn Source.receive(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -
     true
 }
 
-/// Reads past what's left of the body, so that the next request can follow, unless that's too much.
-/// Gives what has arrived after it.
-pub fn Source.finish(move s: Source, fd: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
-    let source = move s
+/// Reads past what's left of the body, so that the next request can follow. False if that's too much.
+pub fn Source.skip(mut s: Source, fd: std.os.Fd) -> bool needs { std.sys.Net, std.os.Libc } fails { Stalled } {
     let waste = std.bytes.Bytes.new()
-    let skipped: u64 = 0
-    while !source.ended() {
-        if source.waits || skipped > 1 << 24 { return .None }
+    while !s.ended() {
+        if s.waits || s.skipped > 1 << 24 { return false }
         waste.clear()
-        let more = source.receive(fd, mut waste) ?? false
-        if !more { return .None }
-        skipped += waste.len()
+        let more = s.receive(fd, mut waste) catch { sic.tasks.Error { .. } => false, _ => ? }
+        if !more { return false }
+        s.skipped += waste.len()
     }
-    source.rx.consume(source.at)
-    .Some(move source.rx)
+    true
+}
+
+/// Gives what has arrived after the body.
+pub fn Source.rest(mut s: Source) -> std.bytes.Bytes {
+    s.rx.consume(s.at)
+    s.at = 0
+    std.mem.replace(mut s.rx, move std.bytes.Bytes.new())
 }
 
 /// What Meilisearch says of a body that can't be unpacked. Of documents it doesn't say why.

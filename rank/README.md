@@ -29,6 +29,11 @@ only “sunflower” in its title. The joined spelling now wins for that documen
 it for attributeRank. The first document now scores 289/324. This happens in Meilisearch 1.60.1
 even though its dictionary and the first document have not changed.
 
+When a prefix of up to four bytes has at least 100 spellings, its
+index entry uses the literal word as its key. Even after exactWords
+keeps only that word, later rules can still use positions and fields
+from the prefix entry. Less frequent prefixes lose their extensions.
+
 There is also a bucket effect for a phrase followed by a frequent prefix.
 Meilisearch checks whether the phrase occurs in the bucket before looking
 up its last word next to the prefix. The lookup covers the whole bucket.
@@ -77,7 +82,9 @@ join on, so the same second title gets 7/7.
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
-For a bitmap search the cutoff stops ranking. Counting still covers the requested
+If time runs out during a ranking pass, its partial order is discarded and the
+page falls back to internal number order with a skipped score. In both the
+bitmap and document searches, counting still covers the requested
 total and all facet members. When trailing words are optional, every matching
 path begins with a term at word zero, including joins. Their union already
 determines membership after the cutoff.
