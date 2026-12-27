@@ -150,6 +150,14 @@ class Elastic(Elasticsearch):
         while self.http.ask("GET", "/docs/_stats/merge")["_all"]["total"]["merges"]["current"]:
             time.sleep(0.2)
 
+    def settle(self):
+        """Leaving `text` out of the stored record makes Elasticsearch keep the whole of it a second time, for copies of the index
+        to catch up from. A merge drops that once a minute has gone by since everything was written."""
+        if self.kind == "elastic":
+            time.sleep(70)
+            self.quiet()
+        super().settle()
+
     def words(self, q):
         return {"query": "\n".join(q["words"]) + "\n"}
 
@@ -445,4 +453,5 @@ def main():
         side.stop()
 
 
-main()
+if __name__ == "__main__":
+    main()
