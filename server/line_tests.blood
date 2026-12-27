@@ -1,0 +1,117 @@
+namespace sic.server
+
+priv const SEARCH: str = "POST /indexes/none/search HTTP/1.1\r\nhost: a\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"
+
+/// The status of the answer that a client gets, and all its bytes. They're empty if there's none for a while.
+priv fn told(ear: Queue, client: std.os.Fd) -> (str, str) needs { std.sys.Net, std.os.KqueueSys, std.os.EpollSys } {
+    let tag = client.borrow().raw_fd().to_u64()
+    ear.watch(Watch { socket: client.borrow().raw_fd(), tag })
+    while true {
+        let next = ear.ready(.None, 50)
+        if next is .None { return ("", "") }
+        if next == .Some(tag) { break }
+    }
+    let got = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(client, mut got, 5000)
+    let text: str = std.text.from_utf8_lossy(got)
+    (if text.len() > 12 { text[9..12].clone() } else { "" }, text)
+}
+
+/// Does what a quick thread does until nothing waits here or in the kernel. A search takes no time.
+priv fn App.work_off(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>)
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys }
+{
+    let desk = Desk.new(false)
+    while true {
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        if app.take() is .Some(c) {
+            let _ = app.see_to(e, c.socket, .Some(move c.held), patient, mut rx, mut out, mut desk)
+            continue
+        }
+        let tag = app.queue.ready(.None, 0) ?? return
+        let _ = app.see_to(e, (tag & 0xffff_ffff).to_i32(), app.unpark(tag), patient, mut rx, mut out, mut desk)
+    }
+}
+
+/// Has a client say something, on a connection that the queue watches.
+priv fn App.caller(app: App, said: str) -> std.os.Fd from {} needs { std.sys.Net, std.os.KqueueSys, std.os.EpollSys } fails { std.sys.IoError } {
+    let (client, served) = std.sim.SimNet.pair()?
+    let socket = std.os.into_raw(move served)
+    errdefer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, std.bytes.of_str(said))?
+    let _ = app.open.fetch_add(1, .Relaxed)
+    app.queue.watch(app.park(socket, move Parked { rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), close: false, ready: false }, false))
+    move client
+}
+
+test "as many searches wait as may, one is refused for each beyond that, and nothing else is" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (running, queue, count, others) = (rng.below(3), rng.below(4), 1 + rng.below(12), rng.below(3))
+    let free = rng.below(2) == 0
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options { search_queue: queue, searches_per_core: 3 })?
+        defer App.close(move app)
+        let ear = Queue.open()?
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer { let _ = std.sync.Channel.into_vec(move jobs) }
+        let patient = jobs.sink()
+        defer std.sync.Sink.release(move patient)
+        let clients: Vec<std.os.Fd> = Vec.new_linear()
+        defer Vec.drain_with(move clients) { move c => std.sys.Net.close_quiet(move c) }
+        for i in 0..count + others { clients.push_linear(app.caller(if i < count { SEARCH } else { "GET /health HTTP/1.1\r\nhost: a\r\n\r\n" })?) }
+        let _ = app.searches.fetch_add(running, .Relaxed)
+        let _ = app.busy.fetch_add(app.quick, .SeqCst)
+        let _ = app.line_up(e, patient, mut Desk.new(false), mut rng)
+        let waiting = std.num.min(count, 3 + queue - running)
+        assert app.waiting.load(.Relaxed) == waiting
+        let answers: Vec<(str, str)> = [told(ear, clients[i]) for i in 0..count + others]
+        assert answers.filter({ a => a.0 == "503" }).len() == count - waiting
+        for (_, text) in answers {
+            if text == "" { continue }
+            assert text.contains("\r\nretry-after: 10\r\n") && text.contains("\"message\":\"Too many search requests running at the same time: $queue. Retry after 10s.\",\"code\":\"too_many_search_requests\",\"type\":\"system\"")
+        }
+        // The threads become free, and either take the rest from here or are told by the kernel.
+        let _ = app.busy.fetch_sub(app.quick, .SeqCst)
+        let _ = app.searches.fetch_sub(running, .Relaxed)
+        if free { app.pass_on() }
+        app.work_off(e, patient)
+        assert app.waiting.load(.Relaxed) == 0 && app.standing.load(.Relaxed) == 0
+        for i in 0..count + others { if answers[i].0 == "" { assert told(ear, clients[i]).0 == (if i < count { "404" } else { "200" }) } }
+    }
+}
+
+test "a search that waited for too long is refused, and one that finds no room, but not one with a mistake" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options { search_queue: 0, searches_per_core: 1, drop_after: 5 })?
+        defer App.close(move app)
+        let ear = Queue.open()?
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer { let _ = std.sync.Channel.into_vec(move jobs) }
+        let patient = jobs.sink()
+        defer std.sync.Sink.release(move patient)
+        let wrong = SEARCH.replace("length: 2", "length: 7").replace("{}", "{\"q\":1}")
+        let fetch = "GET /indexes/none/documents HTTP/1.1\r\nhost: a\r\n\r\n"
+        // How long it waits, how many others run, what's asked, and the answer.
+        let cases: [(u64, u64, str, str); 7] = [(5, 0, SEARCH, "404"), (6, 0, SEARCH, "503"), (6, 0, wrong.clone(), "400"), (0, 1, SEARCH, "503"), (0, 1, wrong, "400"), (0, 0, SEARCH, "404"), (0, 1, fetch, "503")]
+        for (seconds, running, said, status) in cases {
+            let client = app.caller(said)?
+            defer std.sys.Net.close_quiet(move client)
+            if seconds > 0 {
+                let _ = app.busy.fetch_add(app.quick, .SeqCst)
+                let _ = app.line_up(e, patient, mut Desk.new(false), mut std.rand.seeded(1))
+                let _ = app.busy.fetch_sub(app.quick, .SeqCst)
+                std.sys.Clock.sleep(std.time.seconds(seconds.to_i64()))
+            }
+            let _ = app.searches.fetch_add(running, .Relaxed)
+            app.work_off(e, patient)
+            let _ = app.searches.fetch_sub(running, .Relaxed)
+            assert told(ear, client).0 == status
+        }
+        assert jobs.len() == 0
+    }
+}
