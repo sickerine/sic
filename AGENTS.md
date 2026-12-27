@@ -42,6 +42,7 @@ Test behaviour at the edge of a part, on random input, against the plainest impl
 - A local variable named like a function hides it, which breaks closures that call the function.
 - `try f()` turns one kind of failure into a `Result`. With more kinds use `try { .. } catch { .. }`, and `_ => ?` passes the rest on.
 - Arithmetic traps on overflow. Hash functions and tricks like `c - 1 < 3` need `@overflow(wrap)` on the function.
+- `.to_u32()` and its like don't trap: they silently keep the low bits. Limit a product or a sum before narrowing it.
 - `copy` and `clone` are reserved as method names; `.clone()` is built in and needs no derive.
 - `f32.max` is slow in hot loops; write the comparison. There's no prefetch.
 - `linear` structs must be used up on every path: `defer X.close(move x)`. Failure paths can't close something that's moved later; split the function.
