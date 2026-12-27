@@ -28,7 +28,7 @@ class Server:
         self.port = free_port()
         self.said = tempfile.TemporaryFile()
         env = {"PATH": os.environ["PATH"], "MEILI_NO_ANALYTICS": "true"}
-        self.process = subprocess.Popen([program, f"--db-path={data}", f"--http-addr=127.0.0.1:{self.port}", *args], cwd=data.parent, env=env, stdout=self.said, stderr=self.said)
+        self.process = subprocess.Popen([program, f"--db-path={data}", f"--http-addr=127.0.0.1:{self.port}", *args], cwd=data.parent, env=env, stdout=self.said, stderr=self.said, start_new_session=True)
 
     def ask(self, method, path, body=None):
         r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json"}, method=method)
@@ -50,17 +50,18 @@ class Server:
             time.sleep(0.05)
 
     def end(self, how=signal.SIGTERM):
-        # The server is a child of the one that was started, and would go on for a moment without it.
-        children = subprocess.run(["pgrep", "-P", str(self.process.pid)], capture_output=True, text=True).stdout.split() if how == signal.SIGKILL else []
-        self.process.send_signal(how)
-        self.process.wait()
-        for child in map(int, children):
+        if how == signal.SIGKILL:
+            # The server is a child of the one that was started. Both go at the same moment, or it would go on without it.
             try:
                 while True:
-                    os.kill(child, how)
+                    os.killpg(self.process.pid, how)
+                    self.process.poll()
                     time.sleep(0.002)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
+        else:
+            self.process.send_signal(how)
+        self.process.wait()
 
     def text(self):
         self.said.seek(0)
