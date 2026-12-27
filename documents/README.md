@@ -92,7 +92,8 @@ One symbol can stand for a whole object. A template has the text of an object
 that comes up often, with holes for the values that vary, which follow as
 symbols of their own. An object or list that's equal to an earlier one in the
 record is written as a copy of it. `templates.blood` describes a template's
-spelling. SICDOCB models have neither.
+spelling. A list that comes up often can have a symbol of its own too.
+SICDOCB models have none of these.
 
 Most symbols depend on what came before. Learning picks for each path the one
 path, itself or another, whose last symbol says most about the next, and keeps
