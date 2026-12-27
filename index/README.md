@@ -28,7 +28,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
-  without them. See [late.blood](late.blood).
+  without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
+  close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
@@ -46,7 +47,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   `b.delete(key: str)` and `b.clear()` remove one or all. With `create` false, missing keys are counted but skipped.
 - `change.durability` is normally empty. If the directory sync fails twice after the
   manifest rename, the write is already visible. Report this warning while using
-  the returned outcomes. A crash may lose the change until the next successful sync.
+  the returned outcomes. A crash may lose the change until `store.settle()` or the next write succeeds.
 - `change.outcomes` has one result per operation. Each file counts distinct keys. A rejected
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
   cancellation of the current write, which fails with `aborted` before publication.
