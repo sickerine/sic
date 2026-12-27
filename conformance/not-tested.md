@@ -70,3 +70,12 @@ The tests named here count as failures in the scores.
 - `documents::geojson::geo_bounding_box` expects Canada in a box that ends at 148° W, though Canada begins at 141° W. Meilisearch compares map cells for `_geojson`, and also finds shapes that only share a cell with the area. sic compares the shapes. Leave these out of the random comparison with `--skip _geojson`.
 - What `documents/fetch` and `/facet-search` lose in Meilisearch (see part 3), sic returns.
 - `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` differ for the same reason: Meilisearch splits `hause` in two, and doesn't find `house`.
+- `tasks::webhook::` (three tests) read the body of a webhook only if it comes as `transfer-encoding: chunked`. sic sends it with a `content-length`, which every other receiver takes. Address, headers, compression and lines are the same.
+- `vector::openai::tokenize_long_text`: when OpenAI refuses a text, Meilisearch counts its tokens and sends the first 8,191 as numbers. sic doesn't have OpenAI's vocabulary. It sends the first 32,764 bytes, then the first 16,382, then 8,191, until one is taken. English has about 4 bytes to a token, so the cut is close there, and in other languages more of the text goes.
+- A tenant token that isn't made of a JSON object is refused with the same status and code, but another text after `Could not decode tenant token`.
+- A batch with documents of several tasks, of which one has a bad `_geo` or bad vectors: in sic only that task fails, as it would by itself. In Meilisearch all of them can.
+- A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
+
+## Tests that fail on a machine whose clock steps
+
+In WSL the time of day can step back by a second or two every half minute (compare `time.time()` with `time.monotonic()` for a while to see it). Whatever measures a wait with it then fails now and then, against Meilisearch as well as sic: in the Python SDK `wait_for_task` takes a step back for a wait of a day, and three to five tests of a run end in `MeilisearchTimeoutError`, others each time.

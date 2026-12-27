@@ -84,3 +84,29 @@ enough to find the index or the task. `authorize` looks a key up in memory.
   tasks.
 - `e.chat(workspace: str) -> Option<std.json.Value>`, `e.chats() -> Vec<str>`,
   `e.set_chat(workspace: str, settings: Option<std.json.Value>)`
+
+## Files
+
+| In the directory | |
+|---|---|
+| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood) |
+| `indexes/N` | an index each, see `sic.index` |
+| `files/N` | the documents of a task that isn't done |
+| `attempt` | what the current batch is, for the case that the server breaks down with it, see [attempt.blood](attempt.blood) |
+| `scratch`, `log.new` | only there while something is made |
+
+`Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
+
+## Webhooks and exports
+
+`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on threads of its own, each
+of which sends one request at a time. An export is a task like others, see [exports.blood](exports.blood).
+
+## Checks
+
+They need a Meilisearch 1.60.1. Every one takes `--seed` and prints what differs.
+
+- `conformance/tasks/both.py MEILISEARCH SIC`: random tasks, with everything that comes of them. `--vectors`, `--dumps` and `--kill` add those.
+- `conformance/tasks/keys.py MEILISEARCH SIC`: what keys and tenant tokens may do.
+- `conformance/tasks/crash.py SIC`: kills during long tasks, exports, dumps, snapshots and starts from them.
+- `conformance/tasks/scripts.py MEILISEARCH SIC`: functions that edit documents.
