@@ -56,6 +56,19 @@ def places(t):
     return set().union(*map(places, inside)) if kind in ("all", "any", "near") else set(t["in"])
 
 
+def mixed(t):
+    """Whether some words near each other are limited to the title and others aren't. Elasticsearch has no query for that."""
+    kind, inside = next(iter(t.items()))
+    if kind == "near":
+        return len({bool(x["in"]) for x in ends(t)}) > 1
+    return mixed(inside) if kind == "not" else kind in ("all", "any") and any(map(mixed, inside))
+
+
+def ends(t):
+    kind, inside = next(iter(t.items()))
+    return [x for y in inside for x in ends(y)] if kind in ("all", "any", "near") else [t]
+
+
 def trees(texts, how="trees", names=race.SEARCHABLE):
     lines = "".join(json.dumps(t) + "\n" for t in texts).encode()
     out = subprocess.run([BOOLEAN, how, *names], input=lines, stdout=subprocess.PIPE, check=True).stdout
@@ -85,7 +98,7 @@ def make_questions(raw, published):
     # Elasticsearch has the words of the title by themselves, but not those of title and abstract. Without an `abstract` a search
     # for either is one in everything, for both sides.
     ours = [x["boolean"] for x in trees(json.load(open(published)), "paste", ["title"]) if x and "boolean" in x]
-    ours = [t for t, tree in zip(ours, trees(ours)) if "error" not in tree and places(tree) <= {"title"}]
+    ours = [t for t, tree in zip(ours, trees(ours)) if "error" not in tree and places(tree) <= {"title"} and not mixed(tree)]
     filters = [q["filter"] for q in asked]
     for kind, some in texts.items():
         some = list(dict.fromkeys(some))[:200]
