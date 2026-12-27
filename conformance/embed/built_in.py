@@ -102,8 +102,9 @@ def main():
             took, bytes_ = {}, {}
             for index in ('plain', 'both'):
                 os.makedirs(f'{folder}/{index}/data')
-                os.symlink(os.path.abspath(o.models), f'{folder}/{index}/data/models')
+                # Not before: sic takes only an empty folder or its own.
                 engine = Engine(o.sic, f'{folder}/{index}')
+                os.symlink(os.path.abspath(o.models), f'{folder}/{index}/data/models')
                 client = Client(engine)
                 settings = dict(searchableAttributes=['title', 'abstract'], searchCutoffMs=60000)
                 if index == 'both':

@@ -23,8 +23,8 @@ def spawn(command, **options):
 class Engine:
     """A server of its own in `folder`, listening once this returns."""
 
-    def __init__(self, binary, folder, *options):
-        self.port = free_port()
+    def __init__(self, binary, folder, *options, port=None):
+        self.port = port or free_port()
         self.folder = folder
         os.makedirs(folder, exist_ok=True)
         command = [str(binary), "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics"]

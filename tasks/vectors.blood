@@ -5,7 +5,8 @@ namespace sic.tasks
 // An index keeps `_vectors` in its documents: for each embedder it has, an object with a list of vectors as
 // `embeddings`, and `regenerate`. Besides that, `generated` says that they didn't come with the document,
 // `renderingError` and `embeddingError` that making them failed, and `slots` which fragment each of them is of if
-// some are missing. What was sent for a name that's no embedder's stays as it was sent.
+// some are missing. `unfit` has vectors that came with the document and are longer or shorter than the embedder
+// wants now. They wait there until it wants theirs again. What was sent for a name that's no embedder's stays as it was sent.
 
 /// An embedder during a write.
 struct Maker {
@@ -44,6 +45,8 @@ struct Filler {
 /// The vectors of a document for one embedder. A new document has none, and wants them made.
 priv struct Vectors {
     rows: Vec<str> = []
+    /// Those that came with the document and have another length than the embedder's.
+    unfit: Vec<str> = []
     /// The place of each vector's fragment among the embedder's.
     slots: Vec<u64> = []
     regenerate: bool = true
@@ -185,7 +188,7 @@ priv fn Filler.recall(f: Filler, json: str, keeps: bool, mut kept: Map<str, str>
         } else if f.gone.contains(name) {
             // Only what the documents came with outlives the embedder.
             let v = Vectors.read(node, 0)
-            if !v.regenerate { kept.insert(name.clone(), "{\"regenerate\":false,\"embeddings\":[${std.text.join([as_floats(row) for row in v.rows], ",")}]}") }
+            if !v.regenerate { kept.insert(name.clone(), "{\"regenerate\":false,\"embeddings\":[${std.text.join([as_floats(row) for row in v.brought()], ",")}]}") }
         } else if keeps { kept.insert(name.clone(), std.text.from_utf8_lossy(node.raw_bytes())) }
     }
 }
@@ -280,6 +283,7 @@ priv fn says(node: std.json.DocNode, key: str) -> bool { match node.get(key) { .
 priv fn Vectors.read(node: std.json.DocNode, fragments: u64) -> Vectors {
     let v = Vectors { regenerate: says(node, "regenerate"), generated: says(node, "generated"), unrendered: says(node, "renderingError"), unembedded: says(node, "embeddingError") }
     if node.get("embeddings") is .Some(x) { v.rows = raw_rows(x) }
+    if node.get("unfit") is .Some(x) { v.unfit = raw_rows(x) }
     if node.get("renderedAt") is .Some(x) { v.rendered_at = x.as_i64() }
     if node.get("slots") is .Some(all) { for i in 0..all.len() { if all.at(i) is .Some(x) { v.slots.push(x.as_u64() ?? 0) } } } else { for i in 0..v.rows.len() { v.slots.push(i) } }
     v
@@ -299,17 +303,29 @@ priv fn Vectors.json(v: Vectors, fragments: u64) -> str {
             out.push(",\"slots\":[${std.text.join(slots, ",")}]")
         }
     }
+    if v.unfit.len() > 0 { out.push(",\"unfit\":[${std.text.join(v.unfit, ",")}]") }
     out.push("}")
     out
 }
 
+/// The vectors that came with the document, whatever their length.
+priv fn Vectors.brought(v: Vectors) -> view Vec<str> { if v.unfit.len() > 0 { v.unfit } else { v.rows } }
+
+/// How many numbers a vector has.
+priv fn length_of(row: str) -> u64 { items_of(whole_of(row)).len() }
+
+/// Vectors that the embedder can't use as long as it wants another length.
+priv fn set_aside(rows: [str]) -> Vectors { Vectors { regenerate: false, generated: false, unfit: [as_floats(row) for row in rows] } }
+
 /// Takes the vectors that were sent.
-priv fn Maker.taken(m: Maker, id: str, s: Sent) -> Vectors fails { sic.index.Error } {
+priv fn Maker.taken(m: Maker, id: str, s: Sent, lengths: bool) -> Vectors fails { sic.index.Error } {
     let raw: str = s.raw ?? "[]"
     let whole: std.json.Value = std.json.decode<std.json.Value>(if s.bare { raw } else { "{\"embeddings\":$raw,\"regenerate\":${s.regenerate}}" }) ?? std.json.Value.Null
-    let _ = sic.vector.Vectors.parse(id, m.name, whole, m.dimensions) catch { x => fail as_index_error(x) }
     let doc = std.json.Doc.parse(raw) ?? fail wrong_vectors(id, "")
     let rows: Vec<str> = raw_rows(doc.root())
+    let length: u64 = if lengths && !s.regenerate && rows.len() > 0 { length_of(rows[0]) } else { m.dimensions }
+    let _ = sic.vector.Vectors.parse(id, m.name, whole, length) catch { x => fail as_index_error(x) }
+    if length != m.dimensions { return set_aside(rows) }
     let slots: Vec<u64> = []
     for i in 0..rows.len() { slots.push(i) }
     Vectors { rows, slots, regenerate: s.regenerate, generated: false }
@@ -318,7 +334,7 @@ priv fn Maker.taken(m: Maker, id: str, s: Sent) -> Vectors fails { sic.index.Err
 /// The vectors of a document that was written.
 priv fn Maker.written(m: Maker, f: Filler, p: sic.index.Pending, doc: u64, had: Option<Vectors>, sent: Option<Sent>, mut needs: Vec<Need>) -> Vectors fails { sic.index.Error } {
     if sent is .Some(s) {
-        if s.raw is .Some(_) || s.bare { return m.taken(p.key, s)? }
+        if s.raw is .Some(_) || s.bare { return m.taken(p.key, s, f.lenient.lengths)? }
         if !s.regenerate { return if p.old is .Some(_) { had.clone() ?? Vectors {} } else { Vectors { regenerate: false } } }
     }
     let .Some(old_json) = p.old else { return m.remade(f, p.key, p.new, doc, Vectors {}, false, mut needs)? }
@@ -334,16 +350,18 @@ priv fn Maker.written(m: Maker, f: Filler, p: sic.index.Pending, doc: u64, had: 
 priv fn Maker.rebuilt(m: Maker, f: Filler, p: sic.index.Pending, doc: u64, had: Option<Vectors>, sent: Option<Sent>, mut needs: Vec<Need>) -> Vectors fails { sic.index.Error } {
     if m.before.is_null() {
         if sent is .Some(s) {
-            if s.raw is .Some(_) || s.bare { return m.taken(p.key, s)? }
+            if s.raw is .Some(_) || s.bare { return m.taken(p.key, s, f.lenient.lengths)? }
             if !s.regenerate { return Vectors { regenerate: false } }
         }
         return m.remade(f, p.key, p.new, doc, Vectors {}, false, mut needs)?
     }
     let v: Vectors = had.clone() ?? Vectors {}
     if !v.regenerate {
-        // Vectors of another length can't stay, and nobody but a client can bring new ones.
-        if number_of(m.before, "dimensions") != .Some(m.dimensions) && v.rows.any({ row => items_of(std.json.decode<std.json.Value>(row) ?? std.json.Value.Null).len() != m.dimensions }) { return Vectors { regenerate: false } }
-        return v
+        if number_of(m.before, "dimensions") == .Some(m.dimensions) || v.brought().is_empty() { return v }
+        // Nobody but a client can bring them again, so those of another length wait until theirs is back.
+        let rows: Vec<str> = v.brought().to_owned()
+        if rows.any({ row => length_of(row) != m.dimensions }) { return set_aside(rows) }
+        return Vectors { slots: [i for i in 0..rows.len()], rows: move rows, regenerate: false, generated: false }
     }
     // A template may ask which fields are searched, but a userProvided embedder has none.
     if m.change == .None && (m.manual || m.fragments.len() > 0 || f.searchable == f.searchable_before) { return v }
@@ -360,6 +378,7 @@ priv fn Maker.remade(m: Maker, f: Filler, id: str, json: str, doc: u64, had: Vec
     let v: Vectors = had.clone()
     v.regenerate = true
     if clear || !had.generated { v.rows.clear(); v.slots.clear() }
+    v.unfit.clear()
     v.generated = true
     let root: std.json.Value = whole_of(json)
     if m.fragments.len() > 0 {
@@ -567,7 +586,7 @@ fn portable(json: str, embedders: [(str, bool, bool)]) -> str {
             continue
         }
         // Meilisearch takes vectors that come with documents as those of no fragment, and would make all of them again.
-        parts.push("${std.json.encode(name)}:{\"embeddings\":[${std.text.join(v.rows, ",")}],\"regenerate\":${v.regenerate && !fragments}}")
+        parts.push("${std.json.encode(name)}:{\"embeddings\":[${std.text.join(v.brought(), ",")}],\"regenerate\":${v.regenerate && !fragments}}")
     }
     let out: str = "{"
     let root = doc.root()

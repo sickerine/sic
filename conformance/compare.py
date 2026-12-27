@@ -343,7 +343,7 @@ class Ended(Exception):
 
 def signature(step, found, real):
     """What two failures share if they're likely to be the same."""
-    path = "/".join("*" if part in ("a", "b") else part for part in step["path"].split("/")[:5])
+    path = "/".join("*" if len(part) == 1 else part for part in step["path"].split("/")[:5])
     where = found[0][0]
     parts = [part.split("[")[0] for part in where.split(".")]
     if "hits" in parts:
@@ -522,13 +522,16 @@ def everywhere(steps):
 
 def is_question(step):
     last = step["path"].rstrip("/").split("/")[-1]
-    return step["method"] == "GET" or last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
+    return step["method"] == "GET" or step["method"] == "POST" and last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
 
 
 def candidates(steps):
-    for at in range(len(steps) - 1):
-        yield steps[:at] + steps[at + 1 :]
     last = steps[-1]
+    size = len(steps) // 2
+    while size:
+        for at in range(0, len(steps) - 1, size):
+            yield [*steps[:at], *steps[at + size : -1], last]
+        size //= 2
     for name in ("body", "query"):
         if isinstance(last.get(name), dict):
             for key in last[name]:
@@ -558,7 +561,8 @@ def describe(steps, found, real, other, most=2000):
     for step in steps:
         query = "?" + urllib.parse.urlencode(step["query"]) if step.get("query") else ""
         body = short(step["body"], most) if "body" in step else short(step.get("text", ""), most)
-        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}")
+        more = "".join(f" {name}={short(value)}" for name, value in step.items() if name not in ("method", "path", "query", "body", "text", "type", "to"))
+        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}{more}")
     for path, expected, got in found[:8]:
         lines += [f"    {path}", f"      expected {short(expected)}", f"      got      {short(got)}"]
     if len(found) > 8:
@@ -612,20 +616,21 @@ class Search:
             step = steps[place]
             kind = signature(step, found, real)
             maybe = known(steps[: place + 1])
-            if maybe or self.wants(kind):
+            taken = not maybe and self.wants(kind)
+            if maybe or taken:
                 if is_question(step) and pair.alive():
                     step = ask_less(pair, step, kind, self.options.shrink / 3)
                     real, other, found = pair.ask(step)
-                new.append((kind, maybe, [*steps[:place], step], found, real, other))
+                new.append((kind, taken, [*steps[:place], step], found, real, other))
             if not is_question(step):
                 # From here on they may hold different things.
                 break
         with self.lock:
             self.asked += len(steps)
             self.differing += bool(differed)
-        for kind, maybe, asked, *first in new:
+        for kind, taken, asked, *first in new:
             if self.big:
-                if not self.excused(asked, first[0]) and (not maybe or self.wants(kind)):
+                if not self.excused(asked, first[0], kind, taken) and (taken or self.wants(kind)):
                     self.report(case, kind, [step for step in asked[:-1] if "/settings" in step["path"]] + asked[-1:], first, first)
                 continue
             pair.fresh()
@@ -634,7 +639,7 @@ class Search:
             last = None
             for _, *last in pair.run(small):
                 pass
-            if not (sure and last and self.excused(small, last[0])) and (not maybe or self.wants(kind)):
+            if not (sure and last and self.excused(small, last[0], kind, taken)) and (taken or self.wants(kind)):
                 self.report(case, kind, small, first, last if sure else None)
         if differed:
             pair.fresh()
@@ -647,12 +652,17 @@ class Search:
             self.taken += wanted
             return wanted
 
-    def excused(self, steps, found):
-        """Counts a known difference, if it is one."""
+    def excused(self, steps, found, kind, taken):
+        """Counts a known difference, if it is one, and no longer as a new one that was taken for reporting."""
         name = known(steps, found)
         if name:
             with self.lock:
                 self.known[name] = self.known.get(name, 0) + 1
+                if taken:
+                    self.taken -= 1
+                    self.seen[kind] -= 1
+                    if not self.seen[kind]:
+                        del self.seen[kind]
         return name
 
     def report(self, case, kind, steps, first, last):
