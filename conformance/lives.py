@@ -52,7 +52,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "tasks"))
 import both
 import cases
 import keys
-from compare import PANIC, ask_less, describe, differences, is_question, shrink, signature, untie
+from compare import PANIC, ask_less, describe, differences, is_question, known, shrink, signature, untie
 from score import WORK, program
 
 # What can't be the same twice, wherever it is. Everything else has to be. Of times only the form is
@@ -661,7 +661,8 @@ class Search:
         self.options, self.folder, self.lock = options, folder, threading.Lock()
         self.until = time.monotonic() + options.seconds
         self.next = self.steps = self.differing = self.failures = self.panics = 0
-        self.seen = {}
+        # How many differences of each kind are new, and how many of each entry of known.txt there were.
+        self.seen, self.known = {}, {}
 
     def claim(self):
         with self.lock:
@@ -695,19 +696,17 @@ class Search:
         for place, found, real, ours in pair.run(steps):
             differed = True
             kind = signature(steps[place], found, real)
-            with self.lock:
-                self.seen[kind] = self.seen.get(kind, 0) + 1
-                wanted = self.seen[kind] <= self.options.each
-            if wanted:
+            maybe = known(steps[: place + 1])
+            if maybe or self.wants(kind):
                 step = steps[place]
                 if is_question(step) and "no answer" not in str(ours.get("status")):
                     step = ask_less(pair, step, kind, self.options.shrink / 3)
                     real, ours, found = pair.ask(step)
-                new.append((kind, [*steps[:place], step], (found, real, ours)))
+                new.append((kind, maybe, [*steps[:place], step], (found, real, ours)))
         with self.lock:
             self.steps += len(steps)
             self.differing += differed
-        for kind, asked, first in new:
+        for kind, maybe, asked, first in new:
             quick = SimpleNamespace(run=lambda steps: pair.run(steps, last=True))
             small, sure = shrink(quick, asked, len(asked) - 1, kind, self.options.shrink)
             last, note = first, ""
@@ -715,8 +714,20 @@ class Search:
                 # An earlier step may differ now, which then says more.
                 place, *again = next(pair.run(small), (len(small) - 1, *first))
                 small, last = small[: place + 1], again
+                if name := known(small, last[0]):
+                    with self.lock:
+                        self.known[name] = self.known.get(name, 0) + 1
+                    continue
                 note = contradicts(pair, small)
+            if maybe and not self.wants(kind):
+                continue
             self.report(seed, kind, small, last, sure, note)
+
+    def wants(self, kind):
+        """Counts a new difference, and says whether to report it."""
+        with self.lock:
+            self.seen[kind] = self.seen.get(kind, 0) + 1
+            return self.seen[kind] <= self.options.each
 
     def report(self, seed, kind, steps, last, sure, note):
         with self.lock:
@@ -759,7 +770,8 @@ def main():
             try:
                 for place, found, real, ours in pair.run(steps):
                     differed += 1
-                    print(describe([steps[place]], found, real, ours))
+                    name = known(steps[: place + 1], found)
+                    print(describe([steps[place]], found, real, ours) + (f"\n  known: {name}" if name else ""))
             finally:
                 pair.stop()
             print(f"{differed} of {len(steps)} steps differ")
@@ -772,6 +784,8 @@ def main():
     print(f"\nseed {options.seed}: {search.next} lives with {search.steps} steps in {time.monotonic() - started:.0f} seconds, {search.differing} differ")
     if search.panics:
         print(f"{search.panics} requests made Meilisearch panic, and don't count")
+    for name, times in sorted(search.known.items(), key=lambda item: -item[1]):
+        print(f"{times:6}  known: {name}")
     for kind, times in sorted(search.seen.items(), key=lambda item: -item[1]):
         print(f"{times:6}  {kind}")
     sys.exit(1 if search.seen else 0)

@@ -495,7 +495,7 @@ class Maker:
                 body["attributesToSearchOn"].append(self.pattern())
         some(0.12, "attributesToRetrieve", attributes)
         some(0.25, "attributesToHighlight", attributes)
-        if self.chance(0.25):
+        if self.chance(wanted(0.25, "attributesToCrop")):
             body["attributesToCrop"] = [name + self.pick("", "", f":{size(0, 12)}") for name in attributes()]
             some(0.5, "cropLength", lambda: size(0, 12))
             some(0.2, "cropMarker", lambda: self.pick("", "[…]", "✂"))
