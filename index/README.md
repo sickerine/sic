@@ -109,9 +109,14 @@ p.summarized() -> bool
 p.df() -> u64
 p.select(tag: u32)
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
-p.field_bitmap(s: Snapshot, w: Window, field: u16) -> Vec<u64>
+p.may_start(s: Snapshot, w: Window, field: u16) -> bool
+p.possible_whole(s: Snapshot, w: Window) -> Vec<u64>
+p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
+p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
+p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
 p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
+p.combined(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32) -> ())
 p.counted(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
@@ -137,9 +142,30 @@ as an upper bound. `bitmap` returns all matching documents in a window, low bit 
 relative to its start. Pass bits in the same layout to `filtered` to read only selected
 occurrences. The callback gets document, tag, field and position in any order of traversal.
 `counted` also passes the number of words in that field.
-`field_bitmap` restricts matches to one field. `first_bitmap` checks for position zero in
+`combined` gives just the document and position with all its fields laid
+end to end. It preserves every gap within a field. Check the fields before
+treating any close pair as a match.
+`field_bitmap` restricts matches to one field and, with a mask, to selected rows.
+`first_bitmap` checks for position zero in
 one field or any field (`.None`). With `single`, the same field must contain only one word.
+`may_start` can rule out a start in a given field across the whole window.
+A positive answer still needs checking. `first_in` visits the first occurrence
+of each matching spelling in that field. With a selection of rows it can
+also visit later occurrences.
 These calls ignore the cursor position and leave it unchanged.
+
+`possible_starts` keeps candidates for a match in the requested field and
+at position zero in any field. Two different occurrences can supply these,
+even when one is a prefix extension. `possible_whole` keeps blocks that may
+contain a match in a one-word field. Both return supersets. Pass the result
+to `counted` to check the fields and positions of the surviving rows.
+
+For lists of at least 128 documents, SEG8 uses spare codes in each block's
+width byte. With one searchable field a block can rule out position zero.
+With more fields a block can rule out whole fields, or matches in both the
+first field and at position zero. Merging computes these facts again for
+the new blocks. SEG7 files can stay
+alongside SEG8 files. Readers check all candidates in blocks without these facts.
 
 `frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
 the literal, across the snapshot. A prefix qualifies at 100 spellings and at most four UTF-8 bytes.
@@ -243,6 +269,7 @@ segment alone. A bulk load that fits can settle in one pass even with dozens of 
 ## Space on disk
 
 Bytes per live document in SEG7, using the settings and files in [bench.py](../bench/bench.py).
+SEG8 changes the values of existing header bytes and adds no bytes per document.
 Movies has 31,944 rows, OpenAlex the first 100,000 rows and Hacker News one million.
 The column headings give the number of segments, first after loading and then after
 calling `merge` with a 1 GiB budget until it returned false. Movies already fit in one.

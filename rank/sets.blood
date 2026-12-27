@@ -1,13 +1,35 @@
 namespace sic.rank
 
-fn fast_order(settings: Settings, q: Query, parsed: Parsed) -> Vec<str> {
+// A synonym key can match the term's words or their concatenation.
+// Use exactly the combinations considered when deriving the query.
+fn Parsed.uses_synonyms(parsed: Parsed, settings: Settings) -> bool {
+    if settings.synonyms.is_empty() { return false }
+    let p = skeleton(parsed, false)
+    for t in p.terms {
+        if t.quoted { continue }
+        let word = std.text.join(t.parts, "")
+        for entry in settings.synonyms {
+            if entry.words == t.parts || (entry.words.len() == 1 && entry.words[0] == word) { return true }
+        }
+    }
+    false
+}
+
+fn eligible(settings: Settings, q: Query, parsed: Parsed, synonyms: bool = false) -> Vec<str> {
     if parsed.parts.is_empty() || !parsed.negatives.is_empty() || !basic(settings, q) || (settings.by_attribute && parsed.parts.len() > 1) { return [] }
-    if !settings.synonyms.is_empty() || parsed.parts[0].start != 0 { return [] }
+    if (!synonyms && parsed.uses_synonyms(settings)) || parsed.parts[0].start != 0 { return [] }
     for part in parsed.parts { if part.quoted { return [] } }
     let order = rules(settings, q, false)
-    let typo: u64 = if q.strategy == "all" { 0 } else { 1 }
-    if order.len() <= typo || order.len() > 8 || order[typo] != "typo" || (typo == 1 && order[0] != "words") { return [] }
+    if order.is_empty() || order.len() > MOST_RULES { return [] }
     for rule in order { if rule.starts_with("_geoPoint(") { return [] } }
+    order
+}
+
+fn fast_order(settings: Settings, q: Query, parsed: Parsed, synonyms: bool = false) -> Vec<str> {
+    let order = eligible(settings, q, parsed, synonyms)
+    if order.is_empty() { return [] }
+    let at: u64 = if q.strategy == "all" { 0 } else { 1 }
+    if order.len() <= at || order[at] != "typo" || (at == 1 && order[0] != "words") { return [] }
     order
 }
 
@@ -16,9 +38,17 @@ fn fast_order(settings: Settings, q: Query, parsed: Parsed) -> Vec<str> {
 // When words and typo come first, a full bucket of unedited matches
 // determines both the page and the capped total before any split or edit.
 fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, apart: bool = false) -> Option<Answer> {
-    let order = fast_order(settings, q, parsed)
-    if order.is_empty() { return .None }
+    let order = fast_order(settings, q, parsed, true)
     let .Some(disk) = Source.disk(s) else { return .None }
+    if order.is_empty() {
+        if apart { return .None }
+        return reordered(s, disk, settings, q, parsed, capacity, start)
+    }
+    if parsed.uses_synonyms(settings) {
+        let p = prepared(s, settings, parsed, Plan {}, true)
+        if !p.simple_synonyms(settings, q) { return .None }
+        return bucket_plan(s, disk, settings, q, move p, order, capacity, start).buckets(s, disk, settings, q, false, { _, _ => () }, apart)
+    }
     if parsed.parts.len() != 1 {
         let p = skeleton(parsed, true)
         let counts = Counts {}
@@ -30,15 +60,7 @@ fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
     }
     let word = parsed.parts[0].words[0].clone()
     if word.len() > sic.text.MAX_WORD { return .None }
-    let allowed = allowance(settings, word, 0)
-    let df = disk.df(word)
-    let literal = df != 0
-    let common = parsed.parts[0].prefix && indexed_prefix(s, settings, word, 0)
-    let t = Term { first: 0, size: 1, start: 0, end: 1, quoted: false, prefix: parsed.parts[0].prefix, maximum: std.num.max(1, allowed.to_u64()),
-        literal_maximum: if allowed == 0 { 1 } else { 0 }, forms: [Form { words: [0], exact: literal, indexed_prefix: common }] }
-    let p = Plan { count: 1, terms: [t] }
-    let graph = initial(s, p, settings, q)
-    let job = Search { start, plan: p, initial: graph, order, anchors: [], capacity }
+    let (job, df, allowed) = one_word(s, disk, settings, q, parsed, order, capacity, start)
     let page = Page.new(s, q, settings.maximum)
     let x = Single.new(job, settings, page.offset + page.limit)
     if x.k != 0 && df >= settings.maximum {
@@ -47,22 +69,83 @@ fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
     }
     // With a single field, no extension can improve a literal at position
     // zero. A page of those hits needs no prefix or edit dictionary walk.
-    if x.sort == 8 && df >= settings.maximum && settings.fields.len() == 1 && x.exact < 8 {
+    if x.sort == MOST_RULES && df >= settings.maximum && settings.fields.len() == 1 && x.exact < MOST_RULES {
         let top = x.range(job, s, settings, 0, disk.windows(), 0, [disk.postings(word)])
         if !settings.over(start) && top.count >= settings.maximum && (x.k == 0 || top.best[x.k - 1].costs[x.exact] < 2) {
             return .Some(top.answer(job, settings, page))
         }
     }
     let cursor = if parsed.parts[0].prefix { disk.prefix_postings(word) } else { disk.postings(word) }
-    if !settings.over(start) && (cursor.df() >= settings.maximum || (word.len() == 1 && allowed == 0)) {
-        let top = x.best(job, s, disk, settings, word, move cursor)
-        if !settings.over(start) && (top.count >= settings.maximum || (word.len() == 1 && allowed == 0)) {
-            return .Some(top.answer(job, settings, page))
-        }
+    let known: Option<sic.index.Postings> = .None
+    let capped = false
+    let upper = cursor.df()
+    if allowed != 0 && upper >= x.k && upper < settings.maximum && !settings.over(start) {
+        // Keep this traversal for the full plan if the split can still matter.
+        let edits = disk.typo_postings(word, parsed.parts[0].prefix, allowed, settings.numbers)
+        capped = upper + edits.df() >= settings.maximum && x.filled(s, disk, settings, start, cursor, edits)
+        if capped && x.k == 0 { return .Some(Answer { total: settings.maximum }) }
+        known = .Some(edits)
     }
-    let plan = prepared(s, settings, parsed, Plan {}, true)
+    let only = word.len() == 1 && allowed == 0
+    if !settings.over(start) && (upper >= settings.maximum || capped || only) {
+        let top = x.best(job, s, disk, settings, word, move cursor, capped)
+        if capped && top.best.len() == x.k { top.count = settings.maximum }
+        if !settings.over(start) && (top.count >= settings.maximum || only) { return .Some(top.answer(job, settings, page)) }
+    }
+    let plan = skeleton(parsed, true)
+    let term = plan.terms[0].clone()
+    let counts = Counts {}
+    plan.forms(s, settings, mut term, mut counts, move known)
+    plan.terms[0] = term
     if plan.loose(settings) { return .None }
     bucket_plan(s, disk, settings, q, move plan, job.order, capacity, start).buckets(s, disk, settings, q, false, { w, ids => () }, apart)
+}
+
+// A split costs one edit. Once literal and prefix hits fill the page
+// and spelling edits fill the count, no split can affect either one.
+fn Single.filled<S: ?Discard + Source>(x: Single, s: S, disk: sic.index.Snapshot, settings: Settings,
+    start: u64, direct: sic.index.Postings, edits: sic.index.Postings) -> bool {
+    let (unedited, total) = (0u64, 0u64)
+    for n in 0..disk.windows() {
+        if settings.over(start) { return false }
+        let w = sic.index.Window.new(n)
+        let allow: Vec<u64> = []
+        if !Source.allows(s, w, mut allow) { continue }
+        let hits = direct.bitmap(disk, w)
+        let more = edits.bitmap(disk, w)
+        for j in 0..1024 {
+            let mask = if allow.is_empty() { std.u64.MAX } else { allow[j] }
+            unedited += (hits[j] & mask).popcount()
+            total += ((hits[j] | more[j]) & mask).popcount()
+        }
+        if unedited >= x.k && total >= settings.maximum { return true }
+    }
+    false
+}
+
+// A search for one word as it's written, and as a prefix if it is one.
+fn one_word<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, order: Vec<str>, capacity: u64, start: u64) -> (Search, u64, u8) {
+    let word = parsed.parts[0].words[0].clone()
+    let allowed = allowance(settings, word, 0)
+    let df = disk.df(word)
+    let common = parsed.parts[0].prefix && indexed_prefix(s, settings, word, 0)
+    let t = Term { first: 0, size: 1, start: 0, end: 1, quoted: false, prefix: parsed.parts[0].prefix, maximum: std.num.max(1, allowed.to_u64()),
+        literal_maximum: if allowed == 0 { 1 } else { 0 }, forms: [Form { words: [0], exact: df != 0, indexed_prefix: common }] }
+    let p = Plan { count: 1, terms: [t] }
+    let graph = initial(s, p, settings, q)
+    (Search { start, plan: p, initial: graph, order: order.clone(), anchors: [], capacity }, df, allowed)
+}
+
+// A one-word synonym is one posting for membership. It remains a
+// phrase for proximity, since only its forward pair can match.
+fn Plan.simple_synonyms(p: Plan, settings: Settings, q: Query) -> bool {
+    if p.loose(settings) || p.needs_visible(q) { return false }
+    for t in p.terms {
+        for f in t.forms {
+            if f.phrase && f.edits == 0 && (f.words.len() != 1 || f.words[0] == GAP || t.size > 1) { return false }
+        }
+    }
+    true
 }
 
 // Whether the halves of a word count wherever they are in a field.
@@ -118,6 +201,8 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
             for mask in bits { full += mask.popcount() }
         }
         if total >= settings.maximum && full >= k { return true }
+        // With few documents allowed there won't be enough.
+        if n >= 3 && total * disk.windows() / (n + 1) < settings.maximum / 4 { return false }
     }
     false
 }
@@ -135,7 +220,7 @@ fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window,
         let i = f.words[0]
         if f.edits == 1 && result.one.is_empty() { result.one = Vec.filled<u64>(1024, 0) }
         if f.edits == 2 && result.two.is_empty() { result.two = Vec.filled<u64>(1024, 0) }
-        if !f.phrase {
+        if !f.phrase || f.words.len() == 1 {
             // Forms are in edit order. Every bit enters at its cheapest cost.
             for j in 0..1024 {
                 let added = slots[i][j] & ~result.any[j]
@@ -148,8 +233,7 @@ fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window,
         let other = f.words[1]
         let a = p.cursors[i].clone()
         let b = p.cursors[other].clone()
-        let x: Vec<sic.index.Position> = []
-        let y: Vec<sic.index.Position> = []
+        let scratch: Vec<u32> = []
         for j in 0..1024 {
             let bits = (slots[i][j] & slots[other][j]) & ~result.any[j]
             while bits != 0 {
@@ -157,9 +241,7 @@ fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window,
                 let id = w.start + (64 * j + bit).to_u32()
                 let _ = a.seek(disk, id)
                 let _ = b.seek(disk, id)
-                a.positions(disk, mut x)
-                b.positions(disk, mut y)
-                if adjacent(x, y, 1, .None) {
+                if a.followed_by(disk, b, mut scratch) {
                     result.any[j] |= 1u64 << bit
                     result.one[j] |= 1u64 << bit
                 }
@@ -395,7 +477,8 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             for t in job.plan.terms {
                 if t.size == 1 && t.first < kept && !t.forms.is_empty() && t.forms[0].edits == 0 { ready += 1 }
             }
-            prefer_wide = ready == kept && (!job.order.contains("exactWords") || job.order[job.order.len() - 1] == "exactWords")
+            prefer_wide = ready == kept
+            for i in 0..job.order.len() { if job.order[i] == "exactWords" && !only_sorts(job.order.slice(i + 1, job.order.len())) { prefer_wide = false } }
         }
         if buckets[i].count + selected.len() > job.capacity || prefer_wide {
             wide = i
@@ -420,7 +503,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         }
         if q.strategy == "frequency" && dropped != 0 {
             // Frequency can omit any word, including the first.
-            return .Some(job.remaining(s, settings, q, graph, selected, dropped, move page))
+            return .Some(job.remaining(s, settings, q, graph, selected, dropped, move page, unranked))
         }
         let max = if q.strategy == "all" { job.initial.maximum(job.plan, settings, "typo") }
                   else { graph.maximum(job.plan, settings, "typo") }
@@ -428,7 +511,12 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             let word = job.plan.terms[0].parts[0].clone()
             let cursor = if job.plan.terms[0].prefix { disk.prefix_postings(word) } else { disk.postings(word) }
             let x = Single.new(job, settings, k)
-            let top = x.best(job, s, disk, settings, word, move cursor)
+            let group: Vec<sic.index.Postings> = [move cursor]
+            for f in job.plan.terms[0].forms {
+                if f.phrase && f.edits == 0 { group.push(job.plan.cursors[f.words[0]].clone()) }
+            }
+            let top = if group.len() > 1 { x.range(job, s, settings, 0, disk.windows(), 0, move group) }
+                      else { x.best(job, s, disk, settings, word, group[0].clone()) }
             if settings.over(job.start) { return .Some(page.skipped(unranked)) }
             if top.count >= k {
                 let answer = top.answer(job, settings, page)
@@ -436,7 +524,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 return .Some(answer)
             }
             return .None
-        } else if dropped + 1 == job.plan.count && edits == 0 {
+        } else if dropped + 1 == job.plan.count && edits == 0 && !job.plan.terms[0].forms.any({ f => f.phrase && f.edits == 0 }) {
             if job.plan.terms[0].forms.is_empty() || !job.plan.terms[0].forms[0].exact { return .None }
             graph.words = job.initial.words
             let first = Search { start: job.start, plan: job.plan.clone(), initial: graph, order: job.order.clone(),
@@ -451,12 +539,17 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 if page.full(q) { break }
             }
         } else {
-            let top = job.wide(s, disk, settings, q, dropped, edits, max, selected, k - selected.len(), known)
+            // For a single reachable path even a split or join has a
+            // fixed minimum. The typo maximum still uses all paths.
+            let unique: Option<Path> = if dropped == 0 && graph.paths.len() == 1 && (q.strategy != "all" || paths.len() == 1) {
+                .Some(graph.paths[0])
+            } else { .None }
+            let top = job.wide(s, disk, settings, q, dropped, edits, max, selected, k - selected.len(), known, unique)
             // A later spelling or a join may be needed to fill the
             // page. Keep the winning paths, including their edit costs.
             if dropped != 0 && top.best.len() < k - selected.len() {
                 if settings.over(job.start) { return .Some(page.skipped(unranked)) }
-                return .Some(job.remaining(s, settings, q, graph, selected, dropped, move page))
+                return .Some(job.remaining(s, settings, q, graph, selected, dropped, move page, unranked))
             }
             for c in top.best { page.take(s, q, c.doc, c.hit(job.order).details) }
         }
