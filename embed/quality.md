@@ -69,6 +69,21 @@ Without a server, the same 172 bytes against full vectors, by meaning alone:
 
 The first row was computed twice, with the vectors turned in two ways before they were made small. The tokenizer that comes with mdbr-leaf-ir stops at 128 tokens, and the model was made for 512. The built-in one reads 512. With 128 scifact falls from 70.2 to 65.1 and litsearch from 48.7 to 44.6.
 
+## Numbers of 8 bits
+
+The built-in models multiply [numbers of 8 bits](README.md#numbers-of-8-bits), questions and documents alike. This is what that does to nDCG@10, by meaning alone with full vectors, each set without a crowd. Everything else on this page but the table of the server was computed in single precision.
+
+| | questions | `english` | in 8 bits | difference | `multilingual` | in 8 bits | difference |
+|---|---|---|---|---|---|---|---|
+| scifact | 300 | 70.56 | 70.66 | +0.10 ±0.67 | 69.95 | 70.11 | +0.16 ±0.41 |
+| nfcorpus | 323 | 36.53 | 36.55 | +0.02 ±0.31 | 33.16 | 33.19 | +0.03 ±0.41 |
+| scidocs | 1,000 | 19.77 | 19.72 | −0.05 ±0.19 | 19.43 | 19.33 | −0.10 ±0.12 |
+| litsearch | 597 | 50.27 | 50.08 | −0.19 ±0.53 | 46.38 | 46.25 | −0.13 ±0.39 |
+| trec-covid | 50 | 81.97 | 81.30 | −0.67 ±0.88 | 53.43 | 53.97 | +0.54 ±0.91 |
+| mean | | 51.82 | 51.66 | −0.16 | 44.47 | 44.57 | +0.10 |
+
+No difference is larger than its margin. The largest is trec-covid's with `english`, 0.67 lower: with 50 questions that can be chance, and a small real loss can't be ruled out.
+
 ## Smaller vectors
 
 With words at 0.3, against both with full vectors:
