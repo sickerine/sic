@@ -2,6 +2,7 @@
 import argparse
 import http.client
 import json
+import random
 import sys
 import tempfile
 import time
@@ -75,6 +76,51 @@ def pages(c):
         assert all(abs(h["_rankingScore"] - score(h["id"])) < 1e-7 for h in full)
 
 
+FORMS = {"plant": ["plant", "plants", "planted"], "drought": ["drought", "droughts"], "soil": ["soil", "soils"], "root": ["root", "roots", "rooted"]}
+
+
+def orders(c):
+    """Sorts and counts what questions find, against a look at every record."""
+    r, path, spellings = random.Random(7), "/indexes/orders", [w for some in FORMS.values() for w in some] + ["leaf", "water"]
+    records = [{"id": i, "text": " ".join(r.choices(spellings, k=r.randint(0, 4))), "year": r.randint(2000, 2009), "kind": r.choice("abc")} for i in range(900)]
+    c.write("POST", "/indexes", {"uid": "orders", "primaryKey": "id"})
+    c.write("PATCH", path + "/settings", {"searchableAttributes": ["text"], "filterableAttributes": ["year", "kind"], "sortableAttributes": ["year", "id"],
+                                         "pagination": {"maxTotalHits": 300}, "distinctAttribute": "kind", "embedders": {"v": {"source": "userProvided", "dimensions": 2}}})
+    c.write("POST", path + "/documents", [dict(d, _vectors={"v": [1, d["id"] % 19]}) for d in records])
+    for words in [["plants"], ["drought", "soil"], ["planted", "roots", "droughts"], ["leaf", "soils"], ["zebra"], []]:
+        for strategy in "last", "all":
+            for forms in True, False:
+                for least in None, 2004:
+                    groups = [next((v for v in FORMS.values() if forms and w in v), [w]) for w in words]
+                    some = [d for d in records if words and (all if strategy == "all" else any)(set(g) & set(d["text"].split()) for g in groups) and (not least or d["year"] >= least)]
+                    question = {"q": " ".join(words), "wordForms": forms, "matchingStrategy": strategy, "limit": 300, "attributesToRetrieve": ["id"], **({"filter": f"year >= {least}"} if least else {})}
+                    about = question, len(some)
+                    plain = c.call("POST", path + "/ask", {**question, "showRankingScore": True})
+                    counted = c.call("POST", path + "/ask", {**question, "showRankingScore": True, "facets": ["year", "kind"]})
+                    assert counted["hits"] == plain["hits"] and counted["estimatedTotalHits"] == plain["estimatedTotalHits"] == min(300, len(some)), about
+                    truth = {f: {str(v): n for v in sorted({d[f] for d in records}) if (n := sum(d[f] == v for d in some))} for f in ("year", "kind")}
+                    assert counted["facetDistribution"] == truth, (about, counted["facetDistribution"], truth)
+                    truth = [d["id"] for d in sorted(some, key=lambda d: (-d["year"], d["id"]))]
+                    ordered = {**question, "sort": ["year:desc", "id:asc"]}
+                    a = c.call("POST", path + "/ask", {**ordered, "facets": ["year"]})
+                    assert [h["id"] for h in a["hits"]] == truth[:300] and a["estimatedTotalHits"] == min(300, len(some)), about
+                    assert sum(a["facetDistribution"].get("year", {}).values()) == len(some), about
+                    a = c.call("POST", path + "/ask", {**ordered, "page": 3, "hitsPerPage": 7})
+                    assert [h["id"] for h in a["hits"]] == truth[14:21] and a["totalHits"] == min(300, len(some)), about
+                    a = c.call("POST", path + "/ask", {**question, "page": 2, "hitsPerPage": 9})
+                    assert [h["id"] for h in a["hits"]] == [h["id"] for h in plain["hits"]][9:18], about
+    near = {"q": "plants", "vector": [1, 0], "limit": 0, "facets": ["kind"], "filter": "year >= 2004"}
+    # By meaning everything is found that passes the filter.
+    truth = {k: sum(d["kind"] == k and d["year"] >= 2004 for d in records) for k in "abc"}
+    for ratio in 0.5, 1:
+        a = c.call("POST", path + "/ask", {**near, "limit": 5, "hybrid": {"embedder": "v", "semanticRatio": ratio}})
+        assert a["facetDistribution"]["kind"] == truth, (ratio, a["facetDistribution"], truth)
+    for code, wrong in [("invalid_search_sort", {"sort": ["year:asc"], "vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 0.5}}),
+                        ("invalid_search_distinct", {"distinct": "kind"}), ("invalid_search_attributes_to_search_on", {"attributesToSearchOn": ["text"]}),
+                        ("invalid_search_sort", {"sort": ["kind:asc"]}), ("invalid_search_facets", {"facets": ["text"]})]:
+        assert c.call("POST", path + "/ask", {"q": "plants", **wrong}, 400)["code"] == code, wrong
+
+
 def check(binary, folder):
     path = "/indexes/books"
     engine = Engine(binary, folder)
@@ -130,7 +176,7 @@ def check(binary, folder):
         assert c.call("POST", ask, dict(required, limit=0))["estimatedTotalHits"] == 1
         assert tenant.call("POST", ask, required)["hits"] == []
         c.call("POST", ask, {"matchingStrategy": "some"}, 400)
-        for bad in [{"facets": ["owner"]}, {"wordForms": "false"}, {"q": 3}, {"filter": "wrong = 3"}]:
+        for bad in [{"facets": ["text"]}, {"wordForms": "false"}, {"q": 3}, {"filter": "wrong = 3"}]:
             c.call("POST", ask, bad, 400)
         after = c.call("POST", path + "/search", {"q": "run"})
         for result in before, after:
@@ -153,6 +199,7 @@ def check(binary, folder):
         assert [h["id"] for h in tenant.call("POST", ask, hybrid)["hits"]] == [3]
         c.call("POST", ask, dict(hybrid, vector=[1]), 400)
         pages(c)
+        orders(c)
         c.write("POST", path + "/compact", {})
         c.call("POST", ask, {"q": "running"})
         c.write("POST", "/snapshots", {})

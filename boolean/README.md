@@ -10,7 +10,7 @@
 }
 ```
 
-It works on `/search` (also as a parameter of its `GET`) and in `/multi-search`, together with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. [`/ask`](../bm25/README.md) takes it too, but not `sort`, `distinct`, `facets`, `attributesToSearchOn` or numbered pages. It can't be used together with a `q`, `hybrid`, `vector`, `media`, `personalize` or `rankingScoreThreshold`. Meilisearch has nothing like it.
+It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and on [`/ask`](../bm25/README.md), together with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. It can't be used together with a `q`, `hybrid`, `vector`, `media`, `personalize` or `rankingScoreThreshold`. Meilisearch has nothing like it.
 
 - **The number of records is exact.** `estimatedTotalHits` and `totalHits` aren't cut at `maxTotalHits`. That still limits which hits can be listed, so `totalPages` counts only the pages that can be reached. `"limit": 0` only counts.
 - **Nothing is left out.** `*` stands for all words there are, there are no typos, and no time limit changes the hits or their order.
