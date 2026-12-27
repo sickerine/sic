@@ -2,15 +2,15 @@
 """Measures sic and Meilisearch in turns and writes the comparisons into the README.
 
     readme.py measure SIC MEILISEARCH DATA NAME [--rounds N]   writes meilisearch.json; NAME is sic's commit
-    readme.py write                                            puts the tables from the .json files here into README.md
+    readme.py write                                            puts the tables from the .json files here into README.md and retrieval.md
 
 DATA is the folder that bench.py takes. A round loads and searches each set in a new database. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
+boolean.json is written by boolean/race.py and retrieval.json by retrieval.py.
 """
 import argparse, datetime, json, os, re, statistics, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-README = os.path.join(HERE, "..", "README.md")
 SETS = {"openalex": (["--files", "1"], "papers"), "hackernews": ([], "Hacker News"), "movies": ([], "movies")}
 KINDS = {"word": "one word", "words": "2 to 4 words", "words_all": "2 to 4 words, all needed", "typing": "while typing", "misspelled": "a misspelled word",
          "title": "a whole title", "phrase": "a phrase", "common": "with a very common word", "filter": "with a filter",
@@ -19,6 +19,9 @@ LOADS = {"load_seconds": ("ready to search", "s", 1), "load_cpu_seconds": ("proc
          "load_memory_bytes": ("most memory", "MB", 1e6), "disk_bytes": ("on disk", "MB", 1e6)}
 WORDS = {"ready to search": ("faster", "slower"), "merging is done": ("faster", "slower"), "on disk": ("smaller", "bigger"),
          "most on disk while loading": ("less", "more"), "most memory": ("less", "more"), "processor time": ("less", "more")}
+ENGINES = {"sic": "sic", "meilisearch": "Meilisearch", "elasticsearch": "Elasticsearch", "typesense": "Typesense", "manticore": "Manticore", "quickwit": "Quickwit", "vespa": "Vespa"}
+ASKED = {"words": "words, the engine's own rules", "plain": "words as spelled, BM25", "questions": "words, set up for questions", "meaning": "meaning", "mixed": "words and meaning",
+         "same mixed": "the same with `/search`", "built-in meaning": "meaning, built-in model", "built-in mixed": "words and meaning, built-in model"}
 
 
 def kept(name):
@@ -50,15 +53,28 @@ def number(x):
     return "–" if x is None else f"{x:,.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 or round(x, 1) == x else f"{x:.2f}"
 
 
+def times(mine, other, more=False):
+    """How many times better `mine` is than `other`. Lower is better unless `more`."""
+    return mine / other if more else other / mine
+
+
 def than(mine, other, words=("faster", "slower"), more=False):
-    """How `mine` compares with `other`, as "2.7× faster". Lower is better unless `more`."""
+    """How `mine` compares with `other`, as "2.7× faster", in bold if it's better or the same."""
     if mine is None or other is None:
         return "–"
-    times = mine / other if more else other / mine
-    better, times = times >= 1, max(times, 1 / times)
-    if times < 1.05:
-        return "the same"
-    return f"{times:,.0f}× {words[not better]}" if times >= 9.95 else f"{times:.1f}× {words[not better]}"
+    better = times(mine, other, more)
+    by = max(better, 1 / better)
+    text = "the same" if by < 1.05 else f"{by:,.0f}× {words[better < 1]}" if by >= 9.95 else f"{by:.1f}× {words[better < 1]}"
+    return bold(text, better > 1 / 1.05)
+
+
+def bold(text, really=True):
+    return f"**{text}**" if really else text
+
+
+def ours(mine, others, more=False, unit=""):
+    """A number of sic's, in bold if none of the others is better."""
+    return bold(number(mine) + unit, all(o is None or times(mine, o, more) > 1 / 1.05 for o in others))
 
 
 def table(heads, rows):
@@ -73,7 +89,7 @@ def folded(title, *tables):
 def pairs(first, other, rows, more=False):
     """Typical and slow times of `other` and sic. A row has a name and for both a typical and a slow time."""
     return table([first, f"{other}, typical", "sic, typical", f"{other}, slow", "sic, slow"],
-                 [[name, number(o[0]), number(m[0]), number(o[1]), number(m[1])] for name, o, m in rows])
+                 [[name, number(o[0]), ours(m[0], [o[0]]), number(o[1]), ours(m[1], [o[1]])] for name, o, m in rows])
 
 
 def meilisearch():
@@ -88,7 +104,7 @@ def meilisearch():
         o, m = s["meilisearch"], s["sic"]
         out.append(folded(f"All numbers for {name}: {s['documents']:,} records, {number(s['input_bytes'] / 1e6)} MB of JSON",
                           pairs("milliseconds", "Meilisearch", [(text, o[k], m[k]) for k, text in KINDS.items()]),
-                          table(["loading", "Meilisearch", "sic"], [[text, *(f"{number(e[k] / by)} {unit}" for e in (o, m))] for k, (text, unit, by) in LOADS.items()])))
+                          table(["loading", "Meilisearch", "sic"], [[text, f"{number(o[k] / by)} {unit}", ours(m[k] / by, [o[k] / by], unit=f" {unit}")] for k, (text, unit, by) in LOADS.items()])))
     return "\n\n".join(out)
 
 
@@ -102,17 +118,37 @@ def short():
                  [[name, f"{number(o)} {unit}", f"{number(m)} {unit}", than(m, o, WORDS.get(name, ("faster", "slower")))] for name, unit, o, m in rows])
 
 
+WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 at once"}
+
+
+def against(searches):
+    """sic and Elasticsearch: how they compare in each kind of search, and all numbers."""
+    rows = searches.items()
+    return (table(["sic answers a typical search", *WAYS.values()],
+                  [[name, *(than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed") for w in WAYS)] for name, r in rows]),
+            folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows]) for w, text in WAYS.items() if w != "clients"),
+                   table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)])))
+
+
 def elasticsearch():
     all = json.load(open(kept("elasticsearch")))
-    ways = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 at once"}
-    rows = all["searches"].items()
+    compared, numbers = against(all["searches"])
     return "\n\n".join([
-        table(["sic answers a typical search", *ways.values()],
-              [[name, *(than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else "Elasticsearch failed" for w in ways)] for name, r in rows]),
+        compared,
         table(["sic loads", "", "Elasticsearch", "sic"],
               [[name, than(m, o, WORDS[name]), f"{number(o)} {unit}", f"{number(m)} {unit}"] for name, (unit, o, m) in all["loads"].items()]),
-        folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows]) for w, text in ways.items() if w != "clients"),
-               table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, *(number(r[e]["clients"][0]) if r[e]["clients"] else "failed" for e in ("elasticsearch", "sic"))] for n, r in rows]))])
+        numbers])
+
+
+def boolean():
+    all = json.load(open(kept("boolean")))
+    compared, numbers = against(all["searches"])
+    space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory, {who}", "MB", "most memory", all["memory_mb"][who]) for who in ("one client", "16 clients"))]
+    return "\n\n".join([
+        compared,
+        table(["sic takes", "", "Elasticsearch", "sic"],
+              [[name, than(x["sic"], x["elasticsearch"], WORDS[words]), f"{number(x['elasticsearch'])} {unit}", f"{number(x['sic'])} {unit}"] for name, unit, words, x in space]),
+        numbers])
 
 
 def engines():
@@ -124,23 +160,61 @@ def engines():
 
     def first(x):
         return x and x[0]
+
+    def cell(name, e, get, unit=""):
+        """The number `get` finds for an engine. sic's is in bold if no other engine does better."""
+        x = get(e)
+        return ours(x, [get(o) for o in others.values()], unit=unit) if name == "sic" else number(x) + (unit if x is not None else "")
     return "\n\n".join([
         table(["to load, sic is", *loads], [[n, *(than(mine[k], e[k], WORDS[k]) for k in loads)] for n, e in others.items()]),
         table(["to answer, sic is", *kinds, cold], [[n, *(than(mine[k][0], first(e[k])) for k in kinds), than(mine[cold], e[cold])] for n, e in others.items()]),
         folded("All numbers",
-               table(["loading", *loads], [[n, *(f"{number(e[k])} {unit}" for k, unit in loads.items())] for n, e in all.items()]),
+               table(["loading", *loads], [[n, *(cell(n, e, lambda e: e[k], f" {unit}") for k, unit in loads.items())] for n, e in all.items()]),
                *(table([f"{which} time, ms", *kinds, *([cold] if i == 0 else [])],
-                       [[n, *(number(e[k] and e[k][i]) for k in kinds), *([number(e[cold])] if i == 0 else [])] for n, e in all.items()])
+                       [[n, *(cell(n, e, lambda e: e[k] and e[k][i]) for k in kinds), *([cell(n, e, lambda e: e[cold])] if i == 0 else [])] for n, e in all.items()])
                  for i, which in enumerate(("typical", "slow"))))])
 
 
+def judged(all, ways, get, engines):
+    """What `get` finds for each engine in its way of asking. sic's is in bold if no other is better by more than one point, which
+    is about what chance can do."""
+    rows = {(r["engine"], r["way"]): r for r in all["rows"]}
+    mine, *others = [get(rows[e, w]) for e, w in zip(engines, ways)]
+    return [bold(f"{mine:.1f}", mine >= max(others) - 1), *(f"{x:.1f}" for x in others)]
+
+
+def retrieval():
+    """How good the answers of three engines are in four ways of asking, over all sets and in each."""
+    all = json.load(open(kept("retrieval")))
+    names = {e: ENGINES[e] for e in ("sic", "meilisearch", "elasticsearch")}
+    ways = {"words, with the defaults": ("words", "words", "plain"), "words, set up for questions": ("questions",) * 3, "by meaning": ("meaning",) * 3, "words and meaning": ("mixed",) * 3}
+    return "\n\n".join([
+        table([f"nDCG@10, mean of {len(all['sets'])} sets", *names.values()], [[text, *judged(all, way, lambda r: r["mean"][0], names)] for text, way in ways.items()]),
+        folded("Every set", *(table([text, *names.values()], [[name, *judged(all, way, lambda r: r["sets"][name][0], names)] for name in all["sets"]]) for text, way in ways.items()))])
+
+
+def every():
+    """All numbers of retrieval.json, for retrieval.md."""
+    all = json.load(open(kept("retrieval")))
+    rows = [(text, ENGINES[r["engine"]], r) for way, text in ASKED.items() for r in all["rows"] if r["way"] == way]
+    return "\n\n".join([
+        table(["set", "documents", "questions"], [[n, f"{d:,}", f"{q:,}"] for n, (d, q) in all["sets"].items()]),
+        table(["mean over the sets", "engine", "nDCG@10", "against sic", "Recall@100", "MRR@10"],
+              [[text, e, *(f"{x:.1f}" for x in r["mean"][:1]), "{:+.1f} ±{:.1f}".format(*r["against sic"]) if "against sic" in r else "", *(f"{x:.1f}" for x in r["mean"][1:])] for text, e, r in rows]),
+        table(["nDCG@10", "engine", *all["sets"]], [[text, e, *(f"{x[0]:.1f}" for x in r["sets"].values())] for text, e, r in rows]),
+        table(["weight of meaning", "engine", *all["sets"]], [[text, e, *(f"{x:g}" for x in r["weights"])] for text, e, r in rows if "weights" in r])])
+
+
 def write():
-    readme = open(README).read()
-    for name, text in (("short", short), ("elasticsearch", elasticsearch), ("meilisearch", meilisearch), ("engines", engines)):
-        readme, n = re.subn(rf"(<!-- {name} -->\n).*?(<!-- end -->)", lambda m: m[1] + text() + "\n" + m[2], readme, flags=re.S)
-        if n != 1:
-            raise SystemExit(f"README.md has no place for {name}")
-    open(README, "w").write(readme)
+    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "engines": engines, "retrieval": retrieval},
+              "retrieval.md": {"every": every}}
+    for file, parts in blocks.items():
+        text = open(os.path.join(HERE, file)).read()
+        for name, part in parts.items():
+            text, n = re.subn(rf"(<!-- {name} -->\n).*?(<!-- end -->)", lambda m: m[1] + part() + "\n" + m[2], text, flags=re.S)
+            if n != 1:
+                raise SystemExit(f"{file} has no place for {name}")
+        open(os.path.join(HERE, file), "w").write(text)
 
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

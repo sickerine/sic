@@ -5,13 +5,14 @@
     race.py check                        compare the counts of both sides
     race.py warm|cold|once|many SIDE...  times of `elastic`, `sic` or both in turns. `once` asks each question a single time on a
                                          fresh server whose files aren't in memory
-    race.py tables SIC                   write the numbers to ../boolean.json and print them as tables. SIC is its commit
+    race.py tables SIC NAME              write the numbers to ../boolean.json and print them as tables. SIC is its commit, and
+                                         the Elasticsearch measured under NAME is the one that counts
 
 Both are asked over HTTP and give 10 whole records by relevance, or 100 by year, and the exact number of all. sic gets the text
 of a search, Elasticsearch the same tree as its own queries: `term`, `prefix`, `wildcard`, `match_phrase`, `intervals` and
 `bool`. Its index has sic's words at sic's places, so the numbers have to be the same.
 
-WORK, SIC and BOOLEAN in the environment are the folder of engines/race.py, sic, and the program that sic.boolean.main builds.
+KINDS in the environment has the kinds of questions to ask, with `;` between them. WORK, SIC and BOOLEAN there are the folder of engines/race.py, sic, and the program that sic.boolean.main builds.
 The rest is as in engines/race.py. Results go to WORK/boolean-results.json.
 """
 import datetime, json, multiprocessing, os, random, statistics, subprocess, sys
@@ -30,6 +31,11 @@ HARD = ['"quality of life" OR "standard of care" OR "point of care" OR "end of l
         '"the effect of" OR "the effects of" OR "the impact of" OR "the role of"', '"the use of" NOT "the use of the"',
         '"on the other hand" OR "in addition to" OR "as well as" OR "in order to"', '"the results of the study" OR "results of this study"',
         '"the development of the" OR "the analysis of the" OR "the structure of the"', '(the OR of) NEAR/2 (and OR in)', '"of the"']
+
+NAMES = {"words": "2 to 4 words joined by AND", "groups": "groups of OR joined by AND", "not a common word": "NOT a common word", "phrases": "a phrase",
+         "near": "two words with NEAR/3", "beginnings": "a beginning of a word and a word", "hard phrases": "phrases of common words",
+         "small reviews": "search for a review, 5 to 19 terms", "reviews": "search for a review, 20 to 183 terms", "reviews, count": "the same, only counted",
+         "reviews, filter": "the same with a filter", "reviews, sort": "the same, newest 100"}
 
 
 def leaves(t):
@@ -249,51 +255,57 @@ def once(side, some, others):
 
 
 def client(side, some, seed, results):
-    try:
-        ask, chance, times = side.asker(), random.Random(seed), []
-        began = machine.now()
-        while machine.now() - began < 8:
+    ask, chance, times, refused = side.asker(), random.Random(seed), [], []
+    began = machine.now()
+    while machine.now() - began < 8:
+        try:
             times.append(ask(None, chance.choice(some)))
-        results.put((times, machine.now() - began))
-    except Exception as e:
-        results.put((repr(e), 0))
+        except Refused as e:
+            refused.append(str(e))
+    results.put((times, refused, machine.now() - began))
 
 
 def many(side, some, others):
+    """Answers that a server refuses because it has too much to do don't count."""
     side.start()
     asked, results = possible(side.asker(), some), multiprocessing.Queue()
     clients = [multiprocessing.Process(target=client, args=(side, asked, i, results)) for i in range(16)] if asked else []
     [c.start() for c in clients]
-    found = [results.get() for _ in clients]
+    found = [results.get(timeout=120) for _ in clients]
     [c.join() for c in clients]
-    if failed := [t for t, s in found if not s]:
-        raise SystemExit(failed[0])
-    return [t for times, _ in found for t in times], len(some) - len(asked), {"a_second": sum(len(t) / s for t, s in found)}
+    busy = [x for _, r, _ in found for x in r]
+    if busy:
+        print("too busy:", busy[0][:400])
+    return [t for times, _, _ in found for t in times], len(some) - len(asked), {"a_second": sum(len(t) / s for t, _, s in found), "busy": len(busy)}
 
 
-def tables(commit):
-    """Middle, 95th of 100 and worst, in ms, of every kind on every side, or how many questions 16 clients got answered a second."""
-    kept, out = json.load(open(WORK + "/boolean-results.json")), {}
-    for side, steps in kept.items():
-        if side == "check":
-            continue
-        for step, kinds in steps.items():
-            for kind, x in kinds.items():
+def tables(commit, state):
+    """`state` is the NAME of the Elasticsearch that goes by that name alone; others keep theirs too."""
+    kept = json.load(open(WORK + "/boolean-results.json"))
+    names = {side: "sic" if side == "sic" else "elasticsearch" if side == "elastic, " + state else side.replace("elastic", "elasticsearch") for side in kept if side != "check"}
+    searches, memory, worst = {}, {}, {}
+    for side, name in names.items():
+        for step, kinds in kept[side].items():
+            how = "clients" if step == "many" else step
+            for kind, text in NAMES.items():
+                x = kinds.get(kind, {})
                 if "p50" in x:
-                    more = {"a_second": round(x["a_second"])} if step == "many" else {"megabytes_read": round(x["read"] / 1e6, 1)} if "read" in x else {}
-                    out.setdefault(step, {}).setdefault(kind, {})[side] = {**{n: round(x[n], 2) for n in ("p50", "p95", "worst")}, **more}
-    # The most memory besides cached files, in megabytes, over all kinds.
-    memory = {step: {side: round(max(x["used"]["peak"] for x in kept[side][step].values() if x.get("used")) / 1e6) for side in kept if side != "check" and step in kept[side]} for step in out}
-    counts = {kind: {k: x[k] for k in ("asked", "refused", "same")} for some in kept.get("check", {}).values() for kind, x in some.items()}
+                    searches.setdefault(text, {}).setdefault(name, {})[how] = [round(x["a_second"]), None] if step == "many" else [round(x["p50"], 2), round(x["p95"], 2)]
+                    worst.setdefault(text, {}).setdefault(name, {})[how] = round(x["worst"], 1)
+                    # Megabytes besides cached files.
+                    most = memory.setdefault("16 clients" if step == "many" else "one client", {})
+                    most[name] = max(most.get(name, 0), round(x["used"]["peak"] / 1e6))
+    counts = {NAMES[kind]: {k: x[k] for k in ("asked", "refused", "same")} for some in kept.get("check", {}).values() for kind, x in some.items()}
+    folders = {"sic": f"{WORK}/sic/data", "elasticsearch": f"{WORK}/elastic/data"}
+    disk = {name: round(sum(machine.sizes(machine.files(os.path.realpath(folder))).values()) / 1e9, 2) for name, folder in folders.items()}
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../boolean.json"), "w") as f:
-        json.dump({"sic": commit, "date": datetime.date.today().isoformat(), "counts": counts, "memory": memory, "times": out}, f, indent=1)
-    print("most memory besides cached files, MB:", memory)
-    for step, kinds in out.items():
-        sides = list(dict.fromkeys(side for x in kinds.values() for side in x))
-        print(f"\n{step}\n\n| | " + " | ".join(sides) + " |\n|---|" + "---:|" * len(sides))
-        for kind, x in kinds.items():
-            cells = [x.get(side) for side in sides]
-            print(f"| {kind} | " + " | ".join("" if c is None else f"{c['a_second']:,}" if step == "many" else " / ".join(three(c[n]) for n in ("p50", "p95", "worst")) for c in cells) + " |")
+        json.dump({"sic": commit, "date": datetime.date.today().isoformat(), "searches": searches, "worst": worst, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
+    print("memory", memory, "disk", disk)
+    for how in ("once", "warm", "cold", "clients"):
+        print(f"\n{how}\n\n| | " + " | ".join(names.values()) + " |\n|---|" + "---:|" * len(names))
+        for kind, x in searches.items():
+            cells = [x.get(name, {}).get(how) for name in names.values()]
+            print(f"| {kind} | " + " | ".join("" if c is None else f"{c[0]:,}" if how == "clients" else " / ".join(map(three, [*c, worst[kind][name][how]])) for name, c in zip(names.values(), cells)) + " |")
 
 
 def three(x):
@@ -304,11 +316,11 @@ def three(x):
 def main():
     step, rest = sys.argv[1], sys.argv[2:]
     if step == "tables":
-        return tables(rest[0])
+        return tables(*rest)
     if step == "questions":
         return make_questions(rest[0])
     asked = json.load(open(WORK + "/boolean.json"))
-    kinds = [k for k in asked if k in os.environ.get("KINDS", k)]
+    kinds = [k for k in asked if k in os.environ.get("KINDS", k).split(";")]
     if step == "check":
         return check({k: asked[k] for k in kinds})
     sides = [SIDES[name]() for name in rest]
