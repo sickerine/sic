@@ -100,6 +100,11 @@ a short list of what usually follows each of its symbols. A symbol that isn't
 on the list takes a mark and then its place in the path's whole alphabet
 (`contexts.blood`). Older models have no such lists.
 
+A number of four digits or more that no alphabet has is written as a symbol for
+the text around its digits, followed by the digits (`numbers.blood`). Where the
+first digits aren't evenly spread, as in ids and scores, learning makes them
+part of the symbol.
+
 A word that no alphabet has is spelled out. Each letter's odds depend on the
 two before it (`letters.blood`). In older models they depend on the letter
 before, and the word's length comes first (`older.blood`).
