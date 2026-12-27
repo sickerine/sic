@@ -53,9 +53,9 @@ def main():
                     found += b != set()
                     if a != b:
                         differ += 1
-                        area = area_of(q["filter"])
+                        area, drawn = area_of(q["filter"]), {}
                         for k in sorted(a ^ b):
-                            truth = is_in(docs[int(k)], area, "_geo" in settings["filterableAttributes"])
+                            truth = is_in(docs[int(k)], area, drawn, 5000 if world else 1000, "_geo" in settings["filterableAttributes"])
                             unknown += truth is None
                             if truth is not None and (truth != q["filter"].startswith("NOT")) != (k in a):
                                 mistakes += 1
@@ -120,20 +120,23 @@ def area_of(text):
     return [r + r[:1] for r in ([ring] if ring else halves)], near
 
 
-def is_in(doc, area, places):
-    """None if it can't be said on a flat map, be it one with the 180th meridian at its sides or in the middle."""
+def is_in(doc, area, drawn, step, places):
+    """None if it can't be said on a flat map, be it one with the 180th meridian at its sides or in the middle. `drawn` keeps the area for the next document."""
     if places and doc.get("_geo") and area[1](doc["_geo"]["lng"], doc["_geo"]["lat"]):
         return True
     shapes = list(parts(doc.get("_geojson")))
     make = {"p": MultiPoint, "l": LineString, "r": lambda p: shapely.make_valid(Polygon(p))}
     answers = []
-    for part in area[0]:
+    for i, part in enumerate(area[0]):
         for kind, own in shapes:
             answers.append(None)
             for middle in (0, 180):
-                a, b = flat(part, middle, 1000), flat(own, middle, 10000)
-                if a and b:
-                    answers[-1] = shapely.make_valid(Polygon(a)).intersects(make[kind](b))
+                if (i, middle) not in drawn:
+                    a = flat(part, middle, step)
+                    drawn[i, middle] = a and shapely.make_valid(Polygon(a))
+                b = flat(own, middle, 10000)
+                if drawn[i, middle] and b:
+                    answers[-1] = drawn[i, middle].intersects(make[kind](b))
                     break
     return True if True in answers else None if None in answers else False
 

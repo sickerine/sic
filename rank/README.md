@@ -82,7 +82,9 @@ join on, so the same second title gets 7/7.
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
-For a bitmap search the cutoff stops ranking. Counting still covers the requested
+If time runs out during a ranking pass, its partial order is discarded and the
+page falls back to internal number order with a skipped score. In both the
+bitmap and document searches, counting still covers the requested
 total and all facet members. When trailing words are optional, every matching
 path begins with a term at word zero, including joins. Their union already
 determines membership after the cutoff.

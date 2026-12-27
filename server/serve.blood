@@ -1,9 +1,9 @@
 namespace sic.server
 
 // Two kinds of threads answer requests. The quick ones take whatever socket is ready, answer what
-// needs no waiting (searches above all) and go on to the next. What waits for a disk or a body that's
-// still arriving goes to the patient ones, which stay with one client until it's answered, so any
-// number of uploads leaves the quick ones free.
+// needs no waiting (searches above all) and go on to the next. What waits for a disk or another server,
+// or has a long body, goes to the patient ones. Neither waits for a client: a request that hasn't all
+// arrived is set aside until its socket is ready again, and so is an answer the client doesn't take.
 
 /// The most bytes of a body that a quick thread collects.
 priv const QUICK_BODY: u64 = 1 << 20
@@ -24,6 +24,8 @@ pub struct App {
     priv parked: Mutex<Map<u64, Parked>>
     /// Settings of indexes that no search is using right now, the last used last.
     tuned: Mutex<Vec<Tuned>>
+    /// What marked the hits of earlier searches and isn't used right now.
+    markers: Mutex<Vec<sic.format.Matches>>
     /// The dynamic search rules, read.
     steering: Mutex<Steering>
     tally: Mutex<Tally>
@@ -36,6 +38,8 @@ pub struct App {
 
 /// A connection waiting for the rest of a request, or for room to write.
 priv struct Parked {
+    /// The request that a patient thread has begun with.
+    arrival: Option<Arrival> = .None
     rx: std.bytes.Bytes
     out: std.bytes.Bytes
     close: bool
@@ -47,6 +51,25 @@ priv struct Parked {
 pub struct Job {
     socket: i32
     rx: std.bytes.Bytes
+    arrival: Option<Arrival> = .None
+}
+
+/// How far a patient thread is with a request: it takes in the body, it takes in the rest of a body with
+/// a mistake to see whether it's too large as well, or it has answered and reads past what nobody wants.
+@derive(Copy, Eq)
+priv enum Phase { New, Body, Size, Answered }
+
+/// A request with a body that patient threads take in, one turn at a time.
+priv struct Arrival {
+    head: Head
+    lines: std.bytes.Bytes
+    source: Source
+    begun: Begun = Begun {}
+    phase: Phase = .New
+    /// The body, or the documents in it.
+    body: std.bytes.Bytes
+    intake: Option<Intake> = .None
+    mistake: Option<sic.tasks.Error> = .None
 }
 
 /// A whole request. `lines` are its first lines, with all headers.
@@ -68,7 +91,7 @@ pub fn App.new(move options: Options) -> App needs { std.os.KqueueSys, std.os.Ep
     let tally = Tally.new(places)
     App {
         options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Map.new())
-        tuned: Mutex.new([]), steering: Mutex.new(Steering {}), tally: Mutex.new(move tally), logs: Mutex.new(Logs { lines: std.bytes.Bytes.new() }), heard: std.sync.Atomic.new(false)
+        tuned: Mutex.new([]), markers: Mutex.new([]), steering: Mutex.new(Steering {}), tally: Mutex.new(move tally), logs: Mutex.new(Logs { lines: std.bytes.Bytes.new() }), heard: std.sync.Atomic.new(false)
         searches: std.sync.Atomic.new(0u64)
     }
 }
@@ -79,6 +102,7 @@ pub fn App.close(move app: App) {
     let _ = Mutex.into_inner(move app.talking)
     let _ = Mutex.into_inner(move app.parked)
     let _ = Mutex.into_inner(move app.tuned)
+    let _ = Mutex.into_inner(move app.markers)
     let _ = Mutex.into_inner(move app.steering)
     let _ = Mutex.into_inner(move app.tally)
     let _ = Mutex.into_inner(move app.logs)
@@ -130,6 +154,10 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
     let ready = false
     if tag & PARKED != 0 {
         if app.parked.with({ mut p => p.remove(tag & 0xffff_ffff) }) is .Some(p) {
+            if p.arrival is .Some(_) {
+                let _ = patient.send(move Job { socket, rx: move p.rx, arrival: move p.arrival })
+                return .Elsewhere
+            }
             rx = move p.rx
             out = move p.out
             close = p.close
@@ -159,13 +187,12 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
             }
             .Whole { head } => {
                 let end = head.size + head.length
-                if head.chunked || head.packed || head.length > QUICK_BODY || app.takes_long(head, bytes) {
-                    return hand_over(fd, socket, at, patient, mut rx, mut out)
-                }
+                if head.chunked || head.packed || head.length > QUICK_BODY { return hand_over(fd, socket, at, patient, mut rx, mut out) }
                 if end > bytes.len() {
-                    if head.waits { out.push_str(CONTINUE) }
+                    if head.waits && bytes.len() == head.size { out.push_str(CONTINUE) }
                     break
                 }
+                if app.takes_long(head, bytes) { return hand_over(fd, socket, at, patient, mut rx, mut out) }
                 let r = request_of(app, head, bytes[0..head.size], bytes[head.size..end], false)
                 desk.answer(app, e, r, app.begin(e, r), mut out)
                 if desk.answer.elsewhere {
@@ -226,30 +253,36 @@ priv fn send(fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Ne
 priv const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
 
 /// A patient thread's work. It doesn't return.
-pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
+pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
     let desk = Desk.new(true)
     let out = std.bytes.Bytes.new()
     while true {
         let job = jobs.recv() ?? return
         let fd = std.os.from_raw(job.socket)
-        std.sys.Net.set_nonblocking(fd, false) ?? ()
-        let left = desk.attend(app, e, fd, move job.rx, mut out)
-        std.sys.Net.set_nonblocking(fd, true) ?? ()
-        if desk.answer.talk.take() is .Some(t) {
-            t.socket = std.os.into_raw(move fd)
-            if move left is .Some(rx) { t.rx = move rx }
-            let _ = app.talks.send(move t)
-            continue
+        out.clear()
+        let next: Next = match move job.arrival {
+            .Some(a) => desk.attend(app, e, fd, job.socket, move a, mut out)
+            .None => match arrival_of(app, move job.rx) { .Some(a) => desk.attend(app, e, fd, job.socket, move a, mut out), .None => .Close }
         }
-        if left is .Some(rx) {
-            let socket = std.os.into_raw(move fd)
-            let ready = rx.len() > 0
-            if app.settle(socket, mut rx, mut out, false, ready) is .Wait { watch } { app.queue.watch(watch) }
-        } else {
-            std.sys.Net.close_quiet(move fd)
+        match next {
+            .Wait { watch } => { let _ = std.os.into_raw(move fd); app.queue.watch(watch) }
+            .Elsewhere => { let _ = std.os.into_raw(move fd) }
+            .Close => std.sys.Net.close_quiet(move fd)
         }
     }
 }
+
+/// The request that `rx` begins with.
+priv fn arrival_of(app: App, move rx: std.bytes.Bytes) -> Option<Arrival> {
+    let .Whole { head } = parse_head(rx.view_of()) else { return .None }
+    let lines = std.bytes.Bytes.new()
+    lines.push_bytes(rx.view_range(0, head.size))
+    let page = app.page_of(head, lines.view_of())
+    let source = Source.new(move rx, head, app.options.payload, page == .DocumentsPut || page == .DocumentsUpdate)
+    .Some(move Arrival { head, lines: move lines, source: move source, body: std.bytes.Bytes.new() })
+}
+
+priv fn App.page_of(app: App, head: Head, lines: [u8]) -> Page { match app.door(head.method, lines[head.path.from..head.path.to]) { .Some(door) => door.page, .None => .Home } }
 
 /// What a thread keeps from one request to the next.
 pub struct Desk {
@@ -282,44 +315,114 @@ priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, r: Request, begu
     d.write(app, r, begun, mut out)
 }
 
-/// Reads and answers one request, then gives what has arrived of the next, or nothing if the
-/// connection has to end.
-priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, move rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<std.bytes.Bytes>
-    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock }
+/// Goes on with a request until it's answered or has to wait for the client.
+priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move arrival: Arrival, mut out: std.bytes.Bytes) -> Next
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc }
 {
-    let .Whole { head } = parse_head(rx.view_of()) else { return .None }
-    let lines = std.bytes.Bytes.new()
-    lines.push_bytes(rx.view_range(0, head.size))
-    let body = std.bytes.Bytes.new()
-    out.clear()
-    let asked = request_of(app, head, lines.view_of(), [], true)
-    let begun = app.begin(e, asked)
-    let page: Page = match app.door(head.method, lines.view_range(head.path.from, head.path.to)) { .Some(door) => door.page, .None => .Home }
-    let documents = page == .DocumentsPut || page == .DocumentsUpdate
-    let source = Source.new(move rx, head, app.options.payload, documents)
-    try {
-        if documents {
-            d.answer.clear()
-            let entry = app.enter(e, asked)
-            entry.answer(mut d.answer)
-            if entry is .Page { call } { call.add_documents(e, mut source, fd, mut d.answer)? }
-            d.write(app, asked, begun, mut out)
-        } else {
-            while source.read(fd, mut body)? {}
-            d.answer(app, e, request_of(app, head, lines.view_of(), body.view_of(), true), begun, mut out)
+    let a = move arrival
+    a.source.resume()
+    if a.phase != .Answered {
+        try { d.take(app, e, fd, mut a, mut out)? } catch {
+            Stalled { .. } => return app.set_aside(socket, move a)
+            sic.tasks.Error { code, message } => {
+                if a.intake.take() is .Some(in) { let _ = try std.sys.Fs.remove(in.path) }
+                d.answer.clear()
+                d.answer.refuse(sic.tasks.Error { code, message })
+                d.write(app, request_of(app, a.head, a.lines.view_of(), [], true), a.begun, mut out)
+            }
         }
-    } catch {
-        x => {
-            d.answer.clear()
-            d.answer.refuse(x)
-            d.write(app, asked, begun, mut out)
+        a.phase = .Answered
+    }
+    let goes_on = try { a.source.skip(fd)? } catch {
+        Stalled { .. } => {
+            if !send(fd, mut out) || out.len() > 0 { return .Close }
+            return app.set_aside(socket, move a)
         }
     }
-    let left = source.finish(fd)
-    std.sys.Net.send(fd, out.view_of()) ?? return .None
-    out.clear()
-    if d.answer.listener.take() is .Some(l) { if !app.send_logs(e, l, fd, head.http10) || head.http10 { return .None } }
-    if head.close { .None } else { left }
+    let close = a.head.close || !goes_on
+    let rx = a.source.rest()
+    let listener = d.answer.listener.take()
+    let talk = d.answer.talk.take()
+    if listener is .Some(_) || talk is .Some(_) {
+        // These have the thread, or one of their own, for as long as they take.
+        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        std.sys.Net.send(fd, out.view_of()) ?? return .Close
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        out.clear()
+    }
+    if listener is .Some(l) { if !app.send_logs(e, l, fd, a.head.http10) || a.head.http10 { return .Close } }
+    if move talk is .Some(t) {
+        t.socket = socket
+        if !close { t.rx = move rx }
+        let _ = app.talks.send(move t)
+        return .Elsewhere
+    }
+    if !send(fd, mut out) { return .Close }
+    let ready = rx.len() > 0
+    app.settle(socket, mut rx, mut out, close, ready)
+}
+
+/// Keeps a request until its socket has more of it.
+priv fn App.set_aside(app: App, socket: i32, move a: Arrival) -> Next {
+    let p = Parked { arrival: .Some(move a), rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), close: false, ready: false }
+    app.parked.with({ mut all => all.insert(socket.to_u64(), move p) })
+    .Wait { watch: Watch { socket, tag: socket.to_u64() | PARKED } }
+}
+
+/// Takes in the body of a request, and answers it once that's all there.
+priv fn Desk.take(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, mut a: Arrival, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc } fails { sic.tasks.Error, Stalled }
+{
+    let page = app.page_of(a.head, a.lines.view_of())
+    let documents = page == .DocumentsPut || page == .DocumentsUpdate
+    if a.phase == .New {
+        let asked = request_of(app, a.head, a.lines.view_of(), [], true)
+        a.begun = app.begin(e, asked)
+        if documents {
+            match app.enter(e, asked) {
+                .Page { call } => { a.intake = .Some(call.begin_documents(e)?) }
+                .Refused { error } => fail error.clone()
+                _ => {}
+            }
+        }
+        a.phase = .Body
+    }
+    if a.phase == .Body {
+        if a.intake.take() is .Some(in) {
+            let good = try { in.read_all(mut a.source, fd)?; true } catch {
+                Stalled { .. } => {
+                    in.rest() catch { x => { a.intake = .Some(move in); fail x } }
+                    a.intake = .Some(move in)
+                    fail Stalled {}
+                }
+                sic.tasks.Error { code, message } => {
+                    a.mistake = .Some(sic.tasks.Error.new(code, message))
+                    a.phase = .Size
+                    false
+                }
+            }
+            if good { a.intake = .Some(move in) } else { let _ = try std.sys.Fs.remove(in.path) }
+        } else { while a.source.read(fd, mut a.body)? {} }
+    }
+    if a.phase == .Size {
+        // The size of the whole body is judged before what's in it.
+        let rest = std.bytes.Bytes.new()
+        while a.source.read(fd, mut rest)? { rest.clear() }
+        fail a.mistake.take() ?? sic.tasks.Error.new("internal", "")
+    }
+    if a.intake is .Some(in) {
+        let asked = request_of(app, a.head, a.lines.view_of(), [], true)
+        d.answer.clear()
+        // The key may have been deleted meanwhile.
+        match app.enter(e, asked) {
+            .Page { call } => call.add_documents(e, in, mut d.answer)?
+            .Refused { error } => fail error.clone()
+            _ => {}
+        }
+        a.intake = .None
+        return d.write(app, asked, a.begun, mut out)
+    }
+    d.answer(app, e, request_of(app, a.head, a.lines.view_of(), a.body.view_of(), true), a.begun, mut out)
 }
 
 /// Whether a request may wait for the disk. What leads nowhere doesn't.
