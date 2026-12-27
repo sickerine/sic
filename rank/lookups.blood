@@ -45,7 +45,7 @@ priv fn Plan.lists(p: Plan, word: u64, end: u64) -> (Vec<u64>, u64) {
 // The lists of documents where no join, split or edit is cheaper for a word.
 priv fn Plan.unedited(p: Plan, word: u64) -> Vec<u64> {
     for t in p.terms {
-        if t.first == word && t.size == 1 { return [f.words[0] for f in t.forms if f.edits == 0] }
+        if t.first == word && t.size == 1 { return [f.words[0] for f in t.forms if f.edits == 0 && !f.phrase] }
     }
     []
 }
@@ -91,17 +91,16 @@ priv fn Plan.rows(p: Plan, slots: [u64], disk: sic.index.Snapshot) -> Vec<u32> {
     ids
 }
 
-// Bit i says whether ids[i] is in any of the lists. An unfinished word has thousands,
+// Set bit i if ids[i] is in any of the lists. An unfinished word has thousands,
 // so each list is only searched for the documents that weren't in one before it.
 // Those that are only in the lists after the first `sure` go to `doubt`.
-priv fn Plan.marked(p: Plan, slots: [u64], sure: u64, disk: sic.index.Snapshot, ids: [u32], mut doubt: Vec<u32>) -> Vec<u64> {
-    let bits = Vec.filled<u64>(mask_width(ids), 0)
+priv fn Plan.mark(p: Plan, slots: [u64], sure: u64, disk: sic.index.Snapshot, ids: [u32], mut bits: Vec<u64>, mut doubt: Vec<u32>) {
     for n in 0..slots.len {
-        if n == 0 && sure != 0 { p.cursors[slots[0]].mark_ids(disk, ids, mut bits); continue }
         let left: Vec<u32> = []
         let rows: Vec<u64> = []
         for i in 0..ids.len { if bits[i >> 6] & (1u64 << (i & 63)) == 0 { left.push(ids[i]); rows.push(i) } }
         if left.is_empty() { break }
+        if n < sure && left.len() == ids.len { p.cursors[slots[n]].mark_ids(disk, ids, mut bits); continue }
         let more = Vec.filled<u64>(mask_width(left), 0)
         p.cursors[slots[n]].mark_ids(disk, left, mut more)
         for j in 0..more.len() {
@@ -114,13 +113,6 @@ priv fn Plan.marked(p: Plan, slots: [u64], sure: u64, disk: sic.index.Snapshot, 
             }
         }
     }
-    bits
-}
-
-// Keep the documents that can have a word.
-priv fn Plan.narrow(p: Plan, word: u64, end: u64, disk: sic.index.Snapshot, mut ids: Vec<u32>, mut doubt: Vec<u32>) {
-    let (slots, sure) = p.lists(word, end)
-    keep_marked(mut ids, p.marked(slots, sure, disk, ids, mut doubt))
 }
 
 priv fn keep_marked(mut ids: Vec<u32>, bits: [u64]) {
@@ -134,15 +126,6 @@ priv fn keep_marked(mut ids: Vec<u32>, bits: [u64]) {
         }
     }
     ids.truncate(n)
-}
-
-// How many of the documents lack a word as it was typed.
-priv fn Plan.lacking(p: Plan, word: u64, disk: sic.index.Snapshot, ids: [u32]) -> u64 {
-    let slots = p.unedited(word)
-    let none: Vec<u32> = []
-    let n = ids.len
-    for some in p.marked(slots, slots.len(), disk, ids, mut none) { n -= some.popcount() }
-    n
 }
 
 priv fn Lookups.knows(x: Lookups, p: Plan, word: u64, end: u64) -> bool {
@@ -202,20 +185,30 @@ priv fn Lookups.level<S: ?Discard + Source>(mut x: Lookups, s: S, disk: sic.inde
     while !order.is_empty() && !ids.is_empty() {
         if settings.over(start) { return .None }
         let (turn, _, i) = order[0]
+        let bits = Vec.filled<u64>(mask_width(ids), 0)
+        let checked: Vec<u64> = []
         if turn != 0 {
             // The word that most documents lack rules out the most others. One that none lacks can stay as it is.
             let most = 0u64
             for (some, _, word) in order.clone() {
                 if some != turn || (most != 0 && ids.len() > FEW_ROWS) { break }
-                let n = p.lacking(word, disk, ids)
-                if n > most { most = n; i = word }
+                let same = p.unedited(word)
+                let yes = Vec.filled<u64>(mask_width(ids), 0)
+                p.mark(same, same.len(), disk, ids, mut yes, mut doubt)
+                let n = ids.len()
+                for some in yes { n -= some.popcount() }
+                if n > most { most = n; i = word; bits = move yes; checked = move same }
                 if n == 0 { order.retain { x => x.2 != word } }
             }
             if most == 0 { continue }
             x.look_up(s, disk, settings, mut p, i, end)
         }
         order.retain { x => x.2 != i }
-        p.narrow(i, end, disk, mut ids, mut doubt)
+        let (slots, sure) = p.lists(i, end)
+        sure -= [v for v in slots[..sure] if checked.contains(v)].len()
+        slots.retain { v => !checked.contains(v) }
+        p.mark(slots, sure, disk, ids, mut bits, mut doubt)
+        keep_marked(mut ids, bits)
     }
     if ids.is_empty() || doubt.is_empty() { return .Some(ids) }
     doubt.sort_unstable()
@@ -257,7 +250,11 @@ priv fn Plan.as_typed(p: Plan, disk: sic.index.Snapshot, end: u64, capacity: u64
     if least <= MOST_ROWS {
         let ids = p.rows([slots[0]], disk)
         let none: Vec<u32> = []
-        for i in 1..slots.len() { keep_marked(mut ids, p.marked([slots[i]], 1, disk, ids, mut none)) }
+        for i in 1..slots.len() {
+            let bits = Vec.filled<u64>(mask_width(ids), 0)
+            p.mark([slots[i]], 1, disk, ids, mut bits, mut none)
+            keep_marked(mut ids, bits)
+        }
         return Bucket { count: ids.len(), ids: if ids.len() <= capacity { ids } else { [] } }
     }
     for n in 0..disk.windows() {
@@ -293,31 +290,7 @@ fn Plan.lookups<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
     let words: Vec<str> = [t.parts[0].clone() for t in p.terms if t.size == 1]
     let seen = Intersections {}
     let found: Vec<u32> = []
-    // Every path starts with the first word, so that alone tells how many match.
-    if !all {
-        if x.counts.df(s, p.terms[0].parts[0]) >= settings.maximum { seen.total = .Some(settings.maximum) }
-        else {
-            x.look_up(s, disk, settings, mut p, 0, p.count)
-            if p.cost(0, p.count) > MOST_ROWS { return .None }
-            let (slots, sure) = p.lists(0, p.count)
-            let total = p.rows(slots, disk).len()
-            let surely = p.rows(slots[..sure], disk)
-            let doubt = p.rows(slots[sure..], disk)
-            doubt.retain { id => !has(surely, id) }
-            if !doubt.is_empty() {
-                x.settle_splits(s, disk, mut p, doubt)
-                let suffix = Suffix {}
-                total -= doubt.len()
-                let members = p.batch(disk, sic.index.Window.new(0), mut suffix, "last", true, .None, false, doubt, { => false })
-                for j in 0..mask_width(doubt) {
-                    let bits = 0u64
-                    for m in members { bits |= m.any[j] }
-                    total += bits.popcount()
-                }
-            }
-            seen.total = .Some(total)
-        }
-    }
+    if !all { seen.total = .Some(settings.maximum) }
     let end = p.count
     while end > 0 {
         if end < p.count {
