@@ -69,8 +69,13 @@ def main():
         return "".join(r.choice(words) + r.choice(BETWEEN) for _ in range(r.choice([2, 6, 20])))
 
     documents = [{"id": i, "n": r.randrange(6), "t": text(), "u": [text() for _ in range(r.randint(0, 2))]} for i in range(a.documents)]
+    if r.random() < 0.3:
+        # Vectors that no embedder is for are a field like others, but not shown.
+        for d in r.sample(documents, len(documents) // 3):
+            d["_vectors"] = {"x": [1, 2]}
     settings = {"synonyms": {w: [" ".join(r.sample(words, r.randint(1, 2)))] for w in r.sample(words, 5)}, "stopWords": r.sample(words, 2),
                 "filterableAttributes": ["n"], "sortableAttributes": ["n"], "searchableAttributes": ["t", "u"],
+                "displayedAttributes": r.choice([["*"], ["*"], ["id", "t"], ["u", "n", "id"]]),
                 "nonSeparatorTokens": r.choice([[], [], ["-"]]), "proximityPrecision": r.choice(["byWord", "byWord", "byAttribute"]),
                 "localizedAttributes": r.choice([None, None, [{"attributePatterns": [r.choice(["*", "t"])], "locales": r.choice([[], ["jpn"], ["cmn"], ["jpn", "cmn"]])}]]),
                 "rankingRules": r.sample(["words", "sort", "typo", "proximity"], 4) + ["attribute", "exactness"],
@@ -114,6 +119,12 @@ def main():
             if r.random() < 0.3:
                 wish |= {"offset": r.choice([1, 3, 20]), "limit": r.choice([1, 5, 50])}
             if r.random() < 0.3:
+                wish["attributesToRetrieve"] = r.choice([["id"], ["t", "id"], ["id", "u", "n"], ["id", "_vectors"]])
+            if r.random() < 0.3:
+                wish["attributesToHighlight"] = r.choice([[], ["t"], ["n", "u"]])
+            if r.random() < 0.3:
+                wish["showMatchesPosition"] = False
+            if r.random() < 0.3:
                 wish["showRankingScore"] = True
             if r.random() < 0.2:
                 wish["attributesToSearchOn"] = [r.choice("tu")]
@@ -132,7 +143,8 @@ def main():
             wrong = False
             for k in theirs.keys() & ours.keys():
                 asked += 1
-                x, y = ({n: h[k].get(n) for n in ("_formatted", "_matchesPosition")} for h in (theirs, ours))
+                x, y = (h[k] for h in (theirs, ours))
+                x.pop("_rankingScore", 0), y.pop("_rankingScore", 0)
                 right += x == y
                 if x != y and not wrong:
                     wrong = True
