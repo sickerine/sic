@@ -18,6 +18,8 @@ A hit must contain at least one question word in the searchable fields. The inde
 
 Use `offset`, `limit`, `filter`, `attributesToRetrieve`, `attributesToHighlight`, `highlightPreTag`, `highlightPostTag`, `showMatchesPosition`, `attributesToCrop`, `cropLength`, `cropMarker` and `showRankingScore` as on `/search`. Unsupported fields return 400. A question with no searchable words has no hits. The response has the usual `hits` and `estimatedTotalHits`, capped at the index's `maxTotalHits`. A higher `_rankingScore` means a better match within this question. Raw BM25 scores can exceed one.
 
+For a hybrid question include `"hybrid": {"embedder": "sample", "semanticRatio": 0.7}`. An embedder configured as `userProvided` also needs a `vector`. The server uses the same vector search, filters and merge rule as `/search`. When both sources are active it divides lexical scores by the best BM25 score before weighting the two sources, so the top lexical score is one on every page. A ratio of zero uses only BM25 and a ratio of one uses only vectors.
+
 ## How it works
 
 The scorer uses BM25 with k1 = 1.2 and b = 0.75. Each question recomputes document frequencies and average length across all live rows with searchable text. Filters restrict eligible hits. Each block of 128 postings stores its shortest length code and its greatest term frequency. These give a safe upper bound under the current average, even after documents are added or removed.

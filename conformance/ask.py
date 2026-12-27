@@ -2,8 +2,8 @@
 import argparse
 import http.client
 import json
-import tempfile
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -45,11 +45,12 @@ def check(binary, folder):
         c = Client(engine)
         c.call("POST", path + "/ask", {"q": "running"}, 404)
         c.write("POST", "/indexes", {"uid": "books", "primaryKey": "id"})
-        c.write("PATCH", path + "/settings", {"searchableAttributes": ["text"], "filterableAttributes": ["owner"]})
+        c.write("PATCH", path + "/settings", {"searchableAttributes": ["text"], "filterableAttributes": ["owner"],
+                                                 "embedders": {"sample": {"source": "userProvided", "dimensions": 2}}})
         c.write("POST", path + "/documents", [
-            {"id": 1, "owner": 1, "text": "Running running"},
-            {"id": 2, "owner": 1, "text": "Run quickly"},
-            {"id": 3, "owner": 2, "text": "The runner runs uphill"},
+            {"id": 1, "owner": 1, "_vectors": {"sample": [1, 0]}, "text": "Running running"},
+            {"id": 2, "owner": 1, "_vectors": {"sample": [-1, 0]}, "text": "Run quickly"},
+            {"id": 3, "owner": 2, "_vectors": {"sample": [-1, 0]}, "text": "The runner runs uphill"},
         ])
         before = c.call("POST", path + "/search", {"q": "run"})
     finally:
@@ -86,9 +87,21 @@ def check(binary, folder):
             result.pop("processingTimeMs")
             result.pop("requestUid", None)
         assert after == before, (before, after)
-        c.write("POST", path + "/documents", [{"id": 1, "text": "walking"}, {"id": 4, "text": "runs " * 100}])
+        c.write("POST", path + "/documents", [{"id": 1, "_vectors": {"sample": [1, 0]}, "text": "walking"}, {"id": 4, "_vectors": {"sample": [-1, 0]}, "text": "runs " * 100}])
         a = c.call("POST", ask, {"q": "running"})
         assert {h["id"] for h in a["hits"]} == {2, 3, 4}, a
+        hybrid = {"q": "running", "vector": [1, 0], "hybrid": {"embedder": "sample", "semanticRatio": 0.7},
+                  "limit": 3, "attributesToRetrieve": ["id"], "showRankingScore": True}
+        mixed = c.call("POST", ask, hybrid)
+        assert [h["id"] for h in mixed["hits"]] == [1, 4, 2], mixed
+        assert mixed["semanticHitCount"] == 1, mixed
+        for ratio, first in [(0, 4), (1, 1)]:
+            edge = dict(hybrid, hybrid=dict(hybrid["hybrid"], semanticRatio=ratio))
+            assert c.call("POST", ask, edge)["hits"][0]["id"] == first
+        second = c.call("POST", ask, dict(hybrid, limit=1, offset=1))
+        assert second["hits"] == mixed["hits"][1:2], second
+        assert [h["id"] for h in tenant.call("POST", ask, hybrid)["hits"]] == [3]
+        c.call("POST", ask, dict(hybrid, vector=[1]), 400)
         c.write("POST", path + "/compact", {})
         c.call("POST", ask, {"q": "running"})
         c.write("POST", "/snapshots", {})
