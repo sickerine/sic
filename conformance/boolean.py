@@ -30,13 +30,13 @@ def make(count):
              "year": r.randint(2000, 2009), "group": r.randint(0, 40)} for i in range(count)]
 
 
-def combinations(c, path, records):
+def combinations(c, path, records, route="/search"):
     for text, forms, fits in SEARCHES:
         truth = [d for d in records if fits(set((d["title"] + " " + d["text"]).split()))]
         ids = {d["id"] for d in truth}
 
         def ask(**more):
-            return c.call("POST", path + "/search", {"boolean": text, "wordForms": forms, "attributesToRetrieve": ["id"], **more})
+            return c.call("POST", path + route, {"boolean": text, "wordForms": forms, "attributesToRetrieve": ["id"], **more})
 
         # The number is exact, whatever part of it can be had.
         assert ask(limit=0)["estimatedTotalHits"] == len(truth), text
@@ -179,6 +179,7 @@ def check(binary, folder):
         assert c.call("POST", path + "/search", top)["hits"] == first
         assert c.call("POST", path + "/ask", top)["hits"] == first
         assert c.call("POST", path + "/ask", {"boolean": "heart[ti]"})["booleanRead"]["boolean"] == "title:heart"
+        combinations(c, path, records, "/ask")
         for text in "trials", "\"trials\"":
             for forms in {}, {"wordForms": True}:
                 q = {"boolean": text, "showRankingScore": True, **forms}
