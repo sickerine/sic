@@ -34,7 +34,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
   request turns out bad. Leftovers go at the next start.
 - `e.cancel(q: Query, text: str, a: Access) -> str` and `e.forget(q: Query, text: str, a: Access) -> str`
   for `POST /tasks/cancel` and `DELETE /tasks`, with the query string as it was sent, from its `?` on.
-  A query that leaves everything in is refused here.
+  Whether there's a filter at all is for the caller to see: `uids=*` is one.
 
 `Work` holds what's left after validation of the request. What Meilisearch only finds out in the task
 (a missing index, a bad primary key, embedders it can't use), the task finds out here too.
@@ -55,8 +55,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 ## Indexes
 
 - `e.indexes(offset: u64, limit: u64, a: Access) -> str`, `e.index(uid: str) -> str`
-- `e.stats(a: Access, human: bool) -> str`, `e.index_stats(uid: str, human: bool) -> str`, where `human`
-  stands for `sizeFormat=human`
+- `e.stats(a: Access, human: bool, parts: bool) -> str`, `e.index_stats(uid: str, human: bool, parts: bool) -> str`, where `human`
+  stands for `sizeFormat=human` and `parts` for `showInternalDatabaseSizes=true`
 - `e.settings(uid: str) -> std.json.Value`: all of them, with defaults and hidden secrets, in the order
   of `GET /indexes/{uid}/settings`, without those of features that are off. A sub-route answers with one
   member.
