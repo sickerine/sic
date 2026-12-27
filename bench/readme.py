@@ -50,15 +50,28 @@ def number(x):
     return "–" if x is None else f"{x:,.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 or round(x, 1) == x else f"{x:.2f}"
 
 
+def times(mine, other, more=False):
+    """How many times better `mine` is than `other`. Lower is better unless `more`."""
+    return mine / other if more else other / mine
+
+
 def than(mine, other, words=("faster", "slower"), more=False):
-    """How `mine` compares with `other`, as "2.7× faster". Lower is better unless `more`."""
+    """How `mine` compares with `other`, as "2.7× faster", in bold if it's better or the same."""
     if mine is None or other is None:
         return "–"
-    times = mine / other if more else other / mine
-    better, times = times >= 1, max(times, 1 / times)
-    if times < 1.05:
-        return "the same"
-    return f"{times:,.0f}× {words[not better]}" if times >= 9.95 else f"{times:.1f}× {words[not better]}"
+    better = times(mine, other, more)
+    by = max(better, 1 / better)
+    text = "the same" if by < 1.05 else f"{by:,.0f}× {words[better < 1]}" if by >= 9.95 else f"{by:.1f}× {words[better < 1]}"
+    return bold(text, better > 1 / 1.05)
+
+
+def bold(text, really=True):
+    return f"**{text}**" if really else text
+
+
+def ours(mine, others, more=False, unit=""):
+    """A number of sic's, in bold if none of the others is better."""
+    return bold(number(mine) + unit, all(o is None or times(mine, o, more) > 1 / 1.05 for o in others))
 
 
 def table(heads, rows):
@@ -73,7 +86,7 @@ def folded(title, *tables):
 def pairs(first, other, rows, more=False):
     """Typical and slow times of `other` and sic. A row has a name and for both a typical and a slow time."""
     return table([first, f"{other}, typical", "sic, typical", f"{other}, slow", "sic, slow"],
-                 [[name, number(o[0]), number(m[0]), number(o[1]), number(m[1])] for name, o, m in rows])
+                 [[name, number(o[0]), ours(m[0], [o[0]]), number(o[1]), ours(m[1], [o[1]])] for name, o, m in rows])
 
 
 def meilisearch():
@@ -88,7 +101,7 @@ def meilisearch():
         o, m = s["meilisearch"], s["sic"]
         out.append(folded(f"All numbers for {name}: {s['documents']:,} records, {number(s['input_bytes'] / 1e6)} MB of JSON",
                           pairs("milliseconds", "Meilisearch", [(text, o[k], m[k]) for k, text in KINDS.items()]),
-                          table(["loading", "Meilisearch", "sic"], [[text, *(f"{number(e[k] / by)} {unit}" for e in (o, m))] for k, (text, unit, by) in LOADS.items()])))
+                          table(["loading", "Meilisearch", "sic"], [[text, f"{number(o[k] / by)} {unit}", ours(m[k] / by, [o[k] / by], unit=f" {unit}")] for k, (text, unit, by) in LOADS.items()])))
     return "\n\n".join(out)
 
 
@@ -108,11 +121,11 @@ def elasticsearch():
     rows = all["searches"].items()
     return "\n\n".join([
         table(["sic answers a typical search", *ways.values()],
-              [[name, *(than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else "Elasticsearch failed" for w in ways)] for name, r in rows]),
+              [[name, *(than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed") for w in ways)] for name, r in rows]),
         table(["sic loads", "", "Elasticsearch", "sic"],
               [[name, than(m, o, WORDS[name]), f"{number(o)} {unit}", f"{number(m)} {unit}"] for name, (unit, o, m) in all["loads"].items()]),
         folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows]) for w, text in ways.items() if w != "clients"),
-               table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, *(number(r[e]["clients"][0]) if r[e]["clients"] else "failed" for e in ("elasticsearch", "sic"))] for n, r in rows]))])
+               table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)]))])
 
 
 def engines():
@@ -124,13 +137,18 @@ def engines():
 
     def first(x):
         return x and x[0]
+
+    def cell(name, e, get, unit=""):
+        """The number `get` finds for an engine. sic's is in bold if no other engine does better."""
+        x = get(e)
+        return ours(x, [get(o) for o in others.values()], unit=unit) if name == "sic" else number(x) + (unit if x is not None else "")
     return "\n\n".join([
         table(["to load, sic is", *loads], [[n, *(than(mine[k], e[k], WORDS[k]) for k in loads)] for n, e in others.items()]),
         table(["to answer, sic is", *kinds, cold], [[n, *(than(mine[k][0], first(e[k])) for k in kinds), than(mine[cold], e[cold])] for n, e in others.items()]),
         folded("All numbers",
-               table(["loading", *loads], [[n, *(f"{number(e[k])} {unit}" for k, unit in loads.items())] for n, e in all.items()]),
+               table(["loading", *loads], [[n, *(cell(n, e, lambda e: e[k], f" {unit}") for k, unit in loads.items())] for n, e in all.items()]),
                *(table([f"{which} time, ms", *kinds, *([cold] if i == 0 else [])],
-                       [[n, *(number(e[k] and e[k][i]) for k in kinds), *([number(e[cold])] if i == 0 else [])] for n, e in all.items()])
+                       [[n, *(cell(n, e, lambda e: e[k] and e[k][i]) for k in kinds), *([cell(n, e, lambda e: e[cold])] if i == 0 else [])] for n, e in all.items()])
                  for i, which in enumerate(("typical", "slow"))))])
 
 
