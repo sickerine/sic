@@ -297,7 +297,7 @@ A segment has a checksum of each 16 KB of it. A join compares all it copies and 
 the segment's number and the damaged place, so damage never gets into a new segment. Opening
 one compares its end, the checksums themselves and the starts of its directories, not the rest:
 that would mean reading the whole index. Searches don't compare anything, so a damaged segment
-can still give wrong answers or end the server. Segments written before SIC.S9.1 have no
+can still give wrong answers or end the server. Segments written before SIC.S9.2 have no
 checksums, and a join copies what's damaged in them. Shared files and the manifest have one each.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
@@ -330,6 +330,15 @@ merge releases its unpublished files before returning `no_space_left_on_device`.
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
 segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
+
+## Dictionaries
+
+In each group of 32 spellings the lengths come first, then the letters, then the list headers, as
+[dictionary.blood](dictionary.blood) describes bit by bit. In segments before SIC.S9.2 each spelling's lengths,
+letters and list header are together. They stay readable next to new ones, and joining always writes the new layout.
+
+Damage inside a group shows only when it's read or joined: if its lengths can't be right, a search finds no more
+words in that segment.
 
 ## Space on disk
 
