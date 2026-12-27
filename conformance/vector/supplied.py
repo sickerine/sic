@@ -159,7 +159,8 @@ def upload(args, corpus, binary, folder, begin, end, digest, state):
             state['receive'] += time.monotonic() - t
             client.wait(task['taskUid'])
             state['load'] += time.monotonic() - t
-            print('loaded', binary.name, last, round(state['load'], 3), memory(proc), flush=True)
+            state['loaded'] = memory(proc)
+            print('loaded', binary.name, last, round(state['load'], 3), state['loaded'], flush=True)
         inspect(client, corpus, end, args)
     finally:
         cpu, rss = stop(proc)
@@ -207,6 +208,17 @@ def measurements(args, corpus, clients, exact):
         yield result
 
 
+def preload(folders):
+    # The largest pair can outgrow the available file cache on a shared host.
+    buf = bytearray(1024 * 1024)
+    for folder in folders:
+        for file in (Path(folder) / 'data').rglob('*'):
+            if file.is_file() and file.stat().st_size > 256000:
+                with file.open('rb', buffering=0) as f:
+                    while f.readinto(buf):
+                        pass
+
+
 def bench(corpus, args):
     os.environ['MEILI_MAX_INDEXING_THREADS'] = str(args.threads)
     os.environ['MEILI_MAX_INDEXING_MEMORY'] = '2GiB'
@@ -225,9 +237,14 @@ def bench(corpus, args):
                 exact = {key: data[key] for key in data}
             order = range(len(binaries))
             for i in (reversed(order) if level % 2 else order):
-                upload(args, corpus, binaries[i], folders[i], begin, size, digests[i], states[i])
+                step = args.chunk if args.reopen else size - begin
+                for start_at in range(begin, size, step):
+                    stop_at = min(size, start_at + step)
+                    upload(args, corpus, binaries[i], folders[i], start_at, stop_at, digests[i], states[i])
             assert len({d.hexdigest() for d in digests}) == 1
             begin = size
+            if args.preload and size == SIZES[-1]:
+                preload(folders)
             with ExitStack() as opened:
                 clients, procs = [], []
                 for binary, folder in zip(binaries, folders):
@@ -250,6 +267,8 @@ if __name__ == '__main__':
     p.add_argument('--threads', type=int, default=8)
     p.add_argument('--batch', type=int, default=8192)
     p.add_argument('--chunk', type=int, default=100000)
+    p.add_argument('--reopen', action='store_true', help='Restart each server between upload batches')
+    p.add_argument('--preload', action='store_true', help='Read both databases before the million-row searches')
     p.add_argument('--rounds', type=int, default=5)
     p.add_argument('--queries', type=int, default=60)
     a = p.parse_args()
