@@ -101,6 +101,7 @@ p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
 p.field_bitmap(s: Snapshot, w: Window, field: u16) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
 p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
+p.counted(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
@@ -124,9 +125,10 @@ tag. `is_empty` tests for no live lists and `df` gives the sum of their physical
 as an upper bound. `bitmap` returns all matching documents in a window, low bit first
 relative to its start. Pass bits in the same layout to `filtered` to read only selected
 occurrences. The callback gets document, tag, field and position in any order of traversal.
+`counted` also passes the number of words in that field.
 `field_bitmap` restricts matches to one field. `first_bitmap` checks for position zero in
 one field or any field (`.None`). With `single`, the same field must contain only one word.
-All four calls ignore the cursor position and leave it unchanged.
+These calls ignore the cursor position and leave it unchanged.
 
 `frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
 the literal, across the snapshot. A prefix qualifies at 100 spellings and at most four UTF-8 bytes.
