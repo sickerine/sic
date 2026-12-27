@@ -259,7 +259,9 @@ class Pair:
     """Meilisearch and the other program, side by side."""
 
     def __init__(self, options, folder):
-        self.tolerance, self.order, self.panics, self.made, self.ties = options.tolerance, options.order, 0, [], False
+        self.order, self.panics, self.made, self.ties = options.order, 0, [], False
+        # Meilisearch reads the last digit of some scores wrong when they come from another server.
+        self.tolerance = max(options.tolerance, 1e-14 if options.network else 0)
         self.pool = ThreadPoolExecutor(2)
         real, other, network = options.real, options.binary, options.network
         sides = [(real, f"{folder}/real", real if network else None),
