@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Measures a server that speaks Meilisearch's API: load time, memory, disk and search times.
 
-    bench.py SERVER SET DATA [--keep DIR] [--files N] [--searches N] [--seed N] [--out FILE]
+    bench.py SERVER SET DATA [--keep DIR] [--files N] [--searches N] [--seed N] [--out FILE] [--answers]
 
 SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the folder with its files.
 The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
+--answers also puts what was found in FILE, with scores, to compare two servers. The sets of shapes.py have to be written first.
 """
 import argparse, collections, glob, http.client, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
 
@@ -32,7 +33,19 @@ SETS = {
         "filters": ["publication_year >= 2015 AND type = article", "open_access.is_oa = true AND language = en AND cited_by_count > 10"],
         "sort": "cited_by_count:desc", "facets": ["type", "publication_year", "language"],
     },
+    **{name: {
+        "files": f"shapes/{name}/*json", "text": "text",
+        "settings": {"filterableAttributes": ["year"], "sortableAttributes": ["n"],
+                     "searchableAttributes": [f"text{k or ''}" for k in range(10 if name == "spread" else 1)]},
+        "filters": ["year = 2001", "year >= 2000 AND year < 2010"],
+        "sort": "n:desc", "facets": ["year"],
+    } for name in ("deep", "spread", "twins", "every", "changes", "huge")},
 }
+
+
+def clock():
+    """Seconds by the processor's own clock. The usual ones can be set to run faster for a while, to catch up."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
 
 
 class Client:
@@ -72,7 +85,7 @@ def start(server, folder):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    began = time.perf_counter()
+    began = clock()
     process = subprocess.Popen([server, "--db-path", folder + "/data", "--http-addr", f"127.0.0.1:{port}", "--no-analytics",
                                 "--http-payload-size-limit", "100GiB"], cwd=folder, stdout=subprocess.DEVNULL,
                                stderr=open(folder + "/log", "w"))
@@ -80,7 +93,7 @@ def start(server, folder):
     while True:
         try:
             client.ask("GET", "/health")
-            return process, client, time.perf_counter() - began
+            return process, client, clock() - began
         except OSError:
             if process.poll() is not None:
                 raise SystemExit(open(folder + "/log").read())
@@ -105,12 +118,12 @@ def used(process):
 
 def settle(process):
     """Waits until a server has done nothing for three seconds, and returns the moment it finished working."""
-    quiet, before = time.perf_counter(), used(process)
-    while time.perf_counter() - quiet < 3:
+    quiet, before = clock(), used(process)
+    while clock() - quiet < 3:
         time.sleep(0.1)
         now = used(process)
         if now - before > 0.02:
-            quiet, before = time.perf_counter(), now
+            quiet, before = clock(), now
     return quiet
 
 
@@ -139,7 +152,7 @@ def titles(files, field):
 def questions(plan, files, count, seed=1):
     """Kinds of searches, each with as many questions as asked for. Another seed gives other questions."""
     chance = random.Random(seed)
-    texts = [re.findall(r"\w+", t) for t in titles(files, plan["text"])]
+    texts = [re.findall(r"\w+", t) for t in titles([f for f in files if not f.endswith(".delete.json")], plan["text"])]
     texts = [t for t in texts if len(t) > 2]
 
     def words(n):
@@ -188,12 +201,19 @@ def questions(plan, files, count, seed=1):
     return asked
 
 
+def answer(client, body):
+    """What a search finds: the documents with their scores, the total and the counts of facets."""
+    found = client.ask("POST", "/indexes/docs/search", json.dumps({**body, "showRankingScore": True}))
+    return [[h.get("id", h.get("title")), h["_rankingScore"]] for h in found["hits"]], found["estimatedTotalHits"], found.get("facetDistribution")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("server"), p.add_argument("set", choices=SETS), p.add_argument("data")
     p.add_argument("--keep"), p.add_argument("--searches", type=int, default=200), p.add_argument("--out")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--files", type=int, help="load only the first of the files")
+    p.add_argument("--answers", action="store_true")
     a = p.parse_args()
     plan = SETS[a.set]
     files = sorted(glob.glob(os.path.join(a.data, plan["files"])), key=lambda f: int(re.sub(r"\D", "", os.path.basename(f)) or 0))[:a.files]
@@ -206,20 +226,22 @@ def main():
         process, client, _ = start(os.path.abspath(a.server), folder)
         client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
         client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(plan["settings"]))["taskUid"])
-        began = time.perf_counter()
+        began = clock()
         for file in files:
             with open(file, "rb") as body:
-                last = client.ask("POST", "/indexes/docs/documents", body, "application/json" if file.endswith(".json") else "application/x-ndjson")
-        result["received_seconds"] = round(time.perf_counter() - began, 3)
+                last = client.ask("POST", "/indexes/docs/documents" + ("/delete-batch" if file.endswith(".delete.json") else ""), body,
+                                  "application/json" if file.endswith(".json") else "application/x-ndjson")
+        result["received_seconds"] = round(clock() - began, 3)
         client.wait(last["taskUid"])
-        result["load_seconds"] = round(time.perf_counter() - began, 3)
+        result["load_seconds"] = round(clock() - began, 3)
         result["settled_seconds"] = round(max(settle(process) - began, result["load_seconds"]), 3)
         result["load_cpu_seconds"], result["load_memory_bytes"] = stop(process)
     process, client, result["start_seconds"] = start(os.path.abspath(a.server), folder)
     result["documents"] = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
     result["disk_bytes"] = disk(folder)
     result["searches"] = {}
-    for kind, bodies in questions(plan, files, a.searches, a.seed).items():
+    asked = questions(plan, files, a.searches, a.seed)
+    for kind, bodies in asked.items():
         took = []
         try:
             for body in bodies:
@@ -227,9 +249,9 @@ def main():
                     print(f"{kind}: stopped after {len(took)} of {len(bodies)} questions")
                     break
                 body = json.dumps(body)
-                began = time.perf_counter()
+                began = clock()
                 client.send("POST", "/indexes/docs/search", body)
-                took.append(((time.perf_counter() - began) * 1000, body))
+                took.append(((clock() - began) * 1000, body))
         except SystemExit as refusal:
             print(f"{kind}: left out, {refusal}")
             continue
@@ -239,10 +261,14 @@ def main():
         result["searches"][kind] = {"first": round(first, 3), "p50": round(took[len(took) // 2], 3),
                                     "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3), "slowest": slowest}
     result["search_cpu_seconds"], result["search_memory_bytes"] = stop(process)
+    if a.answers:
+        process, client, _ = start(os.path.abspath(a.server), folder)
+        result["answers"] = {kind: [[body, *answer(client, body)] for body in bodies] for kind, bodies in asked.items()}
+        stop(process)
     if not a.keep:
         shutil.rmtree(folder)
     for name, value in result.items():
-        if name != "searches":
+        if name not in ("searches", "answers"):
             print(f"{name:20} {value / 1e6:.1f} MB" if name.endswith("bytes") else f"{name:20} {value}")
     print(f"{'milliseconds':20} {'first':>9} {'p50':>9} {'p95':>9} {'max':>9}  slowest")
     for kind, t in result["searches"].items():

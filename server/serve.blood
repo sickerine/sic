@@ -28,6 +28,12 @@ pub struct App {
     markers: Mutex<Vec<sic.format.Matches>>
     /// The dynamic search rules, read.
     steering: Mutex<Steering>
+    tally: Mutex<Tally>
+    logs: Mutex<Logs>
+    /// Whether anybody listens to the logs.
+    heard: std.sync.Atomic<bool>
+    /// How many searches are being answered.
+    searches: std.sync.Atomic<u64>
 }
 
 /// A connection waiting for the rest of a request, or for room to write.
@@ -50,6 +56,8 @@ pub struct Request {
     pub head: Head
     pub lines: [u8]
     pub path: [u8]
+    /// Where the path leads, as `find_place` tells it.
+    pub way: Option<(u64, [Span; 2])>
     pub query: [u8]
     pub body: [u8]
     /// Whether the thread has time to wait for other servers.
@@ -58,7 +66,13 @@ pub struct Request {
 
 pub fn App.new(move options: Options) -> App needs { std.os.KqueueSys, std.os.EpollSys } fails { std.sys.IoError } {
     let queue = Queue.open()?
-    App { options: move options, queue: move queue, places: all_places(), forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Map.new()), tuned: Mutex.new([]), markers: Mutex.new([]), steering: Mutex.new(Steering {}) }
+    let places = all_places()
+    let tally = Tally.new(places)
+    App {
+        options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Map.new())
+        tuned: Mutex.new([]), markers: Mutex.new([]), steering: Mutex.new(Steering {}), tally: Mutex.new(move tally), logs: Mutex.new(Logs { lines: std.bytes.Bytes.new() }), heard: std.sync.Atomic.new(false)
+        searches: std.sync.Atomic.new(0u64)
+    }
 }
 
 pub fn App.close(move app: App) {
@@ -69,6 +83,8 @@ pub fn App.close(move app: App) {
     let _ = Mutex.into_inner(move app.tuned)
     let _ = Mutex.into_inner(move app.markers)
     let _ = Mutex.into_inner(move app.steering)
+    let _ = Mutex.into_inner(move app.tally)
+    let _ = Mutex.into_inner(move app.logs)
 }
 
 /// Accepts connections until the listener fails.
@@ -153,10 +169,9 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
                     if head.waits { out.push_str(CONTINUE) }
                     break
                 }
-                let before = out.len()
-                desk.answer(app, e, head, bytes[0..head.size], bytes[head.size..end], mut out)
+                let r = request_of(app, head, bytes[0..head.size], bytes[head.size..end], false)
+                desk.answer(app, e, r, app.begin(e, r), mut out)
                 if desk.answer.elsewhere {
-                    out.truncate(before)
                     return hand_over(fd, socket, at, patient, mut rx, mut out)
                 }
                 if desk.answer.follower.take() is .Some(f) {
@@ -249,22 +264,25 @@ pub struct Desk {
 
 pub fn Desk.new(patient: bool) -> Desk { Desk { patient, today: Today {}, answer: Answer.new(), packer: Packer.new() } }
 
-priv fn request_of(head: Head, lines: [u8], body: [u8], patient: bool) -> Request from { lines, body } {
-    Request { head, lines, path: lines[head.path.from..head.path.to], query: lines[head.query.from..head.query.to], body, patient }
+priv fn request_of(app: App, head: Head, lines: [u8], body: [u8], patient: bool) -> Request from { lines, body } {
+    let path = lines[head.path.from..head.path.to]
+    Request { head, lines, path, way: find_place(app.places, path), query: lines[head.query.from..head.query.to], body, patient }
 }
 
-/// Adds the answer to `out`.
-priv fn Desk.write(mut d: Desk, r: Request, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+/// Adds the answer to `out`, and to the counts. `begun` is when the request began.
+priv fn Desk.write(mut d: Desk, app: App, r: Request, begun: Begun, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    app.end(r, begun, d.answer)
     d.answer.pack(r.lines, mut d.packer)
     d.answer.write(r, d.today.text(), r.head.close, mut out)
 }
 
 /// Answers a request that's all there.
-priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, head: Head, lines: [u8], body: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock } {
-    let r = request_of(head, lines, body, d.patient)
+priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, r: Request, begun: Begun, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock } {
     d.answer.clear()
     app.answer(e, r, mut d.answer)
-    d.write(r, mut out)
+    // The thread that takes it over begins anew.
+    if d.answer.elsewhere { return }
+    d.write(app, r, begun, mut out)
 }
 
 /// Reads and answers one request, then gives what has arrived of the next, or nothing if the
@@ -277,31 +295,33 @@ priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, m
     lines.push_bytes(rx.view_range(0, head.size))
     let body = std.bytes.Bytes.new()
     out.clear()
+    let asked = request_of(app, head, lines.view_of(), [], true)
+    let begun = app.begin(e, asked)
     let page: Page = match app.door(head.method, lines.view_range(head.path.from, head.path.to)) { .Some(door) => door.page, .None => .Home }
     let documents = page == .DocumentsPut || page == .DocumentsUpdate
     let source = Source.new(move rx, head, app.options.payload, documents)
     try {
         if documents {
             d.answer.clear()
-            let r = request_of(head, lines.view_of(), [], true)
-            let entry = app.enter(e, r)
+            let entry = app.enter(e, asked)
             entry.answer(mut d.answer)
             if entry is .Page { call } { call.add_documents(e, mut source, fd, mut d.answer)? }
-            d.write(r, mut out)
+            d.write(app, asked, begun, mut out)
         } else {
             while source.read(fd, mut body)? {}
-            d.answer(app, e, head, lines.view_of(), body.view_of(), mut out)
+            d.answer(app, e, request_of(app, head, lines.view_of(), body.view_of(), true), begun, mut out)
         }
     } catch {
         x => {
             d.answer.clear()
             d.answer.refuse(x)
-            d.write(request_of(head, lines.view_of(), [], true), mut out)
+            d.write(app, asked, begun, mut out)
         }
     }
     let left = source.finish(fd)
     std.sys.Net.send(fd, out.view_of()) ?? return .None
     out.clear()
+    if d.answer.listener.take() is .Some(l) { if !app.send_logs(e, l, fd, head.http10) || head.http10 { return .None } }
     if head.close { .None } else { left }
 }
 
