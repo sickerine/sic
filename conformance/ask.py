@@ -38,6 +38,43 @@ class Client:
             time.sleep(0.01)
 
 
+def pages(c):
+    # Cross the depth boundary repeatedly. Every document has a vector, but
+    # only half have the word. Equal scores in either list are intentional.
+    path = "/indexes/pages"
+    c.write("POST", "/indexes", {"uid": "pages", "primaryKey": "id"})
+    c.write("PATCH", path + "/settings", {"searchableAttributes": ["text"],
+                                         "embedders": {"v": {"source": "userProvided", "dimensions": 2}}})
+    c.write("POST", path + "/documents", [
+        {"id": i, "text": "plant " * (1 + i % 7) if i % 2 else "tree", "_vectors": {"v": [1, i % 19]}}
+        for i in range(260)
+    ])
+    query = {"q": "plants", "limit": 260, "attributesToRetrieve": ["id"], "showRankingScore": True}
+    words = c.call("POST", path + "/ask", query)["hits"]
+    vector = {"vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 1}}
+    near = c.call("POST", path + "/search", dict(query, **vector))["hits"]
+    assert near == c.call("POST", path + "/ask", dict(query, **vector))["hits"]
+    vector["hybrid"]["semanticRatio"] = 0
+    assert words == c.call("POST", path + "/ask", dict(query, **vector))["hits"]
+    for ratio in [0.25, 0.5, 0.75]:
+        vector["hybrid"]["semanticRatio"] = ratio
+        full = c.call("POST", path + "/ask", dict(query, **vector))["hits"]
+        assert len(full) == 260
+        joined = []
+        for start in range(0, 260, 17):
+            joined.extend(c.call("POST", path + "/ask", dict(query, **vector, offset=start, limit=17))["hits"])
+        assert joined == full
+        scores = {}
+        for source, weight in [(words, 1 - ratio), (near, ratio)]:
+            for rank, hit in enumerate(source, 1):
+                scores.setdefault(hit["id"], []).append((rank, weight / (60 + rank)))
+        def score(doc):
+            parts = scores[doc]
+            return (sum if all(i <= 100 for i, _ in parts) else max)(s for _, s in parts)
+        assert [h["id"] for h in full] == sorted(scores, key=lambda d: (-score(d), d))
+        assert all(abs(h["_rankingScore"] - score(h["id"])) < 1e-7 for h in full)
+
+
 def check(binary, folder):
     path = "/indexes/books"
     engine = Engine(binary, folder)
@@ -93,8 +130,8 @@ def check(binary, folder):
         hybrid = {"q": "running", "vector": [1, 0], "hybrid": {"embedder": "sample", "semanticRatio": 0.7},
                   "limit": 3, "attributesToRetrieve": ["id"], "showRankingScore": True}
         mixed = c.call("POST", ask, hybrid)
-        assert [h["id"] for h in mixed["hits"]] == [1, 4, 2], mixed
-        assert mixed["semanticHitCount"] == 1, mixed
+        assert [h["id"] for h in mixed["hits"]] == [2, 3, 4], mixed
+        assert mixed["semanticHitCount"] == 3, mixed
         for ratio, first in [(0, 4), (1, 1)]:
             edge = dict(hybrid, hybrid=dict(hybrid["hybrid"], semanticRatio=ratio))
             assert c.call("POST", ask, edge)["hits"][0]["id"] == first
@@ -102,6 +139,7 @@ def check(binary, folder):
         assert second["hits"] == mixed["hits"][1:2], second
         assert [h["id"] for h in tenant.call("POST", ask, hybrid)["hits"]] == [3]
         c.call("POST", ask, dict(hybrid, vector=[1]), 400)
+        pages(c)
         c.write("POST", path + "/compact", {})
         c.call("POST", ask, {"q": "running"})
         c.write("POST", "/snapshots", {})
