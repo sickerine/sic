@@ -24,6 +24,8 @@ def value(r, kinds):
 
 def document(r, i, blank):
     d = {"id": i, "t": " ".join(r.choice(WORDS) for _ in range(r.randint(1, 6))), "c": r.choice("abcde")}
+    if r.random() < .3:
+        d["u"] = " ".join(r.choice(WORDS) for _ in range(r.randint(1, 3)))
     for name, kinds in (("few", 6), ("some", 300), ("many", 100000)):
         if r.random() > .05:
             d[name] = value(r, kinds)
@@ -83,12 +85,15 @@ def main():
         r = random.Random(seed * 1000 + n)
         most, own = r.choice([1000, 1000, 40, 100000]), r.choice([None, "few", "some", "many", "all"])
         rules = r.choice([RULES, RULES, ["n:desc"] + RULES, ["c:asc", "n:asc"], RULES[:2] + ["some:asc"] + RULES[2:], r.sample(RULES, 6)])
-        settings = {"rankingRules": rules, "filterableAttributes": ["few", "some", "many", "all", "c", "n"], "sortableAttributes": ["n", "c", "some", "_geo"], "searchableAttributes": ["t"],
+        settings = {"rankingRules": rules, "filterableAttributes": ["few", "some", "many", "all", "c", "n"], "sortableAttributes": ["n", "c", "some", "_geo"], "searchableAttributes": r.choice([["t"], ["t", "u"], ["u", "t"], ["*"]]),
                     "distinctAttribute": own, "pagination": {"maxTotalHits": most}, "faceting": {"maxValuesPerFacet": 5000}}
         blank, parts = r.choice([0, 1]), r.choice([1, 3, 6])
         batches = [[document(r, i, blank) for i in range(count * p // parts, count * (p + 1) // parts)] for p in range(parts)]
         batches.append([document(r, r.randrange(count), blank) for _ in range(300)])
         asked = [question(r, most, own) for _ in range(questions)]
+        for q in asked:
+            if "sort" not in rules:
+                q.pop("sort", None)
         said = []
         for binary in (ours, theirs):
             with tempfile.TemporaryDirectory() as dir:
