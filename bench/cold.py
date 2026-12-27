@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shows what a cold search reads: which parts of the files, and how often it has to wait for the disk.
 
-    cold.py SERVER STORE SET DATA [--index NAME] [--searches N] [--kinds A,B] [--out FILE]
+    cold.py SERVER STORE SET DATA [--index NAME] [--files N] [--searches N] [--kinds A,B] [--out FILE]
 
 SERVER is a sic binary, STORE a folder it wrote (its --db-path) that no other process uses, SET and DATA as for bench.py,
 whose questions it asks. All files leave the cache before each question. It goes through them twice:
@@ -14,7 +14,7 @@ whose questions it asks. All files leave the cache before each question. It goes
 Linux, as root, with perf, a C compiler and numpy. CGROUP names a control group to run under, as in engines/machine.py.
 The parts follow the format that index/segment.blood, lists.blood and dictionary.blood describe.
 """
-import argparse, bisect, collections, ctypes, glob, http.client, json, mmap, os, random, signal, statistics, struct, subprocess, sys, tempfile, time
+import argparse, bisect, collections, ctypes, glob, http.client, json, mmap, os, random, re, signal, statistics, struct, subprocess, sys, tempfile, time
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "engines"))
 import machine
@@ -223,11 +223,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("server"), p.add_argument("store"), p.add_argument("set", choices=SETS), p.add_argument("data")
     p.add_argument("--index", default="docs"), p.add_argument("--searches", type=int, default=25), p.add_argument("--out")
+    p.add_argument("--files", type=int, help="ask about the first of the files only, for a store that was made of those")
     p.add_argument("--kinds", default="empty,word,typing,words,misspelled,phrase,filter,sort,facets,common")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     program, store = os.path.abspath(a.server), Store(os.path.abspath(a.store))
-    files = sorted(glob.glob(os.path.join(a.data, SETS[a.set]["files"])))
+    files = sorted(glob.glob(os.path.join(a.data, SETS[a.set]["files"])), key=lambda f: int(re.sub(r"\D", "", os.path.basename(f)) or 0))[:a.files]
     asked = {k: v for k, v in questions(SETS[a.set], files, a.searches).items() if k in a.kinds.split(",")}
     segments = sum(f.endswith(".seg") for f in store.starts)
     print(f"{segments} segments, {sum(map(os.path.getsize, store.starts)) / 1e6:.1f} MB; medians of {a.searches} questions\n")
