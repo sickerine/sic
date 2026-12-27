@@ -53,6 +53,8 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
+- searches right after a change of settings that changes the words, when 100 words or more begin the same way: Meilisearch keeps the documents and positions it noted for that beginning. With no searchable field left it still counts 1,000 hits, and shows none. `--large` switches `prefixSearch` off and on again after such a change, which puts it right;
+- a `maxValuesPerFacet` of 0 with thousands of documents: Meilisearch then shows some values anyway;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
 - words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round;

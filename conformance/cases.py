@@ -325,7 +325,7 @@ class Maker:
         if name == "wordPosition":
             return self.parts({"enabled": self.chance(0.5)})
         if name == "faceting":
-            return self.parts({"maxValuesPerFacet": size(0, 6),
+            return self.parts({"maxValuesPerFacet": size(1 if self.large else 0, 6),
                                "sortFacetValuesBy": {self.pattern(): self.pick("alpha", "count") for _ in range(size(0, 3))}})
         if name == "pagination":
             return {"maxTotalHits": size(0, 30)}
@@ -734,6 +734,12 @@ class Maker:
             step = self.question()
             self.steps.append(self.spoil(step) if self.chance(0.08) else step)
 
+    def renew_prefixes(self):
+        """Meilisearch keeps what it knows of the beginnings of 100 words or more when settings change what words there are."""
+        if self.large and "/settings" in self.steps[-1]["path"] and self.current.get("prefixSearch") != "disabled":
+            path = "/indexes/a/settings/prefix-search"
+            self.steps += [{"method": "PUT", "path": path, "body": value} for value in ("disabled", "indexingTime")]
+
     def make(self):
         self.texts = []
         self.geo = self.chance(0.3)
@@ -773,6 +779,7 @@ class Maker:
         if self.chance(0.3):
             self.steps = [*adds, settings]
             settings["body"].get("typoTolerance", {}).pop("disableOnNumbers", None)
+            self.renew_prefixes()
         self.begun = True
         if self.chance(0.4):
             self.steps += [{"method": "PATCH", "path": "/indexes/b/settings", "body": self.settings("b")}]
@@ -785,6 +792,7 @@ class Maker:
         if not self.given:
             for _ in range(self.pick(0, 1, 2, 4)):
                 self.steps.append(self.change())
+                self.renew_prefixes()
                 self.questions(12)
         return self.steps
 
