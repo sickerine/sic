@@ -122,8 +122,17 @@ class Home(cases.Maker):
 
     def reform(self, step):
         """Sends documents in another form."""
-        kind, documents = self.random.random(), step.get("body")
-        if not isinstance(documents, list) or not documents or not all(isinstance(one, dict) for one in documents) or kind < 0.55:
+        documents = step.get("body")
+        if not isinstance(documents, list) or not documents or not all(isinstance(one, dict) for one in documents):
+            return step
+        if self.chance(0.12):
+            # A document twice, the same or another version.
+            step = {**step, "body": list(documents)}
+            documents, one = step["body"], self.random.choice(documents)
+            again = self.document(one["id"]) if "id" in one and self.chance(0.6) else one
+            documents.insert(self.random.randint(0, len(documents)), again)
+        kind = self.random.random()
+        if kind < 0.55:
             return step
         rest = {name: value for name, value in step.items() if name != "body"}
         if kind < 0.65:
@@ -261,9 +270,6 @@ class Life:
         uid = self.random.choice(list(self.homes) or ["a"])
         home = self.homes.get(uid) or self.home(uid)
         step = called(home.change(), uid)
-        if self.held and isinstance(step.get("query"), dict):
-            # Whether a document is there already depends on how Meilisearch puts tasks together.
-            step["query"].pop("skipCreation", None)
         if step["path"].endswith("/documents") and isinstance(step.get("query", {}), dict) and self.chance(0.05):
             step["query"] = {**step.get("query", {}), "customMetadata": self.pick("a note", "é", "")}
         if ("body" in step or "text" in step) and self.chance(0.05):
