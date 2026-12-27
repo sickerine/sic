@@ -1,0 +1,100 @@
+"""Compares what two servers mark, crop and place in the hits of the same searches, with typos and
+beginnings of words, where it depends on the words that a search takes for matches.
+
+usage: searches.py MEILISEARCH SIC FOLDER [--seed N] [--documents N] [--words N] [--queries N] [--show N]
+
+Both are started on free ports with their databases in FOLDER, which has to be new or empty. Only
+hits that both found are compared.
+"""
+
+import argparse, collections, json, random, sys
+
+from compare import Server, differences
+
+LETTERS = "aabcdeeilmnoorrsttu"
+OTHERS = ["こ", "の", "度", "クーポン", "で", "無料", "スパゲッティー", "カンー", "ガラス", "頂きました", "化妆", "包", "中国", "人民", "한국어", "의", "형태", "ภาษา", "ไทย", "jump。", "Ærø", "straße", "ﬁt"]
+BETWEEN = [" "] * 14 + [", ", ". ", "-", "'", "。", "\n"]
+
+
+def change(r, w):
+    """A word with a typo or two, or cut off."""
+    for _ in range(r.choice([0, 0, 1, 1, 2])):
+        i = r.randrange(len(w))
+        w = r.choice([w[:i] + w[i + 1:], w[:i] + r.choice(LETTERS) + w[i:], w[:i] + r.choice(LETTERS) + w[i + 1:], w[:i] + w[i:i + 2][::-1] + w[i + 2:]]) or w
+    return w[:r.randint(1, len(w))] if r.random() < 0.3 else w
+
+
+def main():
+    a = argparse.ArgumentParser()
+    for x in ("meilisearch", "sic", "folder"):
+        a.add_argument(x)
+    a.add_argument("--seed", type=int, default=1)
+    a.add_argument("--documents", type=int, default=200)
+    a.add_argument("--words", type=int, default=40, help="how many different words; from about 1500 on many beginnings are common")
+    a.add_argument("--queries", type=int, default=2000)
+    a.add_argument("--show", type=int, default=3)
+    a = a.parse_args()
+    r = random.Random(a.seed)
+    words = ["".join(r.choice(LETTERS) for _ in range(r.randint(2, 10))) for _ in range(a.words)]
+    # Words that are close to one another.
+    words += [change(r, w) for w in words for _ in range(3)]
+    words += [r.choice(words) + r.choice(words) for _ in range(20)] + OTHERS * r.choice([1, 1, 8])
+
+    def text():
+        return "".join(r.choice(words) + r.choice(BETWEEN) for _ in range(r.choice([2, 6, 20])))
+
+    documents = [{"id": i, "n": r.randrange(6), "t": text(), "u": [text() for _ in range(r.randint(0, 2))]} for i in range(a.documents)]
+    settings = {"synonyms": {w: [" ".join(r.sample(words, r.randint(1, 2)))] for w in r.sample(words, 5)}, "stopWords": r.sample(words, 2),
+                "filterableAttributes": ["n"], "sortableAttributes": ["n"], "searchableAttributes": ["t", "u"],
+                "rankingRules": r.sample(["words", "sort", "typo", "proximity"], 4) + ["attribute", "exactness"],
+                "typoTolerance": {"minWordSizeForTypos": r.choice([{"oneTypo": 5, "twoTypos": 9}, {"oneTypo": 3, "twoTypos": 5}])}}
+    servers = []
+    try:
+        for i, program in enumerate((a.meilisearch, a.sic)):
+            s = Server(program, f"{a.folder}/{i}")
+            servers.append(s)
+            s.do("POST", "/indexes", {"uid": "a", "primaryKey": "id"})
+            s.do("PATCH", "/indexes/a/settings", settings)
+            s.do("POST", "/indexes/a/documents", documents)
+        asked = right = 0
+        for _ in range(a.queries):
+            q = " ".join(change(r, r.choice(words)) for _ in range(r.randint(1, 4)))
+            if r.random() < 0.1:
+                q = f'"{q}"'
+            if r.random() < 0.2:
+                q += " "
+            wish = {"q": q, "limit": 50, "showMatchesPosition": True, "attributesToHighlight": ["*"],
+                    "matchingStrategy": r.choice(["last", "all", "frequency"])}
+            if r.random() < 0.3:
+                wish |= {"attributesToCrop": ["t"], "cropLength": r.choice([1, 3, 10])}
+            if r.random() < 0.3:
+                wish["filter"] = f"n = {r.randrange(6)}"
+            if r.random() < 0.3:
+                wish["sort"] = [r.choice(["n:asc", "n:desc"])]
+            if r.random() < 0.3:
+                wish |= {"offset": r.choice([1, 3, 20]), "limit": r.choice([1, 5, 50])}
+            if r.random() < 0.3:
+                wish["showRankingScore"] = True
+            theirs, ours = ({h["id"]: h for h in s.ask("POST", "/indexes/a/search", wish)["hits"]} for s in servers)
+            wrong = False
+            for k in theirs.keys() & ours.keys():
+                asked += 1
+                x, y = ({n: h[k].get(n) for n in ("_formatted", "_matchesPosition")} for h in (theirs, ours))
+                right += x == y
+                if x != y and not wrong:
+                    wrong = True
+                    a.show -= 1
+                    if a.show >= 0:
+                        print("query", json.dumps(wish, ensure_ascii=False), settings["typoTolerance"], "document", k)
+                        for name, p, o in list(differences(x, y))[:3]:
+                            print(f"  {name}\n    theirs {str(p)[:600]!r}\n    ours   {str(o)[:600]!r}")
+        print(f"{right} of {asked} hits are the same")
+        return asked != right
+    finally:
+        for s in servers:
+            s.process.terminate()
+            s.process.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,13 +11,124 @@ pub struct MatchingTerm {
     pub typed: u64 = 0
 }
 
+/// How many words of the query even the best document lacks that a search ranked by words, for `terms`. `.None` if it
+/// ranked none. `answer` is what `search` gave for the same query.
+pub fn lacking<S: ?Discard + Source>(s: S, settings: Settings, q: Query, answer: Answer) -> Option<u64> {
+    if q.strategy != "last" { return .Some(0) }
+    let least = answer.lacking()
+    let page = Page.new(q, settings.maximum)
+    if page.offset == 0 || least is .None || least == .Some(0) { return least }
+    // Better ones may be before the page, but what sorts before words leaves groups, and only the last one is ranked.
+    let sorts: Vec<str> = []
+    for rule in rules(settings, q, false) { if rule == "words" { break }; sorts.push(rule.clone()) }
+    let first = q.clone()
+    first.offset = 0
+    first.limit = page.offset
+    first.page = .None
+    first.per_page = .None
+    let before = search(s, settings, first)
+    let last = before.hits[before.hits.len() - 1].doc
+    before.hits.retain { h => sorts.all({ rule => same_sort(s, rule, h.doc, last, 1) }) }
+    if before.lacking() is .Some(n) { least = .Some(std.num.min(least ?? n, n)) }
+    least
+}
+
+/// How many words of the query even the best of these hits lacks.
+pub fn Answer.lacking(answer: Answer) -> Option<u64> {
+    let least: Option<u64> = .None
+    for h in answer.hits {
+        for d in h.details { if d.rule == "words" { least = .Some(std.num.min(least ?? d.maximum, d.maximum - d.rank)) } }
+    }
+    least
+}
+
+// Words in the order in which Meilisearch comes across them. It decides which word of a term a beginning belongs to.
+struct Met { places: Map<str, u64> = Map.new<str, u64>() }
+
+fn Met.add(mut met: Met, word: str) {
+    if !met.places.contains(word) { met.places.insert(word.clone(), met.places.len()) }
+}
+
+fn Met.add_forms(mut met: Met, p: Plan, forms: [Form]) {
+    for f in forms { for id in f.words { if id != GAP { met.add(p.words[id]) } } }
+}
+
+// The words with typos, then all ways to cut the word in two.
+fn Met.add_typos(mut met: Met, p: Plan, t: Term) {
+    let words: Vec<str> = [p.words[f.words[0]].clone() for f in t.forms if f.edits > 0 && !f.phrase]
+    words.sort()
+    for w in words { met.add(w) }
+    let whole = std.text.join(t.parts, "")
+    for i in 1..whole.len() {
+        if !whole.is_char_boundary(i) { continue }
+        met.add(whole[0..i].clone())
+        met.add(whole[i..whole.len()].clone())
+    }
+}
+
 /// Return the original terms followed by adjacent two- and three-word joins.
-/// Matching strategies drop terms only during ranking, not while highlighting.
-pub fn terms<S: ?Discard + Source>(s: S, settings: Settings, q: Query) -> Vec<MatchingTerm> {
-    let p = prepare(s, settings, q, Plan {})
+///
+/// Matching strategies drop terms only during ranking, not while highlighting. But a term's typos only count
+/// if the search got to it: with the strategy `last` it stops at the first word that no document has together with all
+/// words before it. `lacking` tells how far that was and comes from the function of that name.
+pub fn terms<S: ?Discard + Source>(s: S, settings: Settings, q: Query, lacking: Option<u64>) -> Vec<MatchingTerm> {
+    let p = skeleton(parse(Source.splitter(s), q, settings), false)
+    let counts = Counts {}
+    let met = Met {}
+    let single: Vec<u64> = []
+    let joined: Vec<u64> = []
+    for i in 0..p.terms.len() { if p.terms[i].size == 1 { single.push(i) } else { joined.push(i) } }
+    joined.sort_by { a, b =>
+        let x: Term = p.terms[a]
+        let y: Term = p.terms[b]
+        if x.end == y.end { x.size.cmp(y.size) } else { x.end.cmp(y.end) }
+    }
+    let all: Vec<u64> = single.clone()
+    all.append_copy(joined)
+    let common: Vec<bool> = [false for t in p.terms]
+    for i in all {
+        let t = p.terms[i].clone()
+        if !t.quoted {
+            let parts = t.parts.clone()
+            // Meilisearch keeps no list of the words with a common beginning, so it doesn't mark them.
+            common[i] = t.prefix && Source.frequent_prefix(s, std.text.join(parts, ""))
+            let prefix = t.prefix && !common[i]
+            spell(s, settings, mut p, mut t, parts, prefix, mut counts)
+        }
+        met.add_forms(p, t.forms)
+        p.terms[i] = t
+    }
+    // Where each word is among those that can be dropped.
+    let places: Vec<u64> = []
+    let free: u64 = 0
+    for i in single {
+        places.push(free)
+        if !p.terms[i].quoted { free += 1 }
+    }
+    // Which words have something that matches all before them.
+    let open: Vec<bool> = [false for i in 0..p.count + 1]
+    open[0] = true
+    let searched: Vec<u64> = []
+    for i in 0..p.terms.len() {
+        let t = p.terms[i].clone()
+        if !t.quoted {
+            // Quoted words have to be in all documents, and without any the first word or a join that starts with it.
+            let must = q.strategy != "last" || t.first == 0 && free == places.len()
+            let may = if lacking is .Some(n) { open[t.first] && places[t.first] + n <= free } else { false }
+            if !must && !may { continue }
+            let parts = t.parts.clone()
+            let prefix = t.prefix
+            expand(s, settings, mut p, mut t, parts, prefix, mut counts)
+            searched.push(i)
+        }
+        if open[t.first] && (common[i] || !t.forms.is_empty()) { open[t.first + t.size] = true }
+        p.terms[i] = t
+    }
+    searched.sort_by { a, b => p.sooner(q, a, b) }
+    for i in searched { met.add_typos(p, p.terms[i]) }
     let result: Vec<MatchingTerm> = []
-    let joins: Vec<MatchingTerm> = []
-    for t in p.terms {
+    for i in all {
+        let t: Term = p.terms[i]
         let found = MatchingTerm { first: t.start, last: t.end - 1, prefix: t.prefix }
         let spelled = std.text.join(t.parts, "")
         for c in spelled.chars() { found.typed += 1 }
@@ -37,9 +148,20 @@ pub fn terms<S: ?Discard + Source>(s: S, settings: Settings, q: Query) -> Vec<Ma
             }
             if !found.phrases.contains(phrase) { found.phrases.push(phrase) }
         }
-        if t.size == 1 { result.push(found) } else { joins.push(found) }
+        found.words.sort_by { a, b => (met.places.lookup(a) ?? 0).cmp(met.places.lookup(b) ?? 0) }
+        result.push(found)
     }
-    joins.sort_by { a, b => if a.last == b.last { b.first.cmp(a.first) } else { a.last.cmp(b.last) } }
-    for t in joins { result.push(t.clone()) }
     result
+}
+
+// In what order Meilisearch looks for the typos of two terms.
+fn Plan.sooner(p: Plan, q: Query, a: u64, b: u64) -> Ordering {
+    let x: Term = p.terms[a]
+    let y: Term = p.terms[b]
+    if q.strategy == "all" { return a.cmp(b) }
+    if q.strategy == "frequency" { return if x.end == y.end { x.size.cmp(y.size) } else { x.end.cmp(y.end) } }
+    // First what has to match, then the words from the first on, and then what other ways there are from the last.
+    let i: u64 = if x.first == 0 { 0 } else if x.size == 1 { 1 } else { 2 }
+    let j: u64 = if y.first == 0 { 0 } else if y.size == 1 { 1 } else { 2 }
+    if i != j { i.cmp(j) } else if x.first == y.first { x.size.cmp(y.size) } else if i == 1 { x.first.cmp(y.first) } else { y.first.cmp(x.first) }
 }
