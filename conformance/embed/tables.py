@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Writes embed/tables.blood: what BERT's own normalizer and splitter do with every character.
+"""Writes embed/tables.blood: what the normalizers and splitters of the original do with every character.
 
     tables.py > embed/tables.blood
 
 Needs the `tokenizers` package (measured with 0.23), which is what models are published for.
 """
 import textwrap
+import unicodedata
 
-from tokenizers.normalizers import BertNormalizer
-from tokenizers.pre_tokenizers import BertPreTokenizer
+from tokenizers.normalizers import NFC, BertNormalizer
+from tokenizers.pre_tokenizers import BertPreTokenizer, ByteLevel
 
 normalizer = BertNormalizer(clean_text=True, handle_chinese_chars=True, strip_accents=None, lowercase=True)
 splitter = BertPreTokenizer()
@@ -28,7 +29,7 @@ def place(b):
     return i
 
 
-def value(c):
+def value(c, normalizer=normalizer):
     if 0xAC00 <= c < 0xD7A4:
         return HANGUL
     if 0xD800 <= c < 0xE000:
@@ -69,3 +70,85 @@ show(
     "CHARS", "u32", [v for row in blocks for v in row],
 )
 show("The replacements.", "REPLACED", "u8", texts)
+
+
+def runs(kind):
+    """The starts of runs of characters of one kind, with the kind in the lowest three bits."""
+    out, before = [], None
+    for c in range(0x110000):
+        k = before if 0xD800 <= c < 0xE000 else kind(c)
+        if k != before:
+            out.append(c << 3 | k)
+        before = k
+    return out
+
+
+keeping = BertNormalizer(clean_text=True, handle_chinese_chars=True, strip_accents=None, lowercase=False)
+
+
+def kept(c):
+    v = SAME if 0xAC00 <= c < 0xD7A4 else value(c, keeping)
+    assert v < 8, "a character is replaced"
+    return v
+
+
+show("Runs of characters by what becomes of them if capitals and accents stay: the first character of each, times 8, plus the kind.",
+     "KEPT", "u32", runs(kept))
+
+byte_level = ByteLevel(add_prefix_space=False, use_regex=True)
+REST, LETTER, NUMBER, WHITE = range(4)
+
+
+def sort(c):
+    parts = lambda s: len(byte_level.pre_tokenize_str(s))
+    x = chr(c)
+    if parts("a" + x + "a") == 1:
+        return LETTER
+    if parts("1" + x + "1") == 1:
+        return NUMBER
+    return REST if parts("!" + x + "!") == 1 else WHITE
+
+
+show("Runs of letters (1), numbers (2), white space (3) and the rest (0), in the same way.", "SORTS", "u32", runs(sort))
+
+nfc = NFC().normalize_str
+simple, pairs = {}, {}
+for c in range(0x110000):
+    if 0xD800 <= c < 0xE000 or 0xAC00 <= c < 0xD7A4:
+        continue
+    d = unicodedata.decomposition(chr(c))
+    if not d or d[0] == "<":
+        continue
+    d = [int(x, 16) for x in d.split()]
+    # What the original's version of Unicode doesn't know yet stays as it is.
+    whole = nfc(chr(c))
+    if len(d) == 1:
+        if whole != chr(c):
+            simple[c] = (d[0], 0)
+        continue
+    if nfc(chr(d[0]) + chr(d[1])) == chr(c):
+        simple[c], pairs[tuple(d)] = tuple(d), c
+    elif whole != chr(c):
+        simple[c] = tuple(d)
+mark = lambda c: unicodedata.combining(chr(c))
+# Two marks after a letter change places if the first one's class is higher and the original knows both.
+known = lambda c: mark(c) and (nfc("a" + chr(c) + "\u0334") != "a" + chr(c) + "\u0334" or mark(c) == 1 or nfc("a\u0345" + chr(c)) != "a\u0345" + chr(c))
+ranks, before = [0], 0
+for c in range(0x110000):
+    k = 0 if 0xD800 <= c < 0xE000 or not known(c) else mark(c)
+    if k != before:
+        ranks.append(c << 8 | k)
+    before = k
+seconds = {b for _, b in pairs}
+
+
+def loose(c):
+    return int(0x1160 < c <= 0x11C2 and (c < 0x1176 or c > 0x11A7) or c in seconds or bool(known(c)) or nfc(chr(c)) != chr(c))
+
+
+show("Runs of marks by the order they go in after a letter, as the first character times 256 plus that.", "RANKS", "u32", ranks)
+show("Runs of characters that may change when a text is composed (1) and that never do (0), as in `KEPT`.", "LOOSE", "u32", runs(loose))
+show("What a character is composed of, one or two others, in order: three numbers each, 0 for no second.", "PARTS", "u32",
+     [x for c in sorted(simple) for x in (c, *simple[c])])
+show("Which two characters become one, in order: three numbers each.", "PAIRS", "u32",
+     [x for (a, b) in sorted(pairs) for x in (a, b, pairs[a, b])])
