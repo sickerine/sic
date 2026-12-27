@@ -109,8 +109,8 @@ The previous word can select a short alphabet for the next one (`pairs.blood`).
 On a miss, the writer can refer back to one of the last
 64 less common dictionary words in the record (`known.blood`).
 
-A word that no alphabet has is spelled out. Each letter's odds depend on the
-two before it (`letters.blood`). In older models they depend on the letter
+A word that no alphabet has is spelled out. Each letter's odds depend on up to
+three before it (`letters.blood`). In older models they depend on the letter
 before, and the word's length comes first (`older.blood`).
 
 The length table uses one eight-byte directory entry per 32 rows when the
