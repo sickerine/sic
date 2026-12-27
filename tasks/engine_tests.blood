@@ -556,27 +556,58 @@ test "a batch of an index is listed whatever task has its uid" {
     }
 }
 
-test "an embedder can change its length while documents have vectors of their own" (seed: u64) {
+test "vectors that documents brought outlive other lengths of their embedder, dumps too" (seed: u64) {
     let rng = std.rand.seeded(seed)
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
-        let e = Engine.open(Options { dir: "/data" })?
-        defer Engine.close(move e)
-        let lengths: Vec<u64> = [1 + rng.below(4), 5 + rng.below(4)]
-        if rng.below(2) == 0 { lengths.reverse() }
-        for turn in 0..2 {
-            let _ = e.enqueue(.Configure { index: "books", settings: parsed("{\"embedders\":{\"own\":{\"source\":\"userProvided\",\"dimensions\":${lengths[turn]}}}}"), new_index: true, reset: false }, .None)?
-            while e.step()? { }
-            assert contents(e, "books")?.all({ d => !d.1.contains("0.5") })
-            let docs: Vec<std.json.Value> = []
-            for i in 0..1 + rng.below(20) {
-                let row: str = "[${std.text.join(["0.5" for _ in 0..lengths[turn]], ",")}]"
-                let sent: str = match rng.below(4) { 0 => row, 1 => "[$row,$row]", 2 => "null", _ => "{\"regenerate\":false,\"embeddings\":$row}" }
-                docs.push(parsed("{\"id\":${turn * 10 + i},\"_vectors\":{\"own\":$sent}}"))
+        // The length and the vectors that each document came with last.
+        let want: Vec<(u64, Vec<str>)> = [(0, []) for _ in 0..12]
+        let there: Vec<bool> = Vec.filled<bool>(want.len(), false)
+        let lengths: [u64; 2] = [1 + rng.below(3), 4 + rng.below(3)]
+        let length: u64 = lengths[0]
+        let from: Option<str> = .None
+        for start in 0..3 {
+            let e = Engine.open(Options { dir: "/data$start", dumps: "/dumps$start", dump: from.clone() })?
+            defer Engine.close(move e)
+            for turn in 0..2 + rng.below(5) {
+                if (start == 0 && turn == 0) || rng.below(2) == 0 {
+                    length = lengths[rng.below(2)]
+                    let _ = e.enqueue(.Configure { index: "books", settings: parsed("{\"embedders\":{\"own\":{\"source\":\"userProvided\",\"dimensions\":$length}}}"), new_index: true, reset: false }, .None)?
+                } else {
+                    let partial: bool = rng.below(2) == 0
+                    let docs: Vec<std.json.Value> = []
+                    for id in 0..want.len() {
+                        if rng.below(3) > 0 { continue }
+                        if partial && there[id] {
+                            docs.push(parsed("{\"id\":$id,\"turn\":$turn}"))
+                            continue
+                        }
+                        let rows: Vec<str> = ["[${std.text.join(["${rng.below(9)}.5" for _ in 0..length], ",")}]" for _ in 0..rng.below(3)]
+                        docs.push(parsed("{\"id\":$id,\"_vectors\":{\"own\":[${std.text.join(rows, ",")}]}}"))
+                        want[id] = (length, move rows)
+                        there[id] = true
+                    }
+                    let _ = e.enqueue(.Add { index: "books", file: write_lines(e, docs)?, count: docs.len(), primary: .Some("id"), partial, create: true, new_index: true }, .None)?
+                }
+                while e.step()? { }
+                let r = e.read("books")?
+                defer Reader.close(move r)
+                let (vectors, documents): (u64, u64) = (0, 0)
+                for id in 0..want.len() { if there[id] && want[id].0 == length {
+                    vectors += want[id].1.len()
+                    if want[id].1.len() > 0 { documents += 1 }
+                } }
+                assert count_vectors(r.snapshot) == (vectors, documents)
+                for (_, json) in contents(e, "books")? {
+                    let id: u64 = number_of(parsed(json), "id") ?? 0
+                    let seen = value_of(value_of(parsed(portable(json, embedders_of(r.snapshot.settings().to_owned()))), "_vectors") ?? .Null, "own") ?? .Null
+                    assert seen == parsed("{\"embeddings\":[${std.text.join(want[id].1, ",")}],\"regenerate\":false}")
+                }
             }
-            let _ = e.enqueue(.Add { index: "books", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+            let _ = e.enqueue(.Dump, .None)?
             while e.step()? { }
+            Shared.with_mutex(e.ledger.queue) { mut q => for r in q.rows { assert r.status == Status.Succeeded } }
+            from = .Some("/dumps$start/${std.sys.Fs.list("/dumps$start")?[0].name}")
         }
-        Shared.with_mutex(e.ledger.queue) { mut q => for r in q.rows { assert r.status == Status.Succeeded } }
     }
 }
 
@@ -614,6 +645,40 @@ test "the network is the same after a restart, a new log, and a dump" (seed: u64
         let e = Engine.open(Options { dir: "/other", dump: .Some("/dumps/${dumps[0].name}") })?
         defer Engine.close(move e)
         assert e.network() == want
+    }
+}
+
+test "a key ends when it was told to, also after a restart and a dump, and shows it as it was told" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let all: [(str, bool)] = [("4001-01-01T00:00:00Z", true), ("3000-01-01T00:00:00+02:00", true), ("0001-01-01T00:00:00Z", false)]
+        let uids: Vec<str> = []
+        let options = Options { dir: "/data", dumps: "/dumps", master_key: .Some("master") }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            for (end, _) in all { uids.push(member_text(std.json.Value.parse(e.add_key(NewKey { expires: .Some(end.clone()), actions: ["search"], indexes: ["*"] })?)?, "uid")) }
+            let _ = e.enqueue(.Dump, .None)?
+            while e.step()? { }
+            keys_end(e, uids, all)?
+        }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            keys_end(e, uids, all)?
+        }
+        let dumps = std.sys.Fs.list("/dumps")?
+        let e = Engine.open(Options { dir: "/other", dump: .Some("/dumps/${dumps[0].name}"), master_key: .Some("master") })?
+        defer Engine.close(move e)
+        keys_end(e, uids, all)?
+    }
+}
+
+priv fn keys_end(e: Engine, uids: [str], all: [(str, bool)]) needs { std.sys.Clock } fails { Error, std.json.Bad } {
+    for i in 0..all.len() {
+        let k = std.json.Value.parse(e.key(uids[i])?)?
+        assert member_text(k, "expiresAt") == all[i].0
+        let good = match try e.authorize(.Some(member_text(k, "key")), "search", .Some("a")) { .Ok(_) => true, .Err(_) => false }
+        assert good == all[i].1
     }
 }
 
