@@ -1,6 +1,6 @@
 namespace sic.embedders
 
-/// A REST, OpenAI or Ollama endpoint. The caller supplies the HTTP policy and clock.
+/// A REST, OpenAI or Ollama endpoint, or a model that runs here. The caller supplies the HTTP policy and clock.
 pub struct Endpoint {
     /// The kind of embedder, as the settings name it.
     priv source: str
@@ -10,6 +10,7 @@ pub struct Endpoint {
     priv ceiling: u64
     priv headers: std.json.Value
     priv template: Template
+    priv local: Option<Local> = .None
     pub dimensions: u64
 }
 
@@ -25,8 +26,8 @@ fn rest_template(config: std.json.Value) -> Template fails { sic.vector.Error } 
         fragment_names(config, "indexingFragments").len() + fragment_names(config, "searchFragments").len() > 0)?
 }
 
-/// Builds the transport from validated settings. Local and user-provided sources never issue requests.
-pub fn Endpoint.new(config: std.json.Value, search: bool) -> Endpoint needs { std.sys.Env } fails { sic.vector.Error } {
+/// Builds the transport from validated settings. `models` is the folder for the models that run here.
+pub fn Endpoint.new(config: std.json.Value, search: bool, models: str) -> Endpoint needs { std.sys.Env } fails { sic.vector.Error } {
     let c = for_use(config, search)
     let timeout = seconds("MEILI_EXPERIMENTAL_REST_EMBEDDER_TIMEOUT_SECONDS", 30)
     let ceiling = seconds("MEILI_EXPERIMENTAL_REST_EMBEDDER_MAX_RETRY_DURATION_SECONDS", 60)
@@ -36,6 +37,10 @@ pub fn Endpoint.new(config: std.json.Value, search: bool) -> Endpoint needs { st
     let dimensions = number(c, "dimensions")
     let headers = value(c, "headers")
     if source == "rest" { return Endpoint { source, url, key, headers, timeout, ceiling, dimensions, template: rest_template(c)? } }
+    if source == "huggingFace" {
+        return Endpoint { source, url, key, headers, timeout, ceiling, dimensions, local: .Some(Local.new(c, models))
+            template: Template.new(string("{{text}}"), string("{{embedding}}"), false)? }
+    }
     let model = text(c, "model")
     let request = std.json.object()
     request.push("model", string(model))
@@ -199,7 +204,7 @@ priv fn Endpoint.batch(e: Endpoint, tally: Shared<Mutex<Tally>>, inputs: [std.js
 
 /// Returns batches in input order, retrying transient failures up to a monotonic deadline in ns.
 pub fn Endpoint.embed(e: Endpoint, inputs: [std.json.Value], deadline: Option<u64>) -> Vec<Vec<f32>>
-    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
+    needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
     let tally = Shared.new_mutex(Tally {})
     defer Shared.release_mutex_with(move tally) { move _ => () }
     e.embed_with(inputs, deadline, tally)?
@@ -207,7 +212,8 @@ pub fn Endpoint.embed(e: Endpoint, inputs: [std.json.Value], deadline: Option<u6
 
 /// Does the same and counts the requests together with others.
 pub fn Endpoint.embed_with(e: Endpoint, inputs: [std.json.Value], deadline: Option<u64>, tally: Shared<Mutex<Tally>>) -> Vec<Vec<f32>>
-    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
+    needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
+    if e.local is .Some(l) { return l.embed(inputs)? }
     let width: u64 = if e.template.multiple { 10 } else { 1 }
     if inputs.is_empty() { return [] }
     if inputs.len() <= width { return e.batch(tally, inputs, deadline)? }
@@ -231,8 +237,12 @@ pub fn Endpoint.embed_with(e: Endpoint, inputs: [std.json.Value], deadline: Opti
 }
 
 /// Probes an endpoint only when settings do not already supply a dimension.
-pub fn Endpoint.discover(mut e: Endpoint) needs { http.Client, std.sys.Clock } fails { sic.vector.Error } {
+pub fn Endpoint.discover(mut e: Endpoint) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { sic.vector.Error } {
     if e.dimensions != 0 { return }
+    if e.local is .Some(l) {
+        e.dimensions = l.dimensions()?
+        return
+    }
     if e.template.fragments() {
         fail embedding_error("user error: cannot infer `dimensions` for an embedder using `indexingFragments`.\n  - Note: Specify `dimensions` explicitly or don't use `indexingFragments`.")
     }
@@ -248,11 +258,11 @@ pub fn Endpoint.discover(mut e: Endpoint) needs { http.Client, std.sys.Clock } f
     }
 }
 
-/// Checks both remote children on the same texts before publishing composite settings.
-pub fn check_composite(config: std.json.Value) -> u64
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.vector.Error } {
-    let search = Endpoint.new(config, true)?
-    let index = Endpoint.new(config, false)?
+/// Checks both children on the same texts before publishing composite settings.
+pub fn check_composite(config: std.json.Value, models: str) -> u64
+    needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.vector.Error } {
+    let search = Endpoint.new(config, true, models)?
+    let index = Endpoint.new(config, false, models)?
     search.discover()?
     index.discover()?
     if search.dimensions != index.dimensions {
@@ -262,20 +272,34 @@ pub fn check_composite(config: std.json.Value) -> u64
     let inputs = [string("test"), string("a brave dog"), string("This is a sample text. It is meant to compare similarity.")]
     let a = search.embed(inputs, .None)?
     let b = index.embed(inputs, .None)?
-    let f = sic.vector.Format { dimensions: index.dimensions.to_u32() }
-    let bytes = std.bytes.Bytes.new()
-    f.begin(mut bytes)?
-    for i in 0..b.len() { f.append(sic.vector.Entry { doc: i.to_u32() }, b[i], mut bytes)? }
-    let p = sic.vector.Part.open(bytes)?
     for i in 0..a.len() {
-        let check = sic.vector.Search.new(a[i], 1)
-        check.list(p, [i.to_u32()])?
-        let scores = check.results(.None)
-        if scores.is_empty() || scores[0].score < 0.99 {
-            fail embedding_error("user error: the embeddings produced at search time and indexing time are not similar enough.\n  - Meilisearch requires a maximum distance of 0.01.")
+        let d: f32 = distance(a[i], b[i])
+        if d > 0.01f32 {
+            let hundredths: u64 = (d * 100.0f32).round().to_u64()
+            fail embedding_error("user error: error while generating test embeddings.\n  - the embeddings produced at search time and indexing time are not similar enough.\n  - angular distance ${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}\n  - Meilisearch requires a maximum distance of 0.01.\n  - Note: check that both embedders produce similar embeddings.${advice(search, index)}")
         }
     }
     index.dimensions
+}
+
+/// How far apart two directions are: 0 if they're the same, 1 if they're opposite.
+priv fn distance(a: [f32], b: [f32]) -> f32 {
+    let (ab, aa, bb): (f32, f32, f32) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..a.len() {
+        ab += a[i] * b[i]
+        aa += a[i] * a[i]
+        bb += b[i] * b[i]
+    }
+    let lengths: f32 = (aa * bb).sqrt()
+    if lengths > 0.0f32 { (1.0f32 - (ab / lengths).clamp(-1.0f32, 1.0f32)) / 2.0f32 } else { 0.0f32 }
+}
+
+/// What to try if a model that runs here doesn't agree with the other one.
+priv fn advice(search: Endpoint, index: Endpoint) -> str {
+    if search.local.is_some() && index.local.is_some() { return "\n  - Make sure the `model`, `revision` and `pooling` of both embedders match." }
+    if search.local.is_some() { return "\n  - Consider trying a different `pooling` method for the search embedder." }
+    if index.local.is_some() { return "\n  - Consider trying a different `pooling` method for the indexing embedder." }
+    ""
 }
 
 test "a refused embedding address retries before reporting the failed probe" {
@@ -284,7 +308,7 @@ test "a refused embedding address retries before reporting the failed probe" {
     let t = Template.new(string("{{text}}"), string("{{embedding}}"), false)?
     let e = Endpoint { source: "rest", url: "http://localhost:9/x", key: "", timeout: 1000, ceiling: 0,
         headers: .Null, template: t, dimensions: 0 }
-    provide { std.sys.Clock.Live, http.Client.Stub(move cfg) } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(move cfg) } {
         let .Err(error) = try e.discover() else { assert false; return }
         assert http.ClientStubCtrl.request_count() == 11
         assert error.code == "vector_embedding_error"
