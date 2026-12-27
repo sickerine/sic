@@ -46,8 +46,9 @@ opening a model finds the fastest with a small trial:
 | AVX-512 with VNNI | 64 | `BLOOD_CPU=native` or the processor's name when building |
 | AVX2 | 16, in twice the steps | nothing: the default on x86-64 |
 
-A program built by Blood uses the instructions it was built for and can't look for others when it starts.
-So on x86-64 there have to be two builds to serve every processor well.
+A program can ask whether a processor has AVX-512, but Blood builds all of its functions for the same
+processor. So a release needs two builds for x86-64: the default one, and one with
+`BLOOD_CPU=icelake-server`, which only starts on processors with AVX-512 and VNNI.
 
 [quality.md](quality.md) compares models and sizes of vectors on scientific papers.
 
