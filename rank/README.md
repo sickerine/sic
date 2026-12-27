@@ -29,6 +29,11 @@ only “sunflower” in its title. The joined spelling now wins for that documen
 it for attributeRank. The first document now scores 289/324. This happens in Meilisearch 1.60.1
 even though its dictionary and the first document have not changed.
 
+When a prefix of up to four bytes has at least 100 spellings, its
+index entry uses the literal word as its key. Even after exactWords
+keeps only that word, later rules can still use positions and fields
+from the prefix entry. Less frequent prefixes lose their extensions.
+
 There is also a bucket effect for a phrase followed by a frequent prefix.
 Meilisearch checks whether the phrase occurs in the bucket before looking
 up its last word next to the prefix. The lookup covers the whole bucket.
