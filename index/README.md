@@ -189,6 +189,12 @@ bound is the first row at or after a global number, including deleted rows, or `
 bit first. The other window methods use global numbers. A document is live in at most one segment.
 The [column reader](../filter/README.md) takes a field's bytes directly.
 
+Merging follows the same order of surviving documents as the stored records and
+embeddings. A segment can omit a field. When a segment contains deletions, only
+values still used by live rows enter the merged dictionary. A heap orders those
+values once and remembers one source per distinct value. After counting the
+rows in each block, the encoder revisits just those sources in order.
+
 ## Embeddings
 
 Give `settings.embedders` as a JSON object of effective settings keyed by embedder name,

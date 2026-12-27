@@ -94,6 +94,26 @@ def stop(process):
     return used.ru_utime + used.ru_stime, used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
 
 
+def used(process):
+    """The processor time a running server has used, in seconds."""
+    if sys.platform == "darwin":
+        minutes, seconds = subprocess.check_output(["ps", "-o", "time=", "-p", str(process.pid)], text=True).split(":")[-2:]
+        return int(minutes) * 60 + float(seconds)
+    with open(f"/proc/{process.pid}/stat") as f:
+        return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+
+
+def settle(process):
+    """Waits until a server has done nothing for three seconds, and returns the moment it finished working."""
+    quiet, before = time.perf_counter(), used(process)
+    while time.perf_counter() - quiet < 3:
+        time.sleep(0.1)
+        now = used(process)
+        if now - before > 0.02:
+            quiet, before = time.perf_counter(), now
+    return quiet
+
+
 def disk(folder):
     return sum(os.stat(os.path.join(d, f)).st_blocks * 512 for d, _, fs in os.walk(folder + "/data") for f in fs)
 
@@ -193,6 +213,7 @@ def main():
         result["received_seconds"] = round(time.perf_counter() - began, 3)
         client.wait(last["taskUid"])
         result["load_seconds"] = round(time.perf_counter() - began, 3)
+        result["settled_seconds"] = round(max(settle(process) - began, result["load_seconds"]), 3)
         result["load_cpu_seconds"], result["load_memory_bytes"] = stop(process)
     process, client, result["start_seconds"] = start(os.path.abspath(a.server), folder)
     result["documents"] = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
