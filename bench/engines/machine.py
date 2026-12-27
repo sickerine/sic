@@ -20,11 +20,13 @@ class Group:
     """Holds a process and everything it starts: at most MEMORY, cached files included, and nothing swapped out."""
 
     def __init__(self, name):
-        self.path = f"{PARENT}/engines-{name}"
+        # With the process in its name, so that two measurements at once don't share one.
+        self.path = f"{PARENT}/engines-{name}-{os.getpid()}"
         with open(PARENT + "/cgroup.subtree_control", "w") as f:
             f.write("+memory +io")
         os.makedirs(self.path, exist_ok=True)
         self.write("memory.max", MEMORY), self.write("memory.swap.max", 0)
+        self.write("memory.low", MEMORY)  # other groups give up their cached files first
         self.peak, self.over = 0, False
         threading.Thread(target=self.follow, daemon=True).start()
 
