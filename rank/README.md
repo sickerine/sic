@@ -155,6 +155,14 @@ of work. If a word supplies the numbers, ask the filter about matches
 for the complete query, or the first term when trailing words may be
 dropped. Sources with extra restrictions retain their window masks.
 
+With all words required, a sparse intersection can also settle which
+splits need counting. Include every viable cut in the initial unions.
+If none of a word's cuts occurs in the surviving documents, drop them
+all. If only one cut is possible, check adjacency as usual. Otherwise
+even one occurrence calls for a count across the whole index. A join
+can split back into its two original words and win that count, in
+which case none of its other cuts may match.
+
 For each split, the rarer half bounds the number of adjacent pairs.
 Count the pair with the largest bound last, stopping as soon as it
 beats the other splits. On a tie the earlier boundary wins. To test a
