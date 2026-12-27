@@ -26,6 +26,17 @@ struct Logs {
     writing: bool = false
 }
 
+/// What a thread keeps to make lines with.
+struct Scribe {
+    priv line: std.bytes.Bytes
+    /// The request the line is about, in the same form.
+    priv about: std.bytes.Bytes
+    /// The time of the line, and how it begins in this second.
+    priv time: std.bytes.Bytes
+    priv second: i64 = -1
+    priv begin: str = ""
+}
+
 /// The levels of what's logged.
 priv const ERROR: u8 = 1
 priv const WARN: u8 = 2
@@ -39,13 +50,16 @@ priv const REQUESTS: str = "meilisearch"
 priv const FAULTS: str = "tracing_actix_web::middleware"
 priv const BATCHES: str = "index_scheduler::scheduler"
 
-/// How often lines are sent and written, in milliseconds, and how often it's looked whether that's wanted again.
-priv const PAUSE: u64 = 50
-priv const DEAF: u64 = 1000
+/// How long lines are gathered before they're sent or written, in milliseconds.
+priv const PAUSE: i64 = 50
 /// How many pauses a client has for reading the last lines.
 priv const PAUSES: u64 = 100
 /// How many bytes may wait for somebody who doesn't read. Then a client is given up, and what isn't written is lost.
 priv const MOST: u64 = 67_108_864
+/// How much memory the thread that writes keeps for the next lines.
+priv const SPARE: u64 = 1_048_576
+/// Longer than anybody waits, in milliseconds.
+priv const FOR_EVER: u64 = 1_000_000_000
 
 /// Begins or ends the stream of logs, or changes what's logged elsewhere.
 fn Call.logs(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) fails { sic.tasks.Error } {
@@ -130,17 +144,19 @@ fn App.listen(app: App, all: Logs) {
     app.heard.store(all.own.number() * 8 + asked, .Relaxed)
 }
 
+fn Scribe.new() -> Scribe { Scribe { line: std.bytes.Bytes.new(), about: std.bytes.Bytes.new(), time: std.bytes.Bytes.new() } }
+
 /// Adds the lines about a request that took some nanoseconds, for those who wanted to hear about it when it began.
-fn App.log_request(app: App, heard: u64, r: Request, a: Answer, took: u64) needs { std.sys.Clock } {
+fn App.log_request(app: App, heard: u64, r: Request, a: Answer, took: u64, mut s: Scribe) needs { std.sys.Clock } {
     if a.status < 400 && heard & 9 == 0 { return }
-    let told = told_of(r, a)
-    let at = std.sys.Clock.wall().ns
-    let (own, asked) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
-    push_request(mut own, heard / 8, told, took, at, false)
-    push_request(mut asked, heard & 7, told, took, at, true)
+    let error: std.json.Value = if a.status >= 400 { std.json.Value.parse_bytes(a.body.view_of()) ?? .Null } else { .Null }
+    s.set_time(std.sys.Clock.wall().ns)
+    s.tell_request(heard / 8, r, a.status, error, took, false)
+    if !s.line.is_empty() { app.put_down(s.line.view_of()) }
+    if heard & 7 == 0 { return }
+    s.tell_request(heard & 7, r, a.status, error, took, true)
     app.logs.with({ mut all =>
-        if all.unwritten.len() < MOST { all.unwritten.push_bytes(own) }
-        if all.now is .Some(_) { all.lines.push_bytes(asked) }
+        if all.now is .Some(_) { all.lines.push_bytes(s.line) }
         if all.lines.len() > MOST {
             all.now = .None
             all.lines = std.bytes.Bytes.new()
@@ -149,61 +165,80 @@ fn App.log_request(app: App, heard: u64, r: Request, a: Answer, took: u64) needs
     })
 }
 
-/// What the log tells of a request and its answer.
-struct Told { method: str, host: str, path: str, query: str, agent: str, status: u16, error: std.json.Value }
+/// Has lines written to the standard error output soon.
+priv fn App.put_down(app: App, lines: [u8]) {
+    let first = app.logs.with({ mut all =>
+        let first = all.unwritten.is_empty()
+        if all.unwritten.len() < MOST { all.unwritten.push_bytes(lines) }
+        first
+    })
+    if first { let _ = app.unwritten.try_send(()) }
+}
 
-fn told_of(r: Request, a: Answer) -> Told {
-    Told {
-        method: r.head.method.name(), host: words_of(header(r.lines, "host")), path: std.text.from_utf8_lossy(r.path), query: std.text.from_utf8_lossy(r.query), agent: words_of(header(r.lines, "user-agent"))
-        status: a.status, error: if a.status >= 400 { std.json.Value.parse_bytes(a.body.view_of()) ?? .Null } else { .Null }
+/// Makes the lines about a request, for somebody who hears what the number says.
+fn Scribe.tell_request(mut s: Scribe, heard: u64, r: Request, status: u16, error: std.json.Value, took: u64, twice: bool) {
+    s.line.clear()
+    s.about.clear()
+    if heard == 0 { return }
+    let (known, json) = (heard & 1 != 0, heard & 4 != 0)
+    if known { if json { push_json_request(mut s.about, r, status, error) } else { push_request(mut s.about, r, status, error, twice) } }
+    if !error.is_null() && heard & 2 != 0 {
+        let parts: Vec<str> = [rust_quoted(member(error, name).as_str() ?? "") for name in ["message", "code", "type", "link"]]
+        let message = "Error encountered while processing the incoming HTTP request: ResponseError { code: $status, message: ${parts[0]}, error_code: ${parts[1]}, error_type: ${parts[2]}, error_link: ${parts[3]} }"
+        s.push_line(json, Line { level: WARN, from: FAULTS, message, inside: true })
     }
+    if known { s.push_line(json, Line { from: REQUESTS, message: "close", took: .Some(took) }) }
 }
 
 /// How a line for people says what it's about. In the stream Meilisearch tells the outcome twice.
-priv fn Told.push_plain(r: Told, twice: bool, mut out: std.bytes.Bytes) {
-    out.push_str("\u{1b}[1mHTTP request\u{1b}[0m\u{1b}[1m{\u{1b}[0m")
-    push_field(mut out, "", "method", r.method)
-    push_field(mut out, " ", "host", rust_quoted(r.host))
-    push_field(mut out, " ", "route", r.path)
-    push_field(mut out, " ", "query_parameters", r.query)
-    push_field(mut out, " ", "user_agent", r.agent)
+priv fn push_request(mut out: std.bytes.Bytes, r: Request, status: u16, error: std.json.Value, twice: bool) {
+    let host = header(r.lines, "host") ?? ""
+    out.push_str("\u{1b}[1mHTTP request\u{1b}[0m\u{1b}[1m{\u{1b}[0m\u{1b}[3mmethod\u{1b}[0m\u{1b}[2m=\u{1b}[0m")
+    out.push_str(r.head.method.name())
+    push_name(mut out, "host")
+    if host.any({ c => c < 32 || c > 126 || c == '"' || c == '\\' }) { out.push_str(rust_quoted(std.text.from_utf8_lossy(host))) } else {
+        out.push_byte('"')
+        out.push_bytes(host)
+        out.push_byte('"')
+    }
+    push_name(mut out, "route")
+    push_text(mut out, r.path)
+    push_name(mut out, "query_parameters")
+    push_text(mut out, r.query)
+    push_name(mut out, "user_agent")
+    push_text(mut out, header(r.lines, "user-agent") ?? "")
     let times: u64 = if twice { 2 } else { 1 }
-    for _ in 0..times { push_field(mut out, " ", "status_code", "${r.status}") }
-    if member(r.error, "message").as_str() is .Some(m) { for _ in 0..times { push_field(mut out, " ", "error", m) } }
+    for _ in 0..times {
+        push_name(mut out, "status_code")
+        out.push_u64(status.to_u64())
+    }
+    if member(error, "message").as_str() is .Some(m) {
+        for _ in 0..times {
+            push_name(mut out, "error")
+            out.push_str(m)
+        }
+    }
     out.push_str("\u{1b}[1m}\u{1b}[0m\u{1b}[2m:\u{1b}[0m ")
 }
 
 /// The same for a line of JSON.
-priv fn Told.push_json(r: Told, mut out: std.bytes.Bytes) {
+priv fn push_json_request(mut out: std.bytes.Bytes, r: Request, status: u16, error: std.json.Value) {
     out.push_str("{")
-    if member(r.error, "message").as_str() is .Some(m) { say(mut out, "\"error\":", std.json.encode<str>(m), ",") }
-    say(mut out, "\"host\":", std.json.encode<str>(r.host), ",")
-    say(mut out, "\"method\":", std.json.encode<str>(r.method), ",")
-    say(mut out, "\"query_parameters\":", std.json.encode<str>(r.query), ",")
-    say(mut out, "\"route\":", std.json.encode<str>(r.path), ",")
-    say(mut out, "\"status_code\":", "${r.status}", ",")
-    say(mut out, "\"user_agent\":", std.json.encode<str>(r.agent), ",\"name\":\"HTTP request\"}")
+    if member(error, "message").as_str() is .Some(m) { say(mut out, "\"error\":", std.json.encode<str>(m), ",") }
+    say(mut out, "\"host\":", json_of(header(r.lines, "host") ?? ""), ",\"method\":\"")
+    say(mut out, r.head.method.name(), "\",\"query_parameters\":", json_of(r.query))
+    say(mut out, ",\"route\":", json_of(r.path), ",\"status_code\":")
+    out.push_u64(status.to_u64())
+    say(mut out, ",\"user_agent\":", json_of(header(r.lines, "user-agent") ?? ""), ",\"name\":\"HTTP request\"}")
 }
 
-/// Adds the lines about a request to those of somebody who hears what the number says.
-fn push_request(mut out: std.bytes.Bytes, heard: u64, told: Told, took: u64, at: i64, twice: bool) {
-    if heard == 0 { return }
-    let (known, json) = (heard & 1 != 0, heard & 4 != 0)
-    let about = std.bytes.Bytes.new()
-    if known { if json { told.push_json(mut about) } else { told.push_plain(twice, mut about) } }
-    if !told.error.is_null() && heard & 2 != 0 {
-        let parts: Vec<str> = [rust_quoted(member(told.error, name).as_str() ?? "") for name in ["message", "code", "type", "link"]]
-        let message = "Error encountered while processing the incoming HTTP request: ResponseError { code: ${told.status}, message: ${parts[0]}, error_code: ${parts[1]}, error_type: ${parts[2]}, error_link: ${parts[3]} }"
-        push_line(mut out, json, Line { at, level: WARN, from: FAULTS, message, inside: true }, about.view_of())
-    }
-    if known { push_line(mut out, json, Line { at, from: REQUESTS, message: "close", took: .Some(took) }, about.view_of()) }
-}
+priv fn json_of(x: [u8]) -> str { std.json.encode<str>(std.text.from_utf8_lossy(x)) }
 
-priv fn words_of(s: Option<[u8]>) -> str { match s { .Some(x) => std.text.from_utf8_lossy(x), .None => "" } }
+/// Adds text that a client sent, which may be anything.
+priv fn push_text(mut out: std.bytes.Bytes, x: [u8]) { if x.any({ c => c > 127 }) { out.push_str(std.text.from_utf8_lossy(x)) } else { out.push_bytes(x) } }
 
 /// What a line tells.
 priv struct Line {
-    at: i64
     level: u8 = INFO
     from: str
     message: str
@@ -213,37 +248,46 @@ priv struct Line {
     inside: bool = false
 }
 
-/// Adds a line. `about` is the request it's about, in the same form.
-priv fn push_line(mut out: std.bytes.Bytes, json: bool, x: Line, about: [u8] = []) {
-    let time: str = ""
-    let at = std.time.utc(std.time.Timestamp { ns: x.at })
-    std.time.push_date(mut time, at.date)
-    time.push("T")
-    std.time.push_time(mut time, at.time)
-    time.push(".${"${1_000_000 + x.at / 1000 % 1_000_000}"[1..7]}Z")
-    if json { push_json(mut out, x, about, time) } else { push_plain(mut out, x, about, time) }
+/// Sets the time of the next lines.
+fn Scribe.set_time(mut s: Scribe, ns: i64) {
+    let second = ns / 1_000_000_000
+    if second != s.second {
+        let at = std.time.utc(std.time.Timestamp { ns })
+        s.second = second
+        s.begin = ""
+        std.time.push_date(mut s.begin, at.date)
+        s.begin.push("T")
+        std.time.push_time(mut s.begin, at.time)
+        s.begin.push(".")
+    }
+    s.time.clear()
+    s.time.push_str(s.begin)
+    s.time.push_str("${1_000_000 + ns / 1000 % 1_000_000}"[1..7])
+    s.time.push_byte('Z')
 }
+
+priv fn Scribe.push_line(mut s: Scribe, json: bool, x: Line) { if json { s.push_json(x) } else { s.push_plain(x) } }
 
 /// A line for people, with colours for a terminal.
-priv fn push_plain(mut out: std.bytes.Bytes, x: Line, about: [u8], time: str) {
+priv fn Scribe.push_plain(mut s: Scribe, x: Line) {
     let (level, colour) = LEVELS[x.level.to_u64()]
-    say(mut out, "\u{1b}[2m", time, "\u{1b}[0m \u{1b}[")
-    say(mut out, colour, if level.len() < 5 { "m " } else { "m" }, level)
-    out.push_str("\u{1b}[0m ")
-    out.push_bytes(about)
-    say(mut out, "\u{1b}[2m", x.from, "\u{1b}[0m\u{1b}[2m:\u{1b}[0m ")
-    out.push_str(x.message)
+    s.line.push_str("\u{1b}[2m")
+    s.line.push_bytes(s.time)
+    say(mut s.line, "\u{1b}[0m \u{1b}[", colour, if level.len() < 5 { "m " } else { "m" })
+    say(mut s.line, level, "\u{1b}[0m ", "")
+    s.line.push_bytes(s.about)
+    say(mut s.line, "\u{1b}[2m", x.from, "\u{1b}[0m\u{1b}[2m:\u{1b}[0m ")
+    s.line.push_str(x.message)
     if x.took is .Some(ns) {
-        push_field(mut out, " ", "time.busy", span_text(ns))
-        push_field(mut out, " ", "time.idle", span_text(IDLE))
+        push_name(mut s.line, "time.busy")
+        s.line.push_str(span_text(ns))
+        push_name(mut s.line, "time.idle")
+        s.line.push_str(span_text(IDLE))
     }
-    out.push_str("\n")
+    s.line.push_byte('\n')
 }
 
-priv fn push_field(mut out: std.bytes.Bytes, before: str, name: str, value: str) {
-    say(mut out, before, "\u{1b}[3m", name)
-    say(mut out, "\u{1b}[0m\u{1b}[2m=\u{1b}[0m", value, "")
-}
+priv fn push_name(mut out: std.bytes.Bytes, name: str) { say(mut out, " \u{1b}[3m", name, "\u{1b}[0m\u{1b}[2m=\u{1b}[0m") }
 
 priv fn say(mut out: std.bytes.Bytes, a: str, b: str, c: str) {
     out.push_str(a)
@@ -251,22 +295,24 @@ priv fn say(mut out: std.bytes.Bytes, a: str, b: str, c: str) {
     out.push_str(c)
 }
 
-priv fn push_json(mut out: std.bytes.Bytes, x: Line, about: [u8], time: str) {
-    say(mut out, "{\"timestamp\":\"", time, "\",\"level\":\"")
-    say(mut out, LEVELS[x.level.to_u64()].0, "\",\"fields\":{\"message\":", std.json.encode<str>(x.message))
+priv fn Scribe.push_json(mut s: Scribe, x: Line) {
+    s.line.push_str("{\"timestamp\":\"")
+    s.line.push_bytes(s.time)
+    say(mut s.line, "\",\"level\":\"", LEVELS[x.level.to_u64()].0, "\",\"fields\":{\"message\":")
+    s.line.push_str(std.json.encode<str>(x.message))
     if x.took is .Some(ns) {
-        say(mut out, ",\"time.busy\":\"", span_text(ns), "\"")
-        say(mut out, ",\"time.idle\":\"", span_text(IDLE), "\"")
+        say(mut s.line, ",\"time.busy\":\"", span_text(ns), "\"")
+        say(mut s.line, ",\"time.idle\":\"", span_text(IDLE), "\"")
     }
-    say(mut out, "},\"target\":\"", x.from, "\"")
-    if about.len() > 0 {
-        out.push_str(",\"span\":")
-        out.push_bytes(about)
-        out.push_str(",\"spans\":[")
-        if x.inside { out.push_bytes(about) }
-        out.push_str("]")
+    say(mut s.line, "},\"target\":\"", x.from, "\"")
+    if !s.about.is_empty() {
+        s.line.push_str(",\"span\":")
+        s.line.push_bytes(s.about)
+        s.line.push_str(",\"spans\":[")
+        if x.inside { s.line.push_bytes(s.about) }
+        s.line.push_str("]")
     }
-    out.push_str("}\n")
+    s.line.push_str("}\n")
 }
 
 /// The threads never put a request aside, so that they're always busy with it.
@@ -293,12 +339,13 @@ fn App.send_logs(app: App, e: sic.tasks.Engine, l: Listener, fd: std.os.Fd, plai
     defer app.hush(.Some(l.number))
     std.sys.Net.set_nonblocking(fd, true) ?? return false
     let out = std.bytes.Bytes.new()
+    let s = Scribe.new()
     let at = e.changes(std.u64.MAX, 0).at
     let last: i64 = -1
     let on = true
     let tries: u64 = 0
     while tries < PAUSES {
-        std.sys.Clock.sleep(std.time.millis(PAUSE.to_i64()))
+        std.sys.Clock.sleep(std.time.millis(PAUSE))
         if has_left(fd) || !send(fd, mut out) { return false }
         let listening = app.logs.with({ all => if all.now is .Some(now) { now.number == l.number } else { false } })
         if !listening { tries += 1 }
@@ -311,22 +358,24 @@ fn App.send_logs(app: App, e: sic.tasks.Engine, l: Listener, fd: std.os.Fd, plai
             // Whoever listens next has begun with none.
             if on || all.count == l.number { std.mem.replace(mut all.lines, move std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
         })
-        if news.uids.len() > 0 { l.ears.push_batches(mut lines, e, news.uids, mut last, l.access) }
+        if news.uids.len() > 0 { lines.push_bytes(s.tell_batches(l.ears, e, news.uids, mut last, l.access)) }
         if lines.len() > 0 { push_piece(mut out, lines.view_of(), plain) }
         if !on && !plain { out.push_str("0\r\n\r\n") }
     }
     false
 }
 
-/// Adds the lines about batches of these tasks that are done and later than `last`.
-priv fn Ears.push_batches(l: Ears, mut out: std.bytes.Bytes, e: sic.tasks.Engine, tasks: Vec<u32>, mut last: i64, access: sic.tasks.Access) needs { std.sys.Fs, std.sys.Clock } {
-    if l.batches < ERROR { return }
-    let page = e.batches(sic.tasks.Query { uids: .Some(tasks.clone()), limit: .Some(std.u32.MAX), reverse: true }, access) ?? return
+/// The lines about batches of these tasks that are done and later than `last`.
+priv fn Scribe.tell_batches(mut s: Scribe, l: Ears, e: sic.tasks.Engine, tasks: Vec<u32>, mut last: i64, access: sic.tasks.Access) -> [u8] from { s } needs { std.sys.Fs, std.sys.Clock } {
+    s.line.clear()
+    if l.batches < ERROR { return s.line.view_of() }
+    let page = e.batches(sic.tasks.Query { uids: .Some(tasks.clone()), limit: .Some(std.u32.MAX), reverse: true }, access) ?? return s.line.view_of()
     for b in items_of(member(std.json.Value.parse(page) ?? .Null, "results")) {
         let at = sic.tasks.parse_time(member(b, "finishedAt").as_str() ?? continue) ?? continue
         let uid = member(b, "uid").as_i64() ?? continue
         if uid <= last { continue }
         last = uid
+        s.set_time(at)
         let of = member(b, "stats")
         let (good, bad) = (member(member(of, "status"), "succeeded").as_u64() ?? 0, member(member(of, "status"), "failed").as_u64() ?? 0)
         // Only documents fail one by one in Meilisearch, other tasks take their batch with them.
@@ -335,33 +384,43 @@ priv fn Ears.push_batches(l: Ears, mut out: std.bytes.Bytes, e: sic.tasks.Engine
         if whole {
             let failed = e.tasks(sic.tasks.Query { batches: .Some([uid.to_u32()]), statuses: .Some([.Failed]), limit: .Some(std.u32.MAX), reverse: true }, access) ?? continue
             for t in items_of(member(std.json.Value.parse(failed) ?? .Null, "results")) {
-                push_line(mut out, l.json, Line { at, level: ERROR, from: BATCHES, message: "Batch failed ${member(member(t, "error"), "message").as_str() ?? ""}" })
+                s.push_line(l.json, Line { level: ERROR, from: BATCHES, message: "Batch failed ${member(member(t, "error"), "message").as_str() ?? ""}" })
             }
         }
         if (good > 0 || !whole) && l.batches >= INFO {
-            push_line(mut out, l.json, Line { at, from: BATCHES, message: "A batch of tasks was successfully completed with $good successful tasks and $bad failed tasks." })
+            s.push_line(l.json, Line { from: BATCHES, message: "A batch of tasks was successfully completed with $good successful tasks and $bad failed tasks." })
         }
     }
+    s.line.view_of()
 }
 
 /// A thread's work: writes the log to the standard error output. It doesn't return.
-fn App.write_log(app: App, e: sic.tasks.Engine) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+fn App.write_log(app: App) needs { std.sys.Clock, std.os.Libc } {
+    let lines = std.bytes.Bytes.new()
+    while true {
+        app.unwritten.recv() ?? return
+        std.sys.Clock.sleep(std.time.millis(PAUSE))
+        app.logs.with({ mut all =>
+            all.writing = true
+            std.mem.swap(mut all.unwritten, mut lines)
+        })
+        std.os.write_stderr(lines)
+        app.logs.with({ mut all => all.writing = false })
+        if lines.len() > SPARE { lines = std.bytes.Bytes.new() } else { lines.clear() }
+    }
+}
+
+/// A thread's work: puts the batches of tasks in the log. It doesn't return.
+fn App.log_batches(app: App, e: sic.tasks.Engine) needs { std.sys.Fs, std.sys.Clock } {
+    let s = Scribe.new()
     let at = e.changes(std.u64.MAX, 0).at
     let last: i64 = -1
     while true {
-        let own = app.logs.with({ all => all.own })
-        let news = e.changes(at, if own == (Ears { json: own.json }) { DEAF } else { PAUSE })
+        let news = e.changes(at, FOR_EVER)
         at = news.at
-        let batches = std.bytes.Bytes.new()
-        if news.uids.len() > 0 { own.push_batches(mut batches, e, news.uids, mut last, sic.tasks.Access.all()) }
-        let lines = app.logs.with({ mut all =>
-            all.unwritten.push_bytes(batches)
-            all.writing = !all.unwritten.is_empty()
-            std.mem.replace(mut all.unwritten, move std.bytes.Bytes.new())
-        })
-        if lines.is_empty() { continue }
-        std.os.write_stderr(lines)
-        app.logs.with({ mut all => all.writing = false })
+        if news.uids.is_empty() { continue }
+        let lines = s.tell_batches(app.logs.with({ all => all.own }), e, news.uids, mut last, sic.tasks.Access.all())
+        if lines.len > 0 { app.put_down(lines) }
     }
 }
 
