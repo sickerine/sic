@@ -1,0 +1,183 @@
+"""Exercise the optional question endpoint over HTTP with a disposable store."""
+import argparse
+import http.client
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from engine import Engine
+
+sys.path.insert(0, str(Path(__file__).parent / "tasks"))
+from keys import token
+
+
+class Client:
+    def __init__(self, engine, key=None):
+        self.http = http.client.HTTPConnection("127.0.0.1", engine.port, timeout=180)
+        self.key = key
+
+    def call(self, method, path, body=None, status=200):
+        headers = {"Content-Type": "application/json"}
+        if self.key:
+            headers["Authorization"] = "Bearer " + self.key
+        self.http.request(method, path, None if body is None else json.dumps(body), headers)
+        reply = self.http.getresponse()
+        raw = reply.read()
+        assert reply.status == status, (path, reply.status, raw[:500])
+        return json.loads(raw) if raw else None
+
+    def write(self, method, path, body):
+        task = self.call(method, path, body, 202)["taskUid"]
+        while True:
+            reply = self.call("GET", f"/tasks/{task}")
+            if reply["status"] == "succeeded":
+                return
+            assert reply["status"] in ("processing", "enqueued"), reply
+            time.sleep(0.01)
+
+
+def pages(c):
+    # Cross the depth boundary repeatedly. Every document has a vector, but
+    # only half have the word. Equal scores in either list are intentional.
+    path = "/indexes/pages"
+    c.write("POST", "/indexes", {"uid": "pages", "primaryKey": "id"})
+    c.write("PATCH", path + "/settings", {"searchableAttributes": ["text"],
+                                         "embedders": {"v": {"source": "userProvided", "dimensions": 2}}})
+    c.write("POST", path + "/documents", [
+        {"id": i, "text": "plant " * (1 + i % 7) if i % 2 else "tree", "_vectors": {"v": [1, i % 19]}}
+        for i in range(260)
+    ])
+    query = {"q": "plants", "limit": 260, "attributesToRetrieve": ["id"], "showRankingScore": True}
+    words = c.call("POST", path + "/ask", query)["hits"]
+    vector = {"vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 1}}
+    near = c.call("POST", path + "/search", dict(query, **vector))["hits"]
+    assert near == c.call("POST", path + "/ask", dict(query, **vector))["hits"]
+    vector["hybrid"]["semanticRatio"] = 0
+    assert words == c.call("POST", path + "/ask", dict(query, **vector))["hits"]
+    for ratio in [0.25, 0.5, 0.75]:
+        vector["hybrid"]["semanticRatio"] = ratio
+        full = c.call("POST", path + "/ask", dict(query, **vector))["hits"]
+        assert len(full) == 260
+        joined = []
+        for start in range(0, 260, 17):
+            joined.extend(c.call("POST", path + "/ask", dict(query, **vector, offset=start, limit=17))["hits"])
+        assert joined == full
+        scores = {}
+        for source, weight in [(words, 1 - ratio), (near, ratio)]:
+            for rank, hit in enumerate(source, 1):
+                scores.setdefault(hit["id"], []).append((rank, weight / (60 + rank)))
+        def score(doc):
+            parts = scores[doc]
+            return (sum if all(i <= 100 for i, _ in parts) else max)(s for _, s in parts)
+        assert [h["id"] for h in full] == sorted(scores, key=lambda d: (-score(d), d))
+        assert all(abs(h["_rankingScore"] - score(h["id"])) < 1e-7 for h in full)
+
+
+def check(binary, folder):
+    path = "/indexes/books"
+    engine = Engine(binary, folder)
+    try:
+        c = Client(engine)
+        c.call("POST", path + "/ask", {"q": "running"}, 404)
+        c.write("POST", "/indexes", {"uid": "books", "primaryKey": "id"})
+        c.write("PATCH", path + "/settings", {"searchableAttributes": ["text"], "filterableAttributes": ["owner"],
+                                                 "embedders": {"sample": {"source": "userProvided", "dimensions": 2}}})
+        c.write("POST", path + "/documents", [
+            {"id": 1, "owner": 1, "_vectors": {"sample": [1, 0]}, "text": "Running running"},
+            {"id": 2, "owner": 1, "_vectors": {"sample": [-1, 0]}, "text": "Run quickly"},
+            {"id": 3, "owner": 2, "_vectors": {"sample": [-1, 0]}, "text": "The runner runs uphill"},
+        ])
+        before = c.call("POST", path + "/search", {"q": "run"})
+    finally:
+        engine.stop()
+
+    indexes = Path(folder) / "data" / "indexes"
+    assert not list(indexes.rglob("*.seg.ask"))
+    master = "test-key-for-questions"
+    engine = Engine(binary, folder, "--experimental-ask", "--master-key", master)
+    try:
+        c = Client(engine, master)
+        ask = path + "/ask"
+        Client(engine).call("POST", ask, {"q": "run"}, 401)
+        key = c.call("POST", "/keys", {"actions": ["search"], "indexes": ["books"], "expiresAt": None}, 201)
+        tenant = Client(engine, token(key["key"], {"apiKeyUid": key["uid"], "searchRules": {"books": {"filter": "owner = 2"}}}))
+        assert [h["id"] for h in tenant.call("POST", ask, {"q": "run"})["hits"]] == [3]
+        assert tenant.call("POST", ask, {"q": "run", "filter": "owner = 1"})["hits"] == []
+        a = c.call("POST", ask, {"q": "Who is running?", "filter": "owner = 1",
+                                  "attributesToRetrieve": ["id", "text"], "attributesToHighlight": ["text"],
+                                  "showRankingScore": True})
+        assert a["estimatedTotalHits"] == 2, a
+        assert {h["id"] for h in a["hits"]} == {1, 2}, a
+        assert all("<em>" in h["_formatted"]["text"] and "owner" not in h and h["_rankingScore"] > 0 for h in a["hits"]), a
+        a = c.call("POST", ask, {"q": "running", "wordForms": False})
+        assert [h["id"] for h in a["hits"]] == [1], a
+        a = c.call("POST", ask, {"q": "run", "locales": ["fra"]})
+        assert [h["id"] for h in a["hits"]] == [2], a
+        a = c.call("POST", ask, {"q": "run", "limit": 1, "offset": 1})
+        assert a["estimatedTotalHits"] == 3 and len(a["hits"]) == 1, a
+        for bad in [{"facets": ["owner"]}, {"wordForms": "false"}, {"q": 3}, {"filter": "wrong = 3"}]:
+            c.call("POST", ask, bad, 400)
+        after = c.call("POST", path + "/search", {"q": "run"})
+        for result in before, after:
+            result.pop("processingTimeMs")
+            result.pop("requestUid", None)
+        assert after == before, (before, after)
+        c.write("POST", path + "/documents", [{"id": 1, "_vectors": {"sample": [1, 0]}, "text": "walking"}, {"id": 4, "_vectors": {"sample": [-1, 0]}, "text": "runs " * 100}])
+        a = c.call("POST", ask, {"q": "running"})
+        assert {h["id"] for h in a["hits"]} == {2, 3, 4}, a
+        hybrid = {"q": "running", "vector": [1, 0], "hybrid": {"embedder": "sample", "semanticRatio": 0.7},
+                  "limit": 3, "attributesToRetrieve": ["id"], "showRankingScore": True}
+        mixed = c.call("POST", ask, hybrid)
+        assert [h["id"] for h in mixed["hits"]] == [2, 3, 4], mixed
+        assert mixed["semanticHitCount"] == 3, mixed
+        for ratio, first in [(0, 4), (1, 1)]:
+            edge = dict(hybrid, hybrid=dict(hybrid["hybrid"], semanticRatio=ratio))
+            assert c.call("POST", ask, edge)["hits"][0]["id"] == first
+        second = c.call("POST", ask, dict(hybrid, limit=1, offset=1))
+        assert second["hits"] == mixed["hits"][1:2], second
+        assert [h["id"] for h in tenant.call("POST", ask, hybrid)["hits"]] == [3]
+        c.call("POST", ask, dict(hybrid, vector=[1]), 400)
+        pages(c)
+        c.write("POST", path + "/compact", {})
+        c.call("POST", ask, {"q": "running"})
+        c.write("POST", "/snapshots", {})
+    finally:
+        engine.stop()
+
+    files = list(indexes.rglob("*.seg.ask"))
+    assert files and all(f.with_suffix("").exists() for f in files), files
+    intact = {f: f.read_bytes() for f in files}
+    for f in files:
+        data = bytearray(intact[f])
+        data[0] ^= 1
+        f.write_bytes(data)
+    for damage in ("corrupt", "missing"):
+        engine = Engine(binary, folder, "--experimental-ask")
+        try:
+            c = Client(engine)
+            a = c.call("POST", ask, {"q": "running"})
+            assert {h["id"] for h in a["hits"]} == {2, 3, 4}, (damage, a)
+            # Small merges retain the previous generation for log replay.
+            # Only files for the live generation need to be rebuilt.
+            assert any(f.exists() and f.read_bytes() == intact[f] for f in files), damage
+        finally:
+            engine.stop()
+        for f in files:
+            f.unlink(missing_ok=True)
+
+    snapshot = next((Path(folder) / "snapshots").glob("*.snapshot"))
+    engine = Engine(binary, str(Path(folder) / "recovered"), "--import-snapshot", str(snapshot))
+    try:
+        assert not list((Path(folder) / "recovered").rglob("*.seg.ask"))
+        assert Client(engine).call("GET", path + "/stats")["numberOfDocuments"] == 4
+    finally:
+        engine.stop()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    with tempfile.TemporaryDirectory() as db:
+        check(parser.parse_args().binary, db)
