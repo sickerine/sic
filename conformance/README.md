@@ -39,7 +39,7 @@ How it works: [official/prepare.py](official/prepare.py) takes a checkout of Mei
     ./compare.py BINARY --large --seconds 600
     ./compare.py BINARY --replay FAILURE.json
 
-Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--large` has thousands of documents that come in several parts, for what a program only does then. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet.
+Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--large` has 10,000 documents that come in several parts, and `--large 1000000` a million, for what a program only does then. Above 20,000 it makes only the question small and not the documents; `--seed SEED --case NUMBER` runs one case again. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet.
 
 ## Checking the checks
 

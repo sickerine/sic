@@ -73,10 +73,14 @@ def paths(value, at="", found=None):
     return found
 
 
+# How many documents come at once at most.
+BATCH = 50000
+
+
 class Maker:
     """Makes one case."""
 
-    def __init__(self, seed, documents=None, whole=False, skip=(), large=False):
+    def __init__(self, seed, documents=None, whole=False, skip=(), large=0):
         self.random = random.Random(seed)
         self.given, self.whole, self.large = documents, whole, large
         # Meilisearch finds no values of a field it could sort by, or tell apart, before it could filter by it.
@@ -85,6 +89,7 @@ class Maker:
         self.hollow = set()
         # Once there are documents, a change of `disableOnNumbers` leaves some of their words behind.
         self.begun = False
+        self.shapes = "_geojson" not in skip
         self.topics = [topic for topic in WORDS if topic not in skip]
         # Among documents with several vectors, Meilisearch's order with `distinct` depends on the limit.
         self.several = self.chance(0.2)
@@ -219,7 +224,7 @@ class Maker:
         if self.geo and self.chance(0.85):
             place = {"lat": self.quarter(-30, 30), "lng": self.quarter(-40, 40)}
             made.append(("_geo", self.pick(place, place, place, {k: str(v) for k, v in place.items()})))
-        if self.geo and self.chance(0.4):
+        if self.geo and self.chance(0.4) and self.shapes:
             lat, lng = self.quarter(-30, 30), self.quarter(-40, 40)
             corners = [[lng, lat], [lng + 4, lat], [lng + 4, lat + 3], [lng, lat + 3], [lng, lat]]
             made.append(("_geojson", self.pick({"type": "Point", "coordinates": [lng, lat]}, {"type": "Polygon", "coordinates": [corners]})))
@@ -234,8 +239,8 @@ class Maker:
 
     def new_id(self):
         if self.ids == "words":
-            return self.pick("a", "b-", "C_", "x1") + str(self.random.randint(0, 10**4 if self.large else 40))
-        return self.random.randint(0, self.pick(10**4, 10**6) if self.large else self.pick(20, 60, 10**6))
+            return self.pick("a", "b-", "C_", "x1") + str(self.random.randint(0, self.large or 40))
+        return self.random.randint(0, self.pick(self.large, 100 * self.large) if self.large else self.pick(20, 60, 10**6))
 
     def learn(self, documents):
         for document in documents:
@@ -330,7 +335,7 @@ class Maker:
                            **self.parts({"distribution": {"mean": 0.5, "sigma": self.pick(0.1, 0.3)}}, 0.2)}
                     for name, count in self.dimensions.items()}
         if name == "searchCutoffMs":
-            return self.pick(5000, 60000, None)
+            return 600000 if self.large else self.pick(5000, 60000, None)
         if name == "localizedAttributes":
             return [{"locales": self.some(self.locales, 0, 2), "attributePatterns": [self.pattern() for _ in range(size(1, 2))]}
                     for _ in range(size(1, 2))]
@@ -660,11 +665,11 @@ class Maker:
 
     def add(self, count, index="a"):
         documents = [self.document(self.new_id()) for _ in range(count)]
-        self.learn(documents)
+        self.learn(self.random.sample(documents, min(count, 1000)))
         step = {"method": self.pick("POST", "POST", "PUT"), "path": f"/indexes/{index}/documents", "body": documents}
         if self.chance(0.3):
             step["query"] = {"primaryKey": "id"}
-        if self.chance(0.05):
+        if self.chance(0.05) or count > 5000:
             step["text"] = "\n".join(json.dumps(document, ensure_ascii=False) for document in step.pop("body"))
             step["type"] = "application/x-ndjson"
         return step
@@ -673,7 +678,7 @@ class Maker:
         kind = self.random.randrange(12)
         size = self.random.randint
         if kind < 2:
-            return self.add(size(1, 5000 if self.large and self.chance(0.5) else 10))
+            return self.add(size(1, self.large // 5 if self.large and self.chance(0.5) else 10))
         if kind < 4:
             # Parts of documents, which keep the rest of what they had.
             documents = [self.parts(self.document(self.new_id()), 0.4) for _ in range(size(1, 8))]
@@ -685,7 +690,7 @@ class Maker:
             return self.pick(
                 {"method": "DELETE", "path": f"/indexes/a/documents/{self.known_id()}"},
                 {"method": "POST", "path": "/indexes/a/documents/delete-batch",
-                 "body": [self.known_id() for _ in range(size(0, 2000 if self.large else 9))]})
+                 "body": [self.known_id() for _ in range(size(0, self.large // 10 or 9))]})
         if kind == 5:
             return {"method": "POST", "path": "/indexes/a/documents/delete", "body": {"filter": self.filter()}}
         if kind < 9:
@@ -722,7 +727,7 @@ class Maker:
         self.ids = self.pick("numbers", "numbers", "words")
         self.fields = {}
         if self.given:
-            count = len(self.given) if self.whole else self.random.randint(4500, 15000) if self.large else self.random.randint(5, 400)
+            count = len(self.given) if self.whole else self.large or self.random.randint(5, 400)
             documents = self.given if self.whole else self.random.sample(self.given, min(count, len(self.given)))
             self.geo = False
             self.learn(documents if len(documents) < 1000 else self.random.sample(documents, 1000))
@@ -740,13 +745,16 @@ class Maker:
                            "cast": ["cast.name", "cast.age"], "mixed": ["mixed.deep.er"]}.get(name, [])
         settings = {"method": "PATCH", "path": "/indexes/a/settings", "body": self.settings()}
         if self.given:
-            size = 4000 if self.large else self.pick(len(documents), len(documents) // 3 + 1)
+            size = min(BATCH, self.large // 3) if self.large else self.pick(len(documents), len(documents) // 3 + 1)
             adds = [{"method": "POST", "path": "/indexes/a/documents", "query": {"primaryKey": "id"} if "id" in documents[0] else {},
                      "body": documents[at : at + size]} for at in range(0, len(documents), size)]
         elif self.large:
-            adds = [self.add(self.random.randint(1500, 5000)) for _ in range(self.pick(2, 3, 4))]
+            size = min(BATCH, self.large // 3)
+            adds = [self.add(self.random.randint(size // 2, size)) for _ in range(self.large * 4 // 3 // size)]
         else:
             adds = [self.add(self.pick(1, 5, 20, 60, 150)) for _ in range(self.pick(1, 1, 1, 2, 3))]
+        if self.large:
+            settings["body"]["searchCutoffMs"] = self.set("searchCutoffMs")
         # Settings mostly come first, but have to do the same when documents are there already.
         self.steps = [settings, *adds]
         if self.chance(0.3):
@@ -769,6 +777,6 @@ def kebab(name):
     return "".join("-" + letter.lower() if letter.isupper() else letter for letter in name)
 
 
-def make(seed, documents=None, whole=False, skip=(), large=False):
-    """`skip` has names of WORDS to do without."""
+def make(seed, documents=None, whole=False, skip=(), large=0):
+    """`skip` has names of WORDS to do without, `large` is about how many documents to have, or 0."""
     return Maker(seed, documents, whole, skip, large).make()

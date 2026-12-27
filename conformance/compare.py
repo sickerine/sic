@@ -44,7 +44,8 @@ PLACE = re.compile(r"\._geoPoint\([^)]*\):(?:asc|desc)\.value\.(?:lat|lng)$")
 EMBEDDER = re.compile(r".*?(?:While embedding documents for embedder `|in `\._vectors\.)(\w+)", re.S)
 # Meilisearch 1.60.1 does this for some crops of a few words.
 PANIC = " panicked with message "
-SLOW = 60
+# Seconds to wait for an answer, and for a task.
+SLOW, SLOW_TASK = 60, 1800
 # An answer that takes this many seconds, and this many times as long as Meilisearch's, is a difference too.
 LONG_WAIT, TIMES_LONGER = 3, 50
 
@@ -165,7 +166,7 @@ class Side:
         return answer
 
     def wait(self, task):
-        until, pause = time.monotonic() + SLOW, 0.001
+        until, pause = time.monotonic() + SLOW_TASK, 0.001
         while time.monotonic() < until:
             answer = self.send("GET", f"/tasks/{task}")
             if answer["status"] != 200 or not isinstance(answer["body"], dict):
@@ -256,6 +257,9 @@ class Pair:
         self.both(Side.stop)
         self.pool.shutdown()
 
+    def alive(self):
+        return all(side.engine.process.poll() is None for side in self.sides)
+
     def ask(self, step):
         """The answers to one request, and where they differ."""
         if calls_out(step):
@@ -280,7 +284,7 @@ class Pair:
         """Deletes what the last case made, and notes what this one will."""
         for name in self.made:
             self.both(lambda side: side.ask({"method": "DELETE", "path": f"/indexes/{name}"}))
-        text = json.dumps(steps)
+        text = json.dumps([step if is_question(step) else step["path"] for step in steps])
         self.made = [name for name in "ab" if f"/indexes/{name}/" in text or f'"{name}"' in text]
 
     def run(self, steps):
@@ -288,7 +292,7 @@ class Pair:
         self.empty(steps)
         # Which of equally frequent facet values Meilisearch gives depends on how documents came in.
         writes = [step for step in steps if step["method"] != "GET" and "/documents" in step["path"] and not is_question(step)]
-        self.ties = len(writes) > 1 and '": "count"' in json.dumps(steps)
+        self.ties = len(writes) > 1 and '": "count"' in json.dumps([step for step in steps if step not in writes])
         for place, step in enumerate(steps):
             try:
                 real, other, found = self.ask(step)
@@ -387,6 +391,22 @@ def shrink(pair, steps, place, wanted, seconds):
                 break
             skipped, better = 0, False
     return steps, True
+
+
+def ask_less(pair, step, wanted, seconds):
+    """The smallest question that still differs in the same way, asked of what's there now."""
+    until, tried = time.monotonic() + seconds, True
+    while tried:
+        tried = False
+        for name in ("body", "query", "text"):
+            for less in smaller(step.get(name)):
+                if time.monotonic() > until:
+                    return step
+                real, _, found = pair.ask({**step, name: less})
+                if found and signature(step, found, real) == wanted:
+                    step, tried = {**step, name: less}, True
+                    break
+    return step
 
 
 def as_json(step):
@@ -493,6 +513,8 @@ class Search:
         self.until = time.monotonic() + options.seconds
         self.next = self.asked = self.differing = self.taken = 0
         self.seen, self.failures, self.panics = {}, 0, 0
+        # Too many documents to load them again and again.
+        self.big = options.large > 20000
 
     def claim(self):
         with self.lock:
@@ -500,7 +522,7 @@ class Search:
             if done or self.taken >= self.options.failures:
                 return None
             self.next += 1
-            return self.next - 1
+            return self.next - 1 if self.options.case is None else self.options.case
 
     def work(self, number):
         pair = Pair(self.options.real, self.options.binary, f"{self.folder}/{number}", self.options.tolerance, self.options.order)
@@ -515,7 +537,7 @@ class Search:
     def one(self, pair, case):
         skip = set(filter(None, self.options.skip.split(",")))
         steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large)
-        if skip:
+        if skip and not self.big:
             paths = {cases.kebab(name) for name in skip}
             steps = [
                 {name: value if isinstance(value, str) else drop(value, skip) for name, value in step.items()}
@@ -523,21 +545,29 @@ class Search:
         new, differed = [], 0
         for place, found, real, other in pair.run(steps):
             differed += 1
-            kind = signature(steps[place], found, real)
+            step = steps[place]
+            kind = signature(step, found, real)
             with self.lock:
                 self.seen[kind] = self.seen.get(kind, 0) + 1
-                if self.seen[kind] <= self.options.each and self.taken < self.options.failures:
-                    self.taken += 1
-                    new.append((kind, place, found, real, other))
-            if not is_question(steps[place]):
+                wanted = self.seen[kind] <= self.options.each and self.taken < self.options.failures
+                self.taken += wanted
+            if wanted:
+                if is_question(step) and pair.alive():
+                    step = ask_less(pair, step, kind, self.options.shrink / 3)
+                    real, other, found = pair.ask(step)
+                new.append((kind, [*steps[:place], step], found, real, other))
+            if not is_question(step):
                 # From here on they may hold different things.
                 break
         with self.lock:
             self.asked += len(steps)
             self.differing += bool(differed)
-        for kind, place, *first in new:
+        for kind, asked, *first in new:
+            if self.big:
+                self.report(case, kind, [step for step in asked[:-1] if "/settings" in step["path"]] + asked[-1:], first, first)
+                continue
             pair.fresh()
-            small, sure = shrink(pair, steps, place, kind, self.options.shrink)
+            small, sure = shrink(pair, asked, len(asked) - 1, kind, self.options.shrink)
             pair.fresh()
             last = None
             for _, *last in pair.run(small):
@@ -583,7 +613,9 @@ def main():
     parser.add_argument("--cases", type=int, help="how many cases, instead of a time")
     parser.add_argument("--documents", type=Path, help="take documents from this file")
     parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
-    parser.add_argument("--large", action="store_true", help="thousands of documents, in several parts")
+    parser.add_argument("--large", type=int, nargs="?", const=10000, default=0,
+                        help="about so many documents, in several parts, 10000 if no number is given; above 20000, only questions are made small")
+    parser.add_argument("--case", type=int, help="only the case of this number")
     parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
@@ -597,6 +629,8 @@ def main():
         sys.exit("say where Meilisearch 1.60.1 is with --real or $MEILISEARCH_BINARY")
     options.binary, options.real = program(options.binary), program(options.real)
     options.shrink = options.shrink or (300 if options.large else 30)
+    if options.case is not None:
+        options.cases = 1
     options.out = options.out or WORK / "runs" / f"{time.strftime('%m%d-%H%M%S')}-compare-{os.getpid()}"
     (WORK / "tmp").mkdir(parents=True, exist_ok=True)
 
