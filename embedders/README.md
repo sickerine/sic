@@ -43,9 +43,9 @@ Later calls only map that file, so nothing stays in memory between them but
 pages that the system can drop. Calls that come while a model is being fetched
 wait for it. To move a model to a computer without internet, copy its file.
 
-- `model` can be of the kind `bert` with a WordPiece tokenizer for lower case,
-  or `xlm-roberta`. ModernBERT and tokenizers that keep case are refused with
-  a message, and so are models that need an account.
+- `model` can be of the kind `bert` or `xlm-roberta`, with the tokenizers that
+  [embed](../embed/README.md) lists. Others, ModernBERT among them, are refused
+  with a message, and so are models that need an account.
 - `revision` is a commit, a branch or a tag, `main` if none is given. What a
   branch pointed to when the model was fetched stays until its file is deleted.
 - Vectors are those of Meilisearch: not scaled to length 1, without the

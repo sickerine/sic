@@ -19,8 +19,9 @@ model.embed("Represent this sentence for searching relevant passages: $question"
   `pytorch_model.bin`, and, if there are any, `1_Pooling/config.json` and `2_Dense/model.safetensors`.
   If that last layer makes vectors longer than the model's own, they come in as many numbers as the
   model has, turned so that all angles and lengths stay.
-  It runs BERT with uncased WordPiece or the tokenizer of XLM-RoBERTa, and XLM-RoBERTa itself. Other
-  transformers, ModernBERT among them, and other tokenizers are refused.
+  It runs BERT and XLM-RoBERTa, each with any of these tokenizers: WordPiece, with capitals and accents
+  or without both, that of XLM-RoBERTa, that of ModernBERT and that of Gemma. Other transformers,
+  ModernBERT among them, and other tokenizers are refused.
 - `Encoder.embed(text, mut work, mut out)` runs one text on the calling thread. What a model wants in
   front of questions, as above, is the caller's to add. Text beyond the tokenizer's limit or
   `longest` pieces is cut off. The vector is as long as the model makes it.
