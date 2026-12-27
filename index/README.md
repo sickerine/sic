@@ -337,6 +337,12 @@ In each group of 32 spellings the lengths come first, then the letters, then the
 [dictionary.blood](dictionary.blood) describes bit by bit. In SIC.SEG8 and before, each spelling's lengths,
 letters and list header are together. They stay readable next to new ones, and joining always writes the new layout.
 
+Lists of more than 128 rows start with skips. Each skip holds the last row, the ends of the two
+blocks and a byte bounding the word's BM25 score. From 32 blocks on, a second level precedes
+the skips. It holds the last row, best bound and greatest frequency of each group of 32 blocks.
+See [lists.blood](lists.blood) and [upper.blood](upper.blood). The rounded lengths and segment
+totals come just before the count table, as described in [word_stats.blood](word_stats.blood).
+
 Damage inside a group shows only when it's read or joined: if its lengths can't be right, a search finds no more
 words in that segment.
 

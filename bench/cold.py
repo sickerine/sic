@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "eng
 import machine
 from bench import SETS, questions
 
-FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8", b"SIC.S9.3", b"SIC.N9.3"}
+FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8", b"SIC.S9.5", b"SIC.N9.5"}
 SHIM = """
 #define _GNU_SOURCE
 #include <sys/mman.h>
@@ -60,14 +60,15 @@ def parts(path):
             f.seek(words + 2)
             if struct.unpack("<H", f.read(2))[0] == 3:
                 spans = rows + (rows + 7) // 8
-        if spans > prefix or words + prefix > inside[0]:
+        ranking = [(inside[0] - rows - 17, "ranking")] if magic.endswith(b"9.5") else []
+        if spans > prefix or words + prefix > (ranking[0][0] if ranking else inside[0]):
             raise SystemExit(f"{path}: invalid start of word counts")
-        sums = u64s(size - 56, 1)[0] if magic in (b"SIC.S9.3", b"SIC.N9.3") else size - 40
+        sums = u64s(size - 56, 1)[0] if magic[5:6] == b"9" else size - 40
     names = ["count table", "lists", "positions", "spellings", "heads", "directory"]
     return [(0, "keys"), (documents, "records"), (documents + table, "record table"), (columns, "columns"),
             (words, "prefixes"), (words + prefix - spans, "field spans"),
             *([(words + ends, "field ends"), (words + rest, "word counts")] if columns_of_counts else [(words + prefix, "word counts")]),
-            *zip(inside, names), (vectors, "vectors"), (sums, "sums, footer")]
+            *ranking, *zip(inside, names), (vectors, "vectors"), (sums, "sums, footer")]
 
 
 class Store:
