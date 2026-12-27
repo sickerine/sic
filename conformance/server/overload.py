@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Asks for more at once than a server lets run and wait, and looks who's refused, how, and how soon.
 
-    queue.py SERVER [--clients 200] [--waiting 5] [--each 1]
+    overload.py SERVER [--clients 200] [--waiting 5] [--each 1]
 
 Every client has a connection of its own and asks once, all at the same time, for something that takes a while. As many
 have to get their answer as may run (--each for every processor) and wait, and all others a 503. Which of them that is
