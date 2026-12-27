@@ -1,5 +1,7 @@
 # sic
 
+[![Checks](https://github.com/sickerine/sic/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/sickerine/sic/actions/workflows/checks.yml?query=branch%3Amain)
+
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
 **Don't use it for real work yet.** There is no release, and the format of its files may still change. It can't read Meilisearch's data: give it a folder of its own and load a dump.
@@ -222,7 +224,7 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 </details>
 <!-- end -->
 
-sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
+sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. **The times with nothing in memory are being measured again:** other programs had sic's files open, so some may have stayed in memory and sic's times may be too good. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
 
 ### Meilisearch
 
