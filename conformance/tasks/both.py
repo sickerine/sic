@@ -448,7 +448,8 @@ class Both:
     def started_from(self, path, name, r):
         """Compares a server of each kind that starts from a dump."""
         print(f"from the dump {name}")
-        self.since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        # Some machines' clocks are set back by a second or two now and then.
+        self.since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 5))
         self.servers += [Server(program, self.folder / f"{kind}-from-{name}", "--import-dump", str(path))
                          for kind, program in (("real", self.options.meilisearch), ("ours", self.options.sic))]
         pair = self.servers[-2:]
