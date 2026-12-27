@@ -56,6 +56,12 @@ def each(ids, judged):
     return 100 * np.array(rows)
 
 
+def first(ids, judged):
+    """One divided by the place of the first right answer among ten, 0 without one, of every question, in hundredths."""
+    return 100 * np.array([next((1 / (place + 1) for place, d in enumerate(found[:10]) if int(d) in grades), 0.)
+                           for found, grades in zip(ids, judged)])
+
+
 def measure(ids, judged):
     """nDCG@10 and recall@100, averaged over the questions."""
     return tuple(each(ids, judged).mean(axis=0))
