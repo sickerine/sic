@@ -8,8 +8,9 @@ reviews, from Wang et al., "From Little Things Big Things Grow", SIGIR 2022. SR4
 https://doi.org/10.5281/zenodo.17163932 (CC BY 4.0): searches for reviews in computer science, by Achkar, Gollub and Potthast.
 TITLES has a JSON list of questions with `words` and `filter`, as engines/race.py makes them.
 
-Field codes of PubMed, Scopus and Web of Science are taken out, headings become phrases, and searches that still can't be read
-are left out by whoever reads them. The questions are changed that way, so counts say nothing about the reviews.
+Field codes of PubMed, Scopus and Web of Science are taken out, headings become phrases, all brackets become round, and searches
+that still can't be read are left out by whoever reads them. The questions are changed that way, so counts say nothing about
+the reviews.
 """
 import json, random, re, sys
 
@@ -35,7 +36,7 @@ def pubmed(text):
 
 
 def plain(text):
-    text = CODES.sub(" ", text).replace("{", '"').replace("}", '"')
+    text = CODES.sub(" ", text).replace("{", '"').replace("}", '"').replace("[", "(").replace("]", ")")
     text = re.sub(r"\bAND\s+NOT\b", "NOT", re.sub(r"\b(and|or|not)\b(?=\s*[(\"“])|(?<=[)\"”])\s*\b(and|or|not)\b", lambda m: m.group(0).upper(), text))
     # Words with too few letters before their star are searched as they are.
     text = re.sub(r"(?<![^\s\"“(])([^\s\"“(*]{1,2})\*", r"\1", text)
