@@ -260,6 +260,17 @@ documents with both words in the best field. A full page of neighbours
 among them can't be beaten by the others. An eighth of the first 65,536
 rows shows whether it's likely to fill; if not, read all matches as usual.
 
+Common words often stand side by side in the first few rows already. So
+a pair that has had no such try reads the first 64 rows for each hit
+wanted, then four times as many, and so on, before whole windows. As soon
+as the page is full of neighbours, the filters for a full page apply to
+the rows that are left.
+
+A phrase on its own does the same. Its first word alone decides field and
+position, and every match counts up to the cap. After that, once the page
+is full of first words that are in the best field and at the start of any,
+only rows with such a first word are read.
+
 When only a whole field can improve the last hit, check the field
 lengths of the rarest literal. Every literal must occur in that field.
 Once the last hit has perfect proximity and field rank, a later hit
