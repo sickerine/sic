@@ -6,6 +6,7 @@ namespace sic.tasks
 //   indexes/N    an index each
 //   files/N      the documents of tasks that aren't done
 //   models/      the models that embedders of the source `huggingFace` run
+//   attempt      which tasks the current batch has
 
 /// Everything between the routes and the indexes. Each thread has its own handle.
 pub linear struct Engine {
@@ -14,6 +15,10 @@ pub linear struct Engine {
     shelf: Shared<Mutex<Shelf>>
     /// The directory number of the index that's being written, and whether to stop.
     busy: Shared<Mutex<Busy>>
+    /// What the embedders have been asked for the current batch.
+    asked: Shared<Mutex<sic.embedders.Tally>>
+    /// What webhooks are still to be told.
+    notices: Shared<std.sync.Channel<Notice>>
     /// Numbers the files of documents.
     priv files: Shared<std.sync.Atomic<u64>>
 }
@@ -26,6 +31,8 @@ struct Busy {
     over: bool = false
     /// How many tasks of the batch are done.
     done: u64 = 0
+    /// What the server has died with, and what it's at.
+    attempt: Attempt = Attempt {}
 }
 
 /// Opens the directory, or starts it.
@@ -44,31 +51,35 @@ pub fn Engine.open(options: Options) -> Engine needs { std.sys.Fs, http.Client, 
         e.add_features()
     }
     e.sweep()
+    e.look_back()
     move e
 }
 
-priv fn assembled(options: Options, move ledger: Ledger) -> Engine {
+priv fn assembled(options: Options, move ledger: Ledger) -> Engine needs { std.sys.Env } {
     Engine {
         options: options.clone(), ledger: move ledger, shelf: Shared.new_mutex(Shelf.new("${options.dir}/indexes")), busy: Shared.new_mutex(Busy {})
+        asked: Shared.new_mutex(sic.embedders.Tally.new()), notices: Shared.new(std.sync.Channel.unbounded<Notice>())
         files: Shared.new_atomic<u64>(0)
     }
 }
 
 pub fn Engine.share(e: Engine) -> Engine {
-    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), files: e.files.share() }
+    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), asked: e.asked.share(), notices: e.notices.share(), files: e.files.share() }
 }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
-    let Engine { ledger, shelf, busy, files, .. } = move e
+    let Engine { ledger, shelf, busy, asked, notices, files, .. } = move e
     Ledger.close(move ledger)
     Shared.release_mutex_with(move shelf) { move s => Shelf.close(move s) }
     Shared.release_mutex_with(move busy) { move _ => () }
+    Shared.release_mutex_with(move asked) { move _ => () }
+    Shared.release_with(move notices) { move c => std.sync.Channel.release(move c) }
     Shared.release(move files)
 }
 
 /// Lets `work` return. The batch it's at is done again after the next start.
-pub fn Engine.stop(e: Engine) {
-    Shared.with_mutex(e.busy) { mut b => b.over = true }
+pub fn Engine.stop(e: Engine) needs { std.sys.Fs } {
+    e.excuse()
     e.call_off()
     Shared.with_mutex(e.ledger.queue) { mut q => q.tell([]) }
 }
@@ -188,7 +199,6 @@ fn quoted(names: [str]) -> str {
 
 /// Cancels the tasks of a query. `text` is the query as it was sent.
 pub fn Engine.cancel(e: Engine, query: Query, text: str, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    if query.is_empty() { fail Error.new("missing_task_filters", "Query parameters to filter the tasks to cancel are missing. $PARAMETERS") }
     let (uid, at, job) = e.ledger.add(.None) { q, _ => Job.Cancel { query: text.clone(), tasks: q.matches(query, a) } }?
     // If it's about the tasks at hand, there's no use in finishing them.
     if job is .Cancel { tasks, .. } {
@@ -200,18 +210,8 @@ pub fn Engine.cancel(e: Engine, query: Query, text: str, a: Access) -> str needs
 
 /// Removes the tasks of a query, as far as they are over.
 pub fn Engine.forget(e: Engine, query: Query, text: str, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    if query.is_empty() { fail Error.new("missing_task_filters", "Query parameters to filter the tasks to delete are missing. $PARAMETERS") }
     let (uid, at, job) = e.ledger.add(.None) { q, _ => Job.Forget { query: text.clone(), tasks: q.matches(query, a) } }?
     summary(uid, at, job, .None)
-}
-
-priv const PARAMETERS: str = "Available query parameters are: `uids`, `indexUids`, `statuses`, `types`, `canceledBy`, `beforeEnqueuedAt`, `afterEnqueuedAt`, `beforeStartedAt`, `afterStartedAt`, `beforeFinishedAt`, `afterFinishedAt`."
-
-/// Whether a query leaves everything in.
-priv fn Query.is_empty(q: Query) -> bool {
-    q.uids is .None && q.batches is .None && q.statuses is .None && q.kinds is .None && q.indexes is .None && q.canceled_by is .None
-        && q.after_enqueued is .None && q.before_enqueued is .None && q.after_started is .None && q.before_started is .None
-        && q.after_finished is .None && q.before_finished is .None
 }
 
 /// The tasks of a query as runs.
@@ -245,19 +245,43 @@ pub fn Engine.task(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs } f
 }
 
 /// A page of batches.
-pub fn Engine.batches(e: Engine, query: Query, a: Access) -> str needs { std.sys.Fs } fails { Error } {
-    let progress: str = e.progress()
-    Shared.with_mutex(e.ledger.queue) { mut q => q.page_of_batches(query, a, progress)? }
+pub fn Engine.batches(e: Engine, query: Query, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let present: Present = e.present()
+    Shared.with_mutex(e.ledger.queue) { mut q => q.page_of_batches(query, a, present)? }
 }
 
-pub fn Engine.batch(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs } fails { Error } {
-    let progress: str = e.progress()
+pub fn Engine.batch(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let present: Present = e.present()
     Shared.with_mutex(e.ledger.queue) { mut q =>
         if q.find_batch(uid) is .Some(i) {
-            if q.find_batches(Query { batches: .Some([uid]) }, a).uids.len() == 1 { return q.show_batch(q.batches[i], progress)? }
+            if q.find_batches(Query { batches: .Some([uid]) }, a).uids.len() == 1 { return q.show_batch(q.batches[i], present)? }
         }
         fail Error.new("batch_not_found", "Batch `$uid` not found.")
     }
+}
+
+/// What the queue doesn't know about the current batch, as the API shows it.
+struct Present {
+    progress: str = "null"
+    stats: std.json.Value = .Null
+}
+
+priv fn Engine.present(e: Engine) -> Present needs { std.sys.Clock } {
+    let started: Option<i64> = Shared.with_mutex(e.ledger.queue) { mut q => match q.doing { .Some(d) => .Some(d.started), .None => .None } }
+    let stats: Vec<(str, std.json.Value)> = match started { .Some(t) => [trace(now() - t)], .None => [] }
+    stats.append_move(move e.asked_so_far())
+    Present { progress: e.progress(), stats: object_of(move stats) }
+}
+
+/// The requests to embedders that the current batch needed, if any.
+fn Engine.asked_so_far(e: Engine) -> Vec<(str, std.json.Value)> {
+    let t: sic.embedders.Tally = Shared.with_mutex(e.asked) { mut t => t.clone() }
+    if t.total == 0 { return [] }
+    let out = std.json.object()
+    out.push("total", number(t.total))
+    out.push("failed", number(t.failed))
+    if t.error != "" { out.push("lastError", text(t.error)) }
+    [("embedderRequests", std.json.ObjectBuilder.finish(move out))]
 }
 
 /// How far the current batch is, as the API shows it.

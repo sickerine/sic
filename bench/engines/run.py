@@ -98,14 +98,14 @@ def warm(engine, asked, result, save):
         if kind not in engine.able or kind not in asked:
             continue
         # What runs on Java or keeps things in memory needs a while to get fast.
-        until = time.perf_counter() + 5
+        until = time.perf_counter() + 3
         while time.perf_counter() < until:
             for q in asked[kind]:
                 engine.ask(q)
         found = [timed(engine, q, True) for q in asked[kind]]
         result["counts"][kind], result["hits"][kind] = [f[2] for f in found], [len(f[1]) for f in found]
         began, rounds = time.perf_counter(), []
-        while len(rounds) < 9 and (len(rounds) < 5 or time.perf_counter() - began < 5):
+        while len(rounds) < 9 and (len(rounds) < 5 or time.perf_counter() - began < 2):
             rounds.append([timed(engine, q)[0] for q in asked[kind]])
         out[kind] = summary([statistics.median(times) for times in zip(*rounds)])
         print(f"{kind:12} {out[kind]['p50']:9.3f} {out[kind]['p95']:9.3f}", flush=True)

@@ -1,0 +1,519 @@
+namespace sic.index
+
+// The places of a column's entries, bit by bit: groups of 128 have 16 bytes with the lowest bit of each entry, then 16 with the
+// next, up to a width. Where a few places are much more frequent than the others it's done in layers. A layer has codes for a
+// window of places from `base` on, and its highest code stands for any other place. Those entries follow in the next layer, in the
+// same order. The last layer has the places as they are. All numbers little-endian:
+//   head      u32 with the number of layers, u32 with one more than the greatest place
+//   layers    each a u32 with the width, a u32 with `base` and a u64 with the number of entries
+//   then for each layer:
+//     ranks   u32 per 512 entries: how many before them are in the next layer. The last layer has none
+//     planes
+
+/// Entries per group of planes.
+const GROUP: u64 = 128
+/// The most layers there are.
+priv const LAYERS: u64 = 3
+
+@derive(Copy)
+priv struct Layer {
+    width: u64
+    base: u32
+    /// Where its ranks and planes are.
+    ranks: u64
+    planes: u64
+}
+
+/// The places as they are in a file.
+@derive(Copy)
+struct Planes {
+    bytes: [u8]
+    /// One more than the greatest place.
+    total: u32
+    /// The number of the last layer.
+    last: u64
+    layers: [Layer; 3]
+}
+
+@inline
+priv fn ranks_size(entries: u64) -> u64 { (entries / 512 + 1) * 4 }
+
+fn Planes.open(b: [u8]) -> Planes {
+    let n: u64 = std.bytes.load_u32_le(b, 0).to_u64()
+    let layers: [Layer; 3] = [Layer { width: 0, base: 0, ranks: 0, planes: 0 }; 3]
+    let at: u64 = 8 + n * 16
+    for i in 0..n {
+        let head: u64 = 8 + i * 16
+        let width: u64 = std.bytes.load_u32_le(b, head).to_u64()
+        let entries: u64 = std.bytes.load_u64_le(b, head + 8)
+        let ranks: u64 = at
+        if i + 1 < n { at += ranks_size(entries) }
+        layers[i] = Layer { width, base: std.bytes.load_u32_le(b, head + 4), ranks, planes: at }
+        at += (entries + GROUP - 1) / GROUP * width * 16
+    }
+    Planes { bytes: b, total: std.bytes.load_u32_le(b, 4), last: n - 1, layers }
+}
+
+// ---- bits ----
+
+/// What `spread` and `squeeze` do to half a byte: the index is the mask times 16 plus the bits.
+priv const SPREAD: [u8; 256] = half_table(true)
+priv const SQUEEZE: [u8; 256] = half_table(false)
+
+priv fn half_table(spread: bool) -> [u8; 256] {
+    let out: [u8; 256] = [0u8; 256]
+    for mask in 0..16u64 {
+        for bits in 0..16u64 {
+            let (r, k) = (0u8, 0u32)
+            for i in 0..4u32 {
+                if (mask >> i) & 1 == 0 { continue }
+                if spread { r |= (((bits >> k) & 1) << i).to_u8() } else { r |= (((bits >> i) & 1) << k).to_u8() }
+                k += 1
+            }
+            out[mask * 16 + bits] = r
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn low_bits(n: u64) -> u64 { if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 } }
+
+/// Moves the lowest bits of `x` to where `mask` has its ones.
+@inline
+priv fn spread(x: u64, mask: u64) -> u64 {
+    if x == 0 { return 0 }
+    let (left, out) = (x, 0u64)
+    for i in 0..16u64 {
+        let m: u64 = (mask >> (i * 4)) & 15
+        out |= SPREAD[m * 16 + (left & 15)].to_u64() << (i * 4)
+        left >>= m.popcount()
+    }
+    out
+}
+
+/// Puts the bits of `x` where `mask` has ones next to each other, the lowest first.
+@inline
+priv fn squeeze(x: u64, mask: u64) -> u64 {
+    if x & mask == 0 { return 0 }
+    let (out, n) = (0u64, 0u64)
+    for i in 0..16u64 {
+        let m: u64 = (mask >> (i * 4)) & 15
+        out |= SQUEEZE[m * 16 + ((x >> (i * 4)) & 15)].to_u64() << (n & 63)
+        n += m.popcount()
+    }
+    out
+}
+
+/// Up to 64 bits from the bit `at` on.
+@inline(always)
+priv fn bits_at(b: [u8], at: u64, n: u64) -> u64 {
+    let (i, k) = (at >> 6, at & 63)
+    let x: u64 = word(b, i) >> k
+    if k + n > 64 { x |= word(b, i + 1) << (64 - k) }
+    x & low_bits(n)
+}
+
+@inline(always)
+fn or_word(mut b: [u8], i: u64, x: u64) { for j in 0..8 { b[i * 8 + j] |= (x >> (j * 8)).to_u8() } }
+
+/// Bits put one after another from a word on, the lowest first.
+struct Stream { word: u64, held: u64, n: u64 }
+
+@inline(always)
+fn Stream.from(at: u64) -> Stream { Stream { word: at >> 6, held: 0, n: at & 63 } }
+
+/// Adds the lowest `k` bits of `x`, which has no others.
+@inline(always)
+fn Stream.add(mut s: Stream, mut to: [u8], x: u64, k: u64) {
+    s.held |= x << s.n
+    if s.n + k < 64 { s.n += k; return }
+    set_word(mut to, s.word, s.held)
+    s.word += 1
+    s.held = if s.n == 0 { 0 } else { x >> (64 - s.n) }
+    s.n = s.n + k - 64
+}
+
+/// Writes the last ones.
+@inline(always)
+fn Stream.end(s: Stream, mut to: [u8]) { if s.n > 0 { set_word(mut to, s.word, s.held) } }
+
+@inline(always)
+priv fn set_word(mut b: [u8], i: u64, x: u64) { for j in 0..8 { b[i * 8 + j] = (x >> (j * 8)).to_u8() } }
+
+/// Bits of 0 or 1 that a number's bits spread over a vector.
+@inline(always)
+priv fn all_or_none(x: u32, b: u64) -> simd<u8, 16> { std.simd.u8x16.splat(if (x >> b.to_u32()) & 1 == 1 { 255 } else { 0 }) }
+
+// ---- one layer ----
+
+/// Adds the entries with a code in `[lo, hi)`, from group `g` on, to `out`.
+priv fn Planes.compare(p: Planes, l: u64, lo: u32, hi: u32, g: u64, mut out: [u8]) {
+    let w: u64 = p.layers[l].width
+    let full: bool = hi.to_u64() >> w.to_u32() != 0
+    if lo == 0 && full {
+        for i in 0..out.len() { out[i] = 255 }
+        return
+    }
+    let planes: [u8] = p.bytes
+    let at: u64 = p.layers[l].planes + g * w * 16
+    let n: u64 = out.len() / 16
+    let all: simd<u8, 16> = std.simd.u8x16.splat(255)
+    let none: simd<u8, 16> = std.simd.u8x16.splat(0)
+    let a: [simd<u8, 16>; 32] = [none; 32]
+    let z: [simd<u8, 16>; 32] = [none; 32]
+    for b in 0..w {
+        a[b] = all_or_none(lo, b)
+        z[b] = all_or_none(hi, b)
+    }
+    if hi == lo + 1 {
+        for i in 0..n {
+            let same: simd<u8, 16> = all
+            for b in 0..w {
+                same = same & ~(std.simd.u8x16.load(planes, at + (i * w + b) * 16) ^ a[b])
+                // Most groups don't have the value, which a few bits show.
+                if b % 4 == 3 && (same == none).all() { break }
+            }
+            std.simd.u8x16.store(std.simd.u8x16.load(out, i * 16) | same, mut out, i * 16)
+        }
+        return
+    }
+    if lo == 0 || full {
+        // Only one side to compare with; the other way round for the lower one.
+        let flip: simd<u8, 16> = if full { all } else { none }
+        for i in 0..n {
+            let same: simd<u8, 16> = all
+            let less: simd<u8, 16> = none
+            let b: u64 = w
+            while b > 0 {
+                b -= 1
+                let x: simd<u8, 16> = std.simd.u8x16.load(planes, at + (i * w + b) * 16)
+                let y: simd<u8, 16> = if full { a[b] } else { z[b] }
+                less = less | (same & ~x & y)
+                same = same & ~(x ^ y)
+            }
+            std.simd.u8x16.store(std.simd.u8x16.load(out, i * 16) | (less ^ flip), mut out, i * 16)
+        }
+        return
+    }
+    for i in 0..n {
+        let (same, less, same2, less2) = (all, none, all, none)
+        let b: u64 = w
+        while b > 0 {
+            b -= 1
+            let x: simd<u8, 16> = std.simd.u8x16.load(planes, at + (i * w + b) * 16)
+            less = less | (same & ~x & a[b])
+            same = same & ~(x ^ a[b])
+            less2 = less2 | (same2 & ~x & z[b])
+            same2 = same2 & ~(x ^ z[b])
+        }
+        std.simd.u8x16.store(std.simd.u8x16.load(out, i * 16) | (less2 & ~less), mut out, i * 16)
+    }
+}
+
+/// The highest code of a layer, which stands for places it hasn't.
+@inline(always)
+priv fn Layer.top(y: Layer) -> u32 { ((1u64 << y.width) - 1).to_u32() }
+
+/// Which 64 entries from `w` times 64 on are in the next layer.
+@inline
+priv fn Planes.passed(p: Planes, l: u64, w: u64) -> u64 {
+    let y: Layer = p.layers[l]
+    let at: u64 = y.planes + (w >> 1) * y.width * 16 + (w & 1) * 8
+    let x: u64 = std.u64.MAX
+    for b in 0..y.width { x &= std.bytes.load_u64_le(p.bytes, at + b * 16) }
+    x
+}
+
+/// How many entries before `e` are in the next layer.
+priv fn Planes.rank(p: Planes, l: u64, e: u64) -> u64 {
+    let n: u64 = std.bytes.load_u32_le(p.bytes, p.layers[l].ranks + (e >> 9) * 4).to_u64()
+    for w in (e >> 9) * 8..e >> 6 { n += p.passed(l, w).popcount() }
+    if e & 63 != 0 { n += (p.passed(l, e >> 6) & low_bits(e & 63)).popcount() }
+    n
+}
+
+@inline
+priv fn Planes.code(p: Planes, l: u64, e: u64) -> u32 {
+    let y: Layer = p.layers[l]
+    let at: u64 = y.planes + (e >> 7) * y.width * 16 + ((e & 127) >> 3)
+    let s: u8 = (e & 7).to_u8()
+    let x: u32 = 0
+    for b in 0..y.width { x |= ((p.bytes[at + b * 16] >> s) & 1).to_u32() << b.to_u32() }
+    x
+}
+
+/// The codes of a group.
+priv fn Planes.codes(p: Planes, l: u64, g: u64, mut out: [u32; 128]) {
+    let w: u64 = p.layers[l].width
+    let at: u64 = p.layers[l].planes + g * w * 16
+    for i in 0..128 { out[i] = 0 }
+    let k: u64 = 0
+    while k < w {
+        let to: u64 = std.num.min(w, k + 8)
+        for i in 0..16 {
+            let x: u64 = 0
+            for b in k..to { x |= p.bytes[at + b * 16 + i].to_u64() << ((b - k) * 8).to_u32() }
+            x = turn(x)
+            for j in 0..8 { out[i * 8 + j] |= ((x >> (j * 8).to_u32()) & 255).to_u32() << k.to_u32() }
+        }
+        k += 8
+    }
+}
+
+/// Counts entries, given as bits from group `g` on, by code.
+priv fn Planes.count(p: Planes, l: u64, bits: [u8], g: u64, mut counts: [u32]) {
+    let w: u64 = p.layers[l].width
+    if w == 0 {
+        for i in 0..bits.len() / 8 { counts[0] += word(bits, i).popcount().to_u32() }
+        return
+    }
+    if w <= 6 { p.count_split(l, bits, g, mut counts); return }
+    let codes: [u32; 128] = [0u32; 128]
+    for i in 0..bits.len() / 16 {
+        let (x, y) = (word(bits, i * 2), word(bits, i * 2 + 1))
+        if x | y == 0 { continue }
+        p.codes(l, g + i, mut codes)
+        while x != 0 { counts[codes[x.trailing_zeros() & 127].to_u64()] += 1; x &= x - 1 }
+        while y != 0 { counts[codes[(64 + y.trailing_zeros()) & 127].to_u64()] += 1; y &= y - 1 }
+    }
+}
+
+/// Counts by splitting each group by its highest bit, the halves by the next, and so on.
+priv fn Planes.count_split(p: Planes, l: u64, bits: [u8], g: u64, mut counts: [u32]) {
+    let none: simd<u8, 16> = std.simd.u8x16.splat(0)
+    let ones: simd<u8, 16> = std.simd.u8x16.splat(1)
+    let sums: [simd<u32, 4>; 64] = [std.simd.u32x4.splat(0); 64]
+    // Bytes that are added up for as many groups as they have room for.
+    let small: [simd<u8, 16>; 64] = [none; 64]
+    let groups: u64 = bits.len() / 16
+    let sets: [simd<u8, 16>; 64] = [none; 64]
+    let w: u64 = p.layers[l].width
+    let n: u64 = 1u64 << w.to_u32()
+    for i in 0..groups {
+        sets[0] = std.simd.u8x16.load(bits, i * 16)
+        let at: u64 = p.layers[l].planes + (g + i) * w * 16
+        let have: u64 = 1
+        let b: u64 = w
+        while b > 0 {
+            b -= 1
+            let x: simd<u8, 16> = std.simd.u8x16.load(p.bytes, at + b * 16)
+            let j: u64 = have
+            while j > 0 {
+                j -= 1
+                let s: simd<u8, 16> = sets[j & 31]
+                sets[(j * 2 + 1) & 63] = s & x
+                sets[(j * 2) & 63] = s & ~x
+            }
+            have *= 2
+        }
+        for j in 0..n { small[j & 63] = small[j & 63] + std.simd.u8x16.popcount(sets[j & 63]) }
+        if i % 31 == 30 || i + 1 == groups {
+            for j in 0..n {
+                sums[j & 63] = std.simd.u8x16.udot(sums[j & 63], small[j & 63], ones)
+                small[j & 63] = none
+            }
+        }
+    }
+    for j in 0..std.num.min(n, counts.len()) { counts[j] += std.simd.u32x4.reduce_add(sums[j]) }
+}
+
+// ---- all layers ----
+
+/// An entry's place.
+@inline
+fn Planes.at(p: Planes, e: u64) -> u32 { if p.last == 0 { p.code(0, e) } else { p.deeper(0, e) } }
+
+priv fn Planes.deeper(p: Planes, first: u64, e: u64) -> u32 {
+    let (l, i) = (first, e)
+    while l < p.last {
+        let x: u32 = p.code(l, i)
+        if x != p.layers[l].top() { return p.layers[l].base + x }
+        i = p.rank(l, i)
+        l += 1
+    }
+    p.code(l, i)
+}
+
+/// Adds the entries with a place in `[lo, hi)`, from group `g` on, to `out`. After the last entry it can be anything.
+fn Planes.scan(p: Planes, lo: u32, hi: u32, g: u64, mut out: [u8], l: u64 = 0) {
+    if l == p.last { p.compare(l, lo, hi, g, mut out); return }
+    let y: Layer = p.layers[l]
+    let end: u32 = y.base + y.top()
+    let (a, z) = (std.num.max(lo, y.base), std.num.min(hi, end))
+    if a < z { p.compare(l, a - y.base, z - y.base, g, mut out) }
+    if lo >= y.base && hi <= end { return }
+    let passed: Vec<u8> = Vec.filled<u8>(out.len(), 0)
+    p.compare(l, y.top(), y.top() + 1, g, mut passed)
+    let whole_below: bool = y.base == 0 || (lo == 0 && hi >= y.base)
+    let whole_above: bool = end >= p.total || (hi >= p.total && lo <= end)
+    if whole_below && whole_above {
+        for i in 0..out.len() / 8 { or_word(mut out, i, word(passed, i)) }
+        return
+    }
+    let n: u64 = 0
+    for i in 0..passed.len() / 8 { n += word(passed, i).popcount() }
+    if n == 0 { return }
+    let from: u64 = p.rank(l, g * GROUP)
+    let some: Vec<u8> = Vec.filled<u8>(((from & 127) + n + 127) / 128 * 16, 0)
+    p.scan(lo, hi, from >> 7, mut some, l + 1)
+    let at: u64 = from & 127
+    for i in 0..passed.len() / 8 {
+        let m: u64 = word(passed, i)
+        if m == 0 { continue }
+        let k: u64 = m.popcount()
+        let x: u64 = bits_at(some, at, k)
+        at += k
+        if x != 0 { or_word(mut out, i, spread(x, m)) }
+    }
+}
+
+/// The places of a group's entries. After the last entry it can be anything.
+fn Planes.unpack(p: Planes, g: u64, mut out: [u32; 128], l: u64 = 0) {
+    p.codes(l, g, mut out)
+    if l == p.last { return }
+    let y: Layer = p.layers[l]
+    let (top, have, next) = (y.top(), std.u64.MAX, std.u64.MAX)
+    let some: [u32; 128] = [0u32; 128]
+    for i in 0..128 {
+        if out[i] != top { out[i] += y.base; continue }
+        if next == std.u64.MAX { next = p.rank(l, g * GROUP) }
+        if next >> 7 != have {
+            have = next >> 7
+            p.unpack(have, mut some, l + 1)
+        }
+        out[i] = some[next & 127]
+        next += 1
+    }
+}
+
+/// Counts entries, given as bits from group `g` on, by place.
+fn Planes.tally(p: Planes, bits: [u8], g: u64, mut counts: Vec<u32>, l: u64 = 0) {
+    let some: u64 = 0
+    for i in 0..bits.len() / 8 { some += word(bits, i).popcount() }
+    if some == 0 { return }
+    // Going through all of them takes the same for any number of documents.
+    if some * 24 < bits.len() * 8 {
+        for i in 0..bits.len() / 8 {
+            let x: u64 = word(bits, i)
+            while x != 0 {
+                counts[p.deeper(l, g * GROUP + i * 64 + x.trailing_zeros()).to_u64()] += 1
+                x &= x - 1
+            }
+        }
+        return
+    }
+    if l == p.last {
+        p.count(l, bits, g, mut counts)
+        return
+    }
+    let y: Layer = p.layers[l]
+    let own: Vec<u32> = Vec.filled<u32>(y.top().to_u64() + 1, 0)
+    p.count(l, bits, g, mut own)
+    for i in 0..y.top().to_u64() { if own[i] > 0 { counts[y.base.to_u64() + i] += own[i] } }
+    if own[y.top().to_u64()] == 0 { return }
+    let from: u64 = p.rank(l, g * GROUP)
+    let next: Vec<u8> = Vec.filled<u8>((bits.len() * 8 + 255) / 128 * 16, 0)
+    let stream = Stream.from(from & 127)
+    let n: u64 = from & 127
+    for i in 0..bits.len() / 8 {
+        let m: u64 = p.passed(l, g * 2 + i)
+        stream.add(mut next, squeeze(word(bits, i), m), m.popcount())
+        n += m.popcount()
+    }
+    stream.end(mut next)
+    next.truncate((n + 127) / 128 * 16)
+    p.tally(next, from >> 7, mut counts, l + 1)
+}
+
+// ---- writing ----
+
+/// The widths and bases of layers, and how many bits they take.
+struct Plan { layers: Vec<(u32, u32)>, bits: u64 }
+
+/// Finds layers for entries that have each place as often as `counts` says.
+///
+/// More of them make it slower to look at, so each has to save a tenth.
+fn Plan.of(counts: [u32]) -> Plan {
+    let n: u64 = 0
+    for c in counts { n += c.to_u64() }
+    let width: u32 = if counts.len() < 2 { 0 } else { width_of((counts.len() - 1).to_u32()) }
+    // With this many places none can be frequent, or it takes too long to try them all.
+    if n < counts.len() * 4 { return Plan { layers: [(width, 0)], bits: n * width.to_u64() } }
+    plan(counts, n, width, if counts.len() <= 4096 { LAYERS } else { 2 })
+}
+
+priv fn plan(counts: [u32], n: u64, width: u32, most: u64) -> Plan {
+    let best = Plan { layers: [(width, 0)], bits: n * width.to_u64() }
+    if most == 1 { return best }
+    let before: Vec<u64> = Vec.with_capacity<u64>(counts.len() + 1)
+    before.push(0)
+    for i in 0..counts.len() { before.push(before[i] + counts[i].to_u64()) }
+    for w in 1..width {
+        let size: u64 = std.num.min((1u64 << w) - 1, counts.len())
+        let (some, base) = (0u64, 0u64)
+        for i in 0..counts.len() - size + 1 {
+            if before[i + size] - before[i] > some { some = before[i + size] - before[i]; base = i }
+        }
+        let bits: u64 = n * w.to_u64() + n / 16
+        if bits * 10 >= best.bits * 9 { break }
+        let rest: Vec<u32> = counts.to_vec()
+        for i in base..base + size { rest[i] = 0 }
+        let next = plan(rest, n - some, width, most - 1)
+        if (bits + next.bits) * 10 >= best.bits * 9 { continue }
+        let layers: Vec<(u32, u32)> = [(w, base.to_u32())]
+        layers.append_copy(next.layers)
+        best = Plan { layers, bits: bits + next.bits }
+    }
+    best
+}
+
+/// Writes places below `total` by a plan.
+fn push_planes(mut out: std.bytes.Bytes, places: Vec<u32>, total: u32, plan: Plan) {
+    let start: u64 = out.len()
+    out.push_u32_le(plan.layers.len().to_u32())
+    out.push_u32_le(total)
+    out.resize(start + 8 + plan.layers.len() * 16, 0)
+    let left: Vec<u32> = []
+    for l in 0..plan.layers.len() {
+        let (width, base) = plan.layers[l]
+        let own: [u32] = if l == 0 { places.view_of() } else { left.view_of() }
+        let head: u64 = start + 8 + l * 16
+        out.put_u64_le(head, width.to_u64() | (base.to_u64() << 32))
+        out.put_u64_le(head + 8, own.len())
+        if l + 1 == plan.layers.len() { push_codes(mut out, own, width.to_u64()); return }
+        let top: u32 = ((1u64 << width) - 1).to_u32()
+        let (codes, next) = (Vec.with_capacity<u32>(own.len()), Vec.new<u32>())
+        for i in 0..own.len() {
+            if i % 512 == 0 { out.push_u32_le(next.len().to_u32()) }
+            let x: u32 = own[i]
+            if x >= base && x - base < top { codes.push(x - base) } else { codes.push(top); next.push(x) }
+        }
+        if own.len() % 512 == 0 { out.push_u32_le(next.len().to_u32()) }
+        push_codes(mut out, codes, width.to_u64())
+        left = move next
+    }
+}
+
+priv fn push_codes(mut out: std.bytes.Bytes, codes: [u32], width: u64) {
+    let g: u64 = 0
+    while g < codes.len() {
+        let at: u64 = out.len()
+        out.resize(at + width * 16, 0)
+        let to: [u8] = out.slice_mut(at, at + width * 16)
+        for i in 0..16 {
+            let row: u64 = g + i * 8
+            if row >= codes.len() { break }
+            let n: u64 = std.num.min(codes.len() - row, 8)
+            let k: u64 = 0
+            while k < width {
+                let x: u64 = 0
+                for j in 0..n { x |= ((codes[row + j] >> k.to_u32()) & 255).to_u64() << (j * 8).to_u32() }
+                x = turn(x)
+                for b in k..std.num.min(width, k + 8) { to[b * 16 + i] = (x >> ((b - k) * 8).to_u32()).to_u8() }
+                k += 8
+            }
+        }
+        g += GROUP
+    }
+}
