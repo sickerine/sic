@@ -246,16 +246,22 @@ def warm(side, some, others):
     return [statistics.median(t) for t in zip(*rounds)], len(some) - len(asked), {}
 
 
+def evict(side):
+    """Drops a side's files from memory. What another program has mapped stays, and then nothing here is cold."""
+    left, whole = side.evict(), sum(machine.sizes(machine.files(side.data)).values())
+    if left > whole / 100:
+        sys.exit(f"{side.label}: {left / 1e6:,.0f} of {whole / 1e6:,.0f} MB stay in memory, so another program has these files open. Give the race a copy of its own.")
+
+
 def cold(side, some, others, always=True):
     """Java is slow until it has compiled what it runs often, so both sides get other questions first."""
     side.start()
     ask, times, reads, refused = side.asker(), [], [], 0
     possible(ask, others)
-    # What another program has mapped stays in memory, so the files have to be this race's own.
-    left = side.evict()
+    evict(side)
     for q in some[-50:] if always else some:
         if always:
-            left = max(left, side.evict())
+            evict(side)
         before = side.read()
         try:
             times.append(ask(None, q))
@@ -263,7 +269,7 @@ def cold(side, some, others, always=True):
             refused += 1
             continue
         reads.append([b - a for a, b in zip(before, side.read())])
-    return times, refused, {"read": statistics.fmean(r[0] for r in reads), "reads": statistics.fmean(r[1] for r in reads), "left": left} if reads else {}
+    return times, refused, {"read": statistics.fmean(r[0] for r in reads), "reads": statistics.fmean(r[1] for r in reads)} if reads else {}
 
 
 def once(side, some, others):
