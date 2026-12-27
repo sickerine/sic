@@ -122,7 +122,7 @@ for reading the current chunk. The estimate depends on the distribution of
 values and keys. Zero means the allowance is too small for training.
 
 Start `let trainer = sic.documents.Trainer.new(n, expected_rows)` with the
-actual sample count. Feed the sample in order with `trainer.add(rows)?` for
+actual sample count, or `rows_to_learn(expected_rows)` if that's fewer. Feed the sample in order with `trainer.add(rows)?` for
 each chunk of JSON strings. Read the same rows in the same order again with
 `trainer.replay(rows)?`. The chunk boundaries may differ. Finish with
 `let bytes = sic.documents.Trainer.finish(move trainer)?`. Each pass must

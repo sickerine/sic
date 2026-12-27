@@ -1,0 +1,246 @@
+namespace sic.index
+
+// Ranking can't reach the disk. Where it learns the places of many reads at once, it leaves word for a thread that can,
+// which asks for all of them while ranking waits for the first. Nothing depends on whether anybody follows a hint.
+
+/// What a search is about to read.
+pub struct Upcoming {
+    /// The directory of the store it's about.
+    pub dir: str
+    priv generation: u64
+    // These lists, all of them or where they have the documents, and then also the positions there.
+    priv lists: Vec<Listed> = []
+    priv positions: bool = false
+    priv docs: Vec<u32> = []
+    priv rows: RowPart = .Nothing
+}
+
+// What's read of the documents besides the lists.
+enum RowPart { Nothing, Counts, Records }
+
+// How many places to look at before a hint is given, and the most rows and lists of one.
+const SAMPLES: u64 = 6
+// Fewer documents and lists than this aren't worth a hint.
+priv const FEW_PLACES: u64 = 8
+priv const MOST_AHEAD: u64 = 16384
+priv const MOST_LISTS: u64 = 4096
+// Of more short lists than this the positions aren't asked for, since most don't have a document that's wanted.
+priv const SHORT_LISTS: u64 = 512
+// After so many hints about nothing that was missing, the next ones have to prove that something is.
+priv const USELESS: u64 = 8
+
+/// Leaves hints here from now on.
+pub fn Store.hinting(move s: Store, move to: std.sync.Sink<Upcoming>) -> Store {
+    let Store { dir, pool, writer, stops, logged, hints } = move s
+    drop_sink(move hints)
+    Store { dir, pool: move pool, writer: move writer, stops: move stops, logged, hints: .Some(move to) }
+}
+
+fn share_sink(s: view Option<std.sync.Sink<Upcoming>>) -> Option<std.sync.Sink<Upcoming>> { if s is .Some(x) { .Some(x.share()) } else { .None } }
+
+fn drop_sink(move s: Option<std.sync.Sink<Upcoming>>) { if move s is .Some(x) { std.sync.Sink.release(move x) } }
+
+/// Asks the disk for what a hint says, if the index is still the same. Whoever left it goes by the clock, which other programs
+/// can disturb. `useless` counts the hints in a row that were about nothing the disk had to read. After a few it looks for itself first.
+pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64) needs { std.sys.Fs } fails { Error } {
+    let now = s.snapshot()?
+    defer Snapshot.close(move now)
+    if now.generation() != h.generation { return }
+    if useless >= USELESS {
+        // Ranking has read the places it looked at, so these are others.
+        let before = waited()
+        let missing = !h.lists.is_empty() && now.waits_for_lists(h.lists.len(), h.docs, h.positions, true, { i => h.lists[i] })
+        if !missing && !(h.rows is .Nothing) { missing = now.waits_for_rows(h.docs, h.rows is .Counts, true) }
+        if !missing || (before is .Some(n) && waited() == .Some(n)) { return }
+    }
+    let before = fetched()
+    let a = Ahead { cold: true }
+    if !h.lists.is_empty() { now.ask_for_lists(h, mut a) }
+    if !(h.rows is .Nothing) {
+        let rows: Vec<RowHint> = []
+        for doc in h.docs { if now.place(doc) is .Some(p) { rows.push(RowHint { piece: p.piece, local: p.local }) } }
+        now.state.prefetch_rows(mut rows, h.rows is .Counts, mut a)
+    }
+    useless = if before is .Some(n) && fetched() == .Some(n) { useless + 1 } else { 0 }
+}
+
+// First all of the short lists and where the blocks of the long ones are, then those blocks.
+fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sys.Fs } {
+    let reads: Vec<Read> = []
+    let short = 0u64
+    for l in h.lists { if l.list.df <= POSTING_BLOCK { short += 1 } }
+    for l in h.lists {
+        let start = s.state.files[l.piece].sections.words + l.list.docs
+        if l.list.df <= POSTING_BLOCK {
+            let size = 2 * l.list.df + 4
+            reads.push(Read { piece: l.piece, start, end: start + size })
+            if h.positions && short <= SHORT_LISTS {
+                let at = s.state.files[l.piece].sections.words + l.list.places
+                reads.push(Read { piece: l.piece, start: at, end: at + size })
+            }
+        } else { reads.push(Read { piece: l.piece, start, end: start + std.num.min(l.list.blocks() * l.list.width.to_u64(), WHOLE_LIST) }) }
+    }
+    s.state.request(mut reads, a.most, 4096)
+    reads.clear()
+    for l in h.lists {
+        if l.list.df <= POSTING_BLOCK { continue }
+        let seg = s.segment(l.piece)
+        let b = seg.words()
+        let base = s.state.files[l.piece].sections.words
+        if h.docs.is_empty() {
+            let last = l.list.block_bytes(b, l.list.blocks() - 1).1
+            reads.push(Read { piece: l.piece, start: base + l.list.offsets(b, 0).0, end: base + last })
+            continue
+        }
+        let (from, to) = s.within(l.piece, h.docs)
+        let block = 0u64
+        let before = std.u64.MAX
+        for doc in h.docs[from..to] {
+            block = l.list.jump(b, block, seg.lower_bound(doc))
+            if block == l.list.blocks() { break }
+            if block == before { continue }
+            before = block
+            let (x, y) = l.list.block_bytes(b, block)
+            reads.push(Read { piece: l.piece, start: base + x, end: base + y })
+            if h.positions {
+                let (x, y) = l.list.block_places(b, block)
+                reads.push(Read { piece: l.piece, start: base + x, end: base + y })
+            }
+        }
+    }
+    s.state.request(mut reads, a.most, 4096)
+}
+
+// Which of these documents, in ascending order, can be in this segment.
+priv fn Snapshot.within(s: Snapshot, piece: u64, docs: [u32]) -> (u64, u64) {
+    let p = s.pieces()[piece]
+    (docs.partition_point({ d => d < p.first }), docs.partition_point({ d => d <= p.last }))
+}
+
+fn Snapshot.leave_word(s: Snapshot, move lists: Vec<Listed>, docs: [u32], positions: bool, move rows: RowPart) {
+    if s.hints is .Some(to) {
+        let some = docs[..std.num.min(docs.len, MOST_AHEAD)].to_vec()
+        // With many waiting already, this one would come too late.
+        let _ = to.try_send(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, positions, docs: some, rows })
+    }
+}
+
+// Which one to look at next. There are `others` than those looked at first.
+priv fn sample(turn: u64, n: u64, others: bool) -> u64 { ((2 * turn + if others { 1u64 } else { 0u64 }) * n) / (2 * SAMPLES) }
+
+// Reads a byte, for its page.
+@inline
+priv fn touch(b: [u8], at: u64) { let _ = std.u8.black_box(b[at]) }
+
+// Whether reading the counts or records of a few of these documents has to wait for the disk, as the clock says.
+fn Snapshot.waits_for_rows(s: Snapshot, docs: [u32], counts: bool, others: bool = false) -> bool {
+    if docs.is_empty() || !std.os.linux() { return false }
+    let before = std.u64.MAX
+    for turn in 0..SAMPLES {
+        let i = sample(turn, docs.len, others)
+        if i == before { continue }
+        before = i
+        let .Some(p) = s.place(docs[i]) else { continue }
+        let r = s.state.files[p.piece].sections
+        let seg = s.segment(p.piece)
+        let began = std.perf.now_ns()
+        if counts && r.layout.columns != 0 {
+            if seg.first_span(p.local) == 255 || (r.layout.columns > 2 && (r.layout.spans == 0 || seg.has_count(p.local))) {
+                touch(seg.file, r.layout.ends + narrow_block(seg.file, r.layout.ends, r.layout.rest, seg.docs.to_u64(), p.local.to_u64()).0)
+            }
+        } else if !counts || r.layout.spans == 0 || seg.first_span(p.local) == 255 || seg.has_count(p.local) {
+            let (table, end, data) = if counts { (r.layout.lengths, r.lists, r.words) } else { (r.table, r.columns - 8, r.records) }
+            if (try sic.documents.span(seg.file[table..end], p.local)) is .Ok((from, to)) { if to > from { touch(seg.file, data + from) } }
+        }
+        if std.perf.now_ns() - began > WAIT { return true }
+    }
+    false
+}
+
+// The same for these lists, or for where they have these documents.
+priv fn Snapshot.waits_for_lists(s: Snapshot, total: u64, docs: [u32], positions: bool, others: bool, list: (u64) -> Listed) -> bool {
+    let before = std.u64.MAX
+    for turn in 0..SAMPLES {
+        let i = sample(turn, total, others)
+        if i == before && docs.is_empty() { continue }
+        before = i
+        let l = list(i)
+        let seg = s.segment(l.piece)
+        let b = seg.words()
+        let began = std.perf.now_ns()
+        let (x, y) = (l.list.docs, l.list.places)
+        if !docs.is_empty() && l.list.df > POSTING_BLOCK {
+            let (from, to) = s.within(l.piece, docs)
+            if from == to { continue }
+            let block = l.list.jump(b, 0, seg.lower_bound(docs[from + sample(turn, to - from, others)]))
+            if block == l.list.blocks() { continue }
+            let (rows, places, _) = l.list.offsets(b, block)
+            x = rows
+            y = places
+        }
+        touch(b, x)
+        if positions { touch(b, y) }
+        if std.perf.now_ns() - began > WAIT { return true }
+    }
+    false
+}
+
+/// Says that these documents are read next. True if they weren't in memory.
+pub fn Snapshot.expect_records(s: Snapshot, docs: [u32]) -> bool {
+    if s.hints is .None || !std.os.linux() || docs.len < 2 || !s.waits_for_rows(docs, false) { return false }
+    s.leave_word([], docs, false, move RowPart.Records)
+    true
+}
+
+/// Says that the word counts of the documents with this word are read next, from window `n` on: of about a thousand, or of those that
+/// `bits` chooses in this window. Gives the number of the window to call it again for, which is none that exists if they're in memory.
+pub fn Postings.expect(p: Postings, s: Snapshot, n: u64, bits: [u64]) -> u64 {
+    if s.hints is .None || !std.os.linux() { return std.u64.MAX }
+    let next = n + if bits.is_empty() { std.num.max(1, (s.windows() << 10) / std.num.max(1, p.df())) } else { 1u64 }
+    let base = n << 16
+    let end = std.num.min(END_DOC, next.saturating_mul(65536))
+    if end <= base { return std.u64.MAX }
+    let lists = p.covering(s, base.to_u32(), end)
+    if lists.is_empty() { return next }
+    let some: Vec<u32> = []
+    for turn in 0..SAMPLES {
+        let l = lists[sample(turn, lists.len, false)]
+        let c = l.list.cursor(l.piece)
+        c.seek(s.segment(l.piece), (base + sample(turn, end - base, false)).to_u32())
+        if c.doc < end && selected(bits, c.doc - base) { some.push(c.doc.to_u32()) }
+    }
+    if some.is_empty() { return next }
+    if !s.waits_for_rows(some, true) { return std.u64.MAX }
+    let docs: Vec<u32> = []
+    p.ids(s, Window { start: base.to_u32(), end }, mut docs)
+    if !bits.is_empty() { docs.retain { id => selected(bits, id.to_u64() - base) } }
+    s.leave_word([], docs, false, move RowPart.Counts)
+    next
+}
+
+/// Says that the lists of some of these words are read next, or of all if none are named. With documents, in ascending order, it's
+/// about where the lists have those, with the positions and the documents' word counts if they're read too.
+/// True if they weren't in memory.
+pub fn Snapshot.expect_lists(s: Snapshot, words: [Postings], some: [u64], docs: [u32] = [], positions: bool = false, counts: bool = false) -> bool {
+    if s.hints is .None || !std.os.linux() { return false }
+    let n = if some.is_empty() { words.len } else { some.len }
+    let total = 0u64
+    for i in 0..n { total += words[if some.is_empty() { i } else { some[i] }].lists.len() }
+    // Waiting for a few takes no longer than looking.
+    if total == 0 || (!docs.is_empty() && total * docs.len < FEW_PLACES) { return false }
+    let missing = s.waits_for_lists(total, docs, positions, false) { i =>
+        let (k, j) = (0u64, i)
+        while j >= words[if some.is_empty() { k } else { some[k] }].lists.len() {
+            j -= words[if some.is_empty() { k } else { some[k] }].lists.len()
+            k += 1
+        }
+        words[if some.is_empty() { k } else { some[k] }].lists[j]
+    }
+    if !missing && !(counts && s.waits_for_rows(docs, true)) { return false }
+    let lists: Vec<Listed> = []
+    for i in 0..n {
+        for l in words[if some.is_empty() { i } else { some[i] }].lists { if lists.len() < MOST_LISTS { lists.push(l) } }
+    }
+    s.leave_word(move lists, docs, positions, move (if counts { RowPart.Counts } else { RowPart.Nothing }))
+    true
+}
