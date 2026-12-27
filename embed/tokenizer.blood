@@ -3,14 +3,16 @@ namespace sic.embed
 // What a model's `tokenizer.json` says, laid out as sections so that it can be used where it is
 // mapped: the numbers below, the special strings, the pieces as a trie, and what else the kind
 // needs. For WordPiece that's a table of whole words and the pieces of ASCII marks; for Unigram
-// the replacements of characters and the score of every piece.
+// the replacements of characters and the score of every piece; for joined pairs a table of these and the
+// pieces of single bytes.
 
 /// A model file that can't be used, and why.
 pub struct Error { pub why: str }
 
-/// How a word becomes pieces: the longest first (BERT), or the likeliest together (XLM-RoBERTa).
+/// How a word becomes pieces: the longest first (BERT), the likeliest together (XLM-RoBERTa), or by joining
+/// pairs, starting from bytes (ModernBERT) or from characters, with marks for spaces (Gemma).
 @derive(Copy, Eq)
-enum Method { WordPiece, Unigram }
+enum Method { WordPiece, Unigram, Bytes, Marks }
 
 /// A model's tokenizer, over the bytes that [[Tokenizer.pack]] makes.
 pub struct Tokenizer {
@@ -26,15 +28,18 @@ pub struct Tokenizer {
     split: bool
     /// Several spaces count as one.
     single: bool
+    /// Capitals and accents stay.
+    cased: bool
     priv size: u32
-    /// Strings like `[SEP]`, which stand for themselves wherever they are in a text: of each its
-    /// number, whether it takes the white space before it, its length, and its bytes.
-    special: [u8]
+    /// Strings like `[SEP]`, which stand for themselves wherever they are in a text, as a trie: twice their
+    /// number, plus 1 if one takes the white space before it. The second set is looked for once the text is composed.
+    priv special: [u8]
+    /// For joined pairs only the characters that are pieces.
     trie: [u8]
     /// WordPiece: the pieces of up to 16 bytes that start a word, to find whole words at once.
-    /// Unigram: a trie of the characters to replace.
+    /// Unigram: a trie of the characters to replace. Joined pairs: these pairs.
     table: [u8]
-    /// WordPiece: the pieces of single ASCII characters. Unigram: the replacements.
+    /// WordPiece: the pieces of single ASCII characters. Unigram: the replacements. Joined pairs: the piece of each byte.
     marks: [u8]
     /// Of each piece, in double precision, and then that of an unknown character.
     scores: [u8]
@@ -42,7 +47,7 @@ pub struct Tokenizer {
 
 fn bad(why: str) -> Error { Error { why: "tokenizer.json: $why" } }
 
-/// Lays out a `tokenizer.json`. Anything but uncased WordPiece and Unigram is refused.
+/// Lays out a `tokenizer.json`. What the original would do otherwise is refused.
 pub fn Tokenizer.pack(json: [u8]) -> std.bytes.Bytes fails { Error } {
     try { pack_tokenizer(json)? } catch {
         std.json.Bad { .. } => fail bad("not the JSON of a tokenizer"),
@@ -59,11 +64,11 @@ pub fn Tokenizer.open(file: [u8]) -> Tokenizer from { file } fails { Error } {
     let table: [u8] = next_section(file, mut at)?
     let marks: [u8] = next_section(file, mut at)?
     let scores: [u8] = next_section(file, mut at)?
-    if head.len() != 32 { fail Error { why: "the model's file is damaged" } }
+    if head.len() != 36 { fail Error { why: "the model's file is damaged" } }
     Tokenizer {
-        method: if whole(head, 0) == 0 { .WordPiece } else { .Unigram }
+        method: match whole(head, 0) { 0 => .WordPiece, 1 => .Unigram, 2 => .Bytes, _ => .Marks }
         size: whole(head, 1), unknown: whole(head, 2), first: whole(head, 3), last: whole(head, 4), most: whole(head, 5).to_u64()
-        split: whole(head, 6) == 1, single: whole(head, 7) == 1, special, trie, table, marks, scores
+        split: whole(head, 6) == 1, single: whole(head, 7) == 1, cased: whole(head, 8) == 1, special, trie, table, marks, scores
     }
 }
 
@@ -73,7 +78,9 @@ pub fn Tokenizer.len(t: Tokenizer) -> u64 { t.size.to_u64() }
 priv fn pack_tokenizer(json: [u8]) -> std.bytes.Bytes fails { Error, std.json.Bad } {
     let file = std.json.Cursor.new(json)
     let model = file.field("model")?
-    let special = std.bytes.Bytes.new()
+    let kind: str = model.str_or("type", "")?
+    if kind == "" { kind = if model.opt_field("merges")? is .Some(_) { "BPE" } else { "WordPiece" } }
+    let special: Vec<Vec<(Vec<u8>, u32)>> = [[], []]
     let size: u32 = 0
     if file.opt_field("added_tokens")? is .Some(found) {
         let added = found
@@ -81,10 +88,10 @@ priv fn pack_tokenizer(json: [u8]) -> std.bytes.Bytes fails { Error, std.json.Ba
             let name: str = a.field("content")?.as_str()?
             let id: u32 = a.field("id")?.as_u64()?.to_u32()
             size = std.num.max(size, id + 1)
-            special.push_u32_le(id)
-            special.push_u32_le(if a.bool_or("lstrip", false)? { 1 } else { 0 })
-            special.push_u32_le(name.len().to_u32())
-            special.push_str(name)
+            if id >= 1 << 30 { fail bad("a piece has too high a number") }
+            if a.bool_or("rstrip", false)? || a.bool_or("single_word", false)? { fail bad("the string `$name` is looked for in a way that isn't supported") }
+            let set: u64 = if kind == "BPE" && a.bool_or("normalized", false)? { 1 } else { 0 }
+            special[set].push((std.bytes.of_str(name), id * 2 + (if a.bool_or("lstrip", false)? { 1 } else { 0 })))
         }
     }
     let (first, last) = ends(file)?
@@ -92,15 +99,22 @@ priv fn pack_tokenizer(json: [u8]) -> std.bytes.Bytes fails { Error, std.json.Ba
         .Some(t) => t.field("max_length")?.as_u64()?.to_u32(),
         .None => 0,
     }
-    let parts: Packed = if model.str_or("type", "WordPiece")? == "Unigram" { pack_unigram(file, model)? } else { pack_words(file, model)? }
+    for i in 0..2 { special[i].sort_by({ a, b => std.bytes.cmp(a.0, b.0) }) }
+    let parts: Packed = match kind {
+        "Unigram" => pack_unigram(file, model)?,
+        "BPE" => pack_merges(file, model)?,
+        "WordPiece" => pack_words(file, model)?,
+        _ => fail bad("the method $kind isn't supported"),
+    }
     let head = std.bytes.Bytes.new()
-    let method: u32 = if parts.scores.len() > 0 { 1 } else { 0 }
+    let method: u32 = match parts.method { .WordPiece => 0, .Unigram => 1, .Bytes => 2, .Marks => 3 }
     let split: u32 = if parts.split { 1 } else { 0 }
     let single: u32 = if parts.single { 1 } else { 0 }
-    for x in [method, std.num.max(size, parts.size), parts.unknown, first, last, most, split, single] { head.push_u32_le(x) }
+    let cased: u32 = if parts.cased { 1 } else { 0 }
+    for x in [method, std.num.max(size, parts.size), parts.unknown, first, last, most, split, single, cased] { head.push_u32_le(x) }
     let out = std.bytes.Bytes.new()
     add_section(mut out, head)
-    add_section(mut out, special)
+    add_section(mut out, build_trie(special))
     add_section(mut out, parts.trie)
     add_section(mut out, parts.table)
     add_section(mut out, parts.marks)
@@ -108,12 +122,14 @@ priv fn pack_tokenizer(json: [u8]) -> std.bytes.Bytes fails { Error, std.json.Ba
     out
 }
 
-/// What the two methods lay out in their own way.
+/// What the methods lay out in their own way.
 struct Packed {
+    method: Method
     size: u32
     unknown: u32
     split: bool = false
     single: bool = false
+    cased: bool = false
     trie: std.bytes.Bytes
     table: std.bytes.Bytes
     marks: std.bytes.Bytes
@@ -143,16 +159,16 @@ priv fn ends(file: std.json.Cursor) -> (u32, u32) fails { Error, std.json.Bad } 
     (found[0], found[1])
 }
 
-/// The special string at `at`: its number, its length, and whether it takes the white space before.
-@cold
-fn Tokenizer.special_at(t: Tokenizer, text: [u8], at: u64) -> Option<(u32, u64, bool)> {
-    let i: u64 = 0
-    while i < t.special.len() {
-        let n: u64 = std.bytes.load_u32_le(t.special, i + 8).to_u64()
-        if text.len() - at >= n && text[at..at + n] == t.special[i + 12..i + 12 + n] {
-            return .Some((std.bytes.load_u32_le(t.special, i), n, std.bytes.load_u32_le(t.special, i + 4) == 1))
-        }
-        i += 12 + n
+/// The longest special string at `at` of the first or the second set: its number, its length, and whether it takes
+/// the white space before.
+fn Tokenizer.special_at(t: Tokenizer, set: u32, text: [u8], at: u64) -> Option<(u32, u64, bool)> {
+    let found: Option<(u32, u64, bool)> = .None
+    let node: u32 = set
+    for i in at..text.len() {
+        node = step(t.special, node, text[i])
+        if node == NONE { break }
+        let x: u32 = found_at(t.special, node)
+        if x != NONE { found = .Some((x / 2, i + 1 - at, x % 2 == 1)) }
     }
-    .None
+    found
 }

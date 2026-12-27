@@ -1,0 +1,290 @@
+namespace sic.embed
+
+// Byte pair encoding: a word starts as single characters, and of all neighbours the two that were joined first in
+// training become one piece, again and again, until no two are left that belong together.
+//
+// Two ways to get the words. That of GPT-2, which ModernBERT has: the text is composed, cut where letters,
+// numbers, white space and other characters meet, one space going with what's after it, and a word starts as its bytes. That
+// of Gemma: every space becomes a mark, a word starts with its mark, and only characters without a piece become bytes.
+
+/// The bytes of a pair in the table: its two pieces, how early they were joined, and what they become.
+priv const PAIR: u64 = 16
+
+/// A piece of the word that's being put together, and its neighbours. One that's gone has no number.
+@derive(Copy)
+struct Symbol { id: u32, before: u32, after: u32 }
+
+/// Two neighbours that may be joined: how early they were in training, where the first is, and what they become.
+@derive(Copy)
+struct Join { rank: u32, at: u32, id: u32 }
+
+/// Lays out a tokenizer of either way.
+fn pack_merges(file: std.json.Cursor, model: std.json.Cursor) -> Packed fails { Error, std.json.Bad } {
+    let other = bad("this way of joining pairs isn't supported, only that of ModernBERT and that of Gemma")
+    for name in ["continuing_subword_prefix", "end_of_word_suffix"] { if model.str_or(name, "")? != "" { fail other } }
+    if model.bool_or("ignore_merges", false)? || model.opt_field("dropout")? is .Some(_) { fail other }
+    let normal: Vec<std.json.Cursor> = steps(file.opt_field("normalizer")?, "normalizers")?
+    let before: Vec<std.json.Cursor> = steps(file.opt_field("pre_tokenizer")?, "pretokenizers")?
+    if normal.len() != 1 || before.len() != 1 { fail other }
+    let way: str = before[0].str_or("type", "")?
+    if way == "ByteLevel" {
+        if normal[0].str_or("type", "")? != "NFC" || before[0].bool_or("add_prefix_space", true)? || !before[0].bool_or("use_regex", true)? { fail other }
+    } else if !is_gap_mark(before[0])? || !model.bool_or("byte_fallback", false)? || normal[0].str_or("type", "")? != "Replace"
+        || normal[0].field("pattern")?.str_or("String", "")? != " " || normal[0].str_or("content", "")? != "▁" {
+        fail other
+    }
+    let numbers: Map<str, u32> = Map.new()
+    let size: u32 = 0
+    // Characters that are pieces.
+    let chars: Vec<(Vec<u8>, u32)> = []
+    let vocab = model.field("vocab")?
+    while vocab.next_field()? is .Some(f) {
+        let piece: str = f.key_str()?
+        let id: u32 = f.value.as_u64()?.to_u32()
+        if id == NONE { fail bad("a piece has too high a number") }
+        size = std.num.max(size, id + 1)
+        if way != "ByteLevel" && std.bytes.of_str(piece).count({ b => b & 0xC0 != 0x80 }) == 1 { chars.push((std.bytes.of_str(piece), id)) }
+        numbers.insert(piece, id)
+    }
+    chars.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    let bytes = std.bytes.Bytes.new()
+    let moved: u32 = 256
+    for b in 0u32..256 {
+        // GPT-2 writes bytes that can't be seen as characters after the first 256.
+        let seen: bool = (b > 32 && b < 127) || (b > 160 && b != 173)
+        let name: str = if way != "ByteLevel" { "<0x${hex(b / 16)}${hex(b % 16)}>" } else { std.text.from_scalar(if seen { b } else { moved }) }
+        if !seen { moved += 1 }
+        let id: Option<u32> = numbers.lookup(name)
+        // Some bytes aren't in any character, and some aren't needed, since their character is a piece.
+        let needed: bool = b != 0xC0 && b != 0xC1 && b < 0xF5 && !(b < 128 && numbers.contains(std.text.from_scalar(b)))
+        if id is .None && needed { fail bad("a byte has no piece") }
+        bytes.push_u32_le(id ?? NONE)
+    }
+    let pairs: Vec<(u32, u32, u32)> = []
+    let merges = model.field("merges")?
+    while merges.next_elem()? is .Some(x) {
+        // Older files have both in one string.
+        let (a, b): (str, str) = match try x.as_str() {
+            .Ok(both) => {
+                let gap: u64 = both.find(" ") catch { _ => fail other }
+                let first: str = both[..gap].clone()
+                let second: str = both[gap + 1..].clone()
+                (first, second)
+            },
+            .Err(_) => (x.index(0)?.as_str()?, x.index(1)?.as_str()?),
+        }
+        let gone = bad("a pair is joined that isn't among the pieces")
+        pairs.push((numbers.lookup(a) ?? fail gone, numbers.lookup(b) ?? fail gone, numbers.lookup("$a$b") ?? fail gone))
+    }
+    let count: u64 = 1024
+    while count * 2 < pairs.len() * 3 { count *= 2 }
+    let cells: Vec<u8> = Vec.filled<u8>(count * PAIR, 255)
+    for i in 0..pairs.len() {
+        let (a, b, id) = pairs[i]
+        let at: u64 = find_pair(cells, a, b)
+        std.bytes.store_u32_le_slice(mut cells, at, a)
+        std.bytes.store_u32_le_slice(mut cells, at + 4, b)
+        std.bytes.store_u32_le_slice(mut cells, at + 8, i.to_u32())
+        std.bytes.store_u32_le_slice(mut cells, at + 12, id)
+    }
+    let table = std.bytes.Bytes.new()
+    table.push_bytes(cells)
+    let unknown: u32 = numbers.lookup(model.str_or("unk_token", "")?) ?? NONE
+    Packed { method: if way == "ByteLevel" { .Bytes } else { .Marks }, size, unknown, trie: build_trie([move chars]), table, marks: bytes }
+}
+
+priv fn hex(x: u32) -> str { "0123456789ABCDEF"[x.to_u64()..x.to_u64() + 1].clone() }
+
+/// Where a pair is in the table, or the free place it belongs in.
+@inline
+@overflow(wrap)
+priv fn find_pair(table: [u8], a: u32, b: u32) -> u64 {
+    let mask: u64 = table.len() / PAIR - 1
+    let key: u64 = b.to_u64() << 32 | a.to_u64()
+    let i: u64 = ((key * 0x9E37_79B9_7F4A_7C15) >> 32) & mask
+    while true {
+        let x: u64 = std.bytes.load_u64_le(table, i * PAIR)
+        if x == key || x == std.u64.MAX { return i * PAIR }
+        i = (i + 1) & mask
+    }
+    0
+}
+
+/// Adds the pieces of `text`, which has no special strings, to `ids`.
+fn Pieces.read_merged(mut p: Pieces, t: Tokenizer, text: [u8]) {
+    if t.method == .Bytes { compose(text, mut p.word) } else { mark_gaps(text, mut p.word) }
+    // Some special strings are looked for only now.
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < p.word.len() {
+        if t.special_at(1, p.word, at) is .Some((id, n, _)) {
+            t.join_words(p.word.view_range(from, at), mut p.symbols, mut p.joins, mut p.ids)
+            p.ids.push(id)
+            at += n
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    t.join_words(p.word.view_range(from, p.word.len()), mut p.symbols, mut p.joins, mut p.ids)
+}
+
+/// Puts `text` in `out` with a mark for every space, without bytes that aren't UTF-8.
+priv fn mark_gaps(text: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let i: u64 = 0
+    while i < text.len() {
+        let .Ok(d) = try std.bytes.decode_utf8_at(text, i) else {
+            i += 1
+            continue
+        }
+        if d.c == 32 { out.push_bytes(GAP) } else { out.push_bytes(text[i..i + d.len]) }
+        i += d.len
+    }
+}
+
+priv fn Tokenizer.join_words(t: Tokenizer, text: [u8], mut symbols: Vec<Symbol>, mut joins: Vec<Join>, mut ids: Vec<u32>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end: u64 = at + 1
+        if t.method == .Bytes { end = word_end(text, at) } else { while end < text.len() && !starts_gap(text, end) { end += 1 } }
+        symbols.clear()
+        if t.method == .Marks && at == 0 && !starts_gap(text, 0) { t.add_symbols(GAP, mut symbols) }
+        t.add_symbols(text[at..end], mut symbols)
+        t.join(mut symbols, mut joins)
+        for s in symbols { if s.id != NONE { ids.push(s.id) } }
+        at = end
+    }
+}
+
+@inline
+priv fn starts_gap(text: [u8], at: u64) -> bool { text.len() - at >= 3 && text[at] == GAP[0] && text[at + 1] == GAP[1] && text[at + 2] == GAP[2] }
+
+/// Adds the characters or bytes that `text` starts as.
+priv fn Tokenizer.add_symbols(t: Tokenizer, text: [u8], mut symbols: Vec<Symbol>) {
+    let i: u64 = 0
+    while i < text.len() {
+        let end: u64 = i + 1
+        let id: u32 = NONE
+        if t.method == .Marks {
+            while end < text.len() && text[end] & 0xC0 == 0x80 { end += 1 }
+            let node: u32 = 0
+            for k in i..end { if node != NONE { node = step(t.trie, node, text[k]) } }
+            if node != NONE { id = found_at(t.trie, node) }
+        }
+        if id != NONE { add_symbol(id, mut symbols) } else { for k in i..end { add_symbol(whole(t.marks, text[k].to_u64()), mut symbols) } }
+        i = end
+    }
+}
+
+@inline
+priv fn add_symbol(id: u32, mut symbols: Vec<Symbol>) {
+    let n: u32 = symbols.len().to_u32()
+    if n > 0 { symbols[(n - 1).to_u64()].after = n }
+    symbols.push(Symbol { id, before: if n > 0 { n - 1 } else { NONE }, after: NONE })
+}
+
+/// Joins neighbours, those joined earliest in training first and of these the leftmost.
+priv fn Tokenizer.join(t: Tokenizer, mut symbols: Vec<Symbol>, mut joins: Vec<Join>) {
+    joins.clear()
+    for i in 1..symbols.len() { t.offer(symbols, i.to_u32() - 1, mut joins) }
+    while next_join(mut joins) is .Some(j) {
+        let at: u64 = j.at.to_u64()
+        let left: Symbol = symbols[at]
+        if left.id == NONE || left.after == NONE { continue }
+        let right: Symbol = symbols[left.after.to_u64()]
+        // Either may have been joined with something else since.
+        let pair: u64 = find_pair(t.table, left.id, right.id)
+        if whole(t.table[pair..], 0) != left.id || whole(t.table[pair..], 3) != j.id { continue }
+        symbols[left.after.to_u64()].id = NONE
+        symbols[at].id = j.id
+        symbols[at].after = right.after
+        if right.after != NONE { symbols[right.after.to_u64()].before = j.at }
+        if left.before != NONE { t.offer(symbols, left.before, mut joins) }
+        t.offer(symbols, j.at, mut joins)
+    }
+}
+
+/// Adds the symbol at `at` and the one after it to `joins` if they belong together.
+@inline
+priv fn Tokenizer.offer(t: Tokenizer, symbols: [Symbol], at: u32, mut joins: Vec<Join>) {
+    let s: Symbol = symbols[at.to_u64()]
+    if s.after == NONE { return }
+    let pair: [u8] = t.table[find_pair(t.table, s.id, symbols[s.after.to_u64()].id)..]
+    if whole(pair, 0) == s.id { add_join(mut joins, Join { rank: whole(pair, 2), at, id: whole(pair, 3) }) }
+}
+
+@inline
+priv fn sooner(a: Join, b: Join) -> bool { a.rank < b.rank || (a.rank == b.rank && a.at < b.at) }
+
+/// Adds one to a heap, where each goes before the two at twice its place and the one after that.
+priv fn add_join(mut heap: Vec<Join>, j: Join) {
+    let i: u64 = heap.len()
+    heap.push(j)
+    while i > 0 && sooner(j, heap[(i - 1) / 2]) {
+        heap[i] = heap[(i - 1) / 2]
+        i = (i - 1) / 2
+    }
+    heap[i] = j
+}
+
+/// Takes the first one off the heap.
+priv fn next_join(mut heap: Vec<Join>) -> Option<Join> {
+    if heap.len() == 0 { return .None }
+    let first: Join = heap[0]
+    let n: u64 = heap.len() - 1
+    let j: Join = heap[n]
+    heap.truncate(n)
+    let i: u64 = 0
+    while 2 * i + 1 < n {
+        let next: u64 = 2 * i + 1
+        if next + 1 < n && sooner(heap[next + 1], heap[next]) { next += 1 }
+        if !sooner(heap[next], j) { break }
+        heap[i] = heap[next]
+        i = next
+    }
+    if n > 0 { heap[i] = j }
+    .Some(first)
+}
+
+/// Where the word at `at` ends, by the rule of GPT-2: `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+priv fn word_end(text: [u8], at: u64) -> u64 {
+    if text[at] == '\'' {
+        for x in ["s", "t", "re", "ve", "m", "ll", "d"] {
+            if text.len() - at > x.len() && text[at + 1..at + 1 + x.len()] == std.bytes.of_str(x) { return at + 1 + x.len() }
+        }
+    }
+    let (sort, i) = sort_at(text, at)
+    if text[at] == ' ' && i < text.len() {
+        let (after, end) = sort_at(text, i)
+        if after != WHITE {
+            sort = after
+            i = end
+        }
+    }
+    let last: u64 = at
+    while i < text.len() {
+        let (next, end) = sort_at(text, i)
+        if next != sort { break }
+        last = i
+        i = end
+    }
+    // The last of several white characters goes with the word after them, or stands alone.
+    if sort == WHITE && i < text.len() && last > at { last } else { i }
+}
+
+/// What the character at `at` is, and where it ends.
+@inline
+priv fn sort_at(text: [u8], at: u64) -> (u32, u64) {
+    if text[at] < 128 { return (ASCII_SORTS[text[at].to_u64()], at + 1) }
+    let .Ok(d) = try std.bytes.decode_utf8_at(text, at) else { return (REST, at + 1) }
+    (sort_of(d.c), at + d.len)
+}
+
+priv const ASCII_SORTS: [u32; 128] = ascii_sorts()
+
+priv fn ascii_sorts() -> [u32; 128] {
+    let t: [u32; 128] = [0; 128]
+    for c in 0u32..128 { t[c.to_u64()] = sort_of(c) }
+    t
+}
