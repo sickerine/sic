@@ -10,7 +10,7 @@ Nothing depends on this package, so it has no interface other than HTTP.
 ## The way of a request
 
 1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
-2. One of 10 quick threads reads what's there. If that's a whole request which needs no waiting, as most
+2. One of the quick threads, 10 or one for each processor, reads what's there. If that's a whole request which needs no waiting, as most
    searches are, it answers at once ([serve.blood](serve.blood)).
 3. What waits for a disk or another server, or has a long body, goes to one of 10 patient threads.
 4. `App.answer` finds the place and the door ([routes.blood](routes.blood)), asks whether the key opens
@@ -23,6 +23,13 @@ answer, is set aside until its socket is ready again. The head of a request has 
 then the answer is 408. Bodies and idle connections have all the time they need.
 
 Chats have a thread each, up to 64 at once, since they wait for a model.
+
+While all quick threads are busy, requests wait in their sockets. `--experimental-search-queue-size` limits how
+many searches may: once there are more connections than searches may run and wait, the thread that closes late
+connections reads what arrives and lines it up ([line.blood](line.blood)). When the turn of a search comes, it's refused with a
+503 if it has waited for 5 seconds and there are still more than may wait, or if it has waited for more than
+`--experimental-drop-search-after` seconds. So many clients with quick searches all get their answers.
+With fewer connections it only looks every half second, for the time that they wait.
 
 ## Bodies
 

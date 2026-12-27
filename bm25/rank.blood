@@ -1,18 +1,32 @@
 namespace sic.bm25
 
 /// So few rows are scored without looking for a way around it.
-priv const FEW: u64 = 64
+priv const FEW: u64 = 256
+/// So many leaves get their bounds block by block, the strongest first. The others count with the most of the whole stretch.
+priv const FINE: u64 = 8
+/// With so many rows it pays to go by the length of each record.
+priv const MANY_ROWS: u64 = 256
 
-/// A leaf of a question in one segment, with the most it can add to a score.
+/// A leaf of a question in one segment, with the most points it can add.
 struct Leaf {
     node: u64
     weight: f32
-    /// Its list if it has just one, and where the bounds of its blocks start. The others are only known to stay below their weight.
+    /// The most it can add to any record.
+    most: i64
+    /// Whether it's found as often as its words are, wherever they are.
+    plain: bool
+    /// The row would not be a match without this leaf.
+    required: bool
+    /// The set of words without which it isn't found, and more often than those it can't be found.
+    set: Option<u64>
+    /// The set's list if it has just one, and where the bounds of its blocks start. Without, a leaf is only known to stay below its weight.
     list: Option<sic.index.Rows>
     tops_at: Bounds
     /// The first block that can have a row of the stretch, and the most the leaf can add there.
     block: u64 = 0
-    top: f32 = 0.0
+    top: i64 = 0
+    /// How much more than once it can be there in a record, where 255 stands for any number.
+    more: u32 = 255
 }
 
 /// Puts the rows found into the order of how well they match.
@@ -22,100 +36,298 @@ struct Ranker {
     rows: Vec<u32> = []
     counts: Vec<u32> = []
     points: Vec<i64> = []
+    /// Of the rows that have to be looked at closer, the numbers, which of all they are, and what was added for them.
+    close: Vec<u32> = []
+    which: Vec<u32> = []
+    /// The most points a row can have, by word of 64 rows.
+    tops: Vec<i64> = Vec.filled<i64>(1024, 0)
+    /// The most points that leaves can add to a record, by length code.
+    limits: Vec<i64> = Vec.filled<i64>(256, 0)
+    left: Vec<u64> = Vec.filled<u64>(1024, 0)
     some: Vec<u64> = Vec.filled<u64>(1024, 0)
+    /// How often the words of a leaf are in each row of the stretch.
+    often: Vec<u8> = Vec.filled<u8>(65536, 0)
     more: Vec<u64> = Vec.filled<u64>(1024, 0)
 }
 
 /// Gets ready for the rows of another segment.
-fn Ranker.begin(mut r: Ranker, t: Tree, w: Work, table: Table, weights: [f32]) {
+fn Ranker.begin(mut r: Ranker, t: Tree, w: Work, table: Table, scale: Scale, weights: [f32]) {
     r.leaves.clear()
     for (leaf, node) in t.leaves {
-        let list: Option<sic.index.Rows> = if t.nodes[node] is .Words { set } { w.sets[set].only() } else { .None }
-        r.leaves.push(Leaf { node, weight: weights[leaf], list, tops_at: if list is .Some(l) { table.start(l) } else { Bounds {} } })
+        let set: Option<u64> = match t.nodes[node] {
+            .Words { set } | .Within { set, .. } => .Some(set)
+            .Phrase { parts, .. } => .Some(parts[0].0)
+            _ => .None
+        }
+        let list: Option<sic.index.Rows> = if set is .Some(i) { w.sets[i].only() } else { .None }
+        let required = node == t.top || (if t.nodes[t.top] is .All { parts } { parts.contains(node) } else { false })
+        r.leaves.push(Leaf { node, required, weight: weights[leaf], most: scale.most(weights[leaf]), plain: t.nodes[node] is .Words { .. }, set, list, tops_at: if list is .Some(l) { table.start(l) } else { Bounds {} } })
+    }
+}
+
+/// Visits the blocks that the leaf's list has in the stretch from `from`: the first word and the last word of 64 rows, and the block.
+@inline
+priv fn Leaf.each_block(l: Leaf, list: sic.index.Rows, x: Place, hit: (u64, u64, u64) -> ()) {
+    let (from, end) = (x.from.to_u64(), x.from.to_u64() + 65536)
+    let first = if l.block == 0 { 0u64 } else { list.last(x.part, l.block - 1).to_u64() + 1 }
+    for b in l.block..(list.len() + BLOCK - 1) / BLOCK {
+        if first >= end { return }
+        let last = list.last(x.part, b).to_u64()
+        hit((std.num.max(first, from) - from) >> 6, (std.num.min(last, end - 1) - from) >> 6, b)
+        first = last + 1
     }
 }
 
 /// Moves to the stretch from `from` and finds the most the leaf can add there.
 priv fn Leaf.enter(mut l: Leaf, x: Place, table: Table, scale: Scale) {
-    let .Some(list) = l.list else { l.top = l.weight; return }
+    l.top = l.most
+    l.more = 255
+    let .Some(list) = l.list else { return }
     if list.bound_stride() != 0 {
-        let (first, _, best) = list.stretch(x.part, l.block, x.from, x.from.to_u64() + 65535)
+        let (first, end, best) = list.stretch(x.part, l.block, x.from, x.from.to_u64() + 65535)
         l.block = first
-        l.top = table.upper(scale, l.weight, best)
+        l.top = (l.weight * sic.index.Impact.upper(table.reference, best, scale.average) * scale.units).to_i64()
+        l.more = list.more(x.part, first, end)
         return
     }
-    l.top = 0.0
     let blocks = (list.len() + BLOCK - 1) / BLOCK
     while l.block < blocks && list.last(x.part, l.block) < x.from { l.block += 1 }
-    for b in l.block..blocks {
-        l.top = l.top.max(table.top(scale, l.weight, l.tops_at, b))
-        if list.last(x.part, b).to_u64() >= x.from.to_u64() + 65535 { break }
+    let (top, end) = (0i64, l.block)
+    l.each_block(list, x) { _, _, b =>
+        top = std.num.max(top, table.most(scale, l.weight, l.tops_at, b))
+        end = b + 1
     }
+    l.top = top
+    l.more = table.more(l.tops_at, l.block, end)
+}
+
+/// The fewest points with which a row of the stretch still comes among the best.
+priv fn Ranker.need(r: Ranker, x: Place, scale: Scale) -> i64 {
+    if r.best.heap.len() < r.best.k { return 0 }
+    // As good as the last one is enough for a record with a lower number.
+    let last = r.best.heap[0]
+    let equal = x.part.global(x.from) < last.doc
+    let (lo, hi) = (0i64, scale.most(last.score) * 2 + 2)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let score = scale.score(mid)
+        if score > last.score || (equal && score == last.score) { hi = mid } else { lo = mid + 1 }
+    }
+    lo
 }
 
 /// Offers the `count` rows of a stretch whose bits are given.
 fn Ranker.offer(mut r: Ranker, t: Tree, mut w: Work, x: Place, table: Table, scale: Scale, bits: [u64], count: u64) {
-    // A record as good as the last one takes its place if its number is lower.
-    let floor = (r.best.floor / SLACK).to_f64()
-    r.rows.clear()
-    let full = r.best.heap.len() == r.best.k
-    // Without words to look for all rows are equal, and the first ones stay.
-    if full && r.leaves.is_empty() && r.best.heap[0].doc < x.part.global(x.from) { return }
-    if !full || floor == 0.0 || count <= FEW {
-        list_rows(bits, x.from, mut r.rows)
-        for l in mut r.leaves { l.top = l.weight }
-    }
-    else {
-        let sum = 0.0f64
-        for i in 0..r.leaves.len() { r.leaves[i].enter(x, table, scale); sum += r.leaves[i].top.to_f64() }
-        if sum < floor { return }
-        // A row that has only the weakest leaves can't be among the best, and neither can one whose block has too little to add.
-        r.leaves.sort_by { a, b => if a.top > b.top { Ordering.Less } else if a.top < b.top { Ordering.Greater } else { Ordering.Equal } }
-        clear(mut r.some)
-        let rest = sum
-        for i in 0..r.leaves.len() {
-            if rest < floor { break }
-            let l: view Leaf = r.leaves[i]
-            let others = sum - l.top.to_f64()
-            if t.nodes[l.node] is .Words { set } && l.list is .Some(_) {
-                let (weight, at) = (l.weight, l.tops_at)
-                w.sets[set].mark_some(x.part, x.from, bits, mut r.some) { b => table.top(scale, weight, at, b).to_f64() + others >= floor }
-            } else {
-                w.bound(t, x, l.node, bits, mut r.more)
-                for j in 0..1024 { r.some[j] |= r.more[j] }
-            }
-            rest -= l.top.to_f64()
+    // A phrase or pair on its own has already counted every match.
+    let known: view Known = w.known[t.top]
+    if known.from == x.from && r.leaves.len() == 1 && r.leaves[0].node == t.top {
+        let weight = r.leaves[0].weight
+        for i in 0..known.rows.len() {
+            let row = known.rows[i]
+            if known.counts[i] == 0 || bits[((row - x.from) >> 6).to_u64()] & (1u64 << (row & 63).to_u64()) == 0 { continue }
+            let points = scale.points_of(weight, table.norms[row.to_u64()], known.counts[i] - 1)
+            r.best.offer(Hit { score: scale.score(points), doc: x.part.global(row), segment: 0 })
         }
-        for i in 0..1024 { r.some[i] &= bits[i] }
-        list_rows(r.some, x.from, mut r.rows)
+        return
     }
-    r.score(t, mut w, x, table, scale, floor)
+    let need = r.need(x, scale)
+    r.rows.clear()
+    if need == 0 || count <= FEW {
+        list_rows(bits, x.from, mut r.rows)
+        for l in mut r.leaves { l.top = l.most; l.more = 255 }
+        r.set_limits(scale)
+    }
+    else if r.narrow(t, mut w, x, table, scale, bits, need) { list_rows(r.left, x.from, mut r.rows) }
+    if r.rows.len() >= 2048 && r.leaves.len() >= 3 && !r.leaves.any({ l => !l.plain }) {
+        r.words(t, mut w, x, table, scale, need)
+    } else { r.score(t, mut w, x, table, scale, need) }
 }
 
-/// Adds up the points of the rows leaf by leaf, giving up on those that can't come up to `floor` any more.
-priv fn Ranker.score(mut r: Ranker, t: Tree, mut w: Work, x: Place, table: Table, scale: Scale, floor: f64) {
-    let rest = 0.0f64
-    for l in r.leaves { rest += l.top.to_f64() }
+/// Finds those of the rows that may come up to `need`, by the most that each leaf can add in their part of the stretch.
+priv fn Ranker.narrow(mut r: Ranker, t: Tree, mut w: Work, x: Place, table: Table, scale: Scale, bits: [u64], need: i64) -> bool {
+    let sum = 0i64
+    for l in mut r.leaves { l.enter(x, table, scale); sum += l.top }
+    if sum < need { return false }
+    r.set_limits(scale)
+    r.leaves.sort_by { a, b => b.top.cmp(a.top) }
+    let fine = 0i64
+    for i in 0..r.leaves.len() { if i < FINE && r.leaves[i].list is .Some(_) { fine += r.leaves[i].top } }
+    for i in 0..1024 { r.tops[i] = sum - fine }
+    for i in 0..std.num.min(FINE, r.leaves.len()) {
+        let l: view Leaf = r.leaves[i]
+        let .Some(list) = l.list else { continue }
+        // Two blocks can share a word, but no more than that.
+        let (shared, before) = (std.u64.MAX, 0i64)
+        l.each_block(list, x) { from, to, b =>
+            let points = table.most(scale, l.weight, l.tops_at, b)
+            r.tops[from] += if from == shared { std.num.max(points - before, 0) } else { points }
+            for j in from + 1..to + 1 { r.tops[j] += points }
+            shared = to
+            before = points
+        }
+    }
+    for i in 0..1024 { r.left[i] = if r.tops[i] >= need { bits[i] } else { 0 } }
+    r.short_enough(x, table, need, mut r.left)
+    // Without some of the leaves the others together aren't enough.
+    let must = false
+    for l in r.leaves {
+        if sum - l.top >= need { continue }
+        if l.required { must = true; continue }
+        w.bound(t, x, l.node, r.left, mut r.more)
+        for i in 0..1024 { r.left[i] = r.more[i] }
+        must = true
+    }
+    if must { return true }
+    // A row that has only the weakest leaves isn't either.
+    let (n, rest) = (0u64, sum)
+    while n < r.leaves.len() && rest >= need { rest -= r.leaves[n].top; n += 1 }
+    if n == r.leaves.len() || none(r.left) { return true }
+    for i in 0..n { if r.leaves[i].required { return true } }
+    clear(mut r.some)
+    for i in 0..n {
+        w.bound(t, x, r.leaves[i].node, r.left, mut r.more)
+        either(mut r.some, r.more)
+    }
+    for i in 0..1024 { r.left[i] = r.some[i] }
+    true
+}
+
+priv fn Ranker.set_limits(mut r: Ranker, scale: Scale) {
+    for n in 0..256 { r.limits[n] = 0 }
+    for l in r.leaves { for n in 0..256 { r.limits[n] += l.limit(scale, n.to_u8()) } }
+}
+
+/// The most points that the leaf can add to a record of this length code.
+@inline
+priv fn Leaf.limit(l: Leaf, scale: Scale, norm: u8) -> i64 { if l.more >= 255 { l.top } else { std.num.min(l.top, scale.points_of(l.weight, norm, l.more)) } }
+
+/// Leaves only those rows whose length allows for `need` points.
+priv fn Ranker.short_enough(r: Ranker, x: Place, table: Table, need: i64, mut rows: Vec<u64>) {
+    if r.limits[255] >= need { return }
+    let longest = 0u64
+    while r.limits[longest] >= need && longest < 255 { longest += 1 }
+    if longest == 0 { clear(mut rows); return }
+    for i in 0..1024 {
+        if rows[i] == 0 { continue }
+        let norms = std.simd.u8x64.load_tail(table.norms, x.from.to_u64() + 64 * i, 255)
+        rows[i] &= std.simd.u8x64.in_range(norms, 0, (longest - 1).to_u8()).bitmask()
+    }
+}
+
+/// Adds up the points of the rows leaf by leaf, giving up on those that can't come up to `need` any more.
+priv fn Ranker.score(mut r: Ranker, t: Tree, mut w: Work, x: Place, table: Table, scale: Scale, need: i64) {
     r.points.clear()
     for _ in r.rows { r.points.push(0) }
+    // What the leaves that are still to come can add, by length code if there are enough rows for that.
+    let by_length = r.rows.len() >= MANY_ROWS
+    let rest = 0i64
+    for l in r.leaves { rest += l.top }
     for i in 0..r.leaves.len() {
         if r.rows.is_empty() { return }
-        r.counts.clear()
-        for _ in r.rows { r.counts.push(0) }
-        let weight = r.leaves[i].weight
-        w.tally(t, x, r.leaves[i].node, r.rows, mut r.counts)
-        rest -= r.leaves[i].top.to_f64()
-        let need = ((floor - rest) * scale.units.to_f64()).to_i64()
+        let l: view Leaf = r.leaves[i]
+        rest -= l.top
+        if by_length { for n in 0..256 { r.limits[n] -= l.limit(scale, n.to_u8()) } }
+        let told = l.set is .Some(_) && r.rows.len() >= MANY_ROWS
+        if told {
+            clear(mut r.left)
+            set_rows(r.rows, x.from, mut r.left)
+            for row in r.rows { r.often[(row - x.from).to_u64()] = 0 }
+            w.sets[l.set ?? 0].tally(x.part, x.from, r.left, mut r.often)
+        }
+        r.close.clear()
+        r.which.clear()
         let n = 0u64
         for j in 0..r.rows.len() {
             let (row, points) = (r.rows[j], r.points[j])
-            if r.counts[j] > 0 { points += scale.points_of(weight, table.norms[row.to_u64()], r.counts[j] - 1) }
+            let norm = table.norms[row.to_u64()]
+            // Without `plain`, the leaf can be there less often than its words, but never more.
+            let often = if told { r.often[(row - x.from).to_u64()].to_u32() } else { 255 }
+            let most = if often == 255 { l.limit(scale, norm) } else if often > 0 { scale.points_of(l.weight, norm, often - 1) } else { 0 }
+            let close = often == 255 || (often > 0 && !l.plain)
+            if !close { points += most }
+            let more = if close { most } else { 0 }
+            if points + more + (if by_length { r.limits[norm.to_u64()] } else { rest }) < need { continue }
             r.rows[n] = row
             r.points[n] = points
-            n += if points >= need { 1 } else { 0 }
+            if close { r.close.push(row); r.which.push(n.to_u32()) }
+            n += 1
         }
         r.rows.truncate(n)
         r.points.truncate(n)
+        if !r.close.is_empty() { r.add_counts(t, mut w, x, table, scale, l.node, l.weight) }
     }
     for j in 0..r.rows.len() { r.best.offer(Hit { score: scale.score(r.points[j]), doc: x.part.global(r.rows[j]), segment: 0 }) }
+}
+
+/// With many matches and only words, keep the running score at the row itself.
+/// A rare alternative adds points only to the rows that have it.
+priv fn Ranker.words(mut r: Ranker, t: Tree, mut w: Work, x: Place, table: Table, scale: Scale, need: i64) {
+    let blocks = !r.leaves.any({ l => l.list is .None })
+    if r.points.len() != 65536 { r.points = Vec.filled<i64>(65536, 0) }
+    else if blocks { std.slice.fill(mut r.points, 0) }
+    else { for row in r.rows { r.points[(row - x.from).to_u64()] = 0 } }
+    if blocks { r.add_blocks(x, table, scale) }
+    else { r.add_words(t, mut w, x, table, scale) }
+    for row in r.rows {
+        let points = r.points[(row - x.from).to_u64()]
+        if points >= need { r.best.offer(Hit { score: scale.score(points), doc: x.part.global(row), segment: 0 }) }
+    }
+}
+
+/// When each word has one long list, score the whole block in the order it's read.
+priv fn Ranker.add_blocks(mut r: Ranker, x: Place, table: Table, scale: Scale) {
+    let (rows, more) = ([0u32; 128], [0u32; 128])
+    let end = x.from.to_u64() + 65536
+    for l in r.leaves {
+        let .Some(list) = l.list else { continue }
+        let start = list.first_block(x.part, x.from)
+        for b in start..(list.len() + BLOCK - 1) / BLOCK {
+            let n = list.read(x.part, b, mut rows, mut more)
+            let (first, stop) = (0u64, n)
+            if b == start { while first < n && rows[first] < x.from { first += 1 } }
+            while stop > first && rows[stop - 1].to_u64() >= end { stop -= 1 }
+            for i in first..stop {
+                let row = rows[i].to_u64()
+                r.points[row & 65535] += scale.points_of(l.weight, table.norms[row], more[i])
+            }
+            if stop < n || rows[n - 1].to_u64() + 1 >= end { break }
+        }
+    }
+}
+
+/// Alternatives can have several lists. Their counts must be added before scoring.
+priv fn Ranker.add_words(mut r: Ranker, t: Tree, mut w: Work, x: Place, table: Table, scale: Scale) {
+    clear(mut r.left)
+    set_rows(r.rows, x.from, mut r.left)
+    for leaf in 0..r.leaves.len() {
+        let l: view Leaf = r.leaves[leaf]
+        std.slice.fill(mut r.often, 0)
+        w.sets[l.set ?? 0].tally(x.part, x.from, r.left, mut r.often)
+        r.close.clear()
+        r.which.clear()
+        for i in 0..1024 {
+            if r.left[i] == 0 { continue }
+            let counts = std.simd.u8x64.load_slice(r.often, i * 64)
+            let hits = r.left[i] & std.simd.u8x64.in_range(counts, 1, 255).bitmask()
+            while hits != 0 {
+                let j = i * 64 + hits.trailing_zeros()
+                hits &= hits - 1
+                let count = r.often[j]
+                let row = x.from.to_u64() + j
+                if count == 255 { r.close.push(row.to_u32()); r.which.push(j.to_u32()); continue }
+                r.points[j] += scale.points_of(l.weight, table.norms[row], count.to_u32() - 1)
+            }
+        }
+        if !r.close.is_empty() { r.add_counts(t, mut w, x, table, scale, l.node, l.weight) }
+    }
+}
+
+/// Adds a leaf's points for the rows where the one-byte count was not enough.
+priv fn Ranker.add_counts(mut r: Ranker, t: Tree, mut w: Work, x: Place, table: Table, scale: Scale, node: u64, weight: f32) {
+    r.counts.clear()
+    for _ in r.close { r.counts.push(0) }
+    w.tally(t, x, node, r.close, mut r.counts)
+    for j in 0..r.close.len() {
+        if r.counts[j] > 0 { r.points[r.which[j].to_u64()] += scale.points_of(weight, table.norms[r.close[j].to_u64()], r.counts[j] - 1) }
+    }
 }

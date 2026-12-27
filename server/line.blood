@@ -1,0 +1,147 @@
+namespace sic.server
+
+// Meilisearch lets only so many searches wait, and none for longer than a minute. Here requests wait unread in their sockets,
+// where nobody counts them. So when all quick threads are busy, the thread that closes late connections takes what's ready out
+// of the kernel's queue and lines it up, and the quick threads take it from here. As long as there are no more connections than
+// searches may run and wait, it only looks now and then, for the time that they wait.
+//
+// However many clients ask at once, Meilisearch refuses none as long as their searches are quick, even with no room to wait:
+// it hardly notices that they do. So here a search is only one too many if it has also waited for a while.
+
+/// How long the thread that lines up requests waits for one before it does something else, in milliseconds.
+priv const LOOK: i32 = 50
+
+/// How long a search waits at least before it's refused because of the others that wait, in nanoseconds. With searches of
+/// all kinds and up to 3,000 clients, Meilisearch only began to refuse some of them where they waited for longer than that.
+priv const LEAST_WAIT: u64 = 5_000_000_000
+
+/// How often it closes late connections, in nanoseconds.
+priv const TICK: u64 = 500_000_000
+
+/// A connection whose next request waits for a quick thread.
+struct Caller { socket: i32, held: Parked }
+
+/// Those that wait, in the order they came: the last of `going` is next, and after those the first of `coming`.
+struct Row { coming: Vec<Caller> = [], going: Vec<Caller> = [] }
+
+/// The searches that wait, and everything else that does. That goes first, being little work.
+struct Crowd { searches: Row = Row {}, others: Row = Row {} }
+
+priv fn Row.next(mut r: Row) -> Option<Caller> {
+    if r.going.is_empty() { while (try r.coming.pop()) is .Ok(c) { r.going.push(move c) } }
+    match try r.going.pop() { .Ok(c) => .Some(move c), .Err(_) => .None }
+}
+
+/// Whether these bytes begin with a whole search.
+priv fn App.is_search(app: App, bytes: [u8]) -> bool {
+    let .Whole { head } = parse_head(bytes) else { return false }
+    let end = head.quick_end() ?? return false
+    end <= bytes.len() && app.page_of(head, bytes).is_search()
+}
+
+/// Lines up a connection.
+priv fn App.stand(app: App, move c: Caller, search: bool) {
+    app.line.with({ mut line =>
+        if search { line.searches.coming.push(move c) } else { line.others.coming.push(move c) }
+        let _ = app.standing.fetch_add(1, .SeqCst)
+        if search { let _ = app.waiting.fetch_add(1, .Relaxed) }
+    })
+}
+
+/// The next of those lined up.
+fn App.take(app: App) -> Option<Caller> {
+    if app.standing.load(.SeqCst) == 0 { return .None }
+    app.line.with({ mut line =>
+        let other = line.others.next()
+        let search = other is .None
+        let out = if search { line.searches.next() } else { move other }
+        if out is .Some(_) {
+            let _ = app.standing.fetch_sub(1, .SeqCst)
+            if search { let _ = app.waiting.fetch_sub(1, .Relaxed) }
+        }
+        out
+    })
+}
+
+/// Gives those lined up to threads that have nothing to do. These wait for the kernel, so they get them from there.
+fn App.pass_on(app: App) needs { std.os.KqueueSys, std.os.EpollSys } {
+    for _ in 0..app.quick.saturating_sub(app.busy.load(.SeqCst)) {
+        let .Some(c) = app.take() else { return }
+        c.held.ready = true
+        app.queue.watch(app.park(c.socket, move c.held, true))
+    }
+}
+
+/// Closes connections whose request takes too long to begin, and lines up requests while no quick thread is free. It doesn't return.
+pub fn App.hurry(app: App, patient: std.sync.Sink<Job>) needs { std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
+    let today = Today {}
+    let next = std.sys.Clock.now() + TICK
+    while true {
+        if !app.line_up(patient) { let _ = app.bell.recv_timeout(next.saturating_sub(std.sys.Clock.now())) }
+        if std.sys.Clock.now() >= next {
+            app.close_late(today.text())
+            next = std.sys.Clock.now() + TICK
+        }
+    }
+}
+
+/// Lines up what's ready while no quick thread is free, and tells whether to go on with that at once.
+fn App.line_up(app: App, patient: std.sync.Sink<Job>) -> bool needs { std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
+    let read = std.bytes.Bytes.new()
+    let crowded = app.open.load(.Relaxed) > app.room
+    // No more than one from each connection, or it might never end.
+    for _ in 0..app.open.load(.Relaxed) {
+        if app.busy.load(.SeqCst) < app.quick { return false }
+        let .Some(tag) = app.queue.ready(.None, if crowded { LOOK } else { 0 }) else { return crowded }
+        app.receive(tag, patient, mut read)
+        // One that became free meanwhile may not have seen it.
+        if app.busy.load(.SeqCst) < app.quick { app.pass_on() }
+    }
+    crowded
+}
+
+/// Reads what a socket has and lines it up.
+priv fn App.receive(app: App, tag: u64, patient: std.sync.Sink<Job>, mut read: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
+    let socket = (tag & 0xffff_ffff).to_i32()
+    let held = if tag & PARKED != 0 { app.unpark(tag) ?? return } else { Parked { rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), close: false, ready: false } }
+    if held.arrival is .Some(_) {
+        let _ = patient.send(move Job { socket, rx: move held.rx, arrival: move held.arrival })
+        return
+    }
+    let search = false
+    if held.out.len() == 0 && !held.close {
+        if !held.ready {
+            read.clear()
+            let fd = std.os.from_raw(socket)
+            let (n, idle) = match try std.sys.Net.recv_upto(fd, mut read, READ) { .Ok(n) => (n, false), .Err(x) => (0u64, x.kind == .WouldBlock) }
+            if n == 0 && !idle {
+                app.hang_up(move fd)
+                return
+            }
+            let _ = std.os.into_raw(move fd)
+            if idle {
+                if app.settle(socket, mut held.rx, mut held.out, false, false, held.due) is .Wait { watch } { app.queue.watch(watch) }
+                return
+            }
+            // Only as much memory as it needs, for there may be many.
+            held.rx.push_bytes(read.view_of())
+            held.ready = true
+        }
+        search = app.is_search(held.rx.view_of())
+    }
+    if search {
+        held.since = .Some(held.since ?? std.sys.Clock.now())
+    }
+    app.stand(move Caller { socket, held: move held }, search)
+}
+
+/// Refuses a search whose turn has come if it waited for too long, or for a while and more wait than may.
+fn Call.admit(c: Call, app: App) needs { std.sys.Clock } fails { sic.tasks.Error } {
+    let .Some(since) = c.r.since else { return }
+    let waited = std.sys.Clock.now().saturating_sub(since)
+    // It counts itself.
+    let crowded = app.searches.load(.Relaxed) + app.waiting.load(.Relaxed) > app.room
+    if waited > app.options.drop_after.saturating_mul(1_000_000_000) || crowded && waited >= LEAST_WAIT {
+        fail sic.tasks.Error.new("too_many_search_requests", "Too many search requests running at the same time: ${app.options.search_queue}. Retry after 10s.")
+    }
+}

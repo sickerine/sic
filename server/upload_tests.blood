@@ -1,22 +1,21 @@
 namespace sic.server
 
 /// What comes of a body that's sent in these pieces: the documents, or the mistake.
-priv fn taken_in(shape: Shape, head: Head, line: str, body: [u8], ends: [u64], path: str) -> str
+priv fn taken_in(shape: Shape, head: Head, line: [u8], body: [u8], ends: [u64], path: str) -> str
     needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, sic.tasks.Error, std.os.Errno }
 {
     let (client, fd) = std.os.unix_pair_nonblocking()?
     defer std.sys.Net.close_quiet(move client)
     defer std.sys.Net.close_quiet(move fd)
-    let source = Source.new(move std.bytes.Bytes.from_vec([b for b in std.bytes.of_str(line)]), head, 8 << 20, true, "$path.packed")
+    let source = Source.new(move std.bytes.Bytes.from_vec(line.to_vec()), head, 8 << 20, true, "$path.packed")
     let in = Intake.new(shape, ',', path, head.packed)
     let tx = std.bytes.Bytes.new()
     let sent: u64 = 0
     for end in ends {
-        tx.clear()
-        tx.push_bytes(body[0..end])
+        tx.push_bytes(body[tx.len()..end])
         // A long piece takes several turns, for only some of it fits between the sockets.
-        while sent < end {
-            sent += std.sys.Net.send_from(client, tx, sent) catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
+        while true {
+            if sent < end { sent += std.sys.Net.send_from(client, tx, sent) catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? } }
             source.resume()
             let over = false
             while true {
@@ -29,6 +28,7 @@ priv fn taken_in(shape: Shape, head: Head, line: str, body: [u8], ends: [u64], p
             }
             if over { return "${in.count}\n${std.text.from_utf8_lossy(sic.tasks.stored_documents(path)?)}" }
             in.rest()?
+            if sent == end { break }
         }
     }
     "It never ended."
@@ -98,12 +98,46 @@ test "documents are the same however slowly they arrive"(seed: u64) {
         ends.sort()
         ends.dedup()
         let (whole, pieces) = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } {
-            (taken_in(shape, head, line, body, [body.len()], "whole")?, taken_in(shape, head, line, body, ends, "pieces")?)
+            (taken_in(shape, head, std.bytes.of_str(line), body, [body.len()], "whole")?, taken_in(shape, head, std.bytes.of_str(line), body, ends, "pieces")?)
         }
         // With two mistakes, it depends on what comes first. The server goes on after one in the documents and then finds the other.
         assert pieces == whole || hurt && pieces.starts_with("The ") && whole.starts_with("The ")
         if harm < 3 { assert pieces.starts_with("The ") }
-        if !hurt { assert pieces == provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(shape, plain_head, plain_line, plain, [plain.len()], "plain")? } }
+        if !hurt { assert pieces == provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(shape, plain_head, std.bytes.of_str(plain_line), plain, [plain.len()], "plain")? } }
+    }
+}
+
+test "a large upload of JSON lines is taken in pieces as it is one by one" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..4 {
+        let text: str = ""
+        let rows = 3000 + rng.below(9000)
+        for i in 0..rows { text.push("{\"id\":$i,\"text\":\"${"é word \\n ".repeat(1 + rng.below(12))}\",\"list\":[1.5,-7,{\"a\":null}]}\n") }
+        let neat = text.clone()
+        let line = rng.below(rows)
+        let odd = ["", "{ \"id\" : 1E2, \"text\": \"\\u0061\\/\" }", "{\"id\":-0}\r", "\n", "{\"id\":1}{\"id\":2}", "{\"half\":\"\\ud83d\"}", "{\"\\ud83d\":1}", "[1,2]", "7 8", "{\"id\":01}", "{\"id\":1,}", "{\"id\":\"\t\"}", "{\"id\":", "nul"][rng.below(14)]
+        if odd != "" {
+            // In the place of one line.
+            let bytes = std.bytes.of_str(text)
+            let from: u64 = 0
+            for _ in 0..line { from = std.bytes.find_byte(bytes, from, bytes.len(), '\n') + 1 }
+            let to = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+            text = "${text[0..from]}$odd${text[to..text.len()]}"
+        } else if rng.below(2) == 0 { text = text[0..text.len() - 1].clone() }
+        let body = std.bytes.of_str(text)
+        let (first, head) = posted("content-length: ${body.len()}")?
+        // Only what's there at once is looked at in pieces, and a socket holds too little. So a part comes with the head.
+        let part = body.len() / 4 + rng.below(body.len())
+        if part > body.len() { part = body.len() }
+        let early = std.bytes.Bytes.new()
+        early.push_str(first)
+        early.push_bytes(body[0..part])
+        let ends = [std.num.min(body.len(), (i + 1) * 50_000) for i in 0..(body.len() + 49_999) / 50_000]
+        let (whole, slow) = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } {
+            (taken_in(.Lines, head, early.view_of(), body[part..body.len()], [0, body.len() - part], "whole")?, taken_in(.Lines, head, std.bytes.of_str(first), body, ends, "slow")?)
+        }
+        assert whole == slow
+        if odd == "" { assert whole == "$rows\n$neat" }
     }
 }
 
@@ -111,14 +145,17 @@ test "documents that come packed wait packed, and are the same, also when there 
     let rng = std.rand.seeded(seed)
     let text = ""
     while text.len() < 1 << 22 { text.push("{\"id\":${rng.below(1 << 40)},\"text\":\"${"some words ${rng.below(1000)} ".repeat(rng.below(3000))}\"}\n") }
-    let body: Vec<u8> = std.compress.gzip.compress(std.bytes.of_str(text))
+    // The first piece may shrink to one line and wait for the next.
+    let space = if rng.below(2) == 0 { " \n".repeat(600_000) } else { "" }
+    let body: Vec<u8> = std.compress.gzip.compress(std.bytes.of_str("{ \"id\" : 0 }\n$space$text"))
+    text = "{\"id\":0}\n$text"
     let (line, head) = posted("content-encoding: gzip\r\ncontent-length: ${body.len()}")?
     let ends: Vec<u64> = [1 + rng.below(body.len()) for _ in 0..rng.below(4)]
     ends.push(body.len())
     ends.sort()
     ends.dedup()
     provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } {
-        assert taken_in(.Lines, head, line, body, ends, "packed")? == "${std.bytes.count_byte(std.bytes.of_str(text), '\n')}\n$text"
+        assert taken_in(.Lines, head, std.bytes.of_str(line), body, ends, "packed")? == "${std.bytes.count_byte(std.bytes.of_str(text), '\n')}\n$text"
         assert std.sys.Fs.read("packed")?.len() * 4 < text.len()
     }
 }
@@ -130,6 +167,20 @@ priv fn plain_block(mut out: Vec<u8>, part: str) {
     out.append_copy(std.bytes.of_str(part))
 }
 
+test "broken UTF-8 in a document is told at its end, after other mistakes" {
+    // Measured on Meilisearch 1.60.1.
+    let cases = [("\"}]", "invalid unicode code point at line 1 column 18"), ("\",}]", "key must be a string at line 1 column 19"), ("\",\"b\":[1]}]", "invalid unicode code point at line 1 column 26")]
+    for (after, said) in cases {
+        let body = std.bytes.Bytes.new()
+        body.push_str("[{\"id\":1,\"a\":\"x")
+        body.push_byte(255)
+        body.push_str(after)
+        let (line, head) = posted("content-length: ${body.len()}")?
+        let got = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(.Json, head, std.bytes.of_str(line), body.view_of(), [body.len()], "file")? }
+        assert got.contains("`Couldn't serialize document value: $said`.")
+    }
+}
+
 test "deflate that was flushed is taken without its end, and not when it stops elsewhere" {
     let packed: Vec<u8> = [0x78, 1]
     plain_block(mut packed, "{\"id\":1}\n")
@@ -139,7 +190,7 @@ test "deflate that was flushed is taken without its end, and not when it stops e
     plain_block(mut packed, "")
     for n in 3..=packed.len() {
         let (line, head) = posted("content-encoding: deflate\r\ncontent-length: $n")?
-        let taken = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(.Lines, head, line, packed[0..n], [n], "cut $n")? }
+        let taken = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(.Lines, head, std.bytes.of_str(line), packed[0..n], [n], "cut $n")? }
         assert taken.starts_with("The ") == (n != flushed && n != packed.len())
     }
 }
