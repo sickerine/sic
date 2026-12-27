@@ -4,6 +4,7 @@
     layouts.py read FOLDER FLAT...     the words of files of flat.py as arrays in FOLDER
     layouts.py sizes FOLDER N...       sizes with the first N documents
     layouts.py positions FOLDER N      where positions take their space, and what searching without them would read
+    layouts.py pairs FOLDER N          what lists for pairs of common words that stand next to each other would take
     layouts.py together FOLDER FLAT SET N   how many documents have all words of a question
 
 `now` is index/invert.blood at 9ea6ac3: a gap and all positions per document, in variable-length bytes. Needs numpy and
@@ -161,6 +162,7 @@ def sizes(folder, limits):
             add("positions rice", rice((step << 2) | f, post[starts], np.add.reduceat(tf, starts), 128))
             whole, _ = steps(t, d, np.zeros(len(t), np.int8), x.astype(np.int64) + begin[d, f])
             add("positions in the document", packed(whole, post[starts], np.add.reduceat(tf, starts), 128))
+            add("positions in the document+", packed(whole, post[starts], np.add.reduceat(tf, starts), 128, 1, True))
             add("positions in the document rice", rice(whole, post[starts], np.add.reduceat(tf, starts), 128))
             spelled.append(t[post[starts]]), listed_all.append(np.stack([df, np.add.reduceat(code + size, starts)]))
         ids, (df, listed) = np.concatenate(spelled), np.concatenate(listed_all, 1)
@@ -211,6 +213,31 @@ def positions(folder, limit):
     print("all", (total / limit).round(2), "bits each", (total[1:] * 8 / total[0]).round(2))
 
 
+def pairs(folder, limit):
+    """Pairs of the most common words, one after the other in a field: documents they are in, against those with both."""
+    t, d, f, x = (np.load(f"{folder}/{n}.npy", mmap_mode="r") for n in ("term", "doc", "field", "pos"))
+    keep = np.flatnonzero(d < limit)
+    t, d, f, x = t[keep], d[keep], f[keep], x[keep].astype(np.int64)
+    many = np.bincount(t[changes(t, d)])
+    order = np.lexsort((x, f, d))
+    t, d, f, x = t[order], d[order], f[order], x[order]
+    next_to = (d[1:] == d[:-1]) & (f[1:] == f[:-1]) & (x[1:] == x[:-1] + 1)
+    for top in (32, 128, 512, 2048):
+        common = np.zeros(len(many), bool)
+        common[np.argsort(-many)[:top]] = True
+        at = np.flatnonzero(next_to & common[t[:-1]] & common[t[1:]])
+        pair = t[at].astype(np.int64) * len(many) + t[at + 1]
+        order = np.lexsort((d[at], pair))
+        pair, doc = pair[order], d[at][order]
+        new = changes(pair, doc)
+        pair, doc = pair[new], doc[new]
+        starts, df = runs(changes(pair))
+        gaps = np.append(doc[0], np.where(changes(pair)[1:], doc[1:], doc[1:] - doc[:-1] - 1)).astype(np.int64)
+        print(f"{top} words in at least {np.sort(many)[-top]} documents: {len(starts)} pairs, {len(doc) / limit:.1f} postings and "
+              f"{packed(gaps, starts, df, 128) / limit:.1f} bytes a document; with pairs in 128 documents or more only: "
+              f"{(df >= 128).sum()} pairs, {packed(gaps[np.repeat(df >= 128, df)], np.append(0, np.cumsum(df[df >= 128])[:-1]), df[df >= 128], 128) / limit:.1f} bytes")
+
+
 def together(folder, flat, name, limit):
     """For questions of several words: how many documents have them all, and how many texts a search without positions reads."""
     from questions import questions
@@ -242,5 +269,7 @@ if __name__ == "__main__":
         sizes(folder, list(map(int, rest)))
     elif step == "positions":
         positions(folder, int(rest[0]))
+    elif step == "pairs":
+        pairs(folder, int(rest[0]))
     else:
         together(folder, rest[0], rest[1], int(rest[2]))

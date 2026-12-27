@@ -24,7 +24,7 @@ priv fn Manifest.group(m: Manifest, memory: u64) -> Option<(u64, u64)> {
     .None
 }
 
-/// Merges one group of neighbouring segments while the caller is idle.
+/// Learns a new model or merges one group of segments while the caller is idle.
 /// Returns false when there is no work or a pending task interrupted it.
 pub fn Store.merge(s: Store, memory: u64, pending: || -> bool) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -38,11 +38,13 @@ pub fn Store.merge(s: Store, memory: u64, pending: || -> bool) -> bool
 priv fn Store.merge_one(s: Store, memory: u64, pending: || -> bool) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let stops = s.stopped()
-    let group = Shared.with_mutex(s.pool) { mut p => p.info.group(memory) }
-    let .Some((start, end)) = group else { return false }
-    if pending() { return false }
+    let (sample, group) = Shared.with_mutex(s.pool) { mut p => (p.info.sample(memory), p.info.group(memory)) }
+    if (sample == 0 && group is .None) || pending() { return false }
     let st = s.acquire()?
-    match try st.combine(s, start, end, pending) {
+    let result = if sample > 0 { try st.relearn(s.dir, sample, pending) }
+        else if group is .Some((start, end)) { try st.combine(s, start, end, pending) }
+        else { Result<bool, Error>.Ok(false) }
+    match move result {
         .Err(e) => { Generation.close(move st); fail e },
         .Ok(done) => if !done || pending() || stops != s.stopped() {
             Generation.close(move st)
@@ -68,7 +70,12 @@ priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u6
         numbers.push(std.bytes.Bytes.with_capacity(p.docs.to_u64() * 4))
     }
     let rows = Vec.with_capacity<Row>(live)
-    let records = Records { data: std.bytes.Bytes.with_capacity(encoded), lengths: Vec.with_capacity<u32>(live) }
+    let target = st.info.latest_model()
+    let recode = st.info.pieces[start..end].any({ p => p.model != target })
+    let places = Vec.with_capacity<Place>(if recode { live } else { 0 })
+    let records = if recode { Records {} } else {
+        Records { data: std.bytes.Bytes.with_capacity(encoded), lengths: Vec.with_capacity<u32>(live) }
+    }
     let parts = Parts {}
     let next = Vec.filled<u32>(end - start, 0)
     let model = st.model()?
@@ -101,8 +108,8 @@ priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u6
             numbers[which].push_u32_le(rows.len().to_u32())
             rows.push(Row { number, key: s.key(local), json: "" })
             parts.words.row(s.counts(local))
-            if !s.trained && st.prepared is .Some(_) {
-                records.add(model, s.record(local, model)?)?
+            if recode {
+                places.push(Place { piece: start + which, local })
             } else {
                 let (_, bytes) = s.stored(local, model)?
                 records.data.push_bytes(bytes)
@@ -110,7 +117,9 @@ priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u6
             }
         }
     }
-    parts.records.push(move records)
+    if recode {
+        if !st.recode(places, pending, mut parts.records)? { return false }
+    } else { parts.records.push(move records) }
     let docs = rows.len().to_u32()
     parts.columns = st.combine_columns(start, numbers, docs)
     if pending() { return false }
@@ -162,9 +171,13 @@ priv fn Generation.combine_words(st: Generation, start: u64, numbers: [std.bytes
         let key = st.segment(largest).sample_word(i, n)
         if std.bytes.cmp(key, cuts[cuts.len() - 1]) is .Greater { cuts.push(move key) }
     }
+    let d = st.segment(largest).dictionary()
+    let plan = out.plan(st.info.settings, st.info.names, (d.count + HEAD_WORDS - 1) / HEAD_WORDS) { i =>
+        first_letter(d.head(i))
+    }
     let done = std.tasks.run_workers(cuts.len()) { i =>
         let stop: [u8] = if i + 1 == cuts.len() { [] } else { cuts[i + 1].view_of() }
-        st.combine_range(start, numbers, cuts[i], stop)
+        st.combine_range(start, numbers, cuts[i], stop, plan)
     }
     for range in done { out.append(range) }
 }
@@ -175,7 +188,8 @@ priv fn comes_first(v: [VocabularyReader], a: u64, b: u64) -> bool {
     }
 }
 
-priv fn Generation.combine_range(st: Generation, start: u64, numbers: [std.bytes.Bytes], lower: [u8], upper: [u8])
+priv fn Generation.combine_range(st: Generation, start: u64, numbers: [std.bytes.Bytes], lower: [u8], upper: [u8],
+    plan: PrefixPlan)
     -> WordWriter {
     let v: Vec<VocabularyReader> = []
     let heap: Vec<u64> = []
@@ -212,7 +226,7 @@ priv fn Generation.combine_range(st: Generation, start: u64, numbers: [std.bytes
             if !heap.is_empty() { sift(mut heap, 0) { a, b => comes_first(v, a, b) } }
         }
         if !ordered { uses.sort_by { a, b => (a >> 32).cmp(b >> 32) } }
-        out.add(word, uses)
+        out.add(word, uses, plan)
     }
     out
 }
