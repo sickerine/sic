@@ -16,6 +16,8 @@ Meilisearch's authors have switched off nine more (`#[ignore]`): `settings::vect
 
 [js-left-out.txt](js-left-out.txt) has the tests of the JavaScript SDK that need the Enterprise Edition, which the SDK's authors test with, and those that need a key for Voyage.
 
+Four tests of the Go SDK, those of `TestIndex_GetStats`, expect the few documents of an index to take 4,096 bytes, a page of Meilisearch's database on most machines. sic gives the size of its own files, 1,381 bytes there. (Meilisearch fails them too where a page has 16 KiB, as on a Mac.)
+
 ## 2. Changed or not built
 
 In the integration tests:
@@ -52,6 +54,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes this is rare: 2,880 searches among up to 450 documents found exactly the nearest, but in the 145,000 requests of two longer runs one search with a filter left out the nearest document, and found it when asked again. `--large` leaves vectors out;
 - `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
 - `rankingScoreThreshold` with such documents: `totalHits` then depends on `hitsPerPage` in Meilisearch, 11 for one per page and 26 for sixty. With one vector each it doesn't;
+- dates before 1970 in filters of tasks: Meilisearch takes them for the far future, so that `beforeEnqueuedAt=1960-01-01` finds, cancels or deletes every task. In sic none is that old;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
 - `IS EMPTY` for such fields: Meilisearch finds no document with `[]` or `{}` there;
 - another number of `dimensions` for an embedder with documents: Meilisearch goes on searching and counting the old vectors, sic doesn't (see part 4);
