@@ -1,8 +1,23 @@
 namespace sic.rank
 
-fn eligible(settings: Settings, q: Query, parsed: Parsed) -> Vec<str> {
+// A synonym key can match the term's words or their concatenation.
+// Use exactly the combinations considered when deriving the query.
+fn Parsed.uses_synonyms(parsed: Parsed, settings: Settings) -> bool {
+    if settings.synonyms.is_empty() { return false }
+    let p = skeleton(parsed, false)
+    for t in p.terms {
+        if t.quoted { continue }
+        let word = std.text.join(t.parts, "")
+        for entry in settings.synonyms {
+            if entry.words == t.parts || (entry.words.len() == 1 && entry.words[0] == word) { return true }
+        }
+    }
+    false
+}
+
+fn eligible(settings: Settings, q: Query, parsed: Parsed, synonyms: bool = false) -> Vec<str> {
     if parsed.parts.is_empty() || !parsed.negatives.is_empty() || !basic(settings, q) || (settings.by_attribute && parsed.parts.len() > 1) { return [] }
-    if !settings.synonyms.is_empty() || parsed.parts[0].start != 0 { return [] }
+    if (!synonyms && parsed.uses_synonyms(settings)) || parsed.parts[0].start != 0 { return [] }
     for part in parsed.parts { if part.quoted { return [] } }
     let order = rules(settings, q, false)
     if order.is_empty() || order.len() > MOST_RULES { return [] }
@@ -10,8 +25,8 @@ fn eligible(settings: Settings, q: Query, parsed: Parsed) -> Vec<str> {
     order
 }
 
-fn fast_order(settings: Settings, q: Query, parsed: Parsed) -> Vec<str> {
-    let order = eligible(settings, q, parsed)
+fn fast_order(settings: Settings, q: Query, parsed: Parsed, synonyms: bool = false) -> Vec<str> {
+    let order = eligible(settings, q, parsed, synonyms)
     if order.is_empty() { return [] }
     let at: u64 = if q.strategy == "all" { 0 } else { 1 }
     if order.len() <= at || order[at] != "typo" || (at == 1 && order[0] != "words") { return [] }
@@ -23,11 +38,16 @@ fn fast_order(settings: Settings, q: Query, parsed: Parsed) -> Vec<str> {
 // When words and typo come first, a full bucket of unedited matches
 // determines both the page and the capped total before any split or edit.
 fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, apart: bool = false) -> Option<Answer> {
-    let order = fast_order(settings, q, parsed)
+    let order = fast_order(settings, q, parsed, true)
     let .Some(disk) = Source.disk(s) else { return .None }
     if order.is_empty() {
         if apart { return .None }
         return reordered(s, disk, settings, q, parsed, capacity, start)
+    }
+    if parsed.uses_synonyms(settings) {
+        let p = prepared(s, settings, parsed, Plan {}, true)
+        if !p.simple_synonyms(settings, q) { return .None }
+        return bucket_plan(s, disk, settings, q, move p, order, capacity, start).buckets(s, disk, settings, q, false, { _, _ => () }, apart)
     }
     if parsed.parts.len() != 1 {
         let p = skeleton(parsed, true)
@@ -116,6 +136,18 @@ fn one_word<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Sett
     (Search { start, plan: p, initial: graph, order: order.clone(), anchors: [], capacity }, df, allowed)
 }
 
+// A one-word synonym is one posting for membership. It remains a
+// phrase for proximity, since only its forward pair can match.
+fn Plan.simple_synonyms(p: Plan, settings: Settings, q: Query) -> bool {
+    if p.loose(settings) || p.needs_visible(q) { return false }
+    for t in p.terms {
+        for f in t.forms {
+            if f.phrase && f.edits == 0 && (f.words.len() != 1 || f.words[0] == GAP || t.size > 1) { return false }
+        }
+    }
+    true
+}
+
 // Whether the halves of a word count wherever they are in a field.
 // Only reading each document finds these.
 fn Plan.loose(p: Plan, settings: Settings) -> bool {
@@ -188,7 +220,7 @@ fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window,
         let i = f.words[0]
         if f.edits == 1 && result.one.is_empty() { result.one = Vec.filled<u64>(1024, 0) }
         if f.edits == 2 && result.two.is_empty() { result.two = Vec.filled<u64>(1024, 0) }
-        if !f.phrase {
+        if !f.phrase || f.words.len() == 1 {
             // Forms are in edit order. Every bit enters at its cheapest cost.
             for j in 0..1024 {
                 let added = slots[i][j] & ~result.any[j]
@@ -479,7 +511,12 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             let word = job.plan.terms[0].parts[0].clone()
             let cursor = if job.plan.terms[0].prefix { disk.prefix_postings(word) } else { disk.postings(word) }
             let x = Single.new(job, settings, k)
-            let top = x.best(job, s, disk, settings, word, move cursor)
+            let group: Vec<sic.index.Postings> = [move cursor]
+            for f in job.plan.terms[0].forms {
+                if f.phrase && f.edits == 0 { group.push(job.plan.cursors[f.words[0]].clone()) }
+            }
+            let top = if group.len() > 1 { x.range(job, s, settings, 0, disk.windows(), 0, move group) }
+                      else { x.best(job, s, disk, settings, word, group[0].clone()) }
             if settings.over(job.start) { return .Some(page.skipped(unranked)) }
             if top.count >= k {
                 let answer = top.answer(job, settings, page)
@@ -487,7 +524,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 return .Some(answer)
             }
             return .None
-        } else if dropped + 1 == job.plan.count && edits == 0 {
+        } else if dropped + 1 == job.plan.count && edits == 0 && !job.plan.terms[0].forms.any({ f => f.phrase && f.edits == 0 }) {
             if job.plan.terms[0].forms.is_empty() || !job.plan.terms[0].forms[0].exact { return .None }
             graph.words = job.initial.words
             let first = Search { start: job.start, plan: job.plan.clone(), initial: graph, order: job.order.clone(),
@@ -502,7 +539,12 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 if page.full(q) { break }
             }
         } else {
-            let top = job.wide(s, disk, settings, q, dropped, edits, max, selected, k - selected.len(), known)
+            // For a single reachable path even a split or join has a
+            // fixed minimum. The typo maximum still uses all paths.
+            let unique: Option<Path> = if dropped == 0 && graph.paths.len() == 1 && (q.strategy != "all" || paths.len() == 1) {
+                .Some(graph.paths[0])
+            } else { .None }
+            let top = job.wide(s, disk, settings, q, dropped, edits, max, selected, k - selected.len(), known, unique)
             // A later spelling or a join may be needed to fill the
             // page. Keep the winning paths, including their edit costs.
             if dropped != 0 && top.best.len() < k - selected.len() {
