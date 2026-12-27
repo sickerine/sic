@@ -3,11 +3,11 @@
 
     retrieval.py vectors SET...                 makes the vectors of documents and questions, once for all engines
     retrieval.py ask ENGINE PLAN SET...         loads the sets, asks every question and keeps what was found
-    retrieval.py write FOUND TIMES              writes retrieval.json and the tables of retrieval.md
+    retrieval.py write FOUND TIMES [SET...]     writes retrieval.json
 
-SET is one that conformance/embed/sets.py can load. PLAN is one of the engine's in PLANS: an index of its own with what some
-ways of asking need. `ask` writes to the folder RESULTS and asks only for the ways in WAYS, if that's set, names with commas.
-FOUND and TIMES are two such folders, so that times can come from a quiet computer. The rest is as in engines/run.py.
+SET is one that conformance/embed/sets.py can load. PLAN names the index, see PLANS. `ask` writes to the folder RESULTS, and with
+WAYS set asks only in those ways, names with commas. FOUND and TIMES are two such folders, so that times can come from a quiet
+computer. The rest is as in engines/run.py.
 Needs numpy and orjson, for `vectors` also sentence-transformers, and `datasets` for sets not fetched yet.
 """
 import functools, json, os, random, shutil, sys
@@ -164,18 +164,147 @@ class Elasticsearch(engines.Elasticsearch):
             return "/docs/_search?request_cache=false&filter_path=hits.hits._id", body
         if self.kind == "vectors":
             return {"meaning": lambda q: send(q, False, 1), **{f"mixed {b}": lambda q, b=b: send(q, boost=b) for b in BOOSTS}}
-        return {"words" if self.kind == "standard" else "questions": send}
+        return {"plain" if self.kind == "standard" else "questions": send}
 
     def result(self, a):
         return [int(h["_id"]) for h in a.get("hits", {}).get("hits", [])]
 
 
-ENGINES = {"sic": Sic, "meilisearch": Meilisearch, "elasticsearch": Elasticsearch}
-PLANS = {"sic": ["words", "vectors", "built-in"], "meilisearch": ["words", "vectors"], "elasticsearch": ["standard", "english", "vectors"]}
-# Which index answers which way.
-HOME = {"sic": {"words": "words", "plain": "words", "questions": "words", "meaning": "vectors", "mixed": "vectors"},
-        "meilisearch": {"words": "words", "questions": "words", "meaning": "vectors", "mixed": "vectors"},
-        "elasticsearch": {"words": "standard", "questions": "english", "meaning": "vectors", "mixed": "vectors"}}
+class Typesense(engines.Typesense):
+    field = "v"
+
+    def __init__(self, plan, folder):
+        super().__init__(None, folder)
+        self.kind = plan
+
+    def setup(self):
+        fields = [{"name": f, "type": "string", "stem": self.kind != "words"} for f in ("title", "text")]
+        fields += [{"name": "v", "type": "float[]", "num_dim": 384}] * (self.kind == "vectors")
+        self.http.ask("POST", "/collections", {"name": "docs", "fields": fields})
+
+    def ways(self):
+        def send(q, **more):
+            return "/multi_search", {"searches": [{"collection": "docs", "q": q.text, "query_by": "title,text", "per_page": FOUND + 1, "include_fields": "id",
+                                                   "highlight_fields": "none", "enable_highlight_v1": False, **more}]}
+        near = lambda q, more="": f"v:([{','.join(map(str, q.vector))}], k:{FOUND + 1}{more})"
+        # Without this it stops leaving words out once a single document has all that are left.
+        often = {"drop_tokens_threshold": FOUND, "prefix": False}
+        if self.kind == "vectors":
+            return {"meaning": lambda q: send(q, q="*", vector_query=near(q)),
+                    **{f"mixed {r}": lambda q, r=r: send(q, vector_query=near(q, f", alpha:{r}"), **often) for r in RATIOS}}
+        return {"words": send} if self.kind == "words" else {"questions": lambda q: send(q, **often)}
+
+    def result(self, a):
+        return [int(h["document"]["id"]) for h in a["results"][0]["hits"]]
+
+
+class Manticore(engines.Manticore):
+    field = "v"
+
+    def __init__(self, plan, folder):
+        super().__init__(None, folder)
+        self.kind = plan
+
+    def setup(self):
+        self.sql("CREATE TABLE docs (title text, text text" + ", v float_vector knn_type='hnsw' knn_dims='384' hnsw_similarity='cosine'" * (self.kind == "vectors")
+                 + ")" + " morphology='stem_en'" * (self.kind != "words"))
+
+    def convert(self, d):
+        return {"insert": {"table": "docs", "id": int(d.pop("id")) + 1, "doc": d}}  # It has no id 0.
+
+    def settle(self):
+        self.sql("FLUSH RAMCHUNK docs")
+
+    def ways(self):
+        def send(q, words=True, ratio=None, **more):
+            body = {"table": "docs", "limit": FOUND + 1, "_source": False, **more}
+            if words:
+                body["query"] = {"match": {"title,text": q.text}}
+            if ratio is not None:
+                body["knn"] = {"field": "v", "query_vector": q.vector, "name": "near"}
+            if words and ratio is not None:
+                body["options"] = {"fusion_method": "rrf", "fusion_weights": {"query": 1 - ratio, "near": ratio}}
+            return "/search", body
+        if self.kind == "vectors":
+            return {"meaning": lambda q: send(q, False, 1), **{f"mixed {r}": lambda q, r=r: send(q, ratio=r) for r in RATIOS}}
+        return {"words" if self.kind == "words" else "questions": send}
+
+    def result(self, a):
+        return [int(h["_id"]) - 1 for h in a["hits"]["hits"]]
+
+
+class Quickwit(engines.Quickwit):
+    def __init__(self, plan, folder):
+        super().__init__(None, folder)
+        self.kind = plan
+
+    def setup(self):
+        self.http.ask("POST", "/api/v1/indexes", {"version": "0.8", "index_id": "docs", "doc_mapping": {"field_mappings": [
+            {"name": "id", "type": "text", "tokenizer": "raw"},
+            *({"name": f, "type": "text", "tokenizer": "default" if self.kind == "standard" else "en_stem", "record": "position", "fieldnorms": True, "stored": False} for f in ("title", "text")),
+            {"name": "all", "type": "concatenate", "concatenate_fields": ["title", "text"], "tokenizer": "default" if self.kind == "standard" else "en_stem", "record": "freq"}]}})
+
+    def ways(self):
+        send = lambda q: ("/api/v1/_elastic/docs/_search", {"query": {"match": {"all": {"query": q.text}}}, "size": FOUND + 1, "sort": [{"_score": {"order": "desc"}}]})
+        return {"plain" if self.kind == "standard" else "questions": send}
+
+    def result(self, a):
+        return [int(h["_source"]["id"]) for h in a["hits"]["hits"]]
+
+
+class Vespa(engines.Vespa):
+    """Its own words for a question (weakAnd) and nearest neighbours, joined by rank as its tutorial on hybrid search does."""
+    field = "v"
+
+    def __init__(self, plan, folder):
+        super().__init__(None, folder)
+        self.kind = plan
+
+    def schema(self):
+        near = self.kind == "vectors"
+        text = "".join(f"field {f} type string {{ indexing: index\n index: enable-bm25 }}\n" for f in ("title", "text"))
+        vector = "field v type tensor<float>(x[384]) { indexing: attribute | index\n attribute { distance-metric: angular }\n index { hnsw { max-links-per-node: 16 neighbors-to-explore-at-insert: 200 } } }\n" * near
+        both = """rank-profile near { inputs { query(e) tensor<float>(x[384]) }\n first-phase { expression: closeness(field, v) } }
+            rank-profile mixed { inputs { query(e) tensor<float>(x[384])\n query(r) double: 0.5 }
+                function words() { expression: bm25(title) + bm25(text) }
+                first-phase { expression: closeness(field, v) }
+                match-features { words closeness(field, v) }
+                global-phase { rerank-count: 1000\n expression: (1 - query(r)) * reciprocal_rank(words) + query(r) * reciprocal_rank(closeness(field, v)) } }""" * near
+        return f"""schema doc {{ document doc {{ field id type string {{ indexing: summary | attribute }}\n {text}{vector} }}
+            fieldset default {{ fields: title, text }}
+            rank-profile plain {{ first-phase {{ expression: bm25(title) + bm25(text) }} }}
+            {both}
+            document-summary key {{ summary id {{}} }} }}"""
+
+    def convert(self, d):
+        return {"put": "id:docs:doc::" + d["id"], "fields": d}
+
+    def ways(self):
+        def send(q, where, profile, **more):
+            return "/search/", {"yql": f"select * from doc where {where}", "hits": FOUND + 1, "ranking": profile, "presentation.summary": "key", "timeout": "60s",
+                                "ranking.softtimeout.enable": False, "query": q.text, "type": "weakAnd", **more}
+        near = f"({{targetHits:{FOUND + 1}}}nearestNeighbor(v,e))"
+        if self.kind != "vectors":
+            return {"questions": lambda q: send(q, "userQuery()", "plain")}
+        return {"meaning": lambda q: send(q, near, "near", **{"input.query(e)": q.vector}),
+                **{f"mixed {r}": lambda q, r=r: send(q, near + " or userQuery()", "mixed", **{"input.query(e)": q.vector, "input.query(r)": r}) for r in RATIOS}}
+
+    def result(self, a):
+        return [int(h["fields"]["id"]) for h in a["root"].get("children", []) if "fields" in h and "id" in h["fields"]]
+
+
+ENGINES = {"sic": Sic, "meilisearch": Meilisearch, "elasticsearch": Elasticsearch,
+           "typesense": Typesense, "manticore": Manticore, "quickwit": Quickwit, "vespa": Vespa}
+# Ways of asking, and the index that answers them. `words` is Meilisearch's ranking with its defaults, `plain` BM25 with words as
+# they are spelled, and `questions` the best without a model.
+PLANS = {"sic": {"words": "words", "plain": "words", "questions": "words", "meaning": "vectors", "mixed": "vectors", "same mixed": "vectors",
+                 "built-in meaning": "built-in", "built-in mixed": "built-in"},
+         "meilisearch": {"words": "words", "questions": "words", "meaning": "vectors", "mixed": "vectors"},
+         "elasticsearch": {"plain": "standard", "questions": "english", "meaning": "vectors", "mixed": "vectors"},
+         "typesense": {"words": "words", "questions": "forms", "meaning": "vectors", "mixed": "vectors"},
+         "manticore": {"words": "words", "questions": "forms", "meaning": "vectors", "mixed": "vectors"},
+         "quickwit": {"plain": "standard", "questions": "forms"},
+         "vespa": {"questions": "forms", "meaning": "vectors", "mixed": "vectors"}}
 
 
 def feed(engine, name, file):
@@ -220,16 +349,25 @@ def ask(kind, plan, name):
     if plan == "built-in":
         os.makedirs(engine.data, exist_ok=True)
         os.symlink(os.environ["MODELS"], engine.data + "/models")
-    engine.start()
-    engine.setup()
-    before, began = engine.group.cpu(), machine.now()
-    engine.load(file)
-    engine.refresh()
-    out |= {"seconds": machine.now() - began}
-    engine.settle()
-    engine.rest()
-    out |= {"cpu": engine.group.cpu() - before, "memory": engine.group.result()["peak"],
-            "disk": sum(machine.sizes(engine.files()).values())}
+    if hasattr(engine, "convert"):
+        with open(file) as given, open(file + ".own", "w") as own:
+            own.writelines(json.dumps(engine.convert(json.loads(line))) + "\n" for line in given)
+        os.replace(file + ".own", file)
+    if hasattr(engine, "bulk"):
+        used = engine.bulk([file])
+        out |= {"seconds": used["searchable"], "cpu": used["cpu"], "memory": used["peak"]}
+        engine.start()
+    else:
+        engine.start()
+        engine.setup()
+        before, began = engine.group.cpu(), machine.now()
+        engine.load(file)
+        engine.refresh()
+        out |= {"seconds": machine.now() - began}
+        engine.settle()
+        engine.rest()
+        out |= {"cpu": engine.group.cpu() - before, "memory": engine.group.result()["peak"]}
+    out |= {"disk": sum(machine.sizes(engine.files()).values())}
     if hasattr(engine, "about"):
         out["about"] = engine.about()
     os.remove(file)
@@ -261,6 +399,53 @@ def ask(kind, plan, name):
     print(json.dumps(out), flush=True)
 
 
+def write(found, times, names=SCIENCE + OTHER):
+    """Numbers of every engine and way, over the sets that all of them have. Each set counts the same."""
+    def read(folder, kind, plan, name):
+        path = f"{folder}/{kind}-{plan}-{name}"
+        return (np.load(path + ".npz"), json.load(open(path + ".json"))) if os.path.exists(path + ".npz") else None
+
+    def points(ids, judged):
+        """nDCG@10, Recall@100 and MRR@10 of every question."""
+        return np.column_stack([score.each(ids, judged), score.first(ids, judged)])
+
+    rows, base = [], {}
+    for kind, ways in PLANS.items():
+        for way, plan in ways.items():
+            kept = {n: read(found, kind, plan, n) for n in names}
+            if None in kept.values():
+                continue
+            end = way.removeprefix("built-in ")
+            options = [k[:-4] for k in kept[names[0]][0] if k.endswith(" ids") and (k[:-4] == end or k[:-4].startswith(end + " "))]
+            every = {o: {n: points(kept[n][0][o + " ids"], load(n)["judged"]) for n in names} for o in options}
+            # A set is asked with the weight that's best for the others.
+            best = {n: max(options, key=lambda o: np.mean([every[o][m][:, 0].mean() for m in names if m != n])) for n in names}
+            got = {n: every[best[n]][n] for n in names}
+            row = {"engine": kind, "way": way, "sets": {n: got[n].mean(0).tolist() for n in names}}
+            row |= {title: np.mean([row["sets"][n] for n in some], 0).tolist() for title, some in (("mean", names), ("science", SCIENCE), ("other", OTHER)) if set(some) <= set(names)}
+            if len(options) > 1:
+                row["weights"] = [float(best[n].split()[-1]) for n in names]
+                row["all weights"] = {o.split()[-1]: float(np.mean([every[o][n][:, 0].mean() for n in names])) for o in options}
+            if kind == "sic":
+                base[way] = got
+            elif way in base:
+                gaps = [score.gap(got[n][:, 0], base[way][n][:, 0]) for n in names]
+                row["against sic"] = [float(np.mean([d for d, _ in gaps])), float(np.sqrt(sum(e * e for _, e in gaps)) / len(names))]
+            timed = {n: read(times, kind, plan, n) for n in names}
+            usual = max(options, key=list(best.values()).count)
+            if None not in timed.values() and all(usual + " ms" in t[0] for t in timed.values()):
+                ms = [np.percentile(timed[n][0][usual + " ms"], [50, 95]) for n in names]
+                row |= {"ms": np.mean(ms, 0).tolist(), **{k: sum(timed[n][1][k] for n in names) for k in ("seconds", "cpu", "disk")}, "memory": max(timed[n][1]["memory"] for n in names)}
+            rows.append(row)
+    for way, theirs in ("words", "words"), ("same questions", "questions"):
+        both = [(read(found, "sic", "words", n)[0][way + " ids"], read(found, "meilisearch", "words", n)[0][theirs + " ids"]) for n in names]
+        print(way, "answered the same by sic and Meilisearch:", [f"{(a == b).all(1).sum()} of {len(a)}" for a, b in both])
+    json.dump({"sets": {n: [len(load(n)["title"]), len(load(n)["query"])] for n in names}, "rows": rows}, open(os.path.join(HERE, "retrieval.json"), "w"), indent=1)
+    for r in rows:
+        print(r["engine"].ljust(14), r["way"].ljust(17), " ".join("%5.1f" % x[0] for x in r["sets"].values()), "| %5.1f %5.1f %5.1f" % tuple(r["mean"]),
+              "| %+.1f ±%.1f" % tuple(r["against sic"]) if "against sic" in r else "", r.get("weights", ""), "| %.2f / %.2f ms, %.0f s, %.0f s, %.0f MB" % (*r["ms"], r["seconds"], r["cpu"], r["disk"] / 1e6) if "ms" in r else "")
+
+
 if __name__ == "__main__":
     step, *rest = sys.argv[1:] or [""]
     if step == "vectors":
@@ -268,5 +453,7 @@ if __name__ == "__main__":
     elif step == "ask":
         for name in rest[2:]:
             ask(*rest[:2], name)
+    elif step == "write":
+        write(*rest[:2], rest[2:] or SCIENCE + OTHER)
     else:
         raise SystemExit(__doc__)

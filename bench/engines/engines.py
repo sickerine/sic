@@ -497,7 +497,7 @@ class Vespa(Engine):
     def floor(self):
         self.http.raw("GET", "/state/v1/health")
 
-    def deploy(self):
+    def schema(self):
         def field(name, kind, *lines):
             return f"field {name} type {kind} {{\n" + "\n".join(lines) + "\n}\n"
         quick = ("indexing: summary | attribute", "attribute: fast-search", "rank: filter")
@@ -505,16 +505,18 @@ class Vespa(Engine):
         fields += field("text", "string", "indexing: index", "index: enable-bm25", "stemming: none", "normalizing: none")
         fields += "".join(field(f, "long", *quick) for f in self.plan["numbers"]) + "".join(field(f, "bool", quick[0]) for f in self.plan["flags"])
         fields += "".join(field(f + "_", "string", *quick) for f in self.plan["names"]) + "".join(field(f, "array<string>", *quick) for f in self.plan["lists"])
-        schema = f"""schema doc {{\ndocument doc {{\n{fields}}}
+        return f"""schema doc {{\ndocument doc {{\n{fields}}}
             rank-profile plain {{\nfirst-phase {{\nexpression: bm25(text)\n}}\n}}
             document-summary key {{\nsummary id {{}}\n}}
             document-summary whole {{\nsummary id {{}}\nsummary source {{}}\n}}\n}}"""
+
+    def deploy(self):
         services = """<services version="1.0"><container id="default" version="1.0"><search/><document-api/><nodes><jvm options="-Xms512M -Xmx512M"/><node hostalias="node1"/></nodes></container>
             <content id="docs" version="1.0"><redundancy>1</redundancy><documents><document type="doc" mode="index"/></documents><nodes><node hostalias="node1" distribution-key="0"/></nodes>
             <engine><proton><tuning><searchnode><summary><store><logstore><chunk><compression><type>zstd</type><level>9</level></compression></chunk></logstore></store></summary></searchnode></tuning></proton></engine></content></services>"""
         app = self.root + "/tmp/app"
         os.makedirs(app + "/schemas", exist_ok=True)
-        for path, text in {"schemas/doc.sd": schema, "services.xml": services, "hosts.xml": '<hosts><host name="vespa"><alias>node1</alias></host></hosts>'}.items():
+        for path, text in {"schemas/doc.sd": self.schema(), "services.xml": services, "hosts.xml": '<hosts><host name="vespa"><alias>node1</alias></host></hosts>'}.items():
             open(f"{app}/{path}", "w").write(text)
         self.inside("vespa", "deploy", "--wait", "120", "/tmp/app")
 
