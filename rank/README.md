@@ -123,7 +123,11 @@ only where the selection bitmap has a bit set. If the tie is too large
 for the pool, a full page made from the cheapest spelling of each
 remaining word can have a single surviving path. The scorer keeps the
 best hits from each window while preserving the typo maximum from all
-paths that won on words. Other ties go back to the regular bucket evaluator.
+paths that won on words. For a large frequency tie, the winning paths
+can omit different words. Keep those paths, exclude documents already
+ranked and read positions only for the tie in each window. This lets
+the regular bucket evaluator resume at typo with the original word
+positions, without recounting frequencies.
 
 For one prefix, enough literal matches at position zero in the highest
 priority field can settle a page. An extension can promote a literal match
