@@ -210,6 +210,14 @@ the paths that win for some document count for the rules after that.
 For proximity the last six bits of the positions give the least a document
 can cost, so those that can't get on the page aren't scored.
 
+With distinct values the first look only takes hits whose rank is up to
+themselves. If that's not enough, `apart.blood` goes through the same
+groups from the best one down. Once a group is done, everything with a
+value of one of its hits is taken out of the groups after it, so the
+rules see only the paths of documents that are left. A sort takes the
+first ones from its column. It ends where the page is full and all that
+are equal to the last hit have shown their values, which the total needs.
+
 When the cheapest spellings leave the page short after dropping words,
 keep all paths that won the words rule. A frequency tie needs these
 paths from the start because they can omit different words. Exclude
