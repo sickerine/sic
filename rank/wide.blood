@@ -20,7 +20,14 @@ priv fn Plan.broad(p: Plan, rows: u64) -> bool {
 }
 
 // Each word of the bitmap records the number of earlier selected rows.
+priv fn row_numbers(bits: [u64]) -> Vec<u32> {
+    let rows = Vec.filled<u32>(bits.len, 0)
+    for j in 1..rows.len() { rows[j] = rows[j - 1] + bits[j - 1].popcount().to_u32() }
+    rows
+}
+
 priv fn row_number(rows: [u32], bits: [u64], bit: u64) -> u64 {
+    if rows.is_empty() { return bit }
     rows[bit >> 6].to_u64() + (bits[bit >> 6] & ((1u64 << (bit & 63)) - 1)).popcount()
 }
 
@@ -31,10 +38,9 @@ fn Pool.load(mut pool: Pool, p: Plan, disk: sic.index.Snapshot, w: sic.index.Win
     let start = pool.docs.len()
     // One row number per 64 documents. Within a word the number
     // of earlier set bits gives the index in document order.
-    let rows = Vec.filled<u32>(bits.len, 0)
+    let rows = row_numbers(bits)
     for i in 0..bits.len {
         let mask = bits[i]
-        rows[i] = pool.docs.len().to_u32()
         while mask != 0 {
             let at = i * 64 + mask.trailing_zeros()
             pool.rows.push(Place { row: pool.docs.len() })
@@ -47,7 +53,7 @@ fn Pool.load(mut pool: Pool, p: Plan, disk: sic.index.Snapshot, w: sic.index.Win
         if settings.over(since) { return false }
         let done = p.cursors[i].filtered_until(disk, w, wanted, { => settings.over(since) }) { id, _, field, at =>
             let bit = (id - w.start).to_u64()
-            let row = row_number(rows, bits, bit)
+            let row = start + row_number(rows, bits, bit)
             pool.docs[row].positions[i].push(sic.index.Position { field, at })
         }
         if !done { return false }
@@ -244,7 +250,10 @@ priv struct Occurrence {
 }
 
 priv struct Places {
-    heads: Vec<u64> = Vec.filled<u64>(65536, 0)
+    // For sparse windows and deferred batches keep only the selected
+    // document numbers and one list head for each of them.
+    ids: Vec<u32> = []
+    heads: Vec<u64> = []
     positions: Vec<Occurrence> = []
 }
 
@@ -256,29 +265,47 @@ priv fn Places.add(mut x: Places, row: u64, word: u64, at: u32) {
 priv fn Plan.visit(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], emit: (mut Document) -> ()) {
     let x = Places {}
     x.read(p, disk, w, bits)
-    x.each(p, disk, w, [], false, [], emit)
+    x.each(p, disk, w, [], false, emit)
 }
 
 priv fn Places.read(mut x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], combined: bool = false, end: u64 = GAP) {
+    let rank: Vec<u32> = []
+    let count = 0u64
+    for mask in bits { count += mask.popcount() }
+    // Dense windows index the heads directly. With only a few hits,
+    // avoid clearing and walking 65,536 entries for every window.
+    if !bits.is_empty() && count < 4096 {
+        rank = row_numbers(bits)
+        for j in 0..bits.len {
+            let mask = bits[j]
+            while mask != 0 {
+                x.ids.push(w.start + (64 * j + mask.trailing_zeros()).to_u32())
+                mask &= mask - 1
+            }
+        }
+        x.heads = Vec.filled<u64>(count, 0)
+    } else { x.heads = Vec.filled<u64>(65536, 0) }
     for i in 0..std.num.min(end, p.cursors.len()) {
         if combined {
-            p.cursors[i].combined(disk, w, bits) { id, at => x.add((id - w.start).to_u64(), i, at) }
+            p.cursors[i].combined(disk, w, bits) { id, at => x.add(row_number(rank, bits, (id - w.start).to_u64()), i, at) }
         } else {
             p.cursors[i].filtered(disk, w, bits) { id, _, field, at =>
-                x.add((id - w.start).to_u64(), i, (field.to_u32() << 16) | at.to_u32())
+                x.add(row_number(rank, bits, (id - w.start).to_u64()), i, (field.to_u32() << 16) | at.to_u32())
             }
         }
     }
 }
 
-priv fn Places.each(x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], combined: bool, ids: [u32], emit: (mut Document) -> ()) {
+priv fn Places.each(x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], combined: bool, emit: (mut Document) -> ()) {
     let d = Document { id: 0, positions: Vec.filled<Vec<sic.index.Position>>(p.words.len(), []) }
     let values: Vec<u32> = []
     let words: Vec<u32> = []
     for row in 0..x.heads.len() {
         let next = x.heads[row]
-        if next == 0 || (!bits.is_empty() && bits[row >> 6] & (1u64 << (row & 63)) == 0) { continue }
-        d.id = if ids.is_empty() { w.start + row.to_u32() } else { ids[row] }
+        if next == 0 { continue }
+        d.id = if x.ids.is_empty() { w.start + row.to_u32() } else { x.ids[row] }
+        let bit = (d.id - w.start).to_u64()
+        if !bits.is_empty() && bits[bit >> 6] & (1u64 << (bit & 63)) == 0 { continue }
         for list in mut d.positions { list.clear() }
         while next != 0 {
             let place = x.positions[next - 1]
@@ -370,11 +397,13 @@ priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64) -> Vec<u64>
     let start: [u64; 10] = [0; 10]
     for i in 0..p.count { start[i] = p.terms[i].forms[0].words[0] }
     let keep = Vec.filled<u64>(1024, 0)
+    let row = 0u64
     for j in 0..bits.len {
         let mask = bits[j]
         while mask != 0 {
             let bit = mask.trailing_zeros()
-            let next = x.heads[j * 64 + bit]
+            let next = x.heads[if x.ids.is_empty() { j * 64 + bit } else { row }]
+            row += 1
             let near = true
             let last = 0u64
             let cost = 0u64
@@ -422,34 +451,32 @@ priv fn Candidate.needs_whole(c: Candidate, start: u64, exact: u64, end: u64) ->
 // word can add costs, but cannot undo an earlier word or pair.
 priv struct Pending {
     start: u64 = 0
-    ids: Vec<u32> = []
     bits: Vec<u64> = []
-    rows: Places = Places { heads: [] }
+    rows: Places = Places {}
 }
 
 priv fn Pending.full(x: Pending, n: u64, end: u64) -> bool {
-    !x.ids.is_empty() && (n == end || n == x.start + 16 || x.ids.len() >= 4096 || x.rows.positions.len() >= 65536)
+    !x.rows.ids.is_empty() && (n == end || n == x.start + 16 || x.rows.ids.len() >= 4096 || x.rows.positions.len() >= 65536)
 }
 
 priv fn Pending.keep(mut x: Pending, d: Document, n: u64, end: u64) {
-    if x.ids.is_empty() { x.start = n }
+    if x.rows.ids.is_empty() { x.start = n }
     let bit = d.id.to_u64() - (x.start << 16)
     while x.bits.len() <= bit >> 6 { x.bits.push(0) }
     x.bits[bit >> 6] |= 1u64 << (bit & 63)
     x.rows.heads.push(0)
     for i in 0..end {
-        for pos in d.positions[i] { x.rows.add(x.ids.len(), i, (pos.field.to_u32() << 16) | pos.at.to_u32()) }
+        for pos in d.positions[i] { x.rows.add(x.rows.ids.len(), i, (pos.field.to_u32() << 16) | pos.at.to_u32()) }
     }
-    x.ids.push(d.id)
+    x.rows.ids.push(d.id)
 }
 
 // Only the surviving rows have position lists. A prefix sum per
 // bitmap word translates document numbers to those compact rows.
 priv fn Pending.finish(mut x: Pending, p: Plan, disk: sic.index.Snapshot, begin: u64) -> Places {
     let w = sic.index.Window { start: (x.start << 16).to_u32(), end: (x.start << 16) + x.bits.len() * 64 }
-    let rows = std.mem.replace(mut x.rows, Places { heads: [] })
-    let rank = Vec.filled<u32>(x.bits.len(), 0)
-    for j in 1..rank.len() { rank[j] = rank[j - 1] + x.bits[j - 1].popcount().to_u32() }
+    let rows = std.mem.replace(mut x.rows, Places {})
+    let rank = row_numbers(x.bits)
     for i in begin..p.cursors.len() {
         p.cursors[i].filtered(disk, w, x.bits) { id, _, field, at =>
             let bit = (id - w.start).to_u64()
@@ -549,7 +576,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         let w = sic.index.Window.new(if flush { pending.start } else { n })
         let bits: Vec<u64> = []
         let narrow = false
-        let rows = Places { heads: [] }
+        let rows = Places {}
         if flush {
             rows = pending.finish(p, disk, begin)
         } else {
@@ -697,13 +724,12 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 }
                 if !bits.any({ x => x != 0 }) { continue }
             }
-            rows = Places {}
             if partial {
                 let costs = base.costs
                 if first { costs[start + 2] = limit.to_u32() }
                 if top.best.len() == k && (!first || perfect) { costs = top.best[k - 1].costs }
                 rows.read(p, disk, w, bits, false, begin)
-                rows.each(p, disk, w, bits, false, []) { mut d =>
+                rows.each(p, disk, w, bits, false) { mut d =>
                     if expired || settings.due(s, job.start, mut work) { expired = true; return }
                     d.match_terms(p, settings, q)
                     for j in start..start + 3 {
@@ -746,7 +772,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             }
         }
         while true {
-            rows.each(p, disk, w, bits, narrow, pending.ids) { mut d =>
+            rows.each(p, disk, w, bits, narrow) { mut d =>
                 if expired || settings.due(s, job.start, mut work) { expired = true; return }
                 if need_whole && d.id > top.best[k - 1].doc {
                     let possible = false
@@ -786,7 +812,6 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             if remaining.is_empty() || first || expired || (top.best.len() == k && top.best[k - 1].costs[start] == 0) { break }
             bits = std.mem.replace(mut remaining, [])
         }
-        if flush { pending.ids.clear() }
         if sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == floor { break }
     }
     (top, through)
