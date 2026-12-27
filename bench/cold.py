@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "eng
 import machine
 from bench import SETS, questions
 
-FORMATS = {b"SIC.S6.1", b"SIC.N6.1"}
+FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7"}
 SHIM = """
 #define _GNU_SOURCE
 #include <sys/mman.h>

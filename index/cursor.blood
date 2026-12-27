@@ -60,24 +60,28 @@ priv fn after(b: [u8], at: u64, first: u64, rows: u64) -> u64 {
 fn List.blocks(l: List) -> u64 { (l.df + POSTING_BLOCK - 1) / POSTING_BLOCK }
 
 fn List.jump(l: List, b: [u8], first: u64, target: u32) -> u64 {
-    if l.df <= POSTING_BLOCK || load32(b, l.docs + first * SKIP_SIZE) >= target.to_u64() { return first }
+    if l.df <= POSTING_BLOCK || load32(b, l.docs + first * l.width.to_u64()) >= target.to_u64() { return first }
     let lo = first + 1
     let hi = l.blocks()
     while lo < hi {
         let mid = (hi + lo) >> 1
-        if load32(b, l.docs + mid * SKIP_SIZE) < target.to_u64() { lo = mid + 1 } else { hi = mid }
+        if load32(b, l.docs + mid * l.width.to_u64()) < target.to_u64() { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
 
 @inline
 priv fn List.offsets(l: List, b: [u8], block: u64) -> (u64, u64, u32) {
-    if l.df <= POSTING_BLOCK { return (l.docs, l.places, 0) }
-    let skip = l.docs + block * SKIP_SIZE
-    let docs = l.docs + l.blocks() * SKIP_SIZE + std.bytes.load_u64_le(b, skip + 4)
-    let positions = l.places + std.bytes.load_u64_le(b, skip + 12)
-    let first = if block == 0 { 0u32 } else { std.bytes.load_u32_le(b, skip - SKIP_SIZE) + 1 }
-    (docs, positions, first)
+    let stride = l.width.to_u64()
+    if stride == 0 { return (l.docs, l.places, 0) }
+    let skip = l.docs + block * stride
+    let first = if block == 0 { 0u32 } else { std.bytes.load_u32_le(b, skip - stride) + 1 }
+    if stride == 8 {
+        let pair = load32(b, skip + 4)
+        return (l.docs + (pair & 65535), l.places + (pair >> 16), first)
+    }
+    if stride == 12 { return (l.docs + load32(b, skip + 4), l.places + load32(b, skip + 8), first) }
+    (l.docs + std.bytes.load_u64_le(b, skip + 4), l.places + std.bytes.load_u64_le(b, skip + 12), first)
 }
 
 @inline
@@ -221,17 +225,21 @@ fn Cursor.advance(mut c: Cursor, s: Segment, b: [u8], target: u32) {
     }
 }
 
-fn Cursor.combined(c: Cursor, b: [u8], emit: (u32) -> ()) {
+@inline
+fn Cursor.first_step(c: Cursor, b: [u8]) -> u32 {
     if c.list.single {
         let at = c.list.places
-        emit(read_var(b, mut at).to_u32())
+        return read_var(b, mut at).to_u32()
+    }
+    packed_value(b, c.positions + 1, b[c.positions].to_u64(), c.steps >= POSTING_BLOCK, c.first)
+}
+
+fn Cursor.combined(c: Cursor, b: [u8], emit: (u32) -> ()) {
+    if c.list.single || c.end == c.first + 1 {
+        emit(c.first_step(b))
         return
     }
     let at = c.positions
-    if c.end == c.first + 1 {
-        emit(packed_value(b, at + 1, b[at].to_u64(), c.steps >= POSTING_BLOCK, c.first))
-        return
-    }
     let base: u64 = 0
     let steps = std.num.min(c.steps, POSTING_BLOCK)
     let value: u32 = 0
@@ -267,9 +275,27 @@ priv struct FieldPosition {
 }
 
 @inline
-priv fn FieldPosition.locate(mut p: FieldPosition, counts: [u8], value: u32) -> u16 {
+priv fn FieldPosition.locate(mut p: FieldPosition, s: Segment, local: u32, value: u32, counted: bool) -> u16 {
+    if value.to_u64() < p.end { return (value.to_u64() - p.start).to_u16() }
+    if p.at == 0 {
+        if !counted && s.layout.single {
+            p.field = s.layout.field
+            p.end = 65536
+            return value.to_u16()
+        }
+        let span = s.first_span(local)
+        if span != 0 && span < 255 {
+            p.field = s.layout.field
+            p.end = span.to_u64()
+            p.count = span
+            if value < span && (!counted || !s.has_count(local)) { return value.to_u16() }
+        }
+        let (at, _) = s.count_range(local)
+        p.at = at
+        if p.end != 0 && s.has_count(local) { p.count = read_var(s.file, mut p.at).to_u32() }
+    }
     while value.to_u64() >= p.end {
-        let (field, words, span) = take_count(counts, mut p.at)
+        let (field, words, span) = take_count(s.file, mut p.at)
         p.field = field
         p.count = words
         p.start = p.end
@@ -279,11 +305,10 @@ priv fn FieldPosition.locate(mut p: FieldPosition, counts: [u8], value: u32) -> 
 }
 
 @inline(always)
-fn Cursor.occurrences(c: Cursor, s: Segment, emit: (u16, u16, u32) -> ()) {
-    let counts = s.counts(c.row)
+fn Cursor.occurrences(c: Cursor, s: Segment, counted: bool, emit: (u16, u16, u32) -> ()) {
     let p = FieldPosition {}
     c.combined(s.words()) { value =>
-        let at = p.locate(counts, value)
+        let at = p.locate(s, c.row, value, counted)
         emit(p.field, at, p.count)
     }
 }
@@ -312,18 +337,17 @@ fn Steps.combined(mut steps: Steps, c: Cursor, s: Segment, emit: (u32) -> ()) {
     }
 }
 
-fn Steps.read(mut steps: Steps, c: Cursor, s: Segment, emit: (u16, u16, u32) -> ()) {
-    let counts = s.counts(c.row)
+fn Steps.read(mut steps: Steps, c: Cursor, s: Segment, counted: bool, emit: (u16, u16, u32) -> ()) {
     let p = FieldPosition {}
     steps.combined(c, s) { value =>
-        let at = p.locate(counts, value)
+        let at = p.locate(s, c.row, value, counted)
         emit(p.field, at, p.count)
     }
 }
 
 @inline(always)
 fn Cursor.each(c: Cursor, s: Segment, emit: (u16, u16) -> ()) {
-    c.occurrences(s) { field, at, _ => emit(field, at) }
+    c.occurrences(s, false) { field, at, _ => emit(field, at) }
 }
 
 @inline(always)
