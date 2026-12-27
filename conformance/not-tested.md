@@ -121,3 +121,7 @@ Copied on purpose, though it looks like a fault: words that start like the last 
 In WSL the time of day can step back by a second or two every half minute (compare `time.time()` with `time.monotonic()` for a while to see it). Whatever measures a wait with it then fails now and then, against Meilisearch as well as sic: in the Python SDK `wait_for_task` takes a step back for a wait of a day, and three to five tests of a run end in `MeilisearchTimeoutError`, others each time.
 
 Lists that are sorted by time have another order then, such as rules in `dynamic_search_rules::list_many_rules`. The saved requests show it: an `enqueuedAt` that's earlier than the one before.
+
+## Tests that fail when the server is quick
+
+Two tests of the JavaScript SDK named `Get task documents` add documents and then ask for them by the number of the task, which only works until the task is done. With its databases in memory sic is done before that, and they fail. On a disk they pass.
