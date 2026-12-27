@@ -10,12 +10,12 @@
 }
 ```
 
-It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and on `/ask`, together with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. It can't be used together with a `q`, `hybrid`, `vector`, `media`, `personalize` or `rankingScoreThreshold`. Meilisearch has nothing like it.
+It works on `/search` (also as a parameter of its `GET`) and in `/multi-search`, together with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. [`/ask`](../bm25/README.md) takes it too, but not `sort`, `distinct`, `facets`, `attributesToSearchOn` or numbered pages. It can't be used together with a `q`, `hybrid`, `vector`, `media`, `personalize` or `rankingScoreThreshold`. Meilisearch has nothing like it.
 
 - **The number of records is exact.** `estimatedTotalHits` and `totalHits` aren't cut at `maxTotalHits`. That still limits which hits can be listed, so `totalPages` counts only the pages that can be reached. `"limit": 0` only counts.
 - **Nothing is left out.** `*` stands for all words there are, there are no typos, and no time limit changes the hits or their order.
 - **The best records come first**, by [BM25](../bm25/README.md) over everything in the search that isn't in a `NOT`. `_rankingScore` is that score, which can be above 1. Hits with the same score are in the order the records came. With `sort`, that alone decides, then the index's ranking rules.
-- **Words are found as they are written**, whatever their capitals and accents. On `/ask`, `"wordForms": true` lets words find their other English forms, but not those in quotes or with a `*`.
+- **Words are found as they are written**, whatever their capitals and accents. With `"wordForms": true` they find their [other English forms](../bm25/README.md) too, so `trial` also finds `trials`. Words in quotes or with a `*` stay as they are.
 
 ## The language
 
@@ -109,7 +109,8 @@ Databases disagree about details. Where they do, this follows [OpenAlex](https:/
 | What does a space mean? | `AND` | A phrase in Ovid. |
 | Is `covid-19` a phrase? | No, two words with `AND`, unless it's in quotes. | |
 | Is `-lung` the same as `NOT lung`? | No, it's the word `lung`. | It is in Google Scholar. |
-| Do words find their other forms? | OpenAlex has a search with and one without. This is the one without. | |
+| Do words find their other forms? | OpenAlex has a search with and one without. Here `wordForms` asks for the one with. | Not in PubMed, which adds some plurals and spellings of its own. |
+| Do words in quotes? | No, as in its query language. In its filters `"heart attack"` finds `heart attacks` too. | Not in PubMed, nor in Ovid. |
 
 It's different from OpenAlex in these ways:
 
