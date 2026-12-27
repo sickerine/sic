@@ -1,0 +1,220 @@
+namespace sic.embed
+
+// The files of PyTorch, `pytorch_model.bin`: a zip archive whose entries aren't compressed. The
+// entry `data.pkl` is a program for Python's pickle machine that puts together a dictionary of
+// tensors, and `data/KEY` holds the numbers of one of them. The program is only read for what it
+// says about tensors, and nothing it names is ever called.
+
+/// What the machine has on its stack.
+priv enum Item {
+    Mark
+    Number { value: u64 }
+    Text { text: str }
+    /// Something of Python's, by its module and name.
+    Name { name: str }
+    Tuple { items: Vec<Item> }
+    /// The numbers of a tensor: how they're stored, and the entry they're in.
+    Storage { kind: Option<Kind>, key: str }
+    Tensor { tensor: Tensor }
+    /// Anything that doesn't matter here.
+    Other
+}
+
+priv fn unread(why: str) -> Error { Error { why: "pytorch_model.bin: $why" } }
+
+fn is_torch(file: [u8]) -> bool { file.len() > 4 && file[0] == 'P' && file[1] == 'K' && file[2] == 3 && file[3] == 4 }
+
+/// The tensors of a file, by name.
+fn read_torch(file: [u8]) -> Map<str, Tensor> fails { Error } {
+    let entries: Map<str, (u64, u64)> = read_entries(file)?
+    let root: str = ""
+    for name in entries.keys_view() { if name.ends_with("/data.pkl") { root = name[..name.len() - "data.pkl".len()].clone() } }
+    let .Some((from, size)) = entries.lookup("${root}data.pkl") else { fail unread("`data.pkl` is missing") }
+    let found: Map<str, Tensor> = Map.new()
+    run_pickle(file[from..from + size], mut found)?
+    let out: Map<str, Tensor> = Map.new()
+    for (name, t) in found.entries() {
+        let .Some((start, length)) = entries.lookup("${root}data/${t.key}") else { fail unread("the numbers of `$name` are missing") }
+        let bytes: u64 = t.kind.size()
+        for x in t.shape {
+            if x > length { fail unread("`$name` is cut short") }
+            bytes *= x
+        }
+        if t.from > length || bytes > length - t.from { fail unread("`$name` is cut short") }
+        out.insert(name.clone(), Tensor { kind: t.kind, shape: t.shape.clone(), from: start + t.from, key: "" })
+    }
+    out
+}
+
+/// Where the data of each entry of the archive starts, and how long it is.
+priv fn read_entries(file: [u8]) -> Map<str, (u64, u64)> fails { Error } {
+    let odd = unread("not an archive that PyTorch writes")
+    // The last record, which may have a comment after it, says where the list of entries is.
+    if file.len() < 22 { fail odd }
+    let end: u64 = file.len() - 22
+    while std.bytes.load_u32_le(file, end) != 0x0605_4B50 {
+        if end == 0 || file.len() - end > 66000 { fail odd }
+        end -= 1
+    }
+    let count: u64 = std.bytes.load_u16_le(file, end + 10).to_u64()
+    let at: u64 = std.bytes.load_u32_le(file, end + 16).to_u64()
+    let out: Map<str, (u64, u64)> = Map.new()
+    for _ in 0..count {
+        if at + 46 > file.len() || std.bytes.load_u32_le(file, at) != 0x0201_4B50 { fail odd }
+        let size: u64 = std.bytes.load_u32_le(file, at + 24).to_u64()
+        let name: u64 = std.bytes.load_u16_le(file, at + 28).to_u64()
+        let more: u64 = std.bytes.load_u16_le(file, at + 30).to_u64() + std.bytes.load_u16_le(file, at + 32).to_u64()
+        let local: u64 = std.bytes.load_u32_le(file, at + 42).to_u64()
+        // The largest number says that the real one is elsewhere, for archives over 4 GB.
+        if std.bytes.load_u16_le(file, at + 10) != 0 || size == 0xFFFF_FFFF || local == 0xFFFF_FFFF { fail unread("compressed files and those over 4 GB aren't supported") }
+        if at + 46 + name > file.len() || local + 30 > file.len() { fail odd }
+        let from: u64 = local + 30 + std.bytes.load_u16_le(file, local + 26).to_u64() + std.bytes.load_u16_le(file, local + 28).to_u64()
+        if from > file.len() || size > file.len() - from { fail unread("the file is cut short") }
+        out.insert(std.text.from_utf8_lossy(file[at + 46..at + 46 + name]), (from, size))
+        at += 46 + name + more
+    }
+    out
+}
+
+/// Reads the program and collects every tensor that's put in a dictionary, by its key.
+priv fn run_pickle(code: [u8], mut out: Map<str, Tensor>) fails { Error } {
+    let cut = unread("`data.pkl` is cut short")
+    let stack: Vec<Item> = []
+    let memo: Map<u32, Item> = Map.new()
+    let at: u64 = 0
+    while true {
+        if at >= code.len() { fail cut }
+        let op: u8 = code[at]
+        at += 1
+        // How many bytes belong to the operation, besides text of a length that's among them.
+        let n: u64 = match op {
+            0x80 | 'q' | 'h' | 'K' | 0x8C | 0x8A => 1,
+            'M' => 2,
+            'X' | 'J' | 'r' | 'j' => 4,
+            'G' => 8,
+            _ => 0,
+        }
+        if code.len() - at < n { fail cut }
+        let value: u64 = match n {
+            0 => 0,
+            1 => code[at].to_u64(),
+            2 => std.bytes.load_u16_le(code, at).to_u64(),
+            4 => std.bytes.load_u32_le(code, at).to_u64(),
+            _ => std.bytes.load_u64_le(code, at),
+        }
+        at += n
+        match op {
+            0x80 => {},
+            '.' => return,
+            '(' => stack.push(.Mark),
+            '}' | ']' | 'N' | 0x88 | 0x89 | 'G' => stack.push(.Other),
+            ')' => stack.push(.Tuple { items: [] }),
+            'K' | 'M' | 'J' => stack.push(.Number { value }),
+            'X' | 0x8C | 0x8A => {
+                if code.len() - at < value { fail cut }
+                let bytes: [u8] = code[at..at + value]
+                at += value
+                if op == 0x8A {
+                    let x: u64 = 0
+                    for i in 0..std.num.min(value, 8) { x |= bytes[i].to_u64() << (8 * i) }
+                    stack.push(.Number { value: x })
+                } else {
+                    stack.push(.Text { text: std.text.from_utf8_lossy(bytes) })
+                }
+            },
+            'c' => {
+                let a: u64 = code.find_byte(at, code.len(), '\n')
+                let b: u64 = if a < code.len() { code.find_byte(a + 1, code.len(), '\n') } else { a }
+                if b >= code.len() { fail cut }
+                stack.push(.Name { name: "${std.text.from_utf8_lossy(code[at..a])}.${std.text.from_utf8_lossy(code[a + 1..b])}" })
+                at = b + 1
+            },
+            'q' | 'r' => { if stack.len() > 0 { memo.insert(value.to_u32(), stack[stack.len() - 1].clone()) } },
+            'h' | 'j' => stack.push(memo.lookup(value.to_u32()) ?? .Other),
+            't' => {
+                let items: Vec<Item> = above_mark(mut stack)?
+                stack.push(.Tuple { items: move items })
+            },
+            0x85 | 0x86 | 0x87 => {
+                let items: Vec<Item> = []
+                for _ in 0..op - 0x84 { items.push(pop(mut stack)?) }
+                items.reverse()
+                stack.push(.Tuple { items: move items })
+            },
+            'Q' => {
+                let id: Item = pop(mut stack)?
+                stack.push(storage(id))
+            },
+            'R' => {
+                let given: Item = pop(mut stack)?
+                let called: Item = pop(mut stack)?
+                stack.push(result(called, given)?)
+            },
+            's' => {
+                let x: Item = pop(mut stack)?
+                let key: Item = pop(mut stack)?
+                keep(key, x, mut out)
+            },
+            'u' => {
+                let items: Vec<Item> = above_mark(mut stack)?
+                for i in 0..items.len() / 2 { keep(items[2 * i], items[2 * i + 1], mut out) }
+            },
+            'e' => { let _ = above_mark(mut stack)? },
+            'a' | 'b' => { let _ = pop(mut stack)? },
+            _ => fail unread("`data.pkl` has the operation $op, which isn't supported"),
+        }
+    }
+}
+
+priv fn pop(mut stack: Vec<Item>) -> Item fails { Error } { stack.pop() ?? fail unread("`data.pkl` can't be followed") }
+
+/// Takes everything down to the last mark, and the mark.
+priv fn above_mark(mut stack: Vec<Item>) -> Vec<Item> fails { Error } {
+    let out: Vec<Item> = []
+    while true {
+        let x: Item = pop(mut stack)?
+        if x is .Mark { break }
+        out.push(move x)
+    }
+    out.reverse()
+    out
+}
+
+priv fn keep(key: Item, x: Item, mut out: Map<str, Tensor>) {
+    if key is .Text { text } && x is .Tensor { tensor } { out.insert(text.clone(), tensor.clone()) }
+}
+
+/// The storage that an identifier names: `("storage", type, key, device, count)`.
+priv fn storage(id: Item) -> Item {
+    if id is .Tuple { items } && items.len() >= 3 && items[1] is .Name { name } && items[2] is .Text { text } {
+        let kind: Option<Kind> = match name { "torch.FloatStorage" => .Some(.F32), "torch.HalfStorage" => .Some(.F16), "torch.BFloat16Storage" => .Some(.B16), _ => .None }
+        return .Storage { kind, key: text.clone() }
+    }
+    .Other
+}
+
+/// What a call gives. Only the two that make tensors matter.
+priv fn result(called: Item, given: Item) -> Item fails { Error } {
+    let .Name { name } = called else { return .Other }
+    let .Tuple { items } = given else { return .Other }
+    if name == "torch._utils._rebuild_parameter" && items.len() > 0 { return items[0].clone() }
+    if name != "torch._utils._rebuild_tensor_v2" || items.len() < 4 { return .Other }
+    if items[0] is .Storage { kind, key } && kind is .Some(k) && items[1] is .Number { value } {
+        let shape: Vec<u64> = counts(items[2])
+        let steps: Vec<u64> = counts(items[3])
+        let step: u64 = 1
+        for i in 0..shape.len() {
+            let d: u64 = shape.len() - 1 - i
+            if d >= steps.len() || (shape[d] > 1 && steps[d] != step) { fail unread("a tensor isn't stored row by row") }
+            step = step.saturating_mul(shape[d])
+        }
+        return .Tensor { tensor: Tensor { kind: k, shape: move shape, from: value.saturating_mul(k.size()), key: key.clone() } }
+    }
+    .Other
+}
+
+priv fn counts(x: Item) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if x is .Tuple { items } { for i in items { if i is .Number { value } { out.push(value) } } }
+    out
+}

@@ -1,0 +1,210 @@
+namespace sic.embed
+
+// The Unigram method of SentencePiece, as XLM-RoBERTa and the models made from it have it.
+// Characters are replaced by those the model knows, each word gets a mark in front, and is then cut
+// into the pieces whose scores add up to the most.
+
+/// What stands for the space in front of a word: `▁`.
+priv const GAP: [u8; 3] = [0xE2, 0x96, 0x81]
+/// How much less an unknown character is worth than the least likely piece.
+priv const PENALTY: f64 = 10.0
+
+/// The likeliest pieces up to a place in a word: what they add up to, and the last one of them.
+@derive(Copy)
+struct Way { score: f64, from: u64, id: u32 }
+
+/// Lays out a Unigram tokenizer.
+fn pack_unigram(file: std.json.Cursor, model: std.json.Cursor) -> Packed fails { Error, std.json.Bad } {
+    if model.bool_or("byte_fallback", false)? { fail bad("a Unigram model that falls back to bytes isn't supported") }
+    let other = bad("not the text of XLM-RoBERTa")
+    let normal: Vec<std.json.Cursor> = steps(file.opt_field("normalizer")?, "normalizers")?
+    let before: Vec<std.json.Cursor> = steps(file.opt_field("pre_tokenizer")?, "pretokenizers")?
+    if normal.len() == 0 || normal.len() > 2 || before.len() == 0 || before.len() > 2 { fail other }
+    if normal[0].str_or("type", "")? != "Precompiled" { fail other }
+    let single: bool = normal.len() == 2
+    if single && (normal[1].str_or("type", "")? != "Replace" || normal[1].field("pattern")?.str_or("Regex", "")? != " {2,}" || normal[1].str_or("content", "")? != " ") { fail other }
+    let split: bool = before.len() == 2
+    if split && before[0].str_or("type", "")? != "WhitespaceSplit" { fail other }
+    let mark: std.json.Cursor = before[before.len() - 1]
+    if mark.str_or("type", "")? != "Metaspace" || mark.str_or("replacement", "")? != "▁" || !mark.bool_or("add_prefix_space", true)?
+        || mark.str_or("prepend_scheme", "always")? != "always" || !mark.bool_or("split", true)? {
+        fail other
+    }
+    // The characters to replace: the size of a trie, the trie, and the replacements, each ending in 0.
+    let map: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(normal[0].field("precompiled_charsmap")?.as_str()?), .Standard) catch { _ => fail other }
+    if map.len() < 4 { fail other }
+    let size: u64 = std.bytes.load_u32_le(map, 0).to_u64()
+    if size > map.len() - 4 || size % 4 != 0 { fail other }
+    let pieces: Vec<(Vec<u8>, u32)> = []
+    let scores: Vec<f64> = []
+    let least: f64 = 0.0
+    let vocab = model.field("vocab")?
+    while vocab.next_elem()? is .Some(x) {
+        let score: f64 = x.index(1)?.as_f64()?
+        if score < least { least = score }
+        pieces.push((std.bytes.of_str(x.index(0)?.as_str()?), scores.len().to_u32()))
+        scores.push(score)
+    }
+    scores.push(least - PENALTY)
+    let worth = std.bytes.Bytes.with_capacity(scores.len() * 8)
+    for x in scores { worth.push_u64_le(x.to_bits()) }
+    pieces.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    let count: u32 = pieces.len().to_u32()
+    let table = std.bytes.Bytes.new()
+    table.push_bytes(map[4..4 + size])
+    let marks = std.bytes.Bytes.new()
+    marks.push_bytes(map[4 + size..])
+    Packed { size: count, unknown: model.field("unk_id")?.as_u64()?.to_u32(), split, single, trie: build_trie([move pieces]), table, marks, scores: worth }
+}
+
+/// The steps of a sequence, or the only one.
+priv fn steps(all: Option<std.json.Cursor>, name: str) -> Vec<std.json.Cursor> from { all } fails { std.json.Bad } {
+    let .Some(c) = all else { return [] }
+    if c.str_or("type", "")? != "Sequence" { return [c] }
+    let count: u64 = 0
+    let list = c.field(name)?
+    while list.next_elem()? is .Some(_) { count += 1 }
+    let out: Vec<std.json.Cursor> = []
+    for i in 0..count { out.push(c.field(name)?.index(i)?) }
+    out
+}
+
+/// Adds the pieces of `text` to `ids`.
+fn Pieces.read_likely(mut p: Pieces, t: Tokenizer, text: [u8]) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '<' && t.special_at(text, at) is .Some((id, n, strips)) {
+            let end: u64 = at
+            while strips && end > from && text[end - 1] <= 32 { end -= 1 }
+            p.read_part(t, text[from..end])
+            p.ids.push(id)
+            at += n
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    p.read_part(t, text[from..])
+}
+
+priv fn Pieces.read_part(mut p: Pieces, t: Tokenizer, text: [u8]) {
+    p.word.clear()
+    let at: u64 = 0
+    while at < text.len() {
+        let plain: bool = text[at] < 128 && text[at] != '\r' && (at + 1 == text.len() || text[at + 1] < 128)
+        let end: u64 = if plain { at + 1 } else { std.text.next_grapheme_bytes(text, at) }
+        // Characters that belong together are replaced together, if they're short.
+        if end - at < 6 && t.replacement(text[at..end]) is .Some(new) {
+            p.word.push_bytes(new)
+            at = end
+            continue
+        }
+        while at < end {
+            let .Ok(c) = try std.bytes.decode_utf8_at(text, at) else {
+                at += 1
+                continue
+            }
+            let char: [u8] = text[at..at + c.len]
+            p.word.push_bytes(t.replacement(char) ?? char)
+            at += c.len
+        }
+    }
+    // Each word starts with its mark.
+    let from: u64 = p.word.len()
+    let i: u64 = 0
+    let start: bool = true
+    while i < from {
+        let n: u64 = 1
+        let blank: bool = p.word.byte(i) == ' '
+        if t.split {
+            if (try std.bytes.decode_utf8_at(p.word, i)) is .Ok(c) {
+                n = c.len
+                blank = std.text.is_whitespace(c.c)
+            }
+            if blank {
+                start = true
+                i += n
+                continue
+            }
+        }
+        let marked: bool = i + 3 <= from && p.word.byte(i) == GAP[0] && p.word.byte(i + 1) == GAP[1] && p.word.byte(i + 2) == GAP[2]
+        if blank || (start && !marked) { p.word.push_bytes(GAP) }
+        if !blank { for k in i..i + n { p.word.push_byte(p.word.byte(k)) } }
+        start = false
+        i += n
+        while blank && t.single && i < from && p.word.byte(i) == ' ' { i += 1 }
+    }
+    let end: u64 = p.word.len()
+    let word: u64 = from
+    for k in from + 1..end {
+        if p.word.byte(k) == GAP[0] && k + 3 <= end && p.word.byte(k + 1) == GAP[1] && p.word.byte(k + 2) == GAP[2] {
+            p.cut_likely(t, word, k)
+            word = k
+        }
+    }
+    if word < end { p.cut_likely(t, word, end) }
+}
+
+/// What stands for these characters: the replacement of the shortest start of them that has one.
+priv fn Tokenizer.replacement(t: Tokenizer, chars: [u8]) -> Option<[u8]> from { t } {
+    let unit: u32 = whole(t.table, 0)
+    let at: u32 = jump(unit)
+    for b in chars {
+        if b == 0 { return .None }
+        at ^= b.to_u32()
+        unit = whole(t.table, at.to_u64())
+        if unit & 0x8000_00FF != b.to_u32() { return .None }
+        at ^= jump(unit)
+        if (unit >> 8) & 1 == 1 {
+            let from: u64 = (whole(t.table, at.to_u64()) & 0x7FFF_FFFF).to_u64()
+            return .Some(t.marks[from..t.marks.find_byte(from, t.marks.len(), 0)])
+        }
+    }
+    .None
+}
+
+/// How far the next state is, in a trie as SentencePiece stores it.
+@inline
+priv fn jump(unit: u32) -> u32 { (unit >> 10) << ((unit & 0x200) >> 6) }
+
+/// Adds the likeliest pieces of the word that is from `from` to `to` in `p.word`.
+priv fn Pieces.cut_likely(mut p: Pieces, t: Tokenizer, from: u64, to: u64) {
+    let word: [u8] = p.word.view_range(from, to)
+    let none = Way { score: 0.0, from: std.u64.MAX, id: NONE }
+    p.ways.clear()
+    for _ in 0..word.len() + 1 { p.ways.push(none) }
+    let lost: f64 = score(t, t.scores.len() / 8 - 1)
+    let at: u64 = 0
+    while at < word.len() {
+        let so_far: f64 = p.ways[at].score
+        let char: u64 = std.num.min(if word[at] < 0x80 { 1 } else if word[at] < 0xE0 { 2 } else if word[at] < 0xF0 { 3 } else { 4 }, word.len() - at)
+        let known: bool = false
+        let node: u32 = 0
+        for i in at..word.len() {
+            node = step(t.trie, node, word[i])
+            if node == NONE { break }
+            let id: u32 = found_at(t.trie, node)
+            if id == NONE { continue }
+            let sum: f64 = score(t, id.to_u64()) + so_far
+            if p.ways[i + 1].id == NONE || sum > p.ways[i + 1].score { p.ways[i + 1] = Way { score: sum, from: at, id } }
+            if i + 1 == at + char { known = true }
+        }
+        if !known {
+            let sum: f64 = lost + so_far
+            if p.ways[at + char].id == NONE || sum > p.ways[at + char].score { p.ways[at + char] = Way { score: sum, from: at, id: t.unknown } }
+        }
+        at += char
+    }
+    // Backwards from the end, with unknown characters next to each other as one.
+    let start: u64 = p.ids.len()
+    while at > 0 {
+        let way: Way = p.ways[at]
+        if way.id != t.unknown || p.ids.len() == start || p.ids[p.ids.len() - 1] != t.unknown { p.ids.push(way.id) }
+        at = way.from
+    }
+    for i in 0..(p.ids.len() - start) / 2 { p.ids.swap(start + i, p.ids.len() - 1 - i) }
+}
+
+@inline
+priv fn score(t: Tokenizer, i: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(t.scores, i * 8)) }
