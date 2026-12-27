@@ -54,6 +54,8 @@ It's different from OpenAlex in these ways:
 
 - **What can't be read is an error.** OpenAlex closes a bracket that was left open and ignores an operator at the end. In a search of a hundred terms, that finds the wrong records without a word.
 - **`NEAR/3` works inside a search.** OpenAlex writes `"heart lung"~3`, which only takes words. Here `~`, `[tiab]`, `.ti,ab.`, `TITLE-ABS-KEY(…)`, `[heart OR lung]` and `{heart attack}` are refused with a hint, rather than searched for as words.
+- **`NEAR` counts a comma, a semicolon or the end of a sentence as seven words.** So `aspirin NEAR/3 ibuprofen` misses "aspirin, paracetamol, ibuprofen", which it should find. It will once the files say where these signs are.
+- **A phrase ends at a comma, a semicolon or the end of a sentence.** `"lung cancer"` doesn't find "lung, cancer", and `"lung, cancer"` finds only that. In OpenAlex either finds both.
 - **A `?` at the end of a word** is only a wildcard if the word is the whole search. Otherwise it's taken for the end of a question.
 
 ## How it's checked
