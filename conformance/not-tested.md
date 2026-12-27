@@ -76,6 +76,7 @@ The tests named here count as failures in the scores.
 - A tenant token that isn't made of a JSON object is refused with the same status and code, but another text after `Could not decode tenant token`.
 - A batch with documents of several tasks, of which one has a bad `_geo`: in sic only that task fails, as it would by itself. In Meilisearch all of them can.
 - Several tasks that each set embedders and end up in one batch: Meilisearch only does what the last of them says, and an embedder that an earlier one added is gone though its task succeeded. In sic each of them counts, as when they come one by one.
+- A document that two tasks of a batch write: Meilisearch only looks at the vectors of the last version. sic also checks, and embeds, the one before, so wrong vectors there fail the batch.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
 
 ## Tests that fail on a machine whose clock steps

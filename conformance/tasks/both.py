@@ -281,6 +281,8 @@ def plain(x, since=""):
         return [plain(v, since) for v in x]
     if isinstance(x, str):
         x = re.sub(r"^http://127\.0\.0\.1:\d+$", "gate", x)
+        # Which of several documents with wrong vectors is named, and how many others the hint counts, is chance.
+        x = re.sub(r"(vector\w* .*?document\w* )(with id )?`[^`]*`|- Hint: .*", r"\1one", x) if "_vectors" in x else x
         x = DUMP.sub(lambda m: "dump" if m[0] >= re.sub("[:-]", "", since).replace("T", "-") else m[0], x)
         return MOMENT.sub(lambda m: "moment" if m[0] >= since else m[0], x)
     return x
