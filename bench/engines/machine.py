@@ -10,6 +10,12 @@ libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 
 
+def now():
+    """Seconds, by the processor's own counter. The other clocks can be made to run faster or slower to agree with a time server;
+    the Linux these tables were measured on had them 10% fast."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+
+
 class Group:
     """Holds a process and everything it starts: at most MEMORY, cached files included, and nothing swapped out."""
 
