@@ -567,7 +567,8 @@ class Search:
 
     def one(self, pair, case):
         skip = set(filter(None, self.options.skip.split(",")))
-        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large, bool(self.options.network))
+        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large, bool(self.options.network),
+                           self.options.often.split(","))
         if skip and not self.big:
             paths = {cases.kebab(name) for name in skip}
             steps = [
@@ -650,6 +651,7 @@ def main():
                         help="two servers that search each other, both of them the program, or only the one that's asked, or only the other")
     parser.add_argument("--case", type=int, help="only the case of this number")
     parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
+    parser.add_argument("--often", default="", help="parameters that most searches should have, such as rankingScoreThreshold,page,facets")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
     parser.add_argument("--shrink", type=float, help="seconds for making a case small, 30 or with --large 300")
