@@ -111,12 +111,16 @@ def switches(engine):
 
 
 def rest(engine, seconds):
-    """What it uses while nobody asks. Threads that end meanwhile aren't in the wakeups."""
-    cpu, before, began = engine.group.cpu(), switches(engine), machine.now()
+    """What it uses while nobody asks. Threads that end meanwhile aren't in the wakeups. Where the machine is short of memory, a
+    process at rest works to get its own program back from the disk again and again: `read back` counts those pages."""
+    stat = lambda file, name: int(re.search(rf"^{name} (\d+)", engine.group.text(file), re.M)[1])
+    looks = lambda: (stat("cpu.stat", "usage_usec"), stat("cpu.stat", "system_usec"), stat("memory.stat", "pgmajfault"))
+    use, before, began = looks(), switches(engine), machine.now()
     time.sleep(seconds)
     took = machine.now() - began
+    cpu, system, back = (b - a for a, b in zip(use, looks()))
     woken = sum(n - before.get(path, 0) for path, n in switches(engine).items())
-    return {"seconds": took, "cpu_ms_a_minute": (engine.group.cpu() - cpu) * 60000 / took, "wakeups_a_second": woken / took}
+    return {"seconds": took, "cpu_ms_a_minute": cpu * 60 / took, "kernel_ms_a_minute": system * 60 / took, "read back": back, "wakeups_a_second": woken / took}
 
 
 def simple(engine, q):
