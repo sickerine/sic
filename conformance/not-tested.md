@@ -104,7 +104,6 @@ In what the server itself does:
 - Searches in other instances: one that sends its answer too slowly ends in `remote_timeout`, not `bad_response`, and a hit from it whose `indexUid` is `null` isn't shown.
 - Bodies: sic also takes `Content-Encoding: zstd`, which Meilisearch ignores. It refuses a deflate or Brotli body that's cut off, where Meilisearch goes on with what it could read.
 - `/tasks/stream` sends each change once.
-- Meilisearch closes a connection with 408 if the head of the first request isn't there after 5 seconds. sic keeps it.
 - Starting: sic refuses to start with the options for snapshots in S3 (`--s3-…`) or for TLS (`--ssl-…`), which it doesn't have yet. A mistake in the configuration file is told with the name of the option instead of its line. An unknown word in `--experimental-config-embedder-failure-modes` is refused like any wrong value, where Meilisearch panics.
 - `/mcp`: the tools are described in other words and without `inlineRule`, and the last digits of a number may differ.
 - `writeChannelCongestion` in the statistics of a batch is there when documents were written, always without waits. Meilisearch also has it for a change of settings that makes it index again.
