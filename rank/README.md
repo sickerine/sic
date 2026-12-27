@@ -111,10 +111,14 @@ ranking does not remove them from the formatter's input.
 Meilisearch marks words with typos only for terms whose typos the search looked for. With the
 strategy `last` that ends at the first word that no document has together with all words before
 it, so `lacking(source, settings, q, answer)` reads from the hits how many words the best
-document lacks. It costs nothing on the first page, and one more search on a later page whose
-hits all lack words. A join that is looked at last isn't searched for typos either if no
-document is left that the words by themselves didn't find. `terms` counts them, so its source
-needs the filter of the search; only the few joins that have typos cost these two searches.
+document lacks and how many the last one does. It costs nothing on the first page, and one more
+search on a later page whose hits all lack words. A join isn't searched for typos either if the
+page was full before the search got to it, or if no document was left there that it hadn't found
+yet. `terms` finds out which documents these are, so its source needs the filter of the search;
+only the few joins that have typos cost these searches. With a sort before words Meilisearch
+starts over for each group of documents that sort the same, while `terms` takes all as one group,
+so there a join's typo is sometimes still marked differently. Without such a sort it was in 2 of 24,000
+made-up searches that repeat words.
 Which of a term's words a beginning belongs to, and so how much of it is marked, depends on the
 order in which Meilisearch came across them. The words with a beginning that 100 words share
 aren't marked at all, unless that beginning is a word itself.
