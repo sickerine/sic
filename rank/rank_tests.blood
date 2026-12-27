@@ -1358,7 +1358,7 @@ test "rank counts the same facet members after the deadline on a large tie" {
     }
 }
 
-test "rank compares reordered rules with a full scan when typo does not separate the matches" (seed: u64) {
+test "rank compares reordered rules with a full scan before and after typo narrows the spellings" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = sic.index.Store.open("db")?
         defer sic.index.Store.close(move store)
@@ -1386,7 +1386,12 @@ test "rank compares reordered rules with a full scan when typo does not separate
         keys.sort_unstable()
         settings.rules = ["words"]
         for key in keys { settings.rules.push(names[key.1].clone()) }
-        for text in ["red m", "ma", "red man"] {
+        // A hit with both "man" and "map" may use the other spelling
+        // to improve proximity and position before it wins on typos.
+        let shuffled = settings.rules.clone()
+        for (text, edits) in [("red m", false), ("ma", false), ("red man", false), ("red map", true), ("man ", true), ("map ", true)] {
+            settings.one = if edits { 1 } else { 5 }
+            settings.rules = if edits { ["proximity", "attribute", "typo", "price:asc", "exactness"] } else { shuffled.clone() }
             let q = Query { q: text.clone(), sort: ["other:desc"], strategy: ["last", "all", "frequency"][seed % 3].clone(),
                 limit: 5, offset: seed % 4 }
             let parsed = parse(s.tokenizer, q, settings)
@@ -1394,6 +1399,105 @@ test "rank compares reordered rules with a full scan when typo does not separate
             let fast = quick(s, settings, q, parsed, 4, settings.begin())
             let .Some(page) = fast else { assert false; continue }
             assert std.json.encode(page) == std.json.encode(expected)
+        }
+    }
+}
+
+test "rank keeps synonyms, negatives and thresholds on the same page as a full scan" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        let texts = ["map", "map red", "red", "red man", "blue red map", "map man", "red red man", "man"]
+        let records: Vec<Record> = []
+        for i in 0..128 {
+            let x = std.hash.mix64(seed ^ i)
+            let title = texts[x % 8]
+            let body = texts[(x / 8) % 8]
+            records.push(Record { title: title.clone(), body: body.clone(), price: (x / 64 % 5).to_f64() })
+            batch.put("{\"id\":$i,\"title\":\"$title\",\"body\":\"$body\"}")
+        }
+        let _ = store.write(batch, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.synonyms = [Synonym { words: ["man"], alternatives: [["red"]] },
+            Synonym { words: ["sky"], alternatives: [["blue", "map"]] }]
+        let columns = Memory.new(records, settings)
+        if seed % 3 == 1 { columns.minimum = .Some(2.0) }
+        let s: Reader<Memory> = Reader { snapshot, tokenizer: settings.splitter(), columns }
+        for text in ["man", "man map", "map man", "map", "map -red", "-blue man", "man -blue map", "sky "] {
+            let q = Query { q: text.clone(), strategy: ["last", "all", "frequency"][seed % 3].clone(), limit: 5, offset: seed % 4 }
+            if seed % 2 == 1 { q.sort = ["price:asc"] }
+            let parsed = parse(s.tokenizer, q, settings)
+            if text == "map" || text == "man" || text == "man map" {
+                assert quick(s, settings, q, parsed, 4, settings.begin()).is_some()
+            }
+            if text == "map" && seed % 2 == 0 { q.threshold = .Some(1.0) }
+            let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+            assert std.json.encode(run(s, settings, q, 4)) == std.json.encode(expected)
+        }
+    }
+}
+
+test "rank confirms the positions of a split with a joined word in a wide tie" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        let texts = ["red sky sea map", "sky sea red map", "sea sky map red", "map sky sea red",
+            "sea blue sky sea map", "red sky map sea", "blue sky sea map", "sky sky sea blue"]
+        for i in 0..160 {
+            let title = texts[std.hash.mix64(seed ^ i) % 8]
+            batch.put("{\"id\":$i,\"title\":\"$title\"}")
+        }
+        let _ = store.write(batch, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.synonyms = [Synonym { words: ["red"], alternatives: [["blue"]] }]
+        let columns = Plain {}
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns }
+        for text in ["red skysea map", "red skysea m-ap", "skysea red", "skysea skysea"] {
+            let q = Query { q: text.clone(), strategy: ["last", "all"][seed % 2].clone(), limit: 5, offset: seed % 4 }
+            let parsed = parse(s.tokenizer, q, settings)
+            let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+            let .Some(answer) = quick(s, settings, q, parsed, 4, settings.begin()) else { assert false; continue }
+            assert answer.hits.len() == 5
+            assert std.json.encode(answer) == std.json.encode(expected)
+        }
+    }
+}
+
+test "rank checks for a later field start before stopping on second words" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        for i in 0..4200 { batch.put("{\"id\":$i,\"title\":\"blue red red\"}") }
+        let _ = store.write(batch, 8_000_000)?
+        for first in [false, true] {
+            if first {
+                let more = sic.index.Batch.new()
+                more.put(r#"{"id":4200,"title":"red"}"#)
+                more.put(r#"{"id":4201,"title":"red red"}"#)
+                let _ = store.write(more, 8_000_000)?
+            }
+            let snapshot = store.snapshot()?
+            defer sic.index.Snapshot.close(move snapshot)
+            let settings = Settings.of(snapshot)
+            settings.rules = ["words", "attribute", "proximity", "typo", "exactness"]
+            let columns = Plain {}
+            let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns }
+            for text in ["red", "red r"] {
+                let q = Query { q: text.clone(), strategy: "all", limit: 10 }
+                let answer = search(s, settings, q)
+                assert answer.total == settings.maximum && answer.hits.len() == 10
+                assert answer.hits[0].doc == if !first { 0u32 } else if text == "red" { 4200u32 } else { 4201u32 }
+            }
         }
     }
 }
