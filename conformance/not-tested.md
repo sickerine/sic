@@ -62,6 +62,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - in searches that repeat words, the marks on two or three of them written as one with a typo. Meilisearch looks for such typos only until the page is full or nothing is left to find, and sic works out how far that was. When a sort comes before `words`, it's wrong in about one of 1,000 searches made to provoke this, otherwise in 4 of 40,000;
 - a `maxValuesPerFacet` of 0 with thousands of documents: Meilisearch then shows some values anyway;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
+- `disableOnAttributes` with `proximity` before other rules, in a search with words that can be joined: Meilisearch counts a document that only has the joined word, in such a field, but doesn't show it. With `overview` switched off, `fool re-e` counts two documents and leaves out the one with `fool ree` there. With `words` or `typo` first it shows both;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
 - words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round. Then they stay off when the word stops being a stop word, until the synonyms are set again;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times). With `--large` it's the usual 1.5 seconds, and an answer that sic had to cut short counts as a difference, unless Meilisearch needed as long.
@@ -83,7 +84,7 @@ And because it's up to a program: the sizes in statistics. The order of names in
 
 The tests named here count as failures in the scores.
 
-- `documents::geojson::geo_bounding_box` expects Canada in a box that ends at 148° W, though Canada begins at 141° W. Meilisearch compares map cells for `_geojson`, and also finds shapes that only share a cell with the area. It misses some points inside a `_geoPolygon` that have exactly the latitude of one of its corners: `[-2.5, 4.75]` in `_geoPolygon([0.5, 5], [4.75, -5], [7, 5])`, though it finds it with a corner at 4.8. sic compares the shapes. It also takes a `_geoBoundingBox` that goes more than half around the world for the part outside it. Leave these out of the random comparison with `--skip _geojson`.
+- `documents::geojson::geo_bounding_box` expects Canada in a box that ends at 148° W, though Canada begins at 141° W. Meilisearch compares map cells for `_geojson`, and also finds shapes that only share a cell with the area. It misses some points inside a `_geoPolygon` that have exactly the latitude of one of its corners: `[-2.5, 4.75]` in `_geoPolygon([0.5, 5], [4.75, -5], [7, 5])`, though it finds it with a corner at 4.8. It also misses points well inside an area at some latitudes, whatever their longitude: in `_geoBoundingBox([6, 1], [5, 0])` it finds the ones at 5.13 and 5.87, but none at 5.5. A shape can be missed as a whole when its lower side has the latitude of the box's lower side. sic compares the shapes. It also takes a `_geoBoundingBox` that goes more than half around the world for the part outside it. Leave these out of the random comparison with `--skip _geojson`.
 - What `documents/fetch` and `/facet-search` lose in Meilisearch (see part 3), sic returns.
 - In a federated search with `distinct`, when an index has no facets in `facetsByIndex`, Meilisearch leaves values out of the others' `facetDistribution`, even those of documents it shows. sic counts them.
 - Facets of a federated search on a page that ends at `maxTotalHits` or beyond it, when a query has its own `distinct`: the numbers can differ, since Meilisearch stops there and leaves the rest unchecked for the threshold and for values that were there before.
@@ -98,6 +99,8 @@ The tests named here count as failures in the scores.
 - When the `dimensions` of an embedder change, the vectors that documents brought themselves don't fit any more. sic drops them, and `embeddings` is empty until the document comes with new ones. Meilisearch goes on showing and counting them, refuses searches of the new length until a document with such a vector comes, and then also finds the documents with old ones.
 - After a start from a dump, `canceledBy` in a question about tasks finds nothing in Meilisearch, though the tasks still show it. In sic it finds them.
 - `/batches` with `indexUids`, or with a key for some indexes only: Meilisearch leaves out a batch if the task that has the same number is a swap, a cancelation, a deletion of tasks, a dump or a snapshot, though `total` counts it. `batches::list_batches_type_filtered` fails there too if other tests' tasks come in that order. sic only leaves out batches that are such tasks themselves.
+- `GET /documents` with `sort`: Meilisearch leaves out the documents whose value is `""`, `null`, `[]`, `[""]` or `{}`, though it counts them in `total`. Its search with the same `sort` shows them. sic shows them in both.
+- Deleting a document whose id is an empty string, which no document can have: Meilisearch's task fails with an internal error of its database. sic's succeeds and deletes nothing.
 - `/logs/stream` refuses `"mode": "profile"`, which is about the inside of Meilisearch, and has no lines about the parts of a batch.
 - While the service for personalization is down, Meilisearch asks it again for weeks, and the search has no answer. sic shows the hits as they are once `searchCutoffMs` is over, as Meilisearch means to.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
@@ -120,3 +123,7 @@ Copied on purpose, though it looks like a fault: words that start like the last 
 In WSL the time of day can step back by a second or two every half minute (compare `time.time()` with `time.monotonic()` for a while to see it). Whatever measures a wait with it then fails now and then, against Meilisearch as well as sic: in the Python SDK `wait_for_task` takes a step back for a wait of a day, and three to five tests of a run end in `MeilisearchTimeoutError`, others each time.
 
 Lists that are sorted by time have another order then, such as rules in `dynamic_search_rules::list_many_rules`. The saved requests show it: an `enqueuedAt` that's earlier than the one before.
+
+## Tests that fail when the server is quick
+
+Two tests of the JavaScript SDK named `Get task documents` add documents and then ask for them by the number of the task, which only works until the task is done. With its databases in memory sic is done before that, and they fail. On a disk they pass.
