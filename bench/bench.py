@@ -158,7 +158,10 @@ def questions(plan, files, count, seed=1):
         "common_sort": lambda: {"q": common(), "sort": [plan["sort"]]},
         "common_facets": lambda: {"q": common(), "facets": plan["facets"]},
     }
-    return {name: [make() for _ in range(count)] for name, make in kinds.items()}
+    asked = {name: [make() for _ in range(count)] for name, make in kinds.items()}
+    for name in ("common", "common_sort", "words", "title"):
+        asked[name + "_all"] = [{**q, "matchingStrategy": "all"} for q in asked[name]]
+    return asked
 
 
 def main():
