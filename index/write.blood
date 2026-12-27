@@ -204,6 +204,7 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
         w.pending.size += before.len()
         let last = w.pending.rows.len() - 1
         w.pending.rows[last].previous = .Some(move before)
+        if a.disk is .Some(p) { w.pending.rows[last].saved = st.save_vectors(p.piece, a.number)? }
         w.pending.rows[last].partial = updates
     }
     a.first(first_piece)
@@ -281,10 +282,64 @@ priv fn Writer.flush(mut w: Writer, mut st: Generation, store: Store, complete: 
         w.materialize(store, mut st.info, mut rows, complete)?
     }
     st.train(store.dir, rows, w.budget, w.source)?
+    let names: Vec<str> = []
+    if st.info.settings.embedders.contains("\"builtIn\"") {
+        for writer in st.info.settings.vector_writers()? { if writer.compact { names.push(writer.name.clone()) } }
+    }
+    if names.is_empty() { return w.spill(mut st, store, move rows)? }
+    // Keep supplied and failed rows in ordinary parts even in a batch
+    // that also includes unchanged generated records.
+    let groups: Map<str, u64> = Map.new()
+    let batches: Vec<Vec<Row>> = []
+    for row in move rows {
+        let layout = vector_layout(row, names)?
+        let at = groups.get_cloned(layout) ?? batches.len()
+        if at == batches.len() { groups.insert(layout, at); batches.push([]) }
+        batches[at].push(move row)
+    }
+    for group in move batches { w.spill(mut st, store, move group)? }
+}
+
+priv fn vector_layout(row: Row, names: [str]) -> str fails { Error } {
+    let layout = ""
+    if row.json.is_empty() { return layout }
+    let doc = std.json.Doc.parse(row.json) ?? fail damaged("document")
+    let values = doc.root().get("_vectors") ?? fail damaged("vectors")
+    for name in names {
+        let data = values.get(name) ?? fail damaged("built-in vector")
+        let generated = (data.get("generated") ?? data).as_bool() ?? false
+        let error = data.get("renderingError").is_some() || data.get("embeddingError").is_some()
+        layout.push(if generated && !error { "1" } else { "0" })
+    }
+    layout
+}
+
+priv fn Writer.spill(mut w: Writer, mut st: Generation, store: Store, move rows: Vec<Row>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let parts = extract(rows, mut st, mut w.fields)?
     store.check(w.stops)?
     let bytes = std.bytes.Bytes.new()
-    let piece = Piece.encode(st.info.next, rows, st, mut parts, mut bytes)?
+    if !parts.vectors.is_empty() {
+        for i in 0..parts.vectors.len() {
+            let name = parts.vectors[i].name
+            if parts.vectors[i].compact && st.attachment(name) is .None {
+                let table = parts.vectors[i].table() catch { e => fail vector_error(e) }
+                if table.len() != 0 { st.attach(store.dir, .Some(name.clone()), table)? }
+            }
+        }
+        for i in 0..rows.len() {
+            let kept = std.mem.replace(mut rows[i].saved, [])
+            for code in move kept {
+                for j in 0..parts.vectors.len() {
+                    if parts.vectors[j].name == code.name {
+                        parts.vectors[j].keep(rows[i].number, move code)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let extra: Vec<Upload> = []
+    let piece = Piece.encode(st.info.next, rows, st, mut parts, mut bytes, mut extra)?
     w.abort = false
     for i in 0..rows.len() { if rows[i].json.is_empty() { piece.remove(i.to_u32()) } }
     let path = segment_path(store.dir, piece.id)
@@ -295,6 +350,7 @@ priv fn Writer.flush(mut w: Writer, mut st: Generation, store: Store, complete: 
         if w.files.len() >= 8 { w.sync_files()? }
     }
     st.install(path, move piece)?
+    st.install_details(store.dir, extra)?
 }
 
 // Keep the descriptors that wrote the data so errors during writeback
@@ -523,6 +579,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
                 if (try st.assets.pop_linear()) is .Ok(asset) { unmap(move asset) }
             }
             st.prepared.truncate(saved.assets.len())
+            st.positions.truncate(saved.assets.len())
             for id in saved.next..st.info.next {
                 let _ = try std.sys.Fs.remove(segment_path(store.dir, id))
                 let _ = try std.sys.Fs.remove(asset_path(store.dir, id))
@@ -603,16 +660,23 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
     let filling = w.fill
     w.sparse = false
     let reindex = b.tables().len() != 0
-    for table in b.tables() { st.attach(store.dir, .Some(table.name.clone()), table.bytes)? }
+    let retired: Vec<str> = []
+    for table in b.tables() {
+        if st.info.assets.any({ x => x.owner.is_some() && x.name == .Some(table.name.clone()) }) {
+            fail Error { code: "invalid_settings_embedders", message: "Cannot replace a table while its vector lists are in use" }
+        }
+        st.attach(store.dir, .Some(table.name.clone()), table.bytes)?
+    }
     w.fill = false
     if b.settings is .Some(settings) && settings != st.info.settings {
         // What a template makes of a document by default follows the searchable fields.
         w.fill = filling && (st.info.settings.embedders != settings.embedders || settings.embedders != "{}" && st.info.settings.searchable != settings.searchable)
+        retired = other_models(st.info.settings.embedders, settings.embedders)
         st.info.settings = settings.clone()
         reindex = true
     }
     if reindex && st.info.docs != 0 {
-        w.rebuild(mut st, store, complete)?
+        w.rebuild(mut st, store, retired, complete)?
         fields_before = st.info.names.len()
     }
     w.fill = filling && st.info.settings.embedders != "{}"
@@ -718,10 +782,20 @@ priv fn Store.transaction(s: Store, batch: Batch, memory: u64, fill: bool,
     result?
 }
 
-priv fn Writer.rebuild(mut w: Writer, mut st: Generation, store: Store,
+/// The embedders that keep their name but not their model. What's shared by all vectors of one is of no use to the next.
+priv fn other_models(before: str, after: str) -> Vec<str> {
+    let (old, new) = (std.json.Value.parse(before) ?? .Null, std.json.Value.parse(after) ?? .Null)
+    let .Object { keys, .. } = old else { return [] }
+    [keys[i].clone() for i in 0..keys.len() if model_in(old, keys[i]) != model_in(new, keys[i])]
+}
+
+priv fn model_in(all: std.json.Value, name: str) -> std.json.Value { (all.get(name) ?? .Null).get("model") ?? .Null }
+
+priv fn Writer.rebuild(mut w: Writer, mut st: Generation, store: Store, retired: Vec<str>,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let info = st.info.clone()
     info.pieces.clear()
+    info.assets.retain { a => !(a.name is .Some(name) && retired.contains(name)) }
     let dest = Generation.open(store.dir, move info)?
     defer Generation.close(move dest)
     dest.info.counts = Vec.filled<u64>(dest.info.names.len(), 0)
@@ -734,7 +808,9 @@ priv fn Writer.rebuild(mut w: Writer, mut st: Generation, store: Store,
             let key = s.key(local)
             w.pending.size += json.len() + key.len() + 160
             let previous: Option<str> = if w.fill { .Some(json.clone()) } else { Option<str>.None }
-            w.pending.rows.push(Row { number: s.global(local), key, json, previous })
+            let saved = st.save_vectors(i, s.global(local))?
+            saved.retain { x => !retired.contains(x.name) }
+            w.pending.rows.push(Row { number: s.global(local), key, json, previous, saved })
             if w.pending.size >= w.budget { w.flush(mut dest, store, complete)? }
         }
     }
