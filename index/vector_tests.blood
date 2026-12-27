@@ -195,3 +195,259 @@ test "the part alone keeps components through edits and a merge" (seed: u64) {
         }
     }
 }
+
+/// A document with a vector as the built-in model gives them: along one axis, or none.
+fn generated_row(i: u64, axis: u64, empty: bool = false, title: str = "book") -> str {
+    let row = Vec.filled<f32>(384, 0.0f32)
+    row[axis] = 1.0f32
+    let values = if empty { "[]" } else { "[${std.json.encode(row)}]" }
+    "{\"id\":$i,\"title\":\"$title\",\"_vectors\":{\"e\":{\"embeddings\":$values,\"regenerate\":true,\"generated\":true}}}"
+}
+
+fn built_in(model: str = "one") -> Settings {
+    Settings { embedders: "{\"e\":{\"source\":\"builtIn\",\"model\":\"$model\",\"dimensions\":384}}" }
+}
+
+test "compact updates reuse both halves and a merge drops replaced rows" (seed: u64) {
+    provide { std.sys.MemFs, Disk, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let rng = std.rand.seeded(seed)
+        let axis = rng.below(384)
+        let first = Batch.new()
+        first.settings = .Some(built_in())
+        for i in 0..3 { first.put(generated_row(i, (axis + i) % 384)) }
+        let _ = store.write(first, 1_000_000)?
+        let old = store.snapshot()?
+        defer Snapshot.close(move old)
+        let before = old.state.save_vectors(0, 0)?
+        assert before.len() == 1
+        let edit = Batch.new()
+        edit.put(generated_row(0, axis, true))
+        edit.put(generated_row(1, (axis + 7) % 384))
+        let _ = store.write_with(edit, 1_000_000) { chunk =>
+            let answer: Vec<Option<str>> = []
+            for row in chunk {
+                let doc = std.json.Doc.parse(row.new) ?? return .Err(damaged("fixture"))
+                let v = doc.root().get("_vectors") ?? return .Err(damaged("fixture"))
+                answer.push(.Some(std.text.from_utf8_lossy(v.raw_bytes())))
+            }
+            .Ok(answer)
+        }?
+        assert store.merge(10_000_000)?
+        let now = store.snapshot()?
+        defer Snapshot.close(move now)
+        assert now.segments() == 1 && now.len() == 3
+        let after = now.state.save_vectors(0, 0)?
+        assert after.len() == 1 && after[0].same(before[0])
+        assert old.state.save_vectors(0, 0)?[0].same(before[0])
+        assert !now.state.save_vectors(0, 1)?[0].same(old.state.save_vectors(0, 1)?[0])
+        let raw = now.document(0, false)? ?? fail damaged("stored record")
+        assert raw.len() < 150 && (now.document(0)? ?? "").len() < 150
+        assert now.state.info.assets.len() == 2
+        let query = Vec.filled<f32>(384, 0.0f32)
+        let zero = sic.vector.Search.new(query, 3)
+        now.search_lists("e", mut zero, []) { doc => doc != 0 }?
+        let tied = zero.results(.None)
+        assert tied.len() == 2 && tied[0].doc == 1 && tied[1].doc == 2
+        query[axis] = 1.0f32
+        let nearest = sic.vector.Search.new(query, 1)
+        now.search_lists("e", mut nearest, []) { _ => true }?
+        let hits = nearest.results(.None)
+        assert hits.len() == 1 && hits[0].doc == 0 && hits[0].score > 0.95
+        let filtered = sic.vector.Search.new(query, 1)
+        now.search_lists("e", mut filtered, [2]) { doc => doc == 2 }?
+        assert filtered.results(.None)[0].doc == 2
+        let reset = Batch.new()
+        reset.settings = .Some(Settings {})
+        let _ = store.write_with(reset, 1_000_000) { chunk =>
+            .Ok([Option<str>.None for _ in chunk])
+        }?
+        let plain = store.snapshot()?
+        defer Snapshot.close(move plain)
+        assert plain.attachment("e") is .None && plain.state.info.assets.is_empty()
+        assert now.state.save_vectors(0, 0)?[0].same(before[0])
+    }
+}
+
+test "power loss never publishes half a compact vector" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let edge = 0u64
+    let edges = 0u64
+    loop {
+        provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+            let committed = provide { std.sys.SimFs } {
+                let store = Store.open("/db")?
+                defer Store.close(move store)
+                let b = Batch.new()
+                b.settings = .Some(built_in())
+                b.put(generated_row(1, rng.below(384)))
+                let _ = std.sim.Disk.run(.Cut { at: (edge + 1) / 2, before: edge % 2 == 1 })?
+                (try store.write(b, 1_000_000)) is .Ok(c) && c.durability is .None
+            }
+            let state = std.sim.Disk.run(.CutState)?
+            if edge == 0 {
+                assert committed
+                if state is .Cut { edges: n, .. } { edges = n }
+            } else { assert state is .Cut { hit: true, .. } }
+            let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+            provide { std.sys.SimFs } {
+                let store = Store.open("/db")?
+                defer Store.close(move store)
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                if s.len() == 0 { assert !committed && s.state.info.assets.is_empty() }
+                else {
+                    assert s.len() == 1 && s.settings().embedders == built_in().embedders
+                    assert s.state.save_vectors(0, 0)?.len() == 1
+                }
+            }
+        }
+        if edge == 2 * edges { break }
+        edge += 1
+    }
+}
+
+/// Whether these are all documents, each with what's kept of a vector along its axis. The first time an axis is met says what that is.
+priv fn Snapshot.has_vectors(s: Snapshot, model: std.OrderedMap<str, u64>, mut codes: Map<u64, sic.vector.Saved>) -> bool fails { Error } {
+    if s.len() != model.len() { return false }
+    for (key, axis) in model.entries() {
+        let n = s.number(key) ?? fail damaged("lost key")
+        let place = s.state.place(n) ?? fail damaged("lost row")
+        let kept = s.state.save_vectors(place.piece, n)?
+        if kept.len() != 1 { return false }
+        if (try codes.get(axis)) is .Ok(code) { if !kept[0].same(code) { return false } } else { codes.insert(axis, kept[0].clone()) }
+    }
+    true
+}
+
+linear struct VectorReader { snapshot: Snapshot, sees: std.OrderedMap<str, u64> }
+
+priv fn VectorReader.drop(move r: VectorReader) {
+    let VectorReader { snapshot, .. } = move r
+    Snapshot.close(move snapshot)
+}
+
+test "readers opened and closed in any order see the compact vectors of their own generation" (seed: u64) {
+    provide { std.sys.MemFs, Disk, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let now: std.OrderedMap<str, u64> = std.OrderedMap.new()
+        let codes: Map<u64, sic.vector.Saved> = Map.new()
+        let readers: Vec<VectorReader> = []
+        defer readers.drain_with { move x => VectorReader.drop(move x) }
+        for _ in 0..40 {
+            match rng.below(6) {
+                0 => { let _ = store.merge(32 << 20)? },
+                1 => if readers.len_linear() > 0 {
+                    if (try readers.swap_remove(rng.below(readers.len_linear()))) is .Ok(x) { VectorReader.drop(move x) }
+                },
+                2 | 3 => {
+                    let s = store.snapshot()?
+                    readers.push_linear(move VectorReader { snapshot: move s, sees: now.clone() })
+                },
+                _ => {
+                    let b = Batch.new()
+                    b.settings = .Some(built_in())
+                    for _ in 0..1 + rng.below(4) {
+                        let (id, axis) = (rng.below(30), rng.below(5))
+                        if rng.below(4) == 0 { b.delete("$id"); let _ = now.remove("$id"); continue }
+                        b.put(generated_row(id, axis))
+                        now.insert("$id", axis)
+                    }
+                    let _ = store.write(b, 32 << 20)?
+                },
+            }
+            let s = store.snapshot()?
+            let right = try s.has_vectors(now, mut codes)
+            Snapshot.close(move s)
+            assert right?
+            for x in readers.view_linear() { assert x.snapshot.has_vectors(x.sees, mut codes)? }
+        }
+    }
+}
+
+test "compact vectors of small commits survive every power cut and kill, and merges" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+        // Along which axis the vector of each document is, and what's kept of a vector along each.
+        let model: std.OrderedMap<str, u64> = std.OrderedMap.new()
+        let codes: Map<u64, sic.vector.Saved> = Map.new()
+        let log: Vec<std.bytes.Bytes> = []
+        let small = 0u64
+        for _ in 0..16 {
+            provide { std.sys.SimFs } {
+                let store = Store.open_logged("/data/db", log)?
+                defer Store.close(move store)
+                for _ in 0..rng.below(5) {
+                    let what = rng.below(6)
+                    if what == 0 { store.settle()? } else if what < 3 { let _ = store.merge(32 << 20)? } else {
+                        let b = Batch.new()
+                        b.settings = .Some(built_in())
+                        for _ in 0..1 + rng.below(4) {
+                            let (id, axis) = (rng.below(30), rng.below(5))
+                            if rng.below(4) == 0 { b.delete("$id"); let _ = model.remove("$id"); continue }
+                            b.put(generated_row(id, axis))
+                            model.insert("$id", axis)
+                        }
+                        let change = store.write(b, 32 << 20)?
+                        assert change.durability is .None && change.documents == model.len()
+                    }
+                    let new = store.records()
+                    small += new.len()
+                    if new.is_empty() && what >= 3 { log.clear() }
+                    log.append_move(move new)
+                }
+            }
+            if rng.below(2) == 0 { std.sim.Disk.crash(rng.next()) }
+            provide { std.sys.SimFs } {
+                let store = Store.open_logged("/data/db", log)?
+                defer Store.close(move store)
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.has_vectors(model, mut codes)?
+            }
+        }
+        assert small > 0
+    }
+}
+
+test "another model of the same embedder gets a table of its own" (seed: u64) {
+    provide { std.sys.MemFs, Disk, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let rng = std.rand.seeded(seed)
+        let first = Batch.new()
+        first.settings = .Some(built_in("one"))
+        for i in 0..20 { first.put(generated_row(i, rng.below(10))) }
+        let _ = store.write(first, 1_000_000)?
+        let old = store.snapshot()?
+        defer Snapshot.close(move old)
+        let change = Batch.new()
+        change.settings = .Some(built_in("two"))
+        // Along other axes than the first table has any center for.
+        let axes: Vec<u64> = [100 + rng.below(100) for _ in 0..20]
+        let _ = store.write_with(change, 1_000_000) { chunk =>
+            let answer: Vec<Option<str>> = []
+            for row in chunk {
+                let doc = std.json.Doc.parse(generated_row(0, axes[std.num.parse_u64(row.key) ?? 0])) ?? return .Err(damaged("fixture"))
+                answer.push(.Some(std.text.from_utf8_lossy((doc.root().get("_vectors") ?? return .Err(damaged("fixture"))).raw_bytes())))
+            }
+            .Ok(answer)
+        }?
+        let now = store.snapshot()?
+        defer Snapshot.close(move now)
+        let (a, b) = (old.attachment("e") ?? fail damaged("old table"), now.attachment("e") ?? fail damaged("new table"))
+        assert !std.bytes.eq(a, b) && now.state.info.assets.len() == 2
+        for i in 0..20 {
+            let query = Vec.filled<f32>(384, 0.0f32)
+            query[axes[i]] = 1.0f32
+            let search = sic.vector.Search.new(query, 20)
+            now.search_lists("e", mut search, []) { _ => true }?
+            let hits = search.results(.None)
+            let same = [n for n in 0..20 if axes[n] == axes[i]].len()
+            for h in hits[0..same] { assert axes[h.doc.to_u64()] == axes[i] && h.score > 0.95 }
+        }
+    }
+}

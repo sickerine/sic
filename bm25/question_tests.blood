@@ -188,3 +188,138 @@ test "question readers keep their own mappings while an upload retires a segment
         assert files.answer(old, held.groups(old, q), .None, 10, 1000).total == 1
     }
 }
+
+test "question uploads prepare only new segments and find new spellings" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("updates")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let q = Question { words: ["plant"], forms: true }
+        let first = sic.index.Batch.new()
+        first.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        // Enough neighbours that the dictionary walk is worth remembering.
+        for id in 0..256 { first.put("{\"id\":$id,\"title\":\"plant plant$id\"}") }
+        let _ = store.write(first, 8_000_000)?
+        let before = store.snapshot()?
+        defer sic.index.Snapshot.close(move before)
+        let original = cache.ask(before, q, .None, 10, 1000)
+        assert original.total == 256
+        // The mapping is still in use. Reopening or preparing the old file
+        // after the upload would recreate it and make the extra work visible.
+        let old = "${before.segment_name(0)}.ask"
+        std.sys.Fs.remove(old)?
+        let next = store.next_file()
+        let batch = sic.index.Batch.new()
+        batch.put(r#"{"id":256,"title":"plants"}"#)
+        let _ = store.write(batch, 8_000_000)?
+        let after = store.snapshot()?
+        defer sic.index.Snapshot.close(move after)
+        assert after.segments() == 2 && after.segment_name(0) == before.segment_name(0)
+        prepare(after, next)
+        assert std.sys.Fs.exists("${after.segment_name(1)}.ask")?
+        let updated = cache.ask(after, q, .None, 10, 1000)
+        assert updated.total == 257
+        assert updated.hits[0].doc == (after.number("256") ?? 0xFFFF_FFFF)
+        assert updated.hits[1].score != original.hits[0].score
+        assert cache.ask(after, Question { words: ["plant"] }, .None, 10, 1000).total == 256
+        assert !(std.sys.Fs.exists(old)?)
+
+        // A delayed formatter can still hold the earlier snapshot. It must
+        // not discard the mappings that the newer reader just returned.
+        let fresh = "${after.segment_name(1)}.ask"
+        std.sys.Fs.remove(fresh)?
+        let older = cache.expand(before, q)
+        assert older[0].contains("plant") && !older[0].contains("plants")
+        assert cache.ask(after, q, .None, 10, 1000).total == 257
+        assert !(std.sys.Fs.exists(fresh)?)
+    }
+}
+
+test "question filters keep later winners after the count reaches its cap" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("filter")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let rules = sic.filter.Rules.read(r#"["year"]"#)?
+        let .Some(filter) = sic.filter.Filter.read(r#""year >= 2020""#, sic.filter.Features {})? else { assert false; return }
+        for stage in 0..2 {
+            let b = sic.index.Batch.new()
+            if stage == 0 {
+                b.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["year"] })
+                for i in 0..980 {
+                    let year: u64 = if i % 7 == 0 { 2021 } else { 2010 }
+                    let title = if i % 2 == 0 { "plant seed soil" } else { "plant" }
+                    b.put("{\"id\":$i,\"year\":$year,\"title\":\"$title\"}")
+                }
+            } else {
+                b.delete("0")
+                b.put(r#"{"id":14,"year":2001,"title":"plant plant seed seed"}"#)
+                b.put(r#"{"id":980,"year":2022,"title":"plant plants plant seed seed"}"#)
+            }
+            let _ = store.write(b, 8_000_000)?
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            let f: Option<sic.filter.Finder> = .Some(filter.prepare(s, rules)?)
+            let allowed: Map<u32, bool> = Map.new()
+            for i in 0..981 {
+                if i % 7 != 0 || (stage == 1 && i == 14) { continue }
+                if s.number("$i") is .Some(d) { allowed.insert(d, true) }
+            }
+            for forms in [false, true] {
+                let q = Question { words: ["plant", "seed"], forms }
+                for mode in [Mode.Any, Mode.All] {
+                    let all = cache.ask(s, q, .None, 1000, 1000, mode)
+                    let wanted: Vec<Hit> = [h for h in all.hits if allowed.lookup(h.doc).is_some()]
+                    let answer = cache.ask(s, q, f, 4, 4, mode)
+                    assert answer.total == 4 && answer.hits.len() == 4
+                    assert cache.ask(s, q, f, 0, 1000, mode).total == wanted.len()
+                    for i in 0..4 {
+                        assert answer.hits[i].doc == wanted[i].doc
+                        assert answer.hits[i].score.to_bits() == wanted[i].score.to_bits()
+                    }
+                    if stage == 1 { assert s.number("980") == .Some(answer.hits[0].doc) }
+                }
+            }
+        }
+    }
+}
+
+test "question with a rare filter checks every window and each required word" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("rare")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["year"] })
+        let text = ""
+        for i in 0..66000 {
+            let year: u64 = if i % 11 == 0 { 2021 } else { 2010 }
+            let title = if i % 211 == 0 { "plant" } else if i > 65535 { "plant seed" } else { "plant seed soil" }
+            text.push("{\"id\":$i,\"year\":$year,\"title\":\"$title\"}\n")
+        }
+        std.sys.write_text("docs", text)?
+        b.load("docs", false)
+        let _ = store.write(b, 128_000_000)?
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let rules = sic.filter.Rules.read(r#"["year"]"#)?
+        let .Some(filter) = sic.filter.Filter.read(r#""year = 2021""#, sic.filter.Features {})? else { assert false; return }
+        let f: Option<sic.filter.Finder> = .Some(filter.prepare(s, rules)?)
+        let q = Question { words: ["plant", "seed"] }
+        let a = cache.ask(s, q, f, 7, 66000, .All)
+        let expected = 0u64
+        for i in 0..66000 { if i % 11 == 0 && i % 211 != 0 { expected += 1 } }
+        assert a.total == expected
+        let capped = cache.ask(s, q, f, 7, 7, .All)
+        assert capped.total == 7 && capped.hits.len() == 7
+        for i in 0..7 {
+            let id = 65538 + i * 11
+            assert s.number("$id") == .Some(a.hits[i].doc)
+            assert capped.hits[i].doc == a.hits[i].doc
+            assert capped.hits[i].score.to_bits() == a.hits[i].score.to_bits()
+        }
+    }
+}

@@ -28,11 +28,26 @@ Intermediate ratios use reciprocal rank fusion. For ratio *r*, a word hit contri
 
 The scorer uses BM25 with k1 = 1.2 and b = 0.75. Each question recomputes document frequencies and average length across all live rows with searchable text. Filters restrict eligible hits. The scorer adds term contributions in fixed-point integers and converts the sum to a score once. Changing the page size can change the order of those additions without changing the score. Each block of 128 postings stores its shortest length code and its greatest term frequency. These give a safe upper bound under the current average, even after documents are added or removed.
 
-When each family's lists fit in 65,536 rows and the segment has no filter or removals, the scorer can count a family's distinct documents as it merges their frequencies. It keeps up to 262,144 row pairs (2 MiB) per question across all such segments for scoring. For other segments it counts the union of spellings with a bitmap, then merges frequencies in windows of up to 65,536 records per word. A single spelling stays in the segment and needs no merged rows.
+For unfiltered questions and questions requiring all words, when each family's lists fit in 65,536 rows and the segment has no removals, the scorer can count a family's distinct documents as it merges their frequencies. It keeps up to 262,144 row pairs (2 MiB) per question across all such segments for scoring. For other segments it counts the union of spellings with a bitmap, then merges frequencies in windows of up to 65,536 records per word. A single spelling stays in the segment and needs no merged rows.
+
+For a question requiring all words, the scorer normally intersects the word lists first and checks the filter on surviving rows. If even the rarest word occurs in more than 65,536 records, it samples the filter. A smaller estimate lets the scorer start with the filter's rows and look each one up in the word lists. The estimate only chooses the order of the checks. It never contributes to the reported total.
 
 The worker prepares an optional `.seg.ask` file for each new or merged segment when the option is enabled. A first question builds any missing files and replaces invalid ones. If writing fails, the scorer can still use memory. These files can be discarded when the server is stopped. They are excluded from snapshots and dumps. To find other spellings, the scorer walks a range of the segment dictionary and checks each candidate's stem. It remembers at most 256 recent families per segment.
 
 Concurrent questions borrow separate read-only mappings to the same files. The operating system shares their pages. A question holds a lock only while looking up or updating cached entries. Dictionary scans, opening files and scoring run outside the lock. When an upload retires a segment, its outstanding readers can finish on their own snapshot.
+
+## Memory and the first question
+
+The storage benchmark alternated building the lengths and bounds in memory with mapping and verifying a prepared file. Each time it opened fresh statistics and ranked the same ten hits on an existing OpenAlex index. These are medians of six release runs per method, before concurrent scoring was added. They include ranking and exclude HTTP, indexing and the cost of writing the prepared file. The operating system could keep pages between runs.
+
+| Records | Statistics | Bytes per record | Build and rank | Map and rank |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,031,095 | 2,174,067 bytes | 2.109 | 194.3 ms | 0.77 ms |
+| 10,300,310 | 21,015,884 bytes | 2.040 | 1,860.4 ms | 6.46 ms |
+
+At **465 million records**, length codes alone take **465 MB**. At the larger sample's density, the directory, bounds and file headers would add about **484 MB**, for **949 MB** in total (905 MiB). This is a projection. Vocabulary, document lengths and the number of segments affect the size.
+
+The prepared files take that space on disk. If all pages are resident, readers share about 949 MB of file data that the OS can reclaim. Building the same tables in memory would keep about 949 MB of private data per complete set, or about 15.2 GB for 16 separate sets. These figures exclude the main index, mapping metadata, allocator overhead, the family cache and temporary scoring buffers. With the option off there are no question statistics to build or load.
 
 ## Checks
 
