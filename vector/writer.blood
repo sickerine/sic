@@ -7,7 +7,10 @@ pub struct Writer {
     pub name: str
     priv format: Format
     priv manual: bool
+    pub compact: bool
+    priv saved: Map<u32, Saved> = Map.new()
     priv bytes: std.bytes.Bytes
+    priv merged: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// Makes one writer per resolved embedder, in name order. Settings omit credentials.
@@ -25,7 +28,10 @@ pub fn writers(settings: str) -> Vec<Writer> fails { Error } {
         let format = Format { dimensions: d.to_u32(), binary: (c.get("binaryQuantized") ?? .Null).as_bool() ?? false }
         let bytes = std.bytes.Bytes.new()
         format.begin(mut bytes)?
-        out.push(Writer { name: name.clone(), format, manual: ((c.get("source") ?? .Null).as_str() ?? "") == "userProvided", bytes })
+        let source = (c.get("source") ?? .Null).as_str() ?? ""
+        let compact = source == "builtIn"
+        if compact && (d != 384 || format.binary) { fail invalid("Expected 384 components for the built-in model") }
+        out.push(Writer { name: name.clone(), format, manual: source == "userProvided", compact, bytes })
     }
     out
 }
@@ -55,28 +61,58 @@ pub fn Writer.add(mut w: Writer, number: u32, key: str, root: std.json.DocNode) 
     rows.write(w.format, number, rows.slots, mut w.bytes)?
 }
 
-/// Appends a complete attachment. An empty centroid table selects exact search.
-pub fn Writer.finish(w: Writer, centroids: [u8], mut out: std.bytes.Bytes) fails { Error } {
+/// A template that did not change supplied no new floats.
+pub fn Writer.keep(mut w: Writer, number: u32, move kept: Saved) {
+    w.saved.insert(number, move kept)
+}
+
+/// Train once from a bounded sample of the first generated run.
+pub fn Writer.table(w: Writer) -> std.bytes.Bytes fails { Error } {
     let part = Part.open(w.bytes)?
-    if centroids.is_empty() || w.manual || w.format.binary {
-        part.seal(mut out)
+    let rows = std.num.min(part.len(), 98304u64)
+    let sample: Vec<f32> = []
+    for i in 0..rows {
+        let at = i * part.len() / rows
+        if !part.present(at) || part.entry(at).provided { continue }
+        for x in part.values(at) { sample.push(x) }
+    }
+    if sample.len() == 0 { return std.bytes.Bytes.new() }
+    let side = std.num.clamp((sample.len().to_f64() / (384.0 * 24.0)).sqrt().to_u64(), 1, 64)
+    train(sample, 384, side, side, 3)?
+}
+
+/// Exact parts include binary, supplied, fragmented and failed rows.
+pub fn Writer.finish(w: Writer, mut out: std.bytes.Bytes) fails { Error } {
+    Part.open(w.bytes)?.seal(mut out)
+}
+
+/// Only the built-in model can reproduce a vector from the stored text.
+pub fn Writer.split(w: Writer, centroids: [u8], mut out: std.bytes.Bytes, mut extra: std.bytes.Bytes) fails { Error } {
+    if w.merged.len() != 0 {
+        out.push_bytes(w.bytes)
+        extra.push_bytes(w.merged)
         return
     }
-    let c = Centers.open(centroids)?
-    let buckets = c.buckets(if c.dimensions == 512 && c.corrected() { 1u64 } else { 2u64 })?
-    for i in 0..part.len() {
-        let e = part.entry(i)
-        // A mixed segment must preserve all supplied rows and per-document state.
-        if e.provided || !e.regenerate || e.rendering_error || e.embedding_error ||
-            e.fragment != 0 || (i != 0 && part.doc(i - 1) == e.doc) {
-            part.seal(mut out)
-            return
+    let p = Part.open(w.bytes)?
+    if !w.compact || centroids.is_empty() || p.len() == 0 { return w.finish(mut out)? }
+    for i in 0..p.len() {
+        let e = p.entry(i)
+        if e.provided || !e.regenerate || e.rendering_error || e.embedding_error || e.fragment != 0 ||
+            (i != 0 && p.doc(i - 1) == e.doc) || (!p.present(i) && !w.saved.contains(e.doc)) {
+            return w.finish(mut out)?
         }
-        let row = part.values(i)
-        if squared(row) == 0.0f32 { part.seal(mut out); return }
-        buckets.add(c, e.doc, row)?
+    }
+    let c = Centers.open(centroids)?
+    let buckets = c.buckets(2, true)?
+    for i in 0..p.len() {
+        if p.present(i) { buckets.add(c, p.doc(i), p.values(i))? }
+        else {
+            let kept = w.saved.get(p.doc(i)) ?? fail invalid("Missing saved vector")
+            buckets.reuse(p.doc(i), kept)?
+        }
     }
     buckets.finish(mut out)
+    buckets.finish_details(mut extra)?
 }
 
 test "segment writers keep names, global ids and materialized regeneration apart" {
@@ -86,7 +122,7 @@ test "segment writers keep names, global ids and materialized regeneration apart
     for i in 0..list.len() {
         list[i].add(72, "k", doc.root())?
         let out = std.bytes.Bytes.new()
-        list[i].finish([], mut out)?
+        list[i].finish(mut out)?
         let p = Part.open(out)?
         assert p.entry(0).doc == 72 && p.format.binary == (i == 0)
         assert p.matches(72, .Provided) == (i == 0)
@@ -103,7 +139,7 @@ test "task markers stay private and provenance survives regeneration and failure
     let internal = std.json.Doc.parse(r#"{"_vectors":{"m":{"embeddings":[1,0],"regenerate":true,"generated":true,"embeddingError":true}}}"#)?
     writers[0].add(2, "b", internal.root())?
     let out = std.bytes.Bytes.new()
-    writers[0].finish([], mut out)?
+    writers[0].finish(mut out)?
     let p = Part.open(out)?
     assert p.matches(1, .Provided) && p.matches(1, .Regenerate)
     assert !p.matches(2, .Provided) && p.matches(2, .Template) && p.matches(2, .EmbeddingError)
@@ -112,28 +148,14 @@ test "task markers stay private and provenance survives regeneration and failure
     assert Vectors.parse("b", "m", p.retrieve(2), 2)?.rows.len() == 1
 }
 
-test "a shared table compresses generated runs and keeps mixed runs retrievable" {
-    let table = train([1.0f32,0.0f32,-1.0f32,0.0f32], 2, 1, 2, 1)?
+test "a shared table never makes a remote embedder lossy" {
     let writers = writers(r#"{"m":{"source":"rest","dimensions":2}}"#)?
     let generated = std.json.Doc.parse(r#"{"_vectors":{"m":{"embeddings":[[1,0]],"regenerate":true,"generated":true}}}"#)?
-    let manual = std.json.Doc.parse(r#"{"_vectors":{"m":{"embeddings":[[0,1]],"regenerate":true}}}"#)?
     writers[0].add(7, "a", generated.root())?
     let bytes = std.bytes.Bytes.new()
-    writers[0].finish(table, mut bytes)?
-    assert clustered(bytes)
-    let c = Centers.open(table)?
-    let p = Lists.open(c, bytes)?
-    let q: Vec<f32> = [1.0, 0.0]
-    let route = c.plan(q)?
-    let s = Search.new(q, 10)
-    p.scan(route, p.spans(route, 2)?, mut s) { _ => true }?
-    assert s.results(.None)[0].doc == 7
-    writers[0].add(42, "b", manual.root())?
-    let mixed = std.bytes.Bytes.new()
-    writers[0].finish(table, mut mixed)?
-    assert !clustered(mixed)
-    let full = Part.open(mixed)?
-    assert full.matches(42, .Provided) && full.matches(7, .Template)
+    let extra = std.bytes.Bytes.new()
+    writers[0].split(b"other table", mut bytes, mut extra)?
+    assert extra.len() == 0 && Part.open(bytes)?.values(0) == [1.0f32,0.0f32]
 }
 
 test "early validation rejects malformed input without appending a document" {
@@ -150,7 +172,7 @@ test "early validation rejects malformed input without appending a document" {
     assert (try w[0].check("x", marker.root())).is_err()
     w[0].check("x", marker.root(), true)?
     let bytes = std.bytes.Bytes.new()
-    w[0].finish([], mut bytes)?
+    w[0].finish(mut bytes)?
     assert Part.open(bytes)?.len() == 0
 }
 
@@ -161,7 +183,7 @@ test "generated rows retain fragment slots when earlier fragments are absent" {
     w[0].check("doc", raw.root(), true)?
     w[0].add(4, "doc", raw.root())?
     let bytes = std.bytes.Bytes.new()
-    w[0].finish([], mut bytes)?
+    w[0].finish(mut bytes)?
     let p = Part.open(bytes)?
     assert p.matches(4, .Fragment { slot: 1 }, true)
     assert !p.matches(4, .Fragment { slot: 0 }, true)
@@ -179,4 +201,11 @@ pub fn Writer.copy_rows(mut w: Writer, p: Part, number: u32) fails { Error } {
     let start = w.bytes.len()
     p.copy_document(number, mut w.bytes)
     if w.bytes.len() == start { fail invalid("Missing vector document") }
+}
+
+/// Merge existing generated lists without materializing any floats.
+pub fn Writer.merge(mut w: Writer, parts: [Lists], extra: [Details], live: (u64, u32) -> bool) fails { Error } {
+    w.bytes.clear()
+    merge_lists(parts, live) { chunk => w.bytes.push_bytes(chunk) }?
+    merge_details(parts, extra, live) { chunk => w.merged.push_bytes(chunk) }?
 }

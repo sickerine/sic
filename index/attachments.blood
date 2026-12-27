@@ -9,7 +9,7 @@ pub const SHAPES: str = "\u{0}shapes"
 
 fn vector_error(e: sic.vector.Error) -> Error { Error { code: e.code.clone(), message: e.why.clone() } }
 
-fn store_attachments(writers: [sic.vector.Writer], mut shapes: sic.geo.Writer, st: Generation, mut out: std.bytes.Bytes) fails { Error } {
+fn store_attachments(writers: [sic.vector.Writer], mut shapes: sic.geo.Writer, st: Generation, mut out: std.bytes.Bytes, mut extra: Vec<Upload>) fails { Error } {
     if writers.is_empty() && shapes.is_empty() { return }
     let start = out.len()
     let directory = std.bytes.Bytes.new()
@@ -18,7 +18,9 @@ fn store_attachments(writers: [sic.vector.Writer], mut shapes: sic.geo.Writer, s
         directory.push_str(w.name)
         directory.push_u64_le(out.len() - start)
         let shared = st.attachment(w.name) ?? []
-        try { w.finish(shared, mut out)? } catch { e => fail vector_error(e) }
+        let details = std.bytes.Bytes.new()
+        try { w.split(shared, mut out, mut details)? } catch { e => fail vector_error(e) }
+        if details.len() > 0 { extra.push(Upload { name: w.name.clone(), bytes: move details }) }
         directory.push_u64_le(out.len() - start)
     }
     if !shapes.is_empty() {
@@ -33,7 +35,7 @@ fn store_attachments(writers: [sic.vector.Writer], mut shapes: sic.geo.Writer, s
     out.push_u64_le(at)
 }
 
-fn find_attachment(bytes: [u8], name: str) -> Option<[u8]> from { bytes } {
+fn attachment_range(bytes: [u8], name: str) -> Option<(u64, u64)> {
     if bytes.len() < 8 { return .None }
     let end = bytes.len() - 8
     let at = std.bytes.load_u64_le(bytes, end)
@@ -42,7 +44,7 @@ fn find_attachment(bytes: [u8], name: str) -> Option<[u8]> from { bytes } {
         if std.bytes.eq(bytes[at..at + len], name) {
             let from = std.bytes.load_u64_le(bytes, at + len)
             let to = std.bytes.load_u64_le(bytes, at + len + 8)
-            return .Some(bytes[from..to])
+            return .Some((from, to))
         }
         at += len + 16
     }
@@ -55,6 +57,23 @@ fn Generation.combine_vectors(st: Generation, start: u64, end: u64, places: [Pla
     let writers = st.info.settings.vector_writers()?
     let segments: Vec<Segment> = [st.segment(j) for j in start..end]
     for i in 0..writers.len() {
+        let name = writers[i].name.clone()
+        if st.attachment(name, .Some(st.info.pieces[start].id)).is_some() {
+            let lists: Vec<sic.vector.Lists> = []
+            let details: Vec<sic.vector.Details> = []
+            let table = st.attachment(name) ?? fail damaged("vector centers")
+            let c = sic.vector.Centers.open(table) catch { e => fail vector_error(e) }
+            for j in 0..segments.len() {
+                let data = segments[j].attachment(name) ?? fail damaged("vector part")
+                let lower = st.attachment(name, .Some(st.info.pieces[start+j].id)) ?? fail damaged("vector details")
+                lists.push(sic.vector.Lists.open(c, data) catch { e => fail vector_error(e) })
+                details.push(sic.vector.Details { data: lower })
+            }
+            try {
+                writers[i].merge(lists, details) { j, doc => segments[j].local(doc).is_some() }?
+            } catch { e => fail vector_error(e) }
+            continue
+        }
         let parts: Vec<sic.vector.Part> = []
         for j in 0..segments.len() {
             let bytes = segments[j].attachment(writers[i].name) ?? fail damaged("vector part")
@@ -66,4 +85,171 @@ fn Generation.combine_vectors(st: Generation, start: u64, end: u64, places: [Pla
         }
     }
     writers
+}
+
+// A detail file belongs to a single immutable piece. Its owner and checksum
+// become durable in the same manifest as the primary segment.
+fn Generation.install_details(mut st: Generation, dir: str, extra: [Upload]) needs { std.sys.Fs } fails { Error } {
+    let i = st.info.pieces.len() - 1
+    let id = st.info.pieces[i].id
+    for data in extra { st.attach(dir, .Some(data.name.clone()), data.bytes, .Some(id))? }
+    if !extra.is_empty() { st.locate_vectors(i)? }
+}
+
+fn Generation.locate_vectors(mut st: Generation, i: u64) fails { Error } {
+    let id = st.info.pieces[i].id
+    for j in 0..st.info.assets.len() {
+        if st.info.assets[j].owner != .Some(id) { continue }
+        let name = st.info.assets[j].name ?? fail damaged("vector detail name")
+        let seg = st.segment(i)
+        let data = seg.attachment(name) ?? fail damaged("vector lists")
+        let table = st.attachment(name) ?? fail damaged("vector centers")
+        let index = try {
+            let lists = sic.vector.Lists.open(sic.vector.Centers.open(table)?, data)?
+            if lists.detail_bytes()? != st.info.assets[j].bytes { fail damaged("vector detail length") }
+            lists.positions()?
+        } catch { _ => fail damaged("vector files") }
+        st.positions[j] = .Some(move index)
+    }
+}
+
+fn Generation.save_vectors(st: Generation, i: u64, doc: u32) -> Vec<sic.vector.Saved> fails { Error } {
+    let kept: Vec<sic.vector.Saved> = []
+    for j in 0..st.info.assets.len() {
+        if st.info.assets[j].owner != .Some(st.info.pieces[i].id) { continue }
+        let name = st.info.assets[j].name ?? fail damaged("vector detail name")
+        let .Some(index) = st.positions[j] else { fail damaged("vector positions") }
+        let seg = st.segment(i)
+        let data = seg.attachment(name) ?? fail damaged("vector lists")
+        let table = st.attachment(name) ?? fail damaged("vector centers")
+        try {
+            let lists = sic.vector.Lists.open(sic.vector.Centers.open(table)?, data)?
+            kept.push(lists.save(name, index, st.assets[j].view_of(), doc)?)
+        } catch { e => fail vector_error(e) }
+    }
+    kept
+}
+
+// Only runs in the same layout for every embedder can be merged by copying.
+fn Generation.same_vectors(st: Generation, a: u64, b: u64) -> bool {
+    let pieces = st.info.pieces
+    for x in st.info.assets {
+        let .Some(id) = x.owner else { continue }
+        if id != pieces[a].id && id != pieces[b].id { continue }
+        let .Some(name) = x.name else { return false }
+        let other = if id == pieces[a].id { pieces[b].id } else { pieces[a].id }
+        if st.attachment(name, .Some(other)) is .None { return false }
+    }
+    true
+}
+
+/// Does the segment own this live document, including after a replacement?
+pub fn Segment.owns(s: Segment, number: u32) -> bool { s.local(number).is_some() }
+
+// The two passes share a segment and its detail file. Keep offsets for
+// all segments so each round of reads can be requested before scoring.
+priv struct Scan {
+    piece: u64
+    asset: u64
+    ranges: Vec<sic.vector.Span>
+}
+
+priv fn prefetch_vectors(path: str, base: u64, spans: [sic.vector.Span]) needs { std.sys.Fs } {
+    if spans.is_empty() { return }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (start, end) = (spans[0].start, spans[0].end)
+    for span in spans {
+        if span.start > end + 16384 {
+            ask(fd, base + start, base + end)
+            start = span.start
+        }
+        end = span.end
+    }
+    ask(fd, base + start, base + end)
+}
+
+priv fn Generation.details(st: Generation, i: u64, name: str) -> u64 fails { sic.vector.Error } {
+    let id = st.info.pieces[i].id
+    for j in 0..st.info.assets.len() {
+        let asset = st.info.assets[j]
+        if asset.owner == .Some(id) && asset.name is .Some(n) && n == name { return j }
+    }
+    fail sic.vector.Error { why: "Missing vector details" }
+}
+
+/// Search all generated segments together with a single global detail budget.
+/// Exact parts, if any, have already contributed their own scores.
+pub fn Snapshot.search_lists(s: Snapshot, name: str, mut search: sic.vector.Search, small: [u32], accept: u32 -> bool)
+    needs { std.sys.Fs } fails { sic.vector.Error } {
+    let .Some(table) = s.attachment(name) else { return }
+    let query = search.direction()
+    if query.is_empty() { return }
+    let c = sic.vector.Centers.open(table)?
+    let st = s.state
+    if query.all({ x => x == 0.0f32 }) {
+        for i in 0..s.segments() {
+            let seg = s.segment(i)
+            if !sic.vector.clustered(seg.attachment(name) ?? []) { continue }
+            let j = st.details(i, name)?
+            let .Some(index) = st.positions[j] else { fail sic.vector.Error { why: "Missing vector positions" } }
+            index.tied(mut search) { doc => accept(doc) && seg.owns(doc) }
+        }
+        return
+    }
+    let plan = c.plan(query)?
+    let cold = st.cold()
+    let scans: Vec<Scan> = []
+    for i in 0..s.segments() {
+        let seg = s.segment(i)
+        let .Some((from, to)) = seg.attachment_range(name) else { continue }
+        let bytes = seg.file[from..to]
+        if !sic.vector.clustered(bytes) { continue }
+        let j = st.details(i, name)?
+        let .Some(index) = st.positions[j] else { fail sic.vector.Error { why: "Missing vector positions" } }
+        let lists = sic.vector.Lists.open(c, bytes)?
+        let ranges = if small.is_empty() { lists.spans(plan, 128)? } else { lists.filtered(plan, lists.select(index, small)?, small.len())? }
+        if cold { prefetch_vectors(segment_path(st.dir, st.info.pieces[i].id), from, ranges) }
+        scans.push(Scan { piece: i, asset: j, ranges })
+    }
+    let limit = search.widen()
+    for scan in scans {
+        let seg = s.segment(scan.piece)
+        let lists = sic.vector.Lists.open(c, seg.attachment(name) ?? [])?
+        lists.scan(plan, scan.ranges, mut search) { doc =>
+            (seg.removed().is_empty() || seg.owns(doc)) && accept(doc)
+        }?
+    }
+    let hits = search.results(.None)
+    let top = std.num.min(hits.len(), sic.vector.REFINEMENT)
+    let precise = sic.vector.Search.new(query, top)
+    for i in 0..scans.len() {
+        let seg = s.segment(scans[i].piece)
+        let j = scans[i].asset
+        let docs: Vec<u32> = []
+        for h in hits[0..top] { if seg.owns(h.doc) { docs.push(h.doc) } }
+        let .Some(index) = st.positions[j] else { fail sic.vector.Error { why: "Missing vector positions" } }
+        let lists = sic.vector.Lists.open(c, seg.attachment(name) ?? [])?
+        scans[i].ranges = lists.details(index, docs)?
+        if cold { prefetch_vectors(asset_path(st.dir, st.info.assets[j].id), 0, scans[i].ranges) }
+    }
+    for scan in scans {
+        if scan.ranges.is_empty() { continue }
+        let lists = sic.vector.Lists.open(c, s.segment(scan.piece).attachment(name) ?? [])?
+        lists.refine(plan, st.assets[scan.asset].view_of(), scan.ranges, mut precise)?
+    }
+    search.replace_scores(precise.results(.None), limit)
+}
+
+/// Start a query from the source document's live part.
+pub fn Snapshot.similar(s: Snapshot, i: u64, name: str, number: u32, limit: u64) -> sic.vector.Search fails { sic.vector.Error } {
+    let seg = s.segment(i)
+    let bytes = seg.attachment(name) ?? fail sic.vector.Error { why: "No vector part" }
+    if !sic.vector.clustered(bytes) { return sic.vector.Part.open(bytes)?.similar(number, limit) }
+    let st = s.state
+    let c = sic.vector.Centers.open(s.attachment(name) ?? [])?
+    let lists = sic.vector.Lists.open(c, bytes)?
+    let j = st.details(i, name)?
+    let .Some(index) = st.positions[j] else { fail sic.vector.Error { why: "Missing vector positions" } }
+    lists.similar(c, index, st.assets[j].view_of(), number, limit)?
 }
