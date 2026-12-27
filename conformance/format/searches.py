@@ -95,6 +95,12 @@ def main():
                 q = " ".join(part(r, r.choice(documents)["t"]) for _ in range(r.randint(1, 3)))
             if r.random() < 0.1:
                 q = f'"{q}"'
+            elif r.random() < 0.15:
+                # Some of the words, or from one on to the end.
+                parts = q.split(" ")
+                i = r.randrange(len(parts))
+                j = r.randint(i + 1, len(parts))
+                q = " ".join(parts[:i] + ['"' + " ".join(parts[i:j]) + r.choice(['"', '"' if j < len(parts) else ""])] + parts[j:])
             if r.random() < 0.2:
                 q += " "
             wish = {"q": q, "limit": 50, "showMatchesPosition": True, "attributesToHighlight": ["*"],
