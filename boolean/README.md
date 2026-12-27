@@ -25,6 +25,7 @@ It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and
 | `heart OR lung`, `heart \| lung` | Records with either. |
 | `heart NOT lung`, `heart AND NOT lung`, `NOT lung` | Records without `lung`. |
 | `(heart OR lung) AND care` | Brackets go first, then `NOT`, `AND` and `OR`. So `a OR b c` is `a OR (b AND c)`. |
+| `lung(cancer OR tumour)` | The same as with a space before the bracket. Brackets in a word, as in `tumo(u)r` or `child(ren)`, are an error that says what to write. |
 | `"heart failure"` | These words next to each other. |
 | `cardio*` | Words that begin with `cardio`. A `*` needs three letters before it. |
 | `wom?n`, `behavio*r`, `colo$r` | `?` is one letter, `*` any letters or none, `$` one letter or none. |
