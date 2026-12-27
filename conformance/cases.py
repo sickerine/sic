@@ -2,7 +2,7 @@
 
 A case is a list of requests, each a dict with `method`, `path`, and maybe `query` (parameters of
 the address), `body` (JSON) or `text` (a body as it is, with its `type`). The indexes are called
-`a` and `b`.
+`a` and `b`. A request with `"to": "far"` is for the other server of a network.
 """
 
 import json
@@ -80,9 +80,9 @@ BATCH = 50000
 class Maker:
     """Makes one case."""
 
-    def __init__(self, seed, documents=None, whole=False, skip=(), large=0):
+    def __init__(self, seed, documents=None, whole=False, skip=(), large=0, network=False):
         self.random = random.Random(seed)
-        self.given, self.whole, self.large = documents, whole, large
+        self.given, self.whole, self.large, self.network = documents, whole, large, network
         # Meilisearch finds no values of a field it could sort by, or tell apart, before it could filter by it.
         self.unfindable = set()
         # And `documents/fetch` loses documents whose field to sort by is there but empty.
@@ -497,6 +497,8 @@ class Maker:
         if self.dimensions and self.chance(0.4):
             body.update(self.hybrid())
             some(0.3, "retrieveVectors", lambda: True)
+        if self.network:
+            some(0.02 if plain else 0.5, "useNetwork", lambda: self.chance(0.9))
         return body
 
     def address(self, body):
@@ -533,6 +535,12 @@ class Maker:
             for query in queries:
                 if self.chance(0.4):
                     query["federationOptions"] = self.parts({"weight": self.pick(0, 0.5, 1, 2.5)}, 0.95)
+                if self.network and self.chance(0.8):
+                    query.setdefault("federationOptions", {})["remote"] = "nope" if self.chance(0.02) else self.pick("near", "far", "far")
+            if self.network and self.chance(0.3):
+                for query in queries:
+                    query.get("federationOptions", {}).pop("remote", None)
+                    query["useNetwork"] = True
         return {"method": "POST", "path": "/multi-search", "body": body}
 
     def facet_search(self):
@@ -549,6 +557,8 @@ class Maker:
                 "q", "filter", "matchingStrategy", "attributesToSearchOn", "rankingScoreThreshold", "locales")})
         if self.chance(0.3):
             body["exhaustiveFacetCount"] = True
+        if self.network and self.chance(0.4):
+            body["useNetwork"] = True
         return {"method": "POST", "path": "/indexes/a/facet-search", "body": body}
 
     def known_id(self):
@@ -570,6 +580,8 @@ class Maker:
             body["filter"] = self.filter()
         if self.able("sortableAttributes", 0.3):
             body["sort"] = [key for key in self.sort() if key.rpartition(":")[0] not in self.hollow]
+        if self.network and self.chance(0.4):
+            body["useNetwork"] = True
         if self.chance(0.3):
             if isinstance(body.get("filter"), list):
                 del body["filter"]
@@ -765,6 +777,9 @@ class Maker:
             self.steps += [{"method": "PATCH", "path": "/indexes/b/settings", "body": self.settings("b")}]
             self.other = True
             self.steps += [self.add(self.random.randint(1, 20), "b")] if not self.given else []
+        if self.network:
+            alike = settings["body"] if self.chance(0.8) else self.settings("b")
+            self.steps += [{**settings, "body": alike, "to": "far"}, {**self.add(self.pick(1, 20, 60)), "to": "far"}]
         self.questions(1500 if self.whole else 40)
         if not self.given:
             for _ in range(self.pick(0, 1, 2, 4)):
@@ -777,6 +792,7 @@ def kebab(name):
     return "".join("-" + letter.lower() if letter.isupper() else letter for letter in name)
 
 
-def make(seed, documents=None, whole=False, skip=(), large=0):
-    """`skip` has names of WORDS to do without, `large` is about how many documents to have, or 0."""
-    return Maker(seed, documents, whole, skip, large).make()
+def make(seed, documents=None, whole=False, skip=(), large=0, network=False):
+    """`skip` has names of WORDS to do without, `large` is about how many documents to have, or 0.
+    With `network`, some requests are for another server, which has an index `a` of its own."""
+    return Maker(seed, documents, whole, skip, large, network).make()

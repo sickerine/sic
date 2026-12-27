@@ -109,18 +109,28 @@ def calls_out(step):
 class Side:
     """One of the two programs, and how to talk to it."""
 
-    def __init__(self, binary, folder):
+    def __init__(self, binary, folder, far=None):
         self.binary, self.folder, self.times = binary, folder, 0
         self.engine = None
+        # Another server of the same network, if there is to be one.
+        self.far = Side(far, f"{folder}/far") if far else None
         self.start()
 
     def start(self):
         self.stop()
+        if self.far:
+            self.far.start()
         self.times += 1
-        self.engine = Engine(self.binary, f"{self.folder}/{self.times}")
+        self.engine = Engine(self.binary, f"{self.folder}/{self.times}", "--experimental-allowed-ip-networks", "any")
         self.connection = http.client.HTTPConnection("127.0.0.1", self.engine.port, timeout=SLOW)
         self.connection.connect()
         self.send("PATCH", "/experimental-features", b'{"containsFilter":true}')
+        if self.far:
+            both = {"near": self, "far": self.far}
+            network = {name: {"url": f"http://127.0.0.1:{side.engine.port}"} for name, side in both.items()}
+            for name, side in both.items():
+                side.send("PATCH", "/experimental-features", b'{"network":true}')
+                side.send("PATCH", "/network", json.dumps({"self": name, "remotes": network}).encode())
 
     def stop(self):
         if self.engine:
@@ -128,6 +138,8 @@ class Side:
             self.engine.stop()
             shutil.rmtree(self.engine.folder, ignore_errors=True)
             self.engine = None
+        if self.far:
+            self.far.stop()
 
     def send(self, method, path, body=None, kind="application/json"):
         try:
@@ -144,10 +156,15 @@ class Side:
             answer = json.loads(answer)
         except ValueError:
             answer = answer.decode(errors="replace")
+        if self.far:
+            for name, side in {"near": self, "far": self.far}.items():
+                answer = json.loads(json.dumps(answer).replace(f"127.0.0.1:{side.engine.port}", name))
         return {"status": response.status, "type": kind, "body": answer}
 
     def ask(self, step):
         """The answer to a request, together with its task when that's done."""
+        if step.get("to") == "far":
+            return self.far.ask({**step, "to": "near"})
         path = urllib.parse.quote(step["path"], safe="/%,")
         if step.get("query"):
             path += "?" + urllib.parse.urlencode(step["query"])
@@ -241,10 +258,13 @@ def with_order(value):
 class Pair:
     """Meilisearch and the other program, side by side."""
 
-    def __init__(self, real, other, folder, tolerance, order):
-        self.tolerance, self.order, self.panics, self.made, self.ties = tolerance, order, 0, [], False
+    def __init__(self, options, folder):
+        self.tolerance, self.order, self.panics, self.made, self.ties = options.tolerance, options.order, 0, [], False
         self.pool = ThreadPoolExecutor(2)
-        self.sides = list(self.pool.map(lambda side: Side(*side), [(real, f"{folder}/real"), (other, f"{folder}/other")]))
+        real, other, network = options.real, options.binary, options.network
+        sides = [(real, f"{folder}/real", real if network else None),
+                 (real if network == "far" else other, f"{folder}/other", network and (real if network == "near" else other))]
+        self.sides = list(self.pool.map(lambda side: Side(*side), sides))
 
     def both(self, act):
         return list(self.pool.map(act, self.sides))
@@ -258,7 +278,7 @@ class Pair:
         self.pool.shutdown()
 
     def alive(self):
-        return all(side.engine.process.poll() is None for side in self.sides)
+        return all(one.engine.process.poll() is None for side in self.sides for one in (side, side.far) if one)
 
     def ask(self, step):
         """The answers to one request, and where they differ."""
@@ -274,16 +294,15 @@ class Pair:
         fast, slow = (side.took for side in self.sides)
         if not found and slow > max(LONG_WAIT, fast * TIMES_LONGER):
             found = [("seconds", round(fast, 3), round(slow, 3))]
-        if any("no answer" in str(answer["status"]) for answer in (real, other)):
-            for side in self.sides:
-                if side.engine.process.poll() is not None:
-                    raise Ended(step, side, differences(real, other), real, other)
+        if any("no answer" in str(answer["status"]) for answer in (real, other)) and not self.alive():
+            raise Ended(differences(real, other), real, other)
         return real, other, found
 
     def empty(self, steps):
         """Deletes what the last case made, and notes what this one will."""
         for name in self.made:
-            self.both(lambda side: side.ask({"method": "DELETE", "path": f"/indexes/{name}"}))
+            for to in ["near", "far"][: 1 + bool(self.sides[0].far)]:
+                self.both(lambda side: side.ask({"method": "DELETE", "path": f"/indexes/{name}", "to": to}))
         text = json.dumps([step if is_question(step) else step["path"] for step in steps])
         self.made = [name for name in "ab" if f"/indexes/{name}/" in text or f'"{name}"' in text]
 
@@ -305,8 +324,9 @@ class Pair:
 
 
 class Ended(Exception):
-    def __init__(self, step, side, found, real, other):
-        super().__init__(f"{side.binary} ended")
+    """One of the servers did."""
+
+    def __init__(self, found, real, other):
         self.found, self.real, self.other = found, real, other
 
 
@@ -496,7 +516,7 @@ def describe(steps, found, real, other, most=2000):
     for step in steps:
         query = "?" + urllib.parse.urlencode(step["query"]) if step.get("query") else ""
         body = short(step["body"], most) if "body" in step else short(step.get("text", ""), most)
-        lines.append(f"  {step['method']} {step['path']}{query} {body}")
+        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}")
     for path, expected, got in found[:8]:
         lines += [f"    {path}", f"      expected {short(expected)}", f"      got      {short(got)}"]
     if len(found) > 8:
@@ -525,7 +545,7 @@ class Search:
             return self.next - 1 if self.options.case is None else self.options.case
 
     def work(self, number):
-        pair = Pair(self.options.real, self.options.binary, f"{self.folder}/{number}", self.options.tolerance, self.options.order)
+        pair = Pair(self.options, f"{self.folder}/{number}")
         try:
             while (case := self.claim()) is not None:
                 self.one(pair, case)
@@ -536,7 +556,7 @@ class Search:
 
     def one(self, pair, case):
         skip = set(filter(None, self.options.skip.split(",")))
-        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large)
+        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large, bool(self.options.network))
         if skip and not self.big:
             paths = {cases.kebab(name) for name in skip}
             steps = [
@@ -615,6 +635,8 @@ def main():
     parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
     parser.add_argument("--large", type=int, nargs="?", const=10000, default=0,
                         help="about so many documents, in several parts, 10000 if no number is given; above 20000, only questions are made small")
+    parser.add_argument("--network", choices=["both", "near", "far"],
+                        help="two servers that search each other, both of them the program, or only the one that's asked, or only the other")
     parser.add_argument("--case", type=int, help="only the case of this number")
     parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
@@ -637,7 +659,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=WORK / "tmp") as folder:
         if options.replay:
             steps = json.loads(options.replay.read_text())
-            pair = Pair(options.real, options.binary, folder, options.tolerance, options.order)
+            pair = Pair(options, folder)
             differed = 0
             try:
                 for place, found, real, other in pair.run(steps):
