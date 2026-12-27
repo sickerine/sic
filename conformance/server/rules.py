@@ -238,7 +238,7 @@ def short(answer):
         if isinstance(v, dict) and "_rankingScore" in v:
             details = v.get("_rankingScoreDetails", {})
             marks = {k: details[k] for k in ("pin", "scale") if k in details}
-            return [v["id"], v.get("_federation", {}).get("indexUid", ""), round(v["_rankingScore"], 4), marks]
+            return [v.get("id"), v.get("_federation", {}).get("indexUid", ""), round(v["_rankingScore"], 4), marks]
         if isinstance(v, dict):
             return {k: cut(x) for k, x in v.items() if k != "queryVector"}
         return [cut(x) for x in v] if isinstance(v, (list, tuple)) else v
