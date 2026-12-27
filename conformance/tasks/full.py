@@ -216,6 +216,8 @@ class Trial:
         after = self.disk.free()
         if self.stage.name == "joining":
             said = f"{self.pieces()} segments, then "
+            if self.free < 8 * MIB and self.pieces() == 1:
+                self.wrong.append("nothing was left to join")
         # There's room again.
         self.disk.empty()
         if waiting:
@@ -320,7 +322,7 @@ class Trial:
         return counts
 
     def pieces(self):
-        return len(json.loads((next((self.folder / "data/indexes").iterdir()) / "manifest").read_bytes()[:-8])["pieces"]) if self.o.ours else "?"
+        return len(json.loads((min((self.folder / "data/indexes").iterdir()) / "manifest").read_bytes()[:-8])["pieces"]) if self.o.ours else "?"
 
     def send(self):
         method, path, body = self.stage.request[:3]
@@ -368,7 +370,7 @@ class Load:
 
 
 def base(o, load, folder, joined):
-    """The data that every trial starts with. It has several segments if the server is killed before it joins them."""
+    """The data that every trial starts with. If its segments aren't to be joined, the server is killed before it does that."""
     server = Server(o.program, folder, *o.more)
     server.ask("PATCH", "/experimental-features", {"editDocumentsByFunction": True})
     server.ask("PATCH", f"{A}/settings", {"filterableAttributes": ["id"]})
