@@ -186,6 +186,11 @@ that proof, consider every remaining match. If position is also perfect
 and only exactness remains, a later document needs the last word literally
 to win. It may still need an extension for proximity in another field.
 
+For two words with a sort right after field rank, first read only the
+documents with both words in the best field. A full page of neighbours
+among them can't be beaten by the others. An eighth of the first 65,536
+rows shows whether it's likely to fill; if not, read all matches as usual.
+
 When only a whole field can improve the last hit, check the field
 lengths of the rarest literal. Every literal must occur in that field.
 Once the last hit has perfect proximity and field rank, a later hit
