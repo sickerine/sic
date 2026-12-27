@@ -350,6 +350,10 @@ class Both:
             good = self.compare(real, ours, "GET", "/tasks?limit=1000")
         # Of the batches in a dump Meilisearch leaves out those of which no count happens to be a task's uid.
         a, b = ({x["uid"]: x for x in s.ask("GET", "/batches?limit=1000")[1]["results"]} for s in (real, ours))
+        shared = {"indexSwap", "taskCancelation", "taskDeletion", "dumpCreation", "snapshotCreation"}
+        several = {x["uid"] for x in real.ask("GET", "/tasks?limit=1000")[1]["results"] if x["type"] in shared}
+        # Meilisearch doesn't list these for an index, because a task about several indexes has their uid.
+        lost = {u for u, x in a.items() if u in several and not shared & set(x["stats"]["types"])}
         good &= self.options.kill or self.same("/batches", list(a.values()), [x for x in b.values() if x["uid"] in a or not imported])
         good &= self.compare(real, ours, "GET", "/indexes?limit=100")
         a, b = (s.ask("GET", "/stats")[1]["indexes"] for s in (real, ours))
@@ -371,7 +375,10 @@ class Both:
         uids = real.ask("GET", "/tasks?limit=1")[1]["from"] or 0
         for _ in range(0 if self.options.kill else 20):
             more = r.choice(["", "&limit=3", f"&from={r.randrange(uids + 1)}&limit=5", "&reverse=true&limit=4", f"&reverse=true&from={r.randrange(uids + 1)}"])
-            good &= self.compare(real, ours, "GET", f"/{'tasks' if imported else r.choice(['tasks', 'batches'])}?{query(r, uids)}{more}")
+            what, asked = "tasks" if imported else r.choice(["tasks", "batches"]), query(r, uids)
+            if what == "batches" and lost and "indexUids" in asked:
+                continue
+            good &= self.compare(real, ours, "GET", f"/{what}?{asked}{more}")
         return good
 
     def round(self, r):
