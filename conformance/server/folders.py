@@ -123,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix="folders-") as at:
     (blank_log / "log").write_bytes(b"")
     (bad_log / "log").write_bytes(b"\xff" * 40 + (ours / "log").read_bytes()[40:])
     (old_no_log / "log").unlink()
-    (old_no_log / "VERSION").unlink()
+    (old_no_log / "VERSION").unlink(missing_ok=True)
     for name, folder, says in [("Meilisearch's data", theirs, "is Meilisearch's"), ("a folder of something else", letters, "isn't sic's"), ("our data without its log", no_log, "missing or damaged"),
                                ("our data with an empty log", blank_log, "missing or damaged"), ("our data with a damaged log", bad_log, "missing or damaged"), ("our data without its log and VERSION", old_no_log, "isn't sic's")]:
         for way, args in ways.items():
@@ -145,7 +145,7 @@ with tempfile.TemporaryDirectory(prefix="folders-") as at:
             shutil.rmtree(data)
 
     # Folders made before there was a `VERSION`.
-    (ours / "VERSION").unlink()
+    (ours / "VERSION").unlink(missing_ok=True)
     first = Server(SIC, ours)
     check("our data without VERSION", first.runs() and first.ask("GET", "/indexes/films/stats")["numberOfDocuments"] == len(DOCUMENTS), first.text()[-300:])
     second = Server(SIC, ours)
