@@ -84,6 +84,9 @@ s.bytes() -> u64
 Field numbers index `s.fields()` in discovery order. Nested names use dots. Search priority follows
 `s.settings().searchable` in order, with `["*"]` for discovery order. Word counts exclude stop words
 and include repeats. Top-level fields follow discovery order. Nested objects retain their input order.
+If a document has a field both ways, as `"a.b"` and as `"a": {"b": ...}`, its words come in the order in
+which the document was sent, a partial update before what was there, as in Meilisearch. That order isn't
+stored. When such a document is updated later or its index is rebuilt, its fields come in discovery order.
 Reuse a `Selection` across the page to fetch only the requested top-level names, including
 the primary key only when named. A missing document clears the output and returns false.
 A live document with no selected fields returns true and writes `{}`.
@@ -141,6 +144,13 @@ it only requires both words to occur in one field. Counting stops at `limit`.
 Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
 derivations survive, in byte order across all live words in the snapshot.
+
+`typo_postings` reuses completed words while a user types the next word. The
+current generation keeps up to 32 lookups in 32 KiB, including unused vector
+capacity. Entries hold list offsets and edit costs. Each reader starts its own
+cursors. New entries displace the oldest until they fit, and a lookup too large
+for an empty cache skips it. Publishing a write or merge discards the cache.
+Older snapshots and unfinished prefixes always use their own dictionaries.
 
 `typo_postings` tags lists by edit cost. Clone a cursor and use `select` to keep one
 tag. `is_empty` tests for no live lists and `df` gives the sum of their physical lengths
