@@ -256,6 +256,8 @@ sic 9dda27a and Meilisearch 1.60.1, 2026-12-27, on 4 cores with 8 GB of memory. 
 | most memory | **10× less** | **4.2× less** | **5.6× less** |
 | on disk | **24× smaller** | **7.3× smaller** | **14× smaller** |
 
+Processor time, memory and disk are taken when a server has nothing left to do. For sic that is as soon as everything can be searched. Meilisearch worked on for 1.5 s after Hacker News, which isn't counted in its time.
+
 Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases, and in 34 for the slow ones (95 of 100 searches take less).
 
 <details>
