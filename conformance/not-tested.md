@@ -47,7 +47,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 
 - keys and tenant tokens, dumps, snapshots, webhooks, logs, batches, cancelling and deleting tasks: only the integration tests, and `server/metrics.py` for the metrics;
 - embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`), fragments and media, personalization, chat: the integration tests have the ones with a server;
-- search rules, foreign keys, editing documents by function, network, and other experimental features than `containsFilter`;
+- search rules, foreign keys and editing documents by function, which `server/rules.py`, `server/foreign.py` and `tasks/scripts.py` compare; network, and other experimental features than `containsFilter`;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs;
 - values of a field that could be sorted by, or was the `distinctAttribute`, before it could be filtered by: Meilisearch's `/facet-search` finds none of them until documents are added;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;

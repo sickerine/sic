@@ -1,0 +1,165 @@
+namespace sic.server
+
+// Documents of other indexes: those that `_foreign` in a filter is about, and those that take the place
+// of the keys in hits.
+
+/// The `foreignKeys` of an index: the other index and the field that has its keys, for each.
+priv fn App.foreign_keys(app: App, e: sic.tasks.Engine, uid: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let s = app.open(e, uid)?
+    defer app.done(move s)
+    let list = member(s.tuned.settings, "foreignKeys")
+    let out: Vec<(str, str)> = []
+    for i in 0..list.len() {
+        let k: std.json.Value = (list.at(i) ?? std.json.Value.Null).clone()
+        out.push((member(k, "foreignIndexUid").as_str() ?? "", member(k, "fieldName").as_str() ?? ""))
+    }
+    out
+}
+
+/// Reads filters, each of a search in an index. The parts about other indexes are answered already.
+fn Call.filters_of(c: Call, app: App, e: sic.tasks.Engine, on: sic.tasks.Features, asked: [(str, Option<std.json.Value>)], code: str) -> Vec<Option<sic.filter.Filter>> needs { std.sys.Fs } fails { Stuck } {
+    let keys: Vec<Vec<(str, str)>> = []
+    // Meilisearch looks up all indexes first then, and doesn't tell which search it was.
+    if on.foreign_keys { for a in asked { keys.push(app.foreign_keys(e, a.0) catch { x => fail Stuck { error: x } }) } }
+    let out: Vec<Option<sic.filter.Filter>> = []
+    for i in 0..asked.len() {
+        out.push(match asked[i].1 { .Some(f) => read_filter(f, on, code) catch { x => fail Stuck { error: x, query: .Some(i) } }, .None => .None })
+    }
+    if !on.foreign_keys { return out }
+    let joins: Vec<sic.filter.Join> = []
+    let counts: Vec<u64> = []
+    for i in 0..asked.len() {
+        let before = joins.len()
+        if out[i] is .Some(f) { joins.append_move(f.joins(asked[i].0, keys[i]) catch { x => fail Stuck { error: of_search(x) } }) }
+        counts.push(joins.len() - before)
+    }
+    if joins.is_empty() { return out }
+    let found = c.answer_joins(app, e, joins) catch { x => fail Stuck { error: x } }
+    let at: u64 = 0
+    for i in 0..asked.len() {
+        if counts[i] > 0 && out[i] is .Some(f) { out[i] = .Some(f.with_joins(joins.view_of()[at..at + counts[i]], found.view_of()[at..at + counts[i]])) }
+        at += counts[i]
+    }
+    out
+}
+
+/// The keys of the documents that each finds. Every index is opened once.
+priv fn Call.answer_joins(c: Call, app: App, e: sic.tasks.Engine, joins: [sic.filter.Join]) -> Vec<Vec<str>> needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let out: Vec<Vec<str>> = [[] for _ in joins]
+    let uids: Vec<str> = []
+    for j in joins { if !uids.contains(j.index) { uids.push(j.index.clone()) } }
+    for uid in uids {
+        if !c.access.allows(uid) { fail wrong_key() }
+        let s = app.open(e, uid)?
+        defer app.done(move s)
+        let places: Vec<u64> = [i for i in 0..joins.len() if joins[i].index == uid]
+        let finders: Vec<sic.filter.Finder> = []
+        for i in places {
+            let finder = s.finder_of(.Some(joins[i].filter.clone())) catch { x => fail sic.tasks.Error.new(x.code, "Index `$uid`: ${x.message}") }
+            finders.push(finder ?? sic.filter.Finder.all(s.reader.snapshot))
+        }
+        let found = sic.filter.joined_keys(s.reader.snapshot, finders) catch { x => fail of_search(x) }
+        for k in 0..places.len() { out[places[k]] = found[k].clone() }
+    }
+    out
+}
+
+/// What's wrong with a part about another index always counts as wrong with a search.
+priv fn of_search(x: sic.index.Error) -> sic.tasks.Error { sic.tasks.Error.new(if x.code == "invalid_filter" { "invalid_search_filter" } else { x.code }, x.message) }
+
+/// Puts the documents of other indexes in place of the keys that name them. The hits are what `out` has from `at` on,
+/// `uids` are the indexes of the searches, and `shown` tells which search each hit is from. A key that a hit only has
+/// where it's marked and cropped stays, unless another hit has it as it is.
+fn Call.hydrate(c: Call, app: App, e: sic.tasks.Engine, uids: [str], shown: [u64], at: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let keys: Vec<Vec<(str, str)>> = [app.foreign_keys(e, u)? for u in uids]
+    if keys.all({ k => k.is_empty() }) { return }
+    let list = std.json.Value.parse(std.text.from_utf8_lossy(out.view_range(at, out.len()))) ?? return
+    let hits: Vec<std.json.Value> = [(list.at(i) ?? std.json.Value.Null).clone() for i in 0..list.len()]
+    let named: std.OrderedMap<str, Set<str>> = std.OrderedMap.new()
+    for i in 0..hits.len() {
+        for (uid, field) in keys[shown[i]] {
+            let ids: Set<str> = named.remove(uid) ?? Set.new<str>()
+            push_named(hits[i], field, mut ids)
+            if ids.len() > 0 { named.insert(uid.clone(), ids) }
+        }
+    }
+    let others: Vec<Subject> = Vec.new_linear()
+    defer Vec.drain_with(move others) { move s => app.done(move s) }
+    let there: Vec<str> = named.keys()
+    let sets: Vec<Set<str>> = named.values()
+    for uid in there {
+        try {
+            if !c.access.allows(uid) { fail wrong_key() }
+            others.push_linear(app.open(e, uid)?)
+        } catch { x => fail sic.tasks.Error.new(x.code, "When trying to open an hydration index: ${x.message}") }
+    }
+    // One key after the other, because what one has put in may have a key for the next.
+    for i in 0..hits.len() {
+        for (uid, field) in keys[shown[i]] {
+            let k = there.index_of(uid) ?? continue
+            let s: view Subject = others[k]
+            hits[i] = s.hydrated(hits[i], field, "", sets[k])
+            let marked = member(hits[i], "_formatted")
+            if !marked.is_null() { hits[i] = with_member(hits[i], "_formatted", s.hydrated(marked, field, "", sets[k])) }
+        }
+    }
+    out.truncate(at)
+    out.push_str(std.json.Value.encode(.List { items: hits.items }))
+}
+
+/// Collects the keys that a field of a hit has. One that can't be a key hides those after it in its list.
+priv fn push_named(v: std.json.Value, field: str, mut ids: Set<str>) {
+    if v is .Object { .. } {
+        if v.get_view(field) is .Some(x) {
+            let all: Vec<std.json.Value> = if x.is_array() { [(x.at(i) ?? std.json.Value.Null).clone() for i in 0..x.len()] } else { [x.to_owned()] }
+            for one in all { let _ = ids.insert(document_id(one, "") ?? break) }
+        }
+        for i in 0..field.len() {
+            if field.byte(i) != '.' { continue }
+            let inner = v.get_view(field[0..i]) ?? continue
+            let rest: str = field[i + 1..field.len()].clone()
+            if inner is .Object { .. } { push_named(inner.to_owned(), rest, mut ids) }
+            if inner is .List { items } { for j in 0..items.len() { push_named(items[j], rest, mut ids) } }
+        }
+    }
+}
+
+/// A value that's at `here` in a hit, with documents of this index in place of the keys that `field` leads to, if they are among `ids`.
+priv fn Subject.hydrated(s: Subject, v: std.json.Value, field: str, here: str, ids: Set<str>) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() {
+                let at: str = if here == "" { keys[i].clone() } else { "$here.${keys[i]}" }
+                let wanted = within_path(field, at) || within_path(at, field)
+                o.push(keys[i], if wanted { s.hydrated(values[i], field, at, ids) } else { values[i].clone() })
+            }
+            std.json.ObjectBuilder.finish(move o)
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = [s.hydrated(items[i], field, here, ids) for i in 0..items.len()]
+            .List { items: out.items }
+        }
+        _ => {
+            let id = document_id(v, "") ?? return v.clone()
+            if ids.contains(id) { s.whole(id) } else { v.clone() }
+        }
+    }
+}
+
+/// What may be shown of a document, or an empty object if there's none with this key.
+priv fn Subject.whole(s: Subject, id: str) -> std.json.Value {
+    let text = std.bytes.Bytes.new()
+    if s.reader.snapshot.number(id) is .Some(n) {
+        let pick = Pick.shown(.None, s.tuned.shown, .Other, s.reader.snapshot)
+        push_document(s.reader.snapshot, n, mut pick, mut text) ?? ()
+    }
+    std.json.Value.parse(std.text.from_utf8_lossy(text.view_of())) ?? std.json.ObjectBuilder.finish(move std.json.object())
+}
+
+/// An object with another value for one of its members.
+priv fn with_member(v: std.json.Value, name: str, move new: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } { for i in 0..keys.len() { o.push(keys[i], if keys[i] == name { new.clone() } else { values[i].clone() }) } }
+    std.json.ObjectBuilder.finish(move o)
+}
