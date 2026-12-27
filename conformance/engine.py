@@ -23,13 +23,13 @@ def spawn(command, **options):
 class Engine:
     """A server of its own in `folder`, listening once this returns."""
 
-    def __init__(self, binary, folder, *options):
+    def __init__(self, binary, folder, *options, threads=2):
         self.port = free_port()
         self.folder = folder
         os.makedirs(folder, exist_ok=True)
         command = [str(binary), "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics"]
         command += ["--db-path", f"{folder}/data", "--dump-dir", f"{folder}/dumps", "--snapshot-dir", f"{folder}/snapshots"]
-        command += ["--max-indexing-threads", "2", *options]
+        command += ["--max-indexing-threads", str(threads), *options]
         with open(f"{folder}/log", "ab") as log:
             self.process = spawn(command, stdout=log, stderr=log)
         until = time.monotonic() + 20
