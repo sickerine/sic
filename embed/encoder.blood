@@ -1,7 +1,8 @@
 namespace sic.embed
 
 // Encoders of the BERT kind: every piece starts as a vector for itself, and each layer lets the pieces
-// read each other and then changes each by itself. One text at a time, on one thread, in single precision.
+// read each other and then changes each by itself. One text at a time, on one thread. Matrices are in single
+// precision or rounded to 8 bits, and then what's multiplied by them is rounded on the way.
 //
 // BERT and XLM-RoBERTa add a vector for a piece's place, and normalise what each half of a layer has added
 // to. ModernBERT normalises what each half reads, turns queries and keys by an angle that grows with the
@@ -12,8 +13,9 @@ namespace sic.embed
 @derive(Copy, Eq)
 pub enum Pooling { Mean, First, Last, Root, Most }
 
-/// A matrix with an amount to add to every column.
-priv struct Linear { by: Panels, plus: Vec<f32> }
+/// A matrix with an amount to add to every column. `steps` and `sums` are those of a [[Right]], or empty for one in
+/// single precision.
+priv struct Linear { by: Panels, steps: Vec<f32>, sums: Vec<i32>, plus: Vec<f32> }
 
 /// Brings rows to mean 0 and spread 1, then stretches and shifts every column.
 priv struct Norm { by: Vec<f32>, plus: Vec<f32>, least: f32 }
@@ -55,6 +57,9 @@ pub struct Encoder {
     priv size: u64
     priv heads: u64
     priv words: [u8]
+    /// The step of each row of `words` if they're rounded.
+    priv steps: [u8]
+    priv how: Instructions
     /// For each place what's added there. For ModernBERT the cosines and sines of its angles, for the layers that
     /// read everything and then for the others.
     priv places: [u8]
@@ -68,27 +73,34 @@ pub struct Encoder {
 pub struct Work {
     priv pieces: Pieces
     priv x: Vec<f32>
-    priv query: Vec<f32>
-    priv key: Vec<f32>
-    priv value: Vec<f32>
-    priv scores: Vec<f32>
-    priv y: Vec<f32>
+    query: Vec<f32>
+    key: Vec<f32>
+    value: Vec<f32>
+    scores: Vec<f32>
+    y: Vec<f32>
     priv wide: Vec<f32>
     priv keys: Vec<u8>
     priv cells: Vec<u8>
+    left: Left
+    /// The keys and the values of a head, rounded.
+    priv seen: Made
+    priv told: Made
 }
 
 pub fn Work.new() -> Work {
-    Work { pieces: Pieces.new(), x: [], query: [], key: [], value: [], scores: [], y: [], wide: [], keys: [], cells: [] }
+    Work { pieces: Pieces.new(), x: [], query: [], key: [], value: [], scores: [], y: [], wide: [], keys: [], cells: [], left: Left.new(), seen: Made.new(), told: Made.new() }
 }
 
-/// Whether [[prepare]] made this file, in the version that's read here.
-pub fn Encoder.fits(file: [u8]) -> bool { file.len() >= 64 && std.bytes.load_u64_le(file, 0) == FORMAT }
+/// Whether [[prepare]] made this file, in a version that's read here.
+pub fn Encoder.fits(file: [u8]) -> bool { file.len() >= 64 && (is_rounded(file) || std.bytes.load_u64_le(file, 0) == FORMAT) }
+
+priv fn is_rounded(file: [u8]) -> bool { std.bytes.load_u64_le(file, 0) == ROUNDED }
 
 /// Uses a file that [[prepare]] made.
 pub fn Encoder.open(file: [u8]) -> Encoder from { file } fails { Error } {
     let other = Error { why: "not a model's file, or one of another version" }
     if !Encoder.fits(file) { fail other }
+    let rounded: bool = is_rounded(file)
     let at: u64 = 64
     let c: [u8] = next_section(file, mut at)?
     if c.len() != 32 && c.len() != 40 { fail other }
@@ -98,46 +110,64 @@ pub fn Encoder.open(file: [u8]) -> Encoder from { file } fails { Error } {
     let least: f32 = number(c, 7)
     let tokenizer = Tokenizer.open(next_section(file, mut at)?)?
     let words: [u8] = next_section(file, mut at)?
+    let steps: [u8] = if rounded { next_section(file, mut at)? } else { [] }
     let places: [u8] = next_section(file, mut at)?
     let norm = next_norm(file, mut at, least)?
     let layers: Vec<Layer> = []
     for _ in 0..whole(c, 3) {
         layers.push(Layer {
-            query: next_linear(file, mut at, n, n)?
-            key: next_linear(file, mut at, n, n)?
-            value: next_linear(file, mut at, n, n)?
-            joined: next_linear(file, mut at, n, n)?
+            query: next_linear(file, mut at, n, n, rounded)?
+            key: next_linear(file, mut at, n, n, rounded)?
+            value: next_linear(file, mut at, n, n, rounded)?
+            joined: next_linear(file, mut at, n, n, rounded)?
             joined_norm: next_norm(file, mut at, least)?
-            wide: next_linear(file, mut at, n, if c.len() == 40 { 2 * wide } else { wide })?
-            narrow: next_linear(file, mut at, wide, n)?
+            wide: next_linear(file, mut at, n, if c.len() == 40 { 2 * wide } else { wide }, rounded)?
+            narrow: next_linear(file, mut at, wide, n, rounded)?
             norm: next_norm(file, mut at, least)?
         })
     }
     let modern: Option<Modern> = .None
     if c.len() == 40 { modern = .Some(Modern { every: whole(c, 8).to_u64(), reach: whole(c, 9).to_u64(), norm: next_norm(file, mut at, least)? }) }
     let last: Vec<Linear> = []
-    if after > 0 { last.push(next_linear(file, mut at, n, after)?) }
+    if after > 0 { last.push(next_linear(file, mut at, n, after, false)?) }
     Encoder {
         tokenizer, dimensions: if after > 0 { after } else { n }, longest: whole(c, 4).to_u64(), size: n, heads: whole(c, 2).to_u64()
         pooling: match whole(c, 6) { 0 => .Mean, 1 => .First, 2 => .Last, 3 => .Root, _ => .Most }
-        words, places, norm, layers, modern, last
+        words, steps, how: if rounded { fastest() } else { .Pairs }, places, norm, layers, modern, last
     }
 }
 
-priv fn next_linear(file: [u8], mut at: u64, rows: u64, columns: u64) -> Linear from { file } fails { Error } {
+priv fn next_linear(file: [u8], mut at: u64, rows: u64, columns: u64, rounded: bool) -> Linear from { file } fails { Error } {
+    let damaged = Error { why: "the model's file is damaged" }
     let cells: [u8] = next_section(file, mut at)?
+    if cells.len() != if rounded { right_size(rows, columns) } else { panels_size(rows, columns) } { fail damaged }
+    let (steps, sums): (Vec<f32>, Vec<i32>) = ([], [])
+    if rounded {
+        steps = numbers(next_section(file, mut at)?)
+        let all: [u8] = next_section(file, mut at)?
+        sums = [whole(all, i).cast_signed() for i in 0..all.len() / 4]
+        if steps.len() < columns || sums.len() < columns { fail damaged }
+    }
     let plus: Vec<f32> = numbers(next_section(file, mut at)?)
-    if cells.len() != panels_size(rows, columns) || (plus.len() != columns && plus.len() != 0) { fail Error { why: "the model's file is damaged" } }
-    Linear { by: Panels { rows, columns, cells }, plus }
+    if plus.len() != columns && plus.len() != 0 { fail damaged }
+    // A [[Right]] adds something to every column.
+    while plus.len() < steps.len() { plus.push(0.0) }
+    Linear { by: Panels { rows, columns, cells }, steps, sums, plus }
 }
 
 priv fn next_norm(file: [u8], mut at: u64, least: f32) -> Norm fails { Error } {
     Norm { by: numbers(next_section(file, mut at)?), plus: numbers(next_section(file, mut at)?), least }
 }
 
-/// Puts `count` rows of `x` through it, each `step` after the one before.
-priv fn Linear.apply(l: Linear, x: [f32], step: u64, count: u64, mut out: [f32]) {
+/// Puts `count` rows of `x` through it, each `step` after the one before. `again` says that the matrix before had the
+/// same rows, which `left` still has.
+priv fn Linear.apply(l: Linear, x: [f32], step: u64, count: u64, again: bool, mut left: Left, mut out: [f32]) {
     let n: u64 = l.by.columns
+    if l.steps.len() > 0 {
+        if !again { left.read(x, step, l.by.rows, count) }
+        left.multiply(count, Right { rows: l.by.rows, columns: n, cells: l.by.cells, by: l.steps, sums: l.sums, plus: l.plus }, mut out, Place { at: 0, step: n })
+        return
+    }
     multiply(x, Place { at: 0, step }, count, l.by, mut out, Place { at: 0, step: n })
     if l.plus.len() > 0 { for i in 0..count { add(mut out[i * n..(i + 1) * n], l.plus) } }
 }
@@ -183,6 +213,7 @@ priv fn norm_row(mut x: [f32], by: [f32], plus: [f32], least: f32) {
 /// that the model gives it.
 pub fn Encoder.embed(m: Encoder, text: [u8], mut w: Work, mut out: [f32]) requires out.len() == m.dimensions {
     w.pieces.read(m.tokenizer, text)
+    w.left.how = m.how
     let n: u64 = m.size
     let count: u64 = w.pieces.ids.len() + 2
     // The tokenizer's limit keeps the last piece, the model's doesn't.
@@ -192,8 +223,14 @@ pub fn Encoder.embed(m: Encoder, text: [u8], mut w: Work, mut out: [f32]) requir
     resize(mut w.x, count * n)
     for i in 0..count {
         let id: u32 = if i == 0 { m.tokenizer.first } else if i == end { m.tokenizer.last } else { w.pieces.ids[i - 1] }
-        let word: [u8] = m.words[id.to_u64() * n * 4..(id.to_u64() + 1) * n * 4]
-        for d in 0..n { w.x[i * n + d] = number(word, d) }
+        if m.steps.len() > 0 {
+            let word: [u8] = m.words[id.to_u64() * n..(id.to_u64() + 1) * n]
+            let step: f32 = number(m.steps, id.to_u64())
+            for d in 0..n { w.x[i * n + d] = signed_byte(word[d]) * step }
+        } else {
+            let word: [u8] = m.words[id.to_u64() * n * 4..(id.to_u64() + 1) * n * 4]
+            for d in 0..n { w.x[i * n + d] = number(word, d) }
+        }
         if m.modern is .None {
             let place: [u8] = m.places[i * n * 4..(i + 1) * n * 4]
             for d in 0..n { w.x[i * n + d] = w.x[i * n + d] + number(place, d) }
@@ -220,7 +257,7 @@ pub fn Encoder.embed(m: Encoder, text: [u8], mut w: Work, mut out: [f32]) requir
         for d in 0..n { w.x[d] = w.x[d] / by }
     }
     if m.last.len() == 0 { for d in 0..n { out[d] = w.x[d] } }
-    for l in m.last { l.apply(w.x, n, 1, mut out) }
+    for l in m.last { l.apply(w.x, n, 1, false, mut w.left, mut out) }
 }
 
 /// Makes room for `n` numbers; what's in them is left over from before.
@@ -231,17 +268,17 @@ priv fn Layer.apply(l: Layer, heads: u64, count: u64, mut w: Work) {
     let n: u64 = l.query.by.rows
     let size: u64 = count * n
     l.make_room(count, mut w)
-    l.query.apply(w.x, n, count, mut w.query)
-    l.key.apply(w.x, n, count, mut w.key)
-    l.value.apply(w.x, n, count, mut w.value)
-    attend(n, heads, count, count, mut w)
-    l.joined.apply(w.y, n, count, mut w.value)
+    l.query.apply(w.x, n, count, false, mut w.left, mut w.query)
+    l.key.apply(w.x, n, count, true, mut w.left, mut w.key)
+    l.value.apply(w.x, n, count, true, mut w.left, mut w.value)
+    l.attend(heads, count, count, mut w)
+    l.joined.apply(w.y, n, count, false, mut w.left, mut w.value)
     add(mut w.x[..size], w.value)
     l.joined_norm.apply(mut w.x[..size])
     let wide: u64 = l.wide.by.columns
-    l.wide.apply(w.x, n, count, mut w.wide)
+    l.wide.apply(w.x, n, count, false, mut w.left, mut w.wide)
     gelu(mut w.wide[..count * wide])
-    l.narrow.apply(w.wide, wide, count, mut w.y)
+    l.narrow.apply(w.wide, wide, count, false, mut w.left, mut w.y)
     add(mut w.x[..size], w.y)
     l.norm.apply(mut w.x[..size])
 }
@@ -253,24 +290,24 @@ priv fn Layer.apply_modern(l: Layer, heads: u64, count: u64, angles: [u8], reach
     l.make_room(count, mut w)
     copy_numbers(mut w.y, w.x[..size])
     l.joined_norm.apply(mut w.y[..size])
-    l.query.apply(w.y, n, count, mut w.query)
-    l.key.apply(w.y, n, count, mut w.key)
-    l.value.apply(w.y, n, count, mut w.value)
+    l.query.apply(w.y, n, count, false, mut w.left, mut w.query)
+    l.key.apply(w.y, n, count, true, mut w.left, mut w.key)
+    l.value.apply(w.y, n, count, true, mut w.left, mut w.value)
     turn_rows(mut w.query[..size], n / heads, n, angles)
     turn_rows(mut w.key[..size], n / heads, n, angles)
-    attend(n, heads, count, reach, mut w)
-    l.joined.apply(w.y, n, count, mut w.value)
+    l.attend(heads, count, reach, mut w)
+    l.joined.apply(w.y, n, count, false, mut w.left, mut w.value)
     add(mut w.x[..size], w.value)
     copy_numbers(mut w.y, w.x[..size])
     l.norm.apply(mut w.y[..size])
     // Half of the columns say how much of the other half passes.
     let wide: u64 = l.wide.by.columns
-    l.wide.apply(w.y, n, count, mut w.wide)
+    l.wide.apply(w.y, n, count, false, mut w.left, mut w.wide)
     for i in 0..count {
         gelu(mut w.wide[i * wide..i * wide + wide / 2])
         for k in i * wide..i * wide + wide / 2 { w.wide[k] = w.wide[k] * w.wide[k + wide / 2] }
     }
-    l.narrow.apply(w.wide, wide, count, mut w.y)
+    l.narrow.apply(w.wide, wide, count, false, mut w.left, mut w.y)
     add(mut w.x[..size], w.y)
 }
 
@@ -280,7 +317,7 @@ priv fn Layer.make_room(l: Layer, count: u64, mut w: Work) {
     resize(mut w.key, size)
     resize(mut w.value, size)
     resize(mut w.y, size)
-    resize(mut w.scores, READERS * count)
+    resize(mut w.scores, READERS * padded(count))
     resize(mut w.wide, count * l.wide.by.columns)
 }
 
@@ -302,9 +339,55 @@ priv fn turn_rows(mut x: [f32], part: u64, n: u64, angles: [u8]) {
     }
 }
 
+/// Enough places for `count`, in whole blocks.
+priv fn padded(count: u64) -> u64 { (count + BLOCK_PLACES - 1) / BLOCK_PLACES * BLOCK_PLACES }
+
+/// What a byte with a sign says.
+@inline
+priv fn signed_byte(x: u8) -> f32 { (x.to_i32() - if x < 128 { 0 } else { 256 }).to_f32() }
+
+priv fn Layer.attend(l: Layer, heads: u64, count: u64, reach: u64, mut w: Work) {
+    if l.query.steps.len() > 0 { attend_rounded(l.query.by.rows, heads, count, reach, mut w) } else { attend(l.query.by.rows, heads, count, reach, mut w) }
+}
+
+/// The same as [[attend]] with rounded numbers.
+fn attend_rounded(n: u64, heads: u64, count: u64, reach: u64, mut w: Work) {
+    let part: u64 = n / heads
+    // Scores are for powers of 2.
+    let scale: f32 = 1.4426950408889634 / part.to_f32().sqrt()
+    for h in 0..heads {
+        w.seen.stand(w.key, h * part, n, part, count)
+        let laid: (u64, u64) = (0, 0)
+        let at: u64 = 0
+        while at < count {
+            let rows: u64 = std.num.min(READERS, count - at)
+            let from: u64 = (if at > reach { at - reach } else { 0 }) / COLUMNS * COLUMNS
+            let to: u64 = std.num.min(count, at + rows + reach)
+            let wide: u64 = padded(to - from)
+            w.left.read(w.query[at * n + h * part..], n, part, rows)
+            for i in 0..rows { w.left.by[i] = w.left.by[i] * scale }
+            w.left.multiply(rows, w.seen.right(from, to), mut w.scores, Place { at: 0, step: wide })
+            for i in 0..rows {
+                let near: u64 = (if at + i > reach { at + i - reach } else { 0 }) - from
+                let end: u64 = std.num.min(to, at + i + reach + 1) - from
+                let row: u64 = i * wide
+                for k in row..row + near { w.scores[k] = NEVER }
+                for k in row + end..row + wide { w.scores[k] = NEVER }
+            }
+            if laid.0 != from || laid.1 != to {
+                w.told.lay(w.value, from * n + h * part, n, to - from, part)
+                laid = (from, to)
+            }
+            w.left.share(w.scores, wide, to - from, rows)
+            w.left.multiply(rows, w.told.right(0, part), mut w.y, Place { at: at * n + h * part, step: n })
+            at += rows
+        }
+    }
+}
+
 /// Puts in each row of `w.y` a mean of the rows of `w.value` up to `reach` away, by how well their keys fit the
 /// row's query. Every head looks at its own part of the columns.
-priv fn attend(n: u64, heads: u64, count: u64, reach: u64, mut w: Work) {
+fn attend(n: u64, heads: u64, count: u64, reach: u64, mut w: Work) {
     let part: u64 = n / heads
     let scale: f32 = 1.0 / part.to_f32().sqrt()
     for i in 0..count * n { w.query[i] = w.query[i] * scale }

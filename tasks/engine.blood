@@ -3,10 +3,11 @@ namespace sic.tasks
 // The directory of an engine:
 //
 //   log          the queue and the catalog
-//   indexes/N    an index each
+//   indexes/N    an index each. The file `known` in it tells that the log says so
 //   files/N      the documents of tasks that aren't done
 //   models/      the models that embedders of the source `huggingFace` run
 //   attempt      which tasks the current batch has
+//   importing    there while all this is made from a dump or a snapshot
 
 /// Everything between the routes and the indexes. Each thread has its own handle.
 pub linear struct Engine {
@@ -47,9 +48,12 @@ struct Busy {
 
 /// Opens the directory, or starts it.
 pub fn Engine.open(options: Options) -> Engine needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
-    for d in ["${options.dir}/indexes", "${options.dir}/files"] { std.sys.Fs.make_dir_all(d) catch { e => fail from_io(e) } }
     let filled: bool = options.start()?
-    let e = assembled(options, Ledger.open("${options.dir}/log")?)
+    let indexes: str = "${options.dir}/indexes"
+    // A manifest is only written for what the log has said. Without either, the index was never part of anything.
+    let folders: Vec<(u32, bool)> = folders_in(indexes).map({ n => (n, is_there("$indexes/$n/known") || is_there("$indexes/$n/manifest")) })
+    let ledger = Ledger.open("${options.dir}/log", folders, options.last_attempt().safe)?
+    let e = assembled(options, move ledger)
     errdefer Engine.close(move e)
     // Nothing is written to a new log before it's settled.
     if e.ledger.size().0 == 0 || !is_settled("${options.dir}/log") { settle("${options.dir}/log")? }
@@ -114,22 +118,37 @@ fn aborted() -> Error { Error.new("aborted", "Aborted task") }
 priv fn Engine.sweep(mut e: Engine) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree("${e.options.dir}/scratch")
     let used: Map<str, bool> = Map.new()
+    let sure: bool = true
     Shared.with_mutex(e.ledger.queue) { mut q =>
         for u in q.open {
             let .Some(i) = q.find(u) else { continue }
-            if (try q.load(q.rows[i])) is .Ok((job, _)) { if job.file() is .Some(f) { used.insert(f, true) } }
+            match try q.load(q.rows[i]) {
+                .Ok((job, _)) => if job.file() is .Some(f) { used.insert(f, true) },
+                .Err(_) => sure = false,
+            }
         }
     }
     let files: str = "${e.options.dir}/files"
-    for x in std.sys.Fs.list(files) ?? [] { if !used.contains(x.name) { let _ = try std.sys.Fs.remove("$files/${x.name}") } }
+    if sure { for x in std.sys.Fs.list(files) ?? [] { if !used.contains(x.name) { let _ = try std.sys.Fs.remove("$files/${x.name}") } } }
     for name in used.keys() { e.old_files = std.num.max(e.old_files, (std.num.parse_u64(name) ?? 0) + 1) }
     let next: u64 = e.old_files
     e.files.with { a => a.store(next, .Relaxed) }
-    let dirs: Map<str, bool> = Map.new()
-    Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { dirs.insert("${x.dir}", true) } }
+    // The log knows them all, so what isn't in the catalog was dropped or never finished.
+    let dirs: Map<u32, bool> = Map.new()
+    Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { dirs.insert(x.dir, true) } }
     let indexes: str = "${e.options.dir}/indexes"
-    for x in std.sys.Fs.list(indexes) ?? [] { if !dirs.contains(x.name) { let _ = try std.sys.Fs.remove_tree("$indexes/${x.name}") } }
+    for n in folders_in(indexes) { if !dirs.contains(n) { let _ = try std.sys.Fs.remove_tree("$indexes/$n") } }
     for x in std.sys.Fs.list(e.models()) ?? [] { if !x.name.ends_with(".model") { let _ = try std.sys.Fs.remove("${e.models()}/${x.name}") } }
+}
+
+/// The numbers of the directories that indexes have. Whatever else is there isn't ours.
+priv fn folders_in(indexes: str) -> Vec<u32> needs { std.sys.Fs } {
+    let out: Vec<u32> = []
+    for x in names_of(indexes) {
+        let n: u32 = std.num.parse_u32(x) ?? continue
+        if "$n" == x { out.push(n) }
+    }
+    out
 }
 
 /// The name of the file with a task's documents.
@@ -155,7 +174,13 @@ fn Engine.documents(e: Engine, uid: u32, name: str) -> str needs { std.sys.Fs } 
     let path: str = e.file_path(name)
     if (std.num.parse_u64(name) ?? 0) < e.old_files {
         let body: std.bytes.Bytes = Shared.with_mutex(e.ledger.queue) { mut q => match q.find(uid) { .Some(i) => q.body(q.rows[i])?, .None => std.bytes.Bytes.new() } }
-        if body.len() > 0 { write_quickly(path, body)? }
+        if body.len() > 0 {
+            // The current batch may be reading the one that's there.
+            let fresh: str = e.new_file()
+            errdefer { let _ = try std.sys.Fs.remove(fresh) }
+            write_quickly(fresh, body)?
+            move_file(fresh, path)?
+        }
     }
     path
 }
@@ -196,7 +221,10 @@ pub fn Engine.enqueue(e: Engine, w: Work, metadata: Option<str>) -> str needs { 
     if work is .Add { file, .. } {
         let path: str = e.file_path(file)
         let size: u64 = (std.sys.Fs.stat(path) catch { x => fail from_io(x) }).len
-        if size > 0 && size <= IN_LOG { body = std.sys.Fs.read(path) catch { x => fail from_io(x) } } else {
+        if size > 0 && size <= IN_LOG { body = std.sys.Fs.read(path) catch { x => fail from_io(x) } }
+        // The log tells how many bytes of documents it has, which count for a batch.
+        if body.is_empty() || is_packed(body) {
+            body = []
             sync_file(path)?
             sync_dir(path)?
         }
@@ -322,14 +350,15 @@ priv fn Engine.progress(e: Engine, all: u64) -> str {
     "{\"steps\":[{\"currentStep\":\"processing tasks\",\"finished\":$done,\"total\":$all}],\"percentage\":${std.json.encode(percentage)}}"
 }
 
-/// Where the documents of a task are, as long as it isn't done.
-pub fn Engine.task_file(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs } fails { Error } {
+/// The documents of a task, one a line, as long as it isn't done.
+pub fn Engine.task_documents(e: Engine, uid: u32, a: Access) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     let missing: Error = Error.new("task_file_not_found", "Task `$uid` does not contain any documents. Only `documentAdditionOrUpdate` tasks with the statuses `enqueued` or `processing` contain documents")
     let name: Option<str> = Shared.with_mutex(e.ledger.queue) { mut q =>
         let r: Row = q.the_task(uid, a)?
         if r.is_over() { .None } else { q.load(r)?.0.file() }
     }
-    match name { .Some(n) => e.documents(uid, n)?, .None => fail missing }
+    // It may have been done meanwhile.
+    match name { .Some(n) => stored_documents(e.documents(uid, n)?) ?? std.bytes.Bytes.new(), .None => fail missing }
 }
 
 /// The tasks whose status changed after a point, waiting up to `wait` milliseconds for the first.
