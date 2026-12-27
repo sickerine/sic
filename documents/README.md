@@ -135,5 +135,6 @@ per call. Both expect validated objects with duplicate keys resolved. Reuse
 the decode buffer between calls.
 
 When the sample already fits in memory, `learn_for` handles both passes. It
-checks all input rows and trains on a prefix. Its target is 5% of the expected
-collection, clamped to 20,000–200,000 rows or the available sample if smaller.
+takes `rows_to_learn(expected_rows)` rows evenly from the sample: 5% of the
+expected collection, but at least 5,000 and at most 200,000, or the whole
+sample if that's smaller.
