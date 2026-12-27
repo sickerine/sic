@@ -67,6 +67,10 @@ let reader: sic.rank.Reader<MyColumns> = sic.rank.Reader { snapshot, tokenizer, 
 let answer = sic.rank.search(reader, settings, query)
 ```
 
+If the snapshot isn't in memory, `ahead(source, settings, query)` tells what the search will read after the lists
+of its words. It intersects those first: if the words as written settle the page, no edits or splits are
+looked up, and requesting them would only delay the rest.
+
 For a sequence of related queries over the same snapshot, `batch(source, settings, queries)`
 carries the preceding query's derivations forward for unchanged words and joins. It expands
 the final word again when it becomes a completed word. Attribute precision disables reuse
