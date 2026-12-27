@@ -45,8 +45,9 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 `compare.py` asks for everything a search or an index can do, except:
 
 - keys and tenant tokens, dumps, snapshots, webhooks, logs, batches, cancelling and deleting tasks: only the integration tests, and `server/metrics.py` and `server/logs.py` for the metrics and the stream of logs;
-- embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, personalization, chat: the integration tests have the ones with a server;
-- search rules, foreign keys and editing documents by function, which `server/rules.py`, `server/foreign.py` and `tasks/scripts.py` compare; other experimental features than `containsFilter` and, with `--network`, `network`;
+- embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, chat: the integration tests have the ones with a server;
+- search rules, foreign keys, personalization and editing documents by function, which `server/rules.py`, `server/foreign.py`, `server/personal.py` and `tasks/scripts.py` compare; other experimental features than `containsFilter` and, with `--network`, `network`;
+- personalization while its service is down: Meilisearch asks it again for weeks, and we show the hits as they are once `searchCutoffMs` is over;
 - `documents/fetch` with `useNetwork`, sorted by distance: Meilisearch puts together what the servers send by the values of `_geo` and not by distance. The nearest documents of one server can come after the farthest of another;
 - networks of more than two servers, and servers that answer slowly or stop while they do;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;

@@ -27,6 +27,8 @@ They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `j
 
 `--jobs N` says how many tests run at a time, 4 if it isn't given.
 
+A test that fails once and never again may have met a clock that was set back, as happens in virtual machines such as WSL. Lists that are sorted by time then have another order, in Meilisearch too. `logs/TEST.txt` shows it: an `enqueuedAt` that's earlier than the one before.
+
 Nothing leaves the machine but downloads of models from Hugging Face: `js.py` replaces the services that the SDK's tests name, such as OpenAI, by [one of its own](elsewhere.py), and `compare.py` doesn't send settings with an embedder that calls one. With the models downloaded, Meilisearch passes everything without a network.
 
 How it works: [official/prepare.py](official/prepare.py) takes a checkout of Meilisearch, applies [a patch](official/meilisearch.patch) and adds [app.rs](official/app.rs) and [external.rs](official/external.rs), which send to a process what the tests used to send to a library. The folder [official/milli](official/milli) is a stand-in for Meilisearch's search library that does its work over HTTP, and milli's tests are translated to it.
