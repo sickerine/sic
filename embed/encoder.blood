@@ -1,0 +1,291 @@
+namespace sic.embed
+
+// Encoders of the BERT kind: every piece starts as a vector for itself and one for its place, and
+// each layer lets the pieces read each other and then changes each by itself. One text at a time,
+// on one thread, in single precision.
+
+/// How the vectors of a text's pieces become one: their mean, or that of the first piece.
+@derive(Copy, Eq)
+priv enum Pooling { Mean, First }
+
+/// A matrix with an amount to add to every column.
+priv struct Linear { by: Panels, plus: Vec<f32> }
+
+/// Brings rows to mean 0 and spread 1, then stretches and shifts every column.
+priv struct Norm { by: Vec<f32>, plus: Vec<f32>, least: f32 }
+
+priv struct Layer {
+    query: Linear
+    key: Linear
+    value: Linear
+    joined: Linear
+    joined_norm: Norm
+    wide: Linear
+    narrow: Linear
+    norm: Norm
+}
+
+/// A model of the BERT kind. Shared by all threads.
+pub struct Encoder {
+    pub tokenizer: Tokenizer
+    /// How long its vectors are.
+    pub dimensions: u64
+    /// The most pieces it reads of a text; the rest is cut off.
+    pub longest: u64
+    priv size: u64
+    priv heads: u64
+    priv words: Vec<f32>
+    priv places: Vec<f32>
+    priv norm: Norm
+    priv layers: Vec<Layer>
+    priv pooling: Pooling
+    priv last: Vec<Linear>
+    priv first_piece: u32
+    priv last_piece: u32
+}
+
+/// What a thread needs to encode texts, reused from one text to the next.
+pub struct Work {
+    priv pieces: Pieces
+    priv x: Vec<f32>
+    priv query: Vec<f32>
+    priv key: Vec<f32>
+    priv value: Vec<f32>
+    priv scores: Vec<f32>
+    priv y: Vec<f32>
+    priv wide: Vec<f32>
+    priv panels: Panels
+}
+
+pub fn Work.new() -> Work {
+    Work { pieces: Pieces.new(), x: [], query: [], key: [], value: [], scores: [], y: [], wide: [], panels: Panels.new() }
+}
+
+/// Reads a model from its `config.json`, `tokenizer.json` and `model.safetensors`. `pooling` is its
+/// `1_Pooling/config.json`, and `dense` its `2_Dense/model.safetensors`, a last matrix that every
+/// vector goes through; both are empty for a model that doesn't have them.
+pub fn Encoder.open(config: [u8], tokenizer: [u8], weights: [u8], pooling: [u8], dense: [u8]) -> Encoder fails { Error } {
+    let c = try { read_config(config)? } catch {
+        std.json.Bad { .. } => fail Error { why: "config.json: can't be read" },
+        _ => ?,
+    }
+    let w = Weights.open(weights)?
+    let words = Tokenizer.open(tokenizer)?
+    let first = words.special("[CLS]")?
+    let last = words.special("[SEP]")?
+    let n: u64 = c.size
+    let layers: Vec<Layer> = []
+    for i in 0..c.layers {
+        let at: str = "encoder.layer.$i"
+        layers.push(Layer {
+            query: w.linear(weights, "$at.attention.self.query", n, n)?
+            key: w.linear(weights, "$at.attention.self.key", n, n)?
+            value: w.linear(weights, "$at.attention.self.value", n, n)?
+            joined: w.linear(weights, "$at.attention.output.dense", n, n)?
+            joined_norm: w.norm(weights, "$at.attention.output.LayerNorm", n, c.least)?
+            wide: w.linear(weights, "$at.intermediate.dense", n, c.wide)?
+            narrow: w.linear(weights, "$at.output.dense", c.wide, n)?
+            norm: w.norm(weights, "$at.output.LayerNorm", n, c.least)?
+        })
+    }
+    // Every text here is the first of its kind, so what's added for that is added to the places.
+    let places: Vec<f32> = w.numbers(weights, "embeddings.position_embeddings.weight", c.longest * n)?
+    let kinds: Vec<f32> = w.numbers(weights, "embeddings.token_type_embeddings.weight", c.kinds * n)?
+    for i in 0..places.len() { places[i] = places[i] + kinds[i % n] }
+    let rows: u64 = w.rows("embeddings.word_embeddings.weight")
+    if rows < words.len() { fail Error { why: "model.safetensors: not a vector for each piece" } }
+    let after: Vec<Linear> = []
+    let dimensions: u64 = n
+    if dense.len() > 0 {
+        let d = Weights.open(dense)?
+        dimensions = d.rows("linear.weight")
+        after.push(d.linear(dense, "linear", n, dimensions)?)
+    }
+    Encoder {
+        tokenizer: words
+        dimensions
+        longest: c.longest
+        size: n
+        heads: c.heads
+        words: w.numbers(weights, "embeddings.word_embeddings.weight", rows * n)?
+        places
+        norm: w.norm(weights, "embeddings.LayerNorm", n, c.least)?
+        layers
+        pooling: read_pooling(pooling)?
+        last: after
+        first_piece: first
+        last_piece: last
+    }
+}
+
+priv struct Config { size: u64, wide: u64, heads: u64, layers: u64, longest: u64, kinds: u64, least: f32 }
+
+priv fn read_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let kind = c.field("model_type")?.as_str()?
+    if kind != "bert" { fail Error { why: "models of the kind `$kind` can't be run, only `bert`" } }
+    let act = c.field("hidden_act")?.as_str()?
+    if act != "gelu" { fail Error { why: "models with the function `$act` can't be run, only `gelu`" } }
+    let x = Config {
+        size: c.field("hidden_size")?.as_u64()?
+        wide: c.field("intermediate_size")?.as_u64()?
+        heads: c.field("num_attention_heads")?.as_u64()?
+        layers: c.field("num_hidden_layers")?.as_u64()?
+        longest: c.field("max_position_embeddings")?.as_u64()?
+        kinds: c.field("type_vocab_size")?.as_u64()?
+        least: c.field("layer_norm_eps")?.as_f64()?.to_f32()
+    }
+    let most: u64 = 1 << 20
+    let sizes: [u64; 6] = [x.size, x.wide, x.heads, x.layers, x.longest, x.kinds]
+    for v in sizes { if v == 0 || v > most { fail Error { why: "config.json: a size is out of range" } } }
+    if x.size % x.heads != 0 || x.longest < 3 { fail Error { why: "config.json: the sizes don't fit together" } }
+    x
+}
+
+priv fn read_pooling(json: [u8]) -> Pooling fails { Error } {
+    if json.len() == 0 { return .Mean }
+    let found: Vec<str> = []
+    try {
+        let c = std.json.Cursor.new(json)
+        while c.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if key.starts_with("pooling_mode_") && f.value.as_bool()? { found.push(key) }
+        }
+    } catch { std.json.Bad { .. } => fail Error { why: "1_Pooling/config.json: can't be read" } }
+    if found.len() == 1 && found[0] == "pooling_mode_mean_tokens" { return .Mean }
+    if found.len() == 1 && found[0] == "pooling_mode_cls_token" { return .First }
+    fail Error { why: "1_Pooling/config.json: only the mean and the first piece can be taken" }
+}
+
+priv fn Weights.rows(w: Weights, name: str) -> u64 {
+    if w.tensors.get_view(name) is .Some(t) { if t.shape.len() > 0 { return t.shape[0] } }
+    0
+}
+
+/// All numbers of a tensor that must have `count` of them.
+priv fn Weights.numbers(w: Weights, file: [u8], name: str, count: u64) -> Vec<f32> fails { Error } {
+    let .Some(t) = w.tensors.get_view(name) else { fail Error { why: "model.safetensors: `$name` is missing" } }
+    let n: u64 = 1
+    for x in t.shape { n *= x }
+    if n != count { fail Error { why: "model.safetensors: `$name` has another size than config.json says" } }
+    [t.number(file, i) for i in 0..n]
+}
+
+priv fn Weights.linear(w: Weights, file: [u8], name: str, from: u64, to: u64) -> Linear fails { Error } {
+    let all: Vec<f32> = w.numbers(file, "$name.weight", from * to)?
+    let by = Panels.new()
+    by.fill(from, to, all, 0, 1, from)
+    Linear { by, plus: w.numbers(file, "$name.bias", to)? }
+}
+
+priv fn Weights.norm(w: Weights, file: [u8], name: str, n: u64, least: f32) -> Norm fails { Error } {
+    Norm { by: w.numbers(file, "$name.weight", n)?, plus: w.numbers(file, "$name.bias", n)?, least }
+}
+
+priv fn Linear.apply(l: Linear, x: [f32], count: u64, mut out: [f32]) {
+    let n: u64 = l.by.columns
+    multiply(x, Place { at: 0, step: l.by.rows }, count, l.by, mut out, Place { at: 0, step: n })
+    for i in 0..count { add(mut out[i * n..(i + 1) * n], l.plus) }
+}
+
+priv fn add(mut x: [f32], y: [f32]) {
+    let y: [f32] = y[..x.len()]
+    for i in 0..x.len() { x[i] = x[i] + y[i] }
+}
+
+/// Applies it to each row of `x`.
+priv fn Norm.apply(n: Norm, mut x: [f32]) {
+    let size: u64 = n.by.len()
+    for i in 0..x.len() / size { norm_row(mut x[i * size..(i + 1) * size], n.by, n.plus, n.least) }
+}
+
+priv fn norm_row(mut x: [f32], by: [f32], plus: [f32], least: f32) {
+    let sum = std.simd.f32x8.splat(0.0)
+    let whole: u64 = x.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        sum = std.simd.f32x8.add(sum, std.simd.f32x8.load_slice(x, i))
+        i += 8
+    }
+    let all: f32 = std.simd.f32x8.reduce_add(sum)
+    for k in whole..x.len() { all += x[k] }
+    let mean: f32 = all / x.len().to_f32()
+    let middle = std.simd.f32x8.splat(mean)
+    sum = std.simd.f32x8.splat(0.0)
+    i = 0
+    while i < whole {
+        let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, i), middle)
+        sum = std.simd.f32x8.fma(d, d, sum)
+        i += 8
+    }
+    all = std.simd.f32x8.reduce_add(sum)
+    for k in whole..x.len() { all += (x[k] - mean) * (x[k] - mean) }
+    let scale: f32 = 1.0 / (all / x.len().to_f32() + least).sqrt()
+    for k in 0..x.len() { x[k] = (x[k] - mean) * scale * by[k] + plus[k] }
+}
+
+/// Puts the vector of `text`, of length 1, in `out`, which has [[Encoder.dimensions]] numbers.
+pub fn Encoder.embed(m: Encoder, text: [u8], mut w: Work, mut out: [f32]) requires out.len() == m.dimensions {
+    w.pieces.read(m.tokenizer, text)
+    let n: u64 = m.size
+    let count: u64 = std.num.min(w.pieces.ids.len() + 2, m.longest)
+    resize(mut w.x, count * n)
+    for i in 0..count {
+        let id: u32 = if i == 0 { m.first_piece } else if i + 1 == count { m.last_piece } else { w.pieces.ids[i - 1] }
+        let word: [f32] = m.words[id.to_u64() * n..(id.to_u64() + 1) * n]
+        let place: [f32] = m.places[i * n..(i + 1) * n]
+        for d in 0..n { w.x[i * n + d] = word[d] + place[d] }
+    }
+    m.norm.apply(mut w.x[..count * n])
+    for l in m.layers { l.apply(m.heads, count, mut w) }
+    // The text's vector, in the first row.
+    if m.pooling == .Mean {
+        for i in 1..count { for d in 0..n { w.x[d] = w.x[d] + w.x[i * n + d] } }
+        for d in 0..n { w.x[d] = w.x[d] / count.to_f32() }
+    }
+    if m.last.len() == 0 { for d in 0..n { out[d] = w.x[d] } }
+    for l in m.last { l.apply(w.x, 1, mut out) }
+    let square: f32 = 0.0
+    for x in out { square += x * x }
+    if square > 0.0 {
+        let by: f32 = 1.0 / square.sqrt()
+        for d in 0..out.len() { out[d] = out[d] * by }
+    }
+}
+
+/// Makes room for `n` numbers; what's in them is left over from before.
+priv fn resize(mut v: Vec<f32>, n: u64) { if v.len() < n { v = Vec.filled<f32>(n, 0.0) } }
+
+/// One layer over the first `count` rows of `w.x`.
+priv fn Layer.apply(l: Layer, heads: u64, count: u64, mut w: Work) {
+    let n: u64 = l.query.by.rows
+    let size: u64 = count * n
+    resize(mut w.query, size)
+    resize(mut w.key, size)
+    resize(mut w.value, size)
+    resize(mut w.y, size)
+    resize(mut w.scores, count * count)
+    resize(mut w.wide, count * l.wide.by.columns)
+    l.query.apply(w.x, count, mut w.query)
+    l.key.apply(w.x, count, mut w.key)
+    l.value.apply(w.x, count, mut w.value)
+    // Every head looks at its own part of the columns.
+    let part: u64 = n / heads
+    let scale: f32 = 1.0 / part.to_f32().sqrt()
+    for i in 0..size { w.query[i] = w.query[i] * scale }
+    for h in 0..heads {
+        w.panels.fill(part, count, w.key, h * part, 1, n)
+        multiply(w.query, Place { at: h * part, step: n }, count, w.panels, mut w.scores, Place { at: 0, step: count })
+        for i in 0..count { softmax(mut w.scores[i * count..(i + 1) * count]) }
+        w.panels.fill(count, part, w.value, h * part, n, 1)
+        multiply(w.scores, Place { at: 0, step: count }, count, w.panels, mut w.y, Place { at: h * part, step: n })
+    }
+    l.joined.apply(w.y, count, mut w.value)
+    add(mut w.x[..size], w.value)
+    l.joined_norm.apply(mut w.x[..size])
+    l.wide.apply(w.x, count, mut w.wide)
+    gelu(mut w.wide[..count * l.wide.by.columns])
+    l.narrow.apply(w.wide, count, mut w.y)
+    add(mut w.x[..size], w.y)
+    l.norm.apply(mut w.x[..size])
+}

@@ -5,7 +5,7 @@ other, `prefix` takes the last one as the start of a word, and `fuzzy` allows on
 words of five letters and more. `filter` is a list of (field, "=" or ">=", value), `sort` a field, highest first,
 `facets` fields to count values of, and `docs` asks for whole documents where otherwise the keys are enough.
 """
-import json, random, re
+import json, os, random, re
 
 SETS = {
     "movies": {"numbers": ["date"], "names": [], "lists": ["genres"], "flags": [], "sort": "date", "facets": ["genres"],
@@ -20,7 +20,10 @@ KINDS = ["word", "documents", "all", "any", "phrase", "prefix", "misspelled", "f
 
 
 def questions(name, flat, count):
-    """For each kind, `count` questions made of words that stand together in a title."""
+    """For each kind, `count` questions made of words that stand together in a title. With QUESTIONS in the environment
+    they come from that file instead: an object with a list of questions for each kind it has."""
+    if "QUESTIONS" in os.environ:
+        return json.load(open(os.environ["QUESTIONS"]))
     plan, chance, titles = SETS[name], random.Random(1), []
     with open(flat, "rb") as f:
         for i, line in enumerate(f):

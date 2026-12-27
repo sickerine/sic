@@ -83,14 +83,31 @@ fn occurrences<S: ?Discard + Source>(s: S, mut cursor: Vec<sic.index.Postings>, 
     } else { Source.tagged(s, words, w, emit) }
 }
 
-fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Settings, start: u64, finish: u64, count: u64, move cursor: Vec<sic.index.Postings> = []) -> Top {
-    let top = Top {}
+fn Settings.by_field(settings: Settings) -> Vec<u32> {
     let weights: Vec<u32> = []
     for j in 0..settings.fields.len() {
         let field = settings.fields[j].to_u64()
         while weights.len() <= field { weights.push(std.u32.MAX) }
         weights[field] = settings.weight(j).to_u32()
     }
+    weights
+}
+
+fn Single.observe<S: ?Discard + Source>(x: Single, s: S, settings: Settings, weights: [u32], mut row: Minimum, id: u32, original: bool, field: u16, at: u16) {
+    let weight = if field.to_u64() < weights.len { weights[field.to_u64()] } else { std.u32.MAX }
+    let cost = if at <= 1 { at.to_u8() } else { penalty(bucket(at.to_u64())).to_u8() }
+    row.field = std.num.min(row.field, weight)
+    row.position = std.num.min(row.position, cost)
+    if original {
+        row.literal_field = std.num.min(row.literal_field, weight)
+        row.literal_position = std.num.min(row.literal_position, cost)
+        if x.exact < 8 && !row.whole_field && (at == 0 || settings.fields.len() > 1) && Source.word_count(s, id, field) == 1 { row.whole_field = true }
+    }
+}
+
+fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Settings, start: u64, finish: u64, count: u64, move cursor: Vec<sic.index.Postings> = []) -> Top {
+    let top = Top {}
+    let weights = settings.by_field()
     let literal = job.plan.terms[0].forms[0].exact
     let floor = if literal { x.literal.costs } else { x.prefix.costs }
     for n in start..finish {
@@ -107,15 +124,7 @@ fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Se
                 row = Minimum {}
                 previous = id
             }
-            let weight = if field.to_u64() < weights.len() { weights[field.to_u64()] } else { std.u32.MAX }
-            let cost = if at <= 1 { at.to_u8() } else { penalty(bucket(at.to_u64())).to_u8() }
-            row.field = std.num.min(row.field, weight)
-            row.position = std.num.min(row.position, cost)
-            if literal && tag == 0 {
-                row.literal_field = std.num.min(row.literal_field, weight)
-                row.literal_position = std.num.min(row.literal_position, cost)
-                if x.exact < 8 && !row.whole_field && (at == 0 || settings.fields.len() > 1) && Source.word_count(s, id, field) == 1 { row.whole_field = true }
-            }
+            x.observe(s, settings, weights, mut row, id, literal && tag == 0, field, at)
         }
         x.finish(s, job.order, mut top, row, previous)
         if top.count >= settings.maximum && (x.k == 0 || x.sort == 8 && top.best.len() == x.k && top.best[x.k - 1].costs == floor) { break }
@@ -217,5 +226,121 @@ fn Single.starts<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
         }
         if top.count >= settings.maximum && top.best.len() == x.k && top.best[x.k - 1].costs[x.exact] == 0 { break }
     }
+    top
+}
+
+fn Single.best<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, word: str, move cursor: sic.index.Postings) -> Top {
+    if x.k != 0 && (cursor.summarized() || x.sort < x.position && cursor.df() >= 4096) {
+        let top = if x.sort < x.position { x.ordered(job, s, disk, settings, cursor) }
+                  else { x.summary(job, s, disk, settings, word, cursor) }
+        if top.best.len() == x.k || settings.over(job.start) { return top }
+    }
+    x.range(job, s, settings, 0, disk.windows(), 0, [cursor])
+}
+
+// Field and position can be won by different occurrences. When both
+// precede exactness, every hit in their best intersection beats every
+// document outside it. Only literal positions can break exactness ties.
+fn Single.summary<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, word: str, cursor: sic.index.Postings) -> Top {
+    let top = Top {}
+    if x.field >= x.sort || x.field >= x.position || x.position >= x.exact || x.position >= x.words { return top }
+    if settings.fields.is_empty() || settings.weight(0) != 0 { return top }
+    let every = settings.weight(settings.fields.len() - 1) == 0
+    if !every && settings.weight(1) == 0 { return top }
+    let literal = disk.postings(word)
+    for n in 0..disk.windows() {
+        if settings.over(job.start) { break }
+        let w = sic.index.Window.new(n)
+        let allow: Vec<u64> = []
+        if !Source.allows(s, w, mut allow) { continue }
+        let hits = cursor.bitmap(disk, w)
+        for i in 0..hits.len() {
+            if !allow.is_empty() { hits[i] &= allow[i] }
+            top.count += hits[i].popcount()
+        }
+        if !every {
+            let first = cursor.field_bitmap(disk, w, settings.fields[0])
+            for i in 0..hits.len() { hits[i] &= first[i] }
+        }
+        let starts = cursor.first_bitmap(disk, w, .None, false)
+        for i in 0..hits.len() { hits[i] &= starts[i] }
+        let exact = literal.bitmap(disk, w)
+        let zero = Vec.filled<u64>(1024, 0)
+        let whole = Vec.filled<u64>(1024, 0)
+        if x.exact < 8 {
+            literal.filtered(disk, w, hits) { id, _, field, pos =>
+                let at = (id - w.start).to_u64()
+                let bit = 1u64 << (at & 63)
+                if pos == 0 { zero[at >> 6] |= bit }
+                if disk.word_count(id, field) == 1 { whole[at >> 6] |= bit }
+            }
+        }
+        for i in 0..hits.len() {
+            let mask = hits[i]
+            while mask != 0 {
+                let bit = mask.trailing_zeros()
+                let flag = 1u64 << bit
+                let at = i * 64 + bit
+                let c = if exact[i] & flag == 0 { x.prefix } else { x.literal }
+                c.doc = w.start + at.to_u32()
+                if x.exact < 8 {
+                    c.costs[x.exact] = if zero[i] & flag == 0 { 2 } else if whole[i] & flag == 0 { 1 } else { 0 }
+                }
+                offer(s, job.order, x.sort, mut top.best, x.k, c)
+                mask &= mask - 1
+            }
+        }
+    }
+    top
+}
+
+// Read a short prefix in column order. A later document can only displace
+// the last winner if an earlier rule still has room to improve or the
+// last fetched column value ties it. In either case use the full scan.
+fn Single.ordered<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, cursor: sic.index.Postings) -> Top {
+    let take = x.k.saturating_mul(8)
+    let .Some((ids, available)) = Source.sorted(s, job.order[x.sort..x.sort + 1], 0, take, take.saturating_add(1)) else { return Top {} }
+    if ids.len() < x.k { return Top {} }
+    let last = ids[ids.len() - 1]
+    ids.sort_unstable()
+    let weights = settings.by_field()
+    let slot = Vec.filled<u32>(65536, 0)
+    let rows = Vec.filled<Minimum>(ids.len(), Minimum {})
+    let top = Top {}
+    let next: u64 = 0
+    let total: u64 = 0
+    for n in 0..disk.windows() {
+        if settings.over(job.start) { return Top {} }
+        let w = sic.index.Window.new(n)
+        if total < settings.maximum {
+            let allow: Vec<u64> = []
+            if Source.allows(s, w, mut allow) {
+                let hits = cursor.bitmap(disk, w)
+                for i in 0..hits.len() { total += if allow.is_empty() { hits[i].popcount() } else { (hits[i] & allow[i]).popcount() } }
+            }
+        }
+        let first = next
+        if first == ids.len() && total >= settings.maximum { break }
+        if first == ids.len() || ids[first].to_u64() >= w.end { continue }
+        let read = Vec.filled<u64>(1024, 0)
+        while next < ids.len() && ids[next].to_u64() < w.end {
+            let at = (ids[next] - w.start).to_u64()
+            read[at >> 6] |= 1u64 << (at & 63)
+            slot[at] = next.to_u32()
+            next += 1
+        }
+        cursor.filtered(disk, w, read) { id, tag, field, at =>
+            let i = slot[(id - w.start).to_u64()].to_u64()
+            x.observe(s, settings, weights, mut rows[i], id, tag == 0, field, at)
+        }
+        for i in first..next { x.finish(s, job.order, mut top, rows[i], ids[i]) }
+    }
+    if top.best.len() < x.k { return Top {} }
+    if ids.len() < available {
+        let worst = top.best[x.k - 1]
+        for i in 0..x.sort { if worst.costs[i] != 0 { return Top {} } }
+        if Source.order(s, job.order[x.sort], worst.doc, last) != .Less { return Top {} }
+    }
+    top.count = total
     top
 }
