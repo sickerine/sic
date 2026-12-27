@@ -53,3 +53,4 @@ wait for it. To move a model to a computer without internet, copy its file.
   wants in front of questions is not added.
 - The file is as large as the weights: 0.4 GB for the model used when none is
   named, 2.3 GB for bge-m3. Twice that is needed on disk while it is made.
+- Fetching takes about 80 MB of memory for any model, since it comes in pieces.

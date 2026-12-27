@@ -7,11 +7,14 @@ namespace sic.embedders
 
 priv const HUB: str = "https://huggingface.co"
 priv const SMALL: u64 = 64 << 20
-/// Weights that stop arriving are asked for again from there, this many times.
-priv const TRIES: u64 = 5
+/// How much of a file is asked for at once. An answer is in memory as a whole before we get it.
+priv const PIECE: u64 = 32 << 20
+/// The longest an answer may take, in milliseconds.
+priv const PATIENCE: u64 = 300_000
+/// How often a piece is asked for before giving up.
+priv const TRIES: i64 = 5
 /// Milliseconds between looks at what somebody else fetches, and before the second try.
 priv const WAIT: i64 = 200
-priv const CHUNK: u64 = 1 << 20
 
 /// A model, and what the settings say about it.
 struct Local { model: str, revision: str, pooling: str, folder: str }
@@ -82,29 +85,38 @@ priv fn Local.small(l: Local, name: str) -> Vec<u8> needs { http.Client, std.sys
 /// Hands the bytes of one of the model's files to `keep`, which says whether it could take them.
 priv fn Local.fetch(l: Local, name: str, keep: |[u8]| -> bool) needs { http.Client, std.sys.Clock } fails { Unfetched } {
     let have: u64 = 0
+    let tried: i64 = 0
     provide { http.Client.Redirects(http.RedirectConfig {}) } {
-        for i in 1..TRIES + 1 {
-            let e = match try l.fetch_from(name, mut have, keep) { .Ok(_) => return, .Err(e) => e }
-            // An answer like 404 stays the same.
-            if i == TRIES || (e.status >= 300 && e.status < 500 && e.status != 429) { fail e }
-            std.sys.Clock.sleep(std.time.millis(WAIT * i.to_i64()))
+        while true {
+            let (piece, whole) = match try l.piece(name, have) {
+                .Ok(x) => x,
+                .Err(e) => {
+                    tried += 1
+                    // An answer like 404 stays the same.
+                    if tried == TRIES || (e.status >= 300 && e.status < 500 && e.status != 429) { fail e }
+                    std.sys.Clock.sleep(std.time.millis(WAIT * tried))
+                    continue
+                },
+            }
+            tried = 0
+            if !keep(piece) { fail Unfetched { status: 0, why: "$name can't be kept" } }
+            have += piece.len()
+            if have >= whole { return }
         }
     }
 }
 
-/// The same from the byte `have`, which moves on with what arrives.
-priv fn Local.fetch_from(l: Local, name: str, mut have: u64, keep: |[u8]| -> bool) needs { http.Client } fails { Unfetched } {
-    let req = http.ClientRequest.get("$HUB/${l.model}/resolve/${l.revision.replace("/", "%2F")}/$name").with_timeout(http.ClientTimeout { total_ms: 0 }).with_max_response_bytes(u64.MAX)
-    if have > 0 { req = req.with_header("Range", "bytes=$have-") catch { _ => fail Unfetched { why: "no part of a file can be asked for" } } }
-    let (status, _, body) = http.OpenedResponse.into_parts(http.Client.open(req) catch { e => fail unanswered(e) })
-    defer http.BodyHandle.close_quiet(move body)
-    if status != (if have > 0 { 206 } else { 200 }) { fail Unfetched { status, why: "http status: $status" } }
-    while true {
-        let chunk = http.Client.read_body(mut body, CHUNK) catch { e => fail unanswered(e) }
-        if !keep(chunk.data) { fail Unfetched { status: 400, why: "$name can't be kept" } }
-        have += chunk.data.len()
-        if chunk.done { break }
-    }
+/// The next bytes of a file from `have`, and how long the file is.
+priv fn Local.piece(l: Local, name: str, have: u64) -> (Vec<u8>, u64) needs { http.Client } fails { Unfetched } {
+    let req = http.ClientRequest.get("$HUB/${l.model}/resolve/${l.revision.replace("/", "%2F")}/$name").with_max_response_bytes(SMALL)
+        .with_header("Range", "bytes=$have-${have + PIECE - 1}") catch { _ => fail Unfetched { why: "no part of a file can be asked for" } }
+    let reply = http.Client.execute(req.with_timeout(http.ClientTimeout { total_ms: PATIENCE })) catch { e => fail unanswered(e) }
+    if reply.status == 200 && have == 0 { return (reply.body.clone(), 0) }
+    if reply.status != 206 { fail Unfetched { status: reply.status, why: "http status: ${reply.status}" } }
+    let range: str = reply.header("Content-Range") ?? ""
+    let whole: u64 = std.num.parse_u64(range[(range.rfind("/") ?? 0) + 1..]) ?? 0
+    if reply.body.len() == 0 || whole < have + reply.body.len() { fail Unfetched { why: "a part of a file came without its place" } }
+    (reply.body.clone(), whole)
 }
 
 priv fn unanswered(e: http.ClientError) -> Unfetched {
