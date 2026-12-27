@@ -109,10 +109,11 @@ fn Tier.put(mut t: Tier, disk: sic.index.Snapshot, window: u64, j: u64, bits: u6
 
 /// The answer to a question with words that sorts, if columns can do most of it. With `all` also what finds the documents that count.
 fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, all: bool) -> Option<(Answer, Option<sic.filter.Finder>)> {
-    if !parsed.negatives.is_empty() || !plain_order(settings, q) || (settings.by_attribute && parsed.parts.len() > 1) || !settings.synonyms.is_empty() { return .None }
+    if !parsed.negatives.is_empty() || !plain_order(settings, q) || (settings.by_attribute && parsed.parts.len() > 1) { return .None }
     for part in parsed.parts { if part.quoted || part.words[0].len() > sic.text.MAX_WORD { return .None } }
+    let synonyms = parsed.uses_synonyms(settings)
     // Other ways are better at few documents, and at many if most of them come after those that the sort is about.
-    let guess = q.distinct.is_none() && !fast_order(settings, q, parsed).is_empty()
+    let guess = q.distinct.is_none() && !synonyms && !fast_order(settings, q, parsed, true).is_empty()
     if guess && (parsed.parts.len() < 2 || !often(s, parsed, 4096)) { return .None }
     let order = rules(settings, q, parsed.parts.is_empty())
     let .Some(run) = sort_run(settings, order, parsed.parts.len()) else { return .None }
@@ -134,10 +135,18 @@ fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
             // Enough documents without typos make it needless to look for others.
             let page = Page.new(s, q, settings.maximum)
             let seen = Intersections {}
-            if all || late || positions || !typo || q.strategy != "last" || !p.settled(s, disk, settings, page.offset + page.limit, start, mut counts, mut seen, 0) { if guess && !all { return .None }; continue }
+            // With every word required, an edit cannot displace a
+            // literal winner when typo leads. Only the intersection
+            // counts towards the total, checked below before returning.
+            let required = guess && q.strategy == "all" && order[0] == "typo"
+            if all || late || positions || synonyms || !typo || (!required && q.strategy != "last") ||
+                !p.settled(s, disk, settings, page.offset + page.limit, start, mut counts, mut seen, 0) {
+                if guess && !all { return .None }
+                continue
+            }
         } else {
             p.derive(s, settings, Plan {}, mut counts)
-            if p.loose(settings) { return .None }
+            if p.loose(settings) || (synonyms && !p.simple_synonyms(settings, q)) { return .None }
         }
         if late && p.terms[0].forms.any({ f => f.edits != 0 }) { return .None }
         let job = bucket_plan(s, disk, settings, q, move p, order, capacity, start)
@@ -146,7 +155,8 @@ fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
         if !full { tiers.retain { t => t.dropped == 0 && t.edits == 0 } }
         let sorter = Sorter { run, page: Page.new(s, q, settings.maximum), most }
         sorter.page.start = start
-        sorter.page.wins = move wins
+        // Behind a sort each of its values has paths of its own.
+        if words || (run.first > 0 && !order.contains("words")) { sorter.page.wins = move wins }
         sorter.page.upto = run.last
         let total = 0u64
         for t in tiers { total += t.count }
@@ -163,6 +173,20 @@ fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
         for t in mut tiers {
             if sorter.page.full(q) { break }
             if sorter.tier(job, s, disk, settings, q, parsed, mut t) { continue }
+            // The complete membership is still good after a deadline.
+            // Pick the unranked page from it in document order. A key
+            // with fewer distinct values than the limit can take the
+            // whole index to exhaust, even for a very small page.
+            if full && q.distinct.is_some() && settings.over(start) {
+                let page = Page.new(s, q, settings.maximum)
+                let ids: Vec<u32> = []
+                // A skipped bucket is one tie. As with every other tie,
+                // take distinct values before applying offset and limit.
+                page.seen.take(disk, sic.filter.Finder.among(disk, found), 0, most, mut ids)
+                let finder: Option<sic.filter.Finder> = if all { .Some(sic.filter.Finder.of(disk, ids)) } else { .None }
+                page.answer.total = ids.len()
+                return .Some((page.skipped(ids), finder))
+            }
             return if sorter.stuck { .Some((sorter.page.skipped(members_of(t.windows)), .None)) } else { .None }
         }
         if !full && !sorter.page.full(q) { continue }
@@ -212,13 +236,13 @@ struct Sorter {
 
 fn Sorter.tier<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, mut t: Tier) -> bool {
     // Reading a few takes no longer than sorting them first.
-    if t.count <= (if x.run.reading { 1024 } else { 64 }) || (t.edits == COSTS && t.count <= job.capacity) { return x.read(job, s, disk, settings, q, members_of(t.windows), t.dropped == 0, .None) }
+    if t.count <= std.num.min(job.capacity, if x.run.reading { 1024 } else if t.edits == COSTS { std.u64.MAX } else { 64 }) { return x.read(job, s, disk, settings, q, members_of(t.windows), t.dropped == 0, .None) }
     if job.plan.count > 1 && positions_first(job.order) {
-        return x.positions(job, s, disk, settings, q, parsed, t)
+        return x.positions(job, s, disk, settings, q, parsed, mut t)
     }
     if t.edits == COSTS { return false }
     if job.plan.count == 1 && (x.run.reading || job.order.slice(0, x.run.first).contains("attributeRank")) {
-        if job.plan.terms[0].start != 0 || job.plan.terms[0].forms.any({ f => f.phrase }) { return false }
+        if job.plan.terms[0].start != 0 || job.plan.terms[0].forms.any({ f => f.words.len() != 1 }) { return false }
         return x.classes(job, s, disk, settings, q, parsed, mut t, 0, false)
     }
     if x.run.reading {
@@ -477,7 +501,8 @@ fn Sorter.equal<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: si
         same.refine(s, settings, one, job.plan, job.order, job.initial, pool.docs, pool.rows, mut [])
         if same.answer.hits.is_empty() { return false }
         let kept: Vec<u32> = []
-        x.page.seen.take(disk, sic.filter.Finder.among(disk, tied), 0, x.most, mut kept)
+        // Without any rules Meilisearch stops at the end of the page.
+        x.page.seen.take(disk, sic.filter.Finder.among(disk, tied), 0, if job.order.is_empty() { left } else { x.most }, mut kept)
         for id in kept { x.page.put(Hit { doc: id, score: same.answer.hits[0].score, details: same.answer.hits[0].details.clone() }) }
         return true
     }
@@ -493,7 +518,7 @@ fn Sorter.equal<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: si
     let hits: Vec<Hit> = []
     if q.distinct.is_some() {
         let kept = Kept { seen: x.page.seen.clone() }
-        let order = fast_order(others, plain, parsed)
+        let order = fast_order(others, plain, parsed, true)
         if order.is_empty() { return false }
         let other = bucket_plan(s, disk, others, plain, prepared(s, others, parsed, Plan {}, true), order, job.capacity, job.start)
         if !kept.gather(s, disk, others, q, plain, parsed, other, mut tied, left, x.most) { return false }
@@ -520,6 +545,8 @@ fn Sorter.equal<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: si
 /// The nearest documents where rules before the distance ask for the places of words.
 fn Sorter.nearest<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, mut t: Tier) -> bool {
     if x.page.full(q) { return true }
+    // `wide` leaves out the last words, and `frequency` others.
+    if t.dropped != 0 && q.strategy == "frequency" { return false }
     let short = Search { start: job.start, plan: job.plan.clone(), initial: job.initial.clone(), order: job.order.slice(0, x.run.first + 1), anchors: [], capacity: job.capacity }
     let plain = q.clone()
     plain.distinct = .None

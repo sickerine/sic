@@ -28,7 +28,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
-  without them. See [late.blood](late.blood).
+  without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
+  close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
@@ -46,7 +47,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   `b.delete(key: str)` and `b.clear()` remove one or all. With `create` false, missing keys are counted but skipped.
 - `change.durability` is normally empty. If the directory sync fails twice after the
   manifest rename, the write is already visible. Report this warning while using
-  the returned outcomes. A crash may lose the change until the next successful sync.
+  the returned outcomes. A crash may lose the change until `store.settle()` or the next write succeeds.
 - `change.outcomes` has one result per operation. Each file counts distinct keys. A rejected
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
   cancellation of the current write, which fails with `aborted` before publication.
@@ -65,6 +66,7 @@ s.fields() -> [str]
 s.field(name: str) -> Option<u16>
 s.len() -> u64
 s.number(key: str) -> Option<u32>
+s.numbers(keys: [str]) -> Vec<Option<u32>>  // In request order, including duplicates and misses.
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
 Selection.new(names: [str]) -> Selection
@@ -263,6 +265,13 @@ The writer takes consecutive segments that fit the working memory budget, up to 
 It counts keys, row maps, column ranks, field starts and a spelling cursor per input
 and worker. Stored records stream from their mappings. Large posting lists pass through
 three temporary streams. The input mappings have already closed their file descriptors.
+
+Use `store.merge_with_room(memory, bell) { bytes => ... }?` to check disk space
+before writing. Returning false postpones the job. The estimate covers the larger
+of the output with a new manifest and the unfinished segment with its temporary
+streams. Training uses the size of the new model. Both include a 10% allowance.
+Compression and other writers can still change what fits. A failed write or
+merge releases its unpublished files before returning `no_space_left_on_device`.
 
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large

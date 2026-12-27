@@ -18,8 +18,9 @@ defer sic.tasks.Engine.close(move e)
 - `Engine.open(o: Options) -> Engine`: opens or creates the directory, after importing `o.dump` or
   `o.snapshot` if given. Needs `Fs`, `Clock`, `Random`, `Tasks`.
 - `e.share() -> Engine` for another thread, `Engine.close(move e)` once per handle.
-- `e.work()` does the tasks and returns after `e.stop()`. Call it once, on a thread of its own with its
-  own handle. It needs `Net` and `std.Log` as well.
+- `e.work(room: (u64) -> bool)` does the tasks and returns after `e.stop()`. Call it once, on a thread of its own with its
+  own handle. It needs `Net` and `std.Log` as well. `room` tells whether the disk has room for so many bytes, for which there's
+  `e.has_room(bytes)`.
 - `e.stop()` gives up the current batch, which is done again after the next start.
 
 No call waits for a task, and none but `work` and `Engine.open` needs `Tasks`. Reads take a lock only long
@@ -100,6 +101,11 @@ Only the log is synced for a small task: once when it's enqueued, with its docum
 when its batch ends, with what the index committed if that's at most 256 KiB. After a start, whatever the disk lacks is
 written again from the log. Larger documents and commits are files that are synced themselves before the log names them.
 
+When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
+what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
+fails too, new tasks and changes are refused until it succeeds, and searches go on. A request that was refused because its
+own sync failed may be done nevertheless.
+
 `Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
 
 ## Webhooks and exports
@@ -114,6 +120,7 @@ They need a Meilisearch 1.60.1. Every one takes `--seed` and prints what differs
 - `conformance/tasks/both.py MEILISEARCH SIC`: random tasks, with everything that comes of them. `--vectors`, `--dumps` and `--kill` add those.
 - `conformance/tasks/keys.py MEILISEARCH SIC`: what keys and tenant tokens may do.
 - `conformance/tasks/crash.py SIC`: kills during long tasks, exports, dumps, snapshots and starts from them.
+- `conformance/tasks/full.py SIC FILE --disk FOLDER`: a small disk that runs full at every stage of the work, and what goes on when there's room again.
 - `conformance/tasks/crash_large.py SIC FILE...`: kills while a large index loads, learns, joins and changes.
 - `conformance/tasks/moving.py MEILISEARCH SIC FILE...`: moves a large Meilisearch over with a dump and compares everything.
 - `conformance/tasks/scripts.py MEILISEARCH SIC`: functions that edit documents.

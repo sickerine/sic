@@ -19,11 +19,23 @@ linear struct Log {
     end: u64
     /// Up to where the file has blocks.
     priv filled: u64
+    /// Where frames start that weren't synced yet, and the frames, if they're to be kept until then.
+    priv unsynced: Vec<(u64, std.bytes.Bytes)> = []
+    priv keeps: bool = false
+    /// Up to where the records are from another process, which may have been killed before it synced them.
+    priv found: u64 = 0
+    /// The last sync failed.
+    failed: bool = false
 }
 
 /// The file grows by this much. A record in blocks that are there already is on disk in half the time, for the
 /// file system then has nothing to note about the file.
 priv const FILL: u64 = 1 << 20
+
+/// How much of these blocks is kept for when the disk is full. Then no more work is taken in, but what's there can still end,
+/// and what makes room, such as deleting an index, may use some of it.
+const KEPT: u64 = 512 << 10
+const KEPT_LAST: u64 = 256 << 10
 
 /// How data of the log is made safe. What `.Ordered` does is enough on Linux, where it leaves out the time of the change.
 priv const HOW: std.os.SyncMode = if std.os.linux() { .Ordered } else { .Stable }
@@ -40,16 +52,63 @@ fn Log.close(move l: Log) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
-/// Adds a record and tells where in the file it starts. It's safe after the next `sync`.
-fn Log.append(mut l: Log, record: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+/// Adds a record and tells where in the file it starts. It's safe after the next `sync`. If the disk is full, `keep` is how
+/// many bytes have to be left for others.
+fn Log.append(mut l: Log, record: [u8], keep: u64 = 0) -> u64 needs { std.sys.Fs } fails { Error } {
     let frame = std.bytes.Bytes.with_capacity(HEAD + record.len())
     push_frame(mut frame, record)
-    let (at, end): (u64, u64) = (l.end + HEAD, l.end + frame.len())
-    if end > l.filled { frame.resize(frame.len() + FILL, 0) }
-    write_all_at(l.fd, l.end, frame)?
-    if end > l.filled { l.filled = end + FILL }
-    l.end = end
+    let at: u64 = l.end + HEAD
+    let more: u64 = if l.end + frame.len() + KEPT > l.filled { FILL } else { keep }
+    if (try l.put(frame, more)) is .Err(x) { l.put(frame, keep) catch { _ => fail x } }
+    if l.keeps { l.unsynced.push((at - HEAD, move frame)) }
     at
+}
+
+/// Writes a frame and sees to it that the file has so many bytes behind it.
+priv fn Log.put(mut l: Log, frame: std.bytes.Bytes, more: u64) needs { std.sys.Fs } fails { Error } {
+    let end: u64 = l.end + frame.len()
+    let bytes: std.bytes.Bytes = frame.clone()
+    if end + more > l.filled { bytes.resize(frame.len() + more, 0) }
+    if (try write_all_at(l.fd, l.end, bytes)) is .Err(x) {
+        // Nobody will be told that the record is there, so the next start mustn't find it.
+        let _ = try write_all_at(l.fd, l.end, Vec.filled<u8>(std.num.min(bytes.len(), l.filled - l.end), 0))
+        let _ = try std.sys.Fs.truncate(l.fd, l.filled)
+        fail x
+    }
+    l.end = end
+    l.filled = std.num.max(l.filled, end + more)
+}
+
+/// Takes back everything from a point on that was written since the last sync.
+fn Log.rewind(mut l: Log, at: u64) {
+    l.unsynced.retain { x => x.0 < at }
+    l.end = at
+}
+
+/// Keeps what's written until it's synced.
+fn Log.keep(mut l: Log) { l.keeps = true }
+
+/// Notes that everything up to `end` is safe.
+fn Log.synced(mut l: Log, end: u64) {
+    l.unsynced.retain { x => x.0 >= end }
+    l.found = 0
+    l.failed = false
+}
+
+/// Writes everything again that wasn't synced. When a sync fails, the system may drop what it couldn't write and call the
+/// next sync a success, so only bytes that are written again count.
+fn Log.write_again(mut l: Log) needs { std.sys.Fs } fails { Error } {
+    l.failed = true
+    if l.found > 0 {
+        let end: u64 = l.each(l.found) { record, at =>
+            let frame = std.bytes.Bytes.new()
+            push_frame(mut frame, record)
+            write_all_at(l.fd, at - HEAD, frame)?
+        }?
+        if end != l.found { fail internal("The disk has lost some of the log. Start the server again to go on with the rest.") }
+    }
+    for (at, frame) in l.unsynced { write_all_at(l.fd, at, frame)? }
+    write_all_at(l.fd, l.end, Vec.filled<u8>(l.filled - l.end, 0))?
 }
 
 fn push_frame(mut out: std.bytes.Bytes, record: [u8]) {
@@ -62,6 +121,14 @@ fn Log.sync(l: Log) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.sync(l.fd, HOW) catch { e => fail from_io(e) }
 }
 
+/// Goes on from a point behind which there's nothing whole. Zeros there stay, for on a full disk they couldn't be had again.
+fn Log.go_on_from(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
+    let rest: std.bytes.Bytes = l.read(at, l.filled - at)?
+    l.found = at
+    if rest.view_of().any({ b => b != 0 }) { return l.cut(at)? }
+    l.end = at
+}
+
 /// Drops everything from a point on.
 fn Log.cut(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.truncate(l.fd, at) catch { e => fail from_io(e) }
@@ -69,9 +136,14 @@ fn Log.cut(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
     l.filled = at
 }
 
-/// Bytes of the file.
+/// Bytes of the file. What isn't safe yet is there even if the disk has failed.
 fn Log.read(l: Log, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     let out = std.bytes.Bytes.with_capacity(len)
+    for (from, frame) in l.unsynced {
+        if at < from || at + len > from + frame.len() { continue }
+        out.push_bytes(frame.view_of()[at - from..at - from + len])
+        return out
+    }
     while out.len() < len {
         let n: u64 = std.sys.Fs.read_at(l.fd, at + out.len(), len - out.len(), mut out) catch { e => fail from_io(e) }
         if n == 0 { break }
@@ -120,12 +192,12 @@ fn Fields.skip_text(mut f: Fields) {
 
 priv const PIECE: u64 = 4 << 20
 
-/// Calls `f` with every record and where it starts, and tells where the last whole one ends.
-fn Log.each(l: Log, f: |[u8], u64| -> () fails E) -> u64 needs { std.sys.Fs } fails { Error, E } {
+/// Calls `f` with every record before `limit` and where it starts, and tells where the last whole one ends.
+fn Log.each(l: Log, limit: u64, f: |[u8], u64| -> () fails E) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let start: u64 = 0
     let want: u64 = PIECE
-    while start < l.end {
-        let piece: std.bytes.Bytes = l.read(start, std.num.min(want, l.end - start))?
+    while start < limit {
+        let piece: std.bytes.Bytes = l.read(start, std.num.min(want, limit - start))?
         let at: u64 = 0
         while next_record(piece, mut at) is .Some((from, to)) {
             let bytes: [u8] = piece
@@ -133,7 +205,7 @@ fn Log.each(l: Log, f: |[u8], u64| -> () fails E) -> u64 needs { std.sys.Fs } fa
         }
         // A record longer than a piece takes a longer one.
         if at == 0 {
-            if piece.len() == l.end - start { break }
+            if piece.len() == limit - start { break }
             want *= 4
             continue
         }
@@ -146,12 +218,16 @@ fn Log.each(l: Log, f: |[u8], u64| -> () fails E) -> u64 needs { std.sys.Fs } fa
 /// Syncs the log for everyone who's waiting for it at the same time.
 linear struct Flusher {
     priv fd: std.os.Fd
+    priv path: str
     /// How many records are safe.
     priv safe: u64
+    /// Whether what isn't safe has to be written again first, and whether the name of the file has to be made safe.
+    priv lost: bool = false
+    priv moved: bool = false
 }
 
 fn Flusher.open(path: str) -> Flusher needs { std.sys.Fs } fails { Error } {
-    Flusher { fd: (std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail from_io(e) }), safe: 0 }
+    Flusher { fd: (std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail from_io(e) }), path: path.clone(), safe: 0 }
 }
 
 fn Flusher.close(move f: Flusher) needs { std.sys.Fs } {
@@ -159,12 +235,31 @@ fn Flusher.close(move f: Flusher) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
-/// Returns once the first `n` records are safe. `written` tells how many there are by now.
-fn Flusher.reach(mut f: Flusher, n: u64, written: || -> u64) needs { std.sys.Fs } fails { Error } {
+/// Returns once the first `n` records are safe. If a sync fails it tries once more.
+fn Flusher.reach(mut f: Flusher, n: u64, queue: Shared<Mutex<Queue>>) needs { std.sys.Fs } fails { Error } {
     if f.safe >= n { return }
-    let all: u64 = written()
+    if (try f.sync(queue)) is .Ok(_) { return }
+    if (try f.sync(queue)) is .Err(x) {
+        // If this process is killed now, the next one finds bytes that its own sync writes, or fails on.
+        f.lost = Shared.with_mutex(queue) { mut q => (try q.log.write_again()) is .Err(_) }
+        fail x
+    }
+}
+
+priv fn Flusher.sync(mut f: Flusher, queue: Shared<Mutex<Queue>>) needs { std.sys.Fs } fails { Error } {
+    if f.moved {
+        settle(f.path)?
+        f.moved = false
+    }
+    let (all, end): (u64, u64) = Shared.with_mutex(queue) { mut q =>
+        if f.lost { q.log.write_again()? }
+        (q.written, q.log.end)
+    }
+    f.lost = true
     std.sys.Fs.sync(f.fd, HOW) catch { e => fail from_io(e) }
+    f.lost = false
     f.safe = all
+    Shared.with_mutex(queue) { mut q => q.log.synced(end) }
 }
 
 /// Makes the name of a file in its directory safe.

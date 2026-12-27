@@ -59,7 +59,7 @@ def main():
                 continue
             for _, client in running.values():
                 client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps({"rankingRules": rules}))["taskUid"])
-            for kind in ("word", "typing", "words", "sort"):
+            for kind in ("word", "typing", "words", *["sort"] * ("sort" in rules)):
                 took, differ = {name: [] for name in running}, 0
                 for body in asked[kind]:
                     body, once, said = json.dumps({**body, "showRankingScore": True}), {name: [] for name in running}, set()
