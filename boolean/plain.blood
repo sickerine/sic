@@ -1,0 +1,271 @@
+namespace sic.boolean
+
+// Boolean searches answered record by record from the stored text, in the plainest way there is. It judges the fast one.
+// All records are gone through twice: to count in how many each word is, and to find and score them.
+
+/// The records of an index and how their texts are searched.
+pub struct Plain {
+    snapshot: view sic.index.Snapshot
+    splitter: view sic.text.Splitter
+    /// The attributes that can be searched, and their languages in the same order.
+    names: Vec<(str, u16)>
+    languages: Vec<sic.text.Languages>
+}
+
+/// A search. Words in it may have a `*` or `?`. With a filter only what that finds counts.
+pub struct Asked { pub clause: sic.bm25.Clause, pub finder: Option<sic.filter.Finder> = .None }
+
+/// What a search finds.
+pub struct Told {
+    pub total: u64 = 0
+    /// The sum of [[mark]] over the records.
+    pub marks: u64 = 0
+    /// The first of them, best first.
+    pub best: Vec<Hit> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hit { pub doc: u32, pub score: f32 }
+
+/// A number for a record, to tell sets of records apart by their sums.
+@overflow(wrap)
+pub fn mark(doc: u32) -> u64 { std.rand.splitmix_mix(doc.to_u64() + 1) }
+
+/// The places of each word of a record: the attribute and the position there.
+priv struct Record { length: u32 = 0, words: Map<str, Vec<(u16, u32)>> = Map.new<str, Vec<(u16, u32)>>() }
+
+/// Places in a field that go with a word, a phrase or two words near each other.
+@derive(Copy, Eq)
+priv struct Stretch { field: u16, first: u32, last: u32 }
+
+/// Cuts the values of a record into words. `ends` has the place that comes next in each field.
+priv struct Cut { words: sic.text.Words, record: Record, ends: Map<u16, u32> }
+
+priv fn Plain.record(p: Plain, doc: u32) -> Record {
+    let cut = Cut { words: sic.text.Words.new(), record: Record {}, ends: Map.new() }
+    let text = match try p.snapshot.document(doc) { .Ok(.Some(text)) => text, _ => return cut.record }
+    let value = std.json.Value.parse(text) catch { _ => return cut.record }
+    if value is .Object { keys, values } { for j in 0..keys.len() { cut.add(p, keys[j], values[j]) } }
+    cut.record
+}
+
+priv fn Cut.add(mut c: Cut, p: Plain, name: str, v: std.json.Value) {
+    match v {
+        .List { items } => {
+            c.value(p, name, "", false)
+            for i in 0..items.len() { c.add(p, name, items[i]) }
+        }
+        .Object { keys, values } => {
+            c.value(p, name, "", false)
+            for i in 0..keys.len() { c.add(p, "$name.${keys[i]}", values[i]) }
+        }
+        .Null => c.value(p, name, "", false)
+        .Str(text) => c.value(p, name, text, true)
+        _ => c.value(p, name, v.encode(), false)
+    }
+}
+
+priv fn Cut.value(mut c: Cut, p: Plain, name: str, text: str, spoken: bool) {
+    for i in 0..p.names.len() {
+        if p.names[i].0 != name { continue }
+        let field = p.names[i].1
+        let languages = if spoken { p.languages[i] } else { sic.text.Languages.none() }
+        c.words.start(c.ends.lookup(field) ?? 0)
+        while c.words.next(p.splitter, text, languages) {
+            let word = std.bytes.Bytes.new()
+            c.words.key.push_to(c.words.long(), mut word)
+            let word: str = std.text.from_utf8_lossy(word.view_of())
+            let places: Vec<(u16, u32)> = c.record.words.remove(word) ?? []
+            places.push((field, c.words.position))
+            c.record.words.insert(word, places)
+            c.record.length += 1
+        }
+        c.ends.insert(field, c.words.place())
+    }
+}
+
+/// The words of a record in ASCII, in the order they stand in.
+fn Plain.text(p: Plain, doc: u32) -> Vec<str> {
+    let all: Vec<(u16, u32, str)> = []
+    p.record(doc).words.for_each { word, places => { if word.is_ascii() { for x in places { all.push((x.0, x.1, word.clone())) } } } }
+    all.sort()
+    [x.2.clone() for x in all]
+}
+
+/// Answers searches, with the `k` best records of each.
+pub fn Plain.find(p: Plain, asked: [Asked], k: u64) -> Vec<Told> needs { std.tasks.Tasks } {
+    let windows: Vec<u64> = [i for i in 0..p.snapshot.windows()]
+    // What counts for the score, and the words in that.
+    let leaves: Vec<Vec<sic.bm25.Clause>> = []
+    let parts: Vec<sic.bm25.Part> = []
+    for a in asked {
+        let own: Vec<sic.bm25.Clause> = []
+        push_leaves(a.clause, mut own)
+        for x in own { push_words(x, mut parts) }
+        leaves.push(own)
+    }
+    let having = Vec.filled<u64>(parts.len(), 0)
+    let (tokens, filled) = (0u64, 0u64)
+    for (n, words, some) in std.tasks.par_map_dynamic(windows, 1, { i => p.census(sic.index.Window.new(i), parts) }) {
+        filled += n
+        tokens += words
+        for j in 0..having.len() { having[j] += some[j] }
+    }
+    let next = 0u64
+    let scores: Vec<(sic.bm25.Scale, Vec<f32>)> = []
+    for own in leaves {
+        let weights: Vec<f32> = []
+        for x in own {
+            let some: Vec<sic.bm25.Part> = []
+            push_words(x, mut some)
+            let sum = 0.0f32
+            for _ in some {
+                sum += sic.bm25.term_weight(std.num.min(having[next], filled).to_u32(), filled.to_u32())
+                next += 1
+            }
+            weights.push(sum)
+        }
+        scores.push((sic.bm25.Scale.new(tokens, filled, own.len()), weights))
+    }
+    let out: Vec<Told> = [Told {} for _ in asked]
+    for some in std.tasks.par_map_dynamic(windows, 1, { i => p.look(sic.index.Window.new(i), asked, leaves, scores, k) }) {
+        for j in 0..out.len() { out[j].add(some[j], k) }
+    }
+    out
+}
+
+/// How many records of a window have words, how many words those are, and how many of them each part of a search fits: one that
+/// fits several words of a record counts for each.
+priv fn Plain.census(p: Plain, w: sic.index.Window, parts: [sic.bm25.Part]) -> (u64, u64, Vec<u64>) {
+    let (filled, tokens, having) = (0u64, 0u64, Vec.filled<u64>(parts.len(), 0))
+    for doc in p.snapshot.documents(w) {
+        let r = p.record(doc)
+        if r.length == 0 { continue }
+        filled += 1
+        tokens += r.length.to_u64()
+        for j in 0..parts.len() { r.each_word(parts[j]) { _ => having[j] += 1 } }
+    }
+    (filled, tokens, having)
+}
+
+/// What each search finds in a window.
+priv fn Plain.look(p: Plain, w: sic.index.Window, asked: [Asked], leaves: [Vec<sic.bm25.Clause>], scores: [(sic.bm25.Scale, Vec<f32>)], k: u64) -> Vec<Told> {
+    let out: Vec<Told> = [Told {} for _ in asked]
+    let (room, bits) = (sic.filter.Room.new(), Vec.new<u64>())
+    let among: Vec<Vec<u64>> = []
+    for a in asked {
+        if a.finder is .Some(f) { if !f.find(p.snapshot, w, mut room, mut bits) { bits = Vec.filled<u64>(1024, 0) } }
+        among.push(if a.finder is .Some(_) { bits.clone() } else { [] })
+    }
+    for doc in p.snapshot.documents(w) {
+        let r = p.record(doc)
+        let i = (doc & 0xffff).to_u64()
+        for j in 0..asked.len() {
+            if asked[j].finder is .Some(_) && among[j][i >> 6] >> (i & 63).to_u32() & 1 == 0 || !r.has(asked[j].clause) { continue }
+            let points = 0i64
+            for n in 0..leaves[j].len() {
+                let times = r.stretches(leaves[j][n]).len()
+                if times > 0 { points += scores[j].0.points(scores[j].1[n], r.length, times.to_u32() - 1) }
+            }
+            out[j].add(Told { total: 1, marks: mark(doc), best: [Hit { doc, score: scores[j].0.score(points) }] }, k)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+fn Told.add(mut t: Told, other: Told, k: u64) {
+    t.total += other.total
+    t.marks += other.marks
+    t.best.append_copy(other.best)
+    if t.best.len() >= 2 * k + 1000 || other.total > 1 { t.cut(k) }
+}
+
+priv fn Told.cut(mut t: Told, k: u64) {
+    t.best.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.doc.cmp(b.doc) } }
+    t.best.truncate(k)
+}
+
+/// What counts for the score: all that isn't in a NOT.
+priv fn push_leaves(c: sic.bm25.Clause, mut out: Vec<sic.bm25.Clause>) {
+    match c {
+        .All { parts } | .Any { parts } => { for x in parts { push_leaves(x, mut out) } }
+        .Not { .. } => {}
+        _ => out.push(c.clone())
+    }
+}
+
+/// The words of a leaf.
+priv fn push_words(c: sic.bm25.Clause, mut out: Vec<sic.bm25.Part>) {
+    match c {
+        .Word { spellings, .. } => out.push(sic.bm25.Part { at: 0, spellings: spellings.clone(), beginning: false })
+        .Beginning { start, .. } => out.push(sic.bm25.Part { at: 0, spellings: [start.clone()], beginning: true })
+        .Phrase { parts, .. } => { for x in parts { out.push(x.clone()) } }
+        .Near { left, right, .. } => {
+            push_words(left.view(), mut out)
+            push_words(right.view(), mut out)
+        }
+        .Any { parts } | .All { parts } => { for x in parts { push_words(x, mut out) } }
+        .Not { .. } => {}
+    }
+}
+
+/// Visits the places of each word that goes with a part of a search.
+priv fn Record.each_word(r: Record, part: sic.bm25.Part, visit: ([(u16, u32)]) -> ()) {
+    if part.beginning || part.spellings.any({ s => s.contains("*") || s.contains("?") }) {
+        r.words.for_each { word, places => if if part.beginning { word.starts_with(part.spellings[0]) } else { part.spellings.any({ s => fits(s, word) }) } { visit(places.view_of()) } }
+        return
+    }
+    for s in part.spellings { if r.words.get_view_str(s) is .Some(places) { visit(places.view_of()) } }
+}
+
+priv fn Record.places(r: Record, part: sic.bm25.Part, fields: [u16]) -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = []
+    r.each_word(part) { places => { for x in places { if fields.is_empty() || fields.any({ f => f == x.0 }) { out.push(x) } } } }
+    out
+}
+
+priv fn Record.has(r: Record, c: sic.bm25.Clause) -> bool {
+    match c {
+        .All { parts } => parts.all({ x => r.has(x) })
+        .Any { parts } => parts.any({ x => r.has(x) })
+        .Not { inner } => !r.has(inner.view())
+        _ => !r.stretches(c).is_empty()
+    }
+}
+
+/// Everywhere the record has a leaf of a search, each stretch once.
+priv fn Record.stretches(r: Record, c: sic.bm25.Clause) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    match c {
+        .Word { spellings, fields } => out = [Stretch { field: x.0, first: x.1, last: x.1 } for x in r.places(sic.bm25.Part { at: 0, spellings: spellings.clone(), beginning: false }, fields)]
+        .Beginning { start, fields } => out = [Stretch { field: x.0, first: x.1, last: x.1 } for x in r.places(sic.bm25.Part { at: 0, spellings: [start.clone()], beginning: true }, fields)]
+        .Phrase { parts, fields } => {
+            let words: Vec<Vec<(u16, u32)>> = []
+            for part in parts {
+                let some = r.places(part, fields)
+                if some.is_empty() { return [] }
+                words.push(some)
+            }
+            for x in words[0] {
+                let whole = true
+                for i in 1..parts.len() { whole = whole && words[i].any({ y => y.0 == x.0 && y.1 == x.1 + parts[i].at.to_u32() }) }
+                if whole { out.push(Stretch { field: x.0, first: x.1, last: x.1 + parts[parts.len() - 1].at.to_u32() }) }
+            }
+        }
+        .Near { left, right, within, ordered } => {
+            let others = r.stretches(right.view())
+            for a in r.stretches(left.view()) {
+                for b in others {
+                    if a.field != b.field { continue }
+                    let near = a.last < b.first && b.first - a.last - 1 <= within.to_u32() || !ordered && b.last < a.first && a.first - b.last - 1 <= within.to_u32()
+                    let both = Stretch { field: a.field, first: std.num.min(a.first, b.first), last: std.num.max(a.last, b.last) }
+                    if near && !out.contains(both) { out.push(both) }
+                }
+            }
+        }
+        .Any { parts } => { for x in parts { for s in r.stretches(x) { if !out.contains(s) { out.push(s) } } } }
+        .All { .. } | .Not { .. } => {}
+    }
+    out
+}

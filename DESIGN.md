@@ -36,7 +36,8 @@ Each folder is a package of the workspace, and each may use only those above it.
 | `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
 | `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
 | `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
-| [`bm25`](bm25/README.md) | Optional question search over `index` postings. One scorer handles exact words and English word families, with block bounds and live collection statistics. |
+| [`bm25`](bm25/README.md) | Optional question search and Boolean search over `index` postings. One scorer handles exact words and English word families, with block bounds and live collection statistics. |
+| [`boolean`](boolean/README.md) | Boolean searches as people write them for databases of literature: the language, and a plain way to answer them that checks the one in `bm25`. |
 | `packed` | Four interleaved lanes of integers in 128-value blocks, shared by the two index formats. |
 
 `conformance/` holds the comparison with Meilisearch and `bench/` the measurements. They may use other languages; the engine may not.
