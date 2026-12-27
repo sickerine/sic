@@ -58,6 +58,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 | Ranking by meaning, alone or mixed with words | ✅ | ✅ | ✅ |
 | A model for that inside the server | ✅ | ✅ | ✅ ¹ |
 | [Boolean search](boolean/README.md) with brackets, wildcards and distance | ✅ | ❌ | ✅ |
+| Boolean searches as they stand in Ovid, PubMed, Scopus and others | ✅ | ❌ | ❌ |
 | Runs as one program without anything else | ✅ | ✅ | ❌ |
 | Ranking by BM25, for questions | ✅ ² | ❌ | ✅ |
 | Finds other forms of an English word (*study*, *studies*) | ✅ ² | ❌ | ✅ |
@@ -177,6 +178,8 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 *As people type them* isn't the same work: sic wants all words and then drops some from the end, Elasticsearch takes any of them. [bench/elasticsearch.md](bench/elasticsearch.md) has every kind of search, the settings and where the answers differ.
 
 ### Boolean search, 10 million papers
+
+sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Science, EBSCO, the Cochrane Library or the ACM Digital Library. Of 1,208 that reviews published it reads 1,052, and [90 of 100 looked at](boolean/README.md#searches-from-other-databases) were read as they were meant.
 
 <!-- boolean -->
 | sic answers a typical search | files in memory | nothing in memory | 16 at once |
