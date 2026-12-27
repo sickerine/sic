@@ -91,7 +91,7 @@ priv fn Maker.new(name: str, config: std.json.Value, kept: std.json.Value, befor
 }
 
 priv fn prompt_of(config: std.json.Value) -> sic.embedders.Prompt fails { sic.vector.Error } {
-    sic.embedders.Prompt.parse(text_of(config, "documentTemplate") ?? default_template(), number_of(config, "documentTemplateMaxBytes") ?? 400)?
+    sic.embedders.Prompt.parse(text_of(config, "documentTemplate") ?? default_template())?
 }
 
 /// The names of an index's fragments. The place of a name is the slot of its vectors.
@@ -412,7 +412,8 @@ priv fn Maker.updated(m: Maker, f: Filler, id: str, old: str, new: str, settings
 
 priv fn whole_of(json: str) -> std.json.Value { std.json.decode<std.json.Value>(json) ?? std.json.Value.Null }
 
-fn is_searchable(names: [str], field: str) -> bool {
+/// Whether searches look into a field, by the names of the searchable ones.
+pub fn is_searchable(names: [str], field: str) -> bool {
     for n in names { if n == "*" || sic.index.matches_field(field, n) { return true } }
     false
 }
@@ -420,7 +421,7 @@ fn is_searchable(names: [str], field: str) -> bool {
 /// The fragments that can be made of a document, each with its slot.
 priv fn Maker.fragments_in(m: Maker, config: std.json.Value, names: [str], root: std.json.Value) -> Vec<(u64, std.json.Value)> fails { sic.index.Error } {
     let out: Vec<(u64, std.json.Value)> = []
-    let found = sic.embedders.render_fragments(config, object_of([("doc", root.clone())]), false) catch { x => fail as_index_error(x) }
+    let found = sic.embedders.render_fragments(config, object_of([("doc", sic.embedders.visible(root))]), false) catch { x => fail as_index_error(x) }
     for i in 0..names.len() { for x in found { if names[i] == x.name { out.push((i, x.input.clone())) } } }
     out
 }
@@ -522,11 +523,59 @@ priv fn similar(names: Map<str, u64>, wanted: str) -> Vec<(str, u64)> {
     out
 }
 
+/// The embedders of an index, and whether they have fragments.
+fn embedders_of(s: sic.index.Settings) -> Vec<(str, bool)> {
+    [(m.0.clone(), fragments_of(m.1).len() > 0) for m in members(std.json.decode<std.json.Value>(s.embedders) ?? object_of([]))]
+}
+
+/// A document of an index as others can read it: of its vectors only what may come with documents.
+fn portable(json: str, embedders: [(str, bool)]) -> str {
+    if embedders.is_empty() { return json.clone() }
+    let doc = std.json.Doc.parse(json) ?? return json.clone()
+    let all: Option<std.json.DocNode> = doc.root().get("_vectors")
+    let parts: Vec<str> = []
+    let had: Vec<str> = match all { .Some(x) => keys_of(x), .None => [] }
+    for name in had {
+        if embedders.any({ e => e.0 == name }) { continue }
+        let .Some(x) = all else { continue }
+        if x.get(name) is .Some(v) { parts.push("${std.json.encode(name)}:${std.text.from_utf8_lossy(v.raw_bytes())}") }
+    }
+    for (name, fragments) in embedders {
+        let v = Vectors { regenerate: false }
+        if all is .Some(x) { if x.get(name) is .Some(node) { v = Vectors.read(node, 0) } }
+        // Meilisearch takes vectors that come with documents as those of no fragment, and would make all of them again.
+        parts.push("${std.json.encode(name)}:{\"embeddings\":[${std.text.join(v.rows, ",")}],\"regenerate\":${v.regenerate && !fragments}}")
+    }
+    let out: str = "{"
+    let root = doc.root()
+    let cursor = root.fields()
+    while cursor.next(root) is .Some(field) {
+        let key: str = std.text.from_utf8_lossy(field.key())
+        if key != "_vectors" { out.push("${std.json.encode(key)}:${std.text.from_utf8_lossy(field.value.raw_bytes())},") }
+    }
+    out.push("\"_vectors\":{${std.text.join(parts, ",")}}}")
+    out
+}
+
+/// A document without the vectors that belong to embedders.
+fn without_vectors(doc: std.json.Value, embedders: [(str, bool)]) -> std.json.Value {
+    let .Some(all) = value_of(doc, "_vectors") else { return doc.clone() }
+    let kept: Vec<(str, std.json.Value)> = members(all)
+    kept.retain { m => !embedders.any({ e => e.0 == m.0 }) }
+    if kept.len() > 0 { return with_member(doc, "_vectors", object_of(move kept)) }
+    let rest: Vec<(str, std.json.Value)> = members(doc)
+    rest.retain { m => m.0 != "_vectors" }
+    object_of(move rest)
+}
+
 /// How many vectors the documents of an index have, and how many documents have any.
 fn count_vectors(s: sic.index.Snapshot) -> (u64, u64) {
     let embedders: std.json.Value = std.json.decode<std.json.Value>(s.settings().embedders) ?? object_of([])
     let (vectors, documents): (u64, u64) = (0, 0)
-    for (name, _) in move members(embedders) {
+    let all_of_them: Vec<(str, std.json.Value)> = members(embedders)
+    // A document counts once, whichever embedders it has vectors of.
+    let seen: Vec<u64> = if all_of_them.len() > 0 { Vec.filled<u64>(s.windows() * 1024, 0) } else { [] }
+    for (name, _) in move all_of_them {
         for i in 0..s.segments() {
             let segment = s.segment(i)
             let .Some(bytes) = segment.attachment(name) else { continue }
@@ -535,18 +584,17 @@ fn count_vectors(s: sic.index.Snapshot) -> (u64, u64) {
             // These have exactly one vector for each document.
             if sic.vector.clustered(bytes) {
                 vectors += all.len()
-                documents += all.len()
+                for doc in all { documents += mark(mut seen, doc) }
                 continue
             }
             let part = sic.vector.Part.open(bytes) ?? continue
-            let (row, last): (u64, Option<u32>) = (0, .None)
+            let row: u64 = 0
             for doc in all {
                 while row < part.len() && part.entry(row).doc < doc { row += 1 }
                 while row < part.len() && part.entry(row).doc == doc {
                     if part.row_matches(row, .Any, false) {
                         vectors += 1
-                        if last != .Some(doc) { documents += 1 }
-                        last = .Some(doc)
+                        documents += mark(mut seen, doc)
                     }
                     row += 1
                 }
@@ -554,4 +602,12 @@ fn count_vectors(s: sic.index.Snapshot) -> (u64, u64) {
         }
     }
     (vectors, documents)
+}
+
+/// Notes a document and tells whether it's new, as a number.
+priv fn mark(mut seen: Vec<u64>, doc: u32) -> u64 {
+    let (at, bit): (u64, u64) = (doc.to_u64() / 64, 1u64 << (doc % 64))
+    let new: bool = seen[at] & bit == 0
+    seen[at] = seen[at] | bit
+    if new { 1 } else { 0 }
 }

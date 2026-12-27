@@ -1,0 +1,125 @@
+namespace sic.server
+
+// Answers without an end: whoever asks for the stream of tasks or batches is sent each that changes.
+// One thread writes to all of them, so a client that listens for days keeps no other waiting. A client
+// that reads too slowly isn't sent more until it has caught up, and then gets how things are by now.
+
+/// A connection that's told what changes.
+pub struct Follower {
+    socket: i32 = -1
+    batches: bool
+    query: sic.tasks.Query
+    access: sic.tasks.Access
+    /// Up to which change it has been told, as `Engine.changes` counts them.
+    at: u64
+    /// Whether the client is too old for pieces, so that the bytes are sent as they are.
+    plain: bool
+    out: std.bytes.Bytes
+    /// Whether the last batches it was sent included one that's still being processed.
+    busy: bool = true
+}
+
+/// How often batches are sent again to tell how far they are, and clients that left are noticed.
+priv const BEAT: u64 = 1000
+/// How long to wait for a client that has more to read.
+priv const RETRY: u64 = 10
+
+fn Call.follow(c: Call, e: sic.tasks.Engine, mut a: Answer) fails { sic.tasks.Error } {
+    let p = params_like(c.r, task_params(true))?
+    let path = if c.page == .TasksStream { "tasks" } else { "batches" }
+    need_feature(e.features().streaming, "tasks_streaming_route", "calling the /$path/stream route", "orgs/meilisearch/discussions/889")?
+    let q = query_of(p)
+    q.limit = .Some(std.u32.MAX)
+    a.kind = "text/event-stream"
+    a.lines = "cache-control: no-cache\r\nx-accel-buffering: no\r\n"
+    a.say("retry: 10000\n\n")
+    a.follower = .Some(Follower {
+        batches: c.page == .BatchesStream, query: q, access: c.access.clone(), at: e.changes(std.u64.MAX, 0).at, plain: c.r.head.http10, out: std.bytes.Bytes.new()
+    })
+}
+
+/// Adds a piece of an answer whose length isn't known beforehand.
+fn push_piece(mut out: std.bytes.Bytes, piece: [u8], plain: bool) {
+    if plain { return out.push_bytes(piece) }
+    out.push_hex(piece.len(), 1, .Lower)
+    out.push_str("\r\n")
+    out.push_bytes(piece)
+    out.push_str("\r\n")
+}
+
+/// Hands a connection over with what's still to be sent.
+fn App.follow(app: App, move f: Follower, socket: i32, mut out: std.bytes.Bytes) {
+    f.socket = socket
+    f.out = std.mem.replace(mut out, move std.bytes.Bytes.new())
+    let _ = app.followers.send(move f)
+}
+
+/// A thread's work: tells the followers. It doesn't return.
+pub fn App.tell(app: App, e: sic.tasks.Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let all: Vec<Follower> = []
+    let at: u64 = 0
+    while true {
+        if all.len() == 0 {
+            all.push(app.followers.recv() ?? return)
+            at = e.changes(std.u64.MAX, 0).at
+        }
+        while app.followers.try_recv() is .Ok(f) { all.push(move f) }
+        let slow = false
+        for f in all { if f.out.len() > 0 { slow = true } }
+        let news = e.changes(at, if slow { RETRY } else { BEAT })
+        let left: Vec<Follower> = []
+        while true {
+            let f = all.pop() ?? break
+            if f.goes_on(e, news.at == at && !slow) { left.push(move f) }
+        }
+        at = news.at
+        all = move left
+    }
+}
+
+/// Tells one follower what's new. False if it's gone.
+priv fn Follower.goes_on(mut f: Follower, e: sic.tasks.Engine, beat: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let fd = std.os.from_raw(f.socket)
+    let alive = !has_left(fd) && send(fd, mut f.out)
+    if alive && f.out.len() == 0 {
+        let news = e.changes(f.at, 0)
+        f.at = news.at
+        let q = f.query.clone()
+        if news.uids.len() > 0 {
+            q.uids = .Some(news.uids)
+            f.add(e, q)
+        } else if beat && f.batches && f.busy {
+            q.statuses = .Some([.Processing])
+            f.add(e, q)
+        }
+        alive = send(fd, mut f.out)
+    }
+    if alive { let _ = std.os.into_raw(move fd) } else { std.sys.Net.close_quiet(move fd) }
+    alive
+}
+
+/// Adds the tasks or batches that a query finds, an event for each.
+priv fn Follower.add(mut f: Follower, e: sic.tasks.Engine, q: sic.tasks.Query) needs { std.sys.Fs, std.sys.Clock } {
+    let page = try { if f.batches { e.batches(q, f.access)? } else { e.tasks(q, f.access)? } } catch { _ => return }
+    f.busy = false
+    let events = std.bytes.Bytes.new()
+    try {
+        let each = std.json.Cursor.new(std.bytes.of_str(page)).field("results")?
+        while each.next_elem()? is .Some(x) {
+            events.push_str("data: ")
+            events.push_bytes(x.raw()?)
+            events.push_str("\n\n")
+            if f.batches && x.field("finishedAt")?.kind()? == .Null { f.busy = true }
+        }
+    } catch { _ => return }
+    if events.len() > 0 { push_piece(mut f.out, events.view_of(), f.plain) }
+}
+
+/// Whether a client has closed its side. What it sends instead isn't for us.
+priv fn has_left(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let some = std.bytes.Bytes.new()
+    try { std.sys.Net.recv_upto(fd, mut some, 4096)? == 0 } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        std.sys.IoError { .. } => true
+    }
+}
