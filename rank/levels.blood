@@ -74,7 +74,11 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
     let page = Page.new(s, q, settings.maximum)
     page.start = job.start
     let k = page.offset + page.limit
-    let .Some((levels, total)) = job.levels(s, disk, settings, q, k) else { return .None }
+    // Of documents with the same distinct value only one gets on the page, and with a threshold all pages count.
+    let quick: Option<(Vec<Level>, u64)> = .None
+    if !page.whole && q.distinct.is_none() { quick = job.clean(s, disk, settings, q, k) }
+    if quick.is_none() { quick = job.levels(s, disk, settings, q, k) }
+    let .Some((levels, total)) = quick else { return .None }
     page.answer.total = std.num.min(total, settings.maximum)
     for level in levels {
         if page.full(q) { break }
@@ -193,26 +197,59 @@ fn Search.fewest(job: Search) -> u64 {
     count
 }
 
-// The way with all words and none joined, if it's the only one with all words and typos or cut words make it longer to look up.
-fn Search.clean(job: Search) -> Option<u64> {
-    let way: Option<u64> = .None
-    for i in 0..job.initial.paths.len() {
-        if job.initial.paths[i].dropped != 0 { continue }
-        if way.is_some() { return .None }
-        way = .Some(i)
-    }
-    let .Some(i) = way else { return .None }
-    let terms: Vec<u64> = [t.to_u64() - 1 for t in job.initial.paths[i].terms if t != 0]
-    if terms.any({ t => job.plan.terms[t].size > 1 }) || !terms.any({ t => job.plan.terms[t].forms.any({ f => f.edits != 0 }) }) { return .None }
-    way
+// The way with all words and none joined, if something has typos or is cut in two there. A joined word costs a typo, so nothing
+// else leads to documents without any. The others with all words can't have more typos, or their scores would be up to them.
+fn Search.plainest(job: Search, settings: Settings) -> Option<u64> {
+    let paths: Vec<Path> = [path for path in job.initial.paths if path.dropped == 0]
+    let some = [i for i in 0..job.initial.paths.len() if job.initial.paths[i].dropped == 0 && !job.plan.joined(job.initial.paths[i])]
+    if some.is_empty() { return .None }
+    let i = some[0]
+    let path = job.initial.paths[i]
+    if !path.list().any({ t => job.plan.terms[t].forms.any({ f => f.edits != 0 }) }) { return .None }
+    let alone = Graph { paths: [path] }
+    let most = alone.maximum(job.plan, settings, "typo")
+    let all = Graph { paths }
+    let highest = all.maximum(job.plan, settings, "typo")
+    if highest == most { .Some(i) } else { .None }
 }
 
-// Each document takes the first path of those that drop the fewest words. Levels that can't get on the page aren't kept. If enough
-// documents for the page and the most that are counted have all words without a typo, these are all there is.
-fn Search.levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, k: u64, whole: bool = false) -> Option<(Vec<Level>, u64)> {
+// The same as `levels` if enough documents for the page have all words without a typo. The others only count, as far as the
+// total needs them.
+fn Search.clean<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, k: u64) -> Option<(Vec<Level>, u64)> {
+    let .Some(i) = job.plainest(settings) else { return .None }
+    let path = job.initial.paths[i]
+    let shortest = job.shortest()
+    let (best, counted) = (Group.new(0, 0, disk), Group.new(0, 0, disk))
+    for clean in [true, false] {
+        for n in 0..disk.windows() {
+            if !clean && counted.count >= settings.maximum { break }
+            if settings.over(job.start) { return .None }
+            let w = sic.index.Window.new(n)
+            let left: Vec<u64> = []
+            if !Source.allows(s, w, mut left) { continue }
+            if left.is_empty() { left = Vec.filled<u64>(1024, std.u64.MAX) }
+            for j in 0..counted.windows[n].len() { left[j] &= ~counted.windows[n][j] }
+            let x = Slots.new(job.plan, w)
+            let members: Vec<Membership> = [Membership { any: [] } for t in job.plan.terms]
+            if clean {
+                let mask = x.takes(job.plan, disk, settings, q, path.list(), left, left, mut members, true)
+                for j in 0..mask.len() { if mask[j] != 0 { best.take(n, j, mask[j], 0, path, members) } }
+            }
+            if counted.count >= settings.maximum { continue }
+            for terms in shortest {
+                let mask = x.takes(job.plan, disk, settings, q, terms, left, left, mut members, clean)
+                for j in 0..mask.len() { if mask[j] != 0 { counted.add(n, j, mask[j]); left[j] &= ~mask[j] } }
+            }
+        }
+        if best.count < k { return .None }
+    }
+    let first = Level { dropped: 0, paths: [i], whole: best.clone(), groups: [move best] }
+    .Some(([move first, Level { dropped: 1, whole: Group.new(1, 0, disk), left_out: true }], counted.count))
+}
+
+// Each document takes the first path of those that drop the fewest words. Levels that can't get on the page aren't kept.
+fn Search.levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, k: u64) -> Option<(Vec<Level>, u64)> {
     let paths = job.initial.paths.view_of()
-    let clean: Option<u64> = if whole || k == std.u64.MAX { .None } else { job.clean() }
-    let want = std.num.max(k, settings.maximum)
     let order: Vec<u64> = [i for i in 0..paths.len]
     order.sort_by { a, b => paths[a].dropped.cmp(paths[b].dropped) }
     let out: Vec<Level> = []
@@ -226,24 +263,11 @@ fn Search.levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
         if left.is_empty() { left = Vec.filled<u64>(1024, std.u64.MAX) }
         let x = Slots.new(job.plan, w)
         let members: Vec<Membership> = [Membership { any: [] } for t in job.plan.terms]
-        if clean is .Some(i) {
-            let mask = x.takes(job.plan, disk, settings, q, paths[i], left, left, mut members, true)
-            if out[0].groups.is_empty() { out[0].paths = [i]; out[0].groups = [Group.new(0, 0, disk)]; out[1].left_out = true }
-            for j in 0..mask.len() {
-                if mask[j] == 0 { continue }
-                out[0].whole.add(n, j, mask[j])
-                out[0].groups[0].take(n, j, mask[j], 0, paths[i], members)
-            }
-            total = out[0].whole.count
-            // The first windows tell whether there will be enough.
-            if total >= want || total * disk.windows() >= want * 2 * (n + 1) { continue }
-            return job.levels(s, disk, settings, q, k, true)
-        }
         let (better, passed) = (0u64, 0u64)
         for i in order {
             let path = paths[i]
             while passed < path.dropped { better += out[passed].whole.count; passed += 1 }
-            let mask = x.takes(job.plan, disk, settings, q, path, left, left, mut members)
+            let mask = x.takes(job.plan, disk, settings, q, path.list(), left, left, mut members)
             if mask.is_empty() { continue }
             for j in 0..1024 { left[j] &= ~mask[j]; total += mask[j].popcount() }
             let d = path.dropped
@@ -255,7 +279,6 @@ fn Search.levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
             path.each_cost(job.plan, members, mask) { cost, j, bits => out[d].groups[cost].take(n, j, bits, 0, path, members) }
         }
     }
-    if clean.is_some() && total < want { return job.levels(s, disk, settings, q, k, true) }
     .Some((out, total))
 }
 
@@ -270,7 +293,7 @@ fn Search.typos(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Qu
         let costs: Vec<Vec<Vec<u64>>> = []
         for path in graph.paths {
             let some: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(COSTS, [])
-            let mask = x.takes(job.plan, disk, settings, q, path, left, left, mut members)
+            let mask = x.takes(job.plan, disk, settings, q, path.list(), left, left, mut members)
             if !mask.is_empty() {
                 path.each_cost(job.plan, members, mask) { cost, j, bits =>
                     if some[cost].is_empty() { some[cost] = Vec.filled<u64>(1024, 0) }
@@ -294,12 +317,10 @@ fn Search.typos(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Qu
     out
 }
 
-// Those of some documents that have every term of a path, or nothing at all. Terms are looked up as they're needed, for all `within`.
-fn Slots.takes(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, path: Path, some: [u64], within: [u64], mut members: Vec<Membership>, clean: bool = false) -> Vec<u64> {
+// Those of some documents that have all of some terms, or nothing at all. Terms are looked up as they're needed, for all `within`.
+fn Slots.takes(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, terms: [u64], some: [u64], within: [u64], mut members: Vec<Membership>, clean: bool = false) -> Vec<u64> {
     let mask = some.to_vec()
-    for t in path.terms {
-        if t == 0 { continue }
-        let i = t.to_u64() - 1
+    for i in terms {
         if members[i].any.is_empty() { members[i] = x.costs(p, disk, settings, q, p.terms[i], within, clean) }
         let any = 0u64
         for j in 0..1024 { mask[j] &= members[i].any[j]; any |= mask[j] }
@@ -310,7 +331,7 @@ fn Slots.takes(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settin
 
 // Visits documents on a path by their typos. A joined word costs one for each it takes in.
 fn Path.each_cost(path: Path, p: Plan, members: [Membership], mask: [u64], emit: (u64, u64, u64) -> ()) {
-    let terms: Vec<u64> = [t.to_u64() - 1 for t in path.terms if t != 0]
+    let terms = path.list()
     let joins = 0u64
     for t in terms { joins += p.terms[t].size - 1 }
     for j in 0..mask.len { if mask[j] != 0 { distribute(members, terms, mask[j], j) { cost, bits => emit(joins + cost, j, bits) } } }
