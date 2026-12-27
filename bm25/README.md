@@ -34,6 +34,19 @@ The worker prepares an optional `.seg.ask` file for each new or merged segment w
 
 Concurrent questions borrow separate read-only mappings to the same files. The operating system shares their pages. A question holds a lock only while looking up or updating cached entries. Dictionary scans, opening files and scoring run outside the lock. When an upload retires a segment, its outstanding readers can finish on their own snapshot.
 
+## Memory and the first question
+
+The storage benchmark alternated building the lengths and bounds in memory with mapping and verifying a prepared file. Each time it opened fresh statistics and ranked the same ten hits on an existing OpenAlex index. These are medians of six release runs per method, before concurrent scoring was added. They include ranking and exclude HTTP, indexing and the cost of writing the prepared file. The operating system could keep pages between runs.
+
+| Records | Statistics | Bytes per record | Build and rank | Map and rank |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,031,095 | 2,174,067 bytes | 2.109 | 194.3 ms | 0.77 ms |
+| 10,300,310 | 21,015,884 bytes | 2.040 | 1,860.4 ms | 6.46 ms |
+
+At **465 million records**, length codes alone take **465 MB**. At the larger sample's density, the directory, bounds and file headers would add about **484 MB**, for **949 MB** in total (905 MiB). This is a projection. Vocabulary, document lengths and the number of segments affect the size.
+
+The prepared files take that space on disk. If all pages are resident, readers share about 949 MB of file data that the OS can reclaim. Building the same tables in memory would keep about 949 MB of private data per complete set, or about 15.2 GB for 16 separate sets. These figures exclude the main index, mapping metadata, allocator overhead, the family cache and temporary scoring buffers. With the option off there are no question statistics to build or load.
+
 ## Checks
 
 Run `blood test --release -k question` for the independent scan over changing collections. Use `python3 conformance/ask.py /path/to/sic` for HTTP, tenant filtering and recovery checks.

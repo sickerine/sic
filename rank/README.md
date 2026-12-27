@@ -117,7 +117,7 @@ page was full before the search got to it, or if no document was left there that
 yet. `terms` finds out which documents these are, so its source needs the filter of the search;
 only the few joins that have typos cost these searches. With a sort before words Meilisearch
 starts over for each group of documents that sort the same, while `terms` takes all as one group,
-so there a join's typo is sometimes still marked differently. Without such a sort it was in 2 of 24,000
+so there a join's typo is sometimes still marked differently. Without such a sort it was in 4 of 40,000
 made-up searches that repeat words.
 Which of a term's words a beginning belongs to, and so how much of it is marked, depends on the
 order in which Meilisearch came across them. The words with a beginning that 100 words share
@@ -215,6 +215,11 @@ higher than the initial allowance, repeat with the larger bound. Without
 that proof, consider every remaining match. If position is also perfect
 and only exactness remains, a later document needs the last word literally
 to win. It may still need an extension for proximity in another field.
+
+For two words with a sort right after field rank, first read only the
+documents with both words in the best field. A full page of neighbours
+among them can't be beaten by the others. An eighth of the first 65,536
+rows shows whether it's likely to fill; if not, read all matches as usual.
 
 When only a whole field can improve the last hit, check the field
 lengths of the rarest literal. Every literal must occur in that field.
