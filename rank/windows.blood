@@ -151,14 +151,21 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
     let seen = Probes.new(graph.paths.len())
     let prior: u64 = GAP
     let previous: u32 = 0
+    // Only the pairs of one bucket at a time may be compared where a pair counts for others too.
+    let together = rule != "proximity" || (!settings.by_attribute && q.fields.is_none())
     while !page.full(q) {
-        let pool = Pool {}
+        // The best rows after the previous ones, with their costs.
+        let rows: Vec<(u32, u64)> = []
+        let count: u64 = 0
         let best = GAP
         let first: u32 = 0
+        let size: u64 = 0
         let winners: Vec<Winner> = []
+        let worst: Option<(u32, u64)> = .None
         for w in 0..Source.windows(s) {
             let block = search.block(s, w)
             for id in block.ids {
+                if together && page.duplicate(s, q, id) { continue }
                 let d = block.read(s, search.plan, settings, q, id)
                 if !search.inside(s, settings, q, d, cuts) { continue }
                 if geo && Source.distance(s, rule, id).is_some() { continue }
@@ -167,23 +174,46 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
                 if prior == GAP && rule == "proximity" && settings.by_attribute { seen.add(win, d) }
                 if prior != GAP && compare(s, rule, previous, prior, id, win.cost) != .Less { continue }
                 let cmp = if best == GAP { Ordering.Less } else { compare(s, rule, id, win.cost, first, best) }
-                if cmp == .Greater { continue }
                 if cmp == .Less {
-                    pool = Pool {}
                     winners.clear()
+                    size = 0
                     first = id
                     best = win.cost
                 }
-                if page.duplicate(s, q, id) { continue }
-                collect(mut winners, win)
-                pool.add(move d, search.capacity)
+                if !together && page.duplicate(s, q, id) { continue }
+                if cmp != .Greater {
+                    collect(mut winners, win)
+                    size += 1
+                }
+                count += 1
+                if worst is .Some((other, cost)) && compare(s, rule, id, win.cost, other, cost) != .Less { continue }
+                rows.push((id, win.cost))
+                if rows.len() == 2 * search.capacity {
+                    keep_best(s, rule, mut rows, search.capacity)
+                    worst = .Some(rows[rows.len() - 1])
+                }
             }
         }
         if prior == GAP && rule == "proximity" && settings.by_attribute { page.pairs.remember(search.plan, graph, seen) }
         if best == GAP { break }
+        keep_best(s, rule, mut rows, search.capacity)
+        // Several buckets at once, all but the last one if that may go on.
+        if together && size <= search.capacity && !rows.is_empty() {
+            if count > rows.len() {
+                let (id, cost) = rows[rows.len() - 1]
+                while rows.len() > size && compare(s, rule, rows[rows.len() - 1].0, rows[rows.len() - 1].1, id, cost) == .Equal { let _ = try rows.pop() }
+            }
+            let end = rows[rows.len() - 1]
+            previous = end.0
+            prior = end.1
+            let pool = search.read(s, settings, q, [r.0 for r in rows])
+            page.refine(s, settings, q, search.plan, search.order, graph, pool.docs, pool.rows, mut details)
+            if count <= search.capacity { break }
+            continue
+        }
         previous = first
         prior = best
-        if pool.count == 0 { continue }
+        if size == 0 { continue }
         let representative: Option<u32> = if geo { .Some(first) } else { .None }
         details.push(Detail { rule: rule.clone(), rank: max - best, maximum: max, representative })
         if score(details) < (q.threshold ?? 0.0) {
@@ -192,10 +222,11 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
                 failed.push(Cut { graph: graph.clone(), rule: rule.clone(), literal: literal.clone(), cost: best, doc: first, pairs: pairs.clone() })
                 page.rejected.push(failed)
             }
-            page.answer.total -= pool.count
+            page.answer.total -= size
         } else {
             let next = if rule.contains(":") || rule == "exactness" { graph.clone() } else { reduce(move winners) }
-            if pool.count <= search.capacity {
+            if size <= search.capacity {
+                let pool = search.read(s, settings, q, [rows[i].0 for i in 0..size])
                 page.refine(s, settings, q, search.plan, search.order, next, pool.docs, pool.rows, mut details)
             } else {
                 cuts.push(Cut { graph: graph.clone(), rule: rule.clone(), literal: literal.clone(), cost: best, doc: first, pairs: pairs.clone() })
@@ -207,40 +238,93 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
     }
 }
 
+// The first ones in order by a rule, and by number where it says nothing.
+fn keep_best<S: ?Discard + Source>(s: S, rule: str, mut rows: Vec<(u32, u64)>, most: u64) {
+    let keys = if rule.contains(":") { let ids: Vec<u32> = [r.0 for r in rows]; Source.ranks(s, rule, ids) } else { [r.1 for r in rows] }
+    let places: Vec<(u64, u32, u64)> = [(keys[i], rows[i].0, rows[i].1) for i in 0..rows.len()]
+    places.sort_unstable()
+    places.truncate(most)
+    rows = [(p.1, p.2) for p in places]
+}
+
+fn Search.read<S: ?Discard + Source>(search: Search, s: S, settings: Settings, q: Query, move some: Vec<u32>) -> Pool {
+    let ids = some
+    ids.sort_unstable()
+    let pool = Pool {}
+    let i: u64 = 0
+    while i < ids.len() {
+        let w = ids[i].to_u64() >> 16
+        let block = search.block(s, w)
+        while i < ids.len() && ids[i].to_u64() >> 16 == w {
+            pool.add(block.read(s, search.plan, settings, q, ids[i]), ids.len())
+            i += 1
+        }
+    }
+    pool
+}
+
 // Geo ties are measured from the first point and stop at a thousand points.
-// Keep just that many nearest documents, then resume after the last consumed
+// Go through the nearest ones, as many ties as fit, then resume after the last
 // (distance, id). Missing points form one ordinary sort bucket afterwards.
 fn Search.points<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, graph: Graph, mut page: Page, cuts: [Cut], mut details: Vec<Detail>, rule: str) {
-    let after: Option<u32> = .None
+    let down = rule.ends_with(":desc")
+    let most = std.num.max(job.capacity, 1000)
+    let last = Far { distance: if down { std.f64.MAX } else { -1.0 }, doc: 0 }
     while !page.full(q) {
-        let closest: Vec<u32> = []
+        let rows: Vec<Far> = []
+        let count: u64 = 0
+        let worst = Far { distance: if down { -1.0 } else { std.f64.MAX }, doc: 0 }
         for w in 0..Source.windows(s) {
             let block = job.block(s, w)
             for id in block.ids {
-                if Source.distance(s, rule, id).is_none() { continue }
-                if after is .Some(last) {
-                    let order = Source.order(s, rule, id, last)
-                    if order == .Less || (order == .Equal && id <= last) { continue }
+                let .Some(distance) = Source.distance(s, rule, id) else { continue }
+                let row = Far { distance, doc: id }
+                if !last.before(row, down) || page.duplicate(s, q, id) { continue }
+                if !job.inside(s, settings, q, block.read(s, job.plan, settings, q, id), cuts) { continue }
+                count += 1
+                if !row.before(worst, down) { continue }
+                rows.push(row)
+                if rows.len() == 2 * most {
+                    keep_first(mut rows, most, down)
+                    worst = rows[most - 1]
                 }
-                let d = block.read(s, job.plan, settings, q, id)
-                if !job.inside(s, settings, q, d, cuts) { continue }
-                closest.insert_top_k(id, 1000) { a, b => Source.order(s, rule, a, b) == .Less }
             }
         }
-        if closest.is_empty() { break }
-        let start: u64 = 0
-        while start < closest.len() && page.duplicate(s, q, closest[start]) { start += 1 }
-        let end = start
-        let pool = Pool {}
-        while end < closest.len() && same_sort(s, rule, closest[start], closest[end], end - start) {
-            let block = job.block(s, closest[end].to_u64() >> 16)
-            pool.add(block.read(s, job.plan, settings, q, closest[end]), 1000)
-            end += 1
+        if rows.is_empty() { break }
+        keep_first(mut rows, most, down)
+        if count > most {
+            // The last tie may go on.
+            let end = most - 1
+            while end > 0 && (rows[end].distance.floor() - rows[end - 1].distance.floor()).abs() <= 2.0 { end -= 1 }
+            if end == 0 {
+                let start: u64 = 0
+                while end < most {
+                    start = end
+                    while end < most && (rows[end].distance - rows[start].distance).abs() <= 1.0 && end - start < 1000 { end += 1 }
+                }
+                end = if start == 0 { most } else { start }
+            }
+            rows.truncate(end)
         }
-        after = .Some(closest[end - 1])
-        pool.docs.sort_by { a, b => a.id.cmp(b.id) }
+        last = rows[rows.len() - 1]
+        let pool = job.read(s, settings, q, [r.doc for r in rows])
         page.refine(s, settings, q, job.plan, job.order, graph, pool.docs, pool.rows, mut details)
+        if count <= most { break }
     }
+}
+
+@derive(Copy)
+struct Far { distance: f64, doc: u32 }
+
+// Whole metres count, and going down the last document is the first of those as far.
+fn Far.before(a: Far, b: Far, down: bool) -> bool {
+    let (x, y) = (a.distance.floor(), b.distance.floor())
+    if down { x > y || (x == y && a.doc > b.doc) } else { x < y || (x == y && a.doc < b.doc) }
+}
+
+fn keep_first(mut rows: Vec<Far>, most: u64, down: bool) {
+    rows.sort_unstable_by { a, b => if a.before(b, down) { .Less } else if b.before(a, down) { .Greater } else { .Equal } }
+    rows.truncate(most)
 }
 
 fn permitted(bits: [u64], offset: u32) -> bool {
