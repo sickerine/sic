@@ -52,6 +52,13 @@ Each failure is made as small as possible and written to a file, which `--replay
 
 [known.txt](known.txt) describes the differences that are known, most of them Meilisearch's own, by what the request, the ones before it and the differing places look like. `compare.py` makes such a case small too, and if what's left fits an entry it only counts it: `19  known: maps, Meilisearch's`. The rest is new, and only that makes it end with 1. An entry can hide a new fault that looks the same, so keep its lines narrow and take it out when its cause is gone; [filter/shapes.py](filter/shapes.py) checks the maps against the true answer.
 
+## Whole lives
+
+    ./lives.py MEILISEARCH BINARY --seconds 600
+    ./lives.py MEILISEARCH BINARY --replay FAILURE.json
+
+`compare.py` tries every kind of search on one or two indexes. `lives.py` tries what happens to a server over time: both start empty and get the same long list of requests, with up to four indexes that are swapped, renamed and deleted, documents as JSON, lines and CSV, edits by function, settings before, between and after them, keys and tenant tokens, tasks that wait and are done together, restarts, `kill -9` while sic works, and starts from dumps and snapshots, also from each other's dumps. After each write it compares everything there is, with the numbers of tasks and batches, and in between whole answers. What it leaves out is listed at its top. It makes failures small as `compare.py` does, and says whether one of the two answers otherwise after a start from its own dump, which tells a fault of sic from a Meilisearch that contradicts itself.
+
 ## Many clients at once
 
     server/held.py BINARY --held 200
