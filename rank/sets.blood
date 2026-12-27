@@ -58,10 +58,12 @@ fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
         let p = skeleton(parsed, true)
         let counts = Counts {}
         let seen = Intersections {}
-        if settings.over(start) || q.fields.is_some() || q.strategy != "last" || !p.settled(s, disk, settings, k, start, mut counts, mut seen, capacity) {
+        let all = q.strategy == "all"
+        if settings.over(start) || q.fields.is_some() || (!all && q.strategy != "last") ||
+            !p.settled(s, disk, settings, k, start, mut counts, mut seen, capacity, all) {
             seen = Intersections {}
             p.derive(s, settings, Plan {}, mut counts, if q.strategy == "last" { .Some(start) } else { .None })
-        }
+        } else if k == 0 { return .Some(Answer { total: settings.maximum, degraded: settings.over(start) }) }
         if p.loose(settings) { return .None }
         return bucket_plan(s, disk, settings, q, move p, order, capacity, start).buckets(s, disk, settings, q, false, { w, ids => () }, apart, false, move seen)
     }
@@ -159,9 +161,8 @@ fn Plan.loose(p: Plan, settings: Settings) -> bool {
     settings.by_attribute && p.terms.any({ t => t.forms.any({ f => f.phrase }) })
 }
 
-// The proof for trailing drops has already counted the first word
-// and intersected the cheapest spellings. Keep the page and resume
-// the walk in the next window. A large tie uses bounded selection.
+// The cheapest spellings already reached the capped total. Keep
+// the page and resume the walk in the next window.
 struct Intersections {
     windows: u64 = 0
     full: Bucket = Bucket {}
@@ -204,13 +205,15 @@ priv fn Suffix.read(mut x: Suffix, p: Plan, slot: u64, disk: sic.index.Snapshot,
 // When full-length, zero-edit hits fill the page, no join or split can
 // win. The unjoined path also sets the largest possible typo maximum:
 // each joined term allows at most one edit in addition to its join cost.
-// The first word alone must already fill the capped total after filtering.
-fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut counts: Counts, mut seen: Intersections, capacity: u64) -> bool {
-    if k == 0 { return false }
+// With trailing drops, the first word can fill the capped total on
+// its own. With every word required, only the intersection counts.
+fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut counts: Counts, mut seen: Intersections, capacity: u64, all: bool) -> bool {
+    let required = if all { settings.maximum } else { k }
     let words: Vec<u64> = []
     for i in 0..p.terms.len() {
         if p.terms[i].size != 1 { continue }
-        let minimum = if i == 0 { settings.maximum } else { k }
+        if required == 0 && i != 0 { break }
+        let minimum = if i == 0 { settings.maximum } else { required }
         if counts.df(s, p.terms[i].parts[0]) < minimum { return false }
         words.push(i)
     }
@@ -234,15 +237,9 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         for j in 0..1024 {
             if !allow.is_empty() { bits[j] &= allow[j] }
             total += bits[j].popcount()
-            if settings.cutoff_ms.is_some() && seen.unranked.len() < k {
-                let mask = bits[j]
-                while mask != 0 && seen.unranked.len() < k {
-                    seen.unranked.push(w.start + (64 * j + mask.trailing_zeros()).to_u32())
-                    mask &= mask - 1
-                }
-            }
+            if !all && settings.cutoff_ms.is_some() { seen.remember(bits[j], w, j, k) }
         }
-        if seen.full.count < k || seen.full.count <= capacity {
+        if required != 0 && (seen.full.count < required || seen.full.count <= capacity) {
             for i in 1..words.len() {
                 if !bits.any({ x => x != 0 }) { break }
                 let t = p.terms[words[i]].forms.view_of()
@@ -254,10 +251,13 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
                 for j in 0..1024 { bits[j] &= hits[j] }
             }
             for j in 0..1024 {
-                if bits[j] != 0 { seen.full.add(bits[j], w.start + (j * 64).to_u32(), capacity) }
+                if bits[j] != 0 {
+                    seen.full.add(bits[j], w.start + (j * 64).to_u32(), capacity)
+                    if all && settings.cutoff_ms.is_some() { seen.remember(bits[j], w, j, k) }
+                }
             }
         }
-        if total >= settings.maximum && seen.full.count >= k {
+        if total >= settings.maximum && seen.full.count >= required {
             seen.windows = n + 1
             return true
         }
@@ -265,6 +265,14 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         if n >= 3 && total * disk.windows() / (n + 1) < settings.maximum / 4 { return false }
     }
     false
+}
+
+priv fn Intersections.remember(mut seen: Intersections, bits: u64, w: sic.index.Window, j: u64, k: u64) {
+    let mask = bits
+    while mask != 0 && seen.unranked.len() < k {
+        seen.unranked.push(w.start + (64 * j + mask.trailing_zeros()).to_u32())
+        mask &= mask - 1
+    }
 }
 
 priv fn needs_more(bits: [u64], hits: [u64]) -> bool {
@@ -279,7 +287,7 @@ struct Membership {
 }
 
 // One membership set per term. A split's two halves must also be adjacent.
-fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, slots: [Vec<u64>]) -> Membership {
+fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, slots: [Vec<u64>], earlier: [Membership]) -> Membership {
     let result = Membership {}
     for f in t.forms {
         let i = f.words[0]
@@ -301,6 +309,7 @@ fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window,
         let scratch: Vec<u32> = []
         for j in 0..1024 {
             let bits = (slots[i][j] & slots[other][j]) & ~result.any[j]
+            if bits != 0 && t.first != 0 && !earlier.is_empty() { bits &= p.reachable_rows(t.first, earlier, j) }
             while bits != 0 {
                 let bit = bits.trailing_zeros()
                 let id = w.start + (64 * j + bit).to_u32()
@@ -321,27 +330,36 @@ fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window,
 // preceding words, allowing joins, and only outside the literal.
 priv fn Plan.needs_prefix(p: Plan, before: u64, terms: [Membership], literal: [u64]) -> bool {
     for j in 0..1024 {
-        let reach: [u64; 10] = [0; 10]
-        reach[0] = if literal.len == 0 { std.u64.MAX } else { ~literal[j] }
-        for i in 0..terms.len {
-            let start = p.terms[i].first
-            let end = start + p.terms[i].size
-            if end <= before { reach[end] |= reach[start] & terms[i].any[j] }
-        }
-        if reach[before] != 0 { return true }
+        let possible = if literal.len == 0 { std.u64.MAX } else { ~literal[j] }
+        if (possible & p.reachable_rows(before, terms, j)) != 0 { return true }
     }
     false
 }
 
+// Before spending a seek on a split or an entire list on a prefix,
+// keep only rows with a path to this word, including every possible join.
+priv fn Plan.reachable_rows(p: Plan, before: u64, terms: [Membership], j: u64) -> u64 {
+    let reach: [u64; 10] = [0; 10]
+    reach[0] = std.u64.MAX
+    for i in 0..terms.len {
+        let start = p.terms[i].first
+        let end = start + p.terms[i].size
+        if end <= before { reach[end] |= reach[start] & terms[i].any[j] }
+    }
+    reach[before]
+}
+
 fn Plan.members(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window) -> Vec<Membership> {
     let suffix = Suffix {}
-    p.batch(disk, w, mut suffix, false, false, .None, { => false })
+    p.batch(disk, w, mut suffix, "", false, .None, { => false })
 }
 
 // With trailing words optional, every path starts at word zero. Its
 // first term alone is also a valid path. No suffix can add a document
 // to this union, so check it before looking up the remaining spellings.
-fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix: Suffix, last: bool, expired: bool, fields: Option<Vec<u16>>, stop: () -> bool) -> Vec<Membership> {
+fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix: Suffix, strategy: str, expired: bool, fields: Option<Vec<u16>>, stop: () -> bool) -> Vec<Membership> {
+    let last = strategy == "last"
+    let ordered = last || strategy == "all"
     let slots = Vec.filled<Vec<u64>>(p.cursors.len(), [])
     let terms: Vec<Membership> = []
     let any = false
@@ -368,7 +386,7 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
                            else { p.cursors[i].bitmap(disk, w) }
             }
         }
-        let m = t.members(p, disk, w, slots)
+        let m = t.members(p, disk, w, slots, terms[0..if ordered { terms.len() } else { 0 }])
         if last && !any {
             for bits in m.any { if bits != 0 { any = true; break } }
         }
@@ -534,7 +552,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         if !facets && total >= settings.maximum && count_only { break }
         let w = sic.index.Window.new(n)
         let last = q.strategy == "last"
-        let members = job.plan.batch(disk, w, mut suffix, last, count_only, q.fields) { => settings.over(job.start) }
+        let members = job.plan.batch(disk, w, mut suffix, q.strategy, count_only, q.fields) { => settings.over(job.start) }
         let allowed: Vec<u64> = []
         if members.is_empty() || !Source.allows(s, w, mut allowed) {
             if facets { emit(w, []) }
