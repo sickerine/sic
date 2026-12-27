@@ -124,8 +124,8 @@ with tempfile.TemporaryDirectory(prefix="folders-") as at:
     (bad_log / "log").write_bytes(b"\xff" * 40 + (ours / "log").read_bytes()[40:])
     (old_no_log / "log").unlink()
     (old_no_log / "VERSION").unlink(missing_ok=True)
-    for name, folder, says in [("Meilisearch's data", theirs, "is Meilisearch's"), ("a folder of something else", letters, "isn't sic's"), ("our data without its log", no_log, "missing or damaged"),
-                               ("our data with an empty log", blank_log, "missing or damaged"), ("our data with a damaged log", bad_log, "missing or damaged"), ("our data without its log and VERSION", old_no_log, "isn't sic's")]:
+    for name, folder, says in [("Meilisearch's data", theirs, "is Meilisearch's"), ("a folder of something else", letters, "isn't sic's"), ("our data without its log", no_log, "is missing, but"),
+                               ("our data with an empty log", blank_log, "ends at byte 0, but"), ("our data with a damaged log", bad_log, "is damaged at byte 0"), ("our data without its log and VERSION", old_no_log, "isn't sic's")]:
         for way, args in ways.items():
             untouched(f"{name}, started {way}", folder, says, *args)
 
@@ -160,6 +160,17 @@ with tempfile.TemporaryDirectory(prefix="folders-") as at:
     time.sleep(0.5)
     check("the keeper starts it again after kill -9", third.runs() and third.ask("GET", "/indexes/films/stats")["numberOfDocuments"] == len(DOCUMENTS), third.text()[-300:])
     third.end()
+
+    # An import that's killed can be started again.
+    data = at / "tried"
+    for wait in [0.002, 0.005, 0.01, 0.02, 0.04]:
+        s = Server(SIC, data, f"--import-dump={at}/good.dump")
+        time.sleep(wait)
+        s.end(signal.SIGKILL)
+        s = Server(SIC, data, f"--import-dump={at}/good.dump", "--ignore-dump-if-db-exists")
+        check(f"an import killed after {wait} s is done by the next start", s.runs() and s.ask("GET", "/indexes/films/stats")["numberOfDocuments"] == len(DOCUMENTS), s.text()[-300:])
+        s.end()
+        shutil.rmtree(data)
 
 print(f"{failed} failed" if failed else "all fine")
 sys.exit(failed > 0)
