@@ -123,9 +123,14 @@ For a broad pair, first try documents with both words in the best field
 and the first word near position zero. A full page with perfect proximity
 and field rank gives an upper bound on position cost. If that bound is
 higher than the initial allowance, repeat with the larger bound. Without
-that proof, consider every remaining match. When trailing words can be
-dropped, read the final prefix's extensions only for documents that match
-all the words.
+that proof, consider every remaining match. If position is also perfect
+and only exactness remains, a later document needs the last word literally
+to win. It may still need an extension for proximity in another field.
+
+When trailing words can be dropped, read the final prefix's extensions
+only for documents that match all the words. On a single path, if the
+earlier pairs already exceed the page's proximity cost, the final pair
+cannot improve it.
 
 If a column sorts before word position, restrict the column sort to the
 matching documents. When field rank alone can win before sort, try the
