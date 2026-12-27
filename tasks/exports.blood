@@ -1,0 +1,137 @@
+namespace sic.tasks
+
+// An export sends indexes to another server through its API: first the index with its settings, unless it's
+// there already, then the documents in requests of a limited size.
+
+/// Where an export goes.
+priv struct Target { url: str, key: Option<str> }
+
+/// How long one request may take, in milliseconds, and how long one that fails is tried again, in nanoseconds.
+priv const ONE_TRY: u64 = 60_000
+priv const ALL_TRIES: i64 = 900_000_000_000
+
+/// How many requests with documents are made at once.
+priv const AT_ONCE: u64 = 4
+
+fn Engine.do_export(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let .Do { work } = g.jobs[0] else { return }
+    let .Export { url, key, payload, indexes } = work else { return }
+    let to = Target { url: std.text.strip_suffix(url, "/") ?? url.clone(), key: key.clone() }
+    let patterns: Vec<Exported> = indexes.clone()
+    patterns.sort_by { a, b => a.pattern.cmp(b.pattern) }
+    let done: Vec<(str, std.json.Value)> = []
+    let all: Vec<Entry> = Shared.with_mutex(e.ledger.catalog) { mut c => c.indexes.values() }
+    for x in all {
+        for p in patterns {
+            if !pattern_matches(p.pattern, x.uid) { continue }
+            let n: u64 = e.export_index(to, x, p, payload ?? e.options.export_bytes)?
+            done.push((x.uid.clone(), object_of([("filter", p.filter.clone() ?? std.json.Value.Null), ("overrideSettings", flag(p.settings)), ("matched_documents", number(n))])))
+            break
+        }
+    }
+    done.sort_by { a, b => a.0.cmp(b.0) }
+    r.done(g.uids[0], match g.jobs[0].details() { .Some(d) => .Some(with_member(d, "indexes", object_of(move done))), .None => .None })
+}
+
+/// Sends one index and tells how many documents that were.
+priv fn Engine.export_index(e: Engine, to: Target, x: Entry, how: Exported, limit: u64) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    e.go_on()?
+    let settings: std.json.Value = Shared.with_mutex(e.ledger.catalog) { mut c => c.settings_of(x.uid) }
+    let store = Shared.with_mutex(e.shelf) { mut s => s.take(x.dir)? }
+    defer sic.index.Store.close(move store)
+    let s = store.snapshot() catch { w => fail about(x.uid, w) }
+    defer sic.index.Snapshot.close(move s)
+    let chosen: Option<Vec<u32>> = if how.filter is .Some(f) { e.chosen(s, x.uid, settings, f)? } else { .None }
+    let there: bool = match try e.send(to, .Get, "/indexes/${x.uid}", .Null, []) { .Ok(_) => true, .Err(w) => if w.code == "index_not_found" { false } else { fail w.of_target() } }
+    let primary: std.json.Value = object_of([("primaryKey", text_or_null(x.primary))])
+    if !there { e.sent(to, .Post, "/indexes", object_of([("uid", text(x.uid)), ("primaryKey", text_or_null(x.primary))]))? }
+    if there && how.settings { e.sent(to, .Patch, "/indexes/${x.uid}", primary)? }
+    if !there || how.settings { e.sent(to, .Patch, "/indexes/${x.uid}/settings", e.features().allowed(full_settings(settings)))? }
+    let embedders: Vec<(str, bool)> = embedders_of(s.settings().to_owned())
+    let (count, payload): (u64, str) = (0, "")
+    let payloads: Vec<str> = []
+    let documents: str = "/indexes/${x.uid}/documents"
+    let numbers: Vec<u32> = chosen ?? []
+    // Without a filter a window of documents after the other.
+    for w in 0..(if chosen is .Some(_) { 1 } else { s.windows() }) {
+        if chosen is .None { numbers = s.documents(sic.index.Window.new(w)) }
+        for doc in numbers {
+            let .Some(json) = s.document(doc) catch { w => fail about(x.uid, w) } else { continue }
+            let line: str = portable(json, embedders)
+            count += 1
+            if payload != "" && payload.len() + line.len() > limit {
+                payloads.push(std.mem.replace(mut payload, ""))
+                if payloads.len() == AT_ONCE {
+                    e.send_all(to, documents, payloads)?
+                    payloads.clear()
+                }
+            }
+            payload.push(line)
+            payload.push("\n")
+        }
+    }
+    if payload != "" { payloads.push(payload) }
+    e.send_all(to, documents, payloads)?
+    count
+}
+
+priv fn Engine.send_all(e: Engine, to: Target, path: str, payloads: [str]) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let places: Vec<u64> = [i for i in 0..payloads.len()]
+    let answers = std.tasks.par_map_dynamic(places, 1, { i => try e.send(to, .Post, path, .Null, std.compress.gzip.compress_level(std.bytes.of_str(payloads[i]), 1)) })
+    for x in answers { if x is .Err(w) { fail w.of_target() } }
+}
+
+priv fn Engine.sent(e: Engine, to: Target, method: http.Method, path: str, body: std.json.Value) needs { http.Client, std.sys.Clock } fails { Error } {
+    if (try e.send(to, method, path, body, [])) is .Err(w) { fail w.of_target() }
+}
+
+/// What the other server answered, or why it didn't.
+priv struct Refused {
+    code: str
+    message: str
+    group: str = ""
+    link: str = ""
+}
+
+priv fn Refused.of_target(r: Refused) -> Error {
+    if r.code == "aborted" { return aborted() }
+    internal(if r.link == "" { r.message } else { "Failed to export documents to remote server ${r.code} (${r.group}): ${r.message} <${r.link}>" })
+}
+
+/// Sends a request, with JSON or with documents, until it's answered or fifteen minutes are over.
+priv fn Engine.send(e: Engine, to: Target, method: http.Method, path: str, body: std.json.Value, documents: [u8]) needs { http.Client, std.sys.Clock } fails { Refused } {
+    let request: http.ClientRequest = to.request(method, path, body, documents) catch { _ => fail Refused { code: "", message: "failed to parse header value" } }
+    let began: i64 = now()
+    let rng = std.rand.seeded(began.to_u64())
+    let wait: f64 = 500.0
+    loop {
+        if (try e.go_on()) is .Err(_) { fail Refused { code: "aborted", message: "" } }
+        let (why, again): (Refused, bool) = match try http.Client.execute(request) {
+            .Ok(reply) => {
+                if reply.is_ok() { return }
+                let v: std.json.Value = std.json.Value.parse_bytes(reply.body) ?? .Null
+                let told: Refused = if v is .Object { .. } { Refused { code: member_text(v, "code"), message: member_text(v, "message"), group: member_text(v, "type"), link: member_text(v, "link") } }
+                    else { Refused { code: "", message: "http status: ${reply.status}" } }
+                (told, reply.status is 408 | 429 | 500 | 502 | 503 | 504)
+            },
+            .Err(x) => (Refused { code: "", message: x.describe() }, !(x is .Request { kind: .PrivateAddress { .. }, .. })),
+        }
+        if !again || now() - began > ALL_TRIES { fail why }
+        // Cancelations don't wait for the next try.
+        let left: f64 = wait * (0.5 + rng.unit())
+        while left > 0.0 && (try e.go_on()) is .Ok(_) {
+            std.sys.Clock.sleep(std.time.millis(100))
+            left -= 100.0
+        }
+        wait = std.num.min(wait * 1.5, 60_000.0)
+    }
+}
+
+priv fn Target.request(to: Target, method: http.Method, path: str, body: std.json.Value, documents: [u8]) -> http.ClientRequest fails { http.InvalidHeader } {
+    let out = http.ClientRequest.new(method, "${to.url}$path").with_timeout(http.ClientTimeout { total_ms: ONE_TRY })
+    if to.key is .Some(k) { out = out.with_header("Authorization", "Bearer $k")? }
+    if documents.len() > 0 {
+        return out.with_bytes_body(documents.to_vec()).with_header("Content-Type", "application/x-ndjson")?.with_header("Content-Encoding", "gzip")?
+    }
+    if body.is_null() { out } else { out.with_json(body) }
+}
