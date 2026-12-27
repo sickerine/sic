@@ -34,7 +34,7 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
             .Err(x) => {
                 // The disk may be full. Nothing is lost by trying again in a while.
                 std.Log.error("${x.message}")
-                Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() }
+                e.recover()
                 std.sys.Clock.sleep(std.time.seconds(1))
                 true
             },
@@ -55,6 +55,11 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
         }
         Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
     }
+}
+
+/// Gives a batch up that failed on the way, for it to be done again. One that's only to be written down isn't.
+fn Engine.recover(e: Engine) {
+    if (Shared.with_mutex(e.busy) { mut b => b.unfinished is .None }) { Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() } }
 }
 
 /// How long it is, in nanoseconds, until it's looked again whether there's room now to merge segments.
@@ -133,10 +138,11 @@ priv fn Engine.note_merge(e: Engine, store: sic.index.Store, dir: u32) needs { s
     }?
 }
 
-/// Does the next batch, if there is one.
-fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
-    e.make_room()?
-    let .Some(g) = e.next_group()? else { return false }
+/// A batch that's over, but may not have been written down yet.
+struct Done { group: Group, result: Result, started: i64 }
+
+/// Does a batch, unless it's to be given up.
+priv fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     let started: i64 = now()
     let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(g.uids, started, g.reason) }
     let tally = sic.embedders.Tally.new()
@@ -147,16 +153,43 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
         .Err(x) => {
             if x.code == "aborted" {
                 Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() }
-                return true
+                return .None
             }
             // All of them fail together. What changed on the way there stays.
             r.endings.clear()
             for i in 0..g.uids.len() { r.failed(g.uids[i], failed_details(g.jobs[i].details()), x) }
         },
     }
-    let gone: Vec<u32> = e.dropped(r.effects)
     r.stats.append_move(move e.asked_so_far())
-    e.finish(r, started)?
+    .Some(Done { group: g.clone(), result: r, started })
+}
+
+/// Does the next batch, if there is one.
+fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    // The process before this one may have been killed before it made the directory of a new index safe.
+    if !(Shared.with_mutex(e.busy) { mut b => b.named }) {
+        sync_dir("${e.options.dir}/indexes/.")?
+        Shared.with_mutex(e.busy) { mut b => b.named = true }
+    }
+    let left: Option<Done> = Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unfinished) }
+    let d: Done = match move left {
+        .Some(d) => d,
+        .None => {
+            e.make_room()?
+            let .Some(g) = e.next_group()? else { return false }
+            let .Some(d) = e.outcome(g) else { return true }
+            d
+        },
+    }
+    // The clock may have been set back.
+    let finished = try e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()))
+    if finished is .Err(x) {
+        // What was done isn't done again. The next step tries once more to write down how it ended.
+        Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
+        fail x
+    }
+    let Done { group: g, result: r, .. } = d
+    let gone: Vec<u32> = e.dropped(r.effects)
     for j in g.jobs { if j.file() is .Some(f) { let _ = try std.sys.Fs.remove(e.file_path(f)) } }
     if g.step == .Cancel { e.sweep_files(r.endings) }
     if (try e.notify(r.endings)) is .Err(x) { std.Log.error("Telling webhooks: ${x.message}") }
@@ -173,18 +206,6 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
     let (size, living) = e.ledger.size()
     if size > living * 2 + SLACK { if (try e.ledger.rewrite()) is .Err(x) { std.Log.error("Writing the log anew: ${x.message}") } }
     true
-}
-
-/// Writes down how a batch ended. What was done isn't done again, so if the disk is full this waits for room.
-priv fn Engine.finish(e: Engine, r: Result, started: i64) needs { std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
-    let waits: bool = false
-    loop {
-        // The clock may have been set back.
-        let x = match try e.ledger.finish(r.endings, r.effects, std.num.max(now(), started), object_of(r.stats.clone())) { .Ok(_) => return, .Err(x) => x }
-        if x.code != FULL || (Shared.with_mutex(e.busy) { mut b => b.over }) { fail x }
-        if !std.mem.replace(mut waits, true) { std.Log.error("The end of a batch waits for room: ${x.message}") }
-        std.sys.Clock.sleep(std.time.seconds(1))
-    }
 }
 
 /// How many bytes of the log may be dead without being worth a new one.
@@ -454,8 +475,9 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
     e.go_on()?
     let before: u64 = stored_pages(entry, store)?
     let change = write_filled(store, batch, settings, e.lenient(), e.asked, e.options) catch { x => fail about(entry.uid, x) }
-    e.keep_commits(entry.dir, store)
-    if change.durability is .Some(x) { std.Log.error("Index `${entry.uid}`: a change may be lost if the machine stops: ${x.message}") }
+    let failed: Option<sic.index.Error> = if change.durability is .None { .None } else { match try store.settle() { .Ok(_) => .None, .Err(x) => .Some(x) } }
+    // If it isn't safe, the log has to keep what it has.
+    if failed is .None { e.keep_commits(entry.dir, store) }
     let new: Entry = entry.clone()
     new.updated = now()
     describe(mut new, store)?
@@ -465,6 +487,7 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
         r.stats.push(("internalDatabaseSizes", object_of([("segments", text("${format_size(after)} ($sign${format_size(by)})"))])))
     }
     r.effects.changes.push(.Index { entry: new })
+    if failed is .Some(x) { fail about(entry.uid, x) }
     change
 }
 
