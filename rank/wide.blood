@@ -156,7 +156,9 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
 // document at a time, and the same buffers can score the next row.
 priv struct Occurrence {
     word: u32
-    position: sic.index.Position
+    // For a broad class this is the combined offset within the document.
+    // Otherwise the field number and its offset occupy 16 bits each.
+    at: u32
     next: u64
 }
 
@@ -165,32 +167,54 @@ priv struct Places {
     positions: Vec<Occurrence> = []
 }
 
-priv fn Places.add(mut x: Places, row: u64, word: u64, field: u16, at: u16) {
-    x.positions.push(Occurrence { word: word.to_u32(), position: sic.index.Position { field, at }, next: x.heads[row] })
+priv fn Places.add(mut x: Places, row: u64, word: u64, at: u32) {
+    x.positions.push(Occurrence { word: word.to_u32(), at, next: x.heads[row] })
     x.heads[row] = x.positions.len()
 }
 
 priv fn Plan.visit(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], emit: (mut Document) -> ()) {
     let x = Places {}
-    for i in 0..p.cursors.len() {
-        p.cursors[i].filtered(disk, w, bits) { id, _, field, at =>
-            x.add((id - w.start).to_u64(), i, field, at)
-        }
-    }
-    x.each(p, w, emit)
+    x.read(p, disk, w, bits)
+    x.each(p, disk, w, [], false, emit)
 }
 
-priv fn Places.each(x: Places, p: Plan, w: sic.index.Window, emit: (mut Document) -> ()) {
+priv fn Places.read(mut x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], combined: bool = false) {
+    for i in 0..p.cursors.len() {
+        if combined {
+            p.cursors[i].combined(disk, w, bits) { id, at => x.add((id - w.start).to_u64(), i, at) }
+        } else {
+            p.cursors[i].filtered(disk, w, bits) { id, _, field, at =>
+                x.add((id - w.start).to_u64(), i, (field.to_u32() << 16) | at.to_u32())
+            }
+        }
+    }
+}
+
+priv fn Places.each(x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], combined: bool, emit: (mut Document) -> ()) {
     let d = Document { id: 0, positions: Vec.filled<Vec<sic.index.Position>>(p.words.len(), []) }
+    let values: Vec<u32> = []
+    let words: Vec<u32> = []
     for row in 0..x.heads.len() {
         let next = x.heads[row]
-        if next == 0 { continue }
+        if next == 0 || (!bits.is_empty() && bits[row >> 6] & (1u64 << (row & 63)) == 0) { continue }
         d.id = w.start + row.to_u32()
         for list in mut d.positions { list.clear() }
         while next != 0 {
             let place = x.positions[next - 1]
-            d.positions[place.word.to_u64()].push(place.position)
+            if combined {
+                values.push(place.at)
+                words.push(place.word)
+            } else {
+                d.positions[place.word.to_u64()].push(sic.index.Position { field: (place.at >> 16).to_u16(), at: (place.at & 65535).to_u16() })
+            }
             next = place.next
+        }
+        if combined {
+            disk.resolve(d.id, values) { index, field, at =>
+                d.positions[words[index.to_u64()].to_u64()].push(sic.index.Position { field, at })
+            }
+            values.clear()
+            words.clear()
         }
         emit(mut d)
     }
@@ -257,6 +281,43 @@ priv fn Term.candidates(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index
     union
 }
 
+// Compute the best possible proximity class from the same occurrence
+// lists the scorer will need. Slots were appended in term order. Each
+// pair may have a different witness, even for a repeated middle word.
+// Collisions on the low six bits are checked by the full scorer.
+priv fn Places.adjacent(x: Places, p: Plan, bits: [u64]) -> Vec<u64> {
+    let start: [u64; 10] = [0; 10]
+    for i in 0..p.count { start[i] = p.terms[i].forms[0].words[0] }
+    let keep = Vec.filled<u64>(1024, 0)
+    for j in 0..bits.len {
+        let mask = bits[j]
+        while mask != 0 {
+            let bit = mask.trailing_zeros()
+            let next = x.heads[j * 64 + bit]
+            let near = true
+            let last = 0u64
+            for n in 0..p.count {
+                let i = p.count - 1 - n
+                let matched = n == 0 || p.terms[i].end != p.terms[i + 1].start
+                let here = 0u64
+                while next != 0 {
+                    let hit = x.positions[next - 1]
+                    if hit.word.to_u64() < start[i] { break }
+                    let at = hit.at.to_u64()
+                    here |= 1u64 << (at & 63)
+                    if last & (1u64 << ((at + 1) & 63)) != 0 { matched = true }
+                    next = hit.next
+                }
+                if !matched { near = false; break }
+                last = here
+            }
+            if near { keep[j] |= 1u64 << bit }
+            mask &= mask - 1
+        }
+    }
+    keep
+}
+
 // Return the page and the greatest position cost covered in every window.
 fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query,
     p: Plan, graph: Graph, base: Candidate, sort: u64, start: u64, selected: [u32], k: u64, limit: u64, known: [u32] = []) -> (Top, u64) {
@@ -267,8 +328,16 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let simple = !split && p.count == p.terms.len()
     let check_pair = simple && p.count == 2 && start < job.order.len() && job.order[start] == "proximity" &&
         p.terms[0].end == p.terms[1].start && !settings.by_attribute
-    let early_pairs = simple && p.count > 2 && start < job.order.len() && job.order[start] == "proximity" &&
-        !settings.by_attribute && p.cursors[p.cursors.len() - 1].summarized()
+    let consecutive = simple && start < job.order.len() && job.order[start] == "proximity" && !settings.by_attribute &&
+        (p.count > 2 || check_pair && settings.fields.len() > 1)
+    let rarest = std.u64.MAX
+    if consecutive {
+        for t in p.terms {
+            let df = 0u64
+            for f in t.forms { df += p.cursors[f.words[0]].df() }
+            rarest = std.num.min(rarest, df)
+        }
+    }
     let best_field = check_pair && start + 1 < job.order.len() && job.order[start + 1] == "attributeRank" &&
         settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0
     let sorted = best_field && sort == start + 2 && p.cursors[p.cursors.len() - 1].summarized()
@@ -390,50 +459,52 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             }
             if !bits.any({ x => x != 0 }) { continue }
         }
-        // Joining fields preserves each within-field gap. A new match
-        // across a boundary can only keep an extra row for exact ranking.
-        if early_pairs && top.best.len() == k {
-            let worst = top.best[k - 1].costs[start].to_u64()
-            let count = p.terms[p.count - 1].forms[0].words[0]
-            let keep = Vec.filled<u64>(1024, 0)
-            let x = Places {}
-            for i in 0..count {
-                p.cursors[i].combined(disk, w, bits) { id, at =>
-                    let row = (id - w.start).to_u64()
-                    if at >= sic.text.MAX_POSITIONS { keep[row >> 6] |= 1u64 << (row & 63) }
-                    else { x.add(row, i, 0, at.to_u16()) }
-                }
+        let count = 0u64
+        if consecutive { for mask in bits { count += mask.popcount() } }
+        let need = if top.best.len() < k { k - top.best.len() } else { 1 }
+        // Read each spelling once. Only spend the extra pass over the
+        // saved offsets if even a small fraction could fill the page.
+        let narrow = count > 512 && std.num.min(count, rarest) >= 32 * need
+        let rows = Places {}
+        rows.read(p, disk, w, bits, narrow)
+        let remaining: Vec<u64> = []
+        if narrow {
+            let possible = rows.adjacent(p, bits)
+            let found = 0u64
+            for mask in possible { found += mask.popcount() }
+            if first || found + top.best.len() >= k {
+                remaining = move bits
+                bits = move possible
             }
-            x.each(p, w) { mut d =>
-                let cost = 0u64
-                for i in 1..p.count - 1 {
-                    if p.terms[i - 1].end != p.terms[i].start { continue }
-                    cost += d.near(p, graph.paths[0], i - 1, i, pairs)
-                    if cost > worst { return }
-                }
-                let at = (d.id - w.start).to_u64()
-                keep[at >> 6] |= 1u64 << (at & 63)
-            }
-            bits = move keep
-            if !bits.any({ x => x != 0 }) { continue }
         }
-        p.visit(disk, w, bits) { mut d =>
-            if expired || settings.due(s, job.start, mut work) { expired = true; return }
-            if check_pair && top.best.len() == k && top.best[k - 1].costs[start] == 0 && !d.together(p) { return }
-            d.match_terms(p, settings, q)
-            if split && !d.supports(graph.paths[0], p) { return }
-            let c = base
-            c.doc = d.id
-            let tied = top.best.len() == k
-            let beaten = false
-            for i in start..job.order.len() {
-                if i == sort { tied = false }
-                let cost = evaluate(s, settings, q, p, graph, d, job.order[i], literal, pairs).cost
-                if tied && cost > top.best[k - 1].costs[i].to_u64() { beaten = true; break }
-                if tied && cost < top.best[k - 1].costs[i].to_u64() { tied = false }
-                c.costs[i] = cost.to_u32()
+        while true {
+            rows.each(p, disk, w, bits, narrow) { mut d =>
+                if expired || settings.due(s, job.start, mut work) { expired = true; return }
+                if check_pair && top.best.len() == k && top.best[k - 1].costs[start] == 0 && !d.together(p) { return }
+                d.match_terms(p, settings, q)
+                if split && !d.supports(graph.paths[0], p) { return }
+                let c = base
+                c.doc = d.id
+                let tied = top.best.len() == k
+                let beaten = false
+                for i in start..job.order.len() {
+                    if i == sort { tied = false }
+                    let cost = evaluate(s, settings, q, p, graph, d, job.order[i], literal, pairs).cost
+                    if tied && cost > top.best[k - 1].costs[i].to_u64() { beaten = true; break }
+                    if tied && cost < top.best[k - 1].costs[i].to_u64() { tied = false }
+                    c.costs[i] = cost.to_u32()
+                }
+                // A false positive belongs in the second pass in document
+                // order. Keeping it here would break ties on document id.
+                if !remaining.is_empty() {
+                    if c.costs[start] != 0 || beaten { return }
+                    let at = (c.doc - w.start).to_u64()
+                    remaining[at >> 6] &= ~(1u64 << (at & 63))
+                }
+                if !beaten { offer(s, job.order, sort, mut top.best, k, c) }
             }
-            if !beaten { offer(s, job.order, sort, mut top.best, k, c) }
+            if remaining.is_empty() || first || expired || (top.best.len() == k && top.best[k - 1].costs[start] == 0) { break }
+            bits = std.mem.replace(mut remaining, [])
         }
         if sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == floor { break }
     }
