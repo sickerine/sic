@@ -85,7 +85,29 @@ Two comparisons, measured again when sic changes enough to matter. Lower is bett
 ### Meilisearch
 
 <!-- meilisearch -->
-Being measured.
+sic 9dda27a and Meilisearch 1.60.1, 2026-12-27: papers 100,000 records, 872 MB of JSON; Hacker News 1,000,000 records, 460 MB of JSON; movies 31,944 records, 16.2 MB of JSON. Four cores and 8 GB of memory, one client over HTTP, 200 questions of each kind, medians of 5 rounds in turns. sic has the faster middle in 36 of 36 and the faster 95th in 34.
+
+| ms, middle / 95th of 100 | papers: Meilisearch | papers: sic | Hacker News: Meilisearch | Hacker News: sic | movies: Meilisearch | movies: sic |
+|---|---:|---:|---:|---:|---:|---:|
+| one word | 4.22 / 6.51 | **1.55 / 4.23** | 2.45 / 6.32 | **0.73 / 1.66** | 1.40 / 1.86 | **0.71 / 1.52** |
+| 2 to 4 words | 5.44 / 9.36 | **2.00 / 4.66** | 2.19 / 3.63 | **0.81 / 2.08** | 1.91 / 3.23 | **0.74 / 1.41** |
+| 2 to 4 words, all needed | 3.29 / 7.31 | **1.31 / 4.16** | 1.47 / 2.24 | **0.53 / 1.35** | 1.59 / 2.90 | **0.59 / 2.06** |
+| while typing | 4.41 / 8.35 | **2.20 / 6.87** | 2.29 / 3.80 | **0.89 / 2.77** | 1.74 / 2.98 | **0.80 / 2.28** |
+| a misspelled word | 5.06 / 8.88 | **2.25 / 7.05** | 2.04 / 3.29 | **0.78 / 1.59** | 1.84 / 2.76 | **0.74 / 1.77** |
+| a whole title | 7.27 / 12.5 | **2.96 / 5.66** | 2.77 / 4.69 | **1.46 / 3.29** | 2.20 / 3.74 | **0.81 / 1.44** |
+| a phrase | 1.57 / 5.04 | **0.50 / 3.17** | 1.14 / 1.70 | **0.37 / 0.69** | 1.03 / 1.39 | **0.37 / 1.27** |
+| with a very common word | 4.67 / 7.20 | **2.58 / 6.50** | 2.10 / 3.85 | **0.75 / 2.55** | 1.58 / **2.30** | **0.73** / 2.31 |
+| with a filter | 5.85 / 10.2 | **2.25 / 6.12** | 1.09 / **1.63** | **0.75** / 2.17 | 1.77 / 2.98 | **0.84 / 2.02** |
+| sorted | 6.12 / 10.2 | **2.60 / 8.22** | 2.45 / 4.00 | **1.24 / 3.52** | 2.15 / 3.94 | **0.84 / 2.40** |
+| with facet counts | 5.59 / 10.5 | **3.00 / 7.49** | 2.73 / 5.22 | **1.80 / 3.62** | 1.85 / 3.43 | **0.92 / 2.86** |
+| no words: filter, sort, facets | 11.1 / 15.4 | **2.33 / 3.02** | 2.15 / 3.30 | **0.78 / 1.36** | 1.38 / 1.64 | **0.71 / 0.91** |
+
+| load | papers: Meilisearch | papers: sic | Hacker News: Meilisearch | Hacker News: sic | movies: Meilisearch | movies: sic |
+|---|---:|---:|---:|---:|---:|---:|
+| everything can be searched, s | 29.9 | **5.86** | 11.0 | **3.06** | 3.36 | **0.46** |
+| processor time, s | 71.8 | **12.1** | 26.6 | **10.6** | 9.36 | **0.76** |
+| most memory, MB | 4,538 | **450** | 2,071 | **499** | 904 | **162** |
+| on disk, MB | 1,609 | **66.5** | 1,137 | **156** | 159 | **11.2** |
 <!-- end -->
 
 These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 39 reached sic's limit of 1.5 s, where Meilisearch takes about 0.01 s.
