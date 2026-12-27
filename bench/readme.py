@@ -3,6 +3,7 @@
 
     readme.py measure SIC MEILISEARCH DATA NAME [--rounds N]   writes meilisearch.json; NAME is sic's commit
     readme.py write                                            puts the tables from meilisearch.json into README.md
+                                                               and works out every "times" in its tables again
 
 DATA is the folder that bench.py takes. A round loads and searches each set in a new database.
 """
@@ -39,6 +40,46 @@ def measure(a):
     json.dump(kept, open(KEPT, "w"), indent=1)
 
 
+def times(readme):
+    """Works out how many times better sic is, wherever a table asks for it.
+
+    A column headed × compares the two before it, the other's and then sic's. In a table after <!-- first row -->
+    every number gets it in brackets, against the same column of the first row. Lower is better unless MORE matches.
+    """
+    MORE = r"a second|most papers"
+    one = r"([\d.,]+)(?: (?:ms|s|MB|GB|million))?"
+
+    def numbers(cell):
+        plain = re.sub(r"\*\*|[¹²³]|\(.*?\)", "", cell).strip()
+        return [float(x.replace(",", "")) for x in re.findall(one, plain)] if re.fullmatch(f"{one}(?: / {one})?", plain) else []
+
+    def compared(other, mine, more):
+        both = list(zip(numbers(other), numbers(mine)))
+        return " / ".join(f"{x:,.0f}×" if x >= 9.95 else f"{x:.1f}×" if x >= 0.995 else f"{x:.2f}×" for x in ((b / a) if more else (a / b) for a, b in both))
+
+    out, head, first, by_row = [], None, None, False
+    for line in readme.split("\n"):
+        if not line.startswith("|"):
+            by_row = line == "<!-- first row -->" or by_row and not line
+            head = first = None
+        elif head is None:
+            head = [c.strip() for c in line.strip("|").split("|")]
+        elif not line.startswith("|---") and (by_row or "×" in head):
+            cells = [c.strip() for c in line[1:-1].split("|")]
+            for i in range(1, len(cells)):
+                if by_row and first:
+                    ratio = compared(cells[i], first[i], re.search(MORE, head[i]))
+                    if ratio:
+                        cells[i] = re.sub(r" \(.*?\)", "", cells[i]) + f" ({ratio})"
+                elif not by_row and head[i] == "×":
+                    more = re.search(MORE, " ".join([cells[0], *head[i - 2:i]]))
+                    cells[i] = compared(cells[i - 2], cells[i - 1], more) or cells[i]
+            first = first or cells
+            line = "| " + " | ".join(cells) + " |"
+        out.append(line)
+    return "\n".join(out)
+
+
 def write():
     kept = json.load(open(KEPT))
     sets = {name: kept["sets"][name] for name in SETS}
@@ -47,12 +88,19 @@ def write():
         return f"{x:,.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 else f"{x:.2f}"
 
     def table(first, rows):
-        heads = [f"{SETS[name][1]}: {engine}" for name in sets for engine in ("Meilisearch", "sic")]
+        heads = [engine if engine == "×" else f"{SETS[name][1]}: {engine}" for name in sets for engine in ("Meilisearch", "sic", "×")]
         return "\n".join(["| " + " | ".join([first, *heads]) + " |", "|---|" + "---:|" * len(heads), *("| " + " | ".join(r) + " |" for r in rows)])
 
-    engines = [(s, e) for s in sets.values() for e in ("meilisearch", "sic")]
-    searches = table("ms, middle / 95th of 100", [[text, *(" / ".join(map(number, s[e][kind])) for s, e in engines)] for kind, text in KINDS.items()])
-    loads = table("load", [[text, *(number(s[e][k] / by) for s, e in engines)] for k, (text, by) in LOADS.items()])
+    def cells(of):
+        """What each engine has in each set, a list of numbers, with the lower of every two in bold, and a place for the comparison."""
+        for s in sets.values():
+            both = of(s["meilisearch"]), of(s["sic"])
+            for mine, other in (both, both[::-1]):
+                yield " / ".join(f"**{number(x)}**" if x < y else number(x) for x, y in zip(mine, other)).replace("** / **", " / ")
+            yield ""
+
+    searches = table("ms, middle / 95th of 100", [[text, *cells(lambda e: e[kind])] for kind, text in KINDS.items()])
+    loads = table("load", [[text, *cells(lambda e: [e[k] / by])] for k, (text, by) in LOADS.items()])
     pairs = [(s["sic"][k][i], s["meilisearch"][k][i]) for s in sets.values() for k in KINDS for i in (0, 1)]
     won = [sum(x < y for x, y in pairs[i::2]) for i in (0, 1)]
     size = "; ".join(f"{SETS[n][1]} {s['documents']:,} records, {number(s['input_bytes'] / 1e6)} MB of JSON" for n, s in sets.items())
@@ -65,7 +113,7 @@ def write():
     new, n = re.subn(r"(<!-- meilisearch -->\n).*?(<!-- end -->)", lambda m: m[1] + text + "\n" + m[2], readme, flags=re.S)
     if n != 1:
         raise SystemExit("README.md has no place for the tables")
-    open(README, "w").write(new)
+    open(README, "w").write(times(new))
 
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
