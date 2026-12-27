@@ -2,7 +2,7 @@ namespace sic.index
 
 priv fn join_limit(memory: u64) -> u64 { std.num.min(working_memory(memory), 4u64 << 30) }
 
-// Each worker keeps one spelling and heap entry per mapped input.
+// Each worker keeps one spelling and a place in the tournament per input.
 priv fn cursor_bytes() -> u64 needs { std.tasks.Tasks } { 512 * std.tasks.Tasks.width() }
 
 priv const ROW_BYTES: u64 = 256
@@ -38,7 +38,7 @@ fn Generation.needs_trim(st: Generation, memory: u64, limit: u64) -> bool needs 
 
 // Never rewrite a large segment just for a small edit. Records pass straight
 // through the writer. Keys, row numbers and column ranks stay in memory.
-priv fn Generation.group(st: Generation, memory: u64, broken: Vec<u64>) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
+priv fn Generation.group(st: Generation, memory: u64, broken: Vec<u64>, full: bool) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
     let m = st.info
     if m.settings.geojson() { return .None }
     let limit = join_limit(memory)
@@ -61,7 +61,48 @@ priv fn Generation.group(st: Generation, memory: u64, broken: Vec<u64>) -> Optio
         }
         if stop > start { return .Some((start, stop)) }
     }
+    if full { st.full_group(memory, broken) } else { .None }
+}
+
+// Segments that got too large for the joins above are joined once more, when there are enough that each record is
+// only copied once for it. This goes by the memory that a join really takes, so they can become much larger.
+priv fn Generation.full_group(st: Generation, memory: u64, broken: Vec<u64>) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
+    let m = st.info
+    if m.pieces.len() < FULL { return .None }
+    let limit = join_limit(memory) / 8 * 7
+    let costs: Vec<u64> = [st.join_memory(i) + cursor_bytes() for i in 0..m.pieces.len()]
+    for start in 0..m.pieces.len() + 1 - FULL {
+        let (left, size, largest, stop) = (limit, 0u64, 0u64, start)
+        for i in start..m.pieces.len() {
+            if start != i && m.settings.embedders != "{}" && !st.same_vectors(start, i) { break }
+            if costs[i] > left || broken.contains(m.pieces[i].id) { break }
+            left -= costs[i]
+            let rows = m.pieces[i].docs.to_u64()
+            size += rows
+            largest = std.num.max(largest, rows)
+            if largest * FULL <= size { stop = i + 1 }
+        }
+        if stop > start { return .Some((start, stop)) }
+    }
     .None
+}
+
+/// How many segments of the same size are joined once more.
+priv const FULL: u64 = 5
+
+// Per row there's its new number, the length of its word counts and those counts all the time, and besides them in turn
+// the keys with 8 bytes to sort them, the largest column, and 17 bytes for where fields are and up to 18 for beginnings.
+priv fn Generation.join_memory(st: Generation, i: u64) -> u64 {
+    let p: view Piece = st.info.pieces[i]
+    let b: view Sections = st.files[i].sections
+    let s = st.segment(i)
+    let rows = p.docs.to_u64()
+    let most = std.num.max(b.records + 8 * rows, 35 * rows + s.extra_starts())
+    s.each_column { bytes => most = std.num.max(most, Column.open(bytes).join_cost(bytes.len())) }
+    // A row between those of another segment, or after a removed one, starts a stretch of its own.
+    let mixed = (i > 0 && st.info.pieces[i - 1].last >= p.first) || (i + 1 < st.info.pieces.len() && st.info.pieces[i + 1].first <= p.last)
+    let stretches = if mixed { rows } else { p.removed.to_u64() }
+    8 * rows + (b.lists - b.counts) + most + 24 * stretches + 4 * (p.bytes - b.end) + 3 * st.info.detail_bytes(p.id)
 }
 
 /// Learns a model or joins one group. Pass a flag set when new work arrives.
@@ -75,23 +116,25 @@ pub fn Store.merge(s: Store, memory: u64, bell: std.sync.WaitFlag = std.sync.Wai
 /// writing. Returning false postpones the work and leaves the index unchanged.
 /// If the last process `broke_down` while it joined segments, those are left alone,
 /// and the first call fails to tell so.
-pub fn Store.merge_with_room(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, broke_down: bool = false) -> bool
+/// Joining full segments once more takes minutes and is left out without `full`.
+pub fn Store.merge_with_room(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, broke_down: bool = false, full: bool = true) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    s.merge_if(memory, bell, room, { => false }, broke_down)?
+    s.merge_if(memory, bell, room, { => false }, broke_down, full)?
 }
 
-fn Store.merge_if(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, pending: || -> bool, broke_down: bool = false) -> bool
+fn Store.merge_if(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, pending: || -> bool, broke_down: bool = false, full: bool = true) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let stops = s.stopped()
     let result = Shared.with_mutex(s.writer) { mut unused =>
         let _ = unused
         // A worker can discard partial output as soon as the flag rings.
         // The coordinator must observe the same flag before publishing.
-        try s.merge_one(memory, bell, room, broke_down) { => bell.is_set() || pending() }
+        try s.merge_one(memory, bell, room, full, broke_down) { => bell.is_set() || s.stopped() != stops || pending() }
     }
     result?
 }
 
-priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, broke_down: bool, pending: || -> bool) -> bool
+priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, full: bool, broke_down: bool, pending: || -> bool) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let stops = s.stopped()
     if pending() { return false }
@@ -103,7 +146,7 @@ priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u
             joining.now = [p.id for p in st.info.pieces]
             joining.save(s.dir)
             try st.relearn(s.dir, sample, room, pending)
-        } else if st.group(memory, joining.broken) is .Some((start, end)) {
+        } else if st.group(memory, joining.broken, full) is .Some((start, end)) {
             if room(st.peak(start, end, memory)) && !pending() {
                 joining.now = [st.info.pieces[i].id for i in start..end]
                 joining.save(s.dir)
@@ -195,8 +238,8 @@ priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
         live += (p.docs - p.removed).to_u64()
         numbers.push(std.bytes.Bytes.with_capacity(p.docs.to_u64() * 4))
     }
-    let rows = Vec.with_capacity<Row>(live)
-    let places = Vec.with_capacity<Place>(live)
+    let runs: Vec<Stretch> = []
+    let made = 0u32
     let writer = WordWriter.new()
     let next = Vec.filled<u32>(end - start, 0)
     loop {
@@ -221,36 +264,35 @@ priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
         while next[which] < s.docs {
             let local = next[which]
             if local % 1024 == 0 && pending() { return .None }
-            let number = s.global(local)
-            if number.to_u64() >= second { break }
+            if s.global(local).to_u64() >= second { break }
             next[which] += 1
             if !s.alive(local) { numbers[which].push_u32_le(std.u32.MAX); continue }
-            numbers[which].push_u32_le(rows.len().to_u32())
-            rows.push(Row { number, key: s.key(local), json: "" })
+            numbers[which].push_u32_le(made)
+            made += 1
             writer.copy_counts(s, local)
-            places.push(Place { piece: start + which, local })
+            push_row(mut runs, start + which, local)
         }
     }
     let bytes = std.bytes.Bytes.new()
     if pending() { return .None }
-    let (piece, format) = Piece.begin(st.info.next, rows, st.info.latest_model(), mut bytes)?
-    rows = []
+    let (at, near) = (0u64, 0u64)
+    let (piece, format) = Piece.begin(st.info.next, live, { i =>
+        let p = find_row(runs, mut at, i)
+        st.segment(p.piece).global(p.local)
+    }, { i, mut to =>
+        let p = find_row(runs, mut near, i)
+        st.segment(p.piece).push_key(p.local, mut to)
+    }, st.info.latest_model(), mut bytes)?
     let documents = bytes.len()
     if pending() { return .None }
     file.write_all(bytes) catch { e => fail io(e) }
-    bytes.clear()
-    let .Some(size) = st.recode(places, memory, pending, file)? else { return .None }
-    let writers = st.combine_vectors(start, end, places)?
+    bytes = std.bytes.Bytes.new()
+    let .Some(size) = st.recode(runs, memory, pending, file)? else { return .None }
+    let writers = st.combine_vectors(start, end, runs)?
     let columns = documents + size
     if pending() { return .None }
-    let cols = st.combine_columns(start, end, places, bell)
-    places = []
-    if pending() { return .None }
-    store_columns(cols, mut bytes)
-    if pending() { return .None }
-    let words = columns + bytes.len()
-    file.write_all(bytes) catch { e => fail io(e) }
-    bytes = std.bytes.Bytes.new()
+    let .Some(all) = st.combine_columns(start, end, runs, memory, bell, pending, file)? else { return .None }
+    let words = columns + all
     let .Some(written) = st.combine_words(start, numbers, mut writer, memory, bell, pending, path, file)? else { return .None }
     let vectors = words + written
     if !writers.is_empty() {
@@ -263,15 +305,43 @@ priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
     .Some(move piece)
 }
 
-priv fn Generation.combine_columns(st: Generation, start: u64, end: u64, order: [Place],
-    bell: std.sync.WaitFlag)
-    -> Vec<EncodedColumn> needs { std.tasks.Tasks } {
-    let fields: Vec<u16> = []
+// Writes the columns in the order of their fields, as many at a time as there's memory for, and returns their size.
+priv fn Generation.combine_columns(st: Generation, start: u64, end: u64, runs: [Stretch], memory: u64,
+    bell: std.sync.WaitFlag, pending: || -> bool, file: std.sys.AtomicFile)
+    -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let fields: Vec<(u16, u64)> = []
     for f in 0..st.info.names.len() {
+        let cost = 0u64
         for i in start..end {
-            if st.segment(i).column_bytes(f.to_u16()) is .Some(_) { fields.push(f.to_u16()); break }
+            if st.segment(i).column_bytes(f.to_u16()) is .Some(bytes) { cost += Column.open(bytes).join_cost(bytes.len()) }
+        }
+        if cost > 0 { fields.push((f.to_u16(), cost)) }
+    }
+    let list = ColumnList {}
+    let next = 0u64
+    while next < fields.len() {
+        let some: Vec<u16> = []
+        let left = join_limit(memory) / 2
+        while next < fields.len() && (some.is_empty() || fields[next].1 <= left) {
+            some.push(fields[next].0)
+            left = left.saturating_sub(fields[next].1)
+            next += 1
+        }
+        let columns = st.join_columns(start, end, runs, some, bell)
+        if pending() { return .None }
+        for c in columns {
+            list.add(c)
+            file.write_all(c.bytes) catch { e => fail io(e) }
         }
     }
+    let bytes = std.bytes.Bytes.new()
+    list.finish(mut bytes)
+    file.write_all(bytes) catch { e => fail io(e) }
+    .Some(list.size + bytes.len())
+}
+
+priv fn Generation.join_columns(st: Generation, start: u64, end: u64, runs: [Stretch], fields: [u16], bell: std.sync.WaitFlag)
+    -> Vec<EncodedColumn> needs { std.tasks.Tasks } {
     std.tasks.par_map_dynamic(fields, 1, { field =>
         if bell.is_set() { return EncodedColumn { field } }
         let column = ColumnMerge.new(start, end - start)
@@ -281,7 +351,7 @@ priv fn Generation.combine_columns(st: Generation, start: u64, end: u64, order: 
             }
         }
         let col = EncodedColumn { field }
-        column.write(order, mut col.bytes, bell)
+        column.write(runs, mut col.bytes, bell)
         col
     })
 }
@@ -292,7 +362,9 @@ priv fn Generation.combine_words(st: Generation, start: u64, numbers: [std.bytes
     let largest = start
     let bytes = 0u64
     let ordered = true
+    let intact = true
     for i in start..start + numbers.len() {
+        if st.segment(i).has_deletions() { intact = false }
         bytes += st.segment(i).words().len()
         if st.segment(i).words().len() > st.segment(largest).words().len() { largest = i }
         if i > start && st.info.pieces[i].first <= st.info.pieces[i - 1].last { ordered = false }
@@ -310,10 +382,14 @@ priv fn Generation.combine_words(st: Generation, start: u64, numbers: [std.bytes
     let plan = out.plan(st.info.settings, st.info.names, (d.count + HEAD_WORDS - 1) / HEAD_WORDS) { i =>
         first_letter(d.head(i))
     }
+    // When rows only acquire a base, the bitmaps concatenate and
+    // position gaps stay unchanged.
+    let consecutive = ordered && intact
+    if consecutive { out.prefixes.reuse(mut plan, st, start, start + numbers.len(), bell) }
     let buf = std.bytes.Bytes.new()
     if !spill {
         let done = std.tasks.run_workers(cuts.len()) { i =>
-            st.combine_range(start, numbers, cuts, i, plan, ordered, bell)
+            st.combine_range(start, numbers, cuts, i, plan, ordered, consecutive, bell)
         }
         if pending() { return .None }
         for i in 0..done.len() { out.append(mut done[i]) }
@@ -340,7 +416,7 @@ priv fn Generation.combine_words(st: Generation, start: u64, numbers: [std.bytes
         if pending() { return .None }
         let count = std.num.min(cuts.len() - first, width)
         let done = std.tasks.run_workers(count) { i =>
-            st.combine_range(start, numbers, cuts, first + i, plan, ordered, bell)
+            st.combine_range(start, numbers, cuts, first + i, plan, ordered, consecutive, bell)
         }
         if pending() { return .None }
         for i in 0..done.len() {
@@ -386,58 +462,59 @@ priv fn append_file(file: std.sys.AtomicFile, source: std.sys.AtomicFile, pendin
     }
 }
 
-priv fn comes_first(v: [VocabularyReader], a: u64, b: u64) -> bool {
-    match std.bytes.cmp(v[a].word(), v[b].word()) {
-        .Less => true, .Equal => a < b, .Greater => false,
-    }
-}
-
 priv fn Generation.combine_range(st: Generation, start: u64, numbers: [std.bytes.Bytes], cuts: [std.bytes.Bytes],
-    part: u64, plan: PrefixPlan, disjoint: bool, bell: std.sync.WaitFlag)
+    part: u64, plan: PrefixPlan, disjoint: bool, consecutive: bool, bell: std.sync.WaitFlag)
     -> WordWriter {
     let lower = cuts[part].view_of()
     let upper: [u8] = if part + 1 == cuts.len() { [] } else { cuts[part + 1].view_of() }
     let v: Vec<VocabularyReader> = []
-    let heap: Vec<u64> = []
+    let ready: Vec<bool> = []
     for i in 0..numbers.len() {
         let reader = VocabularyReader.new()
         let s = st.segment(start + i)
         reader.seek(s, lower)
-        if reader.next(s) { heap.push(i) }
+        ready.push(reader.next(s))
         v.push(move reader)
     }
-    let h = heap.len() / 2
-    while h > 0 { h -= 1; sift(mut heap, h) { a, b => comes_first(v, a, b) } }
+    let order = Tournament.new(v, ready)
     let word = std.bytes.Bytes.new()
     let uses: Vec<u64> = []
     let out = WordWriter.new()
     let lists = 0u64
-    while !heap.is_empty() {
+    while order.first != v.len() {
         word.clear()
-        word.push_bytes(v[heap[0]].word())
+        word.push_bytes(v[order.first].word())
         if !upper.is_empty() && !(std.bytes.cmp(word, upper) is .Less) { break }
         uses.clear()
         let ordered = true
-        while !heap.is_empty() && std.bytes.eq(v[heap[0]].word(), word) {
+        let direct = consecutive && !out.prefixes.needs_rows(plan, word)
+        loop {
             if lists % 1024 == 0 && bell.is_set() { return WordWriter.new() }
             lists += 1
-            let i = heap[0]
+            let i = order.first
             let s = st.segment(start + i)
-            v[i].visit(s, bell) { local, pos =>
-                let row = load32(numbers[i], local.to_u64() * 4)
-                if disjoint && uses.len() >= 4096 && uses[uses.len() - 1] >> 32 != row {
-                    out.add(word, uses, plan, false)
-                    uses.clear()
+            if !direct {
+                v[i].visit(s, bell) { local, pos =>
+                    let row = load32(numbers[i], local.to_u64() * 4)
+                    if disjoint && uses.len() >= 4096 && uses[uses.len() - 1] >> 32 != row {
+                        out.add(word, uses, plan, false)
+                        uses.clear()
+                    }
+                    if !uses.is_empty() && uses[uses.len() - 1] >> 32 > row { ordered = false }
+                    uses.push((row << 32) | pos.to_u64())
                 }
-                if !uses.is_empty() && uses[uses.len() - 1] >> 32 > row { ordered = false }
-                uses.push((row << 32) | pos.to_u64())
             }
-            if !v[i].next(s) {
-                heap[0] = heap[heap.len() - 1]
-                heap.truncate(heap.len() - 1)
+            let list = v[i].spelling.list
+            let docs = v[i].spelling.docs
+            let places = v[i].spelling.places
+            let more = v[i].next(s)
+            let last = !order.next(v, more, word)
+            if direct && !out.join_list(word, plan, list, s.words(), docs, places, load32(numbers[i], 0), last, bell) {
+                return WordWriter.new()
             }
-            if !heap.is_empty() { sift(mut heap, 0) { a, b => comes_first(v, a, b) } }
+            if last { break }
         }
+        if direct { continue }
         if uses.len() >= 4096 && bell.is_set() { return WordWriter.new() }
         if !ordered { uses.sort_by { a, b => (a >> 32).cmp(b >> 32) } }
         out.add(word, uses, plan)

@@ -322,6 +322,116 @@ test "filters, counts and sorted lists are what looking at every document gives"
     }
 }
 
+/// A field with one value, several or none, and one with few values.
+priv struct Mixed { numbers: Vec<f64>, texts: Vec<str>, few: Option<u64>, share: u64 }
+
+priv fn some_mixed(mut r: std.rand.Rng, many: u64) -> Mixed {
+    let x = Mixed { numbers: [], texts: [], few: if r.below(9) == 0 { .None } else { .Some(r.below(4)) }, share: r.below(100) }
+    match r.below(10) {
+        0 | 1 => {}
+        2 | 3 => x.texts.push("k${100000 + r.below(many)}")
+        4 => { for _ in 0..3 { x.numbers.push(r.below(many).to_f64()) } }
+        5 => {
+            x.texts.push("k${100000 + r.below(many)}")
+            x.numbers.push(r.below(many).to_f64() / 2.0)
+        }
+        _ => x.numbers.push(r.below(many).to_f64())
+    }
+    x
+}
+
+priv fn Mixed.kind(x: Mixed) -> u64 { if !x.numbers.is_empty() { 0 } else if !x.texts.is_empty() { 1 } else { 2 } }
+
+/// Numbers come before texts both ways.
+priv fn compare_mixed(a: Mixed, b: Mixed, down: bool) -> Ordering {
+    if a.kind() != b.kind() { return a.kind().cmp(b.kind()) }
+    if a.kind() == 0 {
+        let (x, y) = (a.numbers[0], b.numbers[0])
+        for n in a.numbers { if (n < x) != down && n != x { x = n } }
+        for n in b.numbers { if (n < y) != down && n != y { y = n } }
+        return if x == y { .Equal } else if (x < y) != down { .Less } else { .Greater }
+    }
+    if a.kind() == 2 { .Equal } else if down { b.texts[0].cmp(a.texts[0]) } else { a.texts[0].cmp(b.texts[0]) }
+}
+
+test "the first of a long sorted list are right, whether the best values are looked up or everything is gone through" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let many = [40u64, 4000, 40000][r.below(3)]
+        let (all, gone): (Vec<Mixed>, Vec<bool>) = ([], [])
+        let without = false
+        for part in 0..3 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { filterable: ["share"], sortable: ["v", "few"], searchable: ["none"] }) }
+            let text = ""
+            let bare = part > 0 && r.below(4) == 0
+            without = without || bare
+            let before = all.len()
+            for _ in 0..[30000u64, 60000, 5000][(part + seed) % 3] {
+                let x = some_mixed(mut r, many)
+                if bare { x.numbers.clear(); x.texts.clear() }
+                let v: Vec<str> = ["${n.to_i64()}${if n == n.floor() { "" } else { ".5" }}" for n in x.numbers]
+                for t in x.texts { v.push("\"$t\"") }
+                text.push("{\"id\":${all.len()},\"share\":${x.share}")
+                if !v.is_empty() || r.below(2) == 0 { text.push(",\"v\":${if v.is_empty() { "null" } else { "[${std.text.join(v, ",")}]" }}") }
+                if x.few is .Some(k) { text.push(",\"few\":$k") }
+                text.push("}\n")
+                all.push(move x)
+                gone.push(false)
+            }
+            if part == 2 {
+                for _ in 0..r.below(20000) {
+                    let i = r.below(before)
+                    if !gone[i] { batch.delete("$i"); gone[i] = true }
+                }
+            }
+            std.sys.write_text("part$part", text)?
+            batch.load("part$part", false)
+            for x in store.write(batch, 1 << 28)?.outcomes { assert x.error == .None }
+        }
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let numbers: Vec<u32> = [if gone[i] { std.u32.MAX } else { s.number("$i") ?? 0 } for i in 0..all.len()]
+        let rules = Rules.read("[\"share\"]")?
+        let looked = 0u64
+        for _ in 0..40 {
+            let (share, down, then) = ([100u64, 60, 20, 2, 0][r.below(5)], r.below(2) == 0, r.below(3))
+            let keys: Vec<str> = ["v:${if down { "desc" } else { "asc" }}"]
+            if then > 0 { keys.push("few:${if then == 1 { "desc" } else { "asc" }}") }
+            let .Some(f) = Filter.read(std.json.encode<str>("share < $share"), Features {})? else { continue }
+            let found = f.prepare(s, rules)?
+            if r.below(2) == 0 { found = found.settled(s) }
+            // As a Boolean search that finds nothing says it.
+            if share == 0 { found = Finder.marked([Vec.filled<u64>(s.segment(i).docs.to_u64() / 64 + 3, 0) for i in 0..s.segments()]) }
+            let order: Vec<u64> = [i for i in 0..all.len() if !gone[i] && all[i].share < share]
+            order.sort_unstable_by { a, b =>
+                let how = compare_mixed(all[a], all[b], down)
+                if how == .Equal && then > 0 {
+                    how = match (all[a].few, all[b].few) {
+                        (.Some(x), .Some(y)) => if then == 1 { y.cmp(x) } else { x.cmp(y) }
+                        (x, y) => x.is_none().cmp(y.is_none())
+                    }
+                }
+                if how == .Equal { numbers[a].cmp(numbers[b]) } else { how }
+            }
+            let (offset, limit) = (r.below(10), r.below(25) + 1)
+            let page = found.list(s, Page { rules: keys.clone(), offset, limit })
+            assert page.docs == [numbers[i] for i in order[std.num.min(offset, order.len())..std.num.min(offset + limit, order.len())]]
+            assert page.total == order.len()
+            let sort = Sort.prepare(s, keys)
+            let most = std.num.min(offset + limit, s.len())
+            for tries in [tries(s), s.len()] {
+                let .Some(piles) = sort.climb(s, found, most, tries) else { continue }
+                looked += 1
+                assert sort.finish(s, piles, offset, most).0 == page.docs
+            }
+        }
+        assert many == 40 || without || looked > 0
+    }
+}
+
 test "the first of very many texts are right, however few of the first ones were found" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)

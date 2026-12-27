@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gives Meilisearch and sic the same random tasks and compares everything that comes of them.
 
-    both.py MEILISEARCH SIC [--rounds N] [--seed N] [--kill] [--dumps] [--keep FOLDER]
+    both.py MEILISEARCH SIC [--rounds N] [--seed N] [--kill] [--dumps] [--memory BYTES] [--keep FOLDER]
     both.py MEILISEARCH SIC --from DUMP...
 
 Every round has a task first that waits for an embedder of ours, so that both have the rest of the round
@@ -9,7 +9,8 @@ in their queue before they look at it and have to group it alike. Then the tasks
 both are compared, and the answers to random questions about tasks. With --kill, sic is killed and
 started again at random moments. It then groups what's left anew, as Meilisearch does, so that batches
 aren't compared, and there are no requests that depend on what was done when they came. With --dumps, each round ends with a dump of each that a new server
-of the other kind starts from. With --from, only servers started from those dumps are compared.
+of the other kind starts from. With --memory, both may only use that much, and a batch
+ends when its documents have half as many bytes: a few thousand make many batches. With --from, only servers started from those dumps are compared.
 """
 
 import argparse
@@ -324,8 +325,9 @@ class Both:
         self.servers = []
 
     def start(self):
-        self.real = Server(self.options.meilisearch, self.folder / "real")
-        self.ours = Server(self.options.sic, self.folder / "ours")
+        more = ["--max-indexing-memory", self.options.memory] if self.options.memory else []
+        self.real = Server(self.options.meilisearch, self.folder / "real", *more)
+        self.ours = Server(self.options.sic, self.folder / "ours", *more)
         self.servers = [self.real, self.ours]
         for s in self.servers:
             s.gate = Gate()
@@ -494,6 +496,7 @@ def main():
     parser.add_argument("--seed", type=int, default=random.randrange(1 << 30))
     parser.add_argument("--kill", action="store_true")
     parser.add_argument("--dumps", action="store_true")
+    parser.add_argument("--memory")
     parser.add_argument("--from", dest="files", nargs="+", type=lambda p: Path(p).expanduser().resolve(), default=[])
     parser.add_argument("--no-edits", action="store_true")
     parser.add_argument("--vectors", action="store_true")

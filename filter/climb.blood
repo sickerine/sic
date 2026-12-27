@@ -1,0 +1,136 @@
+namespace sic.filter
+
+// The first documents of a sorted list without going through all that are found. A column knows in which blocks of a segment each
+// value is. So the rows with the best values are looked up, and the filter is asked about those alone, then about the next best
+// ones, until enough are found.
+
+/// How many rows are looked at before it's given up.
+fn tries(s: sic.index.Snapshot) -> u64 { s.len() / 512 }
+
+/// The values of a column from the best on: numbers before texts, and those with the same key together.
+struct Climb { column: sic.index.Column, down: bool, numbers: bool, from: u32, to: u32 }
+
+fn Climb.new(column: sic.index.Column, down: bool) -> Climb {
+    let c = Climb { column, down, numbers: true, from: 0, to: column.numbers }
+    if column.numbers == 0 { c.texts() }
+    c
+}
+
+fn Climb.texts(mut x: Climb) {
+    x.numbers = false
+    x.from = x.column.numbers
+    x.to = x.column.values
+}
+
+/// The next places, which at least `least` entries have if there are as many, and how many have them. None if no value is left.
+fn Climb.next(mut x: Climb, least: u64) -> Option<(u32, u32, u64)> {
+    if x.from == x.to {
+        if !x.numbers { return .None }
+        x.texts()
+        if x.from == x.to { return .None }
+    }
+    let n = 0u64
+    if !x.down {
+        let w = x.column.walk(x.from)
+        while true {
+            n += w.count.to_u64()
+            if n >= least || w.place + 1 == x.to || !x.column.next(mut w) { break }
+        }
+        let first = x.from
+        x.from = x.column.last(w.place)
+        return .Some((first, x.from, n))
+    }
+    // Values can only be read forwards, from every 32nd of a kind on.
+    let (end, first) = (x.to, if x.numbers { 0u32 } else { x.column.numbers })
+    while n < least && x.to > first {
+        let start = first + (x.to - 1 - first) / 32 * 32
+        let w = x.column.walk(start)
+        let counts: Vec<u32> = [w.count]
+        while w.place + 1 < x.to && x.column.next(mut w) { counts.push(w.count) }
+        while n < least && !counts.is_empty() {
+            n += counts[counts.len() - 1].to_u64()
+            counts.truncate(counts.len() - 1)
+            x.to -= 1
+        }
+    }
+    x.to = x.column.first(x.to)
+    .Some((x.to, end, n))
+}
+
+/// The first `most` of what's found, each segment's by itself. None if that's better done by going through everything: when few of
+/// the rows with the best values are found, or very many have the same one, so that more than `tries` had to be looked at.
+fn Sort.climb(x: Sort, s: sic.index.Snapshot, found: Finder, most: u64, tries: u64) -> Option<Vec<Pile>> {
+    if most == 0 || x.rules.is_empty() { return .None }
+    let left = tries
+    match found.known(s) {
+        // Sorting few takes no longer than going through a column once.
+        .Few(_) => return .None
+        .Many { count, .. } => if count == 0 || most.saturating_mul(s.len()) / count > left { return .None }
+        _ => {}
+    }
+    let .Field(field) = x.rules[0].what else { return .None }
+    let .Some(field) = field else { return .None }
+    let down = x.rules[0].down
+    let rules: Vec<Vec<Within>> = [x.within(s.segment(j)) for j in 0..s.segments()]
+    let piles: Vec<Pile> = [Pile.new(r, most) for r in rules]
+    // The largest segment says how good the others' have to be.
+    let order: Vec<u64> = [j for j in 0..s.segments()]
+    order.sort_unstable_by { a, b => s.segment(b).docs.cmp(s.segment(a).docs) }
+    let enough: Option<Value> = .None
+    let room = sic.index.Room.new()
+    for j in order {
+        let segment = s.segment(j)
+        let .Some(column) = open(segment, field) else {
+            if enough.is_none() { return .None }
+            continue
+        }
+        if enough is .Some(v) {
+            let places = no_later(column, down, v)
+            let n = entries_in(column, places, left)
+            if n > left { return .None }
+            left -= n
+            let rows: Vec<u32> = []
+            column.rows(column.choose(places), mut room, mut rows)
+            found.keep_rows(s, j, mut rows)
+            for r in rows { piles[j].add(rules[j], r) }
+            continue
+        }
+        // Going through a column takes longer than asking about a few thousand rows.
+        let (all, least) = (Climb.new(column, down), std.num.max(most * 2 + 32, segment.docs.to_u64() / 1024))
+        let (looked, kept) = (0u64, 0u64)
+        while !piles[j].full() {
+            let .Some((from, to, n)) = all.next(least) else { return .None }
+            if n > left { return .None }
+            left -= n
+            let rows: Vec<u32> = []
+            column.rows(column.choose([(from, to)]), mut room, mut rows)
+            // A better value may have brought it already.
+            if column.several() { rows.retain { r => let p = place_for(column, down, r); p >= from && p < to } }
+            found.keep_rows(s, j, mut rows)
+            for r in rows { piles[j].add(rules[j], r) }
+            piles[j].prune()
+            looked += n
+            kept += rows.len()
+            // As many again for each one that's found, or twice as many if none was.
+            least = if kept == 0 { looked.saturating_mul(most * 2) } else { looked.saturating_mul(most) / kept }
+            if !piles[j].full() && least > left { return .None }
+        }
+        enough = .Some(x.rules[0].value(segment, piles[j].worst[piles[j].n]))
+    }
+    if enough.is_none() { .None } else { .Some(piles) }
+}
+
+/// How many entries have a value in one of these ranges of places, or a number above `most`.
+fn entries_in(c: sic.index.Column, places: [(u32, u32)], most: u64) -> u64 {
+    let n = 0u64
+    for (from, to) in places {
+        if from >= to { continue }
+        let w = c.walk(from)
+        while true {
+            n += w.count.to_u64()
+            if n > most { return n }
+            if w.place + 1 == to || !c.next(mut w) { break }
+        }
+    }
+    n
+}

@@ -1,5 +1,7 @@
 # sic
 
+[![Checks](https://github.com/sickerine/sic/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/sickerine/sic/actions/workflows/checks.yml?query=branch%3Amain)
+
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
 **Don't use it for real work yet.** There is no release, and the format of its files may still change. It can't read Meilisearch's data: give it a folder of its own and load a dump.
@@ -88,7 +90,8 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 | BM25, any word | **2.4× faster** | 1.1× slower | **1.5× faster** |
 | BM25, any word, all counted | **6.1× faster** | **the same** | **5.5× faster** |
 | BM25, any word, with a filter | 1.6× slower | **the same** | 3.0× slower |
-| how many match a filter | **1.6× faster** | **1.2× faster** | 12× slower |
+| how many match a filter asked before | **13× faster** | – | **1.7× faster** |
+| how many match a new filter | **3.7× faster** | **1.2× faster** | **1.2× faster** |
 | all records by author | **5.3× faster** | **2.9× faster** | **Elasticsearch failed** |
 
 | sic loads |  | Elasticsearch | sic |
@@ -113,7 +116,8 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 | BM25, any word | 3.8 | **1.6** | 11.3 | **8.3** |
 | BM25, any word, all counted | 17.7 | **2.9** | 75.6 | **11.2** |
 | BM25, any word, with a filter | 6.2 | 9.9 | 17.8 | 30.7 |
-| how many match a filter | 3.3 | **2.0** | 13.9 | **2.4** |
+| how many match a filter asked before | 3.3 | **0.25** | 13.9 | **0.28** |
+| how many match a new filter | 5.9 | **1.6** | 13.5 | **2.7** |
 | all records by author | 1,137 | **215** | 1,219 | **234** |
 
 | nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
@@ -126,7 +130,7 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 | BM25, any word | 43.2 | 48.5 | 65.7 | **64.4** |
 | BM25, any word, all counted | 48.0 | **48.9** | 112 | **59.7** |
 | BM25, any word, with a filter | 73.0 | **69.9** | 97.8 | **94.0** |
-| how many match a filter | 21.9 | **17.8** | 31.9 | **21.7** |
+| how many match a new filter | 21.9 | **17.8** | 31.9 | **21.7** |
 | all records by author | 1,414 | **494** | 1,530 | **559** |
 
 | 16 at once, answers a second | Elasticsearch | sic |
@@ -139,7 +143,8 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 | BM25, any word | 2,761 | **4,050** |
 | BM25, any word, all counted | 477 | **2,618** |
 | BM25, any word, with a filter | 2,168 | 713 |
-| how many match a filter | 25,928 | 2,231 |
+| how many match a filter asked before | 25,928 | **45,368** |
+| how many match a new filter | 2,495 | **2,972** |
 | all records by author | failed | **26.0** |
 
 </details>
@@ -222,7 +227,7 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 </details>
 <!-- end -->
 
-sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
+sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. **The times with nothing in memory are being measured again:** other programs had sic's files open, so some may have stayed in memory and sic's times may be too good. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
 
 ### Meilisearch
 

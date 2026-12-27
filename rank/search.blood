@@ -49,6 +49,11 @@ fn Page.full(page: Page, q: Query) -> bool {
     page.visited >= page.offset + page.limit && !page.whole
 }
 
+// A rule can lose documents that have every word, and then those that were ranked aren't enough for the page.
+fn Page.short(page: Page, q: Query) -> bool {
+    q.distinct.is_none() && page.visited < std.num.min(page.offset + page.limit, page.answer.total)
+}
+
 @derive(Copy)
 struct Place {
     row: u64
@@ -237,8 +242,10 @@ fn run_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
 /// The answer if there's a way to it that doesn't read the words of everything that matches.
 fn ready<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Option<Answer> {
     if listed(s, settings, q, parsed, start, false) is .Some((answer, _)) { return .Some(answer) }
+    if ranked_first(s, settings, q, parsed, start, false) is .Some((answer, _)) { return .Some(answer) }
     if by_column(s, settings, q, parsed, capacity, start, false) is .Some((answer, _)) { return .Some(answer) }
     if unlike(s, settings, q, parsed, capacity, start, false) is .Some((answer, _)) { return .Some(answer) }
+    if run_out(s, settings, q, parsed, start, false) is .Some((answer, _)) { return .Some(answer) }
     quick(s, settings, q, parsed, capacity, start)
 }
 
@@ -248,9 +255,16 @@ fn often<S: ?Discard + Source>(s: S, parsed: Parsed, least: u64) -> bool {
     for part in parsed.parts {
         let word = part.words[0]
         if word.len() > sic.text.MAX_WORD { return false }
-        if (if part.prefix { disk.prefix_postings(word).df() } else { disk.df(word) }) < least { return false }
+        if !(if part.prefix { disk.prefix_postings(word).df() >= least } else { disk.reaches(word, least) }) { return false }
     }
     true
+}
+
+/// Whether a rule about words comes after one that sorts. If not, no document has a higher score than one before it.
+fn sorts_first(order: [str]) -> bool {
+    let i = 0u64
+    while i < order.len && !order[i].contains(":") { i += 1 }
+    !only_sorts(order[i..order.len])
 }
 
 /// The answer with a threshold, if enough of the first documents reach it. Those before the last hit that don't are left out of
@@ -262,9 +276,9 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
     plain.offset = 0
     plain.page = .None
     plain.per_page = .None
-    let sorted = rules(settings, plain, parsed.parts.is_empty()).any({ rule => rule.contains(":") })
+    let sorted = sorts_first(rules(settings, plain, parsed.parts.is_empty()))
     let page = Page.new(s, q, settings.maximum)
-    // With a sort the first document of a value can fall short and a later one not.
+    // Then the first document of a value can fall short and a later one not.
     if sorted && (q.distinct.is_some() || page.whole) { return .None }
     // Pages with numbers need to know how many reach it, up to the maximum.
     let want = if page.whole { settings.maximum } else { page.offset + page.limit }
@@ -275,10 +289,21 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         if q.strategy == "last" { first.parts.truncate(1) }
         if !often(s, first, capacity) { return .None }
     }
+    let short = q.distinct.is_some() && Source.disk(s) is .Some(d) && page.seen.largest(d) < want
+    if page.whole && Source.disk(s) is .Some(disk) && reaching(s, disk, settings, q, parsed, threshold, start, if short && parsed.parts.len() == 1 { std.u64.MAX } else { TOGETHER }) is .Some((answer, all, _)) {
+        if q.distinct.is_some() { return .Some((answer, .Some(all))) }
+        page.answer.total = std.num.min(all.len(), settings.maximum)
+        plain.limit = std.num.min(page.offset + page.limit, page.answer.total)
+        if plain.limit <= page.offset { return .Some((page.answer, .Some(all))) }
+        let .Some(first) = ready(s, settings, plain, parsed, capacity, start) else { return .None }
+        if first.degraded { return .None }
+        for h in first.hits { page.put(h.clone()) }
+        return .Some((page.answer, .Some(all)))
+    }
     let more = settings.clone()
     more.maximum = settings.maximum + STEP
     let ids: Vec<u32> = []
-    if q.distinct.is_some() {
+    if q.distinct.is_some() && page.whole && !short {
         // Few documents may reach it, and looking for the distinct values of a whole page would then take long.
         let bare = plain.clone()
         bare.distinct = .None
@@ -295,10 +320,6 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
             return .Some((page.answer, .Some(ids)))
         }
     }
-    // With fewer values than that everything has to be gone through.
-    if page.whole && Source.disk(s) is .Some(disk) && page.seen.largest(disk) < want {
-        if reaching(s, disk, settings, q, parsed, threshold, start) is .Some((answer, all)) { return .Some((answer, .Some(all))) }
-    }
     for limit in [want, want + STEP] {
         plain.limit = limit
         let .Some(answer) = ready(s, more, plain, parsed, capacity, start) else { return .None }
@@ -311,7 +332,7 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
             } else if h.score < threshold { low += 1 } else { page.put(h.clone()); ids.push(h.doc) }
         }
         let all = answer.hits.len() < limit
-        // With no column sort, the first differing rule orders the
+        // Otherwise the first differing rule orders the
         // scores. Once one falls short, the rest fall short too.
         if low != 0 && !sorted {
             page.answer.total = page.visited
@@ -402,20 +423,22 @@ fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parse
     if q.threshold.is_some() && Source.disk(s) is .Some(disk) && passing(s, settings, q, parsed, 4096, start) is .Some((answer, every)) {
         if every is .Some(ids) { return (answer, .Some(sic.filter.Finder.of(disk, ids))) }
         if Page.new(s, q, settings.maximum).whole {
-            if reaching(s, disk, settings, q, parsed, q.threshold ?? 0.0, start) is .Some((_, ids)) { return (answer, .Some(sic.filter.Finder.of(disk, ids))) }
+            if reaching(s, disk, settings, q, parsed, q.threshold ?? 0.0, start) is .Some((_, ids, _)) { return (answer, .Some(sic.filter.Finder.of(disk, ids))) }
         }
         let plain = q.clone()
         plain.threshold = .None
         // Then the threshold changes nothing.
-        if !Page.new(s, q, settings.maximum).whole && !rules(settings, q, parsed.parts.is_empty()).any({ rule => rule.contains(":") }) {
+        if !Page.new(s, q, settings.maximum).whole && !sorts_first(rules(settings, q, parsed.parts.is_empty())) {
             let (same, found) = matching_kept(s, settings, plain, parsed, start, emit)
             answer.total = same.total
             return (answer, found)
         }
     }
     if listed(s, settings, q, parsed, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
+    if ranked_first(s, settings, q, parsed, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if by_column(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if unlike(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
+    if run_out(s, settings, q, parsed, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if q.threshold.is_none() && q.distinct.is_none() && fast_order(settings, q, parsed, true).is_empty() && Source.disk(s) is .Some(disk) {
         let windows = found(s, disk, settings, q, parsed, start)
         let all = sic.filter.Finder.among(disk, windows)

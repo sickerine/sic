@@ -108,12 +108,21 @@ def stop(process):
 
 
 def used(process):
-    """The processor time a running server has used, in seconds."""
+    """The processor time a running server has used, in seconds. sic does its work in a child of the process started here."""
     if sys.platform == "darwin":
-        minutes, seconds = subprocess.check_output(["ps", "-o", "time=", "-p", str(process.pid)], text=True).split(":")[-2:]
-        return int(minutes) * 60 + float(seconds)
-    with open(f"/proc/{process.pid}/stat") as f:
-        return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+        rows = [row.split() for row in subprocess.check_output(["ps", "-Ao", "pid=,ppid=,time="], text=True).splitlines()]
+        times = [time.split(":")[-2:] for pid, parent, time in rows if str(process.pid) in (pid, parent)]
+        return sum(int(minutes) * 60 + float(seconds) for minutes, seconds in times)
+    # Linux keeps a list for each thread of the children that this thread started.
+    pids = [process.pid]
+    for file in glob.glob(f"/proc/{process.pid}/task/*/children"):
+        with open(file) as f:
+            pids += f.read().split()
+    total = 0
+    for pid in pids:
+        with open(f"/proc/{pid}/stat") as f:
+            total += sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13]))
+    return total / os.sysconf("SC_CLK_TCK")
 
 
 def settle(process):
