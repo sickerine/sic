@@ -50,6 +50,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - search rules, foreign keys, editing documents by function, network, and other experimental features than `containsFilter`;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs;
 - values of a field that could be sorted by before it could be filtered by: Meilisearch's `/facet-search` finds none of them until documents are added;
+- `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
 
 What it lets differ, because it's different in two runs of Meilisearch as well:
