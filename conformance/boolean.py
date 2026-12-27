@@ -8,15 +8,19 @@ from urllib.parse import quote
 from ask import Client
 from engine import Engine
 
-WORDS = "heart lung cancer risk trial care health".split()
+WORDS = "heart hearts lung cancer risk risks trial trials care caring health".split()
+# Each with whether words find their other forms.
 SEARCHES = [
-    ("heart AND lung", lambda w: {"heart", "lung"} <= w),
-    ("heart lung", lambda w: {"heart", "lung"} <= w),
-    ("(heart OR lung) NOT cancer", lambda w: bool({"heart", "lung"} & w) and "cancer" not in w),
-    ("hea* care", lambda w: bool({"heart", "health"} & w) and "care" in w),
-    ("NOT heart", lambda w: "heart" not in w),
-    ("zebra", lambda w: False),
-    ("", lambda w: True),
+    ("heart AND lung", False, lambda w: {"heart", "lung"} <= w),
+    ("heart lung", False, lambda w: {"heart", "lung"} <= w),
+    ("(heart OR lung) NOT cancer", False, lambda w: bool({"heart", "lung"} & w) and "cancer" not in w),
+    ("hea* care", False, lambda w: bool({"heart", "hearts", "health"} & w) and "care" in w),
+    ("NOT heart", False, lambda w: "heart" not in w),
+    ("zebra", False, lambda w: False),
+    ("", False, lambda w: True),
+    ("hearts AND trial", True, lambda w: bool({"heart", "hearts"} & w) and bool({"trial", "trials"} & w)),
+    ("(caring OR lung) NOT risks", True, lambda w: bool({"care", "caring", "lung"} & w) and not {"risk", "risks"} & w),
+    ("\"trial\" care", True, lambda w: "trial" in w and bool({"care", "caring"} & w)),
 ]
 
 
@@ -27,12 +31,12 @@ def make(count):
 
 
 def combinations(c, path, records):
-    for text, fits in SEARCHES:
+    for text, forms, fits in SEARCHES:
         truth = [d for d in records if fits(set((d["title"] + " " + d["text"]).split()))]
         ids = {d["id"] for d in truth}
 
         def ask(**more):
-            return c.call("POST", path + "/search", {"boolean": text, "attributesToRetrieve": ["id"], **more})
+            return c.call("POST", path + "/search", {"boolean": text, "wordForms": forms, "attributesToRetrieve": ["id"], **more})
 
         # The number is exact, whatever part of it can be had.
         assert ask(limit=0)["estimatedTotalHits"] == len(truth), text
@@ -70,11 +74,12 @@ def combinations(c, path, records):
 
         titles = [d for d in records if fits(set(d["title"].split()))]
         assert ask(attributesToSearchOn=["title"], limit=0)["estimatedTotalHits"] == len(titles), text
-        got = c.call("GET", f"{path}/search?boolean={quote(text)}&limit=30")
+        got = c.call("GET", f"{path}/search?boolean={quote(text)}&limit=30&wordForms={str(forms).lower()}")
         assert got["estimatedTotalHits"] == len(truth) and [h["id"] for h in got["hits"]] == [h["id"] for h in page["hits"]]
 
-    many = c.call("POST", "/multi-search", {"queries": [{"indexUid": "books", "boolean": t, "limit": 0} for t, _ in SEARCHES]})["results"]
-    assert [m["estimatedTotalHits"] for m in many] == [c.call("POST", path + "/search", {"boolean": t, "limit": 0})["estimatedTotalHits"] for t, _ in SEARCHES]
+    alike = [{"boolean": t, "wordForms": forms, "limit": 0} for t, forms, _ in SEARCHES]
+    many = c.call("POST", "/multi-search", {"queries": [{"indexUid": "books", **q} for q in alike]})["results"]
+    assert [m["estimatedTotalHits"] for m in many] == [c.call("POST", path + "/search", q)["estimatedTotalHits"] for q in alike]
     union = [d for d in records if {"heart"} & set((d["title"] + " " + d["text"]).split()) or "lung" in d["title"].split()]
     both = c.call("POST", "/multi-search", {"federation": {"limit": 100}, "queries": [{"indexUid": "books", "boolean": "heart"}, {"indexUid": "books", "boolean": "title:lung"}]})
     assert both["estimatedTotalHits"] == len(union) and {h["id"] for h in both["hits"]} <= {d["id"] for d in union}, both["estimatedTotalHits"]
@@ -90,9 +95,15 @@ def mistakes(c, path):
     ]:
         x = c.call("POST", path + "/search", body, 400)
         assert (x["code"], x["message"]) == ("invalid_search_boolean", message), x
+    for body, message in [
+        ({"q": "heart", "wordForms": True}, "`wordForms` can only be used together with `boolean`."),
+        ({"boolean": "heart", "wordForms": "yes"}, "Invalid value type at `.wordForms`: expected a boolean, but found a string: `\"yes\"`"),
+    ]:
+        x = c.call("POST", path + "/search", body, 400)
+        assert (x["code"], x["message"]) == ("invalid_search_word_forms", message), x
     # Whoever makes a mistake without it is told what Meilisearch tells.
     x = c.call("POST", path + "/search", {"bolean": "heart"}, 400)
-    assert "`boolean`" not in x["message"], x
+    assert "`boolean`" not in x["message"] and "`wordForms`" not in x["message"], x
 
 
 def pasted(c, path):
@@ -168,10 +179,10 @@ def check(binary, folder):
         assert c.call("POST", path + "/search", top)["hits"] == first
         assert c.call("POST", path + "/ask", top)["hits"] == first
         assert c.call("POST", path + "/ask", {"boolean": "heart[ti]"})["booleanRead"]["boolean"] == "title:heart"
-        forms = c.call("POST", path + "/ask", {"boolean": "trials", "wordForms": True})["estimatedTotalHits"]
-        assert forms == c.call("POST", path + "/ask", {"boolean": "trial"})["estimatedTotalHits"] > 0
-        assert c.call("POST", path + "/ask", {"boolean": "trials"})["estimatedTotalHits"] == 0
-        assert c.call("POST", path + "/ask", {"boolean": "\"trials\"", "wordForms": True})["estimatedTotalHits"] == 0
+        for text in "trials", "\"trials\"":
+            for forms in {}, {"wordForms": True}:
+                q = {"boolean": text, "showRankingScore": True, **forms}
+                assert c.call("POST", path + "/ask", q)["hits"] == c.call("POST", path + "/search", q)["hits"] != []
     finally:
         engine.stop()
 
