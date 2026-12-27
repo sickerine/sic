@@ -28,7 +28,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
-  without them. See [late.blood](late.blood).
+  without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
+  close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
@@ -46,7 +47,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   `b.delete(key: str)` and `b.clear()` remove one or all. With `create` false, missing keys are counted but skipped.
 - `change.durability` is normally empty. If the directory sync fails twice after the
   manifest rename, the write is already visible. Report this warning while using
-  the returned outcomes. A crash may lose the change until the next successful sync.
+  the returned outcomes. A crash may lose the change until `store.settle()` or the next write succeeds.
 - `change.outcomes` has one result per operation. Each file counts distinct keys. A rejected
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
   cancellation of the current write, which fails with `aborted` before publication.
@@ -109,14 +110,18 @@ p.is_empty() -> bool
 p.summarized() -> bool
 p.df() -> u64
 p.select(tag: u32)
+p.many() -> bool
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
+p.bitmap_until(s: Snapshot, w: Window, stop: () -> bool) -> Vec<u64>
 p.may_start(s: Snapshot, w: Window, field: u16) -> bool
 p.possible_whole(s: Snapshot, w: Window) -> Vec<u64>
 p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
+p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0) -> Vec<u64>
 p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
 p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
+p.filtered_until(s: Snapshot, w: Window, bits: [u64], stop: () -> bool, emit: (u32, u32, u16, u16) -> ()) -> bool
 p.combined(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32) -> ())
 p.counted(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
@@ -155,11 +160,20 @@ of each matching spelling in that field. With a selection of rows it can
 also visit later occurrences.
 These calls ignore the cursor position and leave it unchanged.
 
+`many` signals a large number of lists. For those, ranking can read up
+to 16 consecutive windows at once, spending at most 128 KiB per bitmap
+to avoid reopening every list in every window. `bitmap_until` and
+`filtered_until` poll the caller between groups of lists. If interrupted,
+the former returns an empty vector and the latter returns false, in which
+case the caller discards the occurrences already received.
+
 `possible_starts` keeps candidates for a match in the requested field and
 at position zero in any field. Two different occurrences can supply these,
-even when one is a prefix extension. `possible_whole` keeps blocks that may
-contain a match in a one-word field. Both return supersets. Pass the result
-to `counted` to check the fields and positions of the surviving rows.
+even when one is a prefix extension. `starts_in` checks both conditions
+exactly, optionally accepting positions up to and including `max`.
+`possible_whole` keeps blocks that may contain a match in a one-word
+field. Pass candidate sets to `counted` to check the fields and positions
+of the surviving rows.
 
 For lists of at least 128 documents, SEG8 uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.

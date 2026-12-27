@@ -11,14 +11,16 @@ fn Plan.extension(p: Plan) -> u64 {
 // Read a window of survivors by document number. On a union, advancing
 // the heap to each hit can cost more than one scan of all its lists.
 fn Pool.load(mut pool: Pool, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64],
-    terminal: u64, ends: [u64], settings: Settings, q: Query) {
+    terminal: u64, ends: [u64], settings: Settings, q: Query, since: u64) -> bool {
     let start = pool.docs.len()
-    let rows = Vec.filled<u32>(65536, 0)
+    // One row number per 64 documents. Within a word the number
+    // of earlier set bits gives the index in document order.
+    let rows = Vec.filled<u32>(bits.len, 0)
     for i in 0..bits.len {
         let mask = bits[i]
+        rows[i] = pool.docs.len().to_u32()
         while mask != 0 {
             let at = i * 64 + mask.trailing_zeros()
-            rows[at] = pool.docs.len().to_u32()
             pool.rows.push(Place { row: pool.docs.len() })
             pool.docs.push(Document { id: w.start + at.to_u32(), positions: Vec.filled<Vec<sic.index.Position>>(p.words.len(), []) })
             mask &= mask - 1
@@ -26,12 +28,19 @@ fn Pool.load(mut pool: Pool, p: Plan, disk: sic.index.Snapshot, w: sic.index.Win
     }
     for i in 0..p.cursors.len() {
         let wanted = if i == terminal { ends } else { bits }
-        p.cursors[i].filtered(disk, w, wanted) { id, _, field, at =>
-            let row = rows[(id - w.start).to_u64()].to_u64()
+        if settings.over(since) { return false }
+        let done = p.cursors[i].filtered_until(disk, w, wanted, { => settings.over(since) }) { id, _, field, at =>
+            let bit = (id - w.start).to_u64()
+            let row = rows[bit >> 6].to_u64() + (bits[bit >> 6] & ((1u64 << (bit & 63)) - 1)).popcount()
             pool.docs[row].positions[i].push(sic.index.Position { field, at })
         }
+        if !done { return false }
     }
-    for i in start..pool.docs.len() { pool.docs[i].match_terms(p, settings, q) }
+    for i in start..pool.docs.len() {
+        if i % 64 == 0 && settings.over(since) { return false }
+        pool.docs[i].match_terms(p, settings, q)
+    }
+    true
 }
 
 // Once a single path wins, copy just its terms. A leading typo rule
@@ -66,21 +75,18 @@ fn Plan.spellings(p: Plan, count: u64, unique: Option<Path>, all: bool) -> Plan 
 
 // Trying the best field and position first pays for a common opening
 // word. The page still has to prove that the two costs are zero.
-fn try_starts(settings: Settings, cursor: sic.index.Postings, k: u64) -> bool {
-    k != 0 && settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0 && cursor.df() / 8192 >= k
+fn try_starts(settings: Settings, rows: u64, k: u64) -> bool {
+    k != 0 && settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0 && rows / 8192 >= k
 }
 
-// On two common terms a scan of the best field often fills the page.
-// With a rare term the ordinary intersection is already small.
-priv fn Plan.common_pair(p: Plan, rows: u64, fields: u64, k: u64) -> bool {
-    let left = p.cursors[0].df()
-    if left / 128 / fields < k || left < rows / 4 { return false }
+// Estimate how many rows meet both terms before checking fields.
+// The estimate only decides whether to try a smaller set first.
+priv fn Plan.overlap(p: Plan, rows: u64) -> (u64, u64) {
+    if rows == 0 { return (0, 0) }
     let right = 0u64
-    for f in p.terms[1].forms {
-        right += p.cursors[f.words[0]].df()
-        if right >= rows / 4 && right / 128 / fields >= k { return true }
-    }
-    false
+    for f in p.terms[1].forms { right += p.cursors[f.words[0]].df() }
+    let left = std.num.min(rows, p.cursors[0].df())
+    (std.num.min(left, right), std.num.min(rows, right).saturating_mul(left) / rows)
 }
 
 // What the winning paths have no say in.
@@ -132,19 +138,35 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
     if q.fields.is_none() && !joined && !split && leading && known.is_empty() && p.count == 2 && edits == 0 && job.order.len() >= typo + 4 && job.order[typo + 3] == "wordPosition" &&
         job.order[typo + 1] == "proximity" && job.order[typo + 2] == "attributeRank" &&
         !settings.fields.is_empty() && settings.weight(0) == 0 && (settings.fields.len() == 1 || settings.weight(1) != 0) &&
-        p.terms[0].start == 0 && (settings.fields.len() == 1 || p.cursors[p.cursors.len() - 1].summarized() ||
-            p.common_pair(disk.len(), settings.fields.len(), k)) {
-        let initial: u64 = if settings.fields.len() == 1 { 2 }
-            else if p.terms[0].forms.len() == 1 && try_starts(settings, p.cursors[0], k) { 0 }
-            else if p.cursors[p.cursors.len() - 1].summarized() { 1 }
-            else { base.maxima[typo + 3].to_u64() - 1 }
-        let (first, through) = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, initial)
-        if first.best.len() == k && first.best[k - 1].costs[typo + 1] == 0 && first.best[k - 1].costs[typo + 2] == 0 {
-            let limit = first.best[k - 1].costs[typo + 3].to_u64()
-            if limit <= through { return first }
-            // Even if the first pass missed the page, its last hit is
-            // an upper bound. No worse field or position can displace it.
-            return job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, limit).0
+        p.terms[0].start == 0 {
+        let (less, estimate) = p.overlap(disk.len())
+        let single = settings.fields.len() == 1
+        let summary = p.cursors[p.cursors.len() - 1].summarized()
+        // A scan restricted to the best field pays only when neither
+        // posting list is selective enough to start from its intersection.
+        if single || summary || less >= disk.len() / 4 && less / 128 / settings.fields.len() >= k {
+            // A failed position trial costs a second scan. Try the
+            // narrowest bound only if the estimated intersection can
+            // fill many pages. A stored prefix makes the second scan
+            // cheaper, even if fewer rows survive the intersection.
+            let bound: u64 = if single { 2 }
+                else if p.terms[0].forms.len() == 1 && try_starts(settings, estimate, k) { 0 }
+                else if summary { 1 }
+                else { base.maxima[typo + 3].to_u64() - 1 }
+            while !settings.over(job.start) {
+                let (first, through) = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, bound)
+                if first.best.len() == k && first.best[k - 1].costs[typo + 1] == 0 && first.best[k - 1].costs[typo + 2] == 0 {
+                    let limit = first.best[k - 1].costs[typo + 3].to_u64()
+                    if limit <= through { return first }
+                    // The last hit gives an upper bound even when the first
+                    // pass missed the page. Include all ties at that cost.
+                    return job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, limit).0
+                }
+                // Only the first two bounds can be tested in the posting
+                // scan. Higher costs require reading every position.
+                if bound != 0 { break }
+                bound = 1
+            }
         }
     }
     let result = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, known).0
@@ -402,11 +424,13 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         // perfect prefix hit. Only a literal could beat the page, even
         // if its best proximity witness comes from an extension.
         let bound = limit
+        let need_position = false
         if first && top.best.len() == k {
             let last = top.best[k - 1].costs
             if last[start] == 0 && last[start + 1] == 0 {
                 bound = std.num.min(limit, last[start + 2].to_u64())
                 if exact_last && bound == 0 {
+                    need_position = last[start + 2] == 0 && last[start + 3] <= 1
                     let exact = p.cursors[literal.words[1]].bitmap(disk, w)
                     for j in 0..1024 { bits[j] &= exact[j] }
                 }
@@ -421,13 +445,26 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         }
         for t in p.terms {
             if steps || !known.is_empty() && !ranked { break }
-            // Once field and position cost zero, the first word must
-            // appear in the leading field and start some field. The
-            // two occurrences need not be in the same field. For a
-            // trial at cost zero, wide checks the last hit before it
-            // accepts the page. Otherwise every tie stays in play.
-            if first && t.first == 0 && bound == 0 && t.forms.len() == 1 && settings.fields.len() > 1 {
-                let starts = p.cursors[t.forms[0].words[0]].starts_in(disk, w, settings.fields[0])
+            // To tie a literal prefix, the second word has to occur at
+            // its own query position. This can be a different field from
+            // either word's best field or their adjacent occurrences.
+            if need_position && t.first == 1 {
+                let positions = Vec.filled<u64>(bits.len(), 0)
+                p.cursors[literal.words[1]].filtered(disk, w, bits) { id, _, _, at =>
+                    if bucket(at.to_u64()) == literal.positions[1] {
+                        let row = (id - w.start).to_u64()
+                        positions[row >> 6] |= 1u64 << (row & 63)
+                    }
+                }
+                for j in 0..bits.len() { bits[j] &= positions[j] }
+                if !bits.any({ x => x != 0 }) { break }
+            }
+            // The first word must be in the best field and close
+            // enough to the start of some field. These need not be
+            // the same occurrence. A penalty of one allows position
+            // one and no later position.
+            if first && t.first == 0 && (bound == 0 || bound == 1 && limit == 1) && t.forms.len() == 1 && settings.fields.len() > 1 {
+                let starts = p.cursors[t.forms[0].words[0]].starts_in(disk, w, settings.fields[0], bound.to_u16())
                 for j in 0..bits.len() { bits[j] &= starts[j] }
                 if !bits.any({ x => x != 0 }) { break }
                 continue
@@ -451,6 +488,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             let field = ranked || first && settings.fields.len() > 1
             let union = t.candidates(p, disk, w, if field { .Some(settings.fields[0]) } else { .None }, if first && field { bits.view_of() } else { bits[..0] })
             for j in 0..1024 { bits[j] &= union[j] }
+            if !bits.any({ x => x != 0 }) { break }
         }
         if !bits.any({ x => x != 0 }) { continue }
         // A pair can fill the page with perfect proximity and field

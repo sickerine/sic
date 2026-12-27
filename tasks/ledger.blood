@@ -35,11 +35,12 @@ fn Ledger.close(move l: Ledger) needs { std.sys.Fs } {
 fn replay(path: str) -> (Queue, Catalog) needs { std.sys.Fs } fails { Error } {
     let q = Queue.new(Log.open(path)?)
     errdefer Queue.close(move q)
+    q.log.keep()
     let c = Catalog.new()
     let log = Log.open(path)?
     defer Log.close(move log)
     let last: u64 = 0
-    let end: u64 = log.each { record, at =>
+    let end: u64 = log.each(log.end) { record, at =>
         last = at
         // What a batch committed counts only with the batch.
         if record[0] == BATCH { q.commits.accept() } else { q.commits.awaiting.clear() }
@@ -59,12 +60,19 @@ fn replay(path: str) -> (Queue, Catalog) needs { std.sys.Fs } fails { Error } {
 
 /// Waits until everything written so far is on disk.
 fn Ledger.settle(l: Ledger, n: u64) needs { std.sys.Fs } fails { Error } {
-    Shared.with_mutex(l.flusher) { mut f => f.reach(n) { => Shared.with_mutex(l.queue) { mut q => q.written } }? }
+    Shared.with_mutex(l.flusher) { mut f => f.reach(n, l.queue)? }
+}
+
+/// Refuses to write anything new if the disk still can't make safe what's there.
+priv fn Ledger.check(l: Ledger) needs { std.sys.Fs } fails { Error } {
+    let failed: Option<u64> = Shared.with_mutex(l.queue) { mut q => if q.log.failed { .Some(q.written) } else { .None } }
+    if failed is .Some(n) { l.settle(n)? }
 }
 
 /// Adds a task and tells its uid and when it was enqueued. `make` is given the uid and the queue, to
 /// refuse the task or to finish what it's about. `body` has its documents if they're to be in the log.
 fn Ledger.add(l: Ledger, metadata: Option<str>, body: [u8], make: |Queue, u32| -> Job fails E) -> (u32, i64, Job) needs { std.sys.Fs, std.sys.Clock } fails { Error, E } {
+    l.check()?
     let (uid, at, job, n) = Shared.with_mutex(l.queue) { mut q =>
         let uid: u32 = q.next_uid()
         let job: Job = make(q, uid)?
@@ -76,16 +84,19 @@ fn Ledger.add(l: Ledger, metadata: Option<str>, body: [u8], make: |Queue, u32| -
     (uid, at, job)
 }
 
-/// Changes the catalog right away. `make` looks at it and tells what is to be changed, and the answer.
+/// Changes the catalog right away. `make` looks at it and tells what is to be changed, and the answer. If the disk fails
+/// after the change was written, it counts nevertheless, as it will after a start.
 fn Ledger.change(l: Ledger, make: |Catalog| -> (Vec<Change>, str) fails E) -> str needs { std.sys.Fs } fails { Error, E } {
     Shared.with_mutex(l.turn) { mut _ =>
+        l.check()?
         let (changes, answer) = Shared.with_mutex(l.catalog) { mut c => make(c)? }
         let n: u64 = Shared.with_mutex(l.queue) { mut q =>
             for x in changes { let _ = q.append(change_record(x), KEPT_LAST)? }
             q.written
         }
-        l.settle(n)?
+        let safe = try l.settle(n)
         Shared.with_mutex(l.catalog) { mut c => for x in changes { c.apply(x) } }
+        safe?
         answer
     }
 }
@@ -105,13 +116,17 @@ fn Ledger.note(l: Ledger, make: |Catalog| -> Vec<Change>) needs { std.sys.Fs } f
     }
 }
 
-/// Ends the batch that's being processed. A rewrite must not come between writing and publishing.
+/// Ends the batch that's being processed. If the disk fails, the same call goes on with what's written already. A rewrite
+/// must not come between writing and publishing.
 fn Ledger.finish(l: Ledger, endings: [Ending], effects: Effects, finished: i64, stats: std.json.Value) needs { std.sys.Fs } fails { Error } {
     Shared.with_mutex(l.turn) { mut _ =>
-        let ((record, at), n) = Shared.with_mutex(l.queue) { mut q => (q.finish(endings, effects, finished, stats)?, q.written) }
+        let n: u64 = Shared.with_mutex(l.queue) { mut q =>
+            if q.ended is .None { q.ended = .Some(q.finish(endings, effects, finished, stats)?) }
+            q.written
+        }
         l.settle(n)?
         Shared.with_mutex(l.catalog) { mut c =>
-            Shared.with_mutex(l.queue) { mut q => c.apply_all(q.publish(record, at)) }
+            Shared.with_mutex(l.queue) { mut q => if std.mem.take(mut q.ended) is .Some((record, at)) { c.apply_all(q.publish(record, at)) } }
         }
     }
 }
@@ -125,7 +140,10 @@ fn Ledger.rewrite(l: Ledger) needs { std.sys.Fs } fails { Error } {
     Shared.with_mutex(l.turn) { mut _ =>
         Shared.with_mutex(l.catalog) { mut c =>
             Shared.with_mutex(l.flusher) { mut f =>
+                // Only what's safe can be relied on to be read as it was written.
+                f.reach(Shared.with_mutex(l.queue) { mut q => q.written }, l.queue)?
                 Shared.with_mutex(l.queue) { mut q =>
+                    if q.ended is .Some(_) { fail internal("A batch is just ending.") }
                     write_anew(next, q, c)?
                     let (fresh, _) = replay(next)?
                     errdefer Queue.close(move fresh)
@@ -135,16 +153,20 @@ fn Ledger.rewrite(l: Ledger) needs { std.sys.Fs } fails { Error } {
                     fresh.resume(q)
                     fresh.changes = q.changes
                     fresh.written = q.written
+                    fresh.log.synced(fresh.log.end)
                     again.safe = q.written
+                    again.path = l.path.clone()
+                    again.moved = true
                     std.mem.swap(mut fresh.recent, mut q.recent)
                     std.mem.swap(mut fresh.commits.new, mut q.commits.new)
                     std.mem.swap(mut fresh.bell, mut q.bell)
                     std.mem.swap(mut fresh, mut q)
                     std.mem.swap(mut again, mut f)
-                    settle(l.path)?
                     Queue.close(move fresh)
                     Flusher.close(move again)
                 }
+                settle(l.path)?
+                f.moved = false
             }
         }
     }

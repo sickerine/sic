@@ -168,6 +168,39 @@ struct Intersections {
     unranked: Vec<u32> = []
 }
 
+// One extension of the final word, local to a single pass. Amortize
+// opening a large union over at most 128 KiB of document numbers.
+struct Suffix {
+    slot: u64 = GAP
+    first: u64 = 0
+    bits: Vec<u64> = []
+}
+
+// Only the trailing word has a private prefix cursor. Frequency can
+// reach it after dropping earlier words, even if no full path matches.
+fn Plan.suffix(p: Plan, q: Query) -> Suffix {
+    if p.count < 2 || q.strategy == "frequency" { return Suffix {} }
+    Suffix { slot: p.extension() }
+}
+
+priv fn wider(w: sic.index.Window, disk: sic.index.Snapshot) -> sic.index.Window {
+    sic.index.Window { start: w.start, end: std.num.min(w.start.to_u64() + (16 << 16), disk.windows() << 16) }
+}
+
+priv fn Suffix.read(mut x: Suffix, p: Plan, slot: u64, disk: sic.index.Snapshot, w: sic.index.Window, stop: () -> bool) -> Vec<u64> {
+    if slot != x.slot || !p.cursors[slot].many() { return p.cursors[slot].bitmap(disk, w) }
+    let at = w.start.to_u64() >> 6
+    if at < x.first || at + 1024 > x.first + x.bits.len() {
+        if stop() { return p.cursors[slot].bitmap(disk, w) }
+        x.first = at
+        x.bits = p.cursors[slot].bitmap_until(disk, wider(w, disk), stop)
+        // Finish this window normally. The outer loop still decides
+        // whether to rank, count only or stop at the next boundary.
+        if x.bits.is_empty() { return p.cursors[slot].bitmap(disk, w) }
+    }
+    x.bits[at - x.first..at - x.first + 1024].to_vec()
+}
+
 // When full-length, zero-edit hits fill the page, no join or split can
 // win. The unjoined path also sets the largest possible typo maximum:
 // each joined term allows at most one edit in addition to its join cost.
@@ -191,6 +224,7 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
     }
     p.complete(disk)
     let total: u64 = 0
+    let suffix = Suffix { slot: p.extension() }
     for n in 0..disk.windows() {
         if settings.over(start) { return false }
         let w = sic.index.Window.new(n)
@@ -210,10 +244,11 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         }
         if seen.full.count < k || seen.full.count <= capacity {
             for i in 1..words.len() {
+                if !bits.any({ x => x != 0 }) { break }
                 let t = p.terms[words[i]].forms.view_of()
                 let hits = p.cursors[t[0].words[0]].bitmap(disk, w)
-                if t.len > 1 {
-                    let more = p.cursors[t[1].words[0]].bitmap(disk, w)
+                if t.len > 1 && needs_more(bits, hits) {
+                    let more = suffix.read(p, t[1].words[0], disk, w) { => settings.over(start) }
                     for j in 0..1024 { hits[j] |= more[j] }
                 }
                 for j in 0..1024 { bits[j] &= hits[j] }
@@ -229,6 +264,11 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         // With few documents allowed there won't be enough.
         if n >= 3 && total * disk.windows() / (n + 1) < settings.maximum / 4 { return false }
     }
+    false
+}
+
+priv fn needs_more(bits: [u64], hits: [u64]) -> bool {
+    for i in 0..bits.len { if bits[i] & ~hits[i] != 0 { return true } }
     false
 }
 
@@ -277,10 +317,31 @@ fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window,
     result
 }
 
+// A match of the final prefix can improve a path only after all
+// preceding words, allowing joins, and only outside the literal.
+priv fn Plan.needs_prefix(p: Plan, before: u64, terms: [Membership], literal: [u64]) -> bool {
+    for j in 0..1024 {
+        let reach: [u64; 10] = [0; 10]
+        reach[0] = if literal.len == 0 { std.u64.MAX } else { ~literal[j] }
+        for i in 0..terms.len {
+            let start = p.terms[i].first
+            let end = start + p.terms[i].size
+            if end <= before { reach[end] |= reach[start] & terms[i].any[j] }
+        }
+        if reach[before] != 0 { return true }
+    }
+    false
+}
+
+fn Plan.members(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window) -> Vec<Membership> {
+    let suffix = Suffix {}
+    p.batch(disk, w, mut suffix, false, false, .None, { => false })
+}
+
 // With trailing words optional, every path starts at word zero. Its
 // first term alone is also a valid path. No suffix can add a document
 // to this union, so check it before looking up the remaining spellings.
-fn Plan.members(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, last: bool = false, expired: bool = false, fields: Option<Vec<u16>> = .None) -> Vec<Membership> {
+fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix: Suffix, last: bool, expired: bool, fields: Option<Vec<u16>>, stop: () -> bool) -> Vec<Membership> {
     let slots = Vec.filled<Vec<u64>>(p.cursors.len(), [])
     let terms: Vec<Membership> = []
     let any = false
@@ -292,6 +353,17 @@ fn Plan.members(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, last: bo
         for f in t.forms {
             for i in f.words {
                 if !slots[i].is_empty() { continue }
+                if i == suffix.slot && f.indexed_prefix && t.size == 1 && t.first + 1 == p.count {
+                    let literal = t.forms[0].words[0]
+                    if !p.needs_prefix(t.first, terms, slots[literal]) {
+                        slots[i] = Vec.filled<u64>(1024, 0)
+                        continue
+                    }
+                    if fields.is_none() {
+                        slots[i] = suffix.read(p, i, disk, w, stop)
+                        continue
+                    }
+                }
                 slots[i] = if fields is .Some(ids) { p.in_fields(disk, w, i, ids) }
                            else { p.cursors[i].bitmap(disk, w) }
             }
@@ -426,6 +498,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         buckets[0] = std.mem.replace(mut seen.full, Bucket {})
         wins[0] = true
     }
+    let suffix = job.plan.suffix(q)
     for n in seen.windows..disk.windows() {
         let expired = settings.over(job.start)
         // Once the best bucket overflows, wide selection will read it
@@ -436,7 +509,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         if !facets && total >= settings.maximum && count_only { break }
         let w = sic.index.Window.new(n)
         let last = q.strategy == "last"
-        let members = job.plan.members(disk, w, last, count_only, q.fields)
+        let members = job.plan.batch(disk, w, mut suffix, last, count_only, q.fields) { => settings.over(job.start) }
         let allowed: Vec<u64> = []
         if members.is_empty() || !Source.allows(s, w, mut allowed) {
             if facets { emit(w, []) }
@@ -519,6 +592,13 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 if t.size == 1 && t.first < kept && !t.forms.is_empty() && t.forms[0].edits == 0 { ready += 1 }
             }
             prefer_wide = ready == kept
+            // A prefix with thousands of lists costs more to reopen
+            // in each window than to score the saved ids together.
+            let ids = buckets[i].ids.view_of()
+            if ids.len == buckets[i].count && selected.len() + ids.len <= job.capacity &&
+                ids[0] >> 16 != ids[ids.len - 1] >> 16 && job.plan.cursors.any({ c => c.many() }) {
+                prefer_wide = false
+            }
             for i in 0..job.order.len() { if job.order[i] == "exactWords" && !only_sorts(job.order.slice(i + 1, job.order.len())) { prefer_wide = false } }
         }
         if buckets[i].count + selected.len() > job.capacity || prefer_wide {
@@ -617,19 +697,25 @@ fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Q
     let selected = some.to_vec()
     selected.sort_unstable()
     if bulk {
+        let many = job.plan.cursors.any({ c => c.many() })
         let i: u64 = 0
         while i < selected.len() {
             if settings.over(job.start) { return .None }
             let w = sic.index.Window.new(selected[i].to_u64() >> 16)
-            let bits = Vec.filled<u64>(1024, 0)
-            let ends = if terminal != GAP { Vec.filled<u64>(1024, 0) } else { [] }
+            if many {
+                w = wider(w, disk)
+                w.end = std.num.min(w.end, selected[selected.len() - 1].to_u64() + 1)
+            }
+            let size = (w.end - w.start.to_u64() + 63) >> 6
+            let bits = Vec.filled<u64>(size, 0)
+            let ends = if terminal != GAP { Vec.filled<u64>(size, 0) } else { [] }
             while i < selected.len() && selected[i].to_u64() < w.end {
                 let at = (selected[i] - w.start).to_u64()
                 bits[at >> 6] |= 1u64 << (at & 63)
                 if terminal != GAP && full.contains(selected[i]) { ends[at >> 6] |= 1u64 << (at & 63) }
                 i += 1
             }
-            pool.load(job.plan, disk, w, bits, terminal, ends, settings, q)
+            if !pool.load(job.plan, disk, w, bits, terminal, ends, settings, q, job.start) { return .None }
         }
     } else {
         let cursors = job.plan.cursors.clone()
