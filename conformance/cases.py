@@ -78,6 +78,8 @@ class Maker:
     def __init__(self, seed, documents=None, whole=False, skip=()):
         self.random = random.Random(seed)
         self.given, self.whole = documents, whole
+        # Meilisearch finds no values of a field that could be sorted by before it could be filtered by.
+        self.unfindable = set()
         self.topics = [topic for topic in WORDS if topic not in skip]
         self.words, self.known, self.used = [], {}, []
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
@@ -262,7 +264,9 @@ class Maker:
         words = lambda most: [self.word() for _ in range(self.random.randint(0, most))]
         size = self.random.randint
         if name in ("displayedAttributes", "searchableAttributes"):
-            return self.pick(["*"], [self.pattern() for _ in range(size(1, 4))], self.some(self.names, 1, 5), self.some(self.names, 1))
+            some = self.pick(["*"], [self.pattern() for _ in range(size(1, 4))], self.some(self.names, 1, 5), self.some(self.names, 1))
+            # Meilisearch shows the vectors that a search asks for only if they aren't displayed.
+            return some + ["_vectors"] if name == "displayedAttributes" and self.chance(0.3) else some
         if name == "filterableAttributes":
             rules = self.some(self.names, len(self.names) // 2) + (["_geo", "_geojson"] if self.geo else [])
             for _ in range(self.pick(0, 0, 1, 2)):
@@ -329,6 +333,8 @@ class Maker:
 
     def set(self, name):
         """A new value for a setting of index `a`."""
+        if name == "filterableAttributes":
+            self.unfindable |= set(self.allowed("sortableAttributes")) - set(self.allowed(name))
         self.current[name] = self.setting(name)
         return self.current[name]
 
@@ -493,6 +499,8 @@ class Maker:
 
     def facet_search(self):
         path = self.path("filterableAttributes")
+        if any((path + ".").startswith(name + ".") for name in self.unfindable):
+            path = "nope"
         body = {"facetName": path}
         if self.chance(0.75):
             value = self.random.choice(self.known.get(path) or [self.word()])
