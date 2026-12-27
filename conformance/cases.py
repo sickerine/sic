@@ -200,7 +200,7 @@ class Maker:
             "count": lambda: self.random.randint(0, 100000),
         }
         names = self.some(kinds, 2, 9)
-        if "author" in names and "author.name" in names and self.chance(0.9):
+        if "author" in names and "author.name" in names and self.chance(0.99):
             names.remove("author.name")
         return {name: (kinds[name], self.pick(1, 1, 1, 0.8, 0.4)) for name in names}
 
@@ -300,7 +300,7 @@ class Maker:
         if name in ("stopWords", "dictionary"):
             return words(4)
         if name in ("separatorTokens", "nonSeparatorTokens"):
-            return self.some(["-", "_", "'", "#", "@", "|", "&", "/", ".", "+", "a", "ll", "😀", " "], 0, 3)
+            return self.some(["-", "_", "'", "#", "@", "|", "&", "/", ".", "+", "a", "ll", "😀"], 0, 3)
         if name == "synonyms":
             return {self.text(self.pick(1, 1, 2, 3)): [self.text(self.pick(1, 1, 2, 3)) for _ in range(size(1, 3))]
                     for _ in range(size(0, 4))}

@@ -55,10 +55,11 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
 
-What it lets differ, because it's different in two runs of Meilisearch as well:
+What it lets differ, because Meilisearch itself isn't consistent there:
 
 - times and durations, `requestUid`, `showPerformanceDetails`, and the version's commit;
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
+- which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
 - which embedder is named, when several have missing or bad vectors: Meilisearch goes through them in random order;
 - all answers where Meilisearch panics. It does that for some crops of a few words, such as `"attributesToCrop": ["*:1"]`. These are counted and shown at the end.
 
