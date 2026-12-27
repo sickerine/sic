@@ -16,7 +16,7 @@ of a search, Elasticsearch the same tree as its own queries: `term`, `prefix`, `
 KINDS in the environment has the kinds of questions to ask, with `;` between them. WORK, SIC and BOOLEAN there are the folder of engines/race.py, sic, and the program that sic.boolean.main builds.
 The rest is as in engines/race.py. Results go to WORK/boolean-results.json.
 """
-import datetime, json, multiprocessing, os, random, statistics, subprocess, sys
+import datetime, itertools, json, multiprocessing, os, random, statistics, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../engines"))
 import machine, race
 from engines import Http
@@ -301,6 +301,11 @@ def many(side, some, others):
     return [t for times, _, _ in found for t in times], len(some) - len(asked), {"a_second": sum(len(t) / s for t, _, s in found), "busy": len(busy)}
 
 
+def close(found):
+    """Whether two sides are too near each other for one round to say which is faster. The same side differs by up to a half from one round to the next."""
+    return any(max(a[k], b[k]) < 1.5 * min(a[k], b[k]) for a, b in itertools.combinations(found, 2) for k in ("p50", "p95"))
+
+
 def tables(commit, state):
     """`state` is the NAME of the Elasticsearch that goes by that name alone; others keep theirs too."""
     kept = json.load(open(WORK + "/boolean-results.json"))
@@ -351,8 +356,10 @@ def main():
         others = [q for k in asked if k.split(",")[0] != kind.split(",")[0] and k != "hard phrases" for q in asked[k]]
         others = random.Random(7).sample(others, 300)
         rounds = {side.label: [] for side in sides}
-        # Asked once is a single time that much can disturb, so all of it is done three times.
+        # Asked once is a single time that much can disturb, so all of it is done three times unless the sides are far apart.
         for turn in range(3 if step == "once" else 1):
+            if turn and not close([race.summary([statistics.median(t) for t in zip(*r)]) for r in rounds.values() if r]):
+                break
             for side in sides[turn:] + sides[:turn]:
                 try:
                     times, refused, more = {"warm": warm, "cold": cold, "once": once, "many": many}[step](side, asked[kind], others)
