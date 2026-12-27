@@ -31,11 +31,7 @@ fn Chosen.of(move rows: Vec<u32>, docs: u32) -> Chosen {
 fn Chosen.add(s: Chosen, from: u32, n: u32, mut out: [u8]) {
     match s {
         .Few(rows) => {
-            let (lo, hi) = (0u64, rows.len())
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                if rows[mid] < from { lo = mid + 1 } else { hi = mid }
-            }
+            let lo = lower_bound(rows, from.to_u64())
             while lo < rows.len() && rows[lo] - from < n {
                 let i = rows[lo] - from
                 out[(i >> 3).to_u64()] |= 1u8 << (i & 7).to_u8()
@@ -53,6 +49,8 @@ fn Chosen.add(s: Chosen, from: u32, n: u32, mut out: [u8]) {
 /// A filter made ready for a snapshot, whose windows it can be asked about in any order and by several threads.
 pub struct Finder {
     nodes: Vec<Node>
+    /// What's found, once that's known and few, see [[Finder.settled]].
+    few: Option<Vec<u32>>
 }
 
 /// Room for one thread's work, to be used again.
@@ -70,7 +68,7 @@ pub fn Filter.prepare(f: Filter, s: sic.index.Snapshot, rules: Rules) -> Finder 
 /// Finds every document.
 pub fn Finder.all(s: sic.index.Snapshot) -> Finder { Ask.All.ready(s) }
 
-fn Ask.ready(a: Ask, s: sic.index.Snapshot) -> Finder { Finder { nodes: [a.at(s.segment(i)) for i in 0..s.segments()] } }
+fn Ask.ready(a: Ask, s: sic.index.Snapshot) -> Finder { Finder { nodes: [a.at(s.segment(i)) for i in 0..s.segments()], few: .None } }
 
 /// Finds these documents.
 pub fn Finder.of(s: sic.index.Snapshot, docs: [u32]) -> Finder {
@@ -84,17 +82,17 @@ pub fn Finder.of(s: sic.index.Snapshot, docs: [u32]) -> Finder {
         }
         nodes.push(if rows.is_empty() { .Nothing } else { .Rows(Chosen.of(move rows, segment.docs)) })
     }
-    Finder { nodes }
+    Finder { nodes, few: .None }
 }
 
 /// Finds what both find. They're for the same snapshot.
 pub fn Finder.and(f: Finder, other: Finder) -> Finder requires f.nodes.len() == other.nodes.len() {
-    Finder { nodes: [.And([f.nodes[i].clone(), other.nodes[i].clone()]) for i in 0..f.nodes.len()] }
+    Finder { nodes: [.And([f.nodes[i].clone(), other.nodes[i].clone()]) for i in 0..f.nodes.len()], few: .None }
 }
 
 /// Finds what the other one doesn't. They're for the same snapshot.
 pub fn Finder.without(f: Finder, other: Finder) -> Finder requires f.nodes.len() == other.nodes.len() {
-    Finder { nodes: [.And([f.nodes[i].clone(), .Not(Box.new(other.nodes[i].clone()))]) for i in 0..f.nodes.len()] }
+    Finder { nodes: [.And([f.nodes[i].clone(), .Not(Box.new(other.nodes[i].clone()))]) for i in 0..f.nodes.len()], few: .None }
 }
 
 fn Ask.finds(a: Ask, s: sic.index.Snapshot) -> bool { a.ready(s).any(s) }
@@ -371,6 +369,7 @@ fn Rows.others(r: Rows, run: [u8], mut out: Vec<u8>) {
 
 /// Finds the documents of a window that fit, as 1,024 words of bits from the window's first document on. False if there are none.
 pub fn Finder.find(f: Finder, s: sic.index.Snapshot, w: sic.index.Window, mut room: Room, mut bits: Vec<u64>) -> bool {
+    if f.few is .Some(all) { return bits_of(all, w, mut bits) }
     bits.clear()
     for _ in 0..1024 { bits.push(0) }
     let any = false
@@ -386,9 +385,73 @@ pub fn Finder.find(f: Finder, s: sic.index.Snapshot, w: sic.index.Window, mut ro
     any
 }
 
+/// How many documents are few: it's quicker to look at each than to go through columns.
+pub fn few_of(s: sic.index.Snapshot) -> u64 { std.num.min(std.num.max(1000, s.len() / 64), 1 << 16) }
+
+/// The same filter, with what it finds if that's few. For when all of it is needed, maybe several times.
+pub fn Finder.settled(f: Finder, s: sic.index.Snapshot) -> Finder needs { std.tasks.Tasks } {
+    if f.few.is_some() { return f.clone() }
+    let most = few_of(s)
+    // Fewer windows than this take less time than starting a thread.
+    let n = std.num.min(std.tasks.Tasks.width(), s.windows() / 32 + 1)
+    let threads: Vec<u64> = [i for i in 0..n]
+    let done = std.tasks.par_map(threads) { i =>
+        let (room, bits, some) = (Room.new(), Vec.new<u64>(), Vec.new<u32>())
+        for w in s.windows() * i / n..s.windows() * (i + 1) / n {
+            if some.len() > most { break }
+            let w = sic.index.Window.new(w)
+            if f.find(s, w, mut room, mut bits) { push_documents(bits, w, mut some) }
+        }
+        some
+    }
+    let all: Vec<u32> = []
+    for some in done { all.append_copy(some) }
+    Finder { nodes: f.nodes.clone(), few: if all.len() > most { .None } else { .Some(all) } }
+}
+
+/// Puts those of the documents, which are in order, that a window has into bits.
+fn bits_of(all: [u32], w: sic.index.Window, mut bits: Vec<u64>) -> bool {
+    let i = lower_bound(all, w.start.to_u64())
+    let end = lower_bound(all, w.end)
+    if i == end { return false }
+    bits.clear()
+    for _ in 0..1024 { bits.push(0) }
+    for j in i..end { bits[((all[j] - w.start) >> 6).to_u64()] |= 1u64 << (all[j] & 63) }
+    true
+}
+
+/// Where the first number that's not below `x` is in a list in order.
+fn lower_bound(all: [u32], x: u64) -> u64 {
+    let (lo, hi) = (0u64, all.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if all[mid].to_u64() < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The rows that a segment has for some documents, which are in order. Without those that have been removed.
+fn rows_of(s: sic.index.Segment, all: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if s.docs == 0 { return out }
+    let removed = s.removed()
+    for i in lower_bound(all, s.global(0).to_u64())..lower_bound(all, s.global(s.docs - 1).to_u64() + 1) {
+        let row = s.lower_bound(all[i])
+        if s.global(row) != all[i] { continue }
+        if removed.len() > 0 && (removed[(row >> 6).to_u64()] >> (row & 63)) & 1 == 1 { continue }
+        out.push(row)
+    }
+    out
+}
+
 /// The documents whose bits a window has.
 fn documents_of(bits: [u64], w: sic.index.Window) -> Vec<u32> {
     let out: Vec<u32> = []
+    push_documents(bits, w, mut out)
+    out
+}
+
+fn push_documents(bits: [u64], w: sic.index.Window, mut out: Vec<u32>) {
     for i in 0..bits.len() {
         let x = bits[i]
         while x != 0 {
@@ -396,5 +459,4 @@ fn documents_of(bits: [u64], w: sic.index.Window) -> Vec<u32> {
             x &= x - 1
         }
     }
-    out
 }

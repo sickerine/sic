@@ -53,16 +53,18 @@ result = {"documents": len(size), "postings": len(doc)}
 result["wand_seconds"] = run("create_wand_data", "-c", out + "/c", "-o", out + "/wand", "-b", "128", *scorer)[1]
 result["wand_bytes"] = os.path.getsize(out + "/wand")
 asked = questions(name, flat, 100)
-for kind in ("word", "all", "any"):
+kinds = [k for k in ("word", "all", "any") if k in asked]
+for kind in kinds:
     with open(f"{out}/{kind}", "w") as f:
         for q in asked[kind]:
-            if all(w in ids for w in q["words"]):
-                f.write("\t".join(str(ids[w]) for w in q["words"]) + "\n")
-for encoding in ("block_simdbp", "pefopt"):
+            known = [str(ids[w]) for w in dict.fromkeys(q["words"]) if w in ids]
+            if len(known) == len(set(q["words"])) or known and q.get("any"):
+                f.write("\t".join(known) + "\n")
+for encoding in ("block_simdbp", "block_optpfor", "pefopt"):
     index = f"{out}/{encoding}"
     here = result[encoding] = {"seconds": run("compress_inverted_index", "-c", out + "/c", "-o", index, "-e", encoding)[1], "bytes": os.path.getsize(index)}
-    for kind, ways in {"word": ["block_max_wand"], "all": ["ranked_and", "block_max_ranked_and"], "any": ["maxscore", "wand", "block_max_wand", "block_max_maxscore"]}.items():
-        for way in ways:
+    for kind, ways in {"word": ["ranked_or", "block_max_wand"], "all": ["ranked_and", "block_max_ranked_and"], "any": ["ranked_or", "maxscore", "wand", "block_max_wand", "block_max_maxscore"]}.items():
+        for way in ways if kind in kinds else []:
             said = json.loads(run("queries", "-e", encoding, "-i", index, "-w", out + "/wand", "-q", f"{out}/{kind}", "-k", "10", "--runs", "9", "-a", way, *scorer)[0])
-            here[f"{kind} {way}"] = said
+            here[f"{kind} {way}"] = {k: v for t in said["times"] if t["query_aggregation"] == "median" for k, v in t.items() if k != "query_aggregation"}
 json.dump(result, sys.stdout, indent=1)

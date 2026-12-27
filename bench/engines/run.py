@@ -95,17 +95,17 @@ def warm(engine, asked, result, save):
     out = result["warm"] = {"start_seconds": engine.took, "floor": statistics.median(floor)}
     result["counts"], result["hits"] = {}, {}
     for kind in KINDS:
-        if kind not in engine.able:
+        if kind not in engine.able or kind not in asked:
             continue
         # What runs on Java or keeps things in memory needs a while to get fast.
-        until = time.perf_counter() + 5
+        until = time.perf_counter() + 3
         while time.perf_counter() < until:
             for q in asked[kind]:
                 engine.ask(q)
         found = [timed(engine, q, True) for q in asked[kind]]
         result["counts"][kind], result["hits"][kind] = [f[2] for f in found], [len(f[1]) for f in found]
         began, rounds = time.perf_counter(), []
-        while len(rounds) < 9 and (len(rounds) < 5 or time.perf_counter() - began < 5):
+        while len(rounds) < 9 and (len(rounds) < 5 or time.perf_counter() - began < 2):
             rounds.append([timed(engine, q)[0] for q in asked[kind]])
         out[kind] = summary([statistics.median(times) for times in zip(*rounds)])
         print(f"{kind:12} {out[kind]['p50']:9.3f} {out[kind]['p95']:9.3f}", flush=True)
@@ -118,18 +118,18 @@ def cold(engine, asked, result, save):
     engine.start()
     out["start_seconds"] = engine.took
     engine.evict()
-    out["first"] = timed(engine, asked["word"][-1])[0]
+    out["first"] = timed(engine, next(iter(asked.values()))[-1])[0]
     for kind in KINDS:
-        if kind not in engine.able:
+        if kind not in engine.able or kind not in asked:
             continue
         times, reads, left = [], [], 0
         for q in asked[kind][-15:]:
             left = max(left, engine.evict())
             before = engine.read()
             times.append(timed(engine, q)[0])
-            reads.append(engine.read() - before)
-        out[kind] = {**summary(times), "read": statistics.median(reads), "left": left}
-        print(f"{kind:12} {out[kind]['p50']:9.2f} {out[kind]['max']:9.2f} ms {out[kind]['read'] / 1024:10.0f} KB {left / 1024:8.0f} KB stayed", flush=True)
+            reads.append([b - a for a, b in zip(before, engine.read())])
+        out[kind] = {**summary(times), "read": statistics.median(r[0] for r in reads), "reads": statistics.median(r[1] for r in reads), "left": left}
+        print(f"{kind:12} {out[kind]['p50']:9.2f} {out[kind]['max']:9.2f} ms {out[kind]['read'] / 1024:10.0f} KB in {out[kind]['reads']:4.0f} {left / 1024:8.0f} KB stayed", flush=True)
     engine.stop()
     save()
 

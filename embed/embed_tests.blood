@@ -47,7 +47,7 @@ priv fn some(mut r: std.rand.Rng, from: str, most: u64) -> str {
 /// A `tokenizer.json` with a random vocabulary of `n` pieces of few letters, so that they overlap.
 priv fn random_tokenizer(mut r: std.rand.Rng, n: u64) -> (Map<str, u32>, str) {
     let vocab: Map<str, u32> = Map.new()
-    vocab.insert("[UNK]", 0)
+    for name in ["[UNK]", "[CLS]", "[SEP]"] { vocab.insert(name.clone(), vocab.len().to_u32()) }
     while vocab.len() < n {
         let piece: str = if r.below(8) == 0 { some(mut r, "-.[]", 1) } else { some(mut r, "abc1", if r.below(9) == 0 { 40 } else { 5 }) }
         if piece.is_empty() { continue }
@@ -55,12 +55,12 @@ priv fn random_tokenizer(mut r: std.rand.Rng, n: u64) -> (Map<str, u32>, str) {
         if !vocab.contains(piece) { vocab.insert(piece, vocab.len().to_u32()) }
     }
     let words = std.text.join([" \"$k\":${vocab.get_cloned(k) ?? 0}" for k in vocab.keys_view()], ",")
-    (vocab, "{\"normalizer\":{\"type\":\"BertNormalizer\"},\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},\"added_tokens\":[],\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{$words}}}")
+    (vocab, "{\"normalizer\":{\"type\":\"BertNormalizer\"},\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},\"added_tokens\":[{\"content\":\"[CLS]\",\"id\":1},{\"content\":\"[SEP]\",\"id\":2}],\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{$words}}}")
 }
 
 test "text is cut into the longest pieces" (seed: u64) {
     let r = std.rand.seeded(seed)
-    let (vocab, json) = random_tokenizer(mut r, 2 + r.below(300))
+    let (vocab, json) = random_tokenizer(mut r, 3 + r.below(300))
     let t = Tokenizer.open(json)?
     let p = Pieces.new()
     for _ in 0..200 {
@@ -71,14 +71,29 @@ test "text is cut into the longest pieces" (seed: u64) {
     }
 }
 
-/// A `model.safetensors` with one table.
-priv fn table_file(name: str, rows: u64, wide: u64, values: [f32]) -> std.bytes.Bytes {
-    let header: str = "{\"$name\":{\"dtype\":\"F32\",\"shape\":[$rows,$wide],\"data_offsets\":[0,${values.len() * 4}]}}"
+/// A tensor of a test's model.
+priv struct Part { name: str, shape: Vec<u64>, values: Vec<f32> }
+
+/// A `model.safetensors` of these tensors.
+priv fn weights_file(parts: [Part]) -> std.bytes.Bytes {
+    let fields: Vec<str> = []
+    let at: u64 = 0
+    for p in parts {
+        let shape = std.text.join(["$n" for n in p.shape], ",")
+        fields.push("\"${p.name}\":{\"dtype\":\"F32\",\"shape\":[$shape],\"data_offsets\":[$at,${at + p.values.len() * 4}]}")
+        at += p.values.len() * 4
+    }
+    let header: str = "{${std.text.join(fields, ",")}}"
     let out = std.bytes.Bytes.new()
     out.push_u64_le(header.len())
     out.push_str(header)
-    for x in values { out.push_u32_le(x.to_bits()) }
+    for p in parts { for x in p.values { out.push_u32_le(x.to_bits()) } }
     out
+}
+
+/// A `model.safetensors` with one table.
+priv fn table_file(name: str, rows: u64, wide: u64, values: [f32]) -> std.bytes.Bytes {
+    weights_file([Part { name: name.clone(), shape: [rows, wide], values: values.to_vec() }])
 }
 
 test "a static vector is the mean of the pieces' vectors" (seed: u64) {
@@ -117,4 +132,154 @@ test "a file that isn't a model is refused" (seed: u64) {
     assert (try Static.open(json, bytes[..cut], 0)).is_err()
     let text: [u8] = json
     assert (try Tokenizer.open(text[..r.below(json.len())])).is_err()
+}
+
+/// Random numbers of a tensor, small enough that layers don't blow them up.
+priv fn random_part(mut r: std.rand.Rng, name: str, move shape: Vec<u64>) -> Part {
+    let n: u64 = shape.fold(1, { (a: u64, b: u64) -> u64 => a * b })
+    let most: f64 = 2.0 / shape[0].to_f64().sqrt()
+    Part { name: name.clone(), shape, values: [((r.unit() * 2.0 - 1.0) * most).to_f32() for _ in 0..n] }
+}
+
+priv fn values(parts: [Part], name: str) -> [f32] {
+    let at: u64 = parts.find_index({ p => p.name == name }) ?? parts.len()
+    parts[at].values
+}
+
+/// `x` through a matrix, by the definition.
+priv fn plain_linear(parts: [Part], name: str, x: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let by: [f32] = values(parts, "$name.weight")
+    let plus: [f32] = values(parts, "$name.bias")
+    let out: Vec<Vec<f64>> = []
+    for row in x {
+        let y: Vec<f64> = []
+        for j in 0..plus.len() {
+            let sum: f64 = plus[j].to_f64()
+            for i in 0..row.len() { sum += by[j * row.len() + i].to_f64() * row[i] }
+            y.push(sum)
+        }
+        out.push(y)
+    }
+    out
+}
+
+/// `x` plus `y`, normalised by the definition.
+priv fn plain_norm(parts: [Part], name: str, x: Vec<Vec<f64>>, y: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let by: [f32] = values(parts, "$name.weight")
+    let plus: [f32] = values(parts, "$name.bias")
+    let out: Vec<Vec<f64>> = []
+    for t in 0..x.len() {
+        let n: f64 = by.len().to_f64()
+        let row: Vec<f64> = [x[t][d] + y[t][d] for d in 0..by.len()]
+        let mean: f64 = row.fold(0.0, { (a: f64, b: f64) -> f64 => a + b }) / n
+        let spread: f64 = 0.0
+        for v in row { spread += (v - mean) * (v - mean) / n }
+        out.push([(row[d] - mean) / (spread + 0.01).sqrt() * by[d].to_f64() + plus[d].to_f64() for d in 0..by.len()])
+    }
+    out
+}
+
+/// What a BERT model makes of these pieces, by the definition and in double precision.
+priv fn plain_encoder(parts: [Part], ids: Vec<u32>, n: u64, heads: u64, layers: u64) -> Vec<Vec<f64>> {
+    let words: [f32] = values(parts, "embeddings.word_embeddings.weight")
+    let places: [f32] = values(parts, "embeddings.position_embeddings.weight")
+    let kinds: [f32] = values(parts, "embeddings.token_type_embeddings.weight")
+    let zero: Vec<Vec<f64>> = [Vec.filled<f64>(n, 0.0) for _ in 0..ids.len()]
+    let x: Vec<Vec<f64>> = []
+    for t in 0..ids.len() { x.push([words[ids[t].to_u64() * n + d].to_f64() + places[t * n + d].to_f64() + kinds[d].to_f64() for d in 0..n]) }
+    x = plain_norm(parts, "embeddings.LayerNorm", x, zero)
+    for l in 0..layers {
+        let at: str = "encoder.layer.$l"
+        let q = plain_linear(parts, "$at.attention.self.query", x)
+        let k = plain_linear(parts, "$at.attention.self.key", x)
+        let v = plain_linear(parts, "$at.attention.self.value", x)
+        let y = zero.clone()
+        let part: u64 = n / heads
+        for h in 0..heads { for t in 0..x.len() {
+            let shares: Vec<f64> = []
+            let all: f64 = 0.0
+            for s in 0..x.len() {
+                let sum: f64 = 0.0
+                for d in h * part..(h + 1) * part { sum += q[t][d] * k[s][d] }
+                shares.push((sum / part.to_f64().sqrt()).exp())
+                all += shares[s]
+            }
+            for s in 0..x.len() { for d in h * part..(h + 1) * part { y[t][d] = y[t][d] + shares[s] / all * v[s][d] } }
+        } }
+        x = plain_norm(parts, "$at.attention.output.LayerNorm", x, plain_linear(parts, "$at.attention.output.dense", y))
+        let wide = plain_linear(parts, "$at.intermediate.dense", x)
+        for t in 0..wide.len() { for d in 0..wide[t].len() { wide[t][d] = wide[t][d] * 0.5 * (1.0 + (wide[t][d] / 2.0f64.sqrt()).erf()) } }
+        x = plain_norm(parts, "$at.output.LayerNorm", x, plain_linear(parts, "$at.output.dense", wide))
+    }
+    x
+}
+
+test "an encoder gives what the definition of BERT says" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (_, json) = random_tokenizer(mut r, 60)
+    let heads: u64 = 1 + r.below(4)
+    let n: u64 = heads * (1 + r.below(20))
+    let wide: u64 = 1 + r.below(800)
+    let layers: u64 = 1 + r.below(2)
+    let longest: u64 = 3 + r.below(40)
+    let parts: Vec<Part> = [random_part(mut r, "embeddings.word_embeddings.weight", [60, n]), random_part(mut r, "embeddings.position_embeddings.weight", [longest, n]), random_part(mut r, "embeddings.token_type_embeddings.weight", [2, n])]
+    let add: Vec<str> = ["embeddings.LayerNorm"]
+    for l in 0..layers {
+        let at: str = "encoder.layer.$l"
+        for name in ["query", "key", "value"] { parts.push(random_part(mut r, "$at.attention.self.$name.weight", [n, n])) }
+        for name in ["query", "key", "value"] { parts.push(random_part(mut r, "$at.attention.self.$name.bias", [n])) }
+        parts.push(random_part(mut r, "$at.attention.output.dense.weight", [n, n]))
+        parts.push(random_part(mut r, "$at.attention.output.dense.bias", [n]))
+        parts.push(random_part(mut r, "$at.intermediate.dense.weight", [wide, n]))
+        parts.push(random_part(mut r, "$at.intermediate.dense.bias", [wide]))
+        parts.push(random_part(mut r, "$at.output.dense.weight", [n, wide]))
+        parts.push(random_part(mut r, "$at.output.dense.bias", [n]))
+        add.push("$at.attention.output.LayerNorm")
+        add.push("$at.output.LayerNorm")
+    }
+    for name in add {
+        parts.push(random_part(mut r, "$name.weight", [n]))
+        parts.push(random_part(mut r, "$name.bias", [n]))
+    }
+    let after: u64 = r.below(3) * 5
+    let dense: Vec<Part> = if after == 0 { [] } else { [random_part(mut r, "linear.weight", [after, n]), random_part(mut r, "linear.bias", [after])] }
+    let mean: bool = r.below(2) == 0
+    let config: str = "{\"model_type\":\"bert\",\"hidden_act\":\"gelu\",\"hidden_size\":$n,\"intermediate_size\":$wide,\"num_attention_heads\":$heads,\"num_hidden_layers\":$layers,\"max_position_embeddings\":$longest,\"type_vocab_size\":2,\"layer_norm_eps\":0.01}"
+    let pooling: str = "{\"word_embedding_dimension\":$n,\"pooling_mode_cls_token\":${!mean},\"pooling_mode_mean_tokens\":$mean,\"pooling_mode_max_tokens\":false}"
+    let m = Encoder.open(config, json, weights_file(parts), pooling, if after == 0 { std.bytes.Bytes.new() } else { weights_file(dense) })?
+    let w = Work.new()
+    let got: Vec<f32> = Vec.filled<f32>(m.dimensions, 0.0)
+    for _ in 0..6 {
+        let text: str = some(mut r, "aabbcc11-. d", 60)
+        m.embed(text, mut w, mut got)
+        let p = Pieces.new()
+        p.read(m.tokenizer, text)
+        let ids: Vec<u32> = [1]
+        for id in p.ids { if ids.len() + 1 < longest { ids.push(id) } }
+        ids.push(2)
+        let x = plain_encoder(parts, ids, n, heads, layers)
+        let one: Vec<f64> = x[0].clone()
+        if mean { for d in 0..n { one[d] = x.fold(0.0, { (a: f64, row: Vec<f64>) -> f64 => a + row[d] }) } }
+        if mean { for d in 0..n { one[d] = one[d] / ids.len().to_f64() } }
+        if after > 0 { one = plain_linear(dense, "linear", [one])[0].clone() }
+        let square: f64 = 0.0
+        for v in one { square += v * v }
+        for d in 0..m.dimensions { assert (one[d] / square.sqrt() - got[d].to_f64()).abs() < 2e-5 }
+    }
+}
+
+test "gelu and softmax come within rounding of their definitions" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let x: Vec<f32> = [((r.unit() * 2.0 - 1.0) * 12.0).to_f32() for _ in 0..1 + r.below(300)]
+    let y = x.clone()
+    gelu(mut y)
+    for i in 0..x.len() {
+        let v: f64 = x[i].to_f64()
+        assert (y[i].to_f64() - v * 0.5 * (1.0 + (v / 2.0f64.sqrt()).erf())).abs() < 3e-6
+    }
+    y = x.clone()
+    softmax(mut y)
+    let all: f64 = 0.0
+    for v in x { all += v.to_f64().exp() }
+    for i in 0..x.len() { assert (y[i].to_f64() / (x[i].to_f64().exp() / all) - 1.0).abs() < 2e-6 }
 }
