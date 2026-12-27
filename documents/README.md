@@ -31,11 +31,19 @@ sic.documents.write_lengths(lengths, mut table)
   between segments unchanged as long as they use the same model.
 - `model.encode_clean(json: [u8], mut out: std.bytes.Bytes)` skips validation and
   duplicate detection for objects the index has already checked and normalized.
+- To write many, keep an `Encoder.new()` for each worker and share one
+  `Symbols.new()`. Call `symbols.prepare(model, records)` with the number of
+  records to come, then `encoder.encode(model, symbols, json, mut out)` for each.
+  The bytes are the same as those of `encode_clean`.
 - `write_lengths(lengths: [u32], mut out: std.bytes.Bytes, initial: u64 = 0)`
   appends the table. Pass the data prefix length as `initial` to include it in
   all returned offsets.
   `span(table: [u8], local: u32) -> (u64, u64)` gives the start and exclusive
   end in the concatenation. Check the end against its length before slicing.
+  `Lengths.read(table: [u8], count: u32) -> Lengths` checks the count and
+  directory bounds when opening a segment. Keep this layout to read ahead
+  the range from `layout.block(local)`, followed by `length_bits(table, local)`.
+  Record and word-count tables can have different layouts in one segment.
 - `model.decode(record: [u8], mut out: std.bytes.Bytes)` replaces out with one
   JSON object. Walk the local numbers in order to scan a segment.
   `model.append(record: [u8], mut out: std.bytes.Bytes)` appends it instead,
@@ -62,6 +70,32 @@ that order and the input order of nested keys.
 Inputs are limited to 100 MiB per object and the nesting limit of Blood's JSON
 parser. Unpaired surrogate escapes are errors.
 Checksums detect accidental damage. They do not authenticate files.
+
+## Record layout
+
+The model signature selects the record layout. Existing SICDOCB models and
+untrained indexes keep their four-byte lengths. With SICDOCC the first two
+bytes give the uncompressed size. A value of 65,535 introduces the full
+four-byte size. A body as long as the uncompressed size stores the original
+JSON. Each record ends with an eight-byte checksum, unless it was written
+through `model.unsummed()`. Such records need a checksum kept by the caller
+and the same `unsummed()` to read them. Damage then gives an error or wrong
+bytes, never more than the record's size says.
+
+The compressed body ends with a four-byte rANS state. SICDOCC drops its high
+byte when zero. The rest of the stream consists of two-byte words, so odd
+lengths identify three-byte states.
+
+With SICDOCC one symbol can stand for a whole object. A template has the text
+of an object that comes up often, with holes for the values that vary, which
+follow as symbols of their own. An object or list that's equal to an earlier
+one in the record is written as a copy of it. `templates.blood` describes a
+template's spelling. SICDOCB models have neither.
+
+The length table uses one eight-byte directory entry per 32 rows when the
+data offsets fit 34 bits and the table fits 128 MiB. Larger tables and older
+segments use two words per entry. This choice belongs to each table, so
+a merge can copy unchanged records and write a new directory.
 
 ## Training in chunks
 

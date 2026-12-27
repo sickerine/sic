@@ -1,0 +1,155 @@
+namespace sic.documents
+
+// The model's own tables hold numbers of symbols, so a look-up reads the
+// alphabet's directory, the table, the symbol and its spelling. While many
+// records are written it's worth having all of that in one place.
+
+// A spelling of up to seven bytes is its own key, with the length in the top
+// byte. A longer one has the top bit and its hash, and a number has NUMBER.
+// Templates with the same first value have the same key.
+const NUMBER: u64 = 127u64 << 56
+const TEMPLATE: u64 = 126u64 << 56
+const LONG: u64 = 1u64 << 63
+
+@derive(Copy)
+priv struct Slot { key: u64 = 0, symbol: u64 = 0 }
+
+@derive(Copy)
+priv struct Alphabet {
+    first: u32
+    mask: u32
+    escape: u64
+}
+
+/// A model's symbols laid out for writing many records.
+pub struct Symbols {
+    priv hash: u64 = 0
+    priv alphabets: Vec<Alphabet> = []
+    slots: Vec<Slot> = []
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn place(key: u64) -> u64 {
+    let x = key * 0x9e3779b97f4a7c15
+    x ^ (x >> 32)
+}
+
+@inline(always)
+fn key_of(raw: [u8]) -> u64 { if raw.len() > 7 { LONG | std.hash.wyhash(raw, 0) } else { short_key(raw) } }
+
+@inline(always)
+fn short_key(raw: [u8]) -> u64 requires raw.len() < 8 {
+    let n = raw.len()
+    let x: u64 = 0
+    if n >= 4 {
+        x = std.bytes.load_u32_le(raw, 0).to_u64() | (std.bytes.load_u32_le(raw, n - 4).to_u64() << (n * 8 - 32))
+    } else if n > 0 {
+        x = raw[0].to_u64() | (raw[n / 2].to_u64() << (n / 2 * 8)) | (raw[n - 1].to_u64() << (n * 8 - 8))
+    }
+    x | (n << 56)
+}
+
+/// Without preparation, records are written with the model's own tables.
+pub fn Symbols.new() -> Symbols { Symbols {} }
+
+fn Symbols.is_empty(s: Symbols) -> bool { s.slots.is_empty() }
+fn Symbols.fits(s: Symbols, m: Model) -> bool { s.is_empty() || s.hash == m.hash }
+
+/// Lays out the symbols of a model if that pays for writing this many records and hasn't been done.
+/// Otherwise leaves them empty, which also works.
+pub fn Symbols.prepare(mut s: Symbols, m: Model, records: u64) {
+    if !s.is_empty() && s.hash == m.hash { return }
+    s = Symbols.new()
+    if m.bytes.is_empty() { return }
+    let b = m.bytes
+    s.hash = m.hash
+    let total: u64 = 0
+    for context in 0..word32(b, 0) {
+        let dir = directory(context)
+        let size: u64 = 4
+        while !is_byte(context) && size < word32(b, dir + 4) * 2 { size *= 2 }
+        s.alphabets.push(Alphabet { first: total.to_u32(), mask: (size - 1).to_u32(), escape: symbol(b, word32(b, dir)) })
+        total += size
+    }
+    // A slot costs some 20 ns, and a record gains some 10 us.
+    if total / 512 > records { return }
+    s.slots = Vec.filled<Slot>(total, Slot {})
+    for context in 0..word32(b, 0) {
+        if is_byte(context) { continue }
+        let start = word32(b, directory(context))
+        let a = s.alphabets[context]
+        for i in 1..word32(b, directory(context) + 4) {
+            let item = symbol(b, start + i * 8)
+            let code = item >> 32
+            let key = if code < TEXT { NUMBER | code }
+                else if context >= PATHS && is_template(spelling(b, code)) { TEMPLATE | (std.hash.wyhash(template_key(spelling(b, code)), 0) >> 8) }
+                else { key_of(spelling(b, code)) }
+            let at = place(key) & a.mask.to_u64()
+            while s.slots[a.first.to_u64() + at].symbol != 0 { at = (at + 1) & a.mask.to_u64() }
+            s.slots[a.first.to_u64() + at] = Slot { key, symbol: item }
+        }
+    }
+}
+
+// Where the search for a key begins.
+@inline(always)
+fn Symbols.start(s: Symbols, context: u64, key: u64) -> u64 {
+    if s.is_empty() { return 0 }
+    let a = s.alphabets[context]
+    a.first.to_u64() + (place(key) & a.mask.to_u64())
+}
+
+// A symbol's interval and code, from where its search begins, or the escape if it isn't known.
+@inline(always)
+fn Symbols.seek(s: Symbols, b: [u8], context: u64, key: u64, raw: [u8], start: u64) -> u64 {
+    if s.is_empty() { return symbol(b, if key >> 56 == NUMBER >> 56 { find(b, context, key & 65535, raw) } else { find(b, context, 0, raw) }) }
+    let at = start
+    while true {
+        let slot = s.slots[at]
+        if slot.key == key && (key < LONG || spelling(b, slot.symbol >> 32).eq(raw)) { return slot.symbol }
+        if slot.symbol == 0 { break }
+        let a = s.alphabets[context]
+        let first = a.first.to_u64()
+        at = first + ((at + 1 - first) & a.mask.to_u64())
+    }
+    s.alphabets[context].escape
+}
+
+@inline
+fn Symbols.find(s: Symbols, b: [u8], context: u64, number: u64, raw: [u8]) -> u64 {
+    let key = if number == 0 { key_of(raw) } else { NUMBER | number }
+    s.seek(b, context, key, raw, s.start(context, key))
+}
+
+// The symbol of the template that this object is an instance of, or zero.
+fn Symbols.template(s: Symbols, b: [u8], context: u64, hash: u64, fits: (u64) -> bool) -> u64 {
+    if s.is_empty() {
+        let dir = directory(context)
+        let mask = word32(b, dir + 12)
+        for i in 0..mask + 1 {
+            let id = word16(b, word32(b, dir + 8) + ((hash + i) & mask) * 2)
+            if id == 0 { return 0 }
+            let found = symbol(b, word32(b, dir) + (id - 1) * 8)
+            if found >> 32 >= TEXT && is_template(spelling(b, found >> 32)) && fits(found >> 32) { return found }
+        }
+        return 0
+    }
+    let key = TEMPLATE | (hash >> 8)
+    let a = s.alphabets[context]
+    let at = place(key) & a.mask.to_u64()
+    while true {
+        let slot = s.slots[a.first.to_u64() + at]
+        if slot.symbol == 0 { return 0 }
+        if slot.key == key && fits(slot.symbol >> 32) { return slot.symbol }
+        at = (at + 1) & a.mask.to_u64()
+    }
+    0
+}
+
+// Reading a slot and the spelling it leads to ahead of time costs little,
+// for the processor waits for many of them at once.
+@inline(always)
+fn Symbols.touch(s: Symbols, b: [u8], start: u64) -> u64 {
+    word32(b, std.num.max(s.slots[start].symbol >> 32, TEXT) - TEXT)
+}
