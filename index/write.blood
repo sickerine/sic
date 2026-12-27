@@ -334,30 +334,59 @@ fn next_line(src: [u8], mut at: u64) -> Option<[u8]> from { src } {
     .None
 }
 
+/// Where the files that a batch loads are read.
+pub service Files {
+    /// How many bytes a file has.
+    fn size(path: str) -> u64 fails { Error }
+    /// Adds up to `size` bytes from `at` on, and none only at the end. Each call goes on where the last one ended.
+    fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error }
+    /// Adds one of the parts that `samples` names. They're asked for once, in order, before or after the first `read`.
+    fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error }
+}
+
+/// Files as they are on disk.
+pub layer Disk: Files needs { std.sys.Fs } {
+    fn size(path: str) -> u64 fails { Error } { (std.sys.Fs.stat(path) catch { e => fail io(e) }).len }
+    fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } { read_file(path, at, size, mut out)? }
+    fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } { read_file(path, at, size, mut out)? }
+}
+
+priv fn read_file(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_at(fd, at, size, mut out) catch { e => fail io(e) }
+}
+
 // Keep one window resident, extending it only for an oversized line.
 priv struct Input {
+    path: str
     at: u64 = 0
     done: bool = false
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    // The beginning of a line whose end wasn't in the window.
+    rest: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn Input.read(mut input: Input, fd: std.os.Fd, budget: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn Input.read(mut input: Input, budget: u64) -> bool needs { Files } fails { Error } {
     if input.done { return false }
     input.bytes.clear()
+    std.mem.swap(mut input.bytes, mut input.rest)
     let size = std.num.clamp(budget / 2, 65536, 16 * 1024 * 1024)
+    let more = size - input.bytes.len()
     loop {
         let start = input.bytes.len()
-        let n = std.sys.Fs.read_at(fd, input.at, size, mut input.bytes) catch { e => fail io(e) }
+        let n = Files.read(input.path, input.at, more, mut input.bytes)?
         input.at += n
         if n == 0 {
             input.done = true
             return input.bytes.len() != 0
         }
         if std.bytes.rfind_byte(input.bytes.view_of()[start..start + n], '\n') is .Some(last) {
-            input.at -= n - last - 1
+            input.rest.push_bytes(input.bytes.view_of()[start + last + 1..start + n])
             input.bytes.truncate(start + last + 1)
             return true
         }
+        more = size
     }
 }
 
@@ -396,9 +425,9 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
     Prepared { keys, lines, places }
 }
 
-priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, fd: std.os.Fd, mut input: Input, partial: bool, create: bool,
+priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input: Input, partial: bool, create: bool,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>)
-    -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    -> u64 needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let first_piece = st.info.pieces.len()
     let doc = std.json.Doc.new()
     let count: u64 = 0
@@ -448,7 +477,7 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, fd: std.os
                 if w.pending.size >= w.budget { w.flush(mut st, store, complete)? }
             }
         }
-        if !input.read(fd, w.budget)? { break }
+        if !input.read(w.budget)? { break }
     }
     count
 }
@@ -459,13 +488,11 @@ priv fn fatal(e: Error) -> bool { e.code == "io_error" || e.code == "no_space_le
 
 priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, partial: bool, create: bool,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>)
-    -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    -> Outcome needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     w.flush(mut st, store, complete)?
-    let fd = std.sys.Fs.open(path, .Read) catch { e => fail io(e) }
-    defer std.sys.Fs.close_quiet(move fd)
-    if st.info.latest_model() == 0 { w.source = std.sys.Fs.size(fd) catch { e => fail io(e) } }
-    let input = Input {}
-    while st.info.primary is .None && input.read(fd, w.budget)? {
+    if st.info.latest_model() == 0 { w.source = Files.size(path)? }
+    let input = Input { path: path.clone() }
+    while st.info.primary is .None && input.read(w.budget)? {
         let at: u64 = 0
         if next_line(input.bytes, mut at) is .Some(first) {
             let doc = std.json.Doc.new()
@@ -475,10 +502,10 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     }
     let saved = st.info.clone()
     let hole = w.hole
-    if create && !partial && !w.fill && st.info.latest_model() == 0 && w.source > w.budget {
-        st.train_file(store, fd, w.budget, w.source, w.stops)?
+    if create && !partial && !w.fill && st.info.latest_model() == 0 {
+        st.train_file(store, path, w.budget, w.source, w.stops)?
     }
-    match try w.lines(mut st, store, fd, mut input, partial, create, complete) {
+    match try w.lines(mut st, store, mut input, partial, create, complete) {
         .Ok(n) => counted(n),
         .Err(e) => {
             if w.abort || fatal(e) { fail e }
@@ -551,7 +578,7 @@ priv fn Generation.hints(st: Generation, origin: u64, ops: [Operation]) -> Vec<O
 }
 
 priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
-    complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let primary_before = st.info.primary.clone()
     let fields_before = st.info.names.len()
     let conflict: Option<Error> = .None
@@ -637,8 +664,11 @@ fn working_memory(memory: u64) -> u64 {
     std.num.max(memory - reserve, std.num.min(memory, 16u64 << 20))
 }
 
+// How much a run may take before it's written.
+fn run_budget(memory: u64) -> u64 { std.num.clamp(working_memory(memory) / 8, 1, 128 * 1024 * 1024) }
+
 priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool,
-    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let stops = s.stopped()
     let st = s.acquire()?
     st.late = s.can_wait()
@@ -646,7 +676,7 @@ priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool,
         fill
         fields: Fields.new(st.info.names), pending: Run.new()
         change: Change { generation: 0, documents: 0, outcomes: [] }
-        budget: std.num.clamp(working_memory(memory) / 8, 1, 128 * 1024 * 1024), stops
+        budget: run_budget(memory), stops
     }
     let result = try w.apply(mut st, s, batch, complete)
     let Writer { change, files, .. } = move w
@@ -661,19 +691,19 @@ priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool,
 
 /// Commits the accepted operations together. Memory is the working budget in bytes.
 pub fn Store.write(s: Store, batch: Batch, memory: u64) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    s.transaction(batch, memory, false) { _ => .Ok([]) }?
+    provide { Disk } { s.transaction(batch, memory, false) { _ => .Ok([]) }? }
 }
 
 /// Complete blocks of merged documents before indexing when embedders are configured.
 /// Return one JSON object of vectors per input, or None to remove the field.
-/// An error leaves the current generation unchanged.
+/// An error leaves the current generation unchanged. What the batch loads is read from `Files`.
 pub fn Store.write_with(s: Store, batch: Batch, memory: u64, complete: [Pending] -> Result<Vec<Option<str>>, Error>)
-    -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     s.transaction(batch, memory, true, complete)?
 }
 
 priv fn Store.transaction(s: Store, batch: Batch, memory: u64, fill: bool,
-    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let result = Shared.with_mutex(s.writer) { mut unused =>
         let _ = unused
         try s.commit(batch, memory, fill, complete)
