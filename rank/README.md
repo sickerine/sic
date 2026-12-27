@@ -149,6 +149,12 @@ be covered until the total and the fallback page are safe. After that,
 a page that kept three words, for example, rules out any path keeping
 just one or two. Large unions keep the ordinary window bitmaps.
 
+A filter can supply the document numbers when its estimated count is
+smaller than the cheapest word. The estimate only chooses the order
+of work. If a word supplies the numbers, ask the filter about matches
+for the complete query, or the first term when trailing words may be
+dropped. Sources with extra restrictions retain their window masks.
+
 For each split, the rarer half bounds the number of adjacent pairs.
 Count the pair with the largest bound last, stopping as soon as it
 beats the other splits. On a tie the earlier boundary wins. To test a
