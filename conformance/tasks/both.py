@@ -135,7 +135,9 @@ class Server:
         self.process.wait()
         with contextlib.suppress(ProcessLookupError):
             while how == signal.SIGKILL:
-                os.killpg(self.process.pid, 0)
+                # macOS denies it for those that have ended and are still listed.
+                with contextlib.suppress(PermissionError):
+                    os.killpg(self.process.pid, 0)
                 time.sleep(0.001)
         self.log.close()
 
