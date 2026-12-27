@@ -92,8 +92,8 @@ def config(mode, rules):
         local.update(stop=["the"])
     if mode == "synonyms":
         remote.update(synonyms={"hot": ["sun", "red blue"], "sun flower": ["apple"]})
-        local.update(synonyms=[dict(words=k.split(), alternatives=[w.split() for w in v])
-                               for k, v in remote["synonyms"].items()])
+        local.update(synonyms=dict(all=[dict(words=k.split(), alternatives=[w.split() for w in v])
+                                        for k, v in remote["synonyms"].items()]))
     if mode == "disabled":
         remote.update(typoTolerance={"enabled": False}, prefixSearch="disabled")
         local.update(typos=False, prefix=False)
