@@ -73,24 +73,30 @@ Checksums detect accidental damage. They do not authenticate files.
 
 ## Record layout
 
-The model signature selects the record layout. Existing SICDOCB models and
-untrained indexes keep their four-byte lengths. With SICDOCC the first two
-bytes give the uncompressed size. A value of 65,535 introduces the full
-four-byte size. A body as long as the uncompressed size stores the original
-JSON. Each record ends with an eight-byte checksum, unless it was written
-through `model.unsummed()`. Such records need a checksum kept by the caller
-and the same `unsummed()` to read them. Damage then gives an error or wrong
-bytes, never more than the record's size says.
+The model signature selects the record layout. SICDOCD is written today.
+Records of SICDOCB and SICDOCC models can only be read, and
+`prepared.writes()` says so. Without a model the first four bytes give the
+uncompressed size, as with SICDOCB. In the later layouts two bytes do, and a
+value of 65,535 introduces the full four-byte size. A body as long as the
+uncompressed size stores the original JSON. Each record ends with an
+eight-byte checksum, unless it was written through `model.unsummed()`. Such
+records need a checksum kept by the caller and the same `unsummed()` to read
+them. Damage then gives an error or wrong bytes, never more than the record's
+size says.
 
-The compressed body ends with a four-byte rANS state. SICDOCC drops its high
-byte when zero. The rest of the stream consists of two-byte words, so odd
+The compressed body ends with a four-byte rANS state, whose high byte is
+dropped when zero. The rest of the stream consists of two-byte words, so odd
 lengths identify three-byte states.
 
-With SICDOCC one symbol can stand for a whole object. A template has the text
-of an object that comes up often, with holes for the values that vary, which
-follow as symbols of their own. An object or list that's equal to an earlier
-one in the record is written as a copy of it. `templates.blood` describes a
-template's spelling. SICDOCB models have neither.
+One symbol can stand for a whole object. A template has the text of an object
+that comes up often, with holes for the values that vary, which follow as
+symbols of their own. An object or list that's equal to an earlier one in the
+record is written as a copy of it. `templates.blood` describes a template's
+spelling. SICDOCB models have neither.
+
+A word that no alphabet has is spelled out. Each letter's odds depend on the
+two before it (`letters.blood`). In older models they depend on the letter
+before, and the word's length comes first (`older.blood`).
 
 The length table uses one eight-byte directory entry per 32 rows when the
 data offsets fit 34 bits and the table fits 128 MiB. Larger tables and older
