@@ -1,0 +1,121 @@
+namespace sic.boolean
+
+priv const USAGE: str = """
+    usage:
+      boolean trees NAME...    read searches, one JSON string per line, over attributes with these names and print each as a tree
+      boolean check FOLDER N   answer such searches, and N made-up ones, from a copy of an index and from its records' text
+    """
+
+/// For the comparison with Elasticsearch: see `bench/boolean/`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        try {
+            if a.len() >= 2 && a[0] == "trees" {
+                trees(a.slice(1, a.len()))?
+                return 0
+            }
+            if a.len() == 3 && a[0] == "check" { return check(a[1], std.num.parse_u64(a[2])?)? }
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        } catch {
+            std.sys.IoError { .. } => 1
+            std.json.Bad { .. } | std.Malformed { .. } | std.Overflow { .. } => {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            }
+            sic.index.Error { message, .. } => {
+                std.sys.Stdio.eprintln("boolean: $message")
+                1
+            }
+        }
+    }
+}
+
+/// Compares the answers of the engine with those of the texts, for searches and as many made-up ones, 100 at a time.
+priv fn check(folder: str, n: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed, sic.index.Error } {
+    let store = sic.index.Store.open(folder)?
+    defer sic.index.Store.close(move store)
+    let cache = sic.bm25.Cache.new()
+    defer sic.bm25.Cache.close(move cache)
+    let s = store.snapshot()?
+    defer sic.index.Snapshot.close(move s)
+    let splitter = s.settings().splitter()
+    let j = Judge.new(s, splitter)
+    let maker = j.maker()
+    let r = std.rand.seeded(1)
+    let input: str = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let texts: Vec<str> = [std.json.decode<str>(line)? for line in input.lines()]
+    for _ in 0..n {
+        let terms = if r.below(8) == 0 { 1 + r.below(200) } else { 1 + r.below(12) }
+        texts.push(maker.search(mut r, terms))
+    }
+    let (wrong, unread, found) = (0u64, 0u64, 0u64)
+    let from = 0u64
+    while from < texts.len() {
+        let some: Vec<Question> = []
+        for text in texts[from..std.num.min(texts.len(), from + 100)] {
+            if (try j.read(s, cache, text)) is .Err(_) { unread += 1; continue }
+            some.push(Question { text: text.clone(), forms: r.below(4) == 0, limited: false, k: [1u64, 10, 1000][r.below(3)] })
+        }
+        let (faults, total) = j.faults(s, cache, some, .None)
+        for x in faults { std.sys.Stdio.write_out("$x\n")? }
+        wrong += faults.len()
+        found += total
+        from += 100
+    }
+    std.sys.Stdio.write_out("${texts.len()} searches over ${s.len()} records in ${s.segments()} segments: $wrong answered wrongly, $unread that can't be read, $found records found in all\n")?
+    if wrong == 0 { 0 } else { 1 }
+}
+
+priv fn trees(names: [str]) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let splitter = sic.text.Splitter.new(sic.text.Settings {})
+    let r = Reader { splitter, languages: sic.text.Languages.none(), names: [(names[i].clone(), i.to_u16()) for i in 0..names.len()], among: [], forms: false, spellings: Unspelled {} }
+    let out = std.bytes.Bytes.new()
+    let input: str = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    for line in input.lines() {
+        match try r.read(std.json.decode<str>(line)?) {
+            .Ok(c) => push_tree(c, names, mut out)
+            .Err(x) => out.push_str("{\"error\":${std.json.encode<str>(x.message)}}")
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Appends a tree as JSON, with the names of its attributes.
+fn push_tree(c: sic.bm25.Clause, names: [str], mut out: std.bytes.Bytes) {
+    match c {
+        .Word { spellings, fields } => out.push_str("{\"word\":${std.json.encode(spellings)},\"in\":${named(fields, names)}}")
+        .Beginning { start, fields } => out.push_str("{\"beginning\":${std.json.encode<str>(start)},\"in\":${named(fields, names)}}")
+        .Phrase { parts, fields } => {
+            let words = ["{\"at\":${x.at},\"${if x.beginning { "beginning" } else { "word" }}\":${if x.beginning { std.json.encode<str>(x.spellings[0]) } else { std.json.encode(x.spellings) }}}" for x in parts]
+            out.push_str("{\"phrase\":[${std.text.join(words, ",")}],\"in\":${named(fields, names)}}")
+        }
+        .Near { left, right, within, ordered } => {
+            out.push_str("{\"near\":[")
+            push_tree(left.view(), names, mut out)
+            out.push_byte(',')
+            push_tree(right.view(), names, mut out)
+            out.push_str("],\"within\":$within,\"ordered\":$ordered}")
+        }
+        .All { parts } => push_parts("all", parts, names, mut out)
+        .Any { parts } => push_parts("any", parts, names, mut out)
+        .Not { inner } => {
+            out.push_str("{\"not\":")
+            push_tree(inner.view(), names, mut out)
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn named(fields: [u16], names: [str]) -> str { std.json.encode([names[f.to_u64()].clone() for f in fields]) }
+
+priv fn push_parts(name: str, parts: [sic.bm25.Clause], names: [str], mut out: std.bytes.Bytes) {
+    out.push_str("{\"$name\":[")
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte(',') }
+        push_tree(parts[i], names, mut out)
+    }
+    out.push_str("]}")
+}
