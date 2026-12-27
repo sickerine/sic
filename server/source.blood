@@ -7,8 +7,8 @@ namespace sic.server
 @derive(Copy, Eq)
 priv enum Packing { None, Gzip, Deflate, Brotli, Zstd }
 
-/// The rest of a body isn't there yet, or it's somebody else's turn.
-pub struct Stalled {}
+/// The rest of a body isn't there yet, or it's somebody else's turn. Or it's `whole`, and has to wait until it may be unpacked.
+pub struct Stalled { pub whole: bool = false }
 
 /// The most bytes that are read of one body before others get their turn.
 priv const TURN: u64 = 1 << 23
@@ -21,7 +21,7 @@ priv const STEP: u64 = 1 << 20
 /// The largest window of zstd that a server has to take. That much and as much again may be in memory.
 priv const WINDOW: u64 = 1 << 23
 /// Bytes of a Brotli body that are kept in memory before they go to a file.
-priv const IN_MEMORY: u64 = 1 << 20
+priv const IN_MEMORY: u64 = 1 << 18
 /// A gzip head without a name or a time.
 priv const GZIP_HEAD: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
 
@@ -49,6 +49,8 @@ pub struct Source {
     /// Where a Brotli body waits, which can only be unpacked whole, and how much of it is there.
     priv spool: str
     priv spooled: u64 = 0
+    /// Whether it may be unpacked now, which takes memory for all of it.
+    pub may_unpack: bool = false
     /// The most bytes the body may have once unpacked, and how many there were.
     priv limit: u64
     priv given: u64 = 0
@@ -229,11 +231,18 @@ priv fn Source.unzip_error(s: Source, x: std.compress.gzip.Error) -> sic.tasks.E
     })
 }
 
-/// Unpacks a Brotli body once all of it is there. False if that has happened.
+/// Unpacks a Brotli body once all of it is there, and adds the next piece of it. False at its end.
 priv fn Source.read_brotli(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
-    if s.unpacked { return false }
+    if s.unpacked {
+        // By now `raw` is what came of it.
+        let end = std.num.min(s.given + STEP, s.raw.len())
+        out.push_bytes(s.raw.view_range(s.given, end))
+        if s.given < end { return true }
+        s.raw = std.bytes.Bytes.new()
+        return false
+    }
     let raw = std.mem.replace(mut s.raw, move std.bytes.Bytes.new())
-    while true {
+    while !s.ended() {
         let more = s.receive(fd, mut raw) catch {
             Stalled { .. } => {
                 if raw.len() > 0 { s.raw = move raw }
@@ -244,19 +253,25 @@ priv fn Source.read_brotli(mut s: Source, fd: std.os.Fd, mut out: std.bytes.Byte
         if !more { break }
         if s.spooled + raw.len() > s.limit { fail too_large(s.limit) }
         if raw.len() > IN_MEMORY {
-            s.save(raw.view_of()) catch { x => fail sic.tasks.Error.new("internal", x.kind.message()) }
+            s.save(raw.view_of()) catch { x => fail broken(x) }
             raw.clear()
         }
     }
-    s.unpacked = true
-    if s.spooled == 0 && raw.len() == 0 { return false }
-    if s.spooled > 0 {
-        s.save(raw.view_of()) catch { x => fail sic.tasks.Error.new("internal", x.kind.message()) }
-        raw = std.bytes.Bytes.from_vec(move std.sys.Fs.read(s.spool) catch { x => fail sic.tasks.Error.new("internal", x.kind.message()) })
+    if s.spooled == 0 && raw.len() == 0 {
+        s.unpacked = true
+        return false
     }
-    let plain = brotli.decompress(raw.view_of(), s.limit + 1) catch { brotli.Error.OutputTooLarge => fail too_large(s.limit), _ => fail s.corrupted("Invalid Data") }
-    out.push_bytes(plain)
-    true
+    if !s.may_unpack {
+        s.raw = move raw
+        fail Stalled { whole: true }
+    }
+    s.unpacked = true
+    if s.spooled > 0 {
+        s.save(raw.view_of()) catch { x => fail broken(x) }
+        raw = std.bytes.Bytes.from_vec(move std.sys.Fs.read(s.spool) catch { x => fail broken(x) })
+    }
+    s.raw = std.bytes.Bytes.from_vec(move brotli.decompress(raw.view_of(), s.limit + 1) catch { brotli.Error.OutputTooLarge => fail too_large(s.limit), _ => fail s.corrupted("Invalid Data") })
+    s.read_brotli(fd, mut out)?
 }
 
 /// Adds some of the body to the file it waits in.
