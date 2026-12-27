@@ -48,6 +48,12 @@ Each failure is made as small as possible and written to a file, which `--replay
 
 It holds that many uploads open that send a little at a time, and answers that aren't read, with searches, uploads and changes of settings in between that have to stay quick. It ends with clients that hang up and a server that's killed, which may leave no files behind.
 
+## Folders that aren't its own
+
+    server/folders.py MEILISEARCH BINARY
+
+It starts sic on Meilisearch's data, on a folder of something else, on data that has lost its log and on data that another server is using, plainly and with every kind of import, and compares each file before and after. It also imports files that break off, and starts again after `kill -9`.
+
 ## An hour of use
 
     server/endurance.py BINARY --minutes 60 --records 50000
