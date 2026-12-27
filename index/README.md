@@ -82,6 +82,9 @@ s.bytes() -> u64
 Field numbers index `s.fields()` in discovery order. Nested names use dots. Search priority follows
 `s.settings().searchable` in order, with `["*"]` for discovery order. Word counts exclude stop words
 and include repeats. Top-level fields follow discovery order. Nested objects retain their input order.
+If a document has a field both ways, as `"a.b"` and as `"a": {"b": ...}`, its words come in the order in
+which the document was sent, a partial update before what was there, as in Meilisearch. That order isn't
+stored. When such a document is updated later or its index is rebuilt, its fields come in discovery order.
 Reuse a `Selection` across the page to fetch only the requested top-level names, including
 the primary key only when named. A missing document clears the output and returns false.
 A live document with no selected fields returns true and writes `{}`.
