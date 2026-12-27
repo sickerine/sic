@@ -6,11 +6,12 @@
     retrieval.py write FOUND TIMES [SET...]     writes retrieval.json
 
 SET is one that conformance/embed/sets.py can load. PLAN names the index, see PLANS. `ask` writes to the folder RESULTS, and with
-WAYS set asks only in those ways, names with commas. FOUND and TIMES are two such folders, so that times can come from a quiet
+WAYS set asks only in those ways, names with commas. CLIENTS asks several questions at once and keeps no times. FOUND and TIMES are two such folders, so that times can come from a quiet
 computer. The rest is as in engines/run.py.
 Needs numpy and orjson, for `vectors` also sentence-transformers, and `datasets` for sets not fetched yet.
 """
-import functools, json, os, random, shutil, sys
+import functools, json, os, random, shutil, sys, threading
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "engines"), os.path.join(HERE, "..", "conformance", "embed")]
@@ -83,6 +84,7 @@ class Meilisearch(engines.Meilisearch):
         embedders = {"vectors": {"v": {"source": "userProvided", "dimensions": 384}},
                      "built-in": {"v": {"source": "builtIn", "documentTemplate": "{{doc.title}} {{doc.text}}", "documentTemplateMaxBytes": 10000}}}
         self.wait(self.http.ask("PATCH", "/indexes/docs/settings", {
+            "searchCutoffMs": 60000,  # On a busy computer an answer could be cut off at the usual 1.5 s.
             "searchableAttributes": ["title", "text"], **({"embedders": {"v": embedders[self.kind]["v"]}} if self.kind in embedders else {})}))
 
     def load(self, file):
@@ -218,7 +220,7 @@ class Manticore(engines.Manticore):
 
     def ways(self):
         def send(q, words=True, ratio=None, **more):
-            body = {"table": "docs", "limit": FOUND + 1, "_source": False, **more}
+            body = {"table": "docs", "limit": FOUND + 1, "_source": {"excludes": ["*"]}, **more}
             if words:
                 body["query"] = {"match": {"title,text": q.text}}
             if ratio is not None:
@@ -242,8 +244,11 @@ class Quickwit(engines.Quickwit):
 
     def setup(self):
         self.http.ask("POST", "/api/v1/indexes", {"version": "0.8", "index_id": "docs", "doc_mapping": {"field_mappings": [
-            {"name": "id", "type": "text", "tokenizer": "raw"}, *({"name": f, "type": "text", "tokenizer": "raw"} for f in ("title", "text")),
-            {"name": "all", "type": "concatenate", "concatenate_fields": ["title", "text"], "tokenizer": "default", "record": "freq", "fieldnorms": True}]}})
+            {"name": "id", "type": "text", "tokenizer": "raw"}, *({"name": f, "type": "text", "indexed": False} for f in ("title", "text")),
+            {"name": "all", "type": "text", "tokenizer": "default", "record": "freq", "fieldnorms": True, "stored": False}]}})
+
+    def convert(self, d):
+        return d | {"all": d["title"] + " " + d["text"]}  # Its own way of joining fields forgets how long they are.
 
     def ways(self):
         return {"plain": lambda q: ("/api/v1/_elastic/docs/_search", {"query": {"match": {"all": {"query": q.text}}}, "size": FOUND + 1, "sort": [{"_score": {"order": "desc"}}]})}
@@ -327,12 +332,12 @@ def questions(name, vectors):
     return [Asked(text, row.tolist() if vectors else None) for text, row in zip(s["query"], rows)]
 
 
-def put(engine, way, q):
+def put(engine, http, way, q):
     """What's found, best first, and the milliseconds until the answer was there."""
     path, body = way(q)
     body = json.dumps(body)
     began = machine.now()
-    status, data = engine.http.raw("POST", path, body)
+    status, data = http.raw("POST", path, body)
     took = (machine.now() - began) * 1000
     if status != 200:
         raise SystemExit(f"{path}: {status} {data[:800]!r}")
@@ -355,9 +360,6 @@ def ask(kind, plan, name):
 def measure(engine, kind, plan, name):
     file = engine.folder + "/feed"
     out = {"engine": kind, "plan": plan, "set": name, "sent": feed(engine, name, file)}
-    if plan == "built-in":
-        os.makedirs(engine.data, exist_ok=True)
-        os.symlink(os.environ["MODELS"], engine.data + "/models")
     if hasattr(engine, "convert"):
         with open(file) as given, open(file + ".own", "w") as own:
             own.writelines(json.dumps(engine.convert(json.loads(line))) + "\n" for line in given)
@@ -368,6 +370,8 @@ def measure(engine, kind, plan, name):
         engine.start()
     else:
         engine.start()
+        if plan == "built-in":
+            os.symlink(os.environ["MODELS"], engine.data + "/models")
         engine.setup()
         before, began = engine.group.cpu(), machine.now()
         engine.load(file)
@@ -383,21 +387,28 @@ def measure(engine, kind, plan, name):
     # Questions of another set first, so that programs are warmed up but know nothing of these.
     vectors = plan == "vectors"
     first, asked = questions("litsearch" if name == "scidocs" else "scidocs", vectors)[:300], questions(name, vectors)
-    only = os.environ.get("WAYS")
-    found = {}
+    only, clients = os.environ.get("WAYS"), int(os.environ.get("CLIENTS", 1))
+    found, own = {}, threading.local()
     for way, send in engine.ways().items():
         if only and way not in only.split(","):
             continue
-        for q in first:
-            put(engine, send, q)
-        order = list(range(len(asked)))
-        random.Random(1).shuffle(order)
         ids, times = np.full((len(asked), FOUND), -1, "i4"), np.zeros(len(asked))
-        for i in order:
-            got, times[i] = put(engine, send, asked[i])
+
+        def one(i):
+            if not hasattr(own, "http"):
+                own.http = engines.Http(engine.port, engine.headers)
+            got, times[i] = put(engine, own.http, send, asked[i])
             got = [d for d in got if d != load(name)["skip"][i]][:FOUND]
             ids[i, :len(got)] = got
-        found[way + " ids"], found[way + " ms"] = ids, times
+        if clients == 1:
+            [put(engine, engine.http, send, q) for q in first]
+        order = list(range(len(asked)))
+        random.Random(1).shuffle(order)
+        with ThreadPoolExecutor(clients) as pool:
+            list(pool.map(one, order))
+        found[way + " ids"] = ids
+        if clients == 1:
+            found[way + " ms"] = times
         print(kind, plan, name, way, "nDCG@10 %.1f, Recall@100 %.1f" % score.measure(ids, load(name)["judged"]), "%.2f / %.2f ms" % tuple(np.percentile(times, [50, 95])), flush=True)
     results = os.environ.get("RESULTS", WORK + "/retrieval")
     os.makedirs(results, exist_ok=True)

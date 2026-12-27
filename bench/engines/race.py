@@ -6,6 +6,8 @@
     race.py merge elastic|plain                  make one segment of it
     race.py check elastic|plain                  compare its answers with those of sic
     race.py warm|cold|many elastic|plain|sic     search times, one question at a time or, with `many`, 16
+    race.py once elastic|plain|sic FIRST         counting filters that never come again, with one client and with 16. FIRST is
+                                                 the first filter to use, 0 or what an earlier run says is next
 
 `elastic` gets each record with sic's own words for it as `text`, those of the title also as `title_words`, at the places sic
 gives them, so that both sides find and score the same. `plain` gets the records as they are and splits them itself. Both stay
@@ -78,6 +80,19 @@ def make_questions(files):
             [(YEAR, ">=", chance.randint(1980, 2024)), (CITED, ">=", chance.choice([1, 5, 10, 50]))]])})
     json.dump(out[:1000], open(WORK + "/questions.json", "w"), indent=1)
     print(len(out[:1000]), "questions")
+
+
+def new_filters(count):
+    """Filters that all differ: years, citations and mostly one more. Their parts do come again, most of all the years."""
+    chance, seen = random.Random(2), set()
+    while len(seen) < count:
+        years = sorted(chance.randint(1980, 2024) for _ in range(2))
+        some = [(YEAR, "TO", years), (CITED, ">=", round(1000 ** chance.random()))] + chance.choice([
+            [], [(TYPE, "=", chance.choice(["article", "book-chapter", "dataset", "preprint"]))],
+            [(LANGUAGE, "=", chance.choice(["en", "de", "fr", "es", "pt"]))], [(OPEN, "=", chance.random() < 0.5)]])
+        if (name := json.dumps(some)) not in seen:
+            seen.add(name)
+            yield {"words": [], "filter": some}
 
 
 def keep(name, what):
@@ -188,7 +203,7 @@ class Elastic(Elasticsearch):
             match = {"match": {"text": {**self.words(q), "operator": "or" if row["any"] else "and"}}}
             parts["must" if row.get("top") else "filter"] = [match]
         if row.get("filter"):
-            parts.setdefault("filter", []).extend({"range": {f: {"gte": v}}} if op == ">=" else {"term": {f: v}} for f, op, v in q["filter"])
+            parts.setdefault("filter", []).extend({"range": {f: {"gte": v}}} if op == ">=" else {"range": {f: {"gte": v[0], "lte": v[1]}}} if op == "TO" else {"term": {f: v}} for f, op, v in q["filter"])
         body["query"] = {"bool": parts} if parts else {"match_all": {}}
         if row.get("sort"):
             body["sort"] = [{CITED: "desc"}]
@@ -289,7 +304,7 @@ class Ours(Sic):
             subprocess.run([LUCENE, "prepare", self.store(), self.data + "/side"], check=True)
 
     def filter(self, q):
-        return " AND ".join(f"{f} {op} {json.dumps(v)}" for f, op, v in q["filter"])
+        return " AND ".join(f"{f} {v[0]} TO {v[1]}" if op == "TO" else f"{f} {op} {json.dumps(v)}" for f, op, v in q["filter"])
 
     def request(self, row, q, tell=False):
         body = {"q": " ".join(f'"{w}"' for w in q["words"]) if "any" in row else "", "limit": 10, "matchingStrategy": "all"}
@@ -502,6 +517,41 @@ def many(side, asked):
     return each_row(begin(side), measure)
 
 
+def once(side, first):
+    """Each filter is sent once, so nothing kept for a whole filter helps. Both sides get the same ones in the same order."""
+    row, all = ROWS["filter: total"], list(new_filters(400_000))
+
+    def client(own, results):
+        ask, times = side.asker(), []
+        for q in own[:20]:
+            ask(row, q)
+        began = machine.now()
+        for q in own[20:]:
+            times.append(ask(row, q))
+            if machine.now() - began > 5:
+                break
+        else:
+            raise SystemExit("not enough filters")
+        results.put((times, machine.now() - began))
+
+    out = begin(side)
+    http = Http(side.port)
+    for clients in (1, 16):
+        results, some = multiprocessing.Queue(), all[first:]
+        running = [multiprocessing.Process(target=client, args=(some[i::clients], results)) for i in range(clients)]
+        [c.start() for c in running]
+        found = [results.get() for _ in running]
+        [c.join() for c in running]
+        first += clients * (20 + max(len(times) for times, _ in found))
+        out[f"{clients} clients"] = {**summary([t for times, _ in found for t in times]), "a_second": sum(len(times) / s for times, s in found)}
+        print(clients, "clients", {k: round(v, 3) for k, v in out[f"{clients} clients"].items()}, flush=True)
+    # To compare the two sides, on filters that no run uses.
+    out["found"] = sum(side.told(row, http.raw(*side.request(row, q))[1])[0] for q in all[-200:])
+    out["next"] = first
+    print("found", out["found"], "next", first)
+    return out
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     step, rest = sys.argv[1], sys.argv[2:]
@@ -515,6 +565,9 @@ def main():
             return load(side, rest[1:])
         if step == "merge":
             return merge(side)
+        if step == "once":
+            out = once(side, int(rest[1]))
+            return keep(side.kind, {f"once from {rest[1]}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": out})
         asked = json.load(open(WORK + "/questions.json"))[:200]
         out = {"warm": warm, "cold": cold, "many": many}[step](side, asked)
         if sum("failed" in v for v in out.values() if isinstance(v, dict)) > len(ROWS) / 2:
