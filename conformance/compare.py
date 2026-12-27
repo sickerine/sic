@@ -358,7 +358,7 @@ def signature(step, found, real):
 
 
 def read_known(path=Path(__file__).resolve().parent / "known.txt"):
-    """The entries of known.txt: (name, where, asks, [before, ...]) each."""
+    """The entries of known.txt: (name, where, asks, [before, ...], [one, ...]) each."""
     entries = []
     for line in path.read_text().splitlines():
         if line.startswith("  "):
@@ -367,9 +367,9 @@ def read_known(path=Path(__file__).resolve().parent / "known.txt"):
         elif line.strip() and not line.startswith("#"):
             entries.append((line.split(":")[0], {}))
     for name, lines in entries:
-        if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before"} or len(lines["where"]) + len(lines["asks"]) != 2:
-            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before")
-    return [(name, lines["where"][0], lines["asks"][0], lines.get("before", [])) for name, lines in entries]
+        if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before", "one"} or len(lines["where"]) + len(lines["asks"]) != 2:
+            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before and one")
+    return [(name, lines["where"][0], lines["asks"][0], lines.get("before", []), lines.get("one", [])) for name, lines in entries]
 
 
 KNOWN = read_known()
@@ -379,7 +379,10 @@ def known(steps, found=()):
     """The name of the known difference that fits the last of some requests, if one does. Only what's left of a case
     that was made small tells for sure. Without `found` it tells whether the case may turn out to be a known one."""
     *earlier, last = [json.dumps(step, ensure_ascii=False) for step in steps]
-    for name, where, asks, before in KNOWN:
+    told = [f"{place}: {json.dumps(real)} -> {json.dumps(ours)}" for place, real, ours in found]
+    for name, where, asks, before, ones in KNOWN:
+        if found and not all(any(one.search(line) for line in told) for one in ones):
+            continue
         if asks.search(last) and all(where.search(place) for place, *_ in found) and all(any(one.search(step) for step in earlier) for one in before):
             return name
     return None
