@@ -26,6 +26,8 @@ struct Inverted {
     splitter: sic.text.Splitter
     words: sic.text.Words
     fields: Vec<FieldWords> = []
+    primary: u64 = std.u64.MAX
+    priority: u64 = std.u64.MAX
     seen: Vec<u16> = []
     counts: std.bytes.Bytes = std.bytes.Bytes.new()
     offsets: Vec<u32> = [0]
@@ -50,12 +52,30 @@ fn Inverted.new(s: Settings) -> Inverted {
 // selected document succeeded so a fallback to the lists never emits twice.
 fn Snapshot.extensions(s: Snapshot, start: u32, mask: [u64], prefix: str,
     emit: (u32, u32, u16, u16, u32) -> ()) -> bool fails { Error } {
+    let docs: Vec<u32> = []
+    for i in 0..mask.len() {
+        let bits = mask[i]
+        while bits != 0 {
+            docs.push(start + ((i << 6) + bits.trailing_zeros()).to_u32())
+            bits &= bits - 1
+        }
+    }
+    s.replay(docs, prefix, true, 65536) { id, tag, field, at, count =>
+        if tag != 0 { emit(id, tag, field, at, count) }
+    }?
+}
+
+/// Read a page in document order using the indexer's tokenizer. Tags match
+/// prefix_postings. Returns false without emitting if the lists are needed.
+pub fn Snapshot.replay(s: Snapshot, docs: [u32], word: str, prefix: bool, budget: u64,
+    emit: (u32, u32, u16, u16, u32) -> ()) -> bool fails { Error } {
+    if prefix && !uncapped(word) { return false }
     let m = Manifest.new()
     m.settings = s.settings().to_owned()
     let names: Vec<str> = []
     for name in s.fields() {
         m.names.push(name.clone())
-        if name.is_empty() || m.settings.searches(name) || m.settings.searchable.any({ f => matches_field(f, name) }) {
+        if name.is_empty() || m.settings.priority(name) != std.u64.MAX || m.settings.searchable.any({ f => matches_field(f, name) }) {
             names.push(name.clone())
         }
     }
@@ -64,35 +84,30 @@ fn Snapshot.extensions(s: Snapshot, start: u32, mask: [u64], prefix: str,
     let out = std.bytes.Bytes.new()
     let doc = std.json.Doc.new()
     let x = Extract.new(m.settings, true)?
-    let found: Vec<(u32, u16, u16, u32)> = []
+    let found: Vec<(u32, u32, u16, u16, u32)> = []
     let used = 0u64
-    for i in 0..mask.len() {
-        let bits = mask[i]
-        while bits != 0 {
-            let row = start + ((i << 6) + bits.trailing_zeros()).to_u32()
-            bits &= bits - 1
-            if !s.selected(row, mut select, mut out, false)? { return false }
-            used += out.len()
-            if used > 65536 { return false }
-            parse_object(mut doc, out)?
-            let root = doc.root()
-            let it = root.fields()
-            while it.next(root) is .Some(f) {
-                if f.key_eq("_vectors") || f.key_eq("_geo") || f.key_eq("_geojson") { continue }
-                let .Some(field) = fields.ids.lookup_bytes(f.key()) else { return false }
-                x.visit(mut fields, mut m, row, field, f.value, true, false)?
-            }
-            for use in x.inverted.uses {
-                let spelling = x.inverted.spelling(use.term.to_u64())
-                if spelling.len() > prefix.len() && std.bytes.starts_with(spelling, prefix) {
-                    let field = (use.place >> 16).to_u16()
-                    found.push((row, field, (use.place & 65535).to_u16(), x.inverted.fields[field.to_u64()].count))
-                }
-            }
-            x.inverted.uses.clear()
+    for row in docs {
+        if !s.selected(row, mut select, mut out, false)? { return false }
+        used += out.len()
+        if used > budget { return false }
+        parse_object(mut doc, out)?
+        let root = doc.root()
+        let it = root.fields()
+        while it.next(root) is .Some(f) {
+            if f.key_eq("_vectors") || f.key_eq("_geo") || f.key_eq("_geojson") { continue }
+            let .Some(field) = fields.ids.lookup_bytes(f.key()) else { return false }
+            x.visit(mut fields, mut m, row, field, f.value, true, false)?
         }
+        for use in x.inverted.uses {
+            let spelling = x.inverted.spelling(use.term.to_u64())
+            if (prefix || spelling.len() == word.len()) && std.bytes.starts_with(spelling, word) {
+                let field = (use.place >> 16).to_u16()
+                found.push((row, if spelling.len() == word.len() { 0 } else { 1 }, field, (use.place & 65535).to_u16(), x.inverted.fields[field.to_u64()].count))
+            }
+        }
+        x.inverted.uses.clear()
     }
-    for hit in found { emit(hit.0, 1, hit.1, hit.2, hit.3) }
+    for hit in found { emit(hit.0, hit.1, hit.2, hit.3, hit.4) }
     true
 }
 
@@ -134,7 +149,9 @@ fn Inverted.value(mut inv: Inverted, m: Manifest, row: u32, field: u16, v: std.j
     let f = field.to_u64()
     while inv.fields.len() <= f {
         let name = m.names[inv.fields.len()]
-        let enabled = m.settings.searches(name)
+        let priority = m.settings.priority(name)
+        if priority < inv.priority { inv.primary = inv.fields.len(); inv.priority = priority }
+        let enabled = priority != std.u64.MAX
         let languages = sic.text.Languages.none()
         for rule in m.settings.localized {
             if matches_rule(name, rule.patterns) {
@@ -150,6 +167,7 @@ fn Inverted.value(mut inv: Inverted, m: Manifest, row: u32, field: u16, v: std.j
         inv.fields[f].place = 0
         inv.fields[f].count = 0
         inv.seen.push(field)
+        if f == inv.primary && inv.seen.len() > 1 { inv.seen.swap(0, inv.seen.len() - 1) }
     }
     if inv.fields[f].place >= sic.text.MAX_POSITIONS { return }
     inv.words.start(inv.fields[f].place)
@@ -240,10 +258,7 @@ fn Inverted.end_row(mut inv: Inverted) {
         let span = inv.fields[f].span
         inv.fields[f].base = base.to_u32()
         base += span.to_u64()
-        let code = ((n.to_u64() - 1) << 4) | (std.num.min(f, 7) << 1) | if span == n { 0 } else { 1 }
-        push_var(mut inv.counts, code)
-        if f >= 7 { push_var(mut inv.counts, f - 7) }
-        if span != n { push_var(mut inv.counts, span.to_u64() - 1) }
+        write_count(mut inv.counts, field, n, span)
     }
     let descending = false
     let previous: u32 = 0

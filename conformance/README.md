@@ -27,6 +27,8 @@ They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `j
 
 `--jobs N` says how many tests run at a time, 4 if it isn't given.
 
+Nothing leaves the machine but downloads of models from Hugging Face: `js.py` replaces the services that the SDK's tests name, such as OpenAI, by [one of its own](elsewhere.py), and `compare.py` doesn't send settings with an embedder that calls one. With the models downloaded, Meilisearch passes everything without a network.
+
 How it works: [official/prepare.py](official/prepare.py) takes a checkout of Meilisearch, applies [a patch](official/meilisearch.patch) and adds [app.rs](official/app.rs) and [external.rs](official/external.rs), which send to a process what the tests used to send to a library. The folder [official/milli](official/milli) is a stand-in for Meilisearch's search library that does its work over HTTP, and milli's tests are translated to it.
 
 ## Random comparison
@@ -34,9 +36,10 @@ How it works: [official/prepare.py](official/prepare.py) takes a checkout of Mei
     ./compare.py BINARY --seconds 60
     ./compare.py BINARY --documents movies.json
     ./compare.py BINARY --documents movies.json --whole --cases 1
+    ./compare.py BINARY --large --seconds 600
     ./compare.py BINARY --replay FAILURE.json
 
-Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet.
+Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--large` has thousands of documents that come in several parts, for what a program only does then. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet.
 
 ## Checking the checks
 
