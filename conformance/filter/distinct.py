@@ -1,0 +1,99 @@
+"""Compares searches with distinct values in indexes with more documents than a search looks at one by one, written in several
+parts: the hits, how many there are, and the facets.
+
+    python3 conformance/filter/distinct.py SIC MEILISEARCH [ROUNDS] [DOCUMENTS] [QUESTIONS] [SEED]
+"""
+import json
+import os
+import random
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "bench"))
+import bench
+
+WORDS = "red green blue small large old new quick slow warm".split()
+
+
+def value(r, kinds):
+    v = r.randrange(kinds)
+    return v if v % 3 == 0 else r.choice(["Key %d", "KEY %d", "key %d"]) % v
+
+
+def document(r, i, blank):
+    d = {"id": i, "t": " ".join(r.choice(WORDS) for _ in range(r.randint(1, 6))), "c": r.choice("abcde")}
+    for name, kinds in (("few", 6), ("some", 300), ("many", 100000)):
+        if r.random() > .05:
+            d[name] = value(r, kinds)
+        elif r.random() < blank:
+            # After several writes Meilisearch no longer sorts blank texts where it does after one, so they aren't sorted by.
+            d[name] = r.choice([None, []] if name == "some" else ["", " ", None, []])
+    if r.random() < .8:
+        d["all"] = [value(r, 2000) for _ in range(r.randint(1, 3))]
+    d["n"] = r.choice([r.randrange(5), r.randrange(4000), "x%d" % r.randrange(9)])
+    return d
+
+
+def question(r, most, own):
+    q = {"q": r.choice(["", "", "red", "green blue", "re", "smal", "slow warm old"])}
+    if not own or r.random() < .3:
+        q["distinct"] = r.choice(["few", "some", "many", "all", "c", "n"])
+    if r.random() < .4:
+        q["filter"] = r.choice(["c = a", "c != b", "n < 3", "n > 100 AND n < 160", "few = 'key 1'", "few = 0 OR some = 3", "n > 5000"])
+    if r.random() < .5:
+        q["sort"] = r.sample([f"{f}:{w}" for f in ("n", "c", "some") for w in ("asc", "desc")], r.choice([1, 1, 2]))
+    if r.random() < .5:
+        q["facets"] = r.sample(["few", "c", "n"], r.choice([1, 2]))
+    if r.random() < .25:
+        q |= {"page": r.choice([0, 1, 1, 2, 5]), "hitsPerPage": r.choice([0, 1, 5, 20])}
+    else:
+        q |= {"offset": r.choice([0, 0, 0, 1, 7, 30, most - 1, most, most + 3]), "limit": r.choice([0, 1, 5, 20, 20, 60])}
+    return q
+
+
+def main():
+    ours, theirs = sys.argv[1:3]
+    rounds, count, questions, seed = [int(x) for x in sys.argv[3:]] + [4, 12000, 300, 1][len(sys.argv) - 3:]
+    checked, wrong, kinds = 0, 0, {}
+    for n in range(rounds):
+        r = random.Random(seed * 1000 + n)
+        most, own = r.choice([1000, 1000, 40, 100000]), r.choice([None, "few", "some", "many", "all"])
+        settings = {"filterableAttributes": ["few", "some", "many", "all", "c", "n"], "sortableAttributes": ["n", "c", "some"], "searchableAttributes": ["t"],
+                    "distinctAttribute": own, "pagination": {"maxTotalHits": most}, "faceting": {"maxValuesPerFacet": 5000}}
+        blank, parts = r.choice([0, 1]), r.choice([1, 3, 6])
+        batches = [[document(r, i, blank) for i in range(count * p // parts, count * (p + 1) // parts)] for p in range(parts)]
+        batches.append([document(r, r.randrange(count), blank) for _ in range(300)])
+        asked = [question(r, most, own) for _ in range(questions)]
+        said = []
+        for binary in (ours, theirs):
+            with tempfile.TemporaryDirectory() as dir:
+                p, c, _ = bench.start(os.path.abspath(binary), dir)
+                try:
+                    c.wait(c.ask("POST", "/indexes", json.dumps({"uid": "i", "primaryKey": "id"}))["taskUid"])
+                    c.wait(c.ask("PATCH", "/indexes/i/settings", json.dumps(settings))["taskUid"])
+                    for b in batches:
+                        c.wait(c.ask("POST", "/indexes/i/documents", json.dumps(b))["taskUid"])
+                    said.append([c.ask("POST", "/indexes/i/search", json.dumps({**q, "attributesToRetrieve": ["id"]})) for q in asked])
+                finally:
+                    bench.stop(p)
+        for q, a, b in zip(asked, *said):
+            checked += 1
+            a, b = [{"hits": [h["id"] for h in x.get("hits", [])], "total": x.get("estimatedTotalHits", x.get("totalHits")), "facets": x.get("facetDistribution"), "code": x.get("code")} for x in (a, b)]
+            differ = [k for k in a if a[k] != b[k]]
+            if differ:
+                wrong += 1
+                kind = (("words" if q["q"] else "none"), "sort" in q, "page" in q, "own" if "distinct" not in q else "asked", tuple(differ))
+                kinds[kind] = kinds.get(kind, 0) + 1
+                if kinds[kind] <= 2:
+                    print("round", n, "own", own, "most", most, "parts", parts, json.dumps(q), *(f"\n  {k}: ours {str(a[k])[:200]} theirs {str(b[k])[:200]}" for k in differ), flush=True)
+                    if "hits" in differ:
+                        newest = {d["id"]: d for b_ in batches for d in b_}
+                        i = next((i for i, (x, y) in enumerate(zip(a["hits"], b["hits"])) if x != y), 0)
+                        print("  from hit", i, *(f"\n    {[newest[x] for x in s['hits'][max(0, i - 1):i + 2]]}" for s in (a, b)), flush=True)
+    for k in sorted(kinds, key=str):
+        print(kinds[k], k)
+    print(f"{checked} questions on {rounds} indexes of {count} documents, {wrong} differ")
+    sys.exit(wrong > 0)
+
+
+main()

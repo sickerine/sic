@@ -46,19 +46,21 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 `compare.py` asks for everything a search or an index can do, except:
 
 - keys and tenant tokens, dumps, snapshots, webhooks, logs, metrics, batches, cancelling and deleting tasks: only the integration tests;
-- embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`), fragments and media, personalization, chat: the integration tests have the ones with a server;
+- embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, personalization, chat: the integration tests have the ones with a server;
 - search rules, foreign keys, editing documents by function, network, and other experimental features than `containsFilter`;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs;
 - values of a field that could be sorted by, or was the `distinctAttribute`, before it could be filtered by: Meilisearch's `/facet-search` finds none of them until documents are added;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
+- words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
 
-What it lets differ, because it's different in two runs of Meilisearch as well:
+What it lets differ, because Meilisearch itself isn't consistent there:
 
 - times and durations, `requestUid`, `showPerformanceDetails`, and the version's commit;
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
+- which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
 - which embedder is named, when several have missing or bad vectors: Meilisearch goes through them in random order;
 - all answers where Meilisearch panics. It does that for some crops of a few words, such as `"attributesToCrop": ["*:1"]`. These are counted and shown at the end.
 
@@ -70,6 +72,7 @@ The tests named here count as failures in the scores.
 
 - `documents::geojson::geo_bounding_box` expects Canada in a box that ends at 148° W, though Canada begins at 141° W. Meilisearch compares map cells for `_geojson`, and also finds shapes that only share a cell with the area. sic compares the shapes. It also takes a `_geoBoundingBox` that goes more than half around the world for the part outside it. Leave these out of the random comparison with `--skip _geojson`.
 - What `documents/fetch` and `/facet-search` lose in Meilisearch (see part 3), sic returns.
+- In a federated search with `distinct`, when an index has no facets in `facetsByIndex`, Meilisearch leaves values out of the others' `facetDistribution`, even those of documents it shows. sic counts them.
 - `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` differ for the same reason: Meilisearch splits `hause` in two, and doesn't find `house`.
 - `tasks::webhook::` (three tests) read the body of a webhook only if it comes as `transfer-encoding: chunked`. sic sends it with a `content-length`, which every other receiver takes. Address, headers, compression and lines are the same.
 - `vector::openai::tokenize_long_text`: when OpenAI refuses a text, Meilisearch counts its tokens and sends the first 8,191 as numbers. sic doesn't have OpenAI's vocabulary. It sends the first 32,764 bytes, then the first 16,382, then 8,191, until one is taken. English has about 4 bytes to a token, so the cut is close there, and in other languages more of the text goes.
@@ -78,6 +81,8 @@ The tests named here count as failures in the scores.
 - Several tasks that each set embedders and end up in one batch: Meilisearch only does what the last of them says, and an embedder that an earlier one added is gone though its task succeeded. In sic each of them counts, as when they come one by one.
 - A document that two tasks of a batch write: Meilisearch only looks at the vectors of the last version. sic also checks, and embeds, the one before, so wrong vectors there fail the batch.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
+
+Copied on purpose, though it looks like a fault: words that start like the last word of a search aren't marked if 100 or more words of the index share that beginning, which has up to four bytes, unless the beginning is a word itself. Typing `st` in a large index then marks nothing.
 
 ## Tests that fail on a machine whose clock steps
 

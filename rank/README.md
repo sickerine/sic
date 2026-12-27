@@ -64,6 +64,10 @@ because the pairs examined while splitting words affect later proximity costs.
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
+For a bitmap search the cutoff stops ranking. Counting still covers the requested
+total and all facet members. When trailing words are optional, every matching
+path begins with a term at word zero, including joins. Their union already
+determines membership after the cutoff.
 
 Implement `Columns.allows(c, snapshot, w, mut bits)` with a prepared filter. Return false
 to skip the window. Return true with no bits to allow every live document, or supply 1,024
@@ -76,11 +80,21 @@ the matching global document numbers in order, before pagination and the maxTota
 The matching set reflects threshold and distinct exclusions made by ranking. With those
 options the scorer reads the candidates again after ranking to recover this set.
 
-For highlighting and cropping, `terms(source, settings, q)` returns positive query
+For highlighting and cropping, `terms(source, settings, q, lacking)` returns positive query
 terms and overlapping two- and three-word joins. Positions include the last word.
 A missing word inside a phrase marks a stop word. The formatter tries phrases
 first and then gives complete words priority over prefixes. Dropping terms while
 ranking does not remove them from the formatter's input.
+
+Meilisearch marks words with typos only for terms whose typos the search looked for. With
+the strategy `last` that ends at the first word that no document has together with all words
+before it, so `lacking(source, settings, q, answer)` reads from the hits how many words the
+best document lacks. It costs nothing on the first page, and one more search on a later page
+whose hits all lack words. Which of a term's words a beginning belongs to, and so how much of it
+is marked, depends on the order in which Meilisearch came across them. The words with a
+beginning that 100 words share aren't marked at all, unless that beginning is a word itself.
+In `conformance/format/searches.py` 7 of 578,000 hits are still marked differently, mostly because of
+joins that skip a word that documents have, but not together with the words before it.
 
 The index reader can keep one posting cursor per spelling class when words
 and typos come first. With `all`, no word can be dropped, so the first rule
@@ -105,11 +119,19 @@ a whole-field match can still put it on the page. For a frequent short prefix,
 intersect the stored sets for membership, best field and position zero. The
 field and position may come from different occurrences.
 
-If a column sorts before word position, read a page of column values with
-extra rows and rank just those documents. This settles the page only when
-the last winner has the best possible costs before sort and beats the final
-column value strictly, or the column scan returned every allowed document.
-Otherwise the normal scan includes all ties.
+For a broad pair, first try documents with both words in the best field
+and the first word near position zero. A full page with perfect proximity
+and field rank gives an upper bound on position cost. If that bound is
+higher than the initial allowance, repeat with the larger bound. Without
+that proof, consider every remaining match. When trailing words can be
+dropped, read the final prefix's extensions only for documents that match
+all the words.
+
+If a column sorts before word position, restrict the column sort to the
+matching documents. When field rank alone can win before sort, try the
+highest priority field first and count matches in all fields. Read extra
+rows in column order to resolve ties. If the last winner could still lose
+to a later row on an earlier rule or a column tie, scan all matches.
 
 `Settings.languages(query)` resolves the languages for query text and synonym
 replacements. An explicit list, including an empty one, wins. Otherwise each

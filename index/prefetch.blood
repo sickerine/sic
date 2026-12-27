@@ -1,0 +1,101 @@
+namespace sic.index
+
+// A page may leave the cache between searches. Time one footer read that
+// the dictionary needs anyway, rotating among the pieces. A false positive
+// costs advice calls. No result or ranking decision depends on this clock.
+fn Generation.cold(st: Generation) -> bool {
+    if !std.os.linux() || st.files.is_empty() { return false }
+    let began = std.perf.now_ns()
+    let i = (began >> 17) % st.files.len()
+    if st.segment(i).words_start() != st.files[i].sections.words { return false }
+    std.perf.now_ns() - began > 8000
+}
+
+// Linux limits a single will-need request. A length of zero means to EOF.
+priv fn ask(fd: std.os.Fd, start: u64, end: u64) needs { std.sys.Fs } {
+    let at = start
+    while at < end {
+        let n = std.num.min(end - at, 512 << 10)
+        if (try std.sys.advise_file(fd.borrow(), at, n, .WillNeed)) is .Err(_) { break }
+        at += n
+    }
+}
+
+// An old snapshot may outlive its file names. In that case the mappings
+// still work and the normal reader gets the pages on demand.
+priv fn Generation.open_piece(st: Generation, i: u64) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open(segment_path(st.dir, st.info.pieces[i].id), .Read)?
+}
+
+fn Generation.prefetch(st: Generation, terms: [str]) needs { std.sys.Fs } {
+    let n = st.files.len()
+    if n == 0 { return }
+    for asset in st.info.assets {
+        if asset.name is .Some(_) { continue }
+        let .Ok(fd) = try std.sys.Fs.open(asset_path(st.dir, asset.id), .Read) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        ask(fd, 0, asset.bytes)
+    }
+    // Keep speculative reads bounded even for a corpus larger than RAM.
+    let budget = (128u64 << 20) / n
+    let spellings = (8u64 << 20) / n
+    for i in 0..n {
+        let .Ok(fd) = try st.open_piece(i) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        let r = st.files[i].sections
+        let size = st.info.pieces[i].bytes
+        ask(fd, size - FOOTER, size)
+        if r.lists - r.counts <= budget { ask(fd, r.counts, r.lists) }
+        if r.end - r.entries <= spellings { ask(fd, r.entries, r.end) }
+        else if r.end - r.heads <= budget { ask(fd, r.heads, r.end) }
+        if r.columns - r.table <= budget { ask(fd, r.table, r.columns) }
+    }
+    for i in 0..n {
+        let .Ok(fd) = try st.open_piece(i) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        let d = st.segment(i).dictionary()
+        if d.count == 0 { continue }
+        let r = st.files[i].sections
+        let offsets = [d.entries, d.docs, d.positions]
+        for term in terms {
+            if term.is_empty() { continue }
+            let (first, end) = d.blocks_for(term)
+            for j in 0..3 {
+                if j == 0 && r.end - r.entries <= spellings { continue }
+                let column = d.directory + (j + 1) * 8
+                let a = std.bytes.load_u64_le(d.bytes, column + first * 32)
+                let b = std.bytes.load_u64_le(d.bytes, column + end * 32)
+                if b > a && b <= d.bytes.len() - offsets[j] {
+                    let start = r.words + offsets[j] + a
+                    ask(fd, start, start + std.num.min(b - a, 512 << 10))
+                }
+            }
+        }
+    }
+}
+
+fn Generation.prefetch_documents(st: Generation, docs: [u32]) needs { std.sys.Fs } {
+    let rows: Vec<Place> = []
+    for doc in docs { if st.place(doc) is .Some(p) { rows.push(p) } }
+    rows.sort_unstable_by { a, b => if a.piece == b.piece { a.local.cmp(b.local) } else { a.piece.cmp(b.piece) } }
+    let at = 0u64
+    while at < rows.len() {
+        let i = rows[at].piece
+        let first = at
+        while at < rows.len() && rows[at].piece == i { at += 1 }
+        let .Ok(fd) = try st.open_piece(i) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        let base = st.files[i].sections.records
+        let records = st.segment(i).records()
+        let (start, end) = (0u64, 0u64)
+        for j in first..at {
+            let .Ok((a, b)) = try record_span(records, rows[j].local) else { continue }
+            if end == 0 || a > end + 16384 {
+                if end != 0 { ask(fd, base + start, base + end) }
+                start = a
+            }
+            end = b
+        }
+        ask(fd, base + start, base + end)
+    }
+}
