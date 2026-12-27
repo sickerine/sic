@@ -382,7 +382,11 @@ class Side(both.Server):
         """Starts in an empty folder."""
         self.starts += 1
         self.seen = {}
-        super().__init__(program, self.root / str(self.starts), *more)
+        try:
+            super().__init__(program, self.root / str(self.starts), *more)
+        except BaseException:
+            self.stop(signal.SIGKILL)
+            raise
         # Options for the first start would be wrong for the next.
         self.more = ()
 
@@ -538,10 +542,15 @@ class Pair:
     def fresh(self):
         self.stop()
         self.lives += 1
-        self.gate, self.turn = both.Gate(), 0
+        self.gate, self.turn, self.trimmed = both.Gate(), 0, False
         self.gate.open.set()
         folder = self.folder / str(self.lives)
-        self.sides = list(self.pool.map(lambda side: Side(*side), [(self.options.meilisearch, folder / "real", False), (self.options.sic, folder / "ours", True)]))
+        starts = [self.pool.submit(Side, self.options.meilisearch, folder / "real", False), self.pool.submit(Side, self.options.sic, folder / "ours", True)]
+        self.sides = [start.result() for start in starts if not start.exception()]
+        for start in starts:
+            if start.exception():
+                self.stop()
+                raise start.exception()
 
     def stop(self):
         for side in self.sides:
@@ -566,6 +575,8 @@ class Pair:
         if PANIC in str(real.get("body")):
             self.panics += 1
             return real, ours, []
+        if self.trimmed:
+            self.trim(step, real, ours)
         return real, ours, differences(real, untie(real, ours))
 
     def hold(self, _):
@@ -609,16 +620,20 @@ class Pair:
         files = {"real": (first, first), "ours": (second, second)}.get(step.get("body"), (first, second))
         list(self.pool.map(lambda side, file: side.load(step["path"], file), self.sides, files))
         real, ours = ({**made, **rest} for made, rest in zip((real, ours), self.both(Side.rest)))
-        self.trim(real, ours)
+        self.trimmed = self.trimmed or step["path"] == "/dumps"
         return real, ours
 
-    def trim(self, real, ours):
+    def trim(self, step, real, ours):
         """Of the batches in a dump Meilisearch leaves out those of which no count happens to be a task's uid."""
-        lists = [answer.get("after", {}).get("/batches", {}).get("body") for answer in (real, ours)]
-        if all(isinstance(body, dict) and "results" in body for body in lists):
-            there = {batch["uid"] for batch in lists[0]["results"]}
-            lists[1]["results"] = [batch for batch in lists[1]["results"] if batch["uid"] in there]
-            for body in lists:
+        if step["path"] != "/batches":
+            real, ours = (answer.get("after", {}).get("/batches", {}) for answer in (real, ours))
+        real, ours = real.get("body"), ours.get("body")
+        if all(isinstance(body, dict) and "results" in body for body in (real, ours)):
+            there, oldest = {batch["uid"] for batch in real["results"]}, min((batch["uid"] for batch in ours["results"]), default=0)
+            ours["results"] = [batch for batch in ours["results"] if batch["uid"] in there]
+            # Those on Meilisearch's page that are too old for sic's.
+            real["results"] = [batch for batch in real["results"] if batch["uid"] >= oldest]
+            for body in (real, ours):
                 body["total"] = body["next"] = body["from"] = "<not counted>"
 
     def run(self, steps, last=False):
