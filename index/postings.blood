@@ -58,6 +58,24 @@ pub fn Snapshot.positions(s: Snapshot, word: str, doc: u32) -> Vec<Position> {
     out
 }
 
+// The extensions a summary stands for, opened the first time a search asks for
+// their positions. It asks again for every window, mostly about a few rows.
+struct Opened {
+    piece: u64
+    prefix: str
+    // Lists of at most one block, and how many rows they hold between them.
+    short: Vec<List> = []
+    held: u64 = 0
+    long: Vec<List> = []
+    // Those rows, each above its list and its place there, by pages of 65,536
+    // rows, and where every page ends. Empty until a few rows are wanted.
+    uses: Vec<u64> = []
+    ends: Vec<u64> = []
+}
+
+// The most rows to keep of one prefix in one segment, eight bytes each.
+priv const MOST_HELD: u64 = 1 << 20
+
 /// A forward iterator over the live union of one or more lists. Pass the snapshot that made it.
 pub struct Postings {
     priv cursors: Vec<Cursor> = []
@@ -216,22 +234,24 @@ priv fn Window.covered(w: Window, bits: [u64]) -> Option<Window> {
 
 priv fn Postings.chosen(p: Postings, s: Snapshot, w: Window, bits: [u64], counted: bool, emit: (u32, u32, u16, u16, u32) -> ()) {
     let .Some(range) = w.covered(bits) else { return }
-    let expand = !p.summaries.is_empty() && !p.replay(s, w.start, range.end, bits, emit)
+    let expand = !p.summaries.is_empty() && !p.replay(s, w.start, range.end, bits, 256, emit)
     let steps = Steps {}
     p.scan(s, range.start, range.end, expand, w.start.to_u64(), bits) { c, segment =>
         steps.read(c, segment, counted) { field, at, count => emit(c.doc.to_u32(), c.tag, field, at, count) }
     }
 }
 
-// For a very short selection, read the matching records instead of opening
-// thousands of lists. The literal and unsummarized pieces still use their lists.
-priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64],
+// For a selection of at most `most`, read the matching records instead of opening
+// thousands of lists, unless that's done already. The literal and unsummarized pieces still use their lists.
+priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64], most: u64,
     emit: (u32, u32, u16, u16, u32) -> ()) -> bool {
+    let ready = Shared.with_mutex(s.opened) { mut all => all.any({ open => open.prefix == p.prefix && !open.ends.is_empty() }) }
+    if ready { return false }
     let n = (end - start.to_u64() + 63) >> 6
     let selected = 0u64
     for i in 0..n {
         selected += bits[i].popcount()
-        if selected > 4096 { return false }
+        if selected > most { return false }
     }
     let mask = Vec.filled<u64>(n, 0)
     for a in p.summaries { a.bitmap(s.segment(a.piece), start, end, 0, mut mask) }
@@ -257,13 +277,118 @@ fn Postings.scan(p: Postings, s: Snapshot, start: u32, end: u64, expand: bool,
     for a in p.summaries {
         let seg = s.segment(a.piece)
         if seg.global(0).to_u64() >= end || seg.global(seg.docs - 1) < start { continue }
-        seg.dictionary().prefix_lists(p.prefix) { list, same =>
-            if !same {
-                let c = list.cursor(a.piece, 1)
-                c.scan(seg, start, end, base, bits, mut gaps, hit)
+        let open = s.take_opened(a.piece, p.prefix) ?? seg.open(a.piece, p.prefix)
+        open.scan(seg, start, end, base, bits, mut gaps, hit)
+        Shared.with_mutex(s.opened) { mut all => all.push(move open) }
+    }
+}
+
+// Taken out while in use, so that what a hit leads to can read the same prefix.
+priv fn Snapshot.take_opened(s: Snapshot, piece: u64, prefix: str) -> Option<Opened> {
+    Shared.with_mutex(s.opened) { mut all =>
+        for i in 0..all.len() {
+            if all[i].piece == piece && all[i].prefix == prefix {
+                return match move (try all.swap_remove(i)) { .Ok(found) => .Some(found), .Err(_) => .None }
             }
         }
+        .None
     }
+}
+
+priv fn Segment.open(s: Segment, piece: u64, prefix: str) -> Opened {
+    let out = Opened { piece, prefix: prefix.clone() }
+    s.dictionary().prefix_lists(prefix) { list, same =>
+        if same { return }
+        if list.df <= POSTING_BLOCK && out.held < MOST_HELD {
+            out.short.push(list)
+            out.held += list.df
+        } else { out.long.push(list) }
+    }
+    out
+}
+
+priv fn Opened.scan(mut open: Opened, s: Segment, start: u32, end: u64, base: u64, bits: [u64],
+    mut gaps: [u32; 128], hit: (Cursor, Segment) -> ()) {
+    let first = s.lower_bound(start)
+    let limit = if end == END_DOC { s.docs } else { s.lower_bound(end.to_u32()) }
+    if first >= limit { return }
+    let rows = if bits.len() == 0 { (limit - first).to_u64() } else { 0u64 }
+    for word in bits { rows += word.popcount() }
+    // Decoding a block again for each hit has to cost less than looking into every list.
+    if open.held * rows < 4 * open.short.len() * s.docs.to_u64() {
+        if open.ends.is_empty() { open.lay_out(s, mut gaps) }
+        let b = s.words()
+        let page = (first >> 16).to_u64()
+        for use in open.uses[if page == 0 { 0 } else { open.ends[page - 1] }..open.ends[((limit - 1) >> 16).to_u64()]] {
+            let row = (use >> 32).to_u32()
+            if row < first || row >= limit { continue }
+            let doc = s.global(row).to_u64()
+            if !selected(bits, doc - base) || !s.alive(row) { continue }
+            let c = open.short[(use & 0xffff_ffff) >> 7].cursor(open.piece, 1)
+            if !c.list.single {
+                let _ = c.block(b)
+                c.select(b, use & 127)
+            }
+            c.row = row
+            c.doc = doc
+            hit(c, s)
+        }
+    } else {
+        for list in open.short {
+            let c = list.cursor(open.piece, 1)
+            c.scan(s, start, end, base, bits, mut gaps, hit)
+        }
+    }
+    for list in open.long {
+        let c = list.cursor(open.piece, 1)
+        c.scan(s, start, end, base, bits, mut gaps, hit)
+    }
+}
+
+priv fn Opened.lay_out(mut open: Opened, s: Segment, mut gaps: [u32; 128]) {
+    let b = s.words()
+    let all = Vec.with_capacity<u64>(open.held)
+    for i in 0..open.short.len() {
+        let c = open.short[i].cursor(open.piece)
+        let list = i << 7
+        if c.list.single {
+            let at = c.list.docs
+            all.push((read_var(b, mut at) << 32) | list)
+            continue
+        }
+        let bytes = c.block(b, false)
+        let row = c.row.to_u64()
+        if c.width == DENSE {
+            let at = c.at
+            let n = 0u64
+            while bytes != 0 {
+                let word = chunk(b, mut at, mut bytes)
+                while word != 0 {
+                    all.push(((row + word.trailing_zeros()) << 32) | list | n)
+                    n += 1
+                    word &= word - 1
+                }
+                row += 64
+            }
+            continue
+        }
+        read_low(b, c.at, c.width.to_u64(), c.list.df, 0, c.list.df, mut gaps)
+        for n in 0..c.list.df {
+            if n != 0 { row += 1 }
+            row += gaps[n].to_u64()
+            all.push((row << 32) | list | n)
+        }
+    }
+    // Starts of the pages first, which filling them turns into their ends.
+    let ends = Vec.filled<u64>(((s.docs.to_u64() + 65535) >> 16) + 1, 0)
+    for use in all { ends[(use >> 48) + 1] += 1 }
+    for i in 1..ends.len() { ends[i] += ends[i - 1] }
+    open.uses = Vec.filled<u64>(all.len(), 0)
+    for use in all {
+        open.uses[ends[use >> 48]] = use
+        ends[use >> 48] += 1
+    }
+    open.ends = move ends
 }
 
 /// Whether a match could start field in this window. False rules out
@@ -302,6 +427,53 @@ pub fn Postings.possible_starts(p: Postings, s: Snapshot, w: Window, field: u16)
     possible
 }
 
+// Starts have their own bit on each block of a spelling. For one list
+// per piece two occurrences can still supply the two conditions separately.
+fn Cursor.starts_in(c: Cursor, s: Segment, field: u16) -> bool {
+    let here = field == s.layout.field
+    if here {
+        let .Some(at) = c.leading(s) else { return false }
+        if at == 0 { return true }
+        if s.layout.single || c.list.single || c.end == c.first + 1 { return false }
+    } else if s.layout.single { return false }
+    let starts = false
+    c.occurrences(s, false) { f, at, _ =>
+        if f == field { here = true }
+        if at == 0 { starts = true }
+    }
+    here && starts
+}
+
+/// Documents matching in the field and at position zero in any field.
+/// Different occurrences or spellings may satisfy the two conditions.
+pub fn Postings.starts_in(p: Postings, s: Snapshot, w: Window, field: u16) -> Vec<u64> {
+    let end = std.num.min(END_DOC, w.end)
+    let base = w.start.to_u64()
+    if end <= base { return [] }
+    let lists = p.covering(s, w.start, end)
+    // With several spellings in a piece a skipped block could contain
+    // one of the conditions while another spelling supplies the other.
+    let one = p.summaries.is_empty()
+    for i in 1..lists.len {
+        if lists[i - 1].piece >= lists[i].piece { one = false; break }
+    }
+    if !one { return p.field_bitmap(s, w, field, p.first_bitmap(s, w, .None, false)) }
+    let result = Vec.filled<u64>((end - base + 63) >> 6, 0)
+    let gaps: [u32; 128] = [0; 128]
+    for list in lists {
+        let segment = s.segment(list.piece)
+        let skip = if field == segment.layout.field { NO_FIRST } else { 0u8 }
+        let cursor = list.list.cursor(list.piece)
+        cursor.scan(segment, w.start, end, base, [], mut gaps, skip) { c, part =>
+            if c.starts_in(part, field) {
+                let bit = c.doc - base
+                result[bit >> 6] |= 1u64 << (bit & 63)
+            }
+        }
+    }
+    result
+}
+
 /// Documents matching in the field, restricted to bits if supplied.
 /// A mask must cover the whole window, low bit first. Leaves the cursor unchanged.
 pub fn Postings.field_bitmap(p: Postings, s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64> {
@@ -315,7 +487,7 @@ pub fn Postings.field_bitmap(p: Postings, s: Snapshot, w: Window, field: u16, bi
 pub fn Postings.first_in(p: Postings, s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ()) {
     let end = std.num.min(END_DOC, w.end)
     if end <= w.start.to_u64() { return }
-    let expand = bits.len() == 0 || p.summaries.is_empty() || !p.replay(s, w.start, end, bits) { doc, tag, f, at, _ => if f == field { emit(doc, tag, at) } }
+    let expand = bits.len() == 0 || p.summaries.is_empty() || !p.replay(s, w.start, end, bits, 4096) { doc, tag, f, at, _ => if f == field { emit(doc, tag, at) } }
     p.scan(s, w.start, end, expand, w.start.to_u64(), bits) { c, segment =>
         if field == segment.layout.field {
             if c.leading(segment) is .Some(at) { emit(c.doc.to_u32(), c.tag, at) }

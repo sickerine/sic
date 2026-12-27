@@ -65,6 +65,7 @@ s.fields() -> [str]
 s.field(name: str) -> Option<u16>
 s.len() -> u64
 s.number(key: str) -> Option<u32>
+s.numbers(keys: [str]) -> Vec<Option<u32>>  // In request order, including duplicates and misses.
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
 Selection.new(names: [str]) -> Selection
@@ -176,6 +177,8 @@ searchable field. The literal retains its own posting list. The writer samples t
 to choose initial letters, then fills each set exactly as occurrences pass through the merge.
 Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
 The writer budgets 16 bytes per row for initial letters and another two for common literals.
+The sets don't hold positions. The first read that needs them opens the extensions once, and the
+snapshot keeps them until it closes, so reading more windows or fewer rows doesn't open them again.
 Unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
 
 For some common short words, `starts` gives the documents where the literal occurs at
@@ -261,6 +264,13 @@ The writer takes consecutive segments that fit the working memory budget, up to 
 It counts keys, row maps, column ranks, field starts and a spelling cursor per input
 and worker. Stored records stream from their mappings. Large posting lists pass through
 three temporary streams. The input mappings have already closed their file descriptors.
+
+Use `store.merge_with_room(memory, bell) { bytes => ... }?` to check disk space
+before writing. Returning false postpones the job. The estimate covers the larger
+of the output with a new manifest and the unfinished segment with its temporary
+streams. Training uses the size of the new model. Both include a 10% allowance.
+Compression and other writers can still change what fits. A failed write or
+merge releases its unpublished files before returning `no_space_left_on_device`.
 
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
