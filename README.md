@@ -1,8 +1,22 @@
 # sic
 
-A search engine written from scratch in [Blood](https://github.com/anomalyco/blood). The aim is a drop-in replacement for Meilisearch: the same API, the same answers, a fraction of the time and the disk space.
+An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-It isn't usable yet: no release, and its files may still change. [DESIGN.md](DESIGN.md) says how it works and where it's going, and [AGENTS.md](AGENTS.md) how to work on it.
+**Don't use it for real work yet.** There is no release, and the format of its files may still change.
+
+<!-- short -->
+| 100,000 papers | Meilisearch 1.60.1 | sic | sic is |
+|---|---:|---:|---:|
+| a typical search for 2 to 4 words | 5.44 ms | 2.00 ms | 2.7× faster |
+| ready to search | 29.9 s | 5.86 s | 5.1× faster |
+| on disk | 1,609 MB | 66.5 MB | 24× smaller |
+<!-- end -->
+
+It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead in ordinary searches, and some unusual searches take much longer than in Meilisearch.
+
+**On this page:** [Where it stands](#where-it-stands) · [What each can do](#what-each-can-do) · [How fast it is](#how-fast-it-is) · [Search by meaning](#search-by-meaning-without-a-service) · [Licence](#licence)
+
+**More:** [How it works](DESIGN.md) · [Build it, test it, report a problem](CONTRIBUTING.md)
 
 ## Where it stands
 
@@ -54,8 +68,6 @@ It isn't usable yet: no release, and its files may still change. [DESIGN.md](DES
 | One index over several machines | ❌ | ✅ ⁶ | ✅ |
 
 Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ Being built now. ⁴ With a word list of your own. ⁵ Kibana, a program of its own. ⁶ Only in the Enterprise Edition.
-
-The word lists in [dictionaries](dictionaries/README.md) come from PyThaiNLP, ICU, jieba, UniDic and mecab-ko-dic, each under its own licence.
 
 ## How fast it is
 

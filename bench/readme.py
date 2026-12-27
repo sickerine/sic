@@ -92,6 +92,16 @@ def meilisearch():
     return "\n\n".join(out)
 
 
+def short():
+    """The few numbers at the top of the README."""
+    papers = json.load(open(kept("meilisearch")))["sets"]["openalex"]
+    o, m = papers["meilisearch"], papers["sic"]
+    rows = [("a typical search for 2 to 4 words", "ms", o["words"][0], m["words"][0]),
+            *((text, unit, o[k] / by, m[k] / by) for k, (text, unit, by) in LOADS.items() if k in ("load_seconds", "disk_bytes"))]
+    return table([f"{papers['documents']:,} papers", "Meilisearch 1.60.1", "sic", "sic is"],
+                 [[name, f"{number(o)} {unit}", f"{number(m)} {unit}", than(m, o, WORDS.get(name, ("faster", "slower")))] for name, unit, o, m in rows])
+
+
 def elasticsearch():
     all = json.load(open(kept("elasticsearch")))
     ways = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 at once"}
@@ -126,7 +136,7 @@ def engines():
 
 def write():
     readme = open(README).read()
-    for name, text in (("elasticsearch", elasticsearch), ("meilisearch", meilisearch), ("engines", engines)):
+    for name, text in (("short", short), ("elasticsearch", elasticsearch), ("meilisearch", meilisearch), ("engines", engines)):
         readme, n = re.subn(rf"(<!-- {name} -->\n).*?(<!-- end -->)", lambda m: m[1] + text() + "\n" + m[2], readme, flags=re.S)
         if n != 1:
             raise SystemExit(f"README.md has no place for {name}")
