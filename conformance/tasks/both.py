@@ -383,6 +383,11 @@ class Both:
         uids = self.real.ask("GET", "/tasks?limit=1")[1]["results"][0]["uid"]
         side = r.randrange(2)
         plan = [request(r, uids + 30, not self.options.no_edits, side, self.options.kill) for _ in range(r.choice([3, 10, 30]))]
+        # Of the embedders that the tasks of one batch set, Meilisearch only does those of the last task.
+        named = set()
+        for p in list(plan) if VECTORS else []:
+            if p[1].endswith("/settings") and (p[0] == "DELETE" or "embedders" in p[2]):
+                plan.remove(p) if p[1] in named else named.add(p[1])
         answers = []
         for s in (self.real, self.ours):
             killed = s is self.ours and self.options.kill

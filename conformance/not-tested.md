@@ -73,7 +73,8 @@ The tests named here count as failures in the scores.
 - `tasks::webhook::` (three tests) read the body of a webhook only if it comes as `transfer-encoding: chunked`. sic sends it with a `content-length`, which every other receiver takes. Address, headers, compression and lines are the same.
 - `vector::openai::tokenize_long_text`: when OpenAI refuses a text, Meilisearch counts its tokens and sends the first 8,191 as numbers. sic doesn't have OpenAI's vocabulary. It sends the first 32,764 bytes, then the first 16,382, then 8,191, until one is taken. English has about 4 bytes to a token, so the cut is close there, and in other languages more of the text goes.
 - A tenant token that isn't made of a JSON object is refused with the same status and code, but another text after `Could not decode tenant token`.
-- A batch with documents of several tasks, of which one has a bad `_geo` or bad vectors: in sic only that task fails, as it would by itself. In Meilisearch all of them can.
+- A batch with documents of several tasks, of which one has a bad `_geo`: in sic only that task fails, as it would by itself. In Meilisearch all of them can.
+- Several tasks that each set embedders and end up in one batch: Meilisearch only does what the last of them says, and an embedder that an earlier one added is gone though its task succeeded. In sic each of them counts, as when they come one by one.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
 
 ## Tests that fail on a machine whose clock steps
