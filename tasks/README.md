@@ -102,14 +102,14 @@ Only the log is synced for a small task: once when it's enqueued, with its docum
 when its batch ends, with what the index committed if that's at most 256 KiB. After a start, whatever the disk lacks is
 written again from the log. Larger documents and commits are files that are synced themselves before the log names them.
 
-What was never synced may be gone or in pieces after a crash, and a start cuts it off the log. After every sync a small record
-says up to where the log is safe. If a start finds something before such a point that can't be read, or an index that the log
-doesn't know, or no log beside indexes and files, it fails, says which file and byte, and changes nothing. So the log also has
-the number of an index before its folder is made. An index is only ever removed because a log with all of this says that it
-was deleted, or that its first batch never ended. `attempt` tells each start up to where the log was safe when the last batch
-began, so a log that was cut short before that, or is an old copy, is refused too. What was cut from the last batch on, or
-without `attempt`, can't be told from what never was. An index that lost its manifest or folder fails by itself: every
-request and task for it, until it's deleted.
+What was never synced may be gone or in pieces after a crash, and a start cuts it off the log. After a sync a small record
+says up to where the log is safe, or one of the next does if others are waiting for the disk. If a start finds something
+before such a point that can't be read, or an index that the log doesn't know, or no log beside indexes and files, it fails,
+says which file and byte, and changes nothing. So the log also has the number of an index before its folder is made. An
+index is only ever removed because a log with all of this says that it was deleted, or that its first batch never ended.
+`attempt` tells each start up to where the log was safe when the last batch began, so a log that was cut short before that,
+or is an old copy, is refused too. What was cut from the last batch on, or without `attempt`, can't be told from what never
+was. An index that lost its manifest or folder fails by itself: every request and task for it, until it's deleted.
 
 When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
 what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
