@@ -71,7 +71,7 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 
 ## How fast it is
 
-Three comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level. Every number is under the tables, in *All numbers*.
+Four comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level. Every number is under the tables, in *All numbers*.
 
 ### Elasticsearch, 10 million papers
 
@@ -146,6 +146,83 @@ Three comparisons, measured again when sic changes enough to matter. *Typical* i
 <!-- end -->
 
 *As people type them* isn't the same work: sic wants all words and then drops some from the end, Elasticsearch takes any of them. [bench/elasticsearch.md](bench/elasticsearch.md) has every kind of search, the settings and where the answers differ.
+
+### Boolean search, 10 million papers
+
+<!-- boolean -->
+| sic answers a typical search | files in memory | nothing in memory | 16 at once |
+|---|---:|---:|---:|
+| 2 to 4 words joined by AND | **1.7× faster** | 1.8× slower | **1.5× faster** |
+| groups of OR joined by AND | **the same** | 1.5× slower | **2.0× faster** |
+| NOT a common word | **1.4× faster** | 1.9× slower | **1.9× faster** |
+| a phrase | **2.3× faster** | **1.1× faster** | 1.1× slower |
+| two words with NEAR/3 | **1.3× faster** | 1.8× slower | 1.5× slower |
+| a beginning of a word and a word | **1.2× faster** | 1.8× slower | **1.2× faster** |
+| phrases of common words | 3.0× slower | 2.0× slower | 2.5× slower |
+| search for a review, 5 to 19 terms | **1.5× faster** | 1.1× slower | **2.1× faster** |
+| search for a review, 20 to 183 terms | 1.1× slower | **the same** | **2.6× faster** |
+| the same, only counted | 1.3× slower | **3.6× faster** | **3.8× faster** |
+| the same with a filter | 1.3× slower | **1.7× faster** | **3.1× faster** |
+| the same, newest 100 | **1.5× faster** | **3.0× faster** | **2.7× faster** |
+
+| sic takes |  | Elasticsearch | sic |
+|---|---:|---:|---:|
+| on disk | **2.3× smaller** | 15.0 GB | 6.65 GB |
+| most memory, one client | **51× less** | 2,826 MB | 55.0 MB |
+| most memory, 16 clients | **8.7× less** | 2,913 MB | 335 MB |
+
+<details>
+<summary>All numbers</summary>
+
+| files in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
+|---|---:|---:|---:|---:|
+| 2 to 4 words joined by AND | 2.79 | **1.67** | 5.63 | 8.71 |
+| groups of OR joined by AND | 4.21 | **4.2** | 12.6 | 14.6 |
+| NOT a common word | 3.73 | **2.67** | 7.51 | 8.46 |
+| a phrase | 2.19 | **0.94** | 12.4 | 19.8 |
+| two words with NEAR/3 | 3.61 | **2.74** | 18.2 | 61.8 |
+| a beginning of a word and a word | 3.94 | **3.35** | 11.9 | 25.6 |
+| phrases of common words | 72.1 | 218 | 1,118 | 10,967 |
+| search for a review, 5 to 19 terms | 4.03 | **2.64** | 9.22 | 10.2 |
+| search for a review, 20 to 183 terms | 7.17 | 7.93 | 22.1 | 47.9 |
+| the same, only counted | 3.93 | 5.18 | 15.2 | 18.3 |
+| the same with a filter | 5.32 | 6.66 | 18.7 | 33.2 |
+| the same, newest 100 | 16.9 | **11.6** | 50.9 | **28.0** |
+
+| nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
+|---|---:|---:|---:|---:|
+| 2 to 4 words joined by AND | 42.8 | 77.0 | 165 | 383 |
+| groups of OR joined by AND | 71.8 | 108 | 92.2 | 290 |
+| NOT a common word | 38.3 | 71.7 | 54.2 | 116 |
+| a phrase | 40.0 | **36.4** | 98.2 | 264 |
+| two words with NEAR/3 | 36.8 | 65.5 | 65.3 | 262 |
+| a beginning of a word and a word | 42.9 | 78.5 | 64.9 | 215 |
+| phrases of common words | 146 | 297 | 1,493 | 10,906 |
+| search for a review, 5 to 19 terms | 71.8 | 75.8 | 156 | **115** |
+| search for a review, 20 to 183 terms | 122 | **127** | 200 | 324 |
+| the same, only counted | 82.5 | **23.1** | 154 | 213 |
+| the same with a filter | 113 | **65.1** | 193 | 252 |
+| the same, newest 100 | 242 | **80.4** | 528 | **276** |
+
+| 16 at once, answers a second | Elasticsearch | sic |
+|---|---:|---:|
+| 2 to 4 words joined by AND | 3,650 | **5,564** |
+| groups of OR joined by AND | 1,453 | **2,965** |
+| NOT a common word | 2,658 | **4,992** |
+| a phrase | 1,613 | 1,507 |
+| two words with NEAR/3 | 436 | 294 |
+| a beginning of a word and a word | 1,770 | **2,069** |
+| phrases of common words | 27.0 | 11.0 |
+| search for a review, 5 to 19 terms | 2,108 | **4,440** |
+| search for a review, 20 to 183 terms | 422 | **1,117** |
+| the same, only counted | 413 | **1,563** |
+| the same with a filter | 368 | **1,155** |
+| the same, newest 100 | 315 | **851** |
+
+</details>
+<!-- end -->
+
+sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
 
 ### Meilisearch
 

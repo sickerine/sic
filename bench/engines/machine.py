@@ -26,6 +26,7 @@ class Group:
             f.write("+memory +io")
         os.makedirs(self.path, exist_ok=True)
         self.write("memory.max", MEMORY), self.write("memory.swap.max", 0)
+        self.write("memory.low", MEMORY)  # other groups give up their cached files first
         self.peak, self.over = 0, False
         threading.Thread(target=self.follow, daemon=True).start()
 
