@@ -3,7 +3,8 @@
 
     race.py questions RAW                make WORK/boolean.json from what questions.py wrote
     race.py check                        compare the counts of both sides
-    race.py warm|cold|once|many SIDE...  times of `elastic`, `sic` or both in turns. `once` asks each question a single time on a
+    race.py warm|cold|once|many SIDE...  times of `elastic`, `sic`, `until` (Elasticsearch counting up to 10,000) and `before` (an older
+                                         sic, BEFORE in the environment) in turns. `once` asks each question a single time on a
                                          fresh server whose files aren't in memory, three times over
     race.py tables SIC NAME              write the numbers to ../boolean.json and print them as tables. SIC is its commit, and
                                          the Elasticsearch measured under NAME is the one that counts
@@ -139,10 +140,12 @@ def intervals(t):
 
 
 class Elastic(race.Elastic):
+    label, exact = "elastic", True
+
     def request(self, row, q, tell=False):
         row = q.get("row")
         scored = row in (None, "filter")
-        body = {"size": 0 if tell or row == "count" else 100 if row == "sort" else 10, "track_total_hits": True}
+        body = {"size": 0 if tell or row == "count" else 100 if row == "sort" else 10, "track_total_hits": self.exact or 10000}
         inside = query(q["tree"], scored)
         limits = [{"range": {f: {"gte": v}}} if op == ">=" else {"term": {f: v}} for f, op, v in q["filter"]] if row == "filter" else []
         body["query"] = {"bool": {"must" if scored else "filter": [inside], **({"filter": limits} if limits else {})}}
@@ -154,7 +157,14 @@ class Elastic(race.Elastic):
         return answer["hits"]["total"]["value"]
 
 
+class Until(Elastic):
+    """As it comes: it stops counting at 10,000."""
+    label, exact = "elastic to 10,000", False
+
+
 class Ours(race.Ours):
+    label = "sic"
+
     def prepare(self):
         pass
 
@@ -173,7 +183,12 @@ class Ours(race.Ours):
         return answer["estimatedTotalHits"]
 
 
-SIDES = {"elastic": Elastic, "sic": Ours}
+class Before(Ours):
+    """An older sic, over files of its own."""
+    kind, label, program = "before", "sic before", os.environ.get("BEFORE")
+
+
+SIDES = {"elastic": Elastic, "until": Until, "sic": Ours, "before": Before}
 
 
 def keep(side, how, out):
@@ -282,7 +297,7 @@ def many(side, some, others):
 def tables(commit, state):
     """`state` is the NAME of the Elasticsearch that goes by that name alone; others keep theirs too."""
     kept = json.load(open(WORK + "/boolean-results.json"))
-    names = {side: "sic" if side == "sic" else "elasticsearch" if side == "elastic, " + state else side.replace("elastic", "elasticsearch") for side in kept if side != "check"}
+    names = {side: "elasticsearch" if side == "elastic, " + state else side.replace("elastic", "elasticsearch") for side in kept if side != "check"}
     searches, memory, worst = {}, {}, {}
     for side, name in names.items():
         for step, kinds in kept[side].items():
@@ -328,7 +343,7 @@ def main():
     for kind in kinds:
         others = [q for k in asked if k.split(",")[0] != kind.split(",")[0] and k != "hard phrases" for q in asked[k]]
         others = random.Random(7).sample(others, 300)
-        rounds = {side.kind: [] for side in sides}
+        rounds = {side.label: [] for side in sides}
         # Asked once is a single time that much can disturb, so all of it is done three times.
         for turn in range(3 if step == "once" else 1):
             for side in sides:
@@ -339,12 +354,12 @@ def main():
                     side.stop()
                 if not times:
                     continue
-                rounds[side.kind].append(times)
+                rounds[side.label].append(times)
                 if turn:
-                    times = [statistics.median(t) for t in zip(*rounds[side.kind])]
+                    times = [statistics.median(t) for t in zip(*rounds[side.label])]
                 out = {**race.summary(times), "worst": max(times), "times": times, **more}
-                keep(side.kind + (f", {NAME}" if NAME and side.kind == "elastic" else ""), step, {kind: {**out, "refused": refused, "used": used, "rounds": turn + 1}})
-                print(f"{kind:20} {side.kind:8} {out['p50']:9.2f} {out['p95']:9.2f} {out['worst']:9.2f} ms", *(f"{k} {v:.0f}" for k, v in more.items()), f"refused {refused}" * (refused > 0), flush=True)
+                keep(side.label + (f", {NAME}" if NAME and side.kind == "elastic" else ""), step, {kind: {**out, "refused": refused, "used": used, "rounds": turn + 1}})
+                print(f"{kind:20} {side.label:18} {out['p50']:9.2f} {out['p95']:9.2f} {out['worst']:9.2f} ms", *(f"{k} {v:.0f}" for k, v in more.items()), f"refused {refused}" * (refused > 0), flush=True)
 
 
 if __name__ == "__main__":
