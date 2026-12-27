@@ -63,7 +63,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
 - words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round. Then they stay off when the word stops being a stop word, until the synonyms are set again;
-- CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
+- CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times). With `--large` it's the usual 1.5 seconds, and an answer that sic had to cut short counts as a difference, unless Meilisearch needed as long.
 
 What it lets differ, because Meilisearch itself isn't consistent there:
 

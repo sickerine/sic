@@ -339,7 +339,7 @@ class Maker:
                            **self.parts({"distribution": {"mean": 0.5, "sigma": self.pick(0.1, 0.3)}}, 0.2)}
                     for name, count in self.dimensions.items()}
         if name == "searchCutoffMs":
-            return 600000 if self.large else self.pick(5000, 60000, None)
+            return None if self.large else self.pick(5000, 60000, None)
         if name == "localizedAttributes":
             return [{"locales": self.some(self.locales, 0, 2), "attributePatterns": [self.pattern() for _ in range(size(1, 2))]}
                     for _ in range(size(1, 2))]
@@ -379,6 +379,8 @@ class Maker:
     def settings(self, index="a"):
         often = {"filterableAttributes": 0.95, "sortableAttributes": 0.9, "searchableAttributes": 0.6, "rankingRules": 0.5,
                  "embedders": 0.25, "distinctAttribute": 0.12, "displayedAttributes": 0.15, "pagination": 0.12}
+        if self.large:
+            often["rankingRules"] = 0.85
         make = self.set if index == "a" else self.setting
         # Among thousands of vectors Meilisearch's search for the nearest misses some.
         never = [name for name, no in {"embedders": index != "a" or self.large or self.given, "distinctAttribute": self.several}.items() if no]
