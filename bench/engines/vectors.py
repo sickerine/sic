@@ -87,7 +87,7 @@ try:
                         machine.evict(home, group)
                     before, began = group.read(), time.perf_counter()
                     found.append(ask(v))
-                    times.append((time.perf_counter() - began) * 1000), reads.append(group.read() - before)
+                    times.append((time.perf_counter() - began) * 1000), reads.append(group.read()[0] - before[0])
                 right = sum(len(set(x) & set(map(int, y))) for x, y in zip(found, truth[name])) / (10 * len(found))
                 out[f"{name} {ef}"] = {"recall": right, "p50": float(np.median(times)), "p95": float(np.percentile(times, 95)), "read": float(np.median(reads))}
                 print(name, ef, out[f"{name} {ef}"], flush=True)

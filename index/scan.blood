@@ -1,0 +1,183 @@
+namespace sic.index
+
+@inline
+priv fn chunk(b: [u8], mut at: u64, mut bytes: u64) -> u64 {
+    let word = std.bytes.load_u64_le(b, at)
+    let count = std.num.min(bytes, 8)
+    at += count
+    bytes -= count
+    word & (std.u64.MAX >> (64 - 8 * count))
+}
+
+@inline
+fn mask_chunk(mut result: Vec<u64>, start: u64, bits: u64) {
+    let i = start >> 6
+    let shift = start & 63
+    result[i] |= bits << shift
+    if shift != 0 && i + 1 < result.len() { result[i + 1] |= bits >> (64 - shift) }
+}
+
+// Neither the positions nor the occurrence counts are needed for a bitmap.
+// In a dense segment an on-disk bitmap can go straight into the result.
+fn List.bitmap(l: List, s: Segment, start: u32, end: u64, mut result: Vec<u64>) {
+    let b = s.words()
+    let base = start.to_u64()
+    if l.single {
+        let at = l.docs
+        let row = read_var(b, mut at).to_u32()
+        let doc = s.global(row).to_u64()
+        if doc >= base && doc < end && s.alive(row) {
+            let bit = doc - base
+            result[bit >> 6] |= 1u64 << (bit & 63)
+        }
+        return
+    }
+    let first = s.lower_bound(start)
+    let limit = if end == END_DOC { s.docs } else { s.lower_bound(end.to_u32()) }
+    if first >= limit { return }
+    let gaps: [u32; 128] = [0; 128]
+    let c = l.cursor(0)
+    for block in l.jump(b, 0, first)..l.blocks() {
+        c.next = block * POSTING_BLOCK
+        let bytes = c.block(b, false)
+        let row = c.row
+        if row >= limit { return }
+        let n = std.num.min(POSTING_BLOCK, l.df - c.next)
+        if c.width == DENSE.to_u64() {
+            let at = c.at
+            let offset = row.to_u64()
+            while bytes != 0 {
+                let bits = chunk(b, mut at, mut bytes)
+                if s.dense() && !s.has_deletions() && offset >= first.to_u64() && offset + 64 <= limit.to_u64() {
+                    mask_chunk(mut result, s.global(offset.to_u32()).to_u64() - base, bits)
+                } else {
+                    while bits != 0 {
+                        let r = (offset + bits.trailing_zeros()).to_u32()
+                        if r >= limit { return }
+                        if r >= first && s.alive(r) {
+                            let bit = s.global(r).to_u64() - base
+                            result[bit >> 6] |= 1u64 << (bit & 63)
+                        }
+                        bits &= bits - 1
+                    }
+                }
+                offset += 64
+            }
+            continue
+        }
+        if c.width == 0 && s.dense() && !s.has_deletions() {
+            let k = std.num.max(first, row).to_u64()
+            let last = std.num.min(limit.to_u64(), row.to_u64() + n)
+            while k < last {
+                let count = std.num.min(64u64, last - k)
+                mask_chunk(mut result, s.global(k.to_u32()).to_u64() - base, std.u64.MAX >> (64 - count))
+                k += count
+            }
+            continue
+        }
+        read_low(b, c.at, c.width, n, 0, n, mut gaps)
+        for i in 0..n {
+            if i != 0 { row += 1 }
+            row += gaps[i]
+            if row >= limit { return }
+            if row >= first && s.alive(row) {
+                let bit = s.global(row).to_u64() - base
+                result[bit >> 6] |= 1u64 << (bit & 63)
+            }
+        }
+    }
+}
+
+@inline
+priv fn selected(bits: [u64], bit: u64) -> bool {
+    bits.len() == 0 || bits[bit >> 6] & (1u64 << (bit & 63)) != 0
+}
+
+@inline
+priv fn selection(bits: [u64], bit: u64) -> u64 {
+    let i = bit >> 6
+    let shift = bit & 63
+    let word = bits[i] >> shift
+    if shift != 0 { word |= bits[i + 1] << (64 - shift) }
+    word
+}
+
+fn Cursor.scan(mut c: Cursor, s: Segment, start: u32, end: u64, base: u64, bits: [u64],
+    mut gaps: [u32; 128], hit: (Cursor, Segment) -> ()) {
+    let b = s.words()
+    if c.list.single {
+        let at = c.list.docs
+        c.row = read_var(b, mut at).to_u32()
+        c.doc = s.global(c.row).to_u64()
+        if c.doc >= start.to_u64() && c.doc < end && selected(bits, c.doc - base) && s.alive(c.row) {
+            hit(c, s)
+        }
+        return
+    }
+    let first = s.lower_bound(start)
+    let limit = if end == END_DOC { s.docs } else { s.lower_bound(end.to_u32()) }
+    if first >= limit { return }
+    let block = c.list.jump(b, 0, first)
+    while block < c.list.blocks() {
+        c.next = block * POSTING_BLOCK
+        let n = std.num.min(POSTING_BLOCK, c.list.df - c.next)
+        let bytes = c.block(b)
+        let row = c.row
+        if row >= limit { return }
+        block += 1
+        if c.width == DENSE.to_u64() {
+            let i: u64 = 0
+            let offset = row.to_u64()
+            let at = c.at
+            while bytes != 0 {
+                let word = chunk(b, mut at, mut bytes)
+                let keep = word
+                if bits.len() != 0 && s.dense() && offset >= first.to_u64() && offset + 64 <= limit.to_u64() {
+                    keep &= selection(bits, s.global(offset.to_u32()).to_u64() - base)
+                }
+                while keep != 0 {
+                    c.row = (offset + keep.trailing_zeros()).to_u32()
+                    if c.row >= limit { return }
+                    if c.row >= first && s.alive(c.row) {
+                        c.doc = s.global(c.row).to_u64()
+                        if selected(bits, c.doc - base) {
+                            let index = i + (word & ((1u64 << keep.trailing_zeros()) - 1)).popcount()
+                            c.select(b, index)
+                            hit(c, s)
+                        }
+                    }
+                    keep &= keep - 1
+                }
+                i += word.popcount()
+                offset += 64
+            }
+        } else {
+            read_low(b, c.at, c.width, n, 0, n, mut gaps)
+            for i in 0..n {
+                if i != 0 { row += 1 }
+                row += gaps[i]
+                if row >= limit { return }
+                if row < first || !s.alive(row) { continue }
+                c.doc = s.global(row).to_u64()
+                if !selected(bits, c.doc - base) { continue }
+                c.row = row
+                c.select(b, i)
+                hit(c, s)
+            }
+        }
+        if bits.len() != 0 && block < c.list.blocks() {
+            let last = std.bytes.load_u32_le(b, c.list.docs + (block - 1) * SKIP_SIZE)
+            let from = s.global(last).to_u64() + 1
+            if from >= end { return }
+            let j = (from - base) >> 6
+            if bits[j] == 0 {
+                while j < bits.len() && bits[j] == 0 { j += 1 }
+                if j == bits.len() { return }
+                let next = base + (j << 6) + bits[j].trailing_zeros()
+                if next >= end { return }
+                first = s.lower_bound(next.to_u32())
+                block = c.list.jump(b, block, first)
+            }
+        }
+    }
+}
