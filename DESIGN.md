@@ -88,6 +88,8 @@ mappings can move between threads but cannot be held directly in a shared handle
 therefore keeps a pool of open sets behind a mutex. Taking or returning one needs a short lock.
 Reading a word or a document needs none. A writer prepares the next set independently and
 exchanges the pool at publication. A reader still using the previous set can finish on it.
+A returned set gives up the files that are gone and waits for the next reader, which only maps
+what's new. A shared file is read through once, when it's first opened.
 
 A word's alternatives are chosen from the live dictionary of the **whole snapshot**. Taking
 the first 150 or 50 in each segment, or counting a word whose last document was removed, would

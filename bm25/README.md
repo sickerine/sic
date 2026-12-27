@@ -14,7 +14,9 @@ Start sic with `--experimental-ask` to enable `POST /indexes/{uid}/ask`. Without
 }
 ```
 
-A hit must contain at least one question word in the searchable fields. The index's tokenizer and stop words apply. With **`wordForms`** (a boolean, default `true`), English questions leave out common function words and group inflections by the [English Snowball algorithm](https://snowballstem.org/algorithms/english/stemmer.html). A document containing both “plant” and “plants” counts once toward the family's document frequency. Both occurrences count toward its term frequency. Set `wordForms` to `false` to search the exact normalized words, including common words. Use `locales` to specify the language. Without a specified language English rules apply. Other languages use exact words.
+By default a word hit must contain at least one question word in the searchable fields. The index's tokenizer and stop words apply. With **`wordForms`** (a boolean, default `true`), English questions leave out common function words and group inflections by the [English Snowball algorithm](https://snowballstem.org/algorithms/english/stemmer.html). A document containing both “plant” and “plants” counts once toward the family's document frequency. Both occurrences count toward its term frequency. Set `wordForms` to `false` to search the exact normalized words, including common words. Use `locales` to specify the language. Without a specified language English rules apply. Other languages use exact words.
+
+Set `matchingStrategy` to `"all"` to require every remaining word. With `wordForms` enabled, any spelling of each family qualifies. This restricts the word results without changing their BM25 scores. Both `"last"` (the default) and `"frequency"` accept any question word. In a hybrid question this setting applies to the word list only.
 
 Use `offset`, `limit`, `filter`, `attributesToRetrieve`, `attributesToHighlight`, `highlightPreTag`, `highlightPostTag`, `showMatchesPosition`, `attributesToCrop`, `cropLength`, `cropMarker` and `showRankingScore` as on `/search`. Unsupported fields return 400. A question with no searchable words has no hits. The response has the usual `hits` and `estimatedTotalHits`, capped at the index's `maxTotalHits`. A higher `_rankingScore` means a better match within this question. Raw BM25 scores can exceed one.
 
@@ -26,7 +28,24 @@ Intermediate ratios use reciprocal rank fusion. For ratio *r*, a word hit contri
 
 The scorer uses BM25 with k1 = 1.2 and b = 0.75. Each question recomputes document frequencies and average length across all live rows with searchable text. Filters restrict eligible hits. The scorer adds term contributions in fixed-point integers and converts the sum to a score once. Changing the page size can change the order of those additions without changing the score. Each block of 128 postings stores its shortest length code and its greatest term frequency. These give a safe upper bound under the current average, even after documents are added or removed.
 
+When each family's lists fit in 65,536 rows and the segment has no filter or removals, the scorer can count a family's distinct documents as it merges their frequencies. It keeps up to 262,144 row pairs (2 MiB) per question across all such segments for scoring. For other segments it counts the union of spellings with a bitmap, then merges frequencies in windows of up to 65,536 records per word. A single spelling stays in the segment and needs no merged rows.
+
 The worker prepares an optional `.seg.ask` file for each new or merged segment when the option is enabled. A first question builds any missing files and replaces invalid ones. If writing fails, the scorer can still use memory. These files can be discarded when the server is stopped. They are excluded from snapshots and dumps. To find other spellings, the scorer walks a range of the segment dictionary and checks each candidate's stem. It remembers at most 256 recent families per segment.
+
+Concurrent questions borrow separate read-only mappings to the same files. The operating system shares their pages. A question holds a lock only while looking up or updating cached entries. Dictionary scans, opening files and scoring run outside the lock. When an upload retires a segment, its outstanding readers can finish on their own snapshot.
+
+## Memory and the first question
+
+The storage benchmark alternated building the lengths and bounds in memory with mapping and verifying a prepared file. Each time it opened fresh statistics and ranked the same ten hits on an existing OpenAlex index. These are medians of six release runs per method, before concurrent scoring was added. They include ranking and exclude HTTP, indexing and the cost of writing the prepared file. The operating system could keep pages between runs.
+
+| Records | Statistics | Bytes per record | Build and rank | Map and rank |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,031,095 | 2,174,067 bytes | 2.109 | 194.3 ms | 0.77 ms |
+| 10,300,310 | 21,015,884 bytes | 2.040 | 1,860.4 ms | 6.46 ms |
+
+At **465 million records**, length codes alone take **465 MB**. At the larger sample's density, the directory, bounds and file headers would add about **484 MB**, for **949 MB** in total (905 MiB). This is a projection. Vocabulary, document lengths and the number of segments affect the size.
+
+The prepared files take that space on disk. If all pages are resident, readers share about 949 MB of file data that the OS can reclaim. Building the same tables in memory would keep about 949 MB of private data per complete set, or about 15.2 GB for 16 separate sets. These figures exclude the main index, mapping metadata, allocator overhead, the family cache and temporary scoring buffers. With the option off there are no question statistics to build or load.
 
 ## Checks
 

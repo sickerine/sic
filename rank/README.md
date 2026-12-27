@@ -117,7 +117,7 @@ page was full before the search got to it, or if no document was left there that
 yet. `terms` finds out which documents these are, so its source needs the filter of the search;
 only the few joins that have typos cost these searches. With a sort before words Meilisearch
 starts over for each group of documents that sort the same, while `terms` takes all as one group,
-so there a join's typo is sometimes still marked differently. Without such a sort it was in 2 of 24,000
+so there a join's typo is sometimes still marked differently. Without such a sort it was in 4 of 40,000
 made-up searches that repeat words.
 Which of a term's words a beginning belongs to, and so how much of it is marked, depends on the
 order in which Meilisearch came across them. The words with a beginning that 100 words share
@@ -141,6 +141,20 @@ must also reach the cap on total hits after filtering. With trailing
 drops the first word alone can reach that cap. With `all` it takes the
 intersection. A count with no page needs only the second check.
 
+For sparse matches, start with the cheapest word that every winning path
+has to cover. Include each join that spans it and the rarer half of each
+split. Use the resulting sorted document numbers as the bits of the
+remaining intersections. With trailing drops only the first word has to
+be covered until the total and the fallback page are safe. After that,
+a page that kept three words, for example, rules out any path keeping
+just one or two. Large unions keep the ordinary window bitmaps.
+
+A filter can supply the document numbers when its estimated count is
+smaller than the cheapest word. The estimate only chooses the order
+of work. If a word supplies the numbers, ask the filter about matches
+for the complete query, or the first term when trailing words may be
+dropped. Sources with extra restrictions retain their window masks.
+
 For each split, the rarer half bounds the number of adjacent pairs.
 Count the pair with the largest bound last, stopping as soon as it
 beats the other splits. On a tie the earlier boundary wins. To test a
@@ -157,6 +171,14 @@ words. A small page with hundreds of unedited matches on one unjoined
 path can use this approach even if the tie fits in the pool. In that
 case all its document numbers are known and already filtered, so seek
 straight to their positions.
+
+With fewer than 4,096 candidates in a window, store their document
+numbers in order and keep a list of positions for each one. Counting
+the set bits before a document gives its row in this table. Denser
+windows use the document offset directly. Once the page ends in a tie
+for perfect proximity, check adjacent offsets before looking up fields
+even in a small window. Keep using prefix summaries when available to
+avoid opening every extension list.
 
 When proximity or attribute comes before typo, an edited spelling can
 improve a document that also has a literal match. Keep every spelling
@@ -185,6 +207,11 @@ higher than the initial allowance, repeat with the larger bound. Without
 that proof, consider every remaining match. If position is also perfect
 and only exactness remains, a later document needs the last word literally
 to win. It may still need an extension for proximity in another field.
+
+For two words with a sort right after field rank, first read only the
+documents with both words in the best field. A full page of neighbours
+among them can't be beaten by the others. An eighth of the first 65,536
+rows shows whether it's likely to fill; if not, read all matches as usual.
 
 When only a whole field can improve the last hit, check the field
 lengths of the rarest literal. Every literal must occur in that field.
