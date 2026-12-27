@@ -5,9 +5,10 @@
 
 MODELS is a folder with the prepared models. Every judged set becomes an index with titles and abstracts, once
 without and once with vectors. Prints per set how long both took, how many bytes the index has, how long a question
-takes, and nDCG@10 by words alone and for several `semanticRatio`s. --bytes is `documentTemplateMaxBytes`.
---cold asks N more questions, each the first of a server on copies of the index and the model that nobody has read
-yet. That needs the copies of macOS, which share their blocks on the disk but not in memory.
+takes, and nDCG@10 by words alone and for several `semanticRatio`s. --bytes is `documentTemplateMaxBytes`, and
+--threads how many texts are encoded at a time. --cold asks N more questions, each the first of a server on copies of
+the index and the model that nobody has read yet. That needs the copies of macOS, which share their blocks on the
+disk but not in memory.
 """
 import argparse
 import glob
@@ -66,13 +67,13 @@ def size(folder):
         time.sleep(2)
 
 
-def cold(sic, folder, threads, questions, **more):
+def cold(sic, folder, questions, **more):
     """The median time of the first question to a server whose files aren't in memory, in milliseconds."""
     times = []
     for question in questions:
         with tempfile.TemporaryDirectory() as copy:
             subprocess.run(['cp', '-cRL', folder + '/data', copy + '/data'], check=True)
-            engine = Engine(sic, copy, threads=threads)
+            engine = Engine(sic, copy)
             times.append(Client(engine).search('a', question, **more)[1])
             engine.stop()
     return statistics.median(times)
@@ -90,6 +91,7 @@ def main():
     p.add_argument('--questions', type=int)
     p.add_argument('--cold', type=int)
     o = p.parse_args()
+    os.environ['BLOOD_THREADS'] = o.threads
     searches = {'words': {}, **{f'{x:g}': dict(hybrid=dict(embedder='m', semanticRatio=x)) for x in RATIOS}}
     means = {name: [] for name in searches}
     for name in o.sets:
@@ -101,7 +103,7 @@ def main():
             for index in ('plain', 'both'):
                 os.makedirs(f'{folder}/{index}/data')
                 os.symlink(os.path.abspath(o.models), f'{folder}/{index}/data/models')
-                engine = Engine(o.sic, f'{folder}/{index}', threads=o.threads)
+                engine = Engine(o.sic, f'{folder}/{index}')
                 client = Client(engine)
                 settings = dict(searchableAttributes=['title', 'abstract'], searchCutoffMs=60000)
                 if index == 'both':
@@ -123,7 +125,7 @@ def main():
             engine.stop()
             if o.cold:
                 for way in 'words', '0.5':
-                    line[way] += f", cold {cold(o.sic, folder + '/both', o.threads, asked[:o.cold], **searches[way]):.1f} ms"
+                    line[way] += f", cold {cold(o.sic, folder + '/both', asked[:o.cold], **searches[way]):.1f} ms"
         print(f'{name}: {n} documents, per 1,000 {1000 * took["plain"] / n:.2f} s without vectors and {1000 * took["both"] / n:.2f} s with; per document '
               f'{bytes_["plain"] / n:.0f} and {bytes_["both"] / n:.0f} bytes; nDCG@10 and median time', line, flush=True)
     print('mean nDCG@10', {way: round(float(np.mean(x)), 1) for way, x in means.items()})
