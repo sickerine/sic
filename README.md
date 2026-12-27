@@ -1,5 +1,7 @@
 # sic
 
+[![Checks](https://github.com/sickerine/sic/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/sickerine/sic/actions/workflows/checks.yml?query=branch%3Amain)
+
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
 **Don't use it for real work yet.** There is no release, and the format of its files may still change. It can't read Meilisearch's data: give it a folder of its own and load a dump.
