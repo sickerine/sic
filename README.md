@@ -179,7 +179,7 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 
 ### Boolean search, 10 million papers
 
-sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Science, EBSCO or the Cochrane Library. Of 1,208 that reviews published it reads 1,052, and [90 of 100 looked at](boolean/README.md#searches-from-other-databases) were read as they were meant.
+sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Science, EBSCO, the Cochrane Library or the ACM Digital Library. Of 1,208 that reviews published it reads 1,052, and [90 of 100 looked at](boolean/README.md#searches-from-other-databases) were read as they were meant.
 
 <!-- boolean -->
 | sic answers a typical search | files in memory | nothing in memory | 16 at once |
