@@ -38,7 +38,7 @@ class Gate:
     """An embedder that answers nobody while it's shut."""
 
     def __init__(self):
-        self.open, self.asked = threading.Event(), threading.Event()
+        self.open, self.asked, self.lock, self.times = threading.Event(), threading.Event(), threading.Lock(), 0
         gate = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -46,6 +46,8 @@ class Gate:
 
             def do_POST(self):
                 texts = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["texts"]
+                with gate.lock:
+                    gate.times += 1
                 gate.asked.set()
                 gate.open.wait()
                 body = json.dumps({"rows": [[1] for _ in texts]}).encode()

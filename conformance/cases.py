@@ -33,6 +33,8 @@ WORDS = {
     "japanese": "東京のお寿司 東京 お寿司 寿司 関西国際空港 関西 国際 空港 すもももももももものうち ひらがな カタカナ らーめん ラーメン",
     "korean": "안녕하세요 안녕 세계 한국어 한국 서울 서울시 김치 김치찌개 찌개",
     "thai": "สวัสดี สวัสดีครับ ประเทศไทย ไทย ภาษาไทย ภาษา กรุงเทพ",
+    "khmer": "សួស្តី ភាសាខ្មែរ ខ្មែរ កម្ពុជា ភ្នំពេញ ប្រទេសកម្ពុជា",
+    "turkish": "ISPARTA ısparta ısı ISI İzmir izmir iğne İĞNE kalabalık KALABALIK şeker Şeker çiçek ÇİÇEK öğrenci",
     "hebrew": "שלום עולם שָׁלוֹם ספר ספרים ירושלים",
     "arabic": "السلام عليكم سلام كتاب الكتاب كِتَاب مدرسة المدرسة العالم",
     "marks": """c++ c# c .net don't dont o'neill oneill state-of-the-art state art well-known wellknown a.b.c
@@ -740,22 +742,12 @@ class Maker:
 
     # The whole
 
-    def questions(self, count):
-        for _ in range(count):
-            step = self.question()
-            self.steps.append(self.spoil(step) if self.chance(0.08) else step)
-
-    def renew_prefixes(self):
-        """Meilisearch keeps what it knows of the beginnings of 100 words or more when settings change what words there are."""
-        if self.large and "/settings" in self.steps[-1]["path"] and self.current.get("prefixSearch") != "disabled":
-            path = "/indexes/a/settings/prefix-search"
-            self.steps += [{"method": "PUT", "path": path, "body": value} for value in ("disabled", "indexingTime")]
-
-    def make(self):
+    def prepare(self):
+        """Chooses the fields and words of index `a`, or takes them from the documents given. Returns those."""
         self.texts = []
         self.geo = self.chance(0.3)
         self.ids = self.pick("numbers", "numbers", "words")
-        self.fields = {}
+        self.fields, documents = {}, []
         if self.given:
             count = len(self.given) if self.whole else self.large or self.random.randint(5, 400)
             documents = self.given if self.whole else self.random.sample(self.given, min(count, len(self.given)))
@@ -773,6 +765,21 @@ class Maker:
         for name in list(self.names):
             self.names += {"author": ["author.name", "author.born.year", "author.born.city"],
                            "cast": ["cast.name", "cast.age"], "mixed": ["mixed.deep.er"]}.get(name, [])
+        return documents
+
+    def questions(self, count):
+        for _ in range(count):
+            step = self.question()
+            self.steps.append(self.spoil(step) if self.chance(0.08) else step)
+
+    def renew_prefixes(self):
+        """Meilisearch keeps what it knows of the beginnings of 100 words or more when settings change what words there are."""
+        if self.large and "/settings" in self.steps[-1]["path"] and self.current.get("prefixSearch") != "disabled":
+            path = "/indexes/a/settings/prefix-search"
+            self.steps += [{"method": "PUT", "path": path, "body": value} for value in ("disabled", "indexingTime")]
+
+    def make(self):
+        documents = self.prepare()
         settings = {"method": "PATCH", "path": "/indexes/a/settings", "body": self.settings()}
         if self.given:
             size = min(BATCH, self.large // 3) if self.large else self.pick(len(documents), len(documents) // 3 + 1)

@@ -343,7 +343,7 @@ class Ended(Exception):
 
 def signature(step, found, real):
     """What two failures share if they're likely to be the same."""
-    path = "/".join("*" if part in ("a", "b") else part for part in step["path"].split("/")[:5])
+    path = "/".join("*" if len(part) == 1 else part for part in step["path"].split("/")[:5])
     where = found[0][0]
     parts = [part.split("[")[0] for part in where.split(".")]
     if "hits" in parts:
@@ -495,9 +495,12 @@ def is_question(step):
 
 
 def candidates(steps):
-    for at in range(len(steps) - 1):
-        yield steps[:at] + steps[at + 1 :]
     last = steps[-1]
+    size = len(steps) // 2
+    while size:
+        for at in range(0, len(steps) - 1, size):
+            yield [*steps[:at], *steps[at + size : -1], last]
+        size //= 2
     for name in ("body", "query"):
         if isinstance(last.get(name), dict):
             for key in last[name]:
@@ -527,7 +530,8 @@ def describe(steps, found, real, other, most=2000):
     for step in steps:
         query = "?" + urllib.parse.urlencode(step["query"]) if step.get("query") else ""
         body = short(step["body"], most) if "body" in step else short(step.get("text", ""), most)
-        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}")
+        more = "".join(f" {name}={short(value)}" for name, value in step.items() if name not in ("method", "path", "query", "body", "text", "type", "to"))
+        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}{more}")
     for path, expected, got in found[:8]:
         lines += [f"    {path}", f"      expected {short(expected)}", f"      got      {short(got)}"]
     if len(found) > 8:
