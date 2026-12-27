@@ -86,6 +86,8 @@ class Maker:
         # Once there are documents, a change of `disableOnNumbers` leaves some of their words behind.
         self.begun = False
         self.topics = [topic for topic in WORDS if topic not in skip]
+        # Among documents with several vectors, Meilisearch's order with `distinct` depends on the limit.
+        self.several = self.chance(0.2)
         self.locales = [name for name in LOCALES if name != "deu" or "german" not in skip]
         self.words, self.known, self.used = [], {}, []
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
@@ -223,7 +225,7 @@ class Maker:
             made.append(("_geojson", self.pick({"type": "Point", "coordinates": [lng, lat]}, {"type": "Polygon", "coordinates": [corners]})))
         if self.dimensions and self.chance(0.98):
             made.append(("_vectors", {
-                name: self.pick(self.vector(name), self.vector(name), [self.vector(name), self.vector(name)],
+                name: self.pick(self.vector(name), self.vector(name), [self.vector(name) for _ in range(1 + self.several)],
                                 {"embeddings": self.vector(name), "regenerate": False}, None)
                 for name in self.dimensions}))
         if self.chance(0.1):
@@ -368,8 +370,8 @@ class Maker:
                  "embedders": 0.25, "distinctAttribute": 0.12, "displayedAttributes": 0.15, "pagination": 0.12}
         make = self.set if index == "a" else self.setting
         # Among thousands of vectors Meilisearch's search for the nearest misses some.
-        without = index != "a" or self.large or self.given
-        return {name: make(name) for name in ROUTES if self.chance(often.get(name, 0.2)) and not (without and name == "embedders")}
+        never = [name for name, no in {"embedders": index != "a" or self.large or self.given, "distinctAttribute": self.several}.items() if no]
+        return {name: make(name) for name in ROUTES if self.chance(often.get(name, 0.2)) and name not in never}
 
     # Filters and sorting
 
@@ -466,7 +468,7 @@ class Maker:
             can("filterableAttributes", 0.25, "facets", self.facets)
         can("filterableAttributes", 0.35, "filter", self.filter)
         can("sortableAttributes", 0.25, "sort", self.sort)
-        can("filterableAttributes", 0.12, "distinct", lambda: self.path("filterableAttributes"))
+        can("filterableAttributes", 0 if self.several else 0.12, "distinct", lambda: self.path("filterableAttributes"))
         some(0.35, "matchingStrategy", lambda: self.pick("last", "all", "frequency"))
         if self.chance(0.12):
             searchable = self.current.get("searchableAttributes") or ["*"]
@@ -520,7 +522,7 @@ class Maker:
                 federation["facetsByIndex"] = {name: self.pick(None, ["*"], self.facets()) for name in (["a", "b"] if self.other else ["a"])}
                 if self.chance(0.5):
                     federation["mergeFacets"] = self.parts({"maxValuesPerFacet": size(0, 5)})
-            if self.able("filterableAttributes", 0.1):
+            if self.able("filterableAttributes", 0.1) and not self.several:
                 federation["distinct"] = self.path("filterableAttributes")
             body["federation"] = federation
             for query in queries:
@@ -688,7 +690,7 @@ class Maker:
             return {"method": "POST", "path": "/indexes/a/documents/delete", "body": {"filter": self.filter()}}
         if kind < 9:
             name = self.random.choice(list(ROUTES))
-            if self.large and name == "embedders":
+            if self.large and name == "embedders" or self.several and name == "distinctAttribute":
                 return self.change()
             path = f"/indexes/a/settings/{kebab(name)}"
             if self.chance(0.25):

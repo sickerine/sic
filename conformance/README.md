@@ -8,7 +8,7 @@ Three ways to find out how close a program is to Meilisearch 1.60.1. All take th
 | `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no differences |
 
-They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `js.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`.
+They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `js.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
 
 | Variable | For |
 |---|---|

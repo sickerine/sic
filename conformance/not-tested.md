@@ -8,7 +8,6 @@ Meilisearch 1.60.1 itself gets 100% of what's counted. This is what isn't counte
 
 | Tests | Reason |
 |---|---|
-| `network::`, `search::multi::proxy::` | Sharding, replication and searching other servers. Not part of sic. |
 | `upgrade::` | Opens databases written by older Meilisearch versions. |
 | `search::search_queue::` | Takes and drops permits of the queue for searches in a set order, as a library. What a client sees of it, a 503 when too many searches wait, has no test. |
 | `milli::search::query_criteria::criteria_ascdesc` | Its documents have no `id`, so nothing gets indexed and nothing is tested. |
@@ -49,6 +48,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, personalization, chat: the integration tests have the ones with a server;
 - search rules, foreign keys, editing documents by function, network, and other experimental features than `containsFilter`;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;
+- `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
@@ -61,7 +61,8 @@ What it lets differ, because Meilisearch itself isn't consistent there:
 - times and durations, `requestUid`, `showPerformanceDetails`, and the version's commit;
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
 - which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
-- which embedder is named, when several have missing or bad vectors: Meilisearch goes through them in random order;
+- which embedder is named, when several have missing or bad vectors, and which document, when several have none: Meilisearch goes through them in random order;
+- the place shown for a sort by distance, when several documents are equally far away. The distance has to agree;
 - all answers where Meilisearch panics. It does that for some crops of a few words, such as `"attributesToCrop": ["*:1"]`. These are counted and shown at the end.
 
 And because it's up to a program: the sizes in statistics. The order of names in objects is only compared with `--order`.

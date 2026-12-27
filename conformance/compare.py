@@ -36,6 +36,10 @@ RANDOM = {"requestUid"}
 NUMBERS = {"taskUid", "batchUid", "uid", "from", "next", "total"}
 # How much room something takes is up to the program.
 SIZES = {"databaseSize", "usedDatabaseSize", "rawDocumentDbSize", "avgDocumentSize", "indexSize", "usedIndexSize"}
+# Which of the documents without vectors is named depends on which is looked at first.
+UNNAMED = re.compile(r"(no vectors provided for document) `.*?`( and at least \d+ other document\(s\))?")
+# Of documents at the same distance, Meilisearch shows the place of one, and not always of the same.
+PLACE = re.compile(r"\._geoPoint\([^)]*\):(?:asc|desc)\.value\.(?:lat|lng)$")
 # With several embedders, chance decides which one's bad or missing vectors are complained about.
 EMBEDDER = re.compile(r".*?(?:While embedding documents for embedder `|in `\._vectors\.)(\w+)", re.S)
 # Meilisearch 1.60.1 does this for some crops of a few words.
@@ -195,9 +199,11 @@ def differences(real, other, tolerance=0, at="", found=None):
     elif type(real) is not type(other) or real != other or str(real) != str(other):
         if isinstance(real, float) and isinstance(other, float) and abs(real - other) <= tolerance:
             return found
+        if isinstance(real, float) and isinstance(other, float) and PLACE.search(at):
+            return found
         if isinstance(real, str) and isinstance(other, str):
             one, two = EMBEDDER.match(real), EMBEDDER.match(other)
-            if one and two and one[1] != two[1]:
+            if one and two and one[1] != two[1] or UNNAMED.sub(r"\1", real) == UNNAMED.sub(r"\1", other):
                 return found
         found.append((at, real, other))
     return found
