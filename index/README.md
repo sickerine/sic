@@ -109,7 +109,7 @@ s.prefetch_documents(docs: [u32])                     // The stored records of a
 s.prefetch_model()                                    // What reading records of any kind needs, all of it.
 ```
 
-They only ask the kernel, and never change what a search finds. Where one read tells the place of the next,
+They only ask the kernel, and never change what a search finds. Opening an index does the same for what it checks. Where one read tells the place of the next,
 they do one step for all words in all segments before the next step. `sic.rank.ahead` says which of the first
 three a search needs.
 
