@@ -609,18 +609,31 @@ priv struct Prepared {
 
 // Return unfamiliar fields and invalid input to the writer. It discovers
 // names and reports the first error in file order, even across a spill.
-priv fn prepare(fields: Fields, st: Generation, mut doc: std.json.Doc, line: [u8], replace: bool)
+priv fn prepare(fields: Fields, st: Generation, mut doc: std.json.Doc, line: [u8], direct: bool)
     -> (str, str, Vec<u16>) fails { Error } {
     input_object(mut doc, line)?
     let key = st.info.key(doc.root())?
-    if replace && fields.order(doc.root()) is .Some(ordered) {
+    if direct && fields.order(doc.root()) is .Some(ordered) {
         let (json, order) = fields.object(st.info, doc.root(), ordered, "")?
         return (move key, move json, move order)
     }
     (move key, "", [])
 }
 
-priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, replace: bool)
+// What a partial document makes of the stored one, and whether that's the same. Nothing if the writer has to look.
+priv fn merged(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, line: [u8])
+    -> Option<(str, Vec<u16>, bool)> fails { Error } {
+    if !st.segment(p.piece).alive(p.local) { return .None }
+    input_object(mut doc, line)?
+    let ordered = fields.order(doc.root())?
+    let before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)?
+    let (json, order) = fields.object(st.info, doc.root(), ordered, before)?
+    let same = json == before
+    .Some((move json, move order, same))
+}
+
+// Partial documents are merged into the stored ones until the results fill the `room`.
+priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, direct: bool, partial: bool, room: u64)
     -> Prepared {
     let doc = std.json.Doc.new()
     let keys: Vec<str> = []
@@ -630,13 +643,30 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
         let from = at
         let .Some(line) = next_line(src, mut at) else { break }
         let unread: (str, str, Vec<u16>) = ("", "", [])
-        let (key, json, order) = prepare(fields, st, mut doc, line, replace) catch { _ => move unread }
+        let (key, json, order) = prepare(fields, st, mut doc, line, direct) catch { _ => move unread }
         keys.push(move key)
         lines.push((start + from, move json, move order))
     }
     let places = st.lookup_many(keys, origin)
     let same: Vec<Option<bool>> = []
+    let used: u64 = 0
     for i in 0..lines.len() {
+        if partial && places[i] is .Some(p) {
+            let from = lines[i].0 - start
+            lines[i].1 = ""
+            let found: Option<(str, Vec<u16>, bool)> = .None
+            if used < room && next_line(src, mut from) is .Some(line) {
+                found = merged(fields, st, p, mut doc, line) catch { _ => .None }
+            }
+            if move found is .Some(x) {
+                let (json, order, equal) = move x
+                used += json.len()
+                lines[i].1 = move json
+                lines[i].2 = move order
+                same.push(.Some(equal))
+            } else { same.push(.None) }
+            continue
+        }
         // The writer meets the same error if a record can't be read.
         same.push(if places[i] is .Some(p) && !lines[i].1.is_empty() { (try st.holds(p, lines[i].1)).ok() } else { .None })
     }
@@ -651,50 +681,63 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input:
     let doc = std.json.Doc.new()
     let count: u64 = 0
     let workers = std.tasks.Tasks.width()
-    let replace = create && !partial && !w.fill && w.validators.is_empty()
-    if replace { count = w.append_runs(mut st, store, mut input)? }
+    // Whether a document that isn't there yet is kept as it's sent.
+    let direct = create && !w.fill && w.validators.is_empty()
+    if direct { count = w.append_runs(mut st, store, mut input)? }
+    // A short partial line can make a long document, so they're taken in rounds of a few.
+    let (least, share) = if partial { (32768u64, 32768u64) } else { (262144u64, 65536u64) }
     loop {
         let at: u64 = 0
         let src = input.lines()
-        let bulk = (workers > 1 && replace) || !st.info.pieces.is_empty()
-        while !bulk || count < 16 || at + 262144 > src.len() {
+        let bulk = (workers > 1 && direct) || !st.info.pieces.is_empty()
+        while !bulk || count < 16 || at + least > src.len() {
             let .Some(line) = next_line(src, mut at) else { break }
             store.check(w.stops)?
             input_object(mut doc, line)?
             if w.put(mut st, doc.root(), partial, create, first_piece)? { count += 1 }
             if w.pending.size >= w.budget { w.flush(mut st, store, complete)? }
         }
-        let ranges: Vec<(u64, u64)> = []
-        let step = std.num.max(65536u64, src.len() / workers)
         while at < src.len() {
-            let cut = std.num.min(src.len(), at + step)
-            let end = std.num.min(src.len(), src.find_byte(cut, src.len(), '\n') + 1)
-            ranges.push((at, end))
-            at = end
-        }
-        let checked = st.info.pieces.len()
-        let blocks = std.tasks.par_map_dynamic(ranges, 1, { r =>
-            prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, replace)
-        })
-        for block in move blocks {
-            store.check(w.stops)?
-            let Prepared { keys, lines, places, same } = move block
-            let i = 0u64
-            for item in move lines {
-                let (from, json, order) = move item
-                let hint = Hint { checked, found: places[i], same: same[i] }
-                if !json.is_empty() {
-                    let key = std.mem.replace(mut keys[i], "")
-                    let a = w.assign(mut st, key, hint)?
-                    if w.accept(mut st, a, move key, .Ready { json, order }, first_piece)? { count += 1 }
-                } else {
-                    let pos = from
-                    let line = next_line(src, mut pos) ?? fail damaged("line")
-                    input_object(mut doc, line)?
-                    if w.put(mut st, doc.root(), partial, create, first_piece, if keys[i].is_empty() { Hint {} } else { hint })? { count += 1 }
+            let merges = partial && !w.fill && w.validators.is_empty() && !(w.sparse && st.info.names.contains("_vectors"))
+            let room = if merges { w.budget / workers } else { 0u64 }
+            let step = if partial { share } else { std.num.max(share, src.len() / workers) }
+            let ranges: Vec<(u64, u64)> = []
+            while at < src.len() && (!partial || ranges.len() < workers) {
+                let cut = std.num.min(src.len(), at + step)
+                let end = std.num.min(src.len(), src.find_byte(cut, src.len(), '\n') + 1)
+                ranges.push((at, end))
+                at = end
+            }
+            let checked = st.info.pieces.len()
+            let blocks = std.tasks.par_map_dynamic(ranges, 1, { r =>
+                prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, direct, partial, room)
+            })
+            for block in move blocks {
+                store.check(w.stops)?
+                let Prepared { keys, lines, places, same } = move block
+                let i = 0u64
+                for item in move lines {
+                    let (from, json, order) = move item
+                    let hint = Hint { checked, found: places[i], same: same[i] }
+                    let ready = !json.is_empty()
+                    if ready {
+                        let a = w.assign(mut st, keys[i], hint)?
+                        // An earlier line may have changed what this one was merged into.
+                        ready = !partial || a.same.is_some() || (a.pending is .None && a.disk is .None)
+                        if ready {
+                            let key = std.mem.replace(mut keys[i], "")
+                            if w.accept(mut st, a, move key, .Ready { json, order }, first_piece)? { count += 1 }
+                        }
+                    }
+                    if !ready {
+                        let pos = from
+                        let line = next_line(src, mut pos) ?? fail damaged("line")
+                        input_object(mut doc, line)?
+                        if w.put(mut st, doc.root(), partial, create, first_piece, if keys[i].is_empty() { Hint {} } else { hint })? { count += 1 }
+                    }
+                    i += 1
+                    if w.pending.size >= w.budget { w.flush(mut st, store, complete)? }
                 }
-                i += 1
-                if w.pending.size >= w.budget { w.flush(mut st, store, complete)? }
             }
         }
         if !input.read(w.budget)? { break }
@@ -724,7 +767,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     }
     let saved = st.info.clone()
     let hole = w.hole
-    if create && !partial && !w.fill && st.info.latest_model() == 0 {
+    if create && !w.fill && st.info.latest_model() == 0 {
         st.train_file(store, path, w.budget, w.source, w.stops)?
     }
     match try w.lines(mut st, store, mut input, partial, create, complete) {
