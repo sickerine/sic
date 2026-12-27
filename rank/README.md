@@ -148,10 +148,13 @@ intersection. A count with no page needs only the second check.
 Otherwise start at the word with the fewest documents and go through the
 others. Edits, joins and splits of a word are looked up only when one of
 the documents left lacks it as typed. When that doesn't fill the page,
-drop the last word and do it again. This is only for searches where the
-first word as typed is in enough documents to reach the cap on total hits,
-or with `all`. Otherwise its spellings have to be counted anyway. They are
-all looked up at once then, as with more than 131,072 documents to go through.
+drop the last word and do it again. Once every word is looked up, all
+shorter paths that go through the same documents are found in one pass.
+With more than 256 documents per window or 32,768 in all to go through,
+look up the rest too and use the walk over all windows. All this is only
+for searches where the first word as typed is in enough documents to reach
+the cap on total hits, or with `all`. Otherwise its spellings have to be
+counted anyway.
 
 For sparse matches, start with the cheapest word that every winning path
 has to cover. Include each join that spans it and the rarer half of each

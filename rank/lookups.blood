@@ -5,8 +5,8 @@ namespace sic.rank
 // that may have all the others lacks it. Going down from all the words, stop
 // once the page is full.
 
-// A list of documents takes four bytes for each.
-const MOST_ROWS: u64 = 1 << 17
+// With more documents to go through, one walk over all windows is as fast.
+priv fn most_rows(disk: sic.index.Snapshot) -> u64 { std.num.min(1 << 15, 256 * disk.windows()) }
 // With this few left, see which word most of them lack before looking one up.
 priv const FEW_ROWS: u64 = 4096
 
@@ -154,24 +154,25 @@ priv fn Lookups.look_up<S: ?Discard + Source>(mut x: Lookups, s: S, disk: sic.in
 // Looking up a word takes as long as going through so many documents, by the edits it allows.
 priv fn price(settings: Settings, word: str) -> u64 { if allowance(settings, word, 0) == 2 { 100_000 } else { 8_000 } }
 
-// All documents with a path over the first `end` words, or none if there are too many to list.
-priv fn Lookups.level<S: ?Discard + Source>(mut x: Lookups, s: S, disk: sic.index.Snapshot, settings: Settings, mut p: Plan, words: [str], end: u64, start: u64) -> Option<Vec<u32>> {
+// All documents with a path over the first `end` words, none after `through`, and those of them that still
+// need `confirm`. None if there are too many to list.
+priv fn Lookups.level<S: ?Discard + Source>(mut x: Lookups, s: S, disk: sic.index.Snapshot, settings: Settings, mut p: Plan, words: [str], end: u64, through: u64, start: u64) -> Option<(Vec<u32>, Vec<u32>)> {
     // A word can only get more documents by looking it up.
     let first = GAP
     let costs: Vec<u64> = []
     while true {
         if settings.over(start) { return .None }
-        costs = [p.cost(i, end) for i in 0..end]
+        costs = [p.cost(i, through) for i in 0..end]
         let least = GAP
         for i in 0..end {
-            let n = costs[i] + if x.knows(p, i, end) { 0u64 } else { price(settings, words[i]) }
-            if costs[i] <= MOST_ROWS && n < least { first = i; least = n }
+            let n = costs[i] + if x.knows(p, i, through) { 0u64 } else { price(settings, words[i]) }
+            if costs[i] <= most_rows(disk) && n < least { first = i; least = n }
         }
         if least == GAP { return .None }
-        if x.knows(p, first, end) { break }
-        x.look_up(s, disk, settings, mut p, first, end)
+        if x.knows(p, first, through) { break }
+        x.look_up(s, disk, settings, mut p, first, through)
     }
-    let (slots, sure) = p.lists(first, end)
+    let (slots, sure) = p.lists(first, through)
     let ids = p.rows(slots, disk)
     let doubt = p.rows(slots[sure..], disk)
     // What we know rules out documents before anything else is looked up. A word with two edits takes the longest
@@ -179,7 +180,7 @@ priv fn Lookups.level<S: ?Discard + Source>(mut x: Lookups, s: S, disk: sic.inde
     let order: Vec<(u64, u64, u64)> = []
     for i in 0..end {
         let last = i + 1 == p.count && p.extension() != GAP
-        if i != first { order.push((if x.knows(p, i, end) { 0u64 } else if last { 3 } else if allowance(settings, words[i], 0) == 2 { 2 } else { 1 }, costs[i], i)) }
+        if i != first { order.push((if x.knows(p, i, through) { 0u64 } else if last { 3 } else if allowance(settings, words[i], 0) == 2 { 2 } else { 1 }, costs[i], i)) }
     }
     order.sort()
     while !order.is_empty() && !ids.is_empty() {
@@ -201,27 +202,55 @@ priv fn Lookups.level<S: ?Discard + Source>(mut x: Lookups, s: S, disk: sic.inde
                 if n == 0 { order.retain { x => x.2 != word } }
             }
             if most == 0 { continue }
-            x.look_up(s, disk, settings, mut p, i, end)
+            x.look_up(s, disk, settings, mut p, i, through)
         }
         order.retain { x => x.2 != i }
-        let (slots, sure) = p.lists(i, end)
+        let (slots, sure) = p.lists(i, through)
         sure -= [v for v in slots[..sure] if checked.contains(v)].len()
         slots.retain { v => !checked.contains(v) }
         p.mark(slots, sure, disk, ids, mut bits, mut doubt)
         keep_marked(mut ids, bits)
     }
-    if ids.is_empty() || doubt.is_empty() { return .Some(ids) }
     doubt.sort_unstable()
     doubt.dedup()
     doubt.retain { id => has(ids, id) }
-    if doubt.is_empty() { return .Some(ids) }
+    .Some((move ids, move doubt))
+}
+
+// Drop the documents in doubt that have no such path.
+priv fn Lookups.confirm<S: ?Discard + Source>(mut x: Lookups, s: S, disk: sic.index.Snapshot, mut p: Plan, end: u64, through: u64, mut ids: Vec<u32>, doubt: [u32]) {
+    if doubt.is_empty() { return }
     x.settle_splits(s, disk, mut p, doubt)
     let suffix = Suffix { slot: p.extension() }
     let members = p.batch(disk, sic.index.Window.new(0), mut suffix, "all", false, .None, false, doubt, { => false })
     let gone: Vec<u32> = []
-    for i in 0..doubt.len() { if p.reachable_rows(end, members, i >> 6) & (1u64 << (i & 63)) == 0 { gone.push(doubt[i]) } }
+    for i in 0..doubt.len {
+        let some = 0u64
+        for n in end..through + 1 { some |= p.reachable_rows(n, members, i >> 6) }
+        if some & (1u64 << (i & 63)) == 0 { gone.push(doubt[i]) }
+    }
     ids.retain { id => !has(gone, id) }
-    .Some(ids)
+}
+
+// With every word looked up, shorter paths can start from the same documents, so one pass finds them all.
+// Go down until the words as typed fill a page.
+priv fn Lookups.shortest(x: Lookups, p: Plan, disk: sic.index.Snapshot, settings: Settings, end: u64, k: u64, capacity: u64, start: u64) -> u64 {
+    if x.whole.any({ known => !known }) { return end }
+    let (least, first) = (GAP, 0u64)
+    for i in 0..end {
+        let n = p.cost(i, p.count)
+        if n < least { least = n; first = i }
+    }
+    let n = end
+    while n - 1 > first && p.as_typed(disk, n - 1, capacity, settings, start).count < k { n -= 1 }
+    n
+}
+
+// Look everything up for the walk over all documents.
+priv fn Lookups.finish<S: ?Discard + Source>(mut x: Lookups, s: S, disk: sic.index.Snapshot, settings: Settings, mut p: Plan) -> Intersections {
+    for i in 0..p.count { x.look_up(s, disk, settings, mut p, i, p.count) }
+    for i in 0..p.terms.len() { if !x.settled[i] && p.terms[i].forms.any({ f => f.phrase }) { p.settle_split(s, i, mut x.counts) } }
+    Intersections {}
 }
 
 // Which split wins only matters once a document has the halves of one side by side.
@@ -247,7 +276,7 @@ priv fn Plan.as_typed(p: Plan, disk: sic.index.Snapshot, end: u64, capacity: u64
     slots.sort_by { a, b => p.cursors[a].df().cmp(p.cursors[b].df()) }
     let least = p.cursors[slots[0]].df()
     if slots.len() == 1 && least > capacity { return Bucket { count: least } }
-    if least <= MOST_ROWS {
+    if least <= most_rows(disk) {
         let ids = p.rows([slots[0]], disk)
         let none: Vec<u32> = []
         for i in 1..slots.len() {
@@ -272,8 +301,8 @@ priv fn Plan.as_typed(p: Plan, disk: sic.index.Snapshot, end: u64, capacity: u64
     tie
 }
 
-// What decides a page of k documents, with the forms it takes to rank them. None if there are too
-// many to list or time ran out, and then the plan has to be made again.
+// What decides a page of k documents, with the forms it takes to rank them. None if time ran out,
+// and then the plan has to be made again.
 fn Plan.lookups<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, k: u64, start: u64, move counts: Counts, capacity: u64) -> Option<Intersections> {
     let all = q.strategy == "all"
     let x = Lookups { counts, whole: Vec.filled<bool>(p.terms.len(), false), settled: Vec.filled<bool>(p.terms.len(), false) }
@@ -292,19 +321,30 @@ fn Plan.lookups<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
     let found: Vec<u32> = []
     if !all { seen.total = .Some(settings.maximum) }
     let end = p.count
+    let through = end
     while end > 0 {
-        if end < p.count {
+        if end < p.count && end == through {
             let tie = p.as_typed(disk, end, capacity, settings, start)
             if settings.over(start) { return .None }
             tie.ids.retain { id => !found.contains(id) }
             if tie.count <= capacity { tie.count = tie.ids.len() }
             if tie.count >= k - found.len() { seen.tie = .Some((p.count - end, move tie)); break }
         }
-        let .Some(some) = x.level(s, disk, settings, mut p, words, end, start) else { return .None }
+        let .Some((some, doubt)) = x.level(s, disk, settings, mut p, words, end, through, start) else {
+            return if settings.over(start) { .None } else { .Some(x.finish(s, disk, settings, mut p)) }
+        }
+        // Ranking them settles which of those in doubt belong to the page, unless it depends on them whether it's full.
+        let sure = [id for id in some if !has(doubt, id) && !has(found, id)].len()
+        if !all && sure < k - found.len() {
+            let next = x.shortest(p, disk, settings, end, k, capacity, start)
+            if next < end { end = next; continue }
+            x.confirm(s, disk, mut p, end, through, mut some, doubt)
+        }
         for id in some { found.push(id) }
         found.sort_unstable()
         found.dedup()
         end -= 1
+        through = end
         if all || found.len() >= k { break }
     }
     seen.dropped = p.count - 1 - end
