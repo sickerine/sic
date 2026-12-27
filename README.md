@@ -71,6 +71,30 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ With a word list of your own. ⁴ Kibana, a program of its own. ⁵ Only in the Enterprise Edition.
 
+### Clients that work unchanged
+
+The tests that Meilisearch's SDKs and integrations bring along, [run against both servers](conformance/README.md#other-clients) on 27 December 2026. **Bold** is where as many pass with sic.
+
+| Client | tests | pass with Meilisearch | pass with sic |
+|---|---:|---:|---:|
+| JavaScript | 1,765 | 1,765 | 1,763 |
+| Python | 407 | 405 | **405** |
+| PHP | 734 | 720 | **720** |
+| Ruby | 467 | 467 | **467** |
+| Go | 955 | 946 | **946** |
+| Java | 358 | 358 | **358** |
+| .NET | 580 | 580 | **580** |
+| Rust | 406 | 406 | **406** |
+| Swift | 273 | 273 | **273** |
+| Dart | 235 | 235 | **235** |
+| command line | 103 | 103 | **103** |
+| InstantSearch, autocomplete | 282 | 282 | **282** |
+| Rails | 175 | 175 | **175** |
+| Laravel Scout | 17 | 17 | **17** |
+| Symfony | 500 | 500 | **500** |
+
+Those that fail with both need the Enterprise Edition or a feature that 1.60.1 doesn't have, and four in Go expect [another size of the database](conformance/not-tested.md#1-skipped-when-running).
+
 ## How fast it is
 
 Four comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level. Every number is under the tables, in *All numbers*.
@@ -256,6 +280,8 @@ sic 9dda27a and Meilisearch 1.60.1, 2026-12-27, on 4 cores with 8 GB of memory. 
 | most memory | **10× less** | **4.2× less** | **5.6× less** |
 | on disk | **24× smaller** | **7.3× smaller** | **14× smaller** |
 
+Processor time, memory and disk are taken when a server has nothing left to do. For sic that is as soon as everything can be searched. Meilisearch worked on for 1.5 s after Hacker News, which isn't counted in its time.
+
 Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases, and in 34 for the slow ones (95 of 100 searches take less).
 
 <details>
@@ -414,15 +440,15 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 
 ## How good the answers are
 
-Public sets of questions with documents that people judged, asked of the real servers. nDCG@10 goes from 0 to 100 and is 100 if the best documents come first. **Bold** is where no other is more than a point better. sic eb6c1df, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 December 2026.
+Public sets of questions with documents that people judged, asked of the real servers. nDCG@10 goes from 0 to 100 and is 100 if the best documents come first. **Bold** is where no other is more than a point better. sic 25d372a2, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 December 2026.
 
 <!-- retrieval -->
-| nDCG@10, mean of 4 sets | sic | Meilisearch | Elasticsearch |
+| nDCG@10, mean of 8 sets | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| words, with the defaults | 20.8 | 20.8 | 39.4 |
-| words, set up for questions | 39.4 | 25.4 | 41.0 |
-| by meaning | **46.7** | 46.7 | 46.5 |
-| words and meaning | **47.1** | 46.7 | 45.5 |
+| words, with the defaults | 17.5 | 17.5 | 41.0 |
+| words, set up for questions | **43.2** | 22.3 | 42.6 |
+| by meaning | **52.4** | 52.3 | 51.7 |
+| words and meaning | **53.2** | 52.3 | 52.2 |
 
 <details>
 <summary>Every set</summary>
@@ -432,35 +458,51 @@ Public sets of questions with documents that people judged, asked of the real se
 | scifact | 37.7 | 37.7 | 66.1 |
 | nfcorpus | 25.7 | 25.7 | 30.7 |
 | scidocs | 4.7 | 4.7 | 14.9 |
+| litsearch | 1.1 | 1.1 | 39.9 |
+| trec-covid | 18.8 | 18.8 | 59.4 |
+| fiqa | 6.3 | 6.3 | 23.9 |
 | arguana | 15.1 | 15.1 | 45.8 |
+| cqadupstack-gaming | 30.3 | 30.3 | 47.1 |
 
 | words, set up for questions | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| scifact | **69.0** | 46.7 | 68.3 |
-| nfcorpus | **32.5** | 26.9 | 32.2 |
-| scidocs | **15.6** | 8.6 | 15.5 |
-| arguana | 40.7 | 19.6 | 48.3 |
+| scifact | **68.8** | 46.7 | 68.3 |
+| nfcorpus | **32.4** | 26.9 | 32.2 |
+| scidocs | **15.5** | 8.6 | 15.5 |
+| litsearch | **42.4** | 3.7 | 41.1 |
+| trec-covid | **65.4** | 23.6 | 61.4 |
+| fiqa | **25.2** | 11.6 | 25.4 |
+| arguana | **47.8** | 19.6 | 48.3 |
+| cqadupstack-gaming | 47.7 | 37.6 | 49.1 |
 
 | by meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
 | scifact | **70.6** | 70.6 | 70.0 |
 | nfcorpus | **36.6** | 36.6 | 36.6 |
 | scidocs | **19.8** | 19.8 | 19.7 |
+| litsearch | **50.3** | 50.2 | 48.2 |
+| trec-covid | **82.0** | 81.8 | 81.6 |
+| fiqa | **39.2** | 39.0 | 38.6 |
 | arguana | **59.8** | 59.8 | 59.7 |
+| cqadupstack-gaming | **60.7** | 60.6 | 59.1 |
 
 | words and meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| scifact | **72.1** | 70.6 | 71.6 |
-| nfcorpus | **37.5** | 36.6 | 37.4 |
-| scidocs | **19.8** | 19.8 | 20.0 |
-| arguana | **59.2** | 59.8 | 52.9 |
+| scifact | **72.1** | 70.6 | 72.3 |
+| nfcorpus | **37.5** | 36.6 | 37.7 |
+| scidocs | **19.8** | 19.8 | 19.9 |
+| litsearch | **52.1** | 50.2 | 48.5 |
+| trec-covid | **83.9** | 81.8 | 83.5 |
+| fiqa | **39.3** | 39.0 | 39.3 |
+| arguana | **60.1** | 59.8 | 55.9 |
+| cqadupstack-gaming | **60.4** | 60.6 | 60.1 |
 
 </details>
 <!-- end -->
 
 - `/search` ranks like Meilisearch: every question got the same documents in the same order. That's made for a few words. For whole questions Elasticsearch's defaults are far better.
 - `/ask` is made for questions. It's experimental and off by default, and stands behind sic's numbers for *set up for questions* and for *words and meaning*.
-- **sic loses on arguana**, whose questions are whole arguments: Elasticsearch counts a word as often as the question has it, sic only once.
+- With words set up for questions sic loses one set, cqadupstack-gaming, questions of a forum for players, by 1.4 points.
 - All three got the same vectors. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
 
 [bench/retrieval.md](bench/retrieval.md) has the settings, how the weights were chosen and more numbers.
@@ -477,8 +519,8 @@ Then search with `"hybrid": {"embedder": "mine", "semanticRatio": 0.5}` as in Me
 
 | `model` | runs | for | licence | file |
 |---|---|---|---|---|
-| `english`, if none is given | [mdbr-leaf-ir](https://huggingface.co/MongoDB/mdbr-leaf-ir) | English | Apache 2.0 | 94 MB |
-| `multilingual` | [bekko-embedding-v1-a8m](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m) | many languages | MIT | 446 MB |
+| `english`, if none is given | [mdbr-leaf-ir](https://huggingface.co/MongoDB/mdbr-leaf-ir) | English | Apache 2.0 | 27 MB |
+| `multilingual` | [bekko-embedding-v1-a8m](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m) | many languages | MIT | 129 MB |
 
 The first index that names a model fetches it from the Hugging Face Hub into the folder `models` of the database. After that nothing leaves the computer. Until then, nothing is fetched, kept or shown.
 
@@ -486,16 +528,18 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 
 | | without | `english` | `multilingual` |
 |---|---|---|---|
-| 1,000 abstracts on one core | 0.13 s | 100 s (770×) | 62 s (480×) |
-| 1,000 abstracts on eight cores | 0.04 s | 19 s (480×) | 14 s (350×) |
-| a question | 0.4 ms | 10 ms (25×) | 7 ms (18×) |
-| a question, nothing in memory yet | 4.6 ms | 81 ms (18×) | 57 ms (12×) |
+| 1,000 abstracts on one core | 0.43 s | 58 s (140×) | 37 s (86×) |
+| 1,000 abstracts on eight cores | 0.11 s | 8.2 s (77×) | 5.4 s (51×) |
+| a question | 1.0 ms | 8.4 ms (8×) | 5.5 ms (6×) |
+| a question, nothing in memory yet | 6.9 ms | 47 ms (7×) | 76 ms (11×) |
 | more on disk per document | | 195 bytes | 195 bytes |
 | nDCG@10, words alone | 17.3 | | |
-| nDCG@10, `semanticRatio` 0.5 | | 41.8 (2.4×) | 40.5 (2.3×) |
-| nDCG@10, by meaning alone | | 43.7 (2.5×) | 42.1 (2.4×) |
+| nDCG@10, `semanticRatio` 0.5 | | 41.9 (2.4×) | 40.5 (2.3×) |
+| nDCG@10, by meaning alone | | 44.0 (2.5×) | 41.9 (2.4×) |
 
-- Times are medians of five runs on an Apple M5 with other work going on, over 150 abstracts on one core and 500 on eight. The abstracts have about 310 tokens (pieces of words). The time grows with the length: on one core a text of 32, 128 and 512 tokens takes 8, 36 and 170 ms with `english`, and 6, 26 and 112 ms with `multilingual`.
+- The program is the one that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on, 27 December 2026. Loading: medians of five runs, over 150 abstracts on one core and 1,000 on eight. A question: the median of 100, and of 15 with nothing in memory.
+- [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts take 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight.
+- The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens takes 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
 - `documentTemplateMaxBytes` is 400 unless you set it, as in Meilisearch: about 100 tokens, so a third of the time, and most of an abstract isn't read. `english` reads at most 512 tokens and `multilingual` 8,192.
 - Of the 195 bytes, 72 are read to find documents and 100 more for the best 200 of them. The rest is overhead.
 - nDCG@10 goes from 0 to 100 and is the mean over four public sets of questions with judged papers. The words are ranked by Meilisearch's rules, which want most words of a question to be there. [embed/quality.md](embed/quality.md) has every set, other languages and larger collections.
