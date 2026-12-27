@@ -4,7 +4,7 @@ Use `Dep { name: "sic.vector" }`. Keep one part per embedder per segment.
 Pass the segment attachment bytes to `Part.open(bytes)?` for the life of
 the mapping. For bounded segments, call `writers(embedders_json)?` with
 resolved dimensions, then `writer.add(number, key, doc.root())?` in global
-document order and `writer.finish([], mut out)?`. Store the result under
+document order and `writer.finish(mut out)?`. Store the result under
 `writer.name`. The document must contain each embedder's materialized
 `_vectors` value. For each materialized object tasks set `generated: true` only
 when the source is the embedder, independently of `regenerate`. A supplied
