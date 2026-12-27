@@ -53,7 +53,7 @@ The word lists in [dictionaries](dictionaries/README.md) come from PyThaiNLP, IC
 
 ## How fast it is
 
-Two comparisons, measured again when sic changes enough to matter. Lower is better except for questions per second, and **bold** is the winner.
+Three comparisons, measured again when sic changes enough to matter. Lower is better except for questions per second, and **bold** is the winner.
 
 ### Elasticsearch, 10 million papers
 
@@ -111,6 +111,23 @@ sic 9dda27a and Meilisearch 1.60.1, 2026-12-27: papers 100,000 records, 872 MB o
 <!-- end -->
 
 These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 39 reached sic's limit of 1.5 s, where Meilisearch takes about 0.01 s.
+
+### Other engines, 31,944 movies
+
+sic 9dda27a, 26 and 27 December 2026: 16 MB of JSON, 8 cores and 8 GB of memory, one client over HTTP. Milliseconds are the middle and the 95th of 100 over 100 questions, the same ones asked repeatedly. Each engine loaded once.
+
+| | searchable after, s | processor time, s | on disk, MB | one word | all words | misspelled | cold, one word |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sic | 0.46 | **1.07** | 11.2 | **0.55** / 0.92 | **0.57** / 1.05 | **0.51 / 1.31** | 3.4 |
+| Meilisearch 1.60.1 | 2.32 | 8.64 | 155 | 1.04 / 1.45 | 1.30 / 2.18 | 1.18 / 2.11 | 38 |
+| Elasticsearch 9.5.5 | 1.39 | 57.4 | 14.9 | 2.95 / 3.30 | 1.25 / 2.30 | 1.97 / 2.29 | 190¹ |
+| Manticore 32.1.3 | **0.31** | 1.26 | 19.7 | 0.66 / **0.70** | 0.68 / **0.71** | – | 6.0 |
+| Quickwit 0.9.3 | 2.82 | 1.29 | **10.9** | 4.18 / 4.69 | 3.62 / 4.71 | – | 6.9 |
+| Typesense 30.2 | 1.80 | 2.93 | 118 | 0.66 / 4.95 | **0.57** / 1.02 | 0.83 / 1.64 | **2.7** |
+| Vespa 8.804.15 | 8.49 | 125 | 49.0 | 2.57 / 4.74 | 1.84 / 1.97 | – | 12 |
+| Tantivy 0.27.0² | 1.61 | 1.71 | 13.7 | 0.16 / 0.20 | 0.08 / 0.22 | 0.20 / 0.29 | 24 |
+
+¹ Only just started, when Java is slow. ² A library asked without HTTP, so out of the running for bold. sic and Meilisearch look for misspellings in every column, the others only where it says so. [bench/engines.md](bench/engines.md) has the other kinds of question, the settings and what isn't the same work.
 
 ## Search by meaning without a service
 
