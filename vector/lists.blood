@@ -2,7 +2,8 @@ namespace sic.vector
 
 // One single-vector segment: magic, dimensions, bits and list count (u32),
 // then count+1 byte offsets (u64) and lists of fixed-width rows. Bit 4 of
-// the precision marks two bfloat16 residual factors in place of the norm. Each row
+// the precision marks two bfloat16 residual factors in place of the norm.
+// Bit 5 pairs these rows with a separate refinement file. Each row
 // holds a global document number, reciprocal length and a packed direction.
 priv const LIST_MAGIC: u32 = 0x314c4353
 priv const LIST_HEADER: u64 = 16
@@ -13,16 +14,23 @@ pub struct Buckets {
     priv rows: Vec<std.bytes.Bytes>
     priv q: std.bytes.Bytes
     priv residual: Residual
+    priv details: Vec<std.bytes.Bytes>
 }
 
 /// Starts a run using a shared table. One bit needs a calibrated 512-wide table.
-pub fn Centers.buckets(c: Centers, bits: u64) -> Buckets fails { Error } {
+pub fn Centers.buckets(c: Centers, bits: u64, refine: bool = false) -> Buckets fails { Error } {
     let rows: Vec<std.bytes.Bytes> = []
     for _ in 0..c.count() { rows.push(std.bytes.Bytes.new()) }
     let shape = layout(c.dimensions, bits)?
     if shape.corrected && !c.corrected() { fail invalid("Missing residual centers") }
     if bits == 2 && (c.dimensions == 256 || c.dimensions == 384) && c.corrected() { shape.calibrate()? }
-    Buckets { shape, rows, q: std.bytes.Bytes.new(), residual: residuals(c, shape.corrected) }
+    let details: Vec<std.bytes.Bytes> = []
+    if refine {
+        if !shape.corrected || bits != 2 || c.dimensions != 384 { fail invalid("Refinement requires 384-dimensional calibrated two-bit lists") }
+        shape.refined = true
+        for _ in 0..c.count() { details.push(std.bytes.Bytes.new()) }
+    }
+    Buckets { shape, rows, details, q: std.bytes.Bytes.new(), residual: residuals(c, shape.corrected) }
 }
 
 /// Assigns a nonzero generated vector once, in global document number order.
@@ -34,14 +42,15 @@ pub fn Buckets.add(mut b: Buckets, c: Centers, doc: u32, row: [f32]) fails { Err
     let norm = quantize(row, mut b.q)
     if norm == 0.0f32 { fail invalid("Expected a nonzero generated vector") }
     let i = c.route(b.q)
-    if b.shape.corrected { b.residual.append(b.shape, i, doc, row, mut b.rows[i]) }
+    if b.shape.refined { b.residual.split(i, doc, row, mut b.rows[i], mut b.details[i]) }
+    else if b.shape.corrected { b.residual.append(b.shape, i, doc, row, mut b.rows[i]) }
     else { b.shape.encode(doc, row, b.q, norm, mut b.rows[i]) }
 }
 
 priv fn directory(l: Layout, sizes: [u64], mut out: std.bytes.Bytes) {
     out.push_u32_le(LIST_MAGIC)
     out.push_u32_le(l.d.to_u32())
-    out.push_u32_le(l.bits.to_u32() | (if l.corrected { 16u32 } else { 0u32 }))
+    out.push_u32_le(l.bits.to_u32() | (if l.refined { 48u32 } else if l.corrected { 16u32 } else { 0u32 }))
     out.push_u32_le(sizes.len().to_u32())
     let at = LIST_HEADER + (sizes.len() + 1) * 8
     out.push_u64_le(at)
@@ -74,8 +83,12 @@ pub fn Lists.open(c: Centers, data: [u8]) -> Lists fails { Error } {
         fail invalid("Mismatched vector list header")
     }
     let flags = std.bytes.load_u32_le(data, 8).to_u64()
-    let shape = layout(c.dimensions, flags & 0xffffffefu64)?
-    if flags == 17 || flags == 18 {
+    let shape = layout(c.dimensions, flags & 0xffffffcfu64)?
+    if flags & 32 != 0 {
+        if flags != 50 || c.dimensions != 384 { fail invalid("Invalid refinement layout") }
+        shape.refined = true
+    }
+    if flags == 17 || flags == 18 || flags == 50 {
         if !c.corrected() { fail invalid("Invalid residual layout") }
         shape.calibrate()?
     } else if shape.corrected { fail invalid("Missing residual factors") }
@@ -158,16 +171,19 @@ priv fn Layout.query(l: Layout, route: Route) -> PackedQuery {
     l.prepare(values)
 }
 
+fn Lists.list_at(p: Lists, start: u64) -> u64 {
+    let lo = 0u64
+    let hi = p.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.offset(mid + 1) <= start { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
 priv fn Lists.walk(p: Lists, route: Route, q: PackedQuery, start: u64, bytes: [u8], mut s: Search, accept: u32 -> bool) {
     let at: u64 = 0
-    let list: u64 = 0
-    if p.shape.corrected {
-        let hi = p.count
-        while list < hi {
-            let mid = (list + hi) / 2
-            if p.offset(mid + 1) <= start { list = mid + 1 } else { hi = mid }
-        }
-    }
+    let list = if p.shape.corrected { p.list_at(start) } else { 0u64 }
     while at < bytes.len() {
         let end = bytes.len()
         let center = 0.0f32
@@ -202,15 +218,32 @@ pub fn Lists.scan_read(p: Lists, route: Route, spans: [Span], blocks: [Vec<u8>],
 /// The live predicate receives the input run and global doc. It must be stable
 /// for both passes. The sink can flush each chunk as it arrives.
 pub fn merge_lists(parts: [Lists], live: (u64, u32) -> bool, write: [u8] -> () fails E) fails { Error, E } {
+    merge_rows(parts, [], live, write)?
+}
+
+/// A refinement file borrowed alongside its matching list segment.
+pub struct Details { pub data: [u8] }
+
+/// Merge the companion files with the same inputs and live predicate as the primary lists.
+pub fn merge_details(parts: [Lists], details: [Details], live: (u64, u32) -> bool, write: [u8] -> () fails E) fails { Error, E } {
+    if parts.len() != details.len() { fail invalid("Missing refinement files") }
+    for i in 0..parts.len() {
+        if parts[i].detail_bytes()? != details[i].data.len() { fail invalid("Incomplete refinement file") }
+    }
+    merge_rows(parts, details, live, write)?
+}
+
+priv fn merge_rows(parts: [Lists], details: [Details], live: (u64, u32) -> bool, write: [u8] -> () fails E) fails { Error, E } {
     if parts.len() == 0 { fail invalid("Expected at least one vector segment") }
     let count = parts[0].count
     let sizes = Vec.filled<u64>(count, 0)
     for i in 0..parts.len() {
         let p = parts[i]
         if p.count != count || p.shape.d != parts[0].shape.d || p.shape.bits != parts[0].shape.bits ||
-            p.shape.corrected != parts[0].shape.corrected {
+            p.shape.corrected != parts[0].shape.corrected || p.shape.refined != parts[0].shape.refined {
             fail invalid("Cannot merge different vector layouts")
         }
+        if details.len() != 0 { continue }
         for list in 0..count {
             let at = p.offset(list)
             let end = p.offset(list + 1)
@@ -221,7 +254,7 @@ pub fn merge_lists(parts: [Lists], live: (u64, u32) -> bool, write: [u8] -> () f
         }
     }
     let out = std.bytes.Bytes.new()
-    directory(parts[0].shape, sizes, mut out)
+    if details.len() == 0 { directory(parts[0].shape, sizes, mut out) }
     for list in 0..count {
         for i in 0..parts.len() {
             let p = parts[i]
@@ -229,7 +262,11 @@ pub fn merge_lists(parts: [Lists], live: (u64, u32) -> bool, write: [u8] -> () f
             let end = p.offset(list + 1)
             while at < end {
                 if live(i, std.bytes.load_u32_le(p.data, at)) {
-                    out.push_bytes(p.data[at..at + p.shape.width])
+                    if details.len() == 0 { out.push_bytes(p.data[at..at + p.shape.width]) }
+                    else {
+                        let pos = (at - p.offset(0)) / p.shape.width * DETAIL
+                        out.push_bytes(details[i].data[pos..pos + DETAIL])
+                    }
                     if out.len() >= 1048576 { write(out)?; out.clear() }
                 }
                 at += p.shape.width

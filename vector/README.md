@@ -171,3 +171,32 @@ s(q·z). The first term is shared across segments and computed once per
 list. Clamp to the cosine range before mapping to the public score.
 An old table without mean lengths still uses the original direction codes.
 Neither lookup nor compaction may mix layouts in a single list file.
+
+### Refining a mixed ranking
+
+For 384-dimensional unit vectors, `centers.buckets(2, true)?` makes two
+files in the same list order. Write the ordinary lists with `finish` and
+the second file with `finish_details`. Publish both in the same generation.
+Use `merge_lists` and `merge_details` with identical input order and the same
+live predicate. Each input pair needs the same centroid table. The byte
+count catches a truncated file but cannot identify a different file with
+the same number of rows.
+
+A list row still takes 72 bytes. The first 128 rotated coordinates keep a
+sign and one magnitude bit. The remaining 256 keep only their signs.
+The other file stores two more magnitude bits per coordinate and its own
+two bfloat16 factors. That adds 100 bytes per row. The first pass reads
+only the lists. Neither file holds the original vector.
+
+Use `blend` on two descending prefixes of unique documents. Each prefix
+is scaled to [0, 1] before weighting. For each segment, pass the same
+`shortlist()` to `lists.details` with the filter positions. This also
+locates documents found only by words. Fetch each returned range from
+the second file, then call `lists.refine_read` and `Blend.finish` on the
+combined scores. The best fifty can change places. Later ranks stay put.
+
+With one live physical row per document, the second file receives at
+most fifty 100-byte reads. A record can straddle two pages, and a word-only
+hit can also fault in the upper bits from the primary lists. The shared
+filter lookup takes eight bytes of memory per vector. This path is
+opt-in at the package boundary. The Meilisearch route still uses `hybrid`.
