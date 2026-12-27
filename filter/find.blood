@@ -578,31 +578,77 @@ priv fn Finder.collect(f: Finder, s: sic.index.Snapshot, parts: [Stretch], most:
     for p in parts {
         if b.count > most && b.count >= upto { b.all = false; return b }
         let segment = s.segment(p.segment)
-        let removed = segment.removed()
         let bits: Vec<u64> = Vec.with_capacity<u64>((p.n.to_u64() + 63) / 64 + 1)
-        for k in 0..(p.n + STEP - 1) / STEP {
-            let from = p.from + k * STEP
-            let n = std.num.min(STEP, p.from + p.n - from)
-            let some = run.slice_mut(0, sic.index.run_size(n))
-            for i in 0..some.len { some[i] = 255 }
-            sic.index.cut_run(mut some, n.to_u64())
-            f.nodes[p.segment].narrow(segment, from, n, mut room, mut some)
-            for i in 0..(n.to_u64() + 63) / 64 {
-                let x = std.bytes.load_u64_le(some, i * 8)
-                if removed.len() > 0 { x &= ~removed[(from >> 6).to_u64() + i] }
-                bits.push(x)
-                let k = x.popcount()
-                b.count += k
-                if b.count > most { continue }
-                while x != 0 {
-                    b.docs.push(segment.global(from + (i * 64 + x.trailing_zeros()).to_u32()))
-                    x &= x - 1
-                }
+        f.words(segment, p, mut room, mut run) { from, x =>
+            bits.push(x)
+            b.count += x.popcount()
+            if b.count > most { return }
+            let left = x
+            while left != 0 {
+                b.docs.push(segment.global(from + left.trailing_zeros().to_u32()))
+                left &= left - 1
             }
         }
         b.bits.push(move bits)
     }
     b
+}
+
+/// Gives a bit for each row of a part, 64 at a time with the first of them.
+priv fn Finder.words(f: Finder, segment: sic.index.Segment, p: Stretch, mut room: sic.index.Room, mut run: Vec<u8>, use: (u32, u64) -> ()) {
+    let removed = segment.removed()
+    for k in 0..(p.n + STEP - 1) / STEP {
+        let from = p.from + k * STEP
+        let n = std.num.min(STEP, p.from + p.n - from)
+        let some = run.slice_mut(0, sic.index.run_size(n))
+        for i in 0..some.len { some[i] = 255 }
+        sic.index.cut_run(mut some, n.to_u64())
+        f.nodes[p.segment].narrow(segment, from, n, mut room, mut some)
+        for i in 0..(n.to_u64() + 63) / 64 {
+            let x = std.bytes.load_u64_le(some, i * 8)
+            if removed.len() > 0 { x &= ~removed[(from >> 6).to_u64() + i] }
+            use(from + (i * 64).to_u32(), x)
+        }
+    }
+}
+
+/// What there is to look through, but for segments that have nothing.
+priv fn Finder.parts(f: Finder, s: sic.index.Snapshot) -> Vec<Stretch> {
+    let parts: Vec<Stretch> = []
+    for j in 0..s.segments() {
+        if f.nodes[j] is .Nothing { continue }
+        let docs = s.segment(j).docs
+        for k in 0..(docs.to_u64() + 65535) >> 16 { parts.push(Stretch { segment: j, from: (k << 16).to_u32(), n: std.num.min(65536, docs - (k << 16).to_u32()) }) }
+    }
+    parts
+}
+
+/// How many threads look through them. Fewer parts than this take less time than starting one.
+priv fn threads(parts: u64) -> u64 needs { std.tasks.Tasks } { std.num.min(std.tasks.Tasks.width(), parts / 32 + 1) }
+
+/// How many documents are found in each segment, and whether that's all. It may stop once there are `upto`.
+fn Finder.count_each(f: Finder, s: sic.index.Snapshot, upto: u64) -> (Vec<u64>, bool) needs { std.tasks.Tasks } {
+    let parts = f.parts(s)
+    let n = threads(parts.len())
+    let turns: Vec<u64> = [i for i in 0..n]
+    let done = std.tasks.par_map(turns) { i =>
+        let (room, run) = (sic.index.Room.new(), Vec.zeroed_u8(sic.index.run_size(STEP)))
+        let (each, count, all) = (Vec.filled<u64>(s.segments(), 0), 0u64, true)
+        for p in parts[parts.len() * i / n..parts.len() * (i + 1) / n] {
+            if count >= upto { all = false; break }
+            let some = 0u64
+            f.words(s.segment(p.segment), p, mut room, mut run) { _, x => some += x.popcount() }
+            each[p.segment] += some
+            count += some
+        }
+        (each, all)
+    }
+    let (each, all) = (Vec.filled<u64>(s.segments(), 0), true)
+    for (some, whole) in done {
+        for i in 0..some.len() { each[i] += some[i] }
+        all = all && whole
+    }
+    (each, all)
 }
 
 // A small set of survivors can be sorted directly. Counting its bits
@@ -629,16 +675,10 @@ const KEEP: u64 = 1 << 26
 pub fn Finder.settled(f: Finder, s: sic.index.Snapshot, upto: u64 = 0) -> Finder needs { std.tasks.Tasks } {
     let most = few_of(s)
     if f.few.is_some() || (f.known(s) is .All && s.len() > most) { return f.clone() }
-    let parts: Vec<Stretch> = []
+    let parts = f.parts(s)
     let rows = 0u64
-    for j in 0..s.segments() {
-        if f.nodes[j] is .Nothing { continue }
-        let docs = s.segment(j).docs
-        rows += docs.to_u64()
-        for k in 0..(docs.to_u64() + 65535) >> 16 { parts.push(Stretch { segment: j, from: (k << 16).to_u32(), n: std.num.min(65536, docs - (k << 16).to_u32()) }) }
-    }
-    // Fewer parts than this take less time than starting a thread.
-    let n = std.num.min(std.tasks.Tasks.width(), parts.len() / 32 + 1)
+    for p in parts { rows += p.n.to_u64() }
+    let n = threads(parts.len())
     let threads: Vec<u64> = [i for i in 0..n]
     let done = std.tasks.par_map(threads) { i => f.collect(s, parts[parts.len() * i / n..parts.len() * (i + 1) / n], most, upto) }
     let (docs, count, all) = (Vec.new<u32>(), 0u64, true)
