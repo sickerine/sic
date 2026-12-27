@@ -117,7 +117,7 @@ page was full before the search got to it, or if no document was left there that
 yet. `terms` finds out which documents these are, so its source needs the filter of the search;
 only the few joins that have typos cost these searches. With a sort before words Meilisearch
 starts over for each group of documents that sort the same, while `terms` takes all as one group,
-so there a join's typo is sometimes still marked differently. Without such a sort it was in 2 of 24,000
+so there a join's typo is sometimes still marked differently. Without such a sort it was in 4 of 40,000
 made-up searches that repeat words.
 Which of a term's words a beginning belongs to, and so how much of it is marked, depends on the
 order in which Meilisearch came across them. The words with a beginning that 100 words share
