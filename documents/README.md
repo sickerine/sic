@@ -73,16 +73,21 @@ Checksums detect accidental damage. They do not authenticate files.
 
 ## Record layout
 
-The model signature selects the record layout. SICDOCD is written today.
-Records of SICDOCB and SICDOCC models can only be read, and
-`prepared.writes()` says so. Without a model the first four bytes give the
-uncompressed size, as with SICDOCB. In the later layouts two bytes do, and a
-value of 65,535 introduces the full four-byte size. A body as long as the
-uncompressed size stores the original JSON. Each record ends with an
-eight-byte checksum, unless it was written through `model.unsummed()`. Such
-records need a checksum kept by the caller and the same `unsummed()` to read
-them. Damage then gives an error or wrong bytes, never more than the record's
-size says.
+The model signature selects the record layout. SICDOCE is written today.
+Records of the models SICDOCB to SICDOCD can only be read, and
+`prepared.writes()` says so. Each record ends with an eight-byte checksum,
+unless it was written through `model.unsummed()`. Such records need a checksum
+kept by the caller and the same `unsummed()` to read them. Damage then gives an
+error or other bytes, never more than the limit for an object.
+
+Nothing says how long the JSON is until it has been read. The coder begins with
+the lowest 16 bits of the length in its state, so the reader has to end up with
+them. JSON that wouldn't get shorter is stored as it is, with a zero byte after
+it, which no compressed body ends with.
+
+Without a model the first four bytes give the uncompressed size, as with
+SICDOCB. With SICDOCC and SICDOCD two bytes do, and a value of 65,535
+introduces the full four-byte size. A body as long as that size is the JSON.
 
 The compressed body ends with a four-byte rANS state, whose high byte is
 dropped when zero. The rest of the stream consists of two-byte words, so odd
