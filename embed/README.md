@@ -17,6 +17,8 @@ model.embed("Represent this sentence for searching relevant passages: $question"
 
 - `prepare(files, path)` takes the bytes of `config.json`, `tokenizer.json`, `model.safetensors` or
   `pytorch_model.bin`, and, if there are any, `1_Pooling/config.json` and `2_Dense/model.safetensors`.
+  If that last layer makes vectors longer than the model's own, they come in as many numbers as the
+  model has, turned so that all angles and lengths stay.
   It runs BERT, XLM-RoBERTa and ModernBERT, each with any of these tokenizers: WordPiece, with capitals
   and accents or without both, that of XLM-RoBERTa, that of ModernBERT and that of Gemma. Other
   transformers and tokenizers are refused, and so are models that use another function than GELU.

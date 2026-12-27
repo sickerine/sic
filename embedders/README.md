@@ -66,3 +66,11 @@ wait for it. To move a model to a computer without internet, copy its file.
   never used: after a crash it's deleted and fetched again. So is a file from
   another version of this program that keeps models differently.
 - Fetching takes about 80 MB of memory for any model, since it comes in pieces.
+
+The source `builtIn` is ours and not in Meilisearch. It always runs
+mdbr-leaf-ir at one revision, the model that did best in
+[embed/quality.md](../embed/quality.md) and that is for English. Here the model
+is used in full: with its last layer, with its prefix in front of questions,
+and scaled to length 1. The 768 numbers of that layer only have 384 directions,
+so its vectors have 384 numbers with the same angles between them. Only
+`documentTemplate` and `documentTemplateMaxBytes` can be set.
