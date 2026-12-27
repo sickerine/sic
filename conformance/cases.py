@@ -7,6 +7,7 @@ the address), `body` (JSON) or `text` (a body as it is, with its `type`). The in
 
 import json
 import random
+from fnmatch import fnmatchcase
 
 # Few words, close to each other: they share beginnings, are typos of each other, or can be split
 # and joined into each other.
@@ -85,6 +86,7 @@ class Maker:
         # Once there are documents, a change of `disableOnNumbers` leaves some of their words behind.
         self.begun = False
         self.topics = [topic for topic in WORDS if topic not in skip]
+        self.locales = [name for name in LOCALES if name != "deu" or "german" not in skip]
         self.words, self.known, self.used = [], {}, []
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
         self.current, self.other = {}, False
@@ -328,7 +330,7 @@ class Maker:
         if name == "searchCutoffMs":
             return self.pick(5000, 60000, None)
         if name == "localizedAttributes":
-            return [{"locales": self.some(LOCALES, 0, 2), "attributePatterns": [self.pattern() for _ in range(size(1, 2))]}
+            return [{"locales": self.some(self.locales, 0, 2), "attributePatterns": [self.pattern() for _ in range(size(1, 2))]}
                     for _ in range(size(1, 2))]
         if name == "facetSearch":
             return self.chance(0.7)
@@ -339,12 +341,21 @@ class Maker:
     def parts(self, value, share=0.6):
         return {name: inner for name, inner in value.items() if self.chance(share)}
 
+    def unsearchable(self, name):
+        """Whether the rule for a field says that its values can't be searched."""
+        for rule in self.current.get("filterableAttributes") or []:
+            patterns = [rule] if isinstance(rule, str) else rule["attributePatterns"]
+            if any(fnmatchcase(name, pattern) or name.startswith(pattern + ".") for pattern in patterns):
+                return not isinstance(rule, str) and not rule["features"]["facetSearch"]
+        return False
+
     def set(self, name):
         """A new value for a setting of index `a`."""
         if name == "filterableAttributes":
             before = self.allowed("sortableAttributes") + [self.current.get("distinctAttribute")]
+            before += [name for name in self.names if self.unsearchable(name)]
             before += [rule.rpartition(":")[0] for rule in self.current.get("rankingRules") or []]
-            self.unfindable |= set(filter(None, before)) - set(self.allowed(name))
+            self.unfindable |= set(filter(None, before)) - {name for name in self.allowed(name) if not self.unsearchable(name)}
         value = self.setting(name)
         if name == "stopWords":
             # Synonyms that were there before keep working for a word that becomes a stop word.
@@ -474,7 +485,7 @@ class Maker:
         some(0.5, "showRankingScore", lambda: True)
         some(0.5, "showRankingScoreDetails", lambda: True)
         some(0.08, "rankingScoreThreshold", lambda: self.pick(0, 0.2, 0.5, 0.9, 1))
-        some(0.05, "locales", lambda: self.some(LOCALES, 0, 2))
+        some(0.05, "locales", lambda: self.some(self.locales, 0, 2))
         some(0.02, "showPerformanceDetails", lambda: True)
         if self.dimensions and self.chance(0.4):
             body.update(self.hybrid())
