@@ -522,7 +522,7 @@ def everywhere(steps):
 
 def is_question(step):
     last = step["path"].rstrip("/").split("/")[-1]
-    return step["method"] == "GET" or last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
+    return step["method"] == "GET" or step["method"] == "POST" and last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
 
 
 def candidates(steps):
