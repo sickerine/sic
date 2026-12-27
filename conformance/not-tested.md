@@ -47,7 +47,6 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - keys and tenant tokens, dumps, snapshots, webhooks, logs, batches, cancelling and deleting tasks: only the integration tests, and `server/metrics.py` and `server/logs.py` for the metrics and the stream of logs;
 - embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, chat: the integration tests have the ones with a server;
 - search rules, foreign keys, personalization and editing documents by function, which `server/rules.py`, `server/foreign.py`, `server/personal.py` and `tasks/scripts.py` compare; other experimental features than `containsFilter` and, with `--network`, `network`;
-- personalization while its service is down: Meilisearch asks it again for weeks, and we show the hits as they are once `searchCutoffMs` is over;
 - `documents/fetch` with `useNetwork`, sorted by distance: Meilisearch puts together what the servers send by the values of `_geo` and not by distance. The nearest documents of one server can come after the farthest of another;
 - networks of more than two servers, and servers that answer slowly or stop while they do;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;
@@ -88,6 +87,7 @@ The tests named here count as failures in the scores.
 - When the `dimensions` of an embedder change, the vectors that documents brought themselves don't fit any more. sic drops them, and `embeddings` is empty until the document comes with new ones. Meilisearch goes on showing and counting them, refuses searches of the new length until a document with such a vector comes, and then also finds the documents with old ones.
 - After a start from a dump, `canceledBy` in a question about tasks finds nothing in Meilisearch, though the tasks still show it. In sic it finds them.
 - `/batches` with `indexUids`, or with a key for some indexes only: Meilisearch leaves out a batch if the task that has the same number is a swap, a cancelation, a deletion of tasks, a dump or a snapshot, though `total` counts it. `batches::list_batches_type_filtered` fails there too if other tests' tasks come in that order. sic only leaves out batches that are such tasks themselves.
+- While the service for personalization is down, Meilisearch asks it again for weeks, and the search has no answer. sic shows the hits as they are once `searchCutoffMs` is over, as Meilisearch means to.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
 
 Copied on purpose, though it looks like a fault: words that start like the last word of a search aren't marked if 100 or more words of the index share that beginning, which has up to four bytes, unless the beginning is a word itself. Typing `st` in a large index then marks nothing.
@@ -95,3 +95,5 @@ Copied on purpose, though it looks like a fault: words that start like the last 
 ## Tests that fail on a machine whose clock steps
 
 In WSL the time of day can step back by a second or two every half minute (compare `time.time()` with `time.monotonic()` for a while to see it). Whatever measures a wait with it then fails now and then, against Meilisearch as well as sic: in the Python SDK `wait_for_task` takes a step back for a wait of a day, and three to five tests of a run end in `MeilisearchTimeoutError`, others each time.
+
+Lists that are sorted by time have another order then, such as rules in `dynamic_search_rules::list_many_rules`. The saved requests show it: an `enqueuedAt` that's earlier than the one before.
