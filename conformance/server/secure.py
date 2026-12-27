@@ -36,7 +36,7 @@ room = Path(tempfile.mkdtemp(prefix="secure-"))
 wrong = 0
 
 # What sic refuses though Meilisearch takes it: a self-signed certificate that says it's an authority, and TLS 1.2.
-KNOWN = {"an authority's own certificate", "the chain in another order", "TLS 1.2"}
+KNOWN = {"an authority's own certificate", "TLS 1.2"}
 
 
 def note(good, what):

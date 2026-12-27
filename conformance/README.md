@@ -54,6 +54,12 @@ It holds that many uploads open that send a little at a time, and answers that a
 
 It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same, and their number about the same.
 
+## HTTPS
+
+    server/secure.py MEILISEARCH BINARY
+
+It gives both programs good and bad certificates, sends the same requests with TLS and without, whose answers have to be the same to the byte, and then clients that say nothing, know only old versions or vanish. It needs `openssl` 3.0.
+
 ## Folders that aren't its own
 
     server/folders.py MEILISEARCH BINARY

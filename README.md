@@ -64,7 +64,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 | The same in other languages | ❌ | ❌ | ✅ |
 | Counts and groups of any kind, beyond facets | ❌ | ❌ | ✅ |
 | Splits German compounds | ❌ | ✅ | ✅ ³ |
-| TLS in the server | ❌ | ✅ | ✅ |
+| TLS in the server | ✅ ² | ✅ | ✅ |
 | A page to try searches in | ❌ | ✅ | ✅ ⁴ |
 | Snapshots straight to S3 | ❌ | ✅ ⁵ | ✅ |
 | One index over several machines | ❌ | ✅ ⁵ | ✅ |
