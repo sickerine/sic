@@ -7,7 +7,7 @@ SERVER is a sic binary, STORE a folder it wrote (its --db-path) that no other pr
 whose questions it asks. All files leave the cache before each question. It goes through them twice:
 
 - With readahead off. `pages` of 4 KB the search needed, and `waits` for one that hadn't been asked for in time, each
-  per part of the segments and for all segments together.
+  per part of the segments and for all segments together. The first row has the size of each part.
 - As it normally runs. Milliseconds, KB and number of reads, and `rounds`: how many of them came one after another. A
   read that is asked for after another has come back begins a new round, so reads asked for together count as one.
 
@@ -55,11 +55,12 @@ def parts(path):
 
 class Store:
     def __init__(self, folder):
-        self.folder, self.starts, self.names = folder, {}, collections.OrderedDict()
+        self.folder, self.starts, self.sizes = folder, {}, collections.Counter()
         for path in machine.files(folder):
             found = parts(path) if path.endswith(".seg") else [(0, "document model" if path.endswith(".part") else "other files")]
             self.starts[path] = ([a for a, _ in found], [n for _, n in found])
-            self.names.update(dict.fromkeys(n for _, n in found))
+            for (a, name), b in zip(found, [a for a, _ in found[1:]] + [os.path.getsize(path)]):
+                self.sizes[name] += b - a
 
     def part(self, path, at):
         starts, names = self.starts[path]
@@ -233,8 +234,9 @@ def main():
     segments = sum(f.endswith(".seg") for f in store.starts)
     print(f"{segments} segments, {sum(map(os.path.getsize, store.starts)) / 1e6:.1f} MB; medians of {a.searches} questions\n")
     single, normal, middle = alone(program, store, a.index, asked), together(program, store, a.index, asked), statistics.median
-    names = [n for n in store.names if any(pages[n] for rows in single.values() for pages, _ in rows)]
+    names = [n for n in store.sizes if any(pages[n] for rows in single.values() for pages, _ in rows)]
     print("| pages / waits | all | " + " | ".join(names) + " |\n|---|" + "---:|" * (len(names) + 1))
+    print(f"| size, MB | {sum(store.sizes.values()) / 1e6:.2f} | " + " | ".join(f"{store.sizes[n] / 1e6:.2f}" for n in names) + " |")
     for kind, rows in single.items():
         cell = lambda get: f"{middle(get(pages) for pages, _ in rows):.0f} / {middle(get(waits) for _, waits in rows):.0f}"
         print(f"| {kind} | {cell(lambda c: sum(c.values()))} | " + " | ".join(cell(lambda c: c[n]) for n in names) + " |")
