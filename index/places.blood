@@ -1,0 +1,174 @@
+namespace sic.index
+
+/// Reads where a word is in one row after another. Whole blocks are unpacked, so it's meant for lists of which many rows are asked for.
+struct PlaceReader {
+    priv r: RowReader
+    /// The cursor of the block that's unpacked, its rows, and the last one that it can have.
+    priv c: Cursor
+    priv rows: [u32; 128] = [0; 128]
+    priv count: u64 = 0
+    priv last: u32 = 0
+    priv open: bool = false
+    /// The row to look at next, and the first row whose steps weren't counted yet, which begin at `first`.
+    priv k: u64 = 0
+    priv j: u64 = 0
+    priv first: u64 = 0
+    /// The group of 128 steps that begins at `at`, and its steps if it's `full`.
+    priv group: u64 = 0
+    priv at: u64 = 0
+    priv full: bool = false
+    priv steps: [u32; 128] = [0; 128]
+}
+
+fn RowReader.places(r: RowReader) -> PlaceReader { PlaceReader { r, c: r.list.cursor(0) } }
+
+/// Adds where the word is in this row. Rows are asked for in order.
+fn PlaceReader.read(mut p: PlaceReader, b: [u8], row: u32, mut out: Vec<u32>) {
+    if !p.open || row > p.last {
+        p.open = true
+        p.count = 0
+        p.last = std.u32.MAX
+        if !p.r.seek(b, row) { return }
+        p.last = p.r.last(b, p.r.block)
+        p.c = p.r.list.cursor(0)
+        p.count = p.c.read_rows(b, p.r.block, mut p.rows)
+        p.k = 0
+        p.j = 0
+        p.first = 0
+        p.group = 0
+        p.at = p.c.positions
+        p.full = false
+    }
+    while p.k < p.count && p.rows[p.k] < row { p.k += 1 }
+    if p.k == p.count || p.rows[p.k] != row { return }
+    if p.c.list.single { out.push(p.c.first_step(b)); return }
+    let (step, end) = (p.k, p.k + 1)
+    if p.c.ends != 0 {
+        step = if p.k == p.j { p.first } else { after(b, p.c.ends, p.first, p.k - p.j) }
+        end = following(b, p.c.ends, step) + 1
+        p.first = end
+        p.j = p.k + 1
+    }
+    let value = 0u32
+    while step < end {
+        while step >> 7 != p.group {
+            skip_steps(b, mut p.at, POSTING_BLOCK)
+            p.group += 1
+            p.full = false
+        }
+        let stop = std.num.min(end, (p.group + 1) << 7)
+        if p.c.steps - (p.group << 7) >= POSTING_BLOCK {
+            if !p.full { read_range(b, p.at, POSTING_BLOCK, 0, POSTING_BLOCK, mut p.steps); p.full = true }
+            for i in step..stop { value += p.steps[i & 127]; out.push(value) }
+        } else {
+            for i in step..stop { value += packed_value(b, p.at + 1, b[p.at].to_u64(), false, i & 127); out.push(value) }
+        }
+        step = stop
+    }
+}
+
+/// Where the words of a union are in one row after another of a stretch.
+pub struct Places {
+    priv readers: Vec<PlaceReader> = []
+    /// Those that come from the other lists, as the row above the place.
+    priv ready: Vec<u64> = []
+    priv at: u64 = 0
+    priv row: u32 = std.u32.MAX
+    /// The places in the row looked at last, in order. They go through a row's fields as if they were one.
+    pub here: Vec<u32> = []
+}
+
+pub fn Places.new() -> Places { Places {} }
+
+/// So many lists are read along with the rows if there are at least as many rows. Others are read before.
+priv const ALONG: u64 = 8
+priv const ROWS: u64 = 32
+
+/// Gets ready for these rows of the stretch that begins with `from`. They're in order.
+pub fn Union.open_places(mut u: Union, s: Segment, from: u32, rows: [u32], mut p: Places) {
+    p.readers.clear()
+    p.ready.clear()
+    p.at = 0
+    p.row = std.u32.MAX
+    let along = rows.len() >= ROWS && u.long.len() <= ALONG
+    u.read_places(s, from, rows, !along, mut p.ready)
+    p.ready.sort_unstable()
+    if along { for i in 0..u.long.len() { p.readers.push(u.long[i].places()) } }
+}
+
+/// Moves on to this row.
+pub fn Places.look(mut p: Places, s: Segment, row: u32) {
+    if p.row == row { return }
+    p.row = row
+    p.here.clear()
+    let sources = 0u64
+    for i in 0..p.readers.len() {
+        let n = p.here.len()
+        p.readers[i].read(s.words(), row, mut p.here)
+        if p.here.len() > n { sources += 1 }
+    }
+    while p.at < p.ready.len() && (p.ready[p.at] >> 32).to_u32() < row { p.at += 1 }
+    while p.at < p.ready.len() && (p.ready[p.at] >> 32).to_u32() == row {
+        p.here.push((p.ready[p.at] & 0xffff_ffff).to_u32())
+        p.at += 1
+        sources += 2
+    }
+    if sources > 1 {
+        p.here.sort_unstable()
+        p.here.dedup()
+    }
+}
+
+/// The parts of a segment that a search is about to read.
+pub struct Wanted {
+    /// Numbers of 4 KB pages, counted from the start of the word section.
+    priv pages: Vec<u64> = []
+    /// Rows whose fields' lengths tell where the fields end.
+    priv rows: Vec<u32> = []
+}
+
+pub fn Wanted.new() -> Wanted { Wanted {} }
+
+/// More pages and rows than this wouldn't be asked for in one go.
+priv const MOST_PAGES: u64 = 1 << 16
+priv const MOST_ROWS: u64 = 1 << 17
+
+priv fn Wanted.add(mut w: Wanted, from: u64, to: u64) {
+    for page in from >> 12..(to >> 12) + 1 {
+        if w.pages.len() < MOST_PAGES && (w.pages.is_empty() || w.pages[w.pages.len() - 1] != page) { w.pages.push(page) }
+    }
+}
+
+/// Notes what `open_places` and `look` are going to read for these rows of the stretch that begins with `from`.
+pub fn Union.want(mut u: Union, s: Segment, from: u32, rows: [u32], mut wanted: Wanted) {
+    if rows.is_empty() { return }
+    let b = s.words()
+    for i in 0..u.long.len() {
+        if !u.long[i].seek(b, from) { continue }
+        let r = u.long[i]
+        let j = 0u64
+        while j < rows.len && r.seek(b, rows[j]) {
+            let (_, places, _) = r.list.offsets(b, r.block)
+            // The last block's end isn't known here. The next list's places follow it.
+            let end = if r.block + 1 < r.list.blocks() { r.list.offsets(b, r.block + 1).1 } else { places + 1 }
+            wanted.add(places, end)
+            let last = r.last(b, r.block)
+            while j < rows.len && rows[j] <= last { j += 1 }
+        }
+    }
+    let before = std.u64.MAX
+    for use in u.uses(from) {
+        let list = (use & 0xffff_ffff) >> 7
+        let row = (use >> 32).to_u32()
+        let j = rows.partition_point({ r => r < row })
+        if list == before || j == rows.len || rows[j] != row { continue }
+        wanted.add(u.open.short[list].places, u.open.short[list].places + 1)
+        before = list
+    }
+}
+
+/// Notes that the lengths of these rows' fields will be read.
+pub fn Wanted.lengths(mut w: Wanted, rows: [u32]) { for row in rows { if w.rows.len() < MOST_ROWS { w.rows.push(row) } } }
+
+/// Asks for what's wanted of segment `i` without waiting for it.
+pub fn Snapshot.fetch(s: Snapshot, i: u64, move wanted: Wanted) needs { std.sys.Fs } { s.state.fetch(i, move wanted) }
