@@ -43,13 +43,24 @@ def parts(path):
             f.seek(at)
             return struct.unpack(f"<{n}Q", f.read(8 * n))
         f.seek(size - 8)
-        if f.read(8) not in FORMATS:
+        magic = f.read(8)
+        if magic not in FORMATS:
             raise SystemExit(f"{path}: another format than this script knows")
         documents, columns, words, vectors, _ = u64s(size - 40, 5)
         table = u64s(columns - 8, 1)[0]
         inside = [words + x for x in u64s(vectors - 56, 6)]
+        rows = u64s(inside[0], 1)[0]
+        prefix = u64s(inside[0] + 8, 1)[0] if rows else 0
+        spans = 0
+        if prefix and magic in (b"SIC.SEG7", b"SIC.NUM7"):
+            f.seek(words + 2)
+            if struct.unpack("<H", f.read(2))[0] == 3:
+                spans = rows + (rows + 7) // 8
+        if spans > prefix or words + prefix > inside[0]:
+            raise SystemExit(f"{path}: invalid start of word counts")
     names = ["count table", "lists", "positions", "spellings", "heads", "directory"]
-    return [(0, "keys"), (documents, "records"), (documents + table, "record table"), (columns, "columns"), (words, "word counts"),
+    return [(0, "keys"), (documents, "records"), (documents + table, "record table"), (columns, "columns"),
+            (words, "prefixes"), (words + prefix - spans, "field spans"), (words + prefix, "word counts"),
             *zip(inside, names), (vectors, "vectors, footer")]
 
 
