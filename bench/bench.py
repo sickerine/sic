@@ -6,7 +6,7 @@
 SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the folder with its files.
 The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
 """
-import argparse, glob, http.client, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
+import argparse, collections, glob, http.client, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
 
 SETS = {
     "movies": {
@@ -135,6 +135,13 @@ def questions(plan, files, count, seed=1):
         out[-1] = out[-1][:chance.randint(1, max(1, len(out[-1]) - 1))]
         return " ".join(out)
 
+    counts = collections.Counter(w.lower() for t in texts for w in t)
+    most = [w for w, _ in counts.most_common(20)]
+
+    def common():
+        return " ".join([*words(chance.randint(0, 1)), chance.choice(most)])
+
+    # New kinds go last: the ones before keep their questions.
     kinds = {
         "empty": lambda: {"q": ""},
         "word": lambda: {"q": words(1)[0]},
@@ -147,6 +154,9 @@ def questions(plan, files, count, seed=1):
         "sort": lambda: {"q": typed(), "sort": [plan["sort"]]},
         "facets": lambda: {"q": typed(), "facets": plan["facets"]},
         "browse": lambda: {"q": "", "filter": chance.choice(plan["filters"]), "sort": [plan["sort"]], "facets": plan["facets"]},
+        "common": lambda: {"q": common()},
+        "common_sort": lambda: {"q": common(), "sort": [plan["sort"]]},
+        "common_facets": lambda: {"q": common(), "facets": plan["facets"]},
     }
     return {name: [make() for _ in range(count)] for name, make in kinds.items()}
 

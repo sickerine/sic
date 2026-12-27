@@ -24,7 +24,7 @@ table(["", "searchable s", "settled s", "processor s", "memory MB", "disk MB", "
       [[r["engine"], *map(short, (r["load"]["searchable"], r["load"]["settled"], r["load"]["cpu"], mb(r["load"]["peak"]), mb(r["load"]["disk"]),
                                   mb(r["load"].get("documents_disk")), r["warm"]["start_seconds"], r["cold"]["start_seconds"]))] for r in found if "cold" in r])
 for title, step, cell in (("Warm, ms: half of the questions within, 95% within", "warm", lambda x: f"{short(x['p50'])} / {short(x['p95'])}"),
-                          ("Cold, ms: half of the questions within, and MB read", "cold", lambda x: f"{short(x['p50'])} / {short(x['read'] / 1e6)}")):
+                          ("Cold, ms: half of the questions within, MB read, and in how many reads", "cold", lambda x: f"{short(x['p50'])} / {short(x['read'] / 1e6)} / {x['reads']:.0f}")):
     print(title + "\n")
     table(["", *(["nothing"] if step == "warm" else []), *KINDS],
           [[r["engine"], *([short(r["warm"]["floor"])] if step == "warm" else []), *(cell(r[step][k]) if k in r[step] else "–" for k in KINDS)] for r in found if step in r])
