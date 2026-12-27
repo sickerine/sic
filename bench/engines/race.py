@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Elasticsearch against sic on many records of OpenAlex, with the same words, the same scores and the same records.
+
+    race.py questions FILE...                    make WORK/questions.json from the titles in FILE
+    race.py load elastic|plain|sic FILE...       load files (.ndjson or .ndjson.zst)
+    race.py check                                compare the answers of `elastic` and sic
+    race.py warm|cold|many elastic|plain|sic     search times, one question at a time or, with `many`, 16
+
+`elastic` gets each record with sic's own words for it as `text`, so that both sides find and score the same. `plain` gets
+the records as they are and splits them itself, for load time and size. sic answers over HTTP, except for what it can't do
+there yet: scores as Lucene has them come from the program that bench/bm25/build.sh makes, without HTTP.
+
+WORK, SIC and LUCENE in the environment are the folder to work in and the two programs. MEMORY (bytes), HEAP (such as 4g),
+CLIENTS and BULK (megabytes) change how it's run. Linux, as root, see machine.py. Results go to WORK/results.json.
+"""
+import json, math, multiprocessing, os, random, statistics, subprocess, sys, threading, time
+import machine
+from engines import Elasticsearch, Http, Sic
+
+WORK = os.environ.get("WORK", os.path.expanduser("~/.cache/sic/work/engines/race"))
+LUCENE = os.environ.get("LUCENE", os.path.expanduser("~/.cache/sic/work/engines/lucene/lucene"))
+HEAP, CLIENTS, BULK = os.environ.get("HEAP", "4g"), int(os.environ.get("CLIENTS", 8)), int(os.environ.get("BULK", 10)) << 20
+YEAR, TYPE, LANGUAGE, OPEN, CITED = "publication_year", "type", "language", "open_access.is_oa", "cited_by_count"
+FIELD, SOURCE, AUTHOR = "primary_topic.field.display_name", "primary_location.source.display_name", "authorships.author.display_name"
+SEARCHABLE = ["title", "abstract", AUTHOR]
+FILTERABLE = [YEAR, TYPE, LANGUAGE, OPEN, CITED, FIELD, "doi", SOURCE, AUTHOR]
+
+# What is asked: which words count, if any, and what is wanted. The first six are ranked by BM25.
+ROWS = {
+    "any": {"any": True, "top": True}, "all": {"any": False, "top": True},
+    "any, total": {"any": True, "top": True, "total": True}, "all, total": {"any": False, "top": True, "total": True},
+    "any, filter": {"any": True, "top": True, "filter": True}, "all, filter": {"any": False, "top": True, "filter": True},
+    "words: total": {"any": False, "total": True}, "words: sorted": {"any": False, "sort": True},
+    "words: grouped": {"any": False, "groups": [TYPE, YEAR]},
+    "filter: total": {"filter": True, "total": True}, "filter: sorted": {"filter": True, "sort": True},
+    "groups: types and years": {"groups": [TYPE, YEAR]}, "groups: sources": {"groups": [SOURCE]}, "groups: authors": {"groups": [AUTHOR]},
+}
+
+
+def opened(file):
+    """The lines of a file, unpacked by another process."""
+    return subprocess.Popen(["zstd", "-dcq", file] if file.endswith(".zst") else ["cat", file], stdout=subprocess.PIPE)
+
+
+def split(lines):
+    text = subprocess.run([LUCENE, "words"], input=lines, stdout=subprocess.PIPE, check=True).stdout
+    return [json.loads(l)["text"].split("\n")[:-1] for l in text.split(b"\n")[:-1]]
+
+
+def make_questions(files):
+    """Pieces of 2 to 5 words of titles, and a filter for each. The first 200 are timed, all are checked."""
+    chance, titles = random.Random(1), []
+    for file in files:
+        titles += [t for line in opened(file).stdout if (t := json.loads(line)["title"]) and t.isascii()]
+    out, seen = [], set()
+    for words in split(b"".join(json.dumps({"title": t}).encode() + b"\n" for t in chance.sample(titles, min(len(titles), 5000)))):
+        n = chance.randint(2, 5)
+        if len(words) < n or not all(w.isalnum() for w in words):
+            continue
+        at = chance.randint(0, len(words) - n)
+        words = words[at:at + n]
+        if tuple(words) in seen:
+            continue
+        seen.add(tuple(words))
+        out.append({"words": words, "filter": chance.choice([
+            [(YEAR, ">=", chance.randint(1980, 2024)), (TYPE, "=", chance.choice(["article", "book-chapter", "dataset", "preprint"]))],
+            [(OPEN, "=", chance.random() < 0.5), (LANGUAGE, "=", chance.choice(["en", "de", "fr", "es", "pt"])), (CITED, ">=", chance.choice([1, 5, 10, 50]))],
+            [(YEAR, ">=", chance.randint(1980, 2024)), (CITED, ">=", chance.choice([1, 5, 10, 50]))]])})
+    json.dump(out[:1000], open(WORK + "/questions.json", "w"), indent=1)
+    print(len(out[:1000]), "questions")
+
+
+def keep(name, what):
+    path = WORK + "/results.json"
+    all = json.load(open(path)) if os.path.exists(path) else {}
+    all.setdefault(name, {}).update(what)
+    json.dump(all, open(path, "w"), indent=1)
+
+
+class Elastic(Elasticsearch):
+    ranks = True
+    kind = "elastic"
+
+    def __init__(self):
+        super().__init__("openalex", f"{WORK}/{self.kind}")
+        open(self.folder + "/config/jvm.options.d/heap.options", "w").write(f"-Xms{HEAP}\n-Xmx{HEAP}\n")
+
+    def fields(self):
+        """Words that end in an end of line each, some with spaces in them."""
+        return {"text": {"type": "text", "analyzer": "lines"}}, {"excludes": ["text"]}
+
+    def setup(self):
+        text, source = self.fields()
+        for f in FILTERABLE:
+            *way, last = f.split(".")
+            at = text
+            for w in way:
+                at = at.setdefault(w, {"properties": {}})["properties"]
+            kind = {YEAR: "integer", CITED: "integer", OPEN: "boolean"}.get(f, "keyword")
+            # sic takes names that differ in their capitals for one, like Meilisearch.
+            at[last] = {**at.get(last, {}), "type": kind, **({"normalizer": "lowercase"} if kind == "keyword" else {})}
+        self.names(text)
+        self.http.ask("PUT", "/docs", {
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1", "codec": "best_compression",
+                         "translog.durability": "async", "translog.flush_threshold_size": "2gb",
+                         "analysis": {"tokenizer": {"lines": {"type": "char_group", "tokenize_on_chars": ["\n"], "max_token_length": 8191}},
+                                      "analyzer": {"lines": {"type": "custom", "tokenizer": "lines"}}}},
+            "mappings": {"dynamic": False, "_source": source, "properties": text}})
+
+    def names(self, properties):
+        """Both sides keep the start of the few names that are too long for a term."""
+        for f in (SOURCE, AUTHOR, "doi"):
+            at = properties
+            *way, last = f.split(".")
+            for w in way:
+                at = at[w]["properties"]
+            at[last]["ignore_above"] = 8000
+
+    def lines(self, file):
+        """The records of a file as a client sends them."""
+        first = opened(file)
+        return subprocess.Popen([LUCENE, "words"], stdin=first.stdout, stdout=subprocess.PIPE).stdout
+
+    def key(self, line):
+        at = line.index(b'","id":"') + 8
+        return line[at:line.index(b'"', at)]
+
+    def send(self, files):
+        http = Http(self.port)
+        for file in iter(files.get, None):
+            lines = self.lines(file)
+            while part := lines.readlines(BULK):
+                body = b"".join(b'{"index":{"_id":"' + self.key(l) + b'"}}\n' + l for l in part)
+                answer = http.raw("POST", "/docs/_bulk?filter_path=errors,items.*.error", body, "application/x-ndjson")
+                if answer != (200, b'{"errors":false}'):
+                    raise SystemExit(str(answer)[:2000])
+
+    def load(self, files):
+        queue = multiprocessing.Queue()
+        for f in files + [None] * CLIENTS:
+            queue.put(f)
+        clients = [multiprocessing.Process(target=self.send, args=(queue,)) for _ in range(CLIENTS)]
+        [c.start() for c in clients], [c.join() for c in clients]
+        if any(c.exitcode for c in clients):
+            raise SystemExit("a client failed")
+
+    def quiet(self):
+        """Waits for the merges Elasticsearch starts by itself."""
+        self.http.ask("POST", "/docs/_flush?force=true&wait_if_ongoing=true")
+        while self.http.ask("GET", "/docs/_stats/merge")["_all"]["total"]["merges"]["current"]:
+            time.sleep(0.2)
+
+    def words(self, q):
+        return {"query": "\n".join(q["words"]) + "\n"}
+
+    def request(self, row, q, tell=False):
+        """The path and body for a question. With `tell` the answer has keys, scores and a total."""
+        body, parts = {"size": 0 if "groups" in row else 10, "track_total_hits": bool(row.get("total") or tell)}, {}
+        if "any" in row:
+            match = {"match": {"text": {**self.words(q), "operator": "or" if row["any"] else "and"}}}
+            parts["must" if row.get("top") else "filter"] = [match]
+        if row.get("filter"):
+            parts.setdefault("filter", []).extend({"range": {f: {"gte": v}}} if op == ">=" else {"term": {f: v}} for f, op, v in q["filter"])
+        body["query"] = {"bool": parts} if parts else {"match_all": {}}
+        if row.get("sort"):
+            body["sort"] = [{CITED: "desc"}]
+        if "groups" in row:
+            body["aggs"] = {f: {"terms": {"field": f, "size": 100}} for f in row["groups"]}
+        if row.get("total") and not row.get("top"):
+            body["size"] = 0
+        if tell:
+            body["_source"] = [CITED]
+        return "POST", "/docs/_search?request_cache=false", json.dumps(body)
+
+    def told(self, row, data):
+        """What an answer says, in the same shape for both sides: total, what the hits are ranked by, keys, groups."""
+        a = json.loads(data)
+        by = [h["sort"][0] if "sort" in h else h.get("_score") for h in a["hits"]["hits"]]
+        groups = {f: {str(b["key"]): b["doc_count"] for b in v["buckets"]} for f, v in a.get("aggregations", {}).items()}
+        return a["hits"]["total"]["value"], by, [h["_id"] for h in a["hits"]["hits"]], groups
+
+    def asker(self):
+        http = Http(self.port)
+
+        def ask(row, q):
+            request = self.request(row, q)
+            began = time.perf_counter()
+            status, data = http.raw(*request)
+            took = (time.perf_counter() - began) * 1000
+            if status != 200:
+                raise SystemExit(data[:500])
+            return took
+        return ask
+
+    def prepare(self):
+        pass
+
+
+class Plain(Elastic):
+    kind = "plain"
+
+    def fields(self):
+        copied = lambda: {"type": "text", "index": False, "norms": False, "copy_to": "text"}
+        return {"text": {"type": "text"}, "title": copied(), "abstract": copied(),
+                "authorships": {"properties": {"author": {"properties": {"display_name": {"copy_to": "text"}}}}}}, {}
+
+    def lines(self, file):
+        return opened(file).stdout
+
+    def key(self, line):
+        return line[7:line.index(b'"', 7)]
+
+    def words(self, q):
+        return {"query": " ".join(q["words"])}
+
+
+class Ours(Sic):
+    """sic over HTTP, and the program that ranks as Lucene does over the same files."""
+    kind, program = "sic", os.environ.get("SIC", Sic.program)
+
+    def __init__(self):
+        super().__init__("openalex", f"{WORK}/{self.kind}")
+        os.makedirs(self.folder, exist_ok=True)
+
+    def setup(self):
+        self.wait(self.http.ask("POST", "/indexes", {"uid": "docs", "primaryKey": "id"}))
+        self.wait(self.http.ask("PATCH", "/indexes/docs/settings", {
+            "searchableAttributes": SEARCHABLE, "filterableAttributes": FILTERABLE, "sortableAttributes": [YEAR, CITED],
+            "rankingRules": ["sort"], "pagination": {"maxTotalHits": 1 << 30},
+            "faceting": {"maxValuesPerFacet": 100, "sortFacetValuesBy": {"*": "count"}}}))
+
+    def load(self, files):
+        for file in files:
+            last = json.loads(self.http.raw("POST", "/indexes/docs/documents", opened(file).stdout, "application/x-ndjson")[1])
+        self.wait(last)
+
+    def refresh(self):
+        pass
+
+    def quiet(self):
+        """Merges go on after the last task. They are over once the server has done next to nothing for two seconds."""
+        while True:
+            before = self.group.cpu()
+            time.sleep(2)
+            if self.group.cpu() - before < 0.02:
+                return
+
+    def store(self):
+        return next(d for d, _, files in os.walk(self.data) if "manifest" in files)
+
+    def prepare(self):
+        """Lengths and block maxima, which the index doesn't hold yet. They count as part of its files."""
+        if not os.path.exists(self.data + "/side"):
+            subprocess.run([LUCENE, "prepare", self.store(), self.data + "/side"], check=True)
+
+    def filter(self, q):
+        return " AND ".join(f"{f} {op} {json.dumps(v)}" for f, op, v in q["filter"])
+
+    def request(self, row, q, tell=False):
+        body = {"q": " ".join(f'"{w}"' for w in q["words"]) if "any" in row else "", "limit": 10, "matchingStrategy": "all"}
+        if row.get("filter"):
+            body["filter"] = self.filter(q)
+        if row.get("sort"):
+            body["sort"] = [CITED + ":desc"]
+        if "groups" in row:
+            body |= {"facets": row["groups"], "limit": 0}
+        if row.get("total") and not row.get("top"):
+            body["limit"] = 0
+        return "POST", "/indexes/docs/search", json.dumps(body)
+
+    def told(self, row, data):
+        a = json.loads(data)
+        for h in a["hits"]:
+            h["by"] = h[CITED] if row.get("sort") else None
+        return a["estimatedTotalHits"], [h["by"] for h in a["hits"]], [h["id"] for h in a["hits"]], a.get("facetDistribution", {})
+
+    def program_asker(self):
+        """Starts the program, which answers one question at a time and says how long it took."""
+        p = subprocess.Popen([LUCENE, "answer", self.store(), self.data + "/side", json.dumps(FILTERABLE)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True, preexec_fn=self.group.enter)
+        p.stdout.readline()
+
+        def ask(row, q, tell=False):
+            p.stdin.write(json.dumps({"text": " ".join(q["words"]), "any": row["any"], "count": bool(row.get("total") or tell), "tell": tell,
+                                      "filter": self.filter(q) if row.get("filter") else None}) + "\n")
+            p.stdin.flush()
+            return json.loads(p.stdout.readline())
+        return ask
+
+    def asker(self):
+        over, inside = super_asker(self), self.program_asker()
+        return lambda row, q: inside(row, q)["took"] / 1e6 if row.get("top") else over(row, q)
+
+
+super_asker = Elastic.asker
+SIDES = {"elastic": Elastic, "plain": Plain, "sic": Ours}
+
+
+def load(side, files):
+    side.start()
+    side.setup()
+    peak, over = [0], threading.Event()
+
+    def watch():
+        while not over.wait(1):
+            peak[0] = max(peak[0], sum(machine.sizes(side.files()).values()))
+    threading.Thread(target=watch, daemon=True).start()
+    began = time.perf_counter()
+    side.load(files)
+    out = {"files": len(files), "heap": HEAP, "clients": CLIENTS, "bulk": BULK, "sent": time.perf_counter() - began}
+    side.refresh()
+    out["searchable"] = time.perf_counter() - began
+    side.quiet()
+    out |= {"settled": time.perf_counter() - began, "disk": sum(machine.sizes(side.files()).values()), "cpu": side.group.cpu()}
+    print(json.dumps(out), flush=True)
+    if side.kind != "sic":
+        out["segments"] = len(side.http.ask("GET", "/_cat/segments/docs?format=json"))
+        side.settle()
+        out |= {"merged": time.perf_counter() - began, "merged_disk": sum(machine.sizes(side.files()).values()),
+                "usage": side.http.ask("POST", "/docs/_disk_usage?run_expensive_tasks=true")["docs"]}
+    over.set()
+    out |= {"disk_peak": peak[0], **{k + "_used": v for k, v in side.stop().items()}}
+    side.prepare()
+    keep(side.kind, {f"load {len(files)} files, {CLIENTS} clients, {BULK >> 20} MB, heap {HEAP}": out})
+    print(json.dumps({k: v for k, v in out.items() if k != "usage"}))
+
+
+def check():
+    """Totals, scores, sort values and counts have to agree; hits that tie at the edge may differ and are counted."""
+    asked, out = json.load(open(WORK + "/questions.json")), {}
+    ours, theirs = Ours(), Elastic()
+    ours.start(), theirs.start()
+    inside, ok = ours.program_asker(), True
+    for name, row in ROWS.items():
+        wrong, ties, ratio = [], 0, None
+        for q in asked if "any" in row or "filter" in row else asked[:1]:
+            total, by, keys, groups = theirs.told(row, theirs.http.raw(*theirs.request(row, q, True))[1])
+            if row.get("top"):
+                a = inside(row, q, True)
+                mine = a["count"], [s for _, s in a["hits"]], [k for k, _ in a["hits"]], {}
+                if by and ratio is None:
+                    ratio = by[0] / mine[1][0] if mine[1] else 1
+                by = [b / ratio for b in by]
+            else:
+                mine = ours.told(row, ours.http.raw(*ours.request(row, q, True))[1])
+            fine = total == mine[0] and len(by) == len(mine[1]) and all(a == b or (a or 0) and abs(a - b) <= 1e-5 * abs(a) for a, b in zip(by, mine[1]))
+            if fine and groups:
+                fine = all(sorted(groups[f].values()) == sorted(mine[3][f].values()) for f in groups)
+            if fine and by and keys != mine[2]:
+                above = {k for k, b in zip(keys, by) if (b or 0) > (by[-1] or 0) * 1.00001}
+                fine, ties = above <= set(mine[2]), ties + (set(keys) != set(mine[2]))
+            if not fine:
+                wrong.append({"question": q, "elastic": [total, by, keys, groups], "sic": mine})
+        out[name] = {"asked": len(asked) if "any" in row or "filter" in row else 1, "wrong": len(wrong), "ties": ties, "ratio": ratio, "examples": wrong[:5]}
+        ok = ok and not wrong
+        print(name, {k: v for k, v in out[name].items() if k != "examples"}, *map(json.dumps, wrong[:2]), flush=True)
+    ours.stop(), theirs.stop()
+    keep("check", out)
+    sys.exit(not ok)
+
+
+def summary(times):
+    times = sorted(times)
+    return {"p50": times[len(times) // 2], "p95": times[len(times) * 95 // 100], "mean": statistics.fmean(times)}
+
+
+def begin(side):
+    side.prepare()
+    side.start()
+    floor = []
+    for _ in range(500):
+        began = time.perf_counter()
+        side.floor()
+        floor.append((time.perf_counter() - began) * 1000)
+    return {"start": side.took, "floor": statistics.median(floor)}
+
+
+def warm(side, asked):
+    out = begin(side)
+    ask = side.asker()
+    for name, row in ROWS.items():
+        some = asked if "any" in row or "filter" in row else asked[:1] * 20
+        until = time.perf_counter() + 5
+        while time.perf_counter() < until:
+            for q in some:
+                ask(row, q)
+        rounds = [[ask(row, q) for q in some] for _ in range(5)]
+        out[name] = summary([statistics.median(t) for t in zip(*rounds)])
+        print(f"{name:26} {out[name]['p50']:9.3f} {out[name]['p95']:9.3f} ms", flush=True)
+    return out
+
+
+def cold(side, asked):
+    out = begin(side)
+    ask = side.asker()
+    for name, row in ROWS.items():
+        times, reads, left = [], [], 0
+        for q in asked[-50:] if "any" in row or "filter" in row else asked[:10]:
+            left = max(left, side.evict())
+            before = side.read()
+            times.append(ask(row, q))
+            reads.append([b - a for a, b in zip(before, side.read())])
+        out[name] = {**summary(times), "read": statistics.median(r[0] for r in reads), "reads": statistics.median(r[1] for r in reads), "left": left}
+        print(f"{name:26} {out[name]['p50']:9.2f} {out[name]['p95']:9.2f} ms {out[name]['read'] / 1024:9.0f} KB in {out[name]['reads']:5.0f}", flush=True)
+    return out
+
+
+def many(side, asked):
+    """Sixteen clients, each with its own process, as fast as they are answered."""
+    def client(row, seed, seconds, results):
+        ask, chance, times = side.asker(), random.Random(seed), []
+        for q in chance.sample(asked, min(20, len(asked))):
+            ask(row, q)
+        began = time.perf_counter()
+        while time.perf_counter() - began < seconds:
+            times.append(ask(row, chance.choice(asked)))
+        results.put((times, time.perf_counter() - began))
+    out = begin(side)
+    for name, row in ROWS.items():
+        results = multiprocessing.Queue()
+        clients = [multiprocessing.Process(target=client, args=(row, i, 5, results)) for i in range(16)]
+        [c.start() for c in clients]
+        found = [results.get() for _ in clients]
+        [c.join() for c in clients]
+        out[name] = {**summary([t for times, _ in found for t in times]), "a_second": sum(len(times) / s for times, s in found)}
+        print(f"{name:26} {out[name]['p50']:9.3f} {out[name]['p95']:9.3f} ms {out[name]['a_second']:9.0f} a second", flush=True)
+    return out
+
+
+def main():
+    os.makedirs(WORK, exist_ok=True)
+    step, rest = sys.argv[1], sys.argv[2:]
+    if step == "questions":
+        return make_questions(rest)
+    if step == "check":
+        return check()
+    side = SIDES[rest[0]]()
+    try:
+        if step == "load":
+            return load(side, rest[1:])
+        asked = json.load(open(WORK + "/questions.json"))[:200]
+        out = {"warm": warm, "cold": cold, "many": many}[step](side, asked)
+        keep(side.kind, {f"{step}, {machine.MEMORY / (1 << 30):g} GB": {**out, "used": side.stop()}})
+    finally:
+        side.stop()
+
+
+main()

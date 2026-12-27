@@ -21,7 +21,7 @@ class Http:
         for attempt in (0, 1):
             try:
                 if not self.connection:
-                    self.connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3600)
+                    self.connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3600, blocksize=1 << 20)
                     self.connection.connect()
                     self.connection.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.connection.request(method, path, body, {"Content-Type": kind, **self.headers} if body is not None else self.headers)
