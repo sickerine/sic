@@ -149,6 +149,8 @@ class Elastic(Elasticsearch):
         self.http.ask("POST", "/docs/_flush?force=true&wait_if_ongoing=true")
         while self.http.ask("GET", "/docs/_stats/merge")["_all"]["total"]["merges"]["current"]:
             time.sleep(0.2)
+        # Until then the files of merged segments stay, for searches that could still need them.
+        self.refresh()
 
     def settle(self):
         """Leaving `text` out of the stored record makes Elasticsearch keep the whole of it a second time, for copies of the index
@@ -238,9 +240,13 @@ class Ours(Sic):
             "faceting": {"maxValuesPerFacet": 100, "sortFacetValuesBy": {"*": "count"}}}))
 
     def load(self, files):
+        """Three files wait at most: the server keeps each on disk, unpacked, until it has been taken in."""
+        sent = []
         for file in files:
-            last = json.loads(self.http.raw("POST", "/indexes/docs/documents", opened(file).stdout, "application/x-ndjson")[1])
-        self.wait(last)
+            sent.append(json.loads(self.http.raw("POST", "/indexes/docs/documents", opened(file).stdout, "application/x-ndjson")[1]))
+            if len(sent) > 3:
+                self.wait(sent[-4])
+        self.wait(sent[-1])
 
     def refresh(self):
         pass
@@ -319,7 +325,7 @@ def load(side, files):
     side.refresh()
     out["searchable"] = time.perf_counter() - began
     side.quiet()
-    out |= {"settled": time.perf_counter() - began, "disk": sum(machine.sizes(side.files()).values()), "cpu": side.group.cpu()}
+    out |= {"settled": time.perf_counter() - began, "disk": sum(machine.sizes(side.files()).values()), "cpu": side.group.cpu(), "sent_peak": peak[0]}
     print(json.dumps(out), flush=True)
     if side.kind != "sic":
         out["segments"] = len(side.http.ask("GET", "/_cat/segments/docs?format=json"))
