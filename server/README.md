@@ -1,0 +1,50 @@
+# HTTP and the command line
+
+The program people run. It reads the options, takes requests, checks them the way Meilisearch does, and
+hands them to [`tasks`](../tasks/README.md) or, for searches, to `rank`, `filter`, `format` and `vector`.
+Nothing depends on this package, so it has no interface other than HTTP.
+
+    blood build --release sic.server.main -o sic
+    ./sic --db-path data --http-addr 127.0.0.1:7700
+
+## The way of a request
+
+1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
+2. One of 10 quick threads reads what's there. If that's a whole request which needs no waiting, as most
+   searches are, it answers at once ([serve.blood](serve.blood)).
+3. What waits for a disk or another server, or has a long body, goes to one of 10 patient threads.
+4. `App.answer` finds the place and the door ([routes.blood](routes.blood)), asks whether the key opens
+   it, and goes to the page ([pages.blood](pages.blood)).
+5. The body is checked against its form ([forms.blood](forms.blood), [check.blood](check.blood)). The
+   first mistake, in Meilisearch's order, is the answer.
+
+No thread waits for a client. A connection whose request hasn't all arrived, or that doesn't take its
+answer, is set aside until its socket is ready again. The head of a request has 5 seconds to arrive,
+then the answer is 408. Bodies and idle connections have all the time they need.
+
+Chats have a thread each, up to 64 at once, since they wait for a model.
+
+## Bodies
+
+Documents are checked while they arrive and written to a file as one JSON object per line
+([upload.blood](upload.blood)). Memory for an upload grows with its longest
+document, not with its size. gzip, deflate and zstd are
+unpacked along the way, in steps of 1 MB ([source.blood](source.blood)). A Brotli body can only be unpacked
+whole, so a large one waits in a file, and at most as many as there are processors, and never more than 4,
+are unpacked at once. Any other JSON body is kept in memory.
+
+## Adding things
+
+- A route: a `Page`, a line in `all_places`, and an arm in `App.answer`. Set `quick` only if it never waits
+  for a disk, the network or a task. A page that finds out too late that it has to wait fails with
+  `elsewhere()`, and a patient thread begins the request anew.
+- A member of a body: a line in its form, at the place where Meilisearch has it. The order shows in the
+  messages.
+- An error: `sic.tasks.Error.new(code, message)`. Status, type and link come from the code.
+
+## Checks
+
+[conformance/README.md](../conformance/README.md) tells how to run them. `server/compare.py` sends good and
+bad requests to Meilisearch and to sic and compares the answers. `server/held.py` holds many slow clients and
+sees whether others are still answered. What differs on purpose is in
+[not-tested.md](../conformance/not-tested.md).
