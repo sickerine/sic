@@ -1,0 +1,78 @@
+namespace sic.embedders
+
+/// Asks for each part of a file at an address of its own, since the stub doesn't look at headers. Every third answer breaks off.
+priv layer Parts: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let asked = req.clone()
+        let range: str = req.headers.get("range") ?? "bytes=0-"
+        asked.url = if http.ClientStubCtrl.request_count() % 3 == 2 { "https://huggingface.co/broken" } else { "${req.url}/${range[6..range.find("-") ?? range.len()]}" }
+        http.Client.open(asked)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+/// A `model.safetensors` whose layer changes nothing: the numbers of a piece come out as 1 and -1, the larger one first.
+priv fn tiny_weights() -> Vec<u8> {
+    let parts: Vec<(str, Vec<u64>, Vec<f32>)> = [
+        ("embeddings.word_embeddings", [4, 2], [0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+        ("embeddings.position_embeddings", [8, 2], Vec.filled<f32>(16, 0.0)), ("embeddings.token_type_embeddings", [1, 2], [0.0, 0.0])
+        ("embeddings.LayerNorm", [2], [1.0, 1.0])
+    ]
+    for name in ["attention.self.query", "attention.self.key", "attention.self.value", "attention.output.dense", "intermediate.dense", "output.dense"] {
+        parts.push(("encoder.layer.0.$name", [2, 2], Vec.filled<f32>(4, 0.0)))
+    }
+    for name in ["attention.output.LayerNorm", "output.LayerNorm"] { parts.push(("encoder.layer.0.$name", [2], [1.0, 1.0])) }
+    let data = std.bytes.Bytes.new()
+    let fields: Vec<str> = []
+    for (name, shape, values) in parts {
+        let sizes: str = std.text.join(["$n" for n in shape], ",")
+        fields.push("\"$name.weight\":{\"dtype\":\"F32\",\"shape\":[$sizes],\"data_offsets\":[${data.len()},${data.len() + values.len() * 4}]}")
+        for x in values { data.push_u32_le(x.to_bits()) }
+        if name.contains("_embeddings") { continue }
+        fields.push("\"$name.bias\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[${data.len()},${data.len() + 8}]}")
+        data.push_u64_le(0)
+    }
+    let header: str = "{${std.text.join(fields, ",")}}"
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(header.len())
+    out.push_str(header)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+test "a model is fetched once, in parts, and then runs from its file" {
+    let hub: str = "/some/model/resolve/v%2F1"
+    let weights: Vec<u8> = tiny_weights()
+    let config: std.json.Value = std.json.Value.parse(r#"{"source":"huggingFace","model":"some/model","revision":"v/1","pooling":"useModel"}"#)?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Clock.Test, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Parts } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 404 }))
+        let e = Endpoint.new(config, false, "/models")?
+        let .Err(none) = try e.discover() else { assert false; return }
+        assert none.why == "Error while generating embeddings: error: fetching file from HG_HUB failed:\n  - request error: http status: 404"
+        assert !std.sys.Fs.exists("/models/some--model--v--1.part")?
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Transport { detail: "no route" } }))
+        let .Err(alone) = try e.discover() else { assert false; return }
+        assert alone.why.ends_with("copy /models/some--model--v--1.model from a server that has it")
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 404 }))
+        http.ClientStubCtrl.on_get("$hub/config.json/0", 200, r#"{"model_type":"bert","hidden_size":2,"intermediate_size":2,"num_attention_heads":1,"num_hidden_layers":1,"max_position_embeddings":8,"type_vocab_size":1,"layer_norm_eps":1e-12}"#)
+        http.ClientStubCtrl.on_get("$hub/tokenizer.json/0", 200, r#"{"post_processor":{"type":"BertProcessing","cls":["[CLS]",1],"sep":["[SEP]",2]},"normalizer":{"type":"BertNormalizer"},"pre_tokenizer":{"type":"BertPreTokenizer"},"model":{"type":"WordPiece","vocab":{"[UNK]":0,"[CLS]":1,"[SEP]":2,"a":3}}}"#)
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Exact { path: "/broken" }, reply: .BodyErr { prefix: [1, 2, 3], kind: .Transport { detail: "reset" } } })
+        for i in 0..weights.len() / 100 + 1 {
+            let (from, to) = (i * 100, std.num.min((i + 1) * 100, weights.len()))
+            let place = http.ClientHeaders.new()
+            place.set("Content-Range", "bytes $from-${to - 1}/${weights.len()}")?
+            http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Exact { path: "$hub/model.safetensors/$from" }, reply: .Ok { status: 206, headers: place, body: weights[from..to].to_vec() } })
+        }
+        e.discover()?
+        assert e.dimensions == 2
+        assert !std.sys.Fs.exists("/models/some--model--v--1.part")?
+        http.ClientStubCtrl.clear_requests()
+        let rows = e.embed([string("a"), string("")], .None)?
+        assert (rows[0][0] + 1.0f32 / 3.0f32).abs() < 1e-6f32 && rows[1][0] == -1.0f32
+        config = std.json.Value.parse(r#"{"source":"huggingFace","model":"some/model","revision":"v/1","pooling":"forceCls"}"#)?
+        assert Endpoint.new(config, true, "/models")?.embed([string("a")], .None)?[0][1] == 1.0f32
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

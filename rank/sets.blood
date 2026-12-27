@@ -21,8 +21,8 @@ fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
         let p = skeleton(parsed, true)
         let counts = Counts {}
         let page = Page.new(q, settings.maximum)
-        if q.strategy != "last" || !p.settled(s, disk, settings, page.offset + page.limit, mut counts) {
-            p.derive(s, settings, Plan {}, mut counts)
+        if settings.over(start) || q.strategy != "last" || !p.settled(s, disk, settings, page.offset + page.limit, start, mut counts) {
+            p.derive(s, settings, Plan {}, mut counts, if q.strategy == "last" { .Some(start) } else { .None })
         }
         return bucket_plan(s, disk, settings, q, move p, order, capacity, start).buckets(s, disk, settings, q, false) { w, ids => () }
     }
@@ -42,24 +42,14 @@ fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
     // zero. A page of those hits needs no prefix or edit dictionary walk.
     if x.sort == 8 && df >= settings.maximum && settings.fields.len() == 1 && x.exact < 8 {
         let top = x.range(job, s, settings, 0, disk.windows(), 0, [disk.postings(word)])
-        if settings.over(start) { return .None }
-        if top.count >= settings.maximum && (x.k == 0 || top.best[x.k - 1].costs[x.exact] < 2) {
-            return .Some(top.answer(job, settings, page))
-        }
-    }
-    if word.len() > 1 && x.sort == 8 && df >= settings.maximum && settings.fields.len() > 1 && x.k != 0 &&
-        x.field < x.exact && x.exact < 8 && settings.weight(0) == 0 && settings.weight(1) != 0 && parsed.parts[0].prefix {
-        let top = x.starts(job, s, disk, settings, word)
-        if settings.over(start) { return .None }
-        if top.count >= settings.maximum && top.best.len() == x.k {
+        if !settings.over(start) && top.count >= settings.maximum && (x.k == 0 || top.best[x.k - 1].costs[x.exact] < 2) {
             return .Some(top.answer(job, settings, page))
         }
     }
     let cursor = if parsed.parts[0].prefix { disk.prefix_postings(word) } else { disk.postings(word) }
-    if cursor.df() >= settings.maximum || (word.len() == 1 && allowed == 0) {
+    if !settings.over(start) && (cursor.df() >= settings.maximum || (word.len() == 1 && allowed == 0)) {
         let top = x.best(job, s, disk, settings, word, move cursor)
-        if settings.over(start) { return .None }
-        if top.count >= settings.maximum || (word.len() == 1 && allowed == 0) {
+        if !settings.over(start) && (top.count >= settings.maximum || (word.len() == 1 && allowed == 0)) {
             return .Some(top.answer(job, settings, page))
         }
     }
@@ -71,7 +61,7 @@ fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
 // win. The unjoined path also sets the largest possible typo maximum:
 // each joined term allows at most one edit in addition to its join cost.
 // The first word alone must already fill the capped total after filtering.
-fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, mut counts: Counts) -> bool {
+fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut counts: Counts) -> bool {
     if k == 0 { return false }
     let words: Vec<u64> = []
     for i in 0..p.terms.len() {
@@ -92,6 +82,7 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
     let total: u64 = 0
     let full: u64 = 0
     for n in 0..disk.windows() {
+        if settings.over(start) { return false }
         let w = sic.index.Window.new(n)
         let allow: Vec<u64> = []
         if !Source.allows(s, w, mut allow) { continue }
@@ -165,10 +156,31 @@ fn Term.members(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window,
     result
 }
 
-fn Plan.members(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window) -> Vec<Membership> {
-    let slots: Vec<Vec<u64>> = []
-    for cursor in p.cursors { slots.push(cursor.bitmap(disk, w)) }
-    [t.members(p, disk, w, slots) for t in p.terms]
+// With trailing words optional, every path starts at word zero. Its
+// first term alone is also a valid path. No suffix can add a document
+// to this union, so check it before looking up the remaining spellings.
+fn Plan.members(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, last: bool = false, expired: bool = false) -> Vec<Membership> {
+    let slots = Vec.filled<Vec<u64>>(p.cursors.len(), [])
+    let terms: Vec<Membership> = []
+    let any = false
+    for t in p.terms {
+        if last && t.first != 0 {
+            if !any { return [] }
+            if expired { break }
+        }
+        for f in t.forms {
+            for i in f.words {
+                if slots[i].is_empty() { slots[i] = p.cursors[i].bitmap(disk, w) }
+            }
+        }
+        let m = t.members(p, disk, w, slots)
+        if last && !any {
+            for bits in m.any { if bits != 0 { any = true; break } }
+        }
+        terms.push(move m)
+    }
+    if last && !any { return [] }
+    terms
 }
 
 // A join counts towards every word it covers. A document contributes
@@ -246,20 +258,46 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     let choices: [u64; 10] = [0; 10]
     for path in job.initial.paths { choices[path.dropped] += 1 }
     let paths = job.initial.paths.clone()
+    // All joins count towards the typo maximum, even those without a
+    // spelling. Only intersect paths that can reach a document.
+    if q.strategy == "all" {
+        paths.retain { path =>
+            for term in path.terms {
+                if term != 0 && job.plan.terms[term.to_u64() - 1].forms.is_empty() { return false }
+            }
+            true
+        }
+    }
     paths.sort_by { a, b => a.dropped.cmp(b.dropped) }
     let wins = Vec.filled<bool>(paths.len(), false)
+    // Retain just the requested unranked page. On expiry membership
+    // still determines filters, totals and facets. Never start the same
+    // query again with a traversal that expands every prefix spelling.
+    let unranked: Vec<u32> = []
     let total: u64 = 0
     for n in 0..disk.windows() {
-        if !facets && settings.over(job.start) { return .None }
+        let expired = settings.over(job.start)
+        if expired && !facets && total >= settings.maximum { break }
         let w = sic.index.Window.new(n)
+        let last = q.strategy == "last"
+        let members = job.plan.members(disk, w, last, expired)
         let allowed: Vec<u64> = []
-        if !Source.allows(s, w, mut allowed) {
+        if members.is_empty() || !Source.allows(s, w, mut allowed) {
             if facets { emit(w, []) }
             continue
         }
-        let members = job.plan.members(disk, w)
         let used = Vec.filled<u64>(1024, 0)
+        if expired && last {
+            for term in members {
+                for j in 0..1024 { used[j] |= term.any[j] }
+            }
+            for j in 0..1024 {
+                if !allowed.is_empty() { used[j] &= allowed[j] }
+                total += used[j].popcount()
+            }
+        }
         for index in 0..paths.len() {
+            if expired && last { break }
             let path = paths[index]
             let words: Vec<u64> = []
             for term in path.terms { if term != 0 { words.push(term.to_u64() - 1) } }
@@ -272,6 +310,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 wins[index] = true
                 used[j] |= mask
                 total += mask.popcount()
+                if expired { continue }
                 let start = w.start + (j * 64).to_u32()
                 let first = path.dropped * COSTS
                 // Multiple winning word paths can change the next rule's
@@ -281,21 +320,26 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 } else { buckets[first].add(mut mask, start, job.capacity) }
             }
         }
-        if facets {
+        if facets || (settings.cutoff_ms.is_some() && unranked.len() < k) {
             let ids: Vec<u32> = []
             for j in 0..used.len() {
+                if !facets && unranked.len() == k { break }
                 let mask = used[j]
                 while mask != 0 {
-                    ids.push(w.start + (j * 64 + mask.trailing_zeros()).to_u32())
+                    let id = w.start + (j * 64 + mask.trailing_zeros()).to_u32()
+                    if facets { ids.push(id) }
+                    if unranked.len() < k { unranked.push(id) }
                     mask &= mask - 1
                 }
             }
-            emit(w, ids)
+            if facets { emit(w, ids) }
         }
     }
     page.answer.total = std.num.min(total, settings.maximum)
+    if settings.over(job.start) { return .Some(page.skipped(unranked)) }
     let selected: Vec<u32> = []
     let wide: u64 = GAP
+    let complete: u64 = 0
     for i in 0..buckets.len() {
         if selected.len() >= k { break }
         if buckets[i].count + selected.len() > job.capacity {
@@ -303,28 +347,39 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             break
         }
         for doc in buckets[i].ids { selected.push(doc) }
+        if i < COSTS { complete = selected.len() }
     }
-    selected.sort_unstable()
     let pool = Pool {}
     let bulk = false
     for i in 0..job.plan.cursors.len() {
         if job.plan.words[i].is_empty() && job.plan.cursors[i].df() > 2048 { bulk = true }
     }
+    // When trailing terms are optional, a document that dropped one
+    // cannot win on a path through the last prefix. Its spellings have
+    // a private cursor, so skip those positions even on a mixed page.
+    let terminal = if bulk && q.strategy == "last" && complete < selected.len() { job.plan.extension() } else { GAP }
+    let full = Set.new<u32>()
+    if terminal != GAP { for i in 0..complete { let _ = full.insert(selected[i]) } }
+    selected.sort_unstable()
     if bulk {
         let i: u64 = 0
         while i < selected.len() {
+            if settings.over(job.start) { return .Some(page.skipped(unranked)) }
             let w = sic.index.Window.new(selected[i].to_u64() >> 16)
             let bits = Vec.filled<u64>(1024, 0)
+            let ends = if terminal != GAP { Vec.filled<u64>(1024, 0) } else { [] }
             while i < selected.len() && selected[i].to_u64() < w.end {
                 let at = (selected[i] - w.start).to_u64()
                 bits[at >> 6] |= 1u64 << (at & 63)
+                if terminal != GAP && full.contains(selected[i]) { ends[at >> 6] |= 1u64 << (at & 63) }
                 i += 1
             }
-            pool.load(job.plan, disk, w, bits, settings, q)
+            pool.load(job.plan, disk, w, bits, terminal, ends, settings, q)
         }
     } else {
         let cursors = job.plan.cursors.clone()
         for id in selected {
+            if settings.over(job.start) { return .Some(page.skipped(unranked)) }
             let d = Document { id }
             for cursor in mut cursors {
                 let positions: Vec<sic.index.Position> = []
@@ -336,8 +391,10 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         }
     }
     let details: Vec<Detail> = []
-    if settings.over(job.start) { return .None }
+    if settings.over(job.start) { return .Some(page.skipped(unranked)) }
     page.refine(s, settings, q, job.plan, job.order, job.initial, pool.docs, pool.rows, mut details)
+    if page.answer.degraded && page.full(q) { return .Some(page.answer) }
+    if settings.over(job.start) { return .Some(page.skipped(unranked)) }
     if wide != GAP && !page.full(q) {
         let dropped = wide / COSTS
         let edits = wide % COSTS
@@ -353,7 +410,8 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             let cursor = if job.plan.terms[0].prefix { disk.prefix_postings(word) } else { disk.postings(word) }
             let x = Single.new(job, settings, k)
             let top = x.best(job, s, disk, settings, word, move cursor)
-            if top.count >= k && !settings.over(job.start) {
+            if settings.over(job.start) { return .Some(page.skipped(unranked)) }
+            if top.count >= k {
                 let answer = top.answer(job, settings, page)
                 answer.total = page.answer.total
                 return .Some(answer)
@@ -376,9 +434,9 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             let top = job.wide(s, disk, settings, q, dropped, edits, max, selected, k - selected.len())
             for c in top.best { page.take(s, q, c.doc, c.hit(job.order).details) }
         }
+        if settings.over(job.start) { return .Some(page.skipped(unranked)) }
         if !page.full(q) { return .None }
     }
-    if settings.over(job.start) { return .None }
     .Some(page.answer)
 }
 

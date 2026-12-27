@@ -20,10 +20,11 @@ map of embedder names. Errors carry `code` and `why`, before any index prefix.
   searchable(key) }?`. For multimodal data use `render_fragments(config,
   context, search)?` with a doc object in the context for indexing, or q
   and media for search. Each result pairs a settings name with a JSON input.
-- `Endpoint.new(config, search)?` selects the correct child. Call
+- `Endpoint.new(config, search, models)?` selects the correct child. `models`
+  is the folder where models that run here are kept. Call
   `endpoint.discover()?` before using an endpoint without explicit dimensions.
-  Use `check_composite(config)?` when activating a pair of HTTP providers.
-  The caller supplies Env at construction and http.Client, Clock and Tasks
+  Use `check_composite(config, models)?` when activating a pair of providers.
+  The caller supplies Env at construction and Fs, http.Client, Clock and Tasks
   at embedding time. The HTTP provider decides which addresses are allowed.
   `endpoint.embed(inputs, deadline)?` accepts JSON values, one per prompt or
   fragment. The deadline is an optional absolute monotonic time in nanoseconds.
@@ -35,18 +36,25 @@ map of embedder names. Errors carry `code` and `why`, before any index prefix.
 
 ## Local models
 
-Hugging Face settings have a model, revision, pooling and distribution. There
-is no local inference yet. Start with the default English BGE model and a
-pinned local tokenizer, model config and safetensors. Compare WordPiece ids,
-attention masks, intermediate tensors, pooling and final vectors against
-fixed examples. Implement the encoder with the official pure Blood BLAS
-provider and SIMD, loading weights from a read-only mapping. Reuse the
-activation buffers across layers. Reject unsupported architectures explicitly.
+The source `huggingFace` runs in this process, by [embed](../embed/README.md).
+The first call that needs a model fetches it from the Hugging Face Hub and
+makes one file of it, `OWNER--NAME--REVISION.model` in the folder `models`.
+Later calls only map that file, so nothing stays in memory between them but
+pages that the system can drop. Calls that come while a model is being fetched
+wait for it. To move a model to a computer without internet, copy its file.
 
-For a 12-layer, 768-wide BERT with 3,072-wide feed-forward layers and a 30,522
-token vocabulary, the main weights are roughly 109 million parameters, about
-436 MB in float32 or 218 MB in float16. A batch of eight 128-token inputs
-needs about 3 MiB for one float32 hidden buffer, 12 MiB for one expanded
-buffer and 6 MiB for 12 attention heads. Allow 64–100 MiB for working
-buffers plus weights. Estimate two to four engineer weeks for this first
-encoder and parity tests, before other tokenizers, ModernBERT or XLM-R.
+- `model` can be of the kind `bert` with a WordPiece tokenizer for lower case,
+  or `xlm-roberta`. ModernBERT and tokenizers that keep case are refused with
+  a message, and so are models that need an account.
+- `revision` is a commit, a branch or a tag, `main` if none is given. What a
+  branch pointed to when the model was fetched stays until its file is deleted.
+- Vectors are those of Meilisearch: not scaled to length 1, without the
+  `2_Dense` layer that some models have, one text at a time. What a model
+  wants in front of questions is not added.
+- The file is as large as the weights: 0.4 GB for the model used when none is
+  named, 2.3 GB for bge-m3. Twice that is needed on disk while it is made.
+- On a computer that can't reach the Hub, whatever needs the model fails with a
+  message that names the file to copy, a start with `--import-dump` included.
+  Dumps and snapshots don't have the models in them. Something half fetched is
+  never used: after a crash it's deleted and fetched again.
+- Fetching takes about 80 MB of memory for any model, since it comes in pieces.
