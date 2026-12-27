@@ -37,6 +37,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 | `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
 | `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
 | `bm25` | The first engine, which ranks like Lucene. Its scanner, encoder, columns and store are the starting point for `index`; what's still useful moves there. It stays for an Elasticsearch-style API later on. |
+| `packed` | Four interleaved lanes of integers in 128-value blocks, shared by the two index formats. |
 
 `conformance/` holds the comparison with Meilisearch and `bench/` the measurements. They may use other languages; the engine may not.
 
