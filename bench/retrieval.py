@@ -2,7 +2,7 @@
 """Measures how good the answers of search engines are, on public sets of questions with judged documents.
 
     retrieval.py vectors SET...                 makes the vectors of documents and questions, once for all engines
-    retrieval.py ask ENGINE PLAN SET...         loads the sets, asks every question and keeps what was found
+    retrieval.py ask ENGINE PLAN SET            loads the set, asks every question and keeps what was found
     retrieval.py write FOUND TIMES [SET...]     writes retrieval.json
 
 SET is one that conformance/embed/sets.py can load. PLAN names the index, see PLANS. `ask` writes to the folder RESULTS, and with
@@ -178,21 +178,22 @@ class Typesense(engines.Typesense):
         self.kind = plan
 
     def setup(self):
-        fields = [{"name": f, "type": "string", "stem": self.kind != "words"} for f in ("title", "text")]
+        fields = [{"name": f, "type": "string", "stem": True} for f in ("title", "text")]
         fields += [{"name": "v", "type": "float[]", "num_dim": 384}] * (self.kind == "vectors")
         self.http.ask("POST", "/collections", {"name": "docs", "fields": fields})
 
     def ways(self):
-        def send(q, **more):
-            return "/multi_search", {"searches": [{"collection": "docs", "q": q.text, "query_by": "title,text", "per_page": FOUND + 1, "include_fields": "id",
+        def send(q, text=None, **more):
+            return "/multi_search", {"searches": [{"collection": "docs", "q": text or q.text, "query_by": "title,text", "per_page": FOUND + 1, "include_fields": "id",
                                                    "highlight_fields": "none", "enable_highlight_v1": False, **more}]}
         near = lambda q, more="": f"v:([{','.join(map(str, q.vector))}], k:{FOUND + 1}{more})"
-        # Without this it stops leaving words out once a single document has all that are left.
-        often = {"drop_tokens_threshold": FOUND, "prefix": False}
+        # It leaves out words until there are enough documents, not just one. Looking for typos as well, as it does unless told not to,
+        # takes more than its limit of 30 s for some questions.
+        often = {"drop_tokens_threshold": FOUND, "prefix": False, "num_typos": 0}
         if self.kind == "vectors":
-            return {"meaning": lambda q: send(q, q="*", vector_query=near(q)),
+            return {"meaning": lambda q: send(q, "*", vector_query=near(q)),
                     **{f"mixed {r}": lambda q, r=r: send(q, vector_query=near(q, f", alpha:{r}"), **often) for r in RATIOS}}
-        return {"words": send} if self.kind == "words" else {"questions": lambda q: send(q, **often)}
+        return {"questions": lambda q: send(q, **often)}
 
     def result(self, a):
         return [int(h["document"]["id"]) for h in a["results"][0]["hits"]]
@@ -206,7 +207,7 @@ class Manticore(engines.Manticore):
         self.kind = plan
 
     def setup(self):
-        self.sql("CREATE TABLE docs (title text, text text" + ", v float_vector knn_type='hnsw' knn_dims='384' hnsw_similarity='cosine'" * (self.kind == "vectors")
+        self.sql("CREATE TABLE docs (title text, `text` text" + ", v float_vector knn_type='hnsw' knn_dims='384' hnsw_similarity='cosine'" * (self.kind == "vectors")
                  + ")" + " morphology='stem_en'" * (self.kind != "words"))
 
     def convert(self, d):
@@ -234,19 +235,18 @@ class Manticore(engines.Manticore):
 
 
 class Quickwit(engines.Quickwit):
+    """It has no vectors, and this release no stemming."""
     def __init__(self, plan, folder):
         super().__init__(None, folder)
         self.kind = plan
 
     def setup(self):
         self.http.ask("POST", "/api/v1/indexes", {"version": "0.8", "index_id": "docs", "doc_mapping": {"field_mappings": [
-            {"name": "id", "type": "text", "tokenizer": "raw"},
-            *({"name": f, "type": "text", "tokenizer": "default" if self.kind == "standard" else "en_stem", "record": "position", "fieldnorms": True, "stored": False} for f in ("title", "text")),
-            {"name": "all", "type": "concatenate", "concatenate_fields": ["title", "text"], "tokenizer": "default" if self.kind == "standard" else "en_stem", "record": "freq"}]}})
+            {"name": "id", "type": "text", "tokenizer": "raw"}, *({"name": f, "type": "text", "tokenizer": "raw"} for f in ("title", "text")),
+            {"name": "all", "type": "concatenate", "concatenate_fields": ["title", "text"], "tokenizer": "default", "record": "freq", "fieldnorms": True}]}})
 
     def ways(self):
-        send = lambda q: ("/api/v1/_elastic/docs/_search", {"query": {"match": {"all": {"query": q.text}}}, "size": FOUND + 1, "sort": [{"_score": {"order": "desc"}}]})
-        return {"plain" if self.kind == "standard" else "questions": send}
+        return {"plain": lambda q: ("/api/v1/_elastic/docs/_search", {"query": {"match": {"all": {"query": q.text}}}, "size": FOUND + 1, "sort": [{"_score": {"order": "desc"}}]})}
 
     def result(self, a):
         return [int(h["_source"]["id"]) for h in a["hits"]["hits"]]
@@ -301,9 +301,9 @@ PLANS = {"sic": {"words": "words", "plain": "words", "questions": "words", "mean
                  "built-in meaning": "built-in", "built-in mixed": "built-in"},
          "meilisearch": {"words": "words", "questions": "words", "meaning": "vectors", "mixed": "vectors"},
          "elasticsearch": {"plain": "standard", "questions": "english", "meaning": "vectors", "mixed": "vectors"},
-         "typesense": {"words": "words", "questions": "forms", "meaning": "vectors", "mixed": "vectors"},
+         "typesense": {"questions": "forms", "meaning": "vectors", "mixed": "vectors"},
          "manticore": {"words": "words", "questions": "forms", "meaning": "vectors", "mixed": "vectors"},
-         "quickwit": {"plain": "standard", "questions": "forms"},
+         "quickwit": {"plain": "standard"},
          "vespa": {"questions": "forms", "meaning": "vectors", "mixed": "vectors"}}
 
 
@@ -343,8 +343,17 @@ def ask(kind, plan, name):
     folder = f"{WORK}/run/{kind}-{plan}-{name}"
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
+    ENGINES[kind].port += int(os.environ.get("PORTS", 0))  # so that others can run the same engine
     engine = ENGINES[kind](plan, folder)
-    file = folder + "/feed"
+    try:
+        measure(engine, kind, plan, name)
+    finally:
+        engine.stop()
+        shutil.rmtree(folder)
+
+
+def measure(engine, kind, plan, name):
+    file = engine.folder + "/feed"
     out = {"engine": kind, "plan": plan, "set": name, "sent": feed(engine, name, file)}
     if plan == "built-in":
         os.makedirs(engine.data, exist_ok=True)
@@ -390,8 +399,6 @@ def ask(kind, plan, name):
             ids[i, :len(got)] = got
         found[way + " ids"], found[way + " ms"] = ids, times
         print(kind, plan, name, way, "nDCG@10 %.1f, Recall@100 %.1f" % score.measure(ids, load(name)["judged"]), "%.2f / %.2f ms" % tuple(np.percentile(times, [50, 95])), flush=True)
-    engine.stop()
-    shutil.rmtree(folder)
     results = os.environ.get("RESULTS", WORK + "/retrieval")
     os.makedirs(results, exist_ok=True)
     np.savez_compressed(f"{results}/{kind}-{plan}-{name}.npz", **found)
@@ -451,8 +458,7 @@ if __name__ == "__main__":
     if step == "vectors":
         vectors(rest)
     elif step == "ask":
-        for name in rest[2:]:
-            ask(*rest[:2], name)
+        ask(*rest)
     elif step == "write":
         write(*rest[:2], rest[2:] or SCIENCE + OTHER)
     else:

@@ -5,7 +5,8 @@
     readme.py write                                            puts the tables from the .json files here into README.md
 
 DATA is the folder that bench.py takes. A round loads and searches each set in a new database. The numbers in
-elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
+elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time, and
+retrieval.json is written by retrieval.py.
 """
 import argparse, datetime, json, os, re, statistics, subprocess, sys, tempfile
 
@@ -152,9 +153,27 @@ def engines():
                  for i, which in enumerate(("typical", "slow"))))])
 
 
+def retrieval():
+    """How good the answers are: nDCG@10 of three engines in four ways of asking, over all sets and in each."""
+    all = json.load(open(kept("retrieval")))
+    rows = {(r["engine"], r["way"]): r for r in all["rows"]}
+    names = {"sic": "sic", "meilisearch": "Meilisearch", "elasticsearch": "Elasticsearch"}
+    ways = {"words, with the defaults": ("words", "words", "plain"), "words, set up for questions": ("questions",) * 3, "by meaning": ("meaning",) * 3, "words and meaning": ("mixed",) * 3}
+
+    def cells(found):
+        """sic's in bold if no other is better by more than one point, which is about what chance can do."""
+        return [bold(f"{found[0]:.1f}", found[0] >= max(found[1:]) - 1), *(f"{x:.1f}" for x in found[1:])]
+
+    def of(way, get):
+        return cells([get(rows[e, w]) for e, w in zip(names, way)])
+    return "\n\n".join([
+        table([f"nDCG@10, mean of {len(all['sets'])} sets", *names.values()], [[text, *of(way, lambda r: r["mean"][0])] for text, way in ways.items()]),
+        folded("Every set", *(table([text, *names.values()], [[name, *of(way, lambda r: r["sets"][name][0])] for name in all["sets"]]) for text, way in ways.items()))])
+
+
 def write():
     readme = open(README).read()
-    for name, text in (("short", short), ("elasticsearch", elasticsearch), ("meilisearch", meilisearch), ("engines", engines)):
+    for name, text in (("short", short), ("elasticsearch", elasticsearch), ("meilisearch", meilisearch), ("engines", engines), ("retrieval", retrieval)):
         readme, n = re.subn(rf"(<!-- {name} -->\n).*?(<!-- end -->)", lambda m: m[1] + text() + "\n" + m[2], readme, flags=re.S)
         if n != 1:
             raise SystemExit(f"README.md has no place for {name}")

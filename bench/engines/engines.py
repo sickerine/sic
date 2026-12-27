@@ -166,7 +166,7 @@ class Elasticsearch(Engine):
             shutil.copytree(self.home + "/config", config)
             open(config + "/jvm.options.d/heap.options", "w").write("-Xms2g\n-Xmx2g\n")
             open(config + "/elasticsearch.yml", "w").write(
-                f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: 7951\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
+                f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: {self.port + 50}\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
                 "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
                 "cluster.routing.allocation.disk.threshold_enabled: false\nhttp.max_content_length: 200mb\n")
         os.makedirs(self.data, exist_ok=True)
@@ -276,7 +276,7 @@ class Quickwit(Engine):
         self.config = self.folder + "/node.yaml"
         os.makedirs(self.data, exist_ok=True)
         open(self.config, "w").write(
-            f"version: 0.8\nlisten_address: 127.0.0.1\nrest:\n  listen_port: {self.port}\ngrpc_listen_port: 7952\ngossip_listen_port: 7953\ndata_dir: {self.data}\n"
+            f"version: 0.8\nlisten_address: 127.0.0.1\nrest:\n  listen_port: {self.port}\ngrpc_listen_port: {self.port + 50}\ngossip_listen_port: {self.port + 60}\ndata_dir: {self.data}\n"
             "searcher:\n  partial_request_cache_capacity: 0\n")
         self.command = [self.home + "/quickwit", "run", "--config", self.config]
 
@@ -338,7 +338,7 @@ class Typesense(Engine):
     def __init__(self, *a):
         super().__init__(*a)
         self.command = [f"{APPS}/typesense/typesense-server", "--data-dir", self.data, "--api-key", "k", "--api-address", "127.0.0.1",
-                        "--api-port", str(self.port), "--peering-address", "127.0.0.1", "--peering-port", "7954",
+                        "--api-port", str(self.port), "--peering-address", "127.0.0.1", "--peering-port", str(self.port + 50),
                         "--snapshot-interval-seconds", "20"]
 
     def setup(self):
