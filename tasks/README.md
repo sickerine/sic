@@ -84,3 +84,36 @@ enough to find the index or the task. `authorize` looks a key up in memory.
   tasks.
 - `e.chat(workspace: str) -> Option<std.json.Value>`, `e.chats() -> Vec<str>`,
   `e.set_chat(workspace: str, settings: Option<std.json.Value>)`
+
+## Files
+
+| In the directory | |
+|---|---|
+| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood) |
+| `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
+| `files/N` | the documents of a task that isn't done |
+| `models` | what `huggingFace` embedders run |
+| `attempt` | what the current batch is, for the case that the server breaks down with it, see [attempt.blood](attempt.blood). It may be lost when the machine stops |
+| `scratch`, `log.new` | only there while something is made |
+
+Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 128 KiB, and once
+when its batch ends, with what the index committed if that's at most 256 KiB. After a start, whatever the disk lacks is
+written again from the log. Larger documents and commits are files that are synced themselves before the log names them.
+
+`Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
+
+## Webhooks and exports
+
+`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on threads of its own, each
+of which sends one request at a time. An export is a task like others, see [exports.blood](exports.blood).
+
+## Checks
+
+They need a Meilisearch 1.60.1. Every one takes `--seed` and prints what differs.
+
+- `conformance/tasks/both.py MEILISEARCH SIC`: random tasks, with everything that comes of them. `--vectors`, `--dumps` and `--kill` add those.
+- `conformance/tasks/keys.py MEILISEARCH SIC`: what keys and tenant tokens may do.
+- `conformance/tasks/crash.py SIC`: kills during long tasks, exports, dumps, snapshots and starts from them.
+- `conformance/tasks/scripts.py MEILISEARCH SIC`: functions that edit documents.
+
+`bench/tasks.py SERVER...` measures tasks a second, how long one document takes, and starts.

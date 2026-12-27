@@ -1,0 +1,151 @@
+namespace sic.tasks
+
+// Small commits of the indexes. An index leaves them to the log, which has them safe with the one sync that ends their
+// batch. When the index is opened again it gets them back.
+//
+//   COMMITS   u8 whether they count even if no batch follows, then until the end
+//             u32 directory number of the index, u32 length, a record of `sic.index.Store.records`
+//
+// A record without bytes says that all of the index is safe without the log.
+
+const COMMITS: u8 = 5
+
+/// How many bytes of commits the log may have for an index before that's made safe by itself.
+priv const LARGE: u64 = 4 << 20
+
+@derive(Copy)
+struct Logged { dir: u32, at: u64, size: u64 }
+
+struct Commits {
+    /// Where the log has those that count.
+    logged: Map<u32, Vec<Logged>>
+    /// Those in the log whose batch isn't over yet, as far as the log goes.
+    awaiting: Vec<Logged> = []
+    /// Those that aren't in the log.
+    new: Vec<(u32, std.bytes.Bytes)> = []
+}
+
+fn Commits.new() -> Commits { Commits { logged: Map.new() } }
+
+/// Notes what an index has committed since the last time. No records mean that it's safe without the log.
+fn Commits.add(mut c: Commits, dir: u32, move records: Vec<std.bytes.Bytes>) {
+    if records.is_empty() && (c.logged.contains(dir) || c.new.any({ x => x.0 == dir })) { c.new.push((dir, std.bytes.Bytes.new())) }
+    records.drain_with { move r => c.new.push((dir, move r)) }
+}
+
+/// Takes in a record that the log has at `at`.
+fn Commits.take(mut c: Commits, record: [u8], at: u64) {
+    c.awaiting.clear()
+    let r = std.bytes.Reader.new(record)
+    let _ = r.skip(2)
+    while r.remaining() > 0 {
+        let dir: u32 = r.u32_le() ?? 0
+        let size: u64 = (r.u32_le() ?? 0).to_u64()
+        c.awaiting.push(Logged { dir, at: at + r.pos(), size })
+        let _ = r.skip(size)
+    }
+    if record[1] == 1 { c.accept() }
+}
+
+/// Makes the last ones in the log count.
+fn Commits.accept(mut c: Commits) {
+    for x in c.awaiting {
+        if x.size == 0 {
+            let _ = c.logged.remove(x.dir)
+            continue
+        }
+        let all: Vec<Logged> = c.logged.remove(x.dir) ?? []
+        all.push(x)
+        c.logged.insert(x.dir, all)
+    }
+    c.awaiting.clear()
+}
+
+fn Commits.drop(mut c: Commits, dir: u32) { let _ = c.logged.remove(dir) }
+
+fn Commits.size(c: Commits) -> u64 {
+    let n: u64 = 0
+    for all in c.logged.values() { for x in all { n += x.size } }
+    n
+}
+
+/// The indexes with so many that it's time to make them safe.
+fn Commits.large(c: Commits) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (dir, all) in c.logged.entries() {
+        let n: u64 = 0
+        for x in all { n += x.size }
+        if n > LARGE { out.push(dir) }
+    }
+    out
+}
+
+/// Writes the new ones to the log. They stay new until `Queue.logged`, for the log may not get to be safe.
+fn Queue.log_commits(mut q: Queue, alone: bool) needs { std.sys.Fs } fails { Error } {
+    if q.commits.new.is_empty() { return }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(COMMITS)
+    b.push_byte(if alone { 1 } else { 0 })
+    for (dir, record) in q.commits.new { push_commit(mut b, dir, record) }
+    let at: u64 = q.append(b)?
+    q.commits.take(b, at)
+}
+
+fn Queue.logged(mut q: Queue) {
+    q.commits.accept()
+    q.commits.new.clear()
+}
+
+priv fn push_commit(mut b: std.bytes.Bytes, dir: u32, record: [u8]) {
+    b.push_u32_le(dir)
+    b.push_u32_le(record.len().to_u32())
+    b.push_bytes(record)
+}
+
+/// The commits of an index that the log has.
+fn Queue.commits_of(q: Queue, dir: u32) -> Vec<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<std.bytes.Bytes> = []
+    if q.commits.logged.get_view(dir) is .Some(all) { for x in all { out.push(q.log.read(x.at, x.size)?) } }
+    out
+}
+
+/// Copies the commits of an index to another log.
+fn Queue.copy_commits(q: Queue, dir: u32, mut log: Log) needs { std.sys.Fs } fails { Error } {
+    for record in q.commits_of(dir)? {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(COMMITS)
+        b.push_byte(1)
+        push_commit(mut b, dir, record)
+        let _ = log.append(b)?
+    }
+}
+
+/// Opens an index. If it's to be `written`, it stays open until another one is. One that wasn't open may have segments
+/// to merge, so a worker that's asleep has a look. If it's awake it isn't disturbed, for that would end a merge.
+fn Engine.open_index(e: Engine, dir: u32, written: bool = false) -> sic.index.Store needs { std.sys.Fs } fails { Error } {
+    let (wakes, store) = Shared.with_mutex(e.shelf) { mut s =>
+        let before: u64 = s.opened
+        let store = s.take(dir, written) { => Shared.with_mutex(e.ledger.queue) { mut q => q.commits_of(dir)? } }?
+        (s.opened > before && std.mem.replace(mut s.asleep, false), move store)
+    }
+    if wakes { Shared.with_mutex(e.ledger.queue) { mut q => q.tell([]) } }
+    move store
+}
+
+/// Hands what an index committed to the queue, which writes it to the log before the batch ends.
+fn Engine.keep_commits(e: Engine, dir: u32, store: sic.index.Store) {
+    let records = store.records()
+    Shared.with_mutex(e.ledger.queue) { mut q => q.commits.add(dir, move records) }
+}
+
+/// Makes the indexes safe that have many commits in the log.
+fn Engine.settle_indexes(e: Engine) needs { std.sys.Fs } fails { Error } {
+    let large: Vec<u32> = Shared.with_mutex(e.ledger.queue) { mut q => q.commits.large() }
+    for dir in large {
+        let store = e.open_index(dir, true)?
+        defer sic.index.Store.close(move store)
+        store.settle() catch { x => fail Error.new(x.code, x.message) }
+        e.keep_commits(dir, store)
+        e.ledger.note { _ => [] }?
+    }
+}
