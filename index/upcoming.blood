@@ -1,0 +1,163 @@
+namespace sic.index
+
+// Ranking can't reach the disk. Where it learns the places of many reads at once, it leaves word for a thread that can,
+// which asks for all of them while ranking waits for the first. Nothing depends on whether anybody follows a hint.
+
+/// What a search is about to read.
+pub struct Upcoming {
+    /// The directory of the store it's about.
+    pub dir: str
+    priv generation: u64
+    priv reads: Vec<Read> = []
+    priv rows: Vec<RowHint> = []
+    // Whether it's the word counts of the rows or their records.
+    priv counts: bool = false
+}
+
+// How many places to look at before a hint is given, and the most rows and lists of one.
+priv const SAMPLES: u64 = 8
+priv const MOST_AHEAD: u64 = 16384
+priv const MOST_LISTS: u64 = 4096
+
+/// Leaves hints here from now on.
+pub fn Store.hinting(move s: Store, move to: std.sync.Sink<Upcoming>) -> Store {
+    let Store { dir, pool, writer, stops, logged, hints } = move s
+    drop_sink(move hints)
+    Store { dir, pool: move pool, writer: move writer, stops: move stops, logged, hints: .Some(move to) }
+}
+
+fn share_sink(s: view Option<std.sync.Sink<Upcoming>>) -> Option<std.sync.Sink<Upcoming>> { if s is .Some(x) { .Some(x.share()) } else { .None } }
+
+fn drop_sink(move s: Option<std.sync.Sink<Upcoming>>) { if move s is .Some(x) { std.sync.Sink.release(move x) } }
+
+/// Asks the disk for what a hint says, if the index is still the same.
+pub fn Store.follow(s: Store, h: Upcoming) needs { std.sys.Fs } fails { Error } {
+    let now = s.snapshot()?
+    defer Snapshot.close(move now)
+    if now.generation() != h.generation { return }
+    let a = Ahead { cold: true }
+    let (reads, rows) = (h.reads.clone(), h.rows.clone())
+    if !reads.is_empty() { now.state.request(mut reads, mut a.left, 4096) }
+    if !rows.is_empty() { now.state.prefetch_rows(mut rows, h.counts, mut a) }
+}
+
+priv fn Snapshot.hint(s: Snapshot, move reads: Vec<Read>, move rows: Vec<RowHint>, counts: bool) {
+    if s.hints is .Some(to) {
+        // With many waiting already, this one would come too late.
+        let _ = to.try_send(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), reads, rows, counts })
+    }
+}
+
+// Whether reading a few of these rows has to wait for the disk.
+priv fn Generation.waits(st: Generation, rows: [RowHint], counts: bool) -> bool {
+    let n = 0u64
+    let step = (rows.len + SAMPLES - 1) / SAMPLES
+    let i = 0u64
+    while i < rows.len {
+        let (piece, local) = (rows[i].piece, rows[i].local)
+        i += step
+        let r = st.files[piece].sections
+        let seg = st.segment(piece)
+        if counts && r.layout.spans != 0 {
+            for at in [local.to_u64(), seg.docs.to_u64() + (local >> 3).to_u64()] { if late(seg.file, r.layout.spans + at) { n += 1 } }
+            if seg.first_span(local) < 255 && !seg.has_count(local) { if n > 1 { return true }; continue }
+        }
+        let (table, end, data) = if counts { (r.layout.lengths, r.lists, r.words) } else { (r.table, r.columns - 8, r.records) }
+        if late(seg.file, table + sic.documents.length_header(local).0) { n += 1 }
+        if (try sic.documents.length_bits(seg.file[table..end], local)) is .Ok((at, _)) { if late(seg.file, table + at) { n += 1 } }
+        if (try sic.documents.span(seg.file[table..end], local)) is .Ok((from, to)) { if to > from && late(seg.file, data + from) { n += 1 } }
+        if n > 1 { return true }
+    }
+    false
+}
+
+priv fn Snapshot.expect(s: Snapshot, docs: [u32], counts: bool) -> bool {
+    if s.hints is .None || docs.len < 2 || !std.os.linux() { return false }
+    let rows: Vec<RowHint> = []
+    for k in 0..std.num.min(SAMPLES, docs.len) {
+        if s.place(docs[k * docs.len / std.num.min(SAMPLES, docs.len)]) is .Some(p) { rows.push(RowHint { piece: p.piece, local: p.local }) }
+    }
+    if !s.state.waits(rows, counts) { return false }
+    s.tell(docs, counts)
+    true
+}
+
+fn Snapshot.tell(s: Snapshot, docs: [u32], counts: bool) {
+    let rows: Vec<RowHint> = []
+    for doc in docs[..std.num.min(docs.len, MOST_AHEAD)] {
+        if s.place(doc) is .Some(p) { rows.push(RowHint { piece: p.piece, local: p.local }) }
+    }
+    s.hint([], move rows, counts)
+}
+
+/// Says that the word counts of these documents are read next. True if they weren't in memory.
+pub fn Snapshot.expect_counts(s: Snapshot, docs: [u32]) -> bool { s.expect(docs, true) }
+
+/// Says that these documents are read next. True if they weren't in memory.
+pub fn Snapshot.expect_records(s: Snapshot, docs: [u32]) -> bool { s.expect(docs, false) }
+
+/// Says that the word counts of the documents with these words are read next, of those chosen by `bits` if there are any.
+/// True if they weren't in memory.
+pub fn Postings.expect(p: Postings, s: Snapshot, w: Window, bits: [u64]) -> bool {
+    if s.hints is .None || !std.os.linux() { return false }
+    let base = w.start.to_u64()
+    let end = std.num.min(END_DOC, w.end)
+    let lists = p.covering(s, w.start, end)
+    if lists.is_empty() || end <= base { return false }
+    let some: Vec<RowHint> = []
+    for k in 0..SAMPLES {
+        let l = lists[k * lists.len / SAMPLES]
+        let c = l.list.cursor(l.piece)
+        c.seek(s.segment(l.piece), (base + k * (end - base) / SAMPLES).to_u32())
+        if c.doc < end && selected(bits, c.doc - base) { some.push(RowHint { piece: l.piece, local: c.row }) }
+    }
+    if !s.state.waits(some, true) { return false }
+    let docs: Vec<u32> = []
+    let all = p.bitmap(s, w)
+    for i in 0..all.len() {
+        let mask = if bits.is_empty() { all[i] } else { all[i] & bits[i] }
+        while mask != 0 && docs.len() < MOST_AHEAD {
+            docs.push((base + 64 * i + mask.trailing_zeros()).to_u32())
+            mask &= mask - 1
+        }
+    }
+    s.tell(docs, true)
+    true
+}
+
+/// Says that the lists of these words are read next. True if they weren't in memory.
+pub fn Snapshot.expect_lists(s: Snapshot, words: [Postings]) -> bool {
+    if s.hints is .None || !std.os.linux() { return false }
+    let total = 0u64
+    for p in words { total += p.lists.len() }
+    if total < 2 { return false }
+    let step = (total + SAMPLES - 1) / SAMPLES
+    let (n, seen) = (0u64, 0u64)
+    for p in words {
+        // The first of these lists that's a multiple of the step.
+        let i = (step - seen % step) % step
+        while i < p.lists.len() {
+            let l = p.lists[i]
+            if late(s.segment(l.piece).words(), l.list.docs) { n += 1 }
+            i += step
+        }
+        seen += p.lists.len()
+    }
+    if n < 2 { return false }
+    s.tell_lists(words)
+    true
+}
+
+fn Snapshot.tell_lists(s: Snapshot, words: [Postings]) {
+    let reads: Vec<Read> = []
+    for p in words {
+        for l in p.lists {
+            if reads.len() == MOST_LISTS { break }
+            let start = s.state.files[l.piece].sections.words + l.list.docs
+            // All of a short list, and where the blocks are of a long one.
+            let size = if l.list.df <= POSTING_BLOCK { 2 * l.list.df + 4 } else { std.num.min(l.list.blocks() * l.list.width.to_u64(), WHOLE_LIST) }
+            reads.push(Read { piece: l.piece, start, end: start + size })
+        }
+    }
+    s.hint(move reads, [], false)
+}
