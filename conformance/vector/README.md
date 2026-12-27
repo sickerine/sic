@@ -17,6 +17,11 @@ python3 -B conformance/vector/service.py "$work/sic-vector"
 python3 -B conformance/vector/compare.py "$work/sic-vector" "$meili" "$work" 10000 384 --methods sic meili ivf graph rescore
 ```
 
+Run `python3 -B conformance/vector/storage.py "$meili" "$sic" "$work"` with
+the two server binaries to check exact and binary retrieval, updates and all
+four source and destination pairs for dumps. The comparison includes the
+sign of zero and the full JSON precision of the returned numbers.
+
 `cases.py` compares the package's answers with Meilisearch 1.60.1 over HTTP.
 All 68 cases passed. It checks exact settings or failure code and message,
 document order, returned vector components and regeneration flags, and scores
