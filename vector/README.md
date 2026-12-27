@@ -122,11 +122,13 @@ being encoded again.
 
 Rows are decoded to signed bytes and k-means runs twice, first for the square
 root of the number of lists and then for the lists within each group.
-The centers of the lists are kept as a small file of two-bit lists themselves
+The centers of the lists are kept as a small file of four-bit lists themselves,
+with a byte for each that says how far its rows reach along it
 (see [own.blood](own.blood)).
 
-`choose(parts, route, rows)?` takes the nearest lists of all segments together
-until they have so many rows. `budget(among, all)` says how many a question
+`choose(centers, parts, route, rows)?` takes the most promising lists of all segments
+together until they have so many rows. A list whose rows lie far apart comes before a
+dense one whose center is as near, because its best rows may be nearer. `budget(among, all)` says how many a question
 should read when it's about `among` of `all` documents.
 
 The index keeps user-supplied vectors, remote results, binary values
@@ -135,7 +137,7 @@ they arrive with local results in the same batch. Check `clustered`
 before opening a part with `Lists.open` or `Part.open`.
 
 For local results the server reads the lists nearest to the question until it
-has seen 65,536 rows, and refines up to
+has seen 196,608 rows, and refines up to
 200 vector hits before the standard hybrid merge. A small filter
 selects all matching rows directly. Similarity reconstructs a query
 direction from both parts. Public vector retrieval runs the local
