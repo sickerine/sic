@@ -36,6 +36,16 @@ The worker prepares an optional `.seg.ask` file for each new or merged segment w
 
 Concurrent questions borrow separate read-only mappings to the same files. The operating system shares their pages. A question holds a lock only while looking up or updating cached entries. Dictionary scans, opening files and scoring run outside the lock. When an upload retires a segment, its outstanding readers can finish on their own snapshot.
 
+## Boolean searches
+
+`Cache.find` answers a `Clause`: words, word beginnings, phrases and words near each other, joined by and, or and not to any depth. The number of records it returns is exact. `matches` gives the same records as a filter, for asking about them in another order.
+
+A segment is gone through in stretches of 65,536 rows, with a bit for each. What only takes the rows of words is settled first, the rarest part of a conjunction before the others. Phrases, `Near` and words in only some fields take the places of words, which are read for the rows that nothing else has decided, in one pass over each list. Stretches without the rarest part are skipped. If the lists weren't in memory, all pages that the places are on are asked for at once before the search begins.
+
+The score is the sum of the leaves' points, as for a question. A phrase weighs as much as its words together and counts as often as it's there. What's under a `Not` adds nothing. Bounds of blocks and stretches rule out records that can't come among the best, which never changes the order or the number. Without records to list, no `.seg.ask` file is read or made.
+
+There's no limit on the spellings of a beginning. A question holds the lists of its words open, 8 KB for each step of the way through the clause, the rows of short lists, up to a million entries per word, beginning or group of spellings and segment, and for one of those with many long lists half a megabyte of counts per segment.
+
 ## Memory and the first question
 
 The storage benchmark alternated building the lengths and bounds in memory with mapping and verifying a prepared file. Each time it opened fresh statistics and ranked the same ten hits on an existing OpenAlex index. These are medians of six release runs per method, before concurrent scoring was added. They include ranking and exclude HTTP, indexing and the cost of writing the prepared file. The operating system could keep pages between runs.
