@@ -257,6 +257,40 @@ priv fn Term.candidates(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index
     union
 }
 
+// Zero proximity requires every consecutive pair to have a forward
+// gap of one. Separate pairs can use different occurrences. Remember
+// positions modulo 64 in the concatenated fields. A collision or a
+// field boundary can only add a candidate, checked by the full scorer.
+priv fn Plan.adjacent(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64]) -> Vec<u64> {
+    let keep = bits.to_vec()
+    let last = Vec.filled<u64>(65536, 0)
+    let next: Vec<u64> = []
+    for i in 0..p.count {
+        let left = i != 0 && p.terms[i - 1].end == p.terms[i].start
+        let right = i + 1 < p.count && p.terms[i].end == p.terms[i + 1].start
+        if !left && !right { continue }
+        let hits = Vec.filled<u64>(1024, 0)
+        if right && left { next = Vec.filled<u64>(65536, 0) }
+        for f in p.terms[i].forms {
+            p.cursors[f.words[0]].combined(disk, w, keep) { id, at =>
+                let row = (id - w.start).to_u64()
+                let place = at.to_u64()
+                if left && last[row] & (1u64 << (place & 63)) != 0 { hits[row >> 6] |= 1u64 << (row & 63) }
+                if right {
+                    let mark = 1u64 << ((place + 1) & 63)
+                    if left { next[row] |= mark } else { last[row] |= mark }
+                }
+            }
+        }
+        if left {
+            keep = move hits
+            if !keep.any({ x => x != 0 }) { break }
+            if right { last = std.mem.replace(mut next, []) }
+        }
+    }
+    keep
+}
+
 // Return the page and the greatest position cost covered in every window.
 fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query,
     p: Plan, graph: Graph, base: Candidate, sort: u64, start: u64, selected: [u32], k: u64, limit: u64, known: [u32] = []) -> (Top, u64) {
@@ -267,8 +301,9 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let simple = !split && p.count == p.terms.len()
     let check_pair = simple && p.count == 2 && start < job.order.len() && job.order[start] == "proximity" &&
         p.terms[0].end == p.terms[1].start && !settings.by_attribute
-    let early_pairs = simple && p.count > 2 && start < job.order.len() && job.order[start] == "proximity" &&
-        !settings.by_attribute && p.cursors[p.cursors.len() - 1].summarized()
+    let consecutive = simple && start < job.order.len() && job.order[start] == "proximity" && !settings.by_attribute &&
+        (p.count > 2 || check_pair && settings.fields.len() > 1)
+    let threshold: u64 = if p.count > 2 { 512 } else if p.cursors[p.cursors.len() - 1].summarized() { 4096 } else { 1024 }
     let best_field = check_pair && start + 1 < job.order.len() && job.order[start + 1] == "attributeRank" &&
         settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0
     let sorted = best_field && sort == start + 2 && p.cursors[p.cursors.len() - 1].summarized()
@@ -390,50 +425,47 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             }
             if !bits.any({ x => x != 0 }) { continue }
         }
-        // Joining fields preserves each within-field gap. A new match
-        // across a boundary can only keep an extra row for exact ranking.
-        if early_pairs && top.best.len() == k {
-            let worst = top.best[k - 1].costs[start]
-            let count = p.terms[p.count - 1].forms[0].words[0]
-            let keep = Vec.filled<u64>(1024, 0)
-            let x = Places {}
-            for i in 0..count {
-                p.cursors[i].combined(disk, w, bits) { id, at =>
-                    let row = (id - w.start).to_u64()
-                    if at >= sic.text.MAX_POSITIONS { keep[row >> 6] |= 1u64 << (row & 63) }
-                    else { x.add(row, i, 0, at.to_u16()) }
-                }
+        let count = 0u64
+        if consecutive { for mask in bits { count += mask.popcount() } }
+        let narrow = count > threshold
+        let remaining: Vec<u64> = []
+        if narrow {
+            let possible = p.adjacent(disk, w, bits)
+            let found = 0u64
+            for mask in possible { found += mask.popcount() }
+            if first || found + top.best.len() >= k {
+                remaining = move bits
+                bits = move possible
             }
-            x.each(p, w) { mut d =>
-                let cost = 0u64
-                for i in 1..p.count - 1 {
-                    if p.terms[i - 1].end != p.terms[i].start { continue }
-                    cost += d.near(p, graph.paths[0], i - 1, i, pairs)
-                    if cost > worst { return }
-                }
-                let at = (d.id - w.start).to_u64()
-                keep[at >> 6] |= 1u64 << (at & 63)
-            }
-            bits = move keep
-            if !bits.any({ x => x != 0 }) { continue }
         }
-        p.visit(disk, w, bits) { mut d =>
-            if expired || settings.due(s, job.start, mut work) { expired = true; return }
-            if check_pair && top.best.len() == k && top.best[k - 1].costs[start] == 0 && !d.together(p) { return }
-            d.match_terms(p, settings, q)
-            if split && !d.supports(graph.paths[0], p) { return }
-            let c = base
-            c.doc = d.id
-            let tied = top.best.len() == k
-            let beaten = false
-            for i in start..job.order.len() {
-                if i == sort { tied = false }
-                let cost = evaluate(s, settings, q, p, graph, d, job.order[i], literal, pairs).cost
-                if tied && cost > top.best[k - 1].costs[i] { beaten = true; break }
-                if tied && cost < top.best[k - 1].costs[i] { tied = false }
-                c.costs[i] = cost
+        while true {
+            p.visit(disk, w, bits) { mut d =>
+                if expired || settings.due(s, job.start, mut work) { expired = true; return }
+                if check_pair && top.best.len() == k && top.best[k - 1].costs[start] == 0 && !d.together(p) { return }
+                d.match_terms(p, settings, q)
+                if split && !d.supports(graph.paths[0], p) { return }
+                let c = base
+                c.doc = d.id
+                let tied = top.best.len() == k
+                let beaten = false
+                for i in start..job.order.len() {
+                    if i == sort { tied = false }
+                    let cost = evaluate(s, settings, q, p, graph, d, job.order[i], literal, pairs).cost
+                    if tied && cost > top.best[k - 1].costs[i] { beaten = true; break }
+                    if tied && cost < top.best[k - 1].costs[i] { tied = false }
+                    c.costs[i] = cost
+                }
+                // A false positive belongs in the second pass in document
+                // order. Keeping it here would break ties on document id.
+                if !remaining.is_empty() {
+                    if c.costs[start] != 0 || beaten { return }
+                    let at = (c.doc - w.start).to_u64()
+                    remaining[at >> 6] &= ~(1u64 << (at & 63))
+                }
+                if !beaten { offer(s, job.order, sort, mut top.best, k, c) }
             }
-            if !beaten { offer(s, job.order, sort, mut top.best, k, c) }
+            if remaining.is_empty() || first || expired || (top.best.len() == k && top.best[k - 1].costs[start] == 0) { break }
+            bits = std.mem.replace(mut remaining, [])
         }
         if sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == floor { break }
     }
