@@ -112,7 +112,7 @@ p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
 p.may_start(s: Snapshot, w: Window, field: u16) -> bool
 p.possible_whole(s: Snapshot, w: Window) -> Vec<u64>
 p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
-p.field_bitmap(s: Snapshot, w: Window, field: u16) -> Vec<u64>
+p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
 p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
@@ -141,7 +141,8 @@ as an upper bound. `bitmap` returns all matching documents in a window, low bit 
 relative to its start. Pass bits in the same layout to `filtered` to read only selected
 occurrences. The callback gets document, tag, field and position in any order of traversal.
 `counted` also passes the number of words in that field.
-`field_bitmap` restricts matches to one field. `first_bitmap` checks for position zero in
+`field_bitmap` restricts matches to one field and, with a mask, to selected rows.
+`first_bitmap` checks for position zero in
 one field or any field (`.None`). With `single`, the same field must contain only one word.
 `may_start` can rule out a start in a given field across the whole window.
 A positive answer still needs checking. `first_in` visits the first occurrence
