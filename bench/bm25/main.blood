@@ -1,0 +1,202 @@
+namespace sic.bm25
+
+priv const USAGE: str = """
+    usage:
+      lucene words                      read records, one JSON object per line, and add their words to each as `text`, with an end of line after each
+      lucene prepare STORE SIDE         work out lengths and block maxima of an index, into the folder SIDE
+      lucene answer STORE SIDE FILTERS  answer questions, a JSON object per line; FILTERS is the setting `filterableAttributes`
+    """
+
+@derive(std.Json)
+priv struct Question {
+    text: str
+    /// Whether one of the words is enough.
+    any: bool = false
+    /// Whether to count all matches.
+    count: bool = false
+    /// Whether to say which documents were found, with their scores.
+    tell: bool = false
+    filter: Option<str> = .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        try {
+            if a.len() == 1 && a[0] == "words" { add_words()?; return 0 }
+            if a.len() == 3 && a[0] == "prepare" { prepare(a[1], a[2])?; return 0 }
+            if a.len() == 4 && a[0] == "answer" { answer(a[1], a[2], a[3])?; return 0 }
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("this is not JSON"); 1 }
+            sic.index.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+        }
+    }
+}
+
+/// Lines of the standard input as they come.
+priv struct Lines { data: std.bytes.Bytes, at: u64 }
+
+/// The next line without its end, or nothing after the last.
+priv fn Lines.next(mut l: Lines) -> Option<[u8]> from { l } needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let seen = l.at
+    while true {
+        let end = std.bytes.find_byte(l.data, seen, l.data.len(), '\n')
+        if end < l.data.len() {
+            let from = l.at
+            l.at = end + 1
+            return .Some(l.data.view_of()[from..end])
+        }
+        seen = l.data.len() - l.at
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(l.data.view_of()[l.at..])
+        l.data = rest
+        l.at = 0
+        if std.sys.Stdio.read_in(mut l.data)? == 0 { return .None }
+    }
+    .None
+}
+
+/// The words of texts the way an index sees them.
+priv struct Text {
+    splitter: sic.text.Splitter
+    words: sic.text.Words
+    out: std.bytes.Bytes
+    place: u32
+}
+
+priv fn Text.new() -> Text {
+    Text { splitter: sic.text.Splitter.new(sic.text.Settings {}), words: sic.text.Words.new(), out: std.bytes.Bytes.new(), place: 0 }
+}
+
+/// Appends the words of one more value of the same field, with an end of line after each: some have spaces in them.
+priv fn Text.add(mut t: Text, value: [u8]) {
+    if t.place >= sic.text.MAX_POSITIONS { return }
+    t.words.start(t.place)
+    while t.words.next(t.splitter, value, sic.text.Languages.none()) {
+        t.words.key.push_to(t.words.long(), mut t.out)
+        t.out.push_byte('\n')
+    }
+    t.place = t.words.place()
+}
+
+/// Appends the words of what's at the names in `path` from `depth` on, going through lists on the way.
+priv fn Text.walk(mut t: Text, v: std.json.DocNode, path: [str], depth: u64) {
+    if v.is_array() {
+        let items = v.elems()
+        while items.next(v) is .Some(x) { t.walk(x, path, depth) }
+    } else if depth < path.len() {
+        if v.is_object() && v.get(path[depth]) is .Some(x) { t.walk(x, path, depth + 1) }
+    } else if v.as_str_bytes() is .Some(text) { t.add(text) }
+}
+
+priv fn add_words() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let (l, t, doc) = (Lines { data: std.bytes.Bytes.new(), at: 0 }, Text.new(), std.json.Doc.new())
+    // The fields whose words count, in the records of OpenAlex.
+    let paths: Vec<Vec<str>> = [["title"], ["abstract"], ["authorships", "author", "display_name"]]
+    let out = std.bytes.Bytes.new()
+    while l.next()? is .Some(line) {
+        doc.parse_bytes_into(line)?
+        t.out.clear()
+        for p in paths {
+            t.place = 0
+            t.walk(doc.root(), p, 0)
+        }
+        out.push_str("{\"text\":")
+        out.push_str(std.json.encode<str>(std.text.from_utf8_lossy(t.out)))
+        out.push_byte(',')
+        out.push_bytes(line[1..])
+        out.push_byte('\n')
+        if out.len() > 1 << 20 {
+            std.sys.Stdio.write_out(out)?
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn prepare(dir: str, side: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, sic.index.Error } {
+    let store = sic.index.Store.open(dir)?
+    defer sic.index.Store.close(move store)
+    let s = store.snapshot()?
+    defer sic.index.Snapshot.close(move s)
+    std.sys.Fs.make_dir_all(side)?
+    let (tokens, filled, blocks) = (0u64, 0u64, 0u64)
+    let parts: Vec<std.bytes.Bytes> = []
+    for i in 0..s.segments() {
+        let part = s.segment(i)
+        if part.removed().len() > 0 || part.global(part.docs - 1) - part.global(0) != part.docs - 1 {
+            fail sic.index.Error { code: "internal", message: "Segment $i has gaps." }
+        }
+        let b = std.bytes.Bytes.new()
+        measure(part, mut b, mut tokens, mut filled)
+        parts.push(move b)
+    }
+    let scale = Scale.new(tokens, filled)
+    for i in 0..parts.len() {
+        blocks += bound(s.segment(i), scale, mut parts[i])
+        std.sys.Fs.write_atomic("$side/$i", parts[i])?
+    }
+    std.sys.Fs.write_atomic("$side/words", std.bytes.of_str("$tokens $filled"))?
+    std.sys.Stdio.eprintln("${s.len()} records in ${s.segments()} segments, $filled with words, $tokens words, $blocks blocks")
+}
+
+priv fn answer(dir: str, side: str, filters: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, sic.index.Error } {
+    let rules = sic.filter.Rules.read(filters)?
+    let store = sic.index.Store.open(dir)?
+    defer sic.index.Store.close(move store)
+    let s = store.snapshot()?
+    defer sic.index.Snapshot.close(move s)
+    let maps: Vec<std.ReadMap> = []
+    defer maps.drain_with { move m => { let _ = try std.ReadMap.close(move m) } }
+    for i in 0..s.segments() { maps.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$side/$i"))?) }
+    let known = std.text.from_utf8_lossy(std.sys.Fs.read("$side/words")?).split(" ")
+    let (tokens, filled) = (std.num.parse_u64(known[0]) ?? 0, std.num.parse_u64(known[1]) ?? 0)
+    let scale = Scale.new(tokens, filled)
+    let (l, t) = (Lines { data: std.bytes.Bytes.new(), at: 0 }, Text.new())
+    let (searcher, counter, room) = (Searcher.new(), Counter {}, sic.filter.Room.new())
+    let body = std.bytes.Bytes.new()
+    std.sys.Stdio.write_out("ready\n")?
+    while l.next()? is .Some(line) {
+        let q = std.json.decode<Question>(std.text.from_utf8_lossy(line))?
+        let start = std.perf.now_ns()
+        t.out.clear()
+        t.place = 0
+        t.add(std.bytes.of_str(q.text))
+        let all: Vec<Vec<u8>> = [std.bytes.of_str(w) for w in std.text.from_utf8_lossy(t.out).lines()]
+        let distinct: Vec<Vec<u8>> = []
+        for w in all { if !distinct.any({ d => d == w }) { distinct.push(w.clone()) } }
+        let mode = if q.any { Mode.Any } else { Mode.All }
+        let finder: Option<sic.filter.Finder> = .None
+        if q.filter is .Some(f) {
+            if sic.filter.Filter.read(std.json.encode<str>(f), sic.filter.Features {})? is .Some(f) { finder = .Some(f.prepare(s, rules)?) }
+        }
+        let lists: Vec<Vec<Option<sic.index.Rows>>> = [[s.segment(i).rows(w) for w in distinct] for i in 0..s.segments()]
+        let words = Words.new(all)
+        for i in 0..lists.len() { words.count(index(s.segment(i), maps[i].view_of(), scale, distinct, lists[i])) }
+        words.weigh(filled.to_u32())
+        searcher.begin(10)
+        let total = 0u64
+        for i in 0..lists.len() {
+            let x = index(s.segment(i), maps[i].view_of(), scale, distinct, lists[i])
+            let within: Vec<u8> = []
+            if finder is .Some(f) { f.rows(s, i, mut room, mut within) }
+            searcher.search(x, i.to_u32(), words, mode, within)
+            if q.count { total += counter.count(x, mode, within) }
+        }
+        let hits = searcher.ranked()
+        body.clear()
+        body.push_str("{\"hits\":[")
+        for i in 0..hits.len() {
+            if i > 0 { body.push_byte(',') }
+            body.push_str(s.document(s.segment(hits[i].segment.to_u64()).global(hits[i].doc))? ?? "")
+        }
+        body.push_str("],\"query\":${std.json.encode<str>(q.text)},\"processingTimeMs\":${(std.perf.now_ns() - start) / 1_000_000},\"limit\":10,\"offset\":0,\"estimatedTotalHits\":$total}")
+        let took = std.perf.now_ns() - start
+        let told: Vec<str> = []
+        if q.tell { for h in hits { told.push("[${s.segment(h.segment.to_u64()).global(h.doc)},${h.score}]") } }
+        std.sys.Stdio.write_out("{\"took\":$took,\"count\":$total,\"bytes\":${body.len()},\"hits\":[${std.text.join(told, ",")}]}\n")?
+    }
+}
