@@ -4,9 +4,8 @@
     race.py questions RAW PUBLISHED      make WORK/boolean.json from what questions.py wrote, and from a JSON list of searches as they stand
                                          in articles, with the codes of other databases
     race.py check                        compare the counts of both sides
-    race.py warm|cold|once|many SIDE...  times of `elastic`, `sic`, `alone` (sic on one core), `until` (Elasticsearch counting up to
-                                         10,000) and `before` (an older sic, BEFORE in the environment), one after the other. `once` asks each question a single time on
-                                         a fresh server whose files aren't in memory. Ask for it three times: each goes first once
+    race.py warm|cold|many SIDE...       times of `elastic`, `sic`, `alone` (sic on one core), `until` (Elasticsearch counting up to
+                                         10,000) and `before` (an older sic, BEFORE in the environment), one after the other
     race.py again STEP SIDE              measure a side once more, keep nothing, and end with 1 if it's more than 15% from what is kept
     race.py tables SIC NAME              write the numbers to ../boolean.json and print them as tables. SIC is its commit, and
                                          the Elasticsearch measured under NAME is the one that counts
@@ -21,7 +20,7 @@ without the hours that Elasticsearch takes, after `again` has shown that the mac
 KINDS in the environment has the kinds of questions to ask, with `;` between them. WORK, SIC and BOOLEAN there are the folder of engines/race.py, sic, and the program that sic.boolean.main builds.
 The rest is as in engines/race.py. Results go to WORK/boolean-results.json.
 """
-import datetime, hashlib, itertools, json, multiprocessing, os, random, statistics, subprocess, sys
+import datetime, hashlib, json, multiprocessing, os, random, statistics, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../engines"))
 import machine, race
 from engines import Http
@@ -293,15 +292,13 @@ def evict(side):
         sys.exit(f"{side.label}: {left / 1e6:,.0f} of {whole / 1e6:,.0f} MB stay in memory, so another program has these files open. Give the race a copy of its own.")
 
 
-def cold(side, some, others, always=True):
+def cold(side, some, others):
     """Java is slow until it has compiled what it runs often, so both sides get other questions first."""
     side.start()
     ask, times, reads, refused, cpu = side.asker(), [], [], 0, 0
     possible(ask, others)
-    evict(side)
-    for q in some[-50:] if always else some:
-        if always:
-            evict(side)
+    for q in some[-50:]:
+        evict(side)
         before, began = side.read(), side.group.cpu()
         try:
             times.append(ask(None, q))
@@ -311,10 +308,6 @@ def cold(side, some, others, always=True):
         cpu += side.group.cpu() - began
         reads.append([b - a for a, b in zip(before, side.read())])
     return times, refused, {"read": statistics.fmean(r[0] for r in reads), "reads": statistics.fmean(r[1] for r in reads), **spent(cpu, times)} if reads else {}
-
-
-def once(side, some, others):
-    return cold(side, some, others, False)
 
 
 def client(side, some, seed, results):
@@ -345,10 +338,6 @@ def many(side, some, others):
     return times, len(some) - len(asked), {"a_second": sum(len(t) / s for t, _, s in found), "busy": len(busy), **spent(cpu, times)}
 
 
-def near(a, b, times):
-    return any(max(a[k], b[k]) < times * min(a[k], b[k]) for k in ("p50", "p95"))
-
-
 def measured(side, step, kind, some):
     """What is kept of a side, if it's still the same that would be measured now."""
     side.name = side.label + (f", {NAME}" if NAME and side.kind == "elastic" else "")
@@ -358,18 +347,13 @@ def measured(side, step, kind, some):
 
 
 def one_round(side, step, some, others):
+    """What a side does with one kind of question. Nothing if it refuses all of them."""
     try:
-        times, refused, more = {"warm": warm, "cold": cold, "once": once, "many": many}[step](side, some, others)
-        return {"times": times, "refused": refused, "more": more, "used": side.stop(), "date": datetime.date.today().isoformat()}
+        times, refused, more = {"warm": warm, "cold": cold, "many": many}[step](side, some, others)
+        used = side.stop()
+        return {**race.summary(times), "worst": max(times), "times": times, **more, "refused": refused, "used": used, "date": datetime.date.today().isoformat()} if times else None
     finally:
         side.stop()
-
-
-def summed(rounds):
-    """The middle of each question's times over all rounds."""
-    times = rounds[0]["times"] if len(rounds) == 1 else [statistics.median(t) for t in zip(*[r["times"] for r in rounds])]
-    more = {k: statistics.fmean(r["more"][k] for r in rounds) for k in rounds[0]["more"]}
-    return {**race.summary(times), "worst": max(times), "times": times, **more, "refused": rounds[-1]["refused"], "used": max((r["used"] for r in rounds), key=lambda u: u["peak"])}
 
 
 def told(kind, name, out):
@@ -377,23 +361,16 @@ def told(kind, name, out):
 
 
 def turn(sides, step, kind, some, others):
-    """One round of the sides that need one. Asked once is a single time that much can disturb, so there are three rounds, unless the
-    first shows that all sides are far apart. The same side differs by up to a half from one to the next."""
-    have = {side: measured(side, step, kind, some) for side in sides}
-    known = [x for x in have.values() if x]
-    apart = len(known) == len(sides) and not any(near(a, b, 1.5) for a, b in itertools.combinations(known, 2))
-    most = max(len(x.get("rounds", [])) for x in have.values()) % len(sides)
-    for side in sides[most:] + sides[:most]:
-        rounds = have[side].get("rounds", [])
-        if rounds and (step != "once" or apart or len(rounds) > 2):
+    """Measures the sides that need it, one after the other."""
+    for side in sides:
+        if measured(side, step, kind, some):
             continue
-        found = one_round(side, step, some, others)
-        if not found["times"]:
+        out = one_round(side, step, some, others)
+        if not out:
             print(f"{kind:20} {side.name:32} refused all", flush=True)
             continue
-        out = {**summed(rounds + [found]), "of": side.of, "rounds": rounds + [found]}
-        keep(side.name, step, {kind: out})
-        told(kind, side.name, summed([found]))
+        keep(side.name, step, {kind: {**out, "of": side.of}})
+        told(kind, side.name, out)
 
 
 def again(side, step, kind, some, others):
@@ -401,7 +378,7 @@ def again(side, step, kind, some, others):
     before = measured(side, step, kind, some)
     if not before:
         sys.exit(f"{side.name} isn't measured for {kind}")
-    now = summed([one_round(side, step, some, others)])
+    now = one_round(side, step, some, others)
     [told(kind, side.name, x) for x in (before, now)]
     return all(max(before[k], now[k]) <= 1.15 * min(before[k], now[k]) for k in ("p50", "p95"))
 
@@ -417,7 +394,7 @@ def tables(commit, state):
             for kind, text in NAMES.items():
                 x = kinds.get(kind, {})
                 if "p50" in x:
-                    dates.setdefault(name, set()).update(r["date"] for r in x["rounds"])
+                    dates.setdefault(name, set()).add(x["date"])
                     searches.setdefault(text, {}).setdefault(name, {})[how] = [round(x["a_second"]), None] if step == "many" else [round(x["p50"], 2), round(x["p95"], 2)]
                     worst.setdefault(text, {}).setdefault(name, {})[how] = round(x["worst"], 1)
                     if "cpu" in x:
@@ -431,7 +408,7 @@ def tables(commit, state):
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../boolean.json"), "w") as f:
         json.dump({"sic": commit, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "cpu": cpu, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
     print("memory", memory, "disk", disk)
-    for how in ("once", "warm", "cold", "clients"):
+    for how in ("warm", "cold", "clients"):
         print(f"\n{how}\n\n| | " + " | ".join(names.values()) + " |\n|---|" + "---:|" * len(names))
         for kind, x in searches.items():
             cells = [x.get(name, {}).get(how) for name in names.values()]
