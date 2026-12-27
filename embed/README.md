@@ -19,6 +19,8 @@ model.embed("Represent this sentence for searching relevant passages: $question"
   `pytorch_model.bin`, and, if there are any, `1_Pooling/config.json` and `2_Dense/model.safetensors`.
   If that last layer makes vectors longer than the model's own, they come in as many numbers as the
   model has, turned so that all angles and lengths stay.
+  With `rounded: true` it keeps the numbers in 8 bits. The file is then a quarter as large and texts take
+  a fraction of the time, for vectors that differ by about 0.003 of a cosine.
   It runs BERT, XLM-RoBERTa and ModernBERT, each with any of these tokenizers: WordPiece, with capitals
   and accents or without both, that of XLM-RoBERTa, that of ModernBERT and that of Gemma. Other
   transformers and tokenizers are refused, and so are models that use another function than GELU.
@@ -29,6 +31,23 @@ model.embed("Represent this sentence for searching relevant passages: $question"
 - `Encoder.pooling` says how the pieces' vectors become one, and can be set to another way.
 - `Tokenizer.pack(json)` lays out a tokenizer, and `Tokenizer.open(bytes)` uses it from there.
   `Pieces.read(tokenizer, text)` gives the numbers of the word pieces alone.
+
+## Numbers of 8 bits
+
+A model that's rounded when it's prepared multiplies bytes. Each row on its way through the model is
+rounded to 255 steps between its own least and largest number, and the sums are exact, so a text gets the
+same vector, bit by bit, on every processor. The last matrix and what's added or normalised stays in
+single precision. [rounded.blood](rounded.blood) has three ways to multiply, all with the same result, and
+opening a model finds the fastest with a small trial:
+
+| | products at once in one core's register | needs |
+|---|---|---|
+| Arm | 16 | nothing: every Mac with Apple's processors has it |
+| AVX-512 with VNNI | 64 | `BLOOD_CPU=native` or the processor's name when building |
+| AVX2 | 16, in twice the steps | nothing: the default on x86-64 |
+
+A program built by Blood uses the instructions it was built for and can't look for others when it starts.
+So on x86-64 there have to be two builds to serve every processor well.
 
 [quality.md](quality.md) compares models and sizes of vectors on scientific papers.
 
