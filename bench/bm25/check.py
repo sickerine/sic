@@ -18,7 +18,7 @@ def split(lines):
 
 
 records = split(open(file, "rb").read())
-rows = [r["text"].split("\n")[:-1] for r in records]
+rows = [[w for w in r["text"].split("\n")[:-1] if w != "."] for r in records]
 lists = collections.defaultdict(dict)
 for d, words in enumerate(rows):
     for w, n in collections.Counter(words).items():
@@ -59,7 +59,7 @@ while len(questions) < count:
     if text:
         at = chance.randrange(len(text))
         questions.append({"title": " ".join(text[at:at + chance.choice([1, 2, 3, 5, 12])])})
-questions = [(q["title"], q["text"].split("\n")[:-1]) for q in split("\n".join(map(json.dumps, questions)).encode() + b"\n")]
+questions = [(q["title"], [w for w in q["text"].split("\n")[:-1] if w != "."]) for q in split("\n".join(map(json.dumps, questions)).encode() + b"\n")]
 program = subprocess.Popen([lucene, "answer", store, side, '["publication_year","type","cited_by_count"]'],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 program.stdout.readline()
