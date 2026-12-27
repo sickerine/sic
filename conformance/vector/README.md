@@ -1,5 +1,6 @@
 # Vector comparisons
 
+For supplied vectors over HTTP at 10,000 to one million rows, see [the server comparison](supplied.md).
 For clustered search on title and word embeddings, see [real vector measurements](scale.md).
 For combined keyword and vector quality, see [judged retrieval](judged.md).
 

@@ -105,7 +105,7 @@ In what the server itself does:
 
 - Chat completions: a token whose filter doesn't fit the index makes Meilisearch drop the connection, and sic answers with a 400 that says why. An unusable `baseUrl` ends Meilisearch's stream without a word, and sic's with an error event. A message written as a list instead of an object is refused in other words, and a redirected request has no `Referer`. sic answers at most 64 chats at once, then 503, and drops a client that takes nothing for a minute.
 - Searches in other instances: one that sends its answer too slowly ends in `remote_timeout`, not `bad_response`, and a hit from it whose `indexUid` is `null` isn't shown.
-- Bodies: sic also takes `Content-Encoding: zstd`, which Meilisearch ignores, and gzip in several parts, which it refuses. It refuses a deflate or Brotli body that's cut off, where Meilisearch goes on with what it could read.
+- Bodies: sic also takes `Content-Encoding: zstd`, which Meilisearch ignores, and gzip in several parts, which it refuses. It refuses a deflate or Brotli body that's cut off, where Meilisearch goes on with what it could read. Of deflate it takes one that stops right after a flush, or before the end of its checksum, for nothing is missing then; of Brotli it can't tell.
 - `/tasks/stream` sends each change once.
 - Starting: sic refuses to start with the options for snapshots in S3 (`--s3-…`) or for TLS (`--ssl-…`), which it doesn't have yet. A mistake in the configuration file is told with the name of the option instead of its line. An unknown word in `--experimental-config-embedder-failure-modes` is refused like any wrong value, where Meilisearch panics.
 - `/mcp`: the tools are described in other words and without `inlineRule`, and the last digits of a number may differ.
