@@ -94,7 +94,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
 | `files/N` | the documents of a task that isn't done |
 | `models` | what `huggingFace` embedders run |
-| `attempt` | what the current batch is, for the case that the server breaks down with it, see [attempt.blood](attempt.blood). It may be lost when the machine stops |
+| `attempt` | what the current batch is, for the case that the server breaks down with it, and how far the log was safe, see [attempt.blood](attempt.blood). It may be lost when the machine stops |
 | `scratch`, `log.new` | only there while something is made |
 | `importing` | there while a start makes all this from a dump or a snapshot, so that the next one clears it away if that was cut short |
 
@@ -106,8 +106,10 @@ What was never synced may be gone or in pieces after a crash, and a start cuts i
 says up to where the log is safe. If a start finds something before such a point that can't be read, or an index that the log
 doesn't know, or no log beside indexes and files, it fails, says which file and byte, and changes nothing. So the log also has
 the number of an index before its folder is made. An index is only ever removed because a log with all of this says that it
-was deleted, or that its first batch never ended. A log that was cut short between two records, and has all indexes, can't be
-told from one that ends there.
+was deleted, or that its first batch never ended. `attempt` tells each start up to where the log was safe when the last batch
+began, so a log that was cut short before that, or is an old copy, is refused too. What was cut from the last batch on, or
+without `attempt`, can't be told from what never was. An index that lost its manifest or folder fails by itself: every
+request and task for it, until it's deleted.
 
 When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
 what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
