@@ -29,6 +29,12 @@ only “sunflower” in its title. The joined spelling now wins for that documen
 it for attributeRank. The first document now scores 289/324. This happens in Meilisearch 1.60.1
 even though its dictionary and the first document have not changed.
 
+There is also a bucket effect for a phrase followed by a frequent prefix.
+Meilisearch checks whether the phrase occurs in the bucket before looking
+up its last word next to the prefix. The lookup covers the whole bucket.
+For example, “america in town” can let “american hills far away in india”
+score the pair “in india” when searching for `americain in`.
+
 `Source.union(words, window)` supplies the live document numbers of the union, in
 ascending order. Use `snapshot.union(words).window(snapshot, window).docs` with a cursor
 reused for consecutive windows. Frequency and split decisions are made before ranking.
