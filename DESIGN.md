@@ -23,6 +23,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 | Package | What it does |
 |---|---|
+| `dictionaries` | The words of languages that don't put spaces between them. |
 | `text` | Splits text into words the way charabia does: normalizing, scripts and languages, separators, dictionaries, stop words. Also finds words again in the original text, for highlighting and cropping. |
 | `documents` | Stored documents: a model learned from a sample, and each document as one short string of bits that can be read alone. |
 | `index` | One index on disk: segments, the dictionary of words, postings with positions, columns for filtering and sorting, stored documents, writing, merging, snapshots. |
