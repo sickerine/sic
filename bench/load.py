@@ -99,23 +99,24 @@ def memory(engine):
 
 
 def switches(engine):
-    """How often its threads have been woken so far, or have given way."""
-    count = 0
+    """How often each of its threads has been woken so far, or has given way."""
+    found = {}
     for pid in engine.group.processes():
         for path in glob.glob(f"/proc/{pid}/task/*/status"):
             try:
-                count += sum(map(int, re.findall(r"ctxt_switches:\s*(\d+)", open(path).read())))
+                found[path] = sum(map(int, re.findall(r"ctxt_switches:\s*(\d+)", open(path).read())))
             except OSError:
                 pass
-    return count
+    return found
 
 
 def rest(engine, seconds):
-    """What it uses while nobody asks."""
-    cpu, woken, began = engine.group.cpu(), switches(engine), machine.now()
+    """What it uses while nobody asks. Threads that end meanwhile aren't in the wakeups."""
+    cpu, before, began = engine.group.cpu(), switches(engine), machine.now()
     time.sleep(seconds)
     took = machine.now() - began
-    return {"seconds": took, "cpu_ms_a_minute": (engine.group.cpu() - cpu) * 60000 / took, "wakeups_a_second": (switches(engine) - woken) / took}
+    woken = sum(n - before.get(path, 0) for path, n in switches(engine).items())
+    return {"seconds": took, "cpu_ms_a_minute": (engine.group.cpu() - cpu) * 60000 / took, "wakeups_a_second": woken / took}
 
 
 def simple(engine, q):
