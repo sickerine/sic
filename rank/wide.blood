@@ -192,6 +192,8 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
             job.order[begin] != "proximity" || job.order[begin + 1] != "attributeRank" || job.order[begin + 2] != "wordPosition" { return top }
         return job.best_prefix(s, disk, settings, q, p, graph, base, begin, k, known)
     }
+    // Neighbours in the best field are rare if they don't fill the page. Then all rows are read at once.
+    let tried = false
     // A page with perfect proximity and field rank can only lose
     // to other matches in the best field. For a common pair, check
     // both field bitmaps before loading any positions.
@@ -216,6 +218,7 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
                 else if p.terms[0].forms.len() == 1 && try_starts(settings, estimate, k) { 0 }
                 else if summary { 1 }
                 else { base.maxima[typo + 3].to_u64() - 1 }
+            tried = true
             while !settings.over(job.start) {
                 let (first, through) = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, bound)
                 if first.best.len() == k && first.best[k - 1].costs[typo + 1] == 0 && first.best[k - 1].costs[typo + 2] == 0 {
@@ -237,6 +240,7 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
     if q.fields.is_none() && !joined && !split && leading && !all && known.is_empty() && p.count == 2 && edits == 0 &&
         sort == typo + 3 && job.order[typo + 1] == "proximity" && job.order[typo + 2] == "attributeRank" &&
         settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0 && p.words[0] != p.words[p.terms[1].forms[0].words[0]] {
+        tried = true
         let found = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, [], p.overlap(disk.len()).1).0
         if found.best.len() == k && found.best[k - 1].costs[typo + 1] == 0 { return found }
     }
@@ -245,7 +249,7 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
                     else { job.foremost(s, disk, settings, q, p, graph, base, sort, begin, selected, k) }
         if found is .Some(top) { return top }
     }
-    let result = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, known).0
+    let result = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, known, 0, known.is_empty() && !tried).0
     // Only the cheapest edit class has a fixed spelling restriction
     // for every term. A more expensive winner needs the whole tie to
     // determine which spellings the rules after typo can still use.
@@ -479,10 +483,27 @@ priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64) -> Vec<u64>
 
 // Only a whole field can beat a literal prefix with every other
 // cost at its minimum. Ties go to earlier documents.
-priv fn Candidate.needs_whole(c: Candidate, start: u64, exact: u64, end: u64) -> bool {
+fn Candidate.needs_whole(c: Candidate, start: u64, exact: u64, end: u64) -> bool {
     if exact == MOST_RULES || c.costs[exact] != 1 { return false }
     for i in start..end { if i != exact && c.costs[i] != 0 { return false } }
     true
+}
+
+/// Leaves the rows that have a field as long as the literal words, of which `shortest` has the fewest rows.
+fn Literal.only_whole(literal: Literal, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, shortest: u64, mut bits: Vec<u64>) {
+    if literal.count == 1 {
+        let possible = p.cursors[shortest].possible_whole(disk, w)
+        for j in 0..bits.len() { bits[j] &= possible[j] }
+        if !bits.any({ x => x != 0 }) { return }
+    }
+    let possible = Vec.filled<u64>(bits.len(), 0)
+    p.cursors[shortest].counted(disk, w, bits) { id, _, _, _, count =>
+        if literal.fills(count) {
+            let row = (id - w.start).to_u64()
+            possible[row >> 6] |= 1u64 << (row & 63)
+        }
+    }
+    bits = move possible
 }
 
 // A short prefix can span thousands of lists. Check the preceding
@@ -509,6 +530,18 @@ priv fn Pending.keep(mut x: Pending, d: Document, n: u64, end: u64) {
     }
     x.rows.ids.push(d.id)
     x.rows.lists = x.rows.ids.len()
+}
+
+/// Leaves the first `n` rows, give or take a few, and returns the others. None if they're not worth another turn.
+fn part(mut bits: Vec<u64>, n: u64) -> Vec<u64> {
+    let (seen, j) = (0u64, 0u64)
+    while j < bits.len() && seen < n { seen += bits[j].popcount(); j += 1 }
+    let others = 0u64
+    for i in j..bits.len() { others += bits[i].popcount() }
+    if others < n { return [] }
+    let rest = Vec.filled<u64>(bits.len(), 0)
+    for i in j..bits.len() { rest[i] = std.mem.replace(mut bits[i], 0) }
+    rest
 }
 
 // Only the surviving rows have position lists. A prefix sum per
@@ -568,9 +601,11 @@ fn open_rows<S: ?Discard + Source>(s: S, w: sic.index.Window, selected: [u32], k
 }
 
 // Return the page and the greatest position cost covered in every window. With `among` only documents that have both words in
-// the best field count, of about so many that have them anywhere. It gives up early if that's not likely to fill the page.
+// the best field count, of about so many that have them anywhere. It gives up early if that's not likely to fill the page. With
+// `parts` a pair reads a few rows first.
 fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query,
-    p: Plan, graph: Graph, base: Candidate, sort: u64, start: u64, selected: [u32], k: u64, limit: u64, known: [u32] = [], among: u64 = 0) -> (Top, u64) {
+    p: Plan, graph: Graph, base: Candidate, sort: u64, start: u64, selected: [u32], k: u64, limit: u64, known: [u32] = [], among: u64 = 0,
+    parts: bool = false) -> (Top, u64) {
     let first = limit != GAP
     let within = among != 0
     let literal = graph.literal(p)
@@ -653,26 +688,38 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     }
     let rows = Places.of(disk)
     let scanned = 0u64
+    // The rows of the window that weren't looked at yet, and how many come next.
+    let rest: Vec<u64> = []
+    let stretch = 64 * std.num.max(k, 1)
+    let by_parts = parts && consecutive
     while true {
         if expired || settings.over(job.start) { break }
-        let n = scanned
+        let again = !rest.is_empty()
+        let n = if again { scanned - 1 } else { scanned }
         let flush = pending.full(n, disk.windows())
-        if !flush && n == disk.windows() { break }
+        if !flush && !again && n == disk.windows() { break }
         let w = sic.index.Window.new(if flush { pending.start } else { n })
-        let bits: Vec<u64> = []
+        let bits = std.mem.replace(mut rest, [])
         let narrow = false
         if flush {
             pending.finish(p, disk, begin, mut rows)
         } else {
-            scanned += 1
-            // If the whole bucket fit, its rows have already passed
-            // the filter and met every term at the minimum edit cost.
-            if !known.is_empty() {
-                if next == known.len { break }
-                if known[next].to_u64() >= w.end { continue }
+            if !again {
+                scanned += 1
+                // If the whole bucket fit, its rows have already passed
+                // the filter and met every term at the minimum edit cost.
+                if !known.is_empty() {
+                    if next == known.len { break }
+                    if known[next].to_u64() >= w.end { continue }
+                }
+                bits = open_rows(s, w, selected, known, mut next)
+                if !bits.any({ x => x != 0 }) { continue }
             }
-            bits = open_rows(s, w, selected, known, mut next)
-            if !bits.any({ x => x != 0 }) { continue }
+            // A few rows of a common pair can fill the page so well that hardly any of the others have to be read.
+            if by_parts && need_whole && stretch < 65536 {
+                rest = part(mut bits, stretch)
+                stretch *= 2
+            }
             // Only a whole field can beat this page. Each literal must
             // occur in that field, so probe the shortest list for its length.
             let tested = need_whole && test_start
@@ -682,19 +729,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                     for j in 0..bits.len() { bits[j] &= starts[j] }
                     if !bits.any({ x => x != 0 }) { continue }
                 }
-                if literal.count == 1 {
-                    let possible = p.cursors[shortest].possible_whole(disk, w)
-                    for j in 0..bits.len() { bits[j] &= possible[j] }
-                    if !bits.any({ x => x != 0 }) { continue }
-                }
-                let possible = Vec.filled<u64>(bits.len(), 0)
-                p.cursors[shortest].counted(disk, w, bits) { id, _, _, _, count =>
-                    if literal.fills(count) {
-                        let row = (id - w.start).to_u64()
-                        possible[row >> 6] |= 1u64 << (row & 63)
-                    }
-                }
-                bits = move possible
+                literal.only_whole(p, disk, w, shortest, mut bits)
                 if !bits.any({ x => x != 0 }) { continue }
             }
             // A later document with just an extension can at best tie a
@@ -724,7 +759,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             for t in p.terms {
                 if partial && t.first + 1 == p.count { break }
                 if tested && t.first == 0 { continue }
-                if steps || !known.is_empty() && !ranked { break }
+                if steps || (again || !known.is_empty()) && !ranked { break }
                 // To tie a literal prefix, the second word has to occur at
                 // its own query position. This can be a different field from
                 // either word's best field or their adjacent occurrences.
@@ -812,6 +847,10 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                     pending.keep(d, n, begin)
                 }
                 continue
+            }
+            if by_parts && !need_whole && stretch < 65536 {
+                rest = part(mut bits, stretch)
+                stretch *= 4
             }
             let count = 0u64
             if consecutive { for mask in bits { count += mask.popcount() } }
