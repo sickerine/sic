@@ -320,9 +320,11 @@ class Maker:
         if name == "proximityPrecision":
             return self.pick("byWord", "byAttribute")
         if name == "typoTolerance":
+            # Where only words without typos begin with it, Meilisearch takes 1,000 words for a beginning.
             return self.parts({
-                "enabled": self.chance(0.7), "disableOnWords": words(3), "disableOnAttributes": self.some(self.names, 0, 2),
-                **({} if self.begun else {"disableOnNumbers": self.chance(0.5)}),
+                "enabled": self.chance(0.7), "disableOnWords": words(3),
+                **({} if self.large else {"disableOnAttributes": self.some(self.names, 0, 2)}),
+                **({} if self.large or self.begun else {"disableOnNumbers": self.chance(0.5)}),
                 "minWordSizeForTypos": self.parts({"oneTypo": size(0, 6), "twoTypos": size(4, 10)})})
         if name == "wordPosition":
             return self.parts({"enabled": self.chance(0.5)})
@@ -337,7 +339,7 @@ class Maker:
                            **self.parts({"distribution": {"mean": 0.5, "sigma": self.pick(0.1, 0.3)}}, 0.2)}
                     for name, count in self.dimensions.items()}
         if name == "searchCutoffMs":
-            return 600000 if self.large else self.pick(5000, 60000, None)
+            return None if self.large else self.pick(5000, 60000, None)
         if name == "localizedAttributes":
             return [{"locales": self.some(self.locales, 0, 2), "attributePatterns": [self.pattern() for _ in range(size(1, 2))]}
                     for _ in range(size(1, 2))]
@@ -367,14 +369,18 @@ class Maker:
             self.unfindable |= set(filter(None, before)) - {name for name in self.allowed(name) if not self.unsearchable(name)}
         value = self.setting(name)
         if name == "stopWords":
-            # Synonyms that were there before keep working for a word that becomes a stop word.
-            value = [word for word in value if word not in json.dumps(self.current.get("synonyms"), ensure_ascii=False)]
+            # Synonyms that were there before keep working for a word that becomes a stop word, and don't start to when it no longer is one.
+            synonyms = json.dumps(self.current.get("synonyms"), ensure_ascii=False)
+            value = [word for word in value if word not in synonyms]
+            value += [word for word in self.current.get(name) or [] if word in synonyms]
         self.current[name] = value
         return self.current[name]
 
     def settings(self, index="a"):
         often = {"filterableAttributes": 0.95, "sortableAttributes": 0.9, "searchableAttributes": 0.6, "rankingRules": 0.5,
                  "embedders": 0.25, "distinctAttribute": 0.12, "displayedAttributes": 0.15, "pagination": 0.12}
+        if self.large:
+            often["rankingRules"] = 0.85
         make = self.set if index == "a" else self.setting
         # Among thousands of vectors Meilisearch's search for the nearest misses some.
         never = [name for name, no in {"embedders": index != "a" or self.large or self.given, "distinctAttribute": self.several}.items() if no]

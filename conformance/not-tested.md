@@ -49,7 +49,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - search rules, foreign keys, personalization and editing documents by function, which `server/rules.py`, `server/foreign.py`, `server/personal.py` and `tasks/scripts.py` compare; other experimental features than `containsFilter` and, with `--network`, `network`;
 - `documents/fetch` with `useNetwork`, sorted by distance: putting together what the servers send, Meilisearch takes the farther document first, also when the nearest are asked for, and goes by the type of `_geo` when some coordinates are strings. sic does the same for numbers, and goes by the distance for strings too;
 - networks of more than two servers, and servers that answer slowly or stop while they do;
-- several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;
+- several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes this is rare: 2,880 searches among up to 450 documents found exactly the nearest, but in the 145,000 requests of two longer runs one search with a filter left out the nearest document, and found it when asked again. `--large` leaves vectors out;
 - `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
 - `rankingScoreThreshold` with such documents: `totalHits` then depends on `hitsPerPage` in Meilisearch, 11 for one per page and 26 for sixty. With one vector each it doesn't;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
@@ -57,18 +57,19 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - another number of `dimensions` for an embedder with documents: Meilisearch keeps the old vectors, and refuses searches of the new length until the first new vector comes. sic drops those that don't fit;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
 - searches right after a change of settings that changes the words, when 100 words or more begin the same way: Meilisearch keeps the documents and positions it noted for that beginning. With no searchable field left it still counts 1,000 hits, and shows none. `--large` switches `prefixSearch` off and on again after such a change, which puts it right;
+- the last word of a search as a beginning, when more than 1,000 words start with it and fewer than 100 of those may have typos, because of `disableOnNumbers` or `disableOnAttributes`: Meilisearch then finds the first 1,000 words only. Of 2,500 numbers from 10000 up, `1` finds 1,000, but all of them if the setting came after the documents, or without it. sic finds them all. Beginnings of more than four bytes always stop at 1,000 words, in sic too;
 - documents with both `"deep": {"key": …}` and `"deep.key"`: Meilisearch counts the words of `deep.key` in the order of the document, until settings or a part of the document change. Then both start at the first position. sic goes by which form its index saw first;
 - a `maxValuesPerFacet` of 0 with thousands of documents: Meilisearch then shows some values anyway;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
-- words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round;
-- CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
+- words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round. Then they stay off when the word stops being a stop word, until the synonyms are set again;
+- CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times). With `--large` it's the usual 1.5 seconds, and an answer that sic had to cut short counts as a difference, unless Meilisearch needed as long.
 
 What it lets differ, because Meilisearch itself isn't consistent there:
 
 - times and durations, `requestUid`, `showPerformanceDetails`, and the version's commit;
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
-- which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
+- which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times or settings changed after them. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
 - which embedder is named, when several have missing or bad vectors, and which document, when several have none: Meilisearch goes through them in random order;
 - whether `facets: ["*"]` lists `_geo.lat` and `_geo.lng` without values: Meilisearch does once a document had them, even if `skipCreation` kept it out;
 - the place shown for a sort by distance, when several documents are equally far away. The distance has to agree;
