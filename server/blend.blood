@@ -16,14 +16,42 @@ struct Stuck { error: sic.tasks.Error, query: Option<u64> = .None }
 
 /// A hit and where it's from.
 struct Ranked {
-    /// The index, by its place among those searched, and the search.
+    /// The index, by its place among those searched, and the search, by its place among ours and by the number the client knows.
     index: u64
     query: u64
+    number: u64 = 0
     hit: sic.rank.Hit
+    /// Its score times the weight of the search.
+    worth: f64 = 0.0
     /// What it's compared by with hits of other searches, if there are any.
     marks: Vec<Mark> = []
     /// What a rule did to it.
     act: Option<Act> = .None
+    /// Which guest it is, if it's from another instance.
+    guest: Option<u64> = .None
+}
+
+/// The part others have in a search.
+struct Party {
+    errands: Vec<Errand> = []
+    /// Whether the search goes by instances at all, even if by ours only, and our name.
+    on: bool = false
+    me: Option<str> = .None
+}
+
+/// What the searches in our own indexes come to before it's one list.
+priv struct Haul {
+    uids: Vec<str> = []
+    /// The hits of each index, and all documents that were found.
+    streams: Vec<Vec<Ranked>> = []
+    chosen: Vec<Chosen> = []
+    /// What each search sorts by.
+    sorts: Vec<Option<sic.filter.Sort>>
+    /// Facets with the first index that has them and its order.
+    orders: Vec<(str, str, str)> = []
+    /// How many words each search left out for its hits, and whether the pages of an index weren't in memory yet.
+    lacking: Vec<Option<u64>>
+    cold: Vec<bool> = []
 }
 
 /// What came of the searches besides the hits.
@@ -38,6 +66,12 @@ struct Found {
     semantic: Option<u64> = .None
     vectors: Vec<(u64, Vec<f32>)> = []
     steps: Steps = Steps {}
+    /// How many milliseconds any other instance took at most and we waited for it when we were done, the primary keys of their
+    /// indexes, and what went wrong with whom.
+    took: u64 = 0
+    waited: i64 = 0
+    far_keys: Vec<(str, str, str)> = []
+    absent: Vec<(str, sic.tasks.Error)> = []
 }
 
 /// How the hits of a search are shown.
@@ -174,38 +208,169 @@ impl sic.rank.Columns for Lens {
 }
 
 /// Searches, adds the hits that are wanted to `out` as a list, and gives the rest. The filters are those of the searches, read.
-fn Blend.find(b: Blend, app: App, e: sic.tasks.Engine, wishes: [Wish], filters: [Option<sic.filter.Filter>], mut out: std.bytes.Bytes) -> Found
+fn Blend.find(b: Blend, app: App, e: sic.tasks.Engine, wishes: [Wish], filters: [Option<sic.filter.Filter>], party: Party, mut out: std.bytes.Bytes) -> Found
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.tasks.Tasks, std.Log } fails { Stuck }
 {
     let found = Found { steps: Steps.start(b.timed) }
-    for i in 0..wishes.len() { wishes[i].check_network(e.features()) catch { x => fail Stuck { error: x, query: .Some(i) } } }
     let subjects: Vec<Subject> = Vec.new_linear()
     defer Vec.drain_with(move subjects) { move s => app.done(move s) }
-    let uids: Vec<str> = []
-    for w in wishes { if !uids.contains(w.uid) { uids.push(w.uid.clone()) } }
-    uids.sort()
-    let cold = Vec.filled<bool>(uids.len(), false)
-    let alone = wishes.len() == 1
+    let alone = wishes.len() == 1 && !party.on && !b.asked
     let cut = b.cut(alone)
+    let (skip, take) = b.range()
+    let most = std.u64.saturating_add(skip, take)
+    let haul = Haul { sorts: [.None for w in wishes], lacking: [.None for w in wishes] }
+    let replies: Vec<Reply> = []
+    if party.errands.is_empty() { b.look(app, e, wishes, filters, alone, mut cut, mut subjects, mut haul, mut found)? } else {
+        if !b.patient { fail Stuck { error: elsewhere() } }
+        // The others search while we do.
+        scope {
+            let asking = fork { ask_all(party.errands) }
+            let done = try b.look(app, e, wishes, filters, alone, mut cut, mut subjects, mut haul, mut found)
+            if done is .Err(x) {
+                std.tasks.Task.cancel(move asking)
+                fail x
+            }
+            let done_at = std.sys.Clock.now()
+            replies = std.tasks.Task.join_ok(move asking)
+            found.waited = ((std.sys.Clock.now() - done_at) / 1_000_000).to_i64()
+        }
+        found.steps.end("wait for remote")
+    }
+    let guests: Vec<Guest> = []
+    let visits: Vec<Visit> = []
+    for r in replies {
+        let got = try {
+            let v = match r.answer { .Ok(v) => v.clone(), .Err(x) => fail x.clone() }
+            read_visit(r.from, v, mut guests)?
+        } catch { x => { found.absent.push((r.from.clone(), x)); continue } }
+        haul.streams.push(got.1.clone())
+        found.total += got.0.total
+        found.took = std.num.max(found.took, got.0.took)
+        found.vectors.append_cloned(got.0.vectors)
+        for k in got.0.keys { found.far_keys.push((r.from.clone(), k.0.clone(), k.1.clone())) }
+        visits.push(got.0.clone())
+    }
+    let pins: Vec<Ranked> = []
+    if !alone { for k in 0..haul.streams.len() { for p in pull_pins(mut haul.streams[k]) { pins.push(p.clone()) } } }
+    let rows = if alone { haul.streams[0].clone() } else { merge_ranked(haul.streams) }
+    let rejected: Vec<Ranked> = []
+    if !alone && b.distinct is .Some(field) {
+        // Within an index each value is there once already.
+        let seen: Set<str> = Set.new<str>()
+        let kept: Vec<Ranked> = []
+        for r in rows {
+            // What another instance is only told besides the hit doesn't count here in Meilisearch.
+            let keys = if r.guest is .Some(g) { guests[g].keys(field) } else if b.asked { keys_in(subjects[r.index].values_of(r.hit.doc, wishes[r.query], []), field) }
+                else { written_keys(subjects[r.index].reader.snapshot, field, r.hit.doc) }
+            if is_new(keys, mut seen) { kept.push(r.clone()); continue }
+            if found.total > 0 { found.total -= 1 }
+            rejected.push(r.clone())
+        }
+        rows = kept
+    }
+    let from = if cut { 0u64 } else { std.num.min(skip, rows.len()) }
+    let to = std.num.min(std.u64.saturating_add(from, take), rows.len())
+    if found.semantic is .Some(_) {
+        // With documents in places of their own, those before the page count too.
+        let first = if pins.len() > 0 || rows.any({ r => r.act is .Some(.Pinned { .. }) }) { 0u64 } else { from }
+        let n: u64 = 0
+        for r in rows[first..to] { if is_semantic(r.hit) || r.guest is .Some(_) && r.marks.any({ m => m is .Score { meant: true, .. } }) { n += 1 } }
+        found.semantic = .Some(n)
+    }
+    if pins.len() > 0 {
+        sort_pins(mut pins)
+        rows = with_pins(rows, pins, most)
+    }
+    found.steps.end("merge")
+    for k in 0..haul.uids.len() {
+        let .Some(names) = b.facets_of(haul.uids[k]) else { continue }
+        let s: view Subject = subjects[k]
+        let counted = s.count(names, haul.chosen[k]) catch { x => fail Stuck { error: b.about_facets(haul.uids[k], x) } }
+        found.facets.push((haul.uids[k].clone(), counted))
+    }
+    for v in visits { for f in v.facets { add_index(mut found.facets, f) } }
+    if party.on {
+        found.facets.sort_by { a, b => a.0.cmp(b.0) }
+        if !b.merged { for i in 0..found.facets.len() { b.arrange(app, e, found.facets[i].0.clone(), mut found.facets[i].1) } }
+    }
+    if b.merged && found.facets.len() > 0 {
+        found.merged = .Some(merge_facets(found.facets, haul.orders, b.most))
+        found.facets = []
+    }
+    // Meilisearch puts the values in order first, and takes those of a hit from all facets that are one, whether it was counted or not.
+    if rejected.len() > 0 && (found.facets.len() > 0 || found.merged is .Some(_)) {
+        let gone: Vec<(str, std.json.Value)> = []
+        for r in rejected {
+            if r.guest is .Some(g) { for v in guests[g].values() { gone.push((guests[g].uid.clone(), v.clone())) }; continue }
+            let s: view Subject = subjects[r.index]
+            let more: Vec<str> = if b.asked { Vec.new() } else { b.needs(s) }
+            gone.push((s.uid.clone(), s.values_of(r.hit.doc, wishes[r.query], more)))
+        }
+        if found.merged is .Some(all) {
+            let less = all.clone()
+            leave_out(mut less, [g.1.clone() for g in gone])
+            found.merged = .Some(less)
+        }
+        for i in 0..found.facets.len() { leave_out(mut found.facets[i].1, [g.1.clone() for g in gone if g.0 == found.facets[i].0]) }
+    }
+    if b.facets.len() > 0 { found.steps.end("execute local > facet distribution") }
+    if b.personal { need_feature(false, "personalization", "reranking search results", "orgs/meilisearch/discussions/866") catch { x => fail Stuck { error: x } } }
+    out.push_byte('[')
+    from = if cut { 0u64 } else { std.num.min(skip, rows.len()) }
+    to = std.num.min(std.u64.saturating_add(from, take), rows.len())
+    for k in 0..haul.cold.len() {
+        if haul.cold[k] { subjects[k].reader.snapshot.prefetch_documents([rows[n].hit.doc for n in from..to if rows[n].guest is .None && rows[n].index == k]) }
+    }
+    // How the hits of each search are shown, once there is one.
+    let formats: Vec<Option<u64>> = [.None for w in wishes]
+    let looks: Vec<Look> = []
+    let more: Vec<Vec<str>> = []
+    for k in 0..haul.uids.len() { more.push(if b.asked { b.needs(subjects[k]) } else { [] }) }
+    for n in from..to {
+        let r = rows[n]
+        if n > from { out.push_byte(',') }
+        if r.guest is .Some(g) { guests[g].push(mut out); continue }
+        let s: view Subject = subjects[r.index]
+        let w = wishes[r.query]
+        if formats[r.query] is .None {
+            let pick = Pick.shown(w.retrieve, s.tuned.shown, Vectors.asked(w.vectors), s.reader.snapshot)
+            formats[r.query] = .Some(looks.len())
+            if w.format is .Some(f) {
+                let own = s.formatter(w, f, pick, haul.lacking[r.query])
+                looks.push(Look { marked: Pick.shown(own.needs_only(), s.tuned.shown, .Other, s.reader.snapshot), formatters: [move own], pick })
+            } else { looks.push(Look { pick, marked: Pick.shown(.Some([]), s.tuned.shown, .None, s.reader.snapshot), formatters: [] }) }
+        }
+        if formats[r.query] is .Some(i) && haul.sorts[r.query] is .Some(sort) {
+            s.push_hit(r, w, mut looks[i].pick, sort, if b.told || party.on { .Some(b.tag(s, r, more[r.index], looks[i].pick, party)) } else { .None }, mut out) catch { x => fail Stuck { error: x, query: .Some(r.number) } }
+            if looks[i].formatters.len() > 0 { s.push_format(r.hit.doc, w, mut looks[i], mut out) catch { x => fail Stuck { error: x, query: .Some(r.number) } } }
+            s.push_scores(r.hit, r.act, w, sort, mut out)
+        }
+    }
+    out.push_byte(']')
+    found.steps.end("execute local > format")
+    found
+}
+
+/// Searches our own indexes. `cut` becomes false if the hits before the page are needed.
+priv fn Blend.look(b: Blend, app: App, e: sic.tasks.Engine, wishes: [Wish], filters: [Option<sic.filter.Filter>], alone: bool, mut cut: bool, mut subjects: Vec<Subject>, mut haul: Haul, mut found: Found)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.tasks.Tasks, std.Log } fails { Stuck }
+{
+    for w in wishes { if !haul.uids.contains(w.uid) { haul.uids.push(w.uid.clone()) } }
+    haul.uids.sort()
+    haul.cold = Vec.filled<bool>(haul.uids.len(), false)
     let steering = e.rules_version()
     let (skip, take) = b.range()
     let most = std.u64.saturating_add(skip, take)
-    let streams: Vec<Vec<Ranked>> = []
-    let chosen: Vec<Chosen> = []
-    let sorts: Vec<Option<sic.filter.Sort>> = [.None for w in wishes]
-    let lacking: Vec<Option<u64>> = [.None for w in wishes]
-    let orders: Vec<(str, str, str)> = []
     let ladder: Option<Ladder> = .None
-    for k in 0..uids.len() {
-        let places: Vec<u64> = [i for i in 0..wishes.len() if wishes[i].uid == uids[k]]
-        let first: Option<u64> = .Some(places[0])
-        // The instances of a network that isn't divided have nothing to add to each other, so nobody is asked.
-        places.retain { i => wishes[i].network != .Some(true) }
-        subjects.push_linear(app.open(e, uids[k]) catch { x => fail Stuck { error: x, query: first } })
+    for k in 0..haul.uids.len() {
+        let uid: str = haul.uids[k].clone()
+        let places: Vec<u64> = [i for i in 0..wishes.len() if wishes[i].uid == uid]
+        let first: Option<u64> = .Some(number_of(wishes, places[0]))
+        subjects.push_linear(app.open(e, uid) catch { x => fail Stuck { error: x, query: first } })
         let s: view Subject = subjects[k]
         let snapshot: view sic.index.Snapshot = s.reader.snapshot
         if places.any({ i => wishes[i].q is .Some(q) && !q.is_empty() }) {
-            cold[k] = snapshot.prefetch { =>
+            haul.cold[k] = snapshot.prefetch { =>
                 let terms: Vec<str> = []
                 for i in places {
                     if terms.len() >= 64 { break }
@@ -226,8 +391,8 @@ fn Blend.find(b: Blend, app: App, e: sic.tasks.Engine, wishes: [Wish], filters: 
                 terms
             }
         }
-        let facets = b.facets_of(uids[k])
-        if b.merged { b.check_orders(s, mut orders) catch { x => fail Stuck { error: b.about_facets(uids[k], x), query: first } } }
+        let facets = b.facets_of(uid)
+        if b.merged { b.check_orders(s, mut haul.orders) catch { x => fail Stuck { error: b.about_facets(uid, x), query: first } } }
         let some = Chosen {}
         let rows: Vec<Vec<Ranked>> = []
         let total: u64 = 0
@@ -236,11 +401,12 @@ fn Blend.find(b: Blend, app: App, e: sic.tasks.Engine, wishes: [Wish], filters: 
             let w = wishes[i]
             let finding = try {
                 let guide = w.guide()?
+                if guide != .Words && w.vector is .None && !b.patient { fail elsewhere() }
                 let config = if guide == .Words { std.json.Value.Null } else { s.check_vector(w)? }
                 let vector: Vec<f32> = if guide == .Meaning { s.vector_of(w, config)? } else { [] }
                 if w.sort is .Some(all) { for x in all { if sort_complaint(x) is .Some(m) { fail sic.tasks.Error.new("invalid_search_sort", m) } } }
                 if !alone {
-                    let next = Ladder.new(w, i, s.tuned.rank.rules, guide == .Meaning)
+                    let next = Ladder.new(w, number_of(wishes, i), s.tuned.rank.rules, guide == .Meaning)
                     let kept = false
                     if ladder is .Some(before) {
                         next.check(before)?
@@ -249,13 +415,15 @@ fn Blend.find(b: Blend, app: App, e: sic.tasks.Engine, wishes: [Wish], filters: 
                     if !kept { ladder = .Some(next) }
                 }
                 let sort = s.sort_of(w)
-                sorts[i] = .Some(sort.clone())
+                haul.sorts[i] = .Some(sort.clone())
                 if guide != .Words { found.semantic = .Some(0) }
-                if w.ruled {
+                if w.rule is .Some(_) {
                     need_feature(e.features().rules, "dynamic search rules", "using `inlineRules`", "orgs/meilisearch/discussions/884")?
                     fail sic.tasks.Error.new("requires_enterprise_edition", "Meilisearch Enterprise Edition is required to use `inlineRule`")
                 }
                 if w.media is .Some(_) { need_feature(e.features().multimodal, "multimodal", "passing `media` in a search query", "orgs/meilisearch/discussions/846")? }
+                // An offset beyond the last hit there can be doesn't keep Meilisearch from counting.
+                if !b.paged() && b.offset >= s.tuned.rank.maximum { cut = false }
                 let called = Called {}
                 if steering is .Some(version) {
                     called = app.called(e, version, s, w, guide, filters[i])
@@ -267,119 +435,39 @@ fn Blend.find(b: Blend, app: App, e: sic.tasks.Engine, wishes: [Wish], filters: 
                         fail sic.tasks.Error.new(y.code, "Index `${s.uid}`: ${y.message}")
                     }
                 }
-            } catch { x => fail Stuck { error: x, query: .Some(i) } }
+            } catch { x => fail Stuck { error: x, query: .Some(number_of(wishes, i)) } }
             let answer = finding.answer
-            if finding.vector is .Some(v) { if w.vectors { found.vectors.push((i, v.clone())) } }
+            if finding.vector is .Some(v) { if w.vectors { found.vectors.push((number_of(wishes, i), v.clone())) } }
             total = answer.total
-            lacking[i] = finding.lacking
-            if sorts[i] is .Some(sort) { rows.push(finding.ranked(k, i, sort, snapshot, if alone { .None } else { .Some(w.weight) })) }
+            haul.lacking[i] = finding.lacking
+            if haul.sorts[i] is .Some(sort) { rows.push(finding.ranked(k, i, number_of(wishes, i), sort, snapshot, w.weight, !alone)) }
             found.steps.end("execute local > query[$i]")
         }
-        if places.is_empty() { streams.push([]) } else if places.len() == 1 && b.distinct is .None {
-            streams.push(rows[0].clone())
+        if places.len() == 1 && b.distinct is .None {
+            haul.streams.push(rows[0].clone())
         } else {
             let end = std.num.min(most, s.tuned.rank.maximum)
             let pins: Vec<Ranked> = []
             for i in 0..rows.len() { for p in pull_pins(mut rows[i]) { pins.push(p.clone()) } }
-            let (kept, left) = b.one_of_each(merge_ranked(rows, wishes), snapshot, end, mut some)
+            let (kept, left) = b.one_of_each(merge_ranked(rows), snapshot, end, mut some)
             if pins.len() > 0 {
                 keep_first_pins(mut pins)
                 kept = with_pins(kept, pins, end)
             }
-            streams.push(kept)
+            haul.streams.push(kept)
             total = if places.len() == 1 { std.u64.saturating_sub(total, left) } else { some.len() }
         }
         found.total += std.num.min(total, s.tuned.rank.maximum)
-        found.keys.push((uids[k].clone(), snapshot.primary()))
-        chosen.push(some)
+        found.keys.push((uid.clone(), snapshot.primary()))
+        haul.chosen.push(some)
         // A wrong name is found before anything that's wrong with the next index.
-        if b.told && facets is .Some(names) { let _ = s.count(names, Chosen {}) catch { x => fail Stuck { error: b.about_facets(uids[k], x), query: first } } }
+        if b.told && facets is .Some(names) { let _ = s.count(names, Chosen {}) catch { x => fail Stuck { error: b.about_facets(uid, x), query: first } } }
     }
-    b.check_unused(app, e, uids, mut orders)?
-    let pins: Vec<Ranked> = []
-    if !alone { for k in 0..streams.len() { for p in pull_pins(mut streams[k]) { pins.push(p.clone()) } } }
-    let rows = if alone { streams[0].clone() } else { merge_ranked(streams, wishes) }
-    let rejected: Vec<Chosen> = [Chosen {} for u in uids]
-    if !alone && b.distinct is .Some(field) {
-        // Within an index each value is there once already.
-        let seen: Set<str> = Set.new<str>()
-        let kept: Vec<Ranked> = []
-        for r in rows {
-            if is_new(written_keys(subjects[r.index].reader.snapshot, field, r.hit.doc), mut seen) { kept.push(r.clone()); continue }
-            if found.total > 0 { found.total -= 1 }
-            rejected[r.index].add(sic.index.Window.new((r.hit.doc >> 16).to_u64()), [r.hit.doc])
-        }
-        rows = kept
-    }
-    let from = if cut { 0u64 } else { std.num.min(skip, rows.len()) }
-    let to = std.num.min(std.u64.saturating_add(from, take), rows.len())
-    if found.semantic is .Some(_) {
-        // With documents in places of their own, those before the page count too.
-        let first = if pins.len() > 0 || rows.any({ r => r.act is .Some(.Pinned { .. }) }) { 0u64 } else { from }
-        let n: u64 = 0
-        for r in rows[first..to] { if is_semantic(r.hit) { n += 1 } }
-        found.semantic = .Some(n)
-    }
-    if pins.len() > 0 {
-        sort_pins(mut pins)
-        rows = with_pins(rows, pins, most)
-    }
-    found.steps.end("merge")
-    for k in 0..uids.len() {
-        let .Some(names) = b.facets_of(uids[k]) else { continue }
-        let s: view Subject = subjects[k]
-        let counted = s.count(names, chosen[k]) catch { x => fail Stuck { error: b.about_facets(uids[k], x) } }
-        if rejected[k].len() > 0 { subtract_facets(mut counted, s.count(names, rejected[k]) ?? []) }
-        found.facets.push((uids[k].clone(), counted))
-    }
-    if b.merged && found.facets.len() > 0 {
-        found.merged = .Some(merge_facets(found.facets, orders, b.most))
-        found.facets = []
-    }
-    if b.facets.len() > 0 { found.steps.end("execute local > facet distribution") }
-    if b.personal { need_feature(false, "personalization", "reranking search results", "orgs/meilisearch/discussions/866") catch { x => fail Stuck { error: x } } }
-    out.push_byte('[')
-    from = if cut { 0u64 } else { std.num.min(skip, rows.len()) }
-    to = std.num.min(std.u64.saturating_add(from, take), rows.len())
-    for k in 0..cold.len() {
-        if cold[k] { subjects[k].reader.snapshot.prefetch_documents([rows[n].hit.doc for n in from..to if rows[n].index == k]) }
-    }
-    // How the hits of each search are shown, once there is one.
-    let formats: Vec<Option<u64>> = [.None for w in wishes]
-    let looks: Vec<Look> = []
-    for n in from..to {
-        let r = rows[n]
-        let s: view Subject = subjects[r.index]
-        let w = wishes[r.query]
-        if formats[r.query] is .None {
-            let pick = Pick.shown(w.retrieve, s.tuned.shown, Vectors.asked(w.vectors), s.reader.snapshot)
-            formats[r.query] = .Some(looks.len())
-            if w.format is .Some(f) {
-                let own = s.formatter(w, f, pick, lacking[r.query])
-                looks.push(Look { marked: Pick.shown(own.needs_only(), s.tuned.shown, .Other, s.reader.snapshot), formatters: [move own], pick })
-            } else { looks.push(Look { pick, marked: Pick.shown(.Some([]), s.tuned.shown, .None, s.reader.snapshot), formatters: [] }) }
-        }
-        if n > from { out.push_byte(',') }
-        if formats[r.query] is .Some(i) && sorts[r.query] is .Some(sort) {
-            s.push_hit(r, w, mut looks[i].pick, sort, b.told, mut out) catch { x => fail Stuck { error: x, query: .Some(r.query) } }
-            if looks[i].formatters.len() > 0 { s.push_format(r.hit.doc, w, mut looks[i], mut out) catch { x => fail Stuck { error: x, query: .Some(r.query) } } }
-            s.push_scores(r.hit, r.act, w, sort, mut out)
-        }
-    }
-    out.push_byte(']')
-    found.steps.end("execute local > format")
-    found
+    b.check_unused(app, e, haul.uids, mut haul.orders)?
 }
 
-/// Checks what a search asks of a network. No other instance is known here.
-priv fn Wish.check_network(w: Wish, on: sic.tasks.Features) fails { sic.tasks.Error } {
-    let at = "orgs/meilisearch/discussions/805"
-    if w.network is .Some(_) { need_feature(on.network, "network", "passing `useNetwork` in a search query", at)? }
-    if w.remote is .Some(name) {
-        need_feature(on.network, "network", "Performing a remote federated search", at)?
-        fail sic.tasks.Error.new("invalid_multi_search_remote", "Invalid `.federation_options.remote`: remote `$name` is not registered")
-    }
-}
+/// The number a client knows a search by.
+fn number_of(wishes: [Wish], i: u64) -> u64 { wishes[i].number ?? i }
 
 /// The facets to count in an index.
 priv fn Blend.facets_of(b: Blend, uid: str) -> Option<Vec<str>> {
@@ -400,7 +488,7 @@ priv fn Blend.check_unused(b: Blend, app: App, e: sic.tasks.Engine, used: Vec<st
             defer app.done(move s)
             if b.merged { b.check_orders(s, mut orders)? }
             if f.1 is .Some(names) { let _ = s.count(names, Chosen {})? }
-        } catch { x => fail Stuck { error: sic.tasks.Error.new(x.code, "${b.about_facets(f.0, x).message}\n - Note: index `${f.0}` is not used in queries") } }
+        } catch { x => fail Stuck { error: if b.told { sic.tasks.Error.new(x.code, "${b.about_facets(f.0, x).message}\n - Note: index `${f.0}` is not used in queries") } else { x } } }
     }
 }
 
@@ -606,52 +694,58 @@ priv fn Subject.count(s: Subject, names: [str], some: Chosen) -> Vec<sic.filter.
 }
 
 /// How the values of a facet are ordered, in words.
-priv fn Subject.order_of(s: Subject, field: str) -> str {
+fn Subject.order_of(s: Subject, field: str) -> str {
     let all = member(member(s.tuned.settings, "faceting"), "sortFacetValuesBy")
     match (all.get(field) ?? member(all, "*")).as_str() ?? "" { "count" => "by count", "sampledCount" => "sampled by count", _ => "alphabetically" }
 }
 
-/// Takes what was counted in documents that were left out from the facets.
-priv fn subtract_facets(mut from: Vec<sic.filter.Facet>, less: [sic.filter.Facet]) {
-    for i in 0..from.len() {
-        for x in less {
-            if x.field != from[i].field { continue }
-            for v in x.values { for j in 0..from[i].values.len() { if from[i].values[j].0 == v.0 { from[i].values[j].1 -= std.num.min(v.1, from[i].values[j].1) } } }
+/// Adds facets to others: the numbers of the same values become one.
+priv fn add_facets(mut out: Vec<sic.filter.Facet>, facets: [sic.filter.Facet]) {
+    for f in facets {
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if out[i].field == f.field { at = .Some(i) } }
+        let .Some(i) = at else { out.push(f.clone()); continue }
+        for v in f.values {
+            let known = false
+            for j in 0..out[i].values.len() { if out[i].values[j].0 == v.0 { out[i].values[j].1 += v.1; known = true } }
+            if !known { out[i].values.push(v.clone()) }
         }
-        from[i].values.retain { v => v.1 > 0 }
+        if f.range is .Some((low, high)) {
+            out[i].range = .Some(if out[i].range is .Some((a, b)) { (std.num.min(a, low), std.num.max(b, high)) } else { (low, high) })
+        }
     }
+}
+
+/// Adds the facets that an index has in another instance to those it has here.
+priv fn add_index(mut all: Vec<(str, Vec<sic.filter.Facet>)>, f: (str, Vec<sic.filter.Facet>)) {
+    for i in 0..all.len() { if all[i].0 == f.0 { return add_facets(mut all[i].1, f.1) } }
+    all.push(f.clone())
+}
+
+priv fn put_in_order(mut f: sic.filter.Facet, by_count: bool, most: Option<u64>) {
+    if by_count { f.values.sort_by { a, b => b.1.cmp(a.1) } } else { f.values.sort_by { a, b => a.0.cmp(b.0) } }
+    if most is .Some(n) { f.values.truncate(n) }
+}
+
+/// Puts facets of several instances in the order that the index has here, with no more values than it may show here.
+priv fn Blend.arrange(b: Blend, app: App, e: sic.tasks.Engine, uid: str, mut facets: Vec<sic.filter.Facet>) needs { std.sys.Fs } {
+    facets.sort_by { a, b => a.field.cmp(b.field) }
+    let s = app.open(e, uid) catch { _ => return }
+    defer app.done(move s)
+    for i in 0..facets.len() { put_in_order(mut facets[i], s.order_of(facets[i].field) != "alphabetically", .Some(s.tuned.faceting.most)) }
 }
 
 /// The facets of all indexes as one, each in its order and with at most so many values.
 priv fn merge_facets(all: [(str, Vec<sic.filter.Facet>)], orders: [(str, str, str)], most: Option<u64>) -> Vec<sic.filter.Facet> {
     let out: Vec<sic.filter.Facet> = []
-    for (_, facets) in all {
-        for f in facets {
-            let at: Option<u64> = .None
-            for i in 0..out.len() { if out[i].field == f.field { at = .Some(i) } }
-            let .Some(i) = at else { out.push(f.clone()); continue }
-            for v in f.values {
-                let known = false
-                for j in 0..out[i].values.len() { if out[i].values[j].0 == v.0 { out[i].values[j].1 += v.1; known = true } }
-                if !known { out[i].values.push(v.clone()) }
-            }
-            if f.range is .Some((low, high)) {
-                out[i].range = .Some(if out[i].range is .Some((a, b)) { (std.num.min(a, low), std.num.max(b, high)) } else { (low, high) })
-            }
-        }
-    }
+    for f in all { add_facets(mut out, f.1) }
     out.sort_by { a, b => a.field.cmp(b.field) }
-    for i in 0..out.len() {
-        let by_count = false
-        for o in orders { if o.0 == out[i].field { by_count = o.2 != "alphabetically" } }
-        if by_count { out[i].values.sort_by { a, b => b.1.cmp(a.1) } } else { out[i].values.sort_by { a, b => a.0.cmp(b.0) } }
-        if most is .Some(n) { out[i].values.truncate(n) }
-    }
+    for i in 0..out.len() { put_in_order(mut out[i], orders.any({ o => o.0 == out[i].field && o.2 != "alphabetically" }), most) }
     out
 }
 
 /// Adds a hit as JSON.
-fn Subject.push_hit(s: Subject, r: Ranked, w: Wish, mut pick: Pick, sort: sic.filter.Sort, told: bool, mut out: std.bytes.Bytes) fails { sic.tasks.Error } {
+fn Subject.push_hit(s: Subject, r: Ranked, w: Wish, mut pick: Pick, sort: sic.filter.Sort, tag: Option<str>, mut out: std.bytes.Bytes) fails { sic.tasks.Error } {
     let snapshot: view sic.index.Snapshot = s.reader.snapshot
     push_document(snapshot, r.hit.doc, mut pick, mut out)?
     // The rest goes into the same object as the document.
@@ -663,11 +757,62 @@ fn Subject.push_hit(s: Subject, r: Ranked, w: Wish, mut pick: Pick, sort: sic.fi
             break
         }
     }
-    if told {
-        let score = std.bytes.Bytes.new()
-        push_f64(mut score, r.hit.score * w.weight)
-        push_member(mut out, "_federation", "{\"indexUid\":\"${s.uid}\",\"queriesPosition\":${r.query},\"weightedRankingScore\":${std.text.from_utf8_lossy(score.view_of())}}")
+    if tag is .Some(t) { push_member(mut out, "_federation", t) }
+}
+
+/// Where a hit is from, for the client or for the instance that asked us.
+priv fn Blend.tag(b: Blend, s: Subject, r: Ranked, more: [str], pick: Pick, party: Party) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"indexUid\":\"${s.uid}\",\"queriesPosition\":${r.number},\"weightedRankingScore\":")
+    push_f64(mut out, r.worth)
+    if b.asked {
+        out.push_str(",\"weightedScoreValues\":${marks_json(r.marks)},\"extra_document\":${s.more_of(more, r.hit.doc, pick)}")
+        if r.act is .Some(.Pinned { position, precedence, .. }) {
+            out.push_str(",\"pinnedPosition\":$position,\"pinnedPrecedence\":${if precedence is .Some(n) { "$n" } else { "null" }}")
+        }
+    } else if party.on { out.push_str(",\"remote\":${match party.me { .Some(name) => std.json.encode<str>(name), .None => "null" }}") }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The fields by which the instance that asked leaves out hits and counts again.
+priv fn Blend.needs(b: Blend, s: Subject) -> Vec<str> needs { std.tasks.Tasks } {
+    let .Some(distinct) = b.distinct else { return [] }
+    let names: Vec<str> = [distinct.clone()]
+    if b.facets_of(s.uid) is .Some(facets) { for f in s.count(facets, Chosen {}) ?? [] { if !names.contains(f.field) { names.push(f.field.clone()) } } }
+    names
+}
+
+/// The fields of a hit that are shown, and some more.
+priv fn Subject.values_of(s: Subject, doc: u32, w: Wish, more: [str]) -> std.json.Value {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let pick = Pick.shown(w.retrieve, s.tuned.shown, Vectors.asked(w.vectors), snapshot)
+    let text = snapshot.document(doc) ?? .None
+    let json: std.json.Value = if text is .Some(t) { std.json.Value.parse(t) ?? .Null } else { .Null }
+    let .Object { keys, values } = json else { return json }
+    let out = std.json.object()
+    for i in 0..keys.len() { if pick.has(keys[i]) || more.any({ m => m == keys[i] || m.starts_with("${keys[i]}.") }) { out.push(keys[i], values[i].clone()) } }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// Those of some fields that a hit doesn't show.
+priv fn Subject.more_of(s: Subject, names: [str], doc: u32, pick: Pick) -> str {
+    if names.len() == 0 { return "{}" }
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let text = snapshot.document(doc) ?? .None
+    let json: std.json.Value = if text is .Some(t) { std.json.Value.parse(t) ?? .Null } else { .Null }
+    let out: Vec<str> = []
+    for n in names {
+        if pick.has(n) { continue }
+        let all = leaves(json, n)
+        if all.len() == 1 { out.push("${std.json.encode<str>(n)}:${all[0].encode()}") }
+        if all.len() > 1 {
+            let parts: Vec<str> = []
+            for x in all { for y in flat(x) { parts.push(y.encode()) } }
+            out.push("${std.json.encode<str>(n)}:[${std.text.join(parts, ",")}]")
+        }
     }
+    "{${std.text.join(out, ",")}}"
 }
 
 /// Adds how well a document fits, and ends its object.
@@ -745,7 +890,7 @@ priv fn Subject.hides(s: Subject, rule: str) -> bool {
 }
 
 /// Adds a member to an object that isn't closed yet.
-priv fn push_member(mut out: std.bytes.Bytes, name: str, json: str) {
+fn push_member(mut out: std.bytes.Bytes, name: str, json: str) {
     if out.view_of()[out.len() - 1] != '{' { out.push_byte(',') }
     out.push_byte('"')
     out.push_str(name)
