@@ -161,11 +161,21 @@ pub fn Postings.select(mut p: Postings, tag: u32) {
 /// All matching documents in the window, low bit first relative to its start.
 /// The cursor can still be used to read positions after this call.
 pub fn Postings.bitmap(p: Postings, s: Snapshot, w: Window) -> Vec<u64> {
+    p.rows(s, w, false)
+}
+
+/// Matches in blocks that may contain the only word in a field.
+/// Check the actual field length before treating a hit as a whole field.
+pub fn Postings.possible_whole(p: Postings, s: Snapshot, w: Window) -> Vec<u64> {
+    p.rows(s, w, true)
+}
+
+priv fn Postings.rows(p: Postings, s: Snapshot, w: Window, whole: bool) -> Vec<u64> {
     let base = w.start.to_u64()
     let end = std.num.min(END_DOC, w.end)
     if end <= base { return [] }
     let result = Vec.filled<u64>((end - base + 63) / 64, 0)
-    for c in p.covering(s, w.start, end) { c.list.bitmap(s.segment(c.piece), w.start, end, mut result) }
+    for c in p.covering(s, w.start, end) { c.list.bitmap(s.segment(c.piece), w.start, end, mut result, whole) }
     for a in p.summaries { a.bitmap(s.segment(a.piece), w.start, end, 0, mut result) }
     result
 }
@@ -206,7 +216,7 @@ priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u
     let selected = 0u64
     for i in 0..n {
         selected += bits[i].popcount()
-        if selected > 256 { return false }
+        if selected > 4096 { return false }
     }
     let mask = Vec.filled<u64>(n, 0)
     for a in p.summaries { a.bitmap(s.segment(a.piece), start, end, 0, mut mask) }
@@ -241,6 +251,42 @@ fn Postings.scan(p: Postings, s: Snapshot, start: u32, end: u64, expand: bool,
     }
 }
 
+/// Whether a match could start field in this window. False rules out
+/// every spelling. Deleted rows and partial blocks can give false positives.
+pub fn Postings.may_start(p: Postings, s: Snapshot, w: Window, field: u16) -> bool {
+    let end = std.num.min(END_DOC, w.end)
+    if end <= w.start.to_u64() { return false }
+    for a in p.summaries {
+        if a.may_start(s.segment(a.piece), w.start, end) { return true }
+    }
+    for c in p.covering(s, w.start, end) {
+        if c.list.may_start(s.segment(c.piece), w.start, end, field) { return true }
+    }
+    false
+}
+
+/// Rows that could both match in field and start a field, using only
+/// the positions. More than one occurrence can satisfy these separately.
+pub fn Postings.possible_starts(p: Postings, s: Snapshot, w: Window, field: u16) -> Vec<u64> {
+    let end = std.num.min(END_DOC, w.end)
+    let base = w.start.to_u64()
+    if end <= base { return [] }
+    if !p.summaries.is_empty() { return p.bitmap(s, w) }
+    let seen = Vec.filled<u64>((end - base + 63) >> 6, 0)
+    let possible = Vec.filled<u64>(seen.len(), 0)
+    p.scan(s, w.start, end, false) { c, segment =>
+        let bit = c.doc - base
+        let i = bit >> 6
+        let mask = 1u64 << (bit & 63)
+        if seen[i] & mask != 0 || segment.layout.field != field ||
+            c.excludes & NO_FIRST == 0 && (c.end > c.first + 1 || c.first_step(segment.words()) == 0) {
+            possible[i] |= mask
+        }
+        seen[i] |= mask
+    }
+    possible
+}
+
 /// Documents containing a match anywhere in the field. Leaves the cursor unchanged.
 pub fn Postings.field_bitmap(p: Postings, s: Snapshot, w: Window, field: u16) -> Vec<u64> {
     p.matching(s, w, .Some(field), false, false)
@@ -248,10 +294,13 @@ pub fn Postings.field_bitmap(p: Postings, s: Snapshot, w: Window, field: u16) ->
 
 /// Visit (document, tag, position) once per matching spelling at its first
 /// occurrence in field, in no particular order. Leaves the cursor unchanged.
-pub fn Postings.first_in(p: Postings, s: Snapshot, w: Window, field: u16, emit: (u32, u32, u16) -> ()) {
+/// If there are bits, relative to the window start, only rows with one count,
+/// and later occurrences may be visited too.
+pub fn Postings.first_in(p: Postings, s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ()) {
     let end = std.num.min(END_DOC, w.end)
     if end <= w.start.to_u64() { return }
-    p.scan(s, w.start, end, true) { c, segment =>
+    let expand = bits.len() == 0 || p.summaries.is_empty() || !p.replay(s, w.start, end, bits) { doc, tag, f, at, _ => if f == field { emit(doc, tag, at) } }
+    p.scan(s, w.start, end, expand, w.start.to_u64(), bits) { c, segment =>
         if field == segment.layout.field {
             if c.leading(segment) is .Some(at) { emit(c.doc.to_u32(), c.tag, at) }
         } else if !segment.layout.single {
@@ -371,20 +420,38 @@ pub fn Postings.seek(mut p: Postings, s: Snapshot, min: u32) -> Option<u32> {
 }
 
 // The heap root and any equal descendants are all the lists on this document.
-priv fn Postings.collect(p: Postings, s: Snapshot, i: u64, mut out: Vec<Position>) {
+priv fn Postings.current(p: Postings, i: u64, emit: (Cursor) -> ()) {
     if i >= p.cursors.len() || p.cursors[i].doc != p.cursors[0].doc { return }
-    let c = p.cursors[i]
-    c.decode(s.segment(c.piece), mut out)
-    p.collect(s, 2 * i + 1, mut out)
-    p.collect(s, 2 * i + 2, mut out)
+    emit(p.cursors[i])
+    p.current(2 * i + 1, emit)
+    p.current(2 * i + 2, emit)
 }
 
 /// Replace out with all occurrences at the current document, in field and position order.
 pub fn Postings.positions(p: Postings, s: Snapshot, mut out: Vec<Position>) {
     out.clear()
     if p.cursors.len() == 0 || p.cursors[0].doc == END_DOC { return }
-    p.collect(s, 0, mut out)
+    p.current(0) { c => c.decode(s.segment(c.piece), mut out) }
     ordered(mut out)
+}
+
+/// At their current document, does any occurrence in right immediately
+/// follow one in left in the same field? Reuse scratch across documents.
+pub fn Postings.followed_by(left: Postings, s: Snapshot, right: Postings, mut scratch: Vec<u32>) -> bool {
+    if left.cursors.is_empty() || right.cursors.is_empty() { return false }
+    let a = left.cursors[0]
+    if a.doc == END_DOC || right.cursors[0].doc != a.doc { return false }
+    let seg = s.segment(a.piece)
+    scratch.clear()
+    let many = false
+    left.current(0) { c =>
+        many = !scratch.is_empty()
+        c.combined(seg.words()) { x => scratch.push(x) }
+    }
+    if many { scratch.sort_unstable() }
+    let hit = false
+    right.current(0) { c => if !hit { hit = c.follows(seg, scratch, .None) } }
+    hit
 }
 
 /// All matches in a window, with the positions of each match.
@@ -523,35 +590,12 @@ priv fn Postings.heapify(mut p: Postings) {
     }
 }
 
-// The dictionary lookup for a split is done once per segment. Only rows
-// that survived both posting cursors need their positions decoded.
-priv fn adjacent_in_row(a: Cursor, b: Cursor, segment: Segment, together: Option<Vec<u16>>,
-    mut left: Vec<Position>, mut right: Vec<Position>) -> bool {
-    left.clear()
-    right.clear()
-    a.decode(segment, mut left)
-    b.decode(segment, mut right)
-    ordered(mut left)
-    ordered(mut right)
-    let (i, j) = (0u64, 0u64)
-    while i < left.len() && j < right.len() {
-        let x = left[i]
-        let y = right[j]
-        if x.field == y.field {
-            if together is .Some(fields) { if fields.contains(x.field) { return true } } else if x.at.to_u32() + 1 == y.at.to_u32() { return true }
-        }
-        if x.field < y.field || (x.field == y.field && x.at < y.at) { i += 1 } else { j += 1 }
-    }
-    false
-}
-
 /// Count up to limit live documents where right immediately follows left in a field.
 /// With `together` it's enough that both are in the same one of these fields.
 pub fn Snapshot.adjacent(s: Snapshot, left: str, right: str, together: Option<Vec<u16>>, limit: u64 = std.u64.MAX) -> u64 {
     if limit == 0 { return 0 }
     let count: u64 = 0
-    let x: Vec<Position> = []
-    let y: Vec<Position> = []
+    let steps: Vec<u32> = []
     for piece in 0..s.segments() {
         let seg = s.segment(piece)
         let d = seg.dictionary()
@@ -565,7 +609,9 @@ pub fn Snapshot.adjacent(s: Snapshot, left: str, right: str, together: Option<Ve
         while a.doc != END_DOC && b.doc != END_DOC {
             if a.doc < b.doc { a.seek(seg, b.doc.to_u32()); continue }
             if b.doc < a.doc { b.seek(seg, a.doc.to_u32()); continue }
-            if adjacent_in_row(a, b, seg, together, mut x, mut y) {
+            steps.clear()
+            a.combined(bytes) { x => steps.push(x) }
+            if b.follows(seg, steps, together) {
                 count += 1
                 if count == limit { return count }
             }
