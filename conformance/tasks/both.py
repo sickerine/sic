@@ -78,24 +78,26 @@ class Server:
     def start(self, *more):
         self.folder.mkdir(parents=True, exist_ok=True)
         command = [str(self.program), "--db-path", "data", "--dump-dir", "dumps", "--snapshot-dir", "snapshots", "--http-addr",
-                   f"127.0.0.1:{self.port}", "--no-analytics", "--master-key", KEY, "--experimental-contains-filter", "--log-level", "ERROR", "--max-indexing-threads", "1"]
+                   f"127.0.0.1:{self.port}", "--no-analytics", "--master-key", KEY, "--experimental-contains-filter", "--log-level", "ERROR"]
+        if "--max-indexing-threads" not in self.more:
+            command += ["--max-indexing-threads", "1"]
         self.log = open(self.folder / "output", "ab")
         self.process = subprocess.Popen([*command, *NETWORK, *self.more, *more], cwd=self.folder, stdout=self.log, stderr=self.log, start_new_session=True)
         self.took = self.wait()
 
     def wait(self):
         """Waits until it answers and returns how long that took."""
-        began = time.time()
+        began = time.monotonic()
         while True:
             try:
                 if self.ask("GET", "/health")[0] == 200:
                     break
             except (OSError, http.client.HTTPException):
                 pass
-            if self.process.poll() is not None or time.time() - began > 120:
+            if self.process.poll() is not None or time.monotonic() - began > 120:
                 sys.exit(f"{self.program} didn't start: {(self.folder / 'output').read_text()[-2000:]}")
             time.sleep(0.005)
-        return time.time() - began
+        return time.monotonic() - began
 
     def ask(self, method, path, body=None, kind="application/json"):
         data = body if body is None or isinstance(body, (bytes, str)) else json.dumps(body)
