@@ -23,8 +23,9 @@ model.embed("Represent this sentence for searching relevant passages: $question"
   and accents or without both, that of XLM-RoBERTa, that of ModernBERT and that of Gemma. Other
   transformers and tokenizers are refused, and so are models that use another function than GELU.
 - `Encoder.embed(text, mut work, mut out)` runs one text on the calling thread. What a model wants in
-  front of questions, as above, is the caller's to add. Text beyond the tokenizer's limit or
-  `longest` pieces is cut off. The vector is as long as the model makes it.
+  front of questions, as above, is the caller's to add. Text beyond the tokenizer's limit
+  (or `Files.most` instead) and beyond `longest` pieces is cut off. The vector is as long as the
+  model makes it.
 - `Encoder.pooling` says how the pieces' vectors become one, and can be set to another way.
 - `Tokenizer.pack(json)` lays out a tokenizer, and `Tokenizer.open(bytes)` uses it from there.
   `Pieces.read(tokenizer, text)` gives the numbers of the word pieces alone.
