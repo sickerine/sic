@@ -94,6 +94,12 @@ symbols of their own. An object or list that's equal to an earlier one in the
 record is written as a copy of it. `templates.blood` describes a template's
 spelling. SICDOCB models have neither.
 
+Most symbols depend on what came before. Learning picks for each path the one
+path, itself or another, whose last symbol says most about the next, and keeps
+a short list of what usually follows each of its symbols. A symbol that isn't
+on the list takes a mark and then its place in the path's whole alphabet
+(`contexts.blood`). Older models have no such lists.
+
 A word that no alphabet has is spelled out. Each letter's odds depend on the
 two before it (`letters.blood`). In older models they depend on the letter
 before, and the word's length comes first (`older.blood`).
