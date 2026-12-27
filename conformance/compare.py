@@ -199,6 +199,27 @@ def differences(real, other, tolerance=0, at="", found=None):
     return found
 
 
+def untie(real, other):
+    """`other` with the facet values of `real` wherever the two only chose others among equally frequent ones."""
+    if isinstance(real, list) and isinstance(other, list):
+        return [untie(one, two) for one, two in zip(real, other)] + other[len(real):]
+    if not isinstance(real, dict) or not isinstance(other, dict):
+        return other
+    result = {name: untie(real[name], value) if name in real else value for name, value in other.items()}
+    for name in {"facetDistribution", "distribution"} & real.keys() & other.keys():
+        if isinstance(real[name], dict) and isinstance(other[name], dict):
+            result[name] = {field: real[name][field] if tied(real[name].get(field), values) else values
+                            for field, values in other[name].items()}
+    return result
+
+
+def tied(real, other):
+    if not isinstance(real, dict) or not real or not isinstance(other, dict) or sorted(real.values()) != sorted(other.values()):
+        return False
+    least = min(real.values())
+    return all(count == least for value, count in [*real.items(), *other.items()] if real.get(value) != other.get(value))
+
+
 def with_order(value):
     """The same value, but with the order of names in objects as something to compare."""
     if isinstance(value, dict):
@@ -210,7 +231,7 @@ class Pair:
     """Meilisearch and the other program, side by side."""
 
     def __init__(self, real, other, folder, tolerance, order):
-        self.tolerance, self.order, self.panics, self.made = tolerance, order, 0, []
+        self.tolerance, self.order, self.panics, self.made, self.ties = tolerance, order, 0, [], False
         self.pool = ThreadPoolExecutor(2)
         self.sides = list(self.pool.map(lambda side: Side(*side), [(real, f"{folder}/real"), (other, f"{folder}/other")]))
 
@@ -235,7 +256,7 @@ class Pair:
             self.panics += 1
             return real, other, []
         view = with_order if self.order else lambda value: value
-        found = differences(view(real), view(other), self.tolerance)
+        found = differences(view(real), view(untie(real, other) if self.ties else other), self.tolerance)
         if any("no answer" in str(answer["status"]) for answer in (real, other)):
             for side in self.sides:
                 if side.engine.process.poll() is not None:
@@ -252,6 +273,9 @@ class Pair:
     def run(self, steps):
         """Yields the place and differences of each step that has any."""
         self.empty(steps)
+        # Which of equally frequent facet values Meilisearch gives depends on how documents came in.
+        writes = [step for step in steps if step["method"] != "GET" and "/documents" in step["path"] and not is_question(step)]
+        self.ties = len(writes) > 1 and '": "count"' in json.dumps(steps)
         for place, step in enumerate(steps):
             try:
                 real, other, found = self.ask(step)
@@ -482,7 +506,7 @@ class Search:
             paths = {cases.kebab(name) for name in skip}
             steps = [
                 {name: value if isinstance(value, str) else drop(value, skip) for name, value in step.items()}
-                for step in steps if step["path"].split("/")[-1] not in paths]
+                for step in map(as_json, steps) if step["path"].split("/")[-1] not in paths]
         new, differed = [], 0
         for place, found, real, other in pair.run(steps):
             differed += 1

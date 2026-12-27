@@ -49,15 +49,18 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`), fragments and media, personalization, chat: the integration tests have the ones with a server;
 - search rules, foreign keys, editing documents by function, network, and other experimental features than `containsFilter`;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs;
-- values of a field that could be sorted by before it could be filtered by: Meilisearch's `/facet-search` finds none of them until documents are added;
+- values of a field that could be sorted by, or was the `distinctAttribute`, before it could be filtered by: Meilisearch's `/facet-search` finds none of them until documents are added;
+- a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
+- words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
 
-What it lets differ, because it's different in two runs of Meilisearch as well:
+What it lets differ, because Meilisearch itself isn't consistent there:
 
 - times and durations, `requestUid`, `showPerformanceDetails`, and the version's commit;
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
+- which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
 - which embedder is named, when several have missing or bad vectors: Meilisearch goes through them in random order;
 - all answers where Meilisearch panics. It does that for some crops of a few words, such as `"attributesToCrop": ["*:1"]`. These are counted and shown at the end.
 
@@ -67,6 +70,11 @@ And because it's up to a program: the sizes in statistics. The order of names in
 
 The tests named here count as failures in the scores.
 
-- `documents::geojson::geo_bounding_box` expects Canada in a box that ends at 148° W, though Canada begins at 141° W. Meilisearch compares map cells for `_geojson`, and also finds shapes that only share a cell with the area. sic compares the shapes. Leave these out of the random comparison with `--skip _geojson`.
+- `documents::geojson::geo_bounding_box` expects Canada in a box that ends at 148° W, though Canada begins at 141° W. Meilisearch compares map cells for `_geojson`, and also finds shapes that only share a cell with the area. sic compares the shapes. It also takes a `_geoBoundingBox` that goes more than half around the world for the part outside it. Leave these out of the random comparison with `--skip _geojson`.
 - What `documents/fetch` and `/facet-search` lose in Meilisearch (see part 3), sic returns.
+- In a federated search with `distinct`, when an index has no facets in `facetsByIndex`, Meilisearch leaves values out of the others' `facetDistribution`, even those of documents it shows. sic counts them.
 - `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` differ for the same reason: Meilisearch splits `hause` in two, and doesn't find `house`.
+
+## Tests that fail on a machine whose clock steps
+
+In WSL the time of day can step back by a second or two every half minute (compare `time.time()` with `time.monotonic()` for a while to see it). Whatever measures a wait with it then fails now and then, against Meilisearch as well as sic: in the Python SDK `wait_for_task` takes a step back for a wait of a day, and three to five tests of a run end in `MeilisearchTimeoutError`, others each time.
