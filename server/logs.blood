@@ -1,0 +1,265 @@
+namespace sic.server
+
+// The logs for whoever asks for them: a line for each request, for each error one is answered with, and for each batch
+// of tasks that's done, as Meilisearch writes them. Nothing is written while nobody asks.
+
+/// Somebody who's sent the logs.
+struct Listener {
+    /// Which one it is since the start, from 1.
+    number: u64
+    /// Whether each line is JSON, or for people.
+    json: bool
+    /// The parts of the program with the level up to which each is heard, the longest name first.
+    targets: Vec<(str, u8)>
+    access: sic.tasks.Access
+}
+
+/// Who listens, if anybody, and the lines that weren't sent yet.
+struct Logs {
+    count: u64 = 0
+    now: Option<Listener> = .None
+    lines: std.bytes.Bytes
+}
+
+/// The levels of what's logged.
+priv const ERROR: u8 = 1
+priv const WARN: u8 = 2
+priv const INFO: u8 = 3
+
+/// How the levels are written, and in which colour.
+priv const LEVELS: [(str, str); 4] = [("", ""), ("ERROR", "31"), ("WARN", "33"), ("INFO", "32")]
+
+/// Where Meilisearch says a line is from.
+priv const REQUESTS: str = "meilisearch"
+priv const FAULTS: str = "tracing_actix_web::middleware"
+priv const BATCHES: str = "index_scheduler::scheduler"
+
+/// How often lines are sent.
+priv const PAUSE: i64 = 50
+/// How many pauses a client has for reading the last lines.
+priv const ROUNDS: u64 = 100
+/// How many bytes may wait for a client that doesn't read before it's given up.
+priv const MOST: u64 = 67_108_864
+
+/// Begins or ends the stream of logs, or changes what's logged elsewhere.
+fn Call.logs(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) fails { sic.tasks.Error } {
+    let asked: Option<std.json.Doc> = if c.page == .LogStreamStop { .None } else { .Some(body_like(c.r, if c.page == .Log { log_form() } else { log_stream_form() })?) }
+    need_feature(e.features().logs, "logs route", "Modifying logs through the `/logs/*` routes", "orgs/meilisearch/discussions/721")?
+    match c.page {
+        .LogStream => {
+            let doc = asked ?? return
+            let mode = text_in(doc.root(), "mode") ?? "human"
+            if mode == "profile" { fail sic.tasks.Error.new("bad_request", "The mode `profile` isn't there: it's about the inside of Meilisearch. Use `human` or `json`.") }
+            let targets = read_targets(text_in(doc.root(), "target") ?? "info")
+            let l = app.logs.with({ mut all =>
+                let new: Option<Listener> = if all.now is .Some(_) { .None } else { .Some(Listener { number: all.count + 1, json: mode == "json", targets, access: c.access.clone() }) }
+                if new is .Some(l) {
+                    all.count = l.number
+                    all.now = .Some(l.clone())
+                    all.lines.clear()
+                }
+                new
+            })
+            a.listener = .Some(l ?? fail sic.tasks.Error.new("bad_request", "The `/logs/stream` route is currently in use by someone else."))
+            app.heard.store(true, .Relaxed)
+            a.kind = "application/octet-stream"
+            a.lines = "x-accel-buffering: no\r\n"
+        }
+        .LogStreamStop => { app.hush(.None); a.empty(204) }
+        // Nothing is logged elsewhere, whatever the level.
+        _ => a.empty(204)
+    }
+}
+
+/// Ends the stream of a listener, or of whoever listens.
+priv fn App.hush(app: App, number: Option<u64>) {
+    app.logs.with({ mut all =>
+        let .Some(now) = all.now else { return }
+        if number == .None || number == .Some(now.number) {
+            all.now = .None
+            app.heard.store(false, .Relaxed)
+        }
+    })
+}
+
+/// Reads targets such as `info` or `milli=trace,index=off`.
+fn read_targets(s: str) -> Vec<(str, u8)> {
+    let out: Vec<(str, u8)> = []
+    for one in s.split(",") {
+        let sides = one.split("=")
+        let (name, level): (str, u8) = if sides.len() > 1 { (sides[0].clone(), level_of(sides[1]) ?? 0) } else if level_of(sides[0]) is .Some(n) { ("", n) } else { (sides[0].clone(), 5) }
+        name = name[0..std.text.find(name, "[{") ?? name.len()].clone()
+        out.retain { t => t.0 != name }
+        out.push((name, level))
+    }
+    out.sort_by { x, y => y.0.len().cmp(x.0.len()) }
+    out
+}
+
+/// Whether somebody is sent the lines of a part of the program.
+fn Listener.hears(l: Listener, from: str, level: u8) -> bool {
+    for t in l.targets { if from.starts_with(t.0) { return level <= t.1 } }
+    false
+}
+
+/// Adds the lines about a request that took some nanoseconds.
+fn App.log_request(app: App, r: Request, a: Answer, took: u64) needs { std.sys.Clock } {
+    let l = app.logs.with({ all => all.now.clone() }) ?? return
+    let lines = l.about_request(r, a, took, std.sys.Clock.wall().ns)
+    app.logs.with({ mut all =>
+        if all.now is .Some(now) && now.number == l.number { all.lines.push_str(lines) }
+    })
+    if app.logs.with({ all => all.lines.len() > MOST }) {
+        app.hush(.Some(l.number))
+        app.logs.with({ mut all => all.lines = std.bytes.Bytes.new() })
+    }
+}
+
+/// The lines about a request answered at a time.
+fn Listener.about_request(l: Listener, r: Request, a: Answer, took: u64, at: i64) -> str {
+    let error: std.json.Value = if a.status >= 400 { std.json.Value.parse_bytes(a.body.view_of()) ?? .Null } else { .Null }
+    let known = l.hears(REQUESTS, INFO)
+    let request: Vec<(str, str)> = [
+        ("method", r.head.method.name()), ("host", words_of(header(r.lines, "host"))), ("route", std.text.from_utf8_lossy(r.path)), ("query_parameters", std.text.from_utf8_lossy(r.query))
+        ("user_agent", words_of(header(r.lines, "user-agent"))), ("status_code", "${a.status}")
+    ]
+    if member(error, "message").as_str() is .Some(m) { request.push(("error", m)) }
+    let out = ""
+    if !error.is_null() && l.hears(FAULTS, WARN) {
+        let parts: Vec<str> = [rust_quoted(member(error, name).as_str() ?? "") for name in ["message", "code", "type", "link"]]
+        let message = "Error encountered while processing the incoming HTTP request: ResponseError { code: ${a.status}, message: ${parts[0]}, error_code: ${parts[1]}, error_type: ${parts[2]}, error_link: ${parts[3]} }"
+        out.push(l.line(Line { at, level: WARN, from: FAULTS, message, request: if known { .Some(request.clone()) } else { .None }, inside: true }))
+    }
+    // The threads never put a request aside, so that they're always busy with it.
+    if known { out.push(l.line(Line { at, from: REQUESTS, message: "close", times: [("time.busy", span_text(took)), ("time.idle", span_text(0))], request: .Some(request) })) }
+    out
+}
+
+priv fn words_of(s: Option<[u8]>) -> str { match s { .Some(x) => std.text.from_utf8_lossy(x), .None => "" } }
+
+/// What a line tells.
+priv struct Line {
+    at: i64
+    level: u8 = INFO
+    from: str
+    message: str
+    times: Vec<(str, str)> = []
+    /// The request it's about, and whether that was still being answered.
+    request: Option<Vec<(str, str)>> = .None
+    inside: bool = false
+}
+
+priv fn Listener.line(l: Listener, x: Line) -> str {
+    let time = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: x.at }), "%Y-%m-%dT%H:%M:%S")
+    time = "$time.${"${1_000_000 + x.at / 1000 % 1_000_000}"[1..7]}Z"
+    if l.json { json_line(x, time) } else { plain_line(x, time) }
+}
+
+/// A line for people, with colours for a terminal.
+priv fn plain_line(x: Line, time: str) -> str {
+    let (level, colour) = LEVELS[x.level.to_u64()]
+    let out = "\u{1b}[2m$time\u{1b}[0m \u{1b}[$colour${if level.len() < 5 { "m " } else { "m" }}$level\u{1b}[0m "
+    if x.request is .Some(all) {
+        let shown: Vec<str> = []
+        // Meilisearch tells the outcome twice.
+        for f in all {
+            let one = plain_field(f.0, if f.0 == "host" { rust_quoted(f.1) } else { f.1.clone() })
+            if f.0 == "status_code" || f.0 == "error" { shown.push(one.clone()) }
+            shown.push(one)
+        }
+        out.push("\u{1b}[1mHTTP request\u{1b}[0m\u{1b}[1m{\u{1b}[0m${std.text.join(shown, " ")}\u{1b}[1m}\u{1b}[0m\u{1b}[2m:\u{1b}[0m ")
+    }
+    out.push("\u{1b}[2m${x.from}\u{1b}[0m\u{1b}[2m:\u{1b}[0m ${x.message}")
+    for f in x.times { out.push(" ${plain_field(f.0, f.1)}") }
+    "$out\n"
+}
+
+priv fn plain_field(name: str, value: str) -> str { "\u{1b}[3m$name\u{1b}[0m\u{1b}[2m=\u{1b}[0m$value" }
+
+priv fn json_line(x: Line, time: str) -> str {
+    let fields = std.json.object()
+    fields.push("message", .Str { value: x.message.clone() })
+    for f in x.times { fields.push(f.0, .Str { value: f.1.clone() }) }
+    let out = "{\"timestamp\":\"$time\",\"level\":\"${LEVELS[x.level.to_u64()].0}\",\"fields\":${std.json.ObjectBuilder.finish(move fields).encode()},\"target\":\"${x.from}\""
+    if x.request is .Some(all) {
+        let sorted = all.clone()
+        sorted.sort_by { a, b => a.0.cmp(b.0) }
+        let shown: Vec<str> = ["\"${f.0}\":${if f.0 == "status_code" { f.1.clone() } else { std.json.encode<str>(f.1) }}" for f in sorted]
+        let span = "{${std.text.join(shown, ",")},\"name\":\"HTTP request\"}"
+        out.push(",\"span\":$span,\"spans\":[${if x.inside { span } else { "" }}]")
+    }
+    "$out}\n"
+}
+
+/// A length of time in three digits, such as `8.10ms`.
+fn span_text(ns: u64) -> str {
+    let one: u64 = 1
+    for unit in ["ns", "µs", "ms"] {
+        for (whole, parts) in [(10u64, 100u64), (100, 10), (1000, 1)] {
+            if ns >= whole * one { continue }
+            let n = (ns * parts + one / 2) / one
+            if parts == 1 { return "$n$unit" }
+            let rest = "${parts + n % parts}"
+            return "${n / parts}.${rest[1..rest.len()]}$unit"
+        }
+        one *= 1000
+    }
+    "${(ns + one / 2) / one}s"
+}
+
+/// Sends the logs to a connection until it ends or somebody stops that. False if the connection is gone.
+fn App.send_logs(app: App, e: sic.tasks.Engine, l: Listener, fd: std.os.Fd, plain: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    defer app.hush(.Some(l.number))
+    std.sys.Net.set_nonblocking(fd, true) ?? return false
+    let out = std.bytes.Bytes.new()
+    let at = e.changes(std.u64.MAX, 0).at
+    let last: i64 = -1
+    let on = true
+    let tries: u64 = 0
+    while tries < ROUNDS {
+        std.sys.Clock.sleep(std.time.millis(PAUSE))
+        if has_left(fd) || !send(fd, mut out) { return false }
+        let listening = app.logs.with({ all => if all.now is .Some(now) { now.number == l.number } else { false } })
+        if !listening { tries += 1 }
+        if out.len() > 0 { continue }
+        if !on { return true }
+        on = listening
+        let news = e.changes(at, 0)
+        at = news.at
+        let lines = app.logs.with({ mut all =>
+            // Whoever listens next has begun with none.
+            if on || all.count == l.number { std.mem.replace(mut all.lines, move std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
+        })
+        if news.uids.len() > 0 && l.hears(BATCHES, ERROR) { lines.push_str(l.about_batches(e, news.uids, mut last)) }
+        if lines.len() > 0 { push_piece(mut out, lines.view_of(), plain) }
+        if !on && !plain { out.push_str("0\r\n\r\n") }
+    }
+    false
+}
+
+/// The lines about batches of these tasks that are done and later than `last`.
+priv fn Listener.about_batches(l: Listener, e: sic.tasks.Engine, tasks: Vec<u32>, mut last: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let page = e.batches(sic.tasks.Query { uids: .Some(tasks.clone()), limit: .Some(std.u32.MAX), reverse: true }, l.access) ?? return ""
+    let out = ""
+    for b in items_of(member(std.json.Value.parse(page) ?? .Null, "results")) {
+        let at = parse_date(member(b, "finishedAt").as_str() ?? continue) ?? continue
+        let uid = member(b, "uid").as_i64() ?? continue
+        if uid <= last { continue }
+        last = uid
+        let of = member(b, "stats")
+        let (good, bad) = (member(member(of, "status"), "succeeded").as_u64() ?? 0, member(member(of, "status"), "failed").as_u64() ?? 0)
+        // Only documents fail one by one in Meilisearch, other tasks take their batch with them.
+        let whole = bad > 0
+        if member(of, "types") is .Object { keys, .. } { for i in 0..keys.len() { if keys[i].starts_with("document") { whole = false } } }
+        if whole {
+            let failed = e.tasks(sic.tasks.Query { batches: .Some([uid.to_u32()]), statuses: .Some([.Failed]), limit: .Some(std.u32.MAX), reverse: true }, l.access) ?? continue
+            for t in items_of(member(std.json.Value.parse(failed) ?? .Null, "results")) {
+                out.push(l.line(Line { at, level: ERROR, from: BATCHES, message: "Batch failed ${member(member(t, "error"), "message").as_str() ?? ""}" }))
+            }
+        }
+        if (good > 0 || !whole) && l.hears(BATCHES, INFO) {
+            out.push(l.line(Line { at, from: BATCHES, message: "A batch of tasks was successfully completed with $good successful tasks and $bad failed tasks." }))
+        }
+    }
+    out
+}
