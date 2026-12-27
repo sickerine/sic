@@ -1,6 +1,6 @@
 namespace sic.index
 
-// Whether the store has to be read from the disk. Only the clock tells, and on a busy machine anything
+// Whether the vectors have to be read from the disk. Only the clock tells, and on a busy machine anything
 // can take long once, so it takes two slow samples. A false alarm costs advice calls. No result or
 // ranking decision depends on this.
 fn Generation.cold(st: Generation) -> bool { st.slow() && st.slow() }
@@ -15,38 +15,100 @@ priv fn Generation.slow(st: Generation) -> bool {
     std.perf.now_ns() - began > 8000
 }
 
-// How long a page takes that comes from the disk, at least. One that's in memory takes less, even the first time it's mapped.
+// A page that comes from the disk takes this long at least. One that's in memory takes less, even the first time it's mapped,
+// but so does losing the core to another program for a moment.
 priv const WAIT: u64 = 20000
 // The most reads a step looks at, and the most pages.
 priv const LOOKS: u64 = 48
 priv const PAGES: u64 = 128
-// How many tell whether most are missing.
-priv const ENOUGH: u64 = 8
+// How many pages in a row tell whether others are missing, once one took long.
+priv const ENOUGH: u64 = 4
 
 /// What a search asks the disk for. Nothing until it has to wait for pages that it's about to read, then all of them.
 struct Ahead {
     cold: bool = false
-    // Whether half of what it looked at was missing. Only then does it pay to go through lists or spellings ahead of the search,
-    // which takes about as long as the search itself takes for them.
+    // Whether at least half of what it looked at was missing. Only then does it pay to go through lists or spellings ahead of the
+    // search, which takes about as long as the search itself takes for them.
     empty: bool = false
     left: u64 = READ_AHEAD
+    watch: Watch = Watch {}
 }
 
-// Whether this byte's page has to be waited for.
+// Whether this byte's page took long to come.
 fn late(b: [u8], at: u64) -> bool {
     let began = std.perf.now_ns()
     let _ = std.u8.black_box(b[at])
     std.perf.now_ns() - began > WAIT
 }
 
-// Looks at the start of each of these, and at places in the long ones. A single late one may only have lost its core.
-priv fn Generation.look(st: Generation, reads: [Read], mut a: Ahead) {
+// How many pages this thread has had to wait for until the disk had read them. None where the system doesn't say.
+fn waited() -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(line) = try std.sys.Fs.read("/proc/thread-self/stat") else { return .None }
+    // The 12th field. The second is the program's name in brackets, which may have spaces.
+    let b: [u8] = line
+    let at = b.len
+    while at > 0 && b[at - 1] != ')' { at -= 1 }
+    let field = 2u64
+    let n = 0u64
+    while at < b.len {
+        if b[at] == ' ' { field += 1; if field == 13 { return .Some(n) } }
+        else if field == 12 {
+            if b[at] < '0' || b[at] > '9' { return .None }
+            n = n * 10 + (b[at] - '0').to_u64()
+        }
+        at += 1
+    }
+    .None
+}
+
+// Finds out whether pages are missing. The clock says when to ask the system how many this thread has waited for, which takes
+// longer than reading from memory, and only that number counts. Where there's none, two pages have to take long.
+struct Watch {
+    looked: u64 = 0
+    late: u64 = 0
+    priv first: u64 = 0
+    priv before: Option<u64> = .None
+}
+
+// Reads a byte. True once it's known that pages are missing.
+fn Watch.sees(mut w: Watch, b: [u8], at: u64) -> bool needs { std.sys.Fs } {
+    w.looked += 1
+    if late(b, at) {
+        w.late += 1
+        if w.late == 1 {
+            w.first = w.looked
+            w.before = waited()
+            return false
+        }
+    }
+    if w.late == 0 || w.looked - w.first < ENOUGH - 1 { return false }
+    if w.missing() > 1 { return true }
+    w.late = 0
+    false
+}
+
+// How many pages were missing from the one on that took long, itself included.
+fn Watch.missing(w: Watch) -> u64 needs { std.sys.Fs } {
+    if w.late == 0 { return 0 }
+    let .Some(before) = w.before else { return w.late }
+    1 + std.u64.saturating_sub(waited() ?? before, before)
+}
+
+// Whether much of these bytes is missing.
+priv fn absent(b: [u8]) -> bool needs { std.sys.Fs } {
+    let w = Watch {}
+    for k in 0..2 * ENOUGH { if w.sees(b, ((std.perf.now_ns() >> 4) * 4096 + k * (b.len / (2 * ENOUGH))) % b.len) { return true } }
+    w.missing() > 1
+}
+
+// Looks at the start of each of these, and at places in the long ones.
+fn Generation.look(st: Generation, reads: [Read], mut a: Ahead) needs { std.sys.Fs } {
     a.empty = false
     if !std.os.linux() { return }
+    if a.cold { a.watch = Watch {} }
     let step = reads.len() / LOOKS + 1
-    let i = 0u64
-    let (n, looked) = (0u64, 0u64)
-    while i < reads.len() && looked < PAGES {
+    let (i, looked, sure) = (0u64, 0u64, false)
+    while i < reads.len() && looked < PAGES && !sure {
         let r = reads[i]
         i += step
         if r.end <= r.start { continue }
@@ -54,13 +116,14 @@ priv fn Generation.look(st: Generation, reads: [Read], mut a: Ahead) {
         let more = std.num.min(b.len() >> 17, 16)
         for k in 0..more + 1 {
             looked += 1
-            if late(b, if k == 0 { 0u64 } else { ((std.perf.now_ns() >> 4) * 4096 + k * (b.len() / more)) % b.len() }) { n += 1 }
-            if n > 1 && looked >= ENOUGH { break }
+            sure = a.watch.sees(b, if k == 0 { 0u64 } else { ((std.perf.now_ns() >> 4) * 4096 + k * (b.len() / more)) % b.len() })
+            if sure { break }
         }
-        if n > 1 && looked >= ENOUGH { break }
     }
-    a.cold = n > 1
-    a.empty = a.cold && 2 * n >= looked
+    let missing = a.watch.missing()
+    if missing < 2 { return }
+    a.cold = true
+    a.empty = 2 * missing >= a.watch.looked
 }
 
 // The next level of a search in all segments. Neighbours are read together.
@@ -212,7 +275,7 @@ fn Generation.prefetch_columns(st: Generation, fields: [u16]) needs { std.sys.Fs
             let .Some((start, end)) = st.segment(i).column_span(f) else { continue }
             let bytes = st.segment(i).column_bytes(f) ?? []
             let base = st.files[i].sections.columns + start
-            for (a, b) in Column.read_first(bytes) { if b > a && late(bytes[a..b], (std.perf.now_ns() >> 5) % (b - a)) { own.push((base + a, base + b)) } }
+            for (a, b) in Column.read_first(bytes) { if b > a && absent(bytes[a..b]) { own.push((base + a, base + b)) } }
         }
         if own.is_empty() { continue }
         let .Ok(fd) = try st.open_piece(i) else { continue }
@@ -324,7 +387,7 @@ pub fn Snapshot.prefetch_model(s: Snapshot) needs { std.sys.Fs } {
     for i in 0..st.prepared.len() {
         let .Some(model) = st.prepared[i] else { continue }
         let bytes: [u8] = st.assets[i].view_of()
-        if bytes.is_empty() || ![0u64, 1, 2, 3].any({ k => late(bytes, ((std.perf.now_ns() >> 4) * 4096 + k * (bytes.len() / 4)) % bytes.len()) }) { continue }
+        if bytes.is_empty() || !absent(bytes) { continue }
         let .Ok(fd) = try std.sys.Fs.open(asset_path(st.dir, st.info.assets[i].id), .Read) else { continue }
         defer std.sys.Fs.close_quiet(move fd)
         suggest(fd, 0, model.bytes(), mut budget)
@@ -490,12 +553,12 @@ priv fn List.near(l: List, b: [u8], few: List, emit: (u64) -> ()) {
 // The last block has no offset after it.
 priv const LAST_BLOCK: u64 = 1024
 
-priv fn List.block_bytes(l: List, b: [u8], block: u64) -> (u64, u64) {
+fn List.block_bytes(l: List, b: [u8], block: u64) -> (u64, u64) {
     let (start, _, _) = l.offsets(b, block)
     (start, if block + 1 < l.blocks() { l.offsets(b, block + 1).0 } else { start + LAST_BLOCK })
 }
 
-priv fn List.block_places(l: List, b: [u8], block: u64) -> (u64, u64) {
+fn List.block_places(l: List, b: [u8], block: u64) -> (u64, u64) {
     let (_, start, _) = l.offsets(b, block)
     (start, if block + 1 < l.blocks() { l.offsets(b, block + 1).1 } else { start + LAST_BLOCK })
 }
