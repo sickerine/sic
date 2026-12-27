@@ -121,9 +121,7 @@ Each row names the shared center its code belongs to, so it moves without
 being encoded again.
 
 Rows are decoded to signed bytes and k-means runs twice, first for the square
-root of the number of lists. To find the nearest center of a row the first 128
-of the 384 rotated components pick four, and those are compared in full.
-The centers of the lists are kept as a small file of two-bit lists themselves
+root of the number of lists and then for the lists within each group. The centers of the lists are kept as a small file of two-bit lists themselves
 (see [own.blood](own.blood)).
 
 `choose(parts, route, rows)?` takes the nearest lists of all segments together
