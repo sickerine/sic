@@ -20,7 +20,8 @@ class Group:
     """Holds a process and everything it starts: at most MEMORY, cached files included, and nothing swapped out."""
 
     def __init__(self, name):
-        self.path = f"{PARENT}/engines-{name}"
+        # With the process in its name, so that two measurements at once don't share one.
+        self.path = f"{PARENT}/engines-{name}-{os.getpid()}"
         with open(PARENT + "/cgroup.subtree_control", "w") as f:
             f.write("+memory +io")
         os.makedirs(self.path, exist_ok=True)
@@ -122,6 +123,27 @@ def unmap(pid, numbers):
     os.close(handle)
 
 
+def cached(f):
+    """Bytes of an open file that are in the cache."""
+    whole, seen = (ctypes.c_uint64 * 2)(0, 0), (ctypes.c_uint64 * 5)()
+    libc.syscall(451, f, whole, seen, 0)  # cachestat
+    return seen[0] * 4096
+
+
+def cached_by_kind(folder):
+    """The same for all files in a folder, added up by what their names end with."""
+    out = {}
+    for p in files(folder):
+        try:
+            f = os.open(p, os.O_RDONLY)
+        except OSError:
+            continue
+        kind = os.path.splitext(p)[1] or os.path.basename(p)
+        out[kind] = out.get(kind, 0) + cached(f)
+        os.close(f)
+    return out
+
+
 def evict(folder, group=None):
     """Drops the files in a folder from the cache, also where a process of the group has them mapped. Returns bytes left."""
     left, paths = 0, files(folder)
@@ -138,9 +160,7 @@ def evict(folder, group=None):
             if not again:
                 os.fdatasync(f)
             os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
-            whole, seen = (ctypes.c_uint64 * 2)(0, 0), (ctypes.c_uint64 * 5)()
-            libc.syscall(451, f, whole, seen, 0)  # cachestat
-            left += seen[0] * 4096
+            left += cached(f)
             os.close(f)
         if not left:
             break

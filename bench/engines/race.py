@@ -3,18 +3,20 @@
 
     race.py questions FILE...                    make WORK/questions.json from the titles in FILE
     race.py load elastic|plain|sic FILE...       load files (.ndjson or .ndjson.zst)
-    race.py merge plain                          make one segment of what `plain` left
+    race.py merge elastic|plain                  make one segment of it
     race.py check elastic|plain                  compare its answers with those of sic
     race.py warm|cold|many elastic|plain|sic     search times, one question at a time or, with `many`, 16
 
-`elastic` gets each record with sic's own words for it as `text`, so that both sides find and score the same, and is merged to
-one segment. `plain` gets the records as they are, splits them itself and stays the way it's left, for load time and size, until
-`merge`. Its words aren't quite those of sic, so for questions with words `check` says how far the totals are apart.
+`elastic` gets each record with sic's own words for it as `text`, those of the title also as `title_words`, at the places sic
+gives them, so that both sides find and score the same. `plain` gets the records as they are and splits them itself. Both stay
+the way Elasticsearch leaves them until `merge`, which needs room for the index a second time. The words of `plain` aren't quite
+those of sic, so for questions with words `check` says how far the totals are apart.
 sic answers over HTTP, except for what it can't do there yet: scores as Lucene has them come from the program that
 bench/bm25/build.sh makes, without HTTP.
 
 WORK, SIC and LUCENE in the environment are the folder to work in and the two programs. MEMORY (bytes), HEAP (such as 4g),
-CLIENTS, BULK (megabytes) and SETTINGS (JSON, for the index of Elasticsearch) change how it's run. Linux, as root, see machine.py. Results go to WORK/results.json.
+CLIENTS, BULK (megabytes) and SETTINGS (JSON, for the index of Elasticsearch) change how it's run. With ROOM (gigabytes)
+Elasticsearch gets nothing new while it takes more than that and still merges. Linux, as root, see machine.py. Results go to WORK/results.json.
 """
 import http.client, json, math, multiprocessing, os, random, statistics, subprocess, sys, threading, time
 import machine
@@ -23,6 +25,7 @@ from engines import Elasticsearch, Http, Sic
 WORK = os.environ.get("WORK", os.path.expanduser("~/.cache/sic/work/engines/race"))
 LUCENE = os.environ.get("LUCENE", os.path.expanduser("~/.cache/sic/work/engines/lucene/lucene"))
 HEAP, CLIENTS, BULK = os.environ.get("HEAP", "4g"), int(os.environ.get("CLIENTS", 8)), int(os.environ.get("BULK", 10)) << 20
+ROOM = float(os.environ.get("ROOM", 0)) * 1e9
 YEAR, TYPE, LANGUAGE, OPEN, CITED = "publication_year", "type", "language", "open_access.is_oa", "cited_by_count"
 FIELD, SOURCE, AUTHOR = "primary_topic.field.display_name", "primary_location.source.display_name", "authorships.author.display_name"
 SEARCHABLE = ["title", "abstract", AUTHOR]
@@ -51,7 +54,7 @@ def opened(file):
 
 def split(lines):
     text = subprocess.run([LUCENE, "words"], input=lines, stdout=subprocess.PIPE, check=True).stdout
-    return [json.loads(l)["text"].split("\n")[:-1] for l in text.split(b"\n")[:-1]]
+    return [[w for w in json.loads(l)["title_words"].split("\n")[:-1] if w != "."] for l in text.split(b"\n")[:-1]]
 
 
 def make_questions(files):
@@ -93,8 +96,8 @@ class Elastic(Elasticsearch):
         open(self.folder + "/config/jvm.options.d/heap.options", "w").write(f"-Xms{HEAP}\n-Xmx{HEAP}\n")
 
     def fields(self):
-        """Words that end in an end of line each, some with spaces in them."""
-        return {"text": {"type": "text", "analyzer": "lines"}}, {"excludes": ["text"]}
+        """Words that end in an end of line each, some with spaces in them, and dots where there is none."""
+        return {f: {"type": "text", "analyzer": "lines"} for f in ("text", "title_words")}, {"excludes": ["text", "title_words"]}
 
     def setup(self):
         text, source = self.fields()
@@ -111,7 +114,8 @@ class Elastic(Elasticsearch):
             "settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1", "codec": "best_compression",
                          "translog.durability": "async", "translog.flush_threshold_size": "2gb", **json.loads(os.environ.get("SETTINGS", "{}")),
                          "analysis": {"tokenizer": {"lines": {"type": "char_group", "tokenize_on_chars": ["\n"], "max_token_length": 8191}},
-                                      "analyzer": {"lines": {"type": "custom", "tokenizer": "lines"}}}},
+                                      "filter": {"dots": {"type": "stop", "stopwords": ["."]}},
+                                      "analyzer": {"lines": {"type": "custom", "tokenizer": "lines", "filter": ["dots"]}}}},
             "mappings": {"dynamic": False, "_source": source, "properties": text}})
 
     def names(self, properties):
@@ -132,22 +136,33 @@ class Elastic(Elasticsearch):
         at = line.index(b'","id":"') + 8
         return line[at:line.index(b'"', at)]
 
-    def send(self, files):
+    def send(self, files, go):
         http = Http(self.port)
         for file in iter(files.get, None):
             lines = self.lines(file)
             while part := lines.readlines(BULK):
+                go.wait()
                 body = b"".join(b'{"index":{"_id":"' + self.key(l) + b'"}}\n' + l for l in part)
                 answer = http.raw("POST", "/docs/_bulk?filter_path=errors,items.*.error", body, "application/x-ndjson")
                 if answer != (200, b'{"errors":false}'):
                     raise SystemExit(str(answer)[:2000])
 
     def load(self, files):
-        queue = multiprocessing.Queue()
+        queue, go = multiprocessing.Queue(), multiprocessing.Event()
         for f in files + [None] * CLIENTS:
             queue.put(f)
-        clients = [multiprocessing.Process(target=self.send, args=(queue,)) for _ in range(CLIENTS)]
-        [c.start() for c in clients], [c.join() for c in clients]
+        go.set()
+        clients = [multiprocessing.Process(target=self.send, args=(queue, go)) for _ in range(CLIENTS)]
+        [c.start() for c in clients]
+        while ROOM and any(c.is_alive() for c in clients):
+            time.sleep(0.5)
+            if sum(machine.sizes(self.files()).values()) < ROOM:
+                go.set()
+                continue
+            go.clear()
+            self.quiet()
+            go.set()
+        [c.join() for c in clients]
         if any(c.exitcode for c in clients):
             raise SystemExit("a client failed")
 
@@ -159,15 +174,9 @@ class Elastic(Elasticsearch):
         self.http.ask("POST", "/docs/_flush?force=true&wait_if_ongoing=true")
         while self.http.ask("GET", "/docs/_stats/merge")["_all"]["total"]["merges"]["current"]:
             time.sleep(0.2)
-        # Until then the files of merged segments stay, for searches that could still need them.
+        # Until then the files of merged segments stay, for searches that could still need them and to start again from.
         self.refresh()
-
-    def settle(self):
-        """Merges it to one segment. Leaving `text` out of the stored record makes Elasticsearch keep the whole of it a second time,
-        for copies of the index to catch up from. A merge drops that once a minute has gone by since everything was written."""
-        time.sleep(70)
-        self.quiet()
-        super().settle()
+        self.http.ask("POST", "/docs/_flush?force=true&wait_if_ongoing=true")
 
     def words(self, q):
         return {"query": "\n".join(q["words"]) + "\n"}
@@ -222,9 +231,6 @@ class Plain(Elastic):
         copied = lambda: {"type": "text", "index": False, "norms": False, "copy_to": "text"}
         return {"text": {"type": "text"}, "title": copied(), "abstract": copied(),
                 "authorships": {"properties": {"author": {"properties": {"display_name": {"copy_to": "text"}}}}}}, {}
-
-    def settle(self):
-        """Stays the way Elasticsearch leaves it by itself."""
 
     def lines(self, file):
         return opened(file).stdout
@@ -347,10 +353,8 @@ def load(side, files):
     print(json.dumps(out), flush=True)
     if side.kind != "sic":
         out["segments"] = side.segments()
-        side.settle()
-        out["merged"] = machine.now() - began
         side.rest()
-        out |= {"merged_disk": sum(machine.sizes(side.files()).values()),
+        out |= {"rested_disk": sum(machine.sizes(side.files()).values()),
                 "usage": side.http.ask("POST", "/docs/_disk_usage?run_expensive_tasks=true")["docs"]}
     over.set()
     out |= {"disk_peak": peak[0], **{k + "_used": v for k, v in side.stop().items()}}
@@ -361,6 +365,9 @@ def load(side, files):
 
 def merge(side):
     side.start()
+    # What isn't in the stored record, here the words, makes Elasticsearch keep the whole record a second time, for copies of the
+    # index to catch up from. A merge drops that, but not in the first minute.
+    time.sleep(70)
     began, used = machine.now(), side.group.cpu()
     Elasticsearch.settle(side)
     out = {"seconds": machine.now() - began, "cpu": side.group.cpu() - used}
