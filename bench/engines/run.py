@@ -127,9 +127,9 @@ def cold(engine, asked, result, save):
             left = max(left, engine.evict())
             before = engine.read()
             times.append(timed(engine, q)[0])
-            reads.append(engine.read() - before)
-        out[kind] = {**summary(times), "read": statistics.median(reads), "left": left}
-        print(f"{kind:12} {out[kind]['p50']:9.2f} {out[kind]['max']:9.2f} ms {out[kind]['read'] / 1024:10.0f} KB {left / 1024:8.0f} KB stayed", flush=True)
+            reads.append([b - a for a, b in zip(before, engine.read())])
+        out[kind] = {**summary(times), "read": statistics.median(r[0] for r in reads), "reads": statistics.median(r[1] for r in reads), "left": left}
+        print(f"{kind:12} {out[kind]['p50']:9.2f} {out[kind]['max']:9.2f} ms {out[kind]['read'] / 1024:10.0f} KB in {out[kind]['reads']:4.0f} {left / 1024:8.0f} KB stayed", flush=True)
     engine.stop()
     save()
 
