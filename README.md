@@ -1,5 +1,7 @@
 # sic
 
+[![Checks](https://github.com/sickerine/sic/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/sickerine/sic/actions/workflows/checks.yml?query=branch%3Amain)
+
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
 **Don't use it for real work yet.** There is no release, and the format of its files may still change. It can't read Meilisearch's data: give it a folder of its own and load a dump.
@@ -14,7 +16,7 @@ An experimental search engine written from scratch in [Blood](https://github.com
 
 It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead in ordinary searches, and some unusual searches take much longer than in Meilisearch.
 
-**On this page:** [Where it stands](#where-it-stands) · [What each can do](#what-each-can-do) · [How fast it is](#how-fast-it-is) · [Search by meaning](#search-by-meaning-without-a-service) · [Licence](#licence)
+**On this page:** [Where it stands](#where-it-stands) · [What each can do](#what-each-can-do) · [How fast it is](#how-fast-it-is) · [How good the answers are](#how-good-the-answers-are) · [Search by meaning](#search-by-meaning-without-a-service) · [Licence](#licence)
 
 **More:** [How it works](DESIGN.md) · [Build it, test it, report a problem](CONTRIBUTING.md)
 
@@ -26,7 +28,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 |---|---:|---:|
 | Meilisearch's own tests¹ | 1,172 of 1,179 | all but the [differences on purpose](conformance/not-tested.md) |
 | tests of its JavaScript SDK | 1,763 of 1,765 | the same |
-| random hard searches, right and in time² | 1,084 of 1,128 | 1,128 |
+| random hard searches, right and in time² | 1,079 of 1,128 | 1,128 |
 
 | Small and fast, 10.3 million papers | now | goal | still to go |
 |---|---:|---:|---:|
@@ -42,7 +44,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 |---|---:|---:|---:|
 | papers in one index | 10.3 million | 465 million | 45× more |
 
-¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 39 take longer than the limit of 1.5 s, one didn't end within 30 s, and in 4 Meilisearch is the slow one. ³ 95 of 100 take less. These are searches asked for the first time, on one core.
+¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 44 take longer than the limit of 1.5 s, one didn't end within 30 s, and in 4 Meilisearch is the slow one. ³ 95 of 100 take less. These are searches asked for the first time, on one core.
 
 ## What each can do
 
@@ -222,7 +224,7 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 </details>
 <!-- end -->
 
-sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
+sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. **The times with nothing in memory are being measured again:** other programs had sic's files open, so some may have stayed in memory and sic's times may be too good. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
 
 ### Meilisearch
 
@@ -335,7 +337,7 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 </details>
 <!-- end -->
 
-These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 39 reached sic's limit of 1.5 s, where Meilisearch takes about 0.01 s.
+These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 44 took longer than sic's limit of 1.5 s, where Meilisearch takes about 0.01 s.
 
 ### Other engines, 31,944 movies
 
@@ -406,6 +408,59 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 - sic and Meilisearch always look for misspellings, the others only under *misspelled*. A dash is what an engine can't do the way it was set up.
 
 [bench/engines.md](bench/engines.md) has the other kinds of search, the settings and what isn't the same work.
+
+## How good the answers are
+
+Public sets of questions with documents that people judged, asked of the real servers. nDCG@10 goes from 0 to 100 and is 100 if the best documents come first. **Bold** is where no other is more than a point better. sic eb6c1df, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 December 2026.
+
+<!-- retrieval -->
+| nDCG@10, mean of 4 sets | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| words, with the defaults | 20.8 | 20.8 | 39.4 |
+| words, set up for questions | 39.4 | 25.4 | 41.0 |
+| by meaning | **46.7** | 46.7 | 46.5 |
+| words and meaning | **47.1** | 46.7 | 45.5 |
+
+<details>
+<summary>Every set</summary>
+
+| words, with the defaults | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| scifact | 37.7 | 37.7 | 66.1 |
+| nfcorpus | 25.7 | 25.7 | 30.7 |
+| scidocs | 4.7 | 4.7 | 14.9 |
+| arguana | 15.1 | 15.1 | 45.8 |
+
+| words, set up for questions | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| scifact | **69.0** | 46.7 | 68.3 |
+| nfcorpus | **32.5** | 26.9 | 32.2 |
+| scidocs | **15.6** | 8.6 | 15.5 |
+| arguana | 40.7 | 19.6 | 48.3 |
+
+| by meaning | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| scifact | **70.6** | 70.6 | 70.0 |
+| nfcorpus | **36.6** | 36.6 | 36.6 |
+| scidocs | **19.8** | 19.8 | 19.7 |
+| arguana | **59.8** | 59.8 | 59.7 |
+
+| words and meaning | sic | Meilisearch | Elasticsearch |
+|---|---:|---:|---:|
+| scifact | **72.1** | 70.6 | 71.6 |
+| nfcorpus | **37.5** | 36.6 | 37.4 |
+| scidocs | **19.8** | 19.8 | 20.0 |
+| arguana | **59.2** | 59.8 | 52.9 |
+
+</details>
+<!-- end -->
+
+- `/search` ranks like Meilisearch: every question got the same documents in the same order. That's made for a few words. For whole questions Elasticsearch's defaults are far better.
+- `/ask` is made for questions. It's experimental and off by default, and stands behind sic's numbers for *set up for questions* and for *words and meaning*.
+- **sic loses on arguana**, whose questions are whole arguments: Elasticsearch counts a word as often as the question has it, sic only once.
+- All three got the same vectors. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
+
+[bench/retrieval.md](bench/retrieval.md) has the settings, how the weights were chosen and more numbers.
 
 ## Search by meaning without a service
 
