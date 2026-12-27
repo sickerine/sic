@@ -71,6 +71,30 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ With a word list of your own. ⁴ Kibana, a program of its own. ⁵ Only in the Enterprise Edition.
 
+### Clients that work unchanged
+
+The tests that Meilisearch's SDKs and integrations bring along, [run against both servers](conformance/README.md#other-clients) on 27 December 2026. **Bold** is where as many pass with sic.
+
+| Client | tests | pass with Meilisearch | pass with sic |
+|---|---:|---:|---:|
+| JavaScript | 1,765 | 1,765 | 1,763 |
+| Python | 407 | 405 | **405** |
+| PHP | 734 | 720 | **720** |
+| Ruby | 467 | 467 | **467** |
+| Go | 955 | 946 | **946** |
+| Java | 358 | 358 | **358** |
+| .NET | 580 | 580 | **580** |
+| Rust | 406 | 406 | **406** |
+| Swift | 273 | 273 | **273** |
+| Dart | 235 | 235 | **235** |
+| command line | 103 | 103 | **103** |
+| InstantSearch, autocomplete | 282 | 282 | **282** |
+| Rails | 175 | 175 | **175** |
+| Laravel Scout | 17 | 17 | **17** |
+| Symfony | 500 | 500 | **500** |
+
+Those that fail with both need the Enterprise Edition or a feature that 1.60.1 doesn't have, and four in Go expect [another size of the database](conformance/not-tested.md#1-skipped-when-running).
+
 ## How fast it is
 
 Four comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level. Every number is under the tables, in *All numbers*.
