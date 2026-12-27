@@ -24,6 +24,8 @@ def value(r, kinds):
 
 def document(r, i, blank, placed):
     d = {"id": i, "t": " ".join(r.choice(WORDS) for _ in range(r.randint(1, 6))), "c": r.choice("abcde")}
+    if r.random() < .05:
+        d["t"] += " " + r.choice(["greenblue", "warmold", "re d"])
     if r.random() < .3:
         d["u"] = " ".join(r.choice(WORDS) for _ in range(r.randint(1, 3)))
     for name, kinds in (("few", 6), ("some", 300), ("many", 100000)):
@@ -51,6 +53,8 @@ def question(r, most, own, near):
         q["sort"] = r.sample([f"{f}:{w}" for f in ("n", "c", "some") for w in ("asc", "desc")], r.choice([1, 1, 2]))
     if r.random() < (.9 if near else .2):
         q["sort"] = r.sample(q.get("sort", []), 1 if "sort" in q and r.random() < .5 else 0) + [f"_geoPoint({r.randint(-9, 9) / 4}, {r.randint(-9, 9) / 4}):{r.choice(['asc', 'desc'])}"]
+    if r.random() < .3:
+        q["matchingStrategy"] = r.choice(["all", "frequency"])
     if r.random() < .1:
         q["rankingScoreThreshold"] = r.choice([.3, .8, .95])
     if r.random() < .5:
