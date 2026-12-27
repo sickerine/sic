@@ -128,6 +128,10 @@ class Server:
         # sic is two processes, of which the first starts the second again.
         (os.killpg if how == signal.SIGKILL else os.kill)(self.process.pid, how)
         self.process.wait()
+        with contextlib.suppress(ProcessLookupError):
+            while how == signal.SIGKILL:
+                os.killpg(self.process.pid, 0)
+                time.sleep(0.001)
         self.log.close()
 
 
@@ -164,7 +168,7 @@ def document(r, side, bad=0.0):
 
 
 # Words that settings keep in one way or another: capitals, accents, repeats, other scripts, several words in one.
-ODD = ["Red", "red", "RED", "réd", "re\u0301d", "Été", "ete", "straße", "STRASSE", "ﬁn", "naïve", "ｆｕｌｌ", "a b", "J. R. R.", "l'eau", "don't", "日本", "語", "한국", "мир", "Мир", "ё", "ї", "", " ", "-", "_", "a_b", "C++", "½", "İ", "ß", "2", "10", "ʼ", "מים", "الماء", "ไทย", "x\u200by", "#", "ά", "ς"]
+ODD = ["Red", "red", "RED", "réd", "re\u0301d", "Été", "ete", "straße", "STRASSE", "ﬁn", "naïve", "ｆｕｌｌ", "a b", "J. R. R.", "l'eau", "don't", "日本", "語", "한국", "мир", "Мир", "ё", "ї", "", " ", "-", "_", "a_b", "C++", "½", "İ", "ß", "2", "10", "ʼ", "מים", "الماء", "ไทย", "x\u200by", "#", "ά", "ς", "ك", "ي", "ى", "ۀ", "۳", "٣", "،", "é\u200cb", "أ"]
 
 
 def odd(r):
@@ -269,7 +273,8 @@ def plain(x, since=""):
             if k in ("progressTrace", "writeChannelCongestion", "internalDatabaseSizes"):
                 continue
             if k in ("preCompactionSize", "postCompactionSize") or k == "duration" and (x.get("startedAt") or "") >= since:
-                v = v and "some"
+                # Meilisearch gives none if the clock was set back meanwhile.
+                v = (v or k == "duration" and x.get("finishedAt")) and "some"
             out[k] = plain(v, since)
         return out
     if isinstance(x, list):
@@ -374,6 +379,7 @@ class Both:
             s.ask("POST", "/indexes/blocker/documents", [{"id": self.rounds}])
             s.gate.asked.wait(60)
         self.rounds += 1
+        self.once = False
         uids = self.real.ask("GET", "/tasks?limit=1")[1]["results"][0]["uid"]
         side = r.randrange(2)
         plan = [request(r, uids + 30, not self.options.no_edits, side, self.options.kill) for _ in range(r.choice([3, 10, 30]))]
@@ -406,8 +412,10 @@ class Both:
         return good
 
     def kill(self, r):
-        """Kills sic, or only the process that does the work, which the other one then starts again."""
-        if r.random() < 0.7:
+        """Kills sic, or once a round only the process that does the work, which the other one then starts
+        again. A task that's killed that way twice is to blame."""
+        once, self.once = self.once, True
+        if once or r.random() < 0.7:
             self.ours.stop(signal.SIGKILL)
             self.ours.start()
             return

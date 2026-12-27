@@ -76,6 +76,8 @@ priv fn Endpoint.request(e: Endpoint, body: std.json.Value, timeout: u64) -> htt
     req
 }
 
+priv const BAD_REQUEST: str = "user error: sent a bad request to embedding server"
+
 /// What a server's refusal is called.
 priv fn Endpoint.refusal(e: Endpoint, code: u16, body: [u8]) -> sic.vector.Error {
     let reply = "\n  - server replied with `${std.text.from_utf8_lossy(body)}`"
@@ -85,7 +87,7 @@ priv fn Endpoint.refusal(e: Endpoint, code: u16, body: [u8]) -> sic.vector.Error
     }
     embedding_error(match code {
         401 => "user error: could not authenticate against $who server$reply\n  - Hint: Check the `apiKey` parameter in the embedder configuration${if e.source == "openAi" { ", and the `MEILI_OPENAI_API_KEY` and `OPENAI_API_KEY` environment variables" } else { "" }}",
-        400 => "user error: sent a bad request to embedding server${if who == "embedding" { "\n  - Hint: check that the `request` in the embedder configuration matches the remote server's API" } else { "" }}$reply",
+        400 => "$BAD_REQUEST${if who == "embedding" { "\n  - Hint: check that the `request` in the embedder configuration matches the remote server's API" } else { "" }}$reply",
         429 => "runtime error: sent too many requests to embedding server$reply",
         _ => if code >= 500 && code < 600 { "runtime error: received internal error HTTP $code from embedding server$reply" } else { "error: received unexpected HTTP $code from embedding server$reply" },
     })
@@ -197,6 +199,36 @@ priv fn Endpoint.batch(e: Endpoint, tally: Shared<Mutex<Tally>>, inputs: [std.js
     }
 }
 
+/// The most tokens OpenAI takes at once.
+priv const TOKENS: u64 = 8191
+
+/// The same as `batch`, but cuts texts that are too long for OpenAI. Only the server knows how many tokens
+/// a text has, so once it has refused, each text gets shorter until it's taken. A token has at least a byte.
+priv fn Endpoint.fitting(e: Endpoint, tally: Shared<Mutex<Tally>>, inputs: [std.json.Value], deadline: Option<u64>) -> Vec<Vec<f32>>
+    needs { http.Client, std.sys.Clock } fails { sic.vector.Error } {
+    let refused: sic.vector.Error = match try e.batch(tally, inputs, deadline) { .Ok(rows) => return rows, .Err(error) => error }
+    if e.source != "openAi" { fail refused }
+    let rows: Vec<Vec<f32>> = []
+    for x in inputs {
+        let words: str = x.as_str() ?? ""
+        // One that was refused by itself isn't sent whole again.
+        let lengths: Vec<u64> = if inputs.len() == 1 { [] } else { [words.len()] }
+        for part in [4u64, 2, 1] { if words.len() > part * TOKENS { lengths.push(part * TOKENS) } }
+        let row: Option<Vec<f32>> = .None
+        for n in lengths {
+            if !refused.why.starts_with("$EMBEDDING_PREFIX$BAD_REQUEST") { break }
+            let end: u64 = n
+            while !words.is_char_boundary(end) { end -= 1 }
+            match try e.batch(tally, [string(words[0..end].clone())], deadline) {
+                .Ok(one) => { row = .Some(one[0].clone()); break }
+                .Err(error) => { refused = error }
+            }
+        }
+        rows.push(row ?? fail refused)
+    }
+    rows
+}
+
 /// Returns batches in input order, retrying transient failures up to a monotonic deadline in ns.
 pub fn Endpoint.embed(e: Endpoint, inputs: [std.json.Value], deadline: Option<u64>) -> Vec<Vec<f32>>
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
@@ -210,7 +242,7 @@ pub fn Endpoint.embed_with(e: Endpoint, inputs: [std.json.Value], deadline: Opti
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
     let width: u64 = if e.template.multiple { 10 } else { 1 }
     if inputs.is_empty() { return [] }
-    if inputs.len() <= width { return e.batch(tally, inputs, deadline)? }
+    if inputs.len() <= width { return e.fitting(tally, inputs, deadline)? }
     let start: u64 = 0
     let rows: Vec<Vec<f32>> = []
     while start < inputs.len() {
@@ -220,7 +252,7 @@ pub fn Endpoint.embed_with(e: Endpoint, inputs: [std.json.Value], deadline: Opti
             start += width
         }
         let batches = std.tasks.par_map_dynamic(offsets, 1, { at =>
-            try e.batch(tally, inputs[at..std.num.min(at + width, inputs.len())], deadline)
+            try e.fitting(tally, inputs[at..std.num.min(at + width, inputs.len())], deadline)
         })
         for result in move batches {
             let batch = (move result)?
@@ -289,5 +321,27 @@ test "a refused embedding address retries before reporting the failed probe" {
         assert http.ClientStubCtrl.request_count() == 11
         assert error.code == "vector_embedding_error"
         assert error.why == "Error while generating embeddings: runtime error: could not determine model dimensions:\n  - test embedding failed with runtime error: could not reach embedding server:\n  - bad uri: Rejected URI"
+    }
+}
+
+test "a text OpenAI refuses is sent again, shorter each time" {
+    let cfg = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 400 })
+    let c = std.json.object()
+    c.push("source", string("openAi"))
+    let long: str = "é".repeat(20_000)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(move cfg) } {
+        let e = Endpoint.new(c.finish(), false)?
+        let .Err(error) = try e.embed([string("short"), string(long)], .None) else { assert false; return }
+        assert error.why.contains("bad request")
+        // The first text isn't too long, so that it's refused by itself is the end.
+        assert http.ClientStubCtrl.request_count() == 2
+        assert (try e.embed([string(long)], .None)) is .Err(_)
+        let sizes: Vec<u64> = []
+        for r in http.ClientStubCtrl.requests() {
+            let .Json { data } = r.body else { continue }
+            let sent = std.json.Value.parse(data)?.get("input")?
+            for i in 0..sent.len() { if sent.at_view(i) is .Some(x) { sizes.push((x.as_str() ?? "").len()) } }
+        }
+        assert sizes == [5, 40_000, 5, 40_000, 32_764, 16_382, 8_190]
     }
 }
