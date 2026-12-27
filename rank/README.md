@@ -169,7 +169,10 @@ straight to their positions.
 With fewer than 4,096 candidates in a window, store their document
 numbers in order and keep a list of positions for each one. Counting
 the set bits before a document gives its row in this table. Denser
-windows use the document offset directly.
+windows use the document offset directly. Once the page ends in a tie
+for perfect proximity, check adjacent offsets before looking up fields
+even in a small window. Keep using prefix summaries when available to
+avoid opening every extension list.
 
 When proximity or attribute comes before typo, an edited spelling can
 improve a document that also has a literal match. Keep every spelling
