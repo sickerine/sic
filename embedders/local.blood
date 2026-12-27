@@ -1,0 +1,137 @@
+namespace sic.embedders
+
+// The models of `huggingFace` embedders, which run here. Each is one file in a folder of its own,
+// made from the files on the Hub the first time it's needed. Whoever needs it maps it and lets go
+// of it again. `NAME.part` is what's being fetched: it's there for as long as somebody does, and
+// the others wait. One left over from a crash is removed when the engine starts.
+
+priv const HUB: str = "https://huggingface.co"
+priv const SMALL: u64 = 64 << 20
+/// Weights that stop arriving are asked for again from there, this many times.
+priv const TRIES: u64 = 5
+/// Milliseconds between looks at what somebody else fetches, and before the second try.
+priv const WAIT: i64 = 200
+priv const CHUNK: u64 = 1 << 20
+
+/// A model, and what the settings say about it.
+struct Local { model: str, revision: str, pooling: str, folder: str }
+
+/// Gives the model of these settings, whose file is in the folder `models`.
+fn Local.new(config: std.json.Value, models: str) -> Local {
+    let revision: str = text(config, "revision")
+    Local { model: text(config, "model"), revision: if revision == "" { "main" } else { revision }, pooling: text(config, "pooling"), folder: models.clone() }
+}
+
+priv fn failed(why: str) -> sic.vector.Error { embedding_error("runtime error: $why") }
+
+/// The model's file, fetched and prepared if it isn't there yet.
+priv fn Local.map(l: Local) -> std.ReadMap needs { std.sys.Fs, http.Client, std.sys.Clock } fails { sic.vector.Error } {
+    let name: str = "${l.folder}/${l.model.replace("/", "--")}--${l.revision.replace("/", "--")}"
+    let path: str = "$name.model"
+    let part: str = "$name.part"
+    let unwritten = failed("${l.folder} can't be written")
+    while !(std.sys.Fs.exists(path) ?? false) {
+        std.sys.Fs.make_dir_all(l.folder) catch { _ => fail unwritten }
+        match try std.sys.Fs.open(part, .CreateNew) {
+            .Ok(fd) => {
+                let made = try l.make(fd, part, path)
+                std.sys.Fs.close_quiet(move fd)
+                let _ = try std.sys.Fs.remove(part)
+                made?
+            },
+            .Err(e) => {
+                if !(std.sys.Fs.exists(part) ?? false) && !(std.sys.Fs.exists(path) ?? false) { fail unwritten }
+                std.sys.Clock.sleep(std.time.millis(WAIT))
+            },
+        }
+    }
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => fail failed("$path can't be read") }
+}
+
+priv fn close(move m: std.ReadMap) { let _ = try std.ReadMap.close(move m) }
+
+/// Why a file couldn't be fetched. `status` is 0 if there was no answer.
+priv struct Unfetched { status: u16 = 0, why: str }
+
+priv fn Unfetched.told(e: Unfetched) -> sic.vector.Error { embedding_error("error: fetching file from HG_HUB failed:\n  - request error: ${e.why}") }
+
+/// Fetches the weights into `part`, and makes the model's file from them and the small files.
+priv fn Local.make(l: Local, fd: std.os.Fd, part: str, path: str) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { sic.vector.Error } {
+    let config: Vec<u8> = l.small("config.json") catch { e => fail e.told() }
+    let tokenizer: Vec<u8> = l.small("tokenizer.json") catch { e => fail e.told() }
+    let pooling: Vec<u8> = l.small("1_Pooling/config.json") catch { e => if e.status == 404 { [] } else { fail e.told() } }
+    let got = try l.fetch("model.safetensors") { chunk => (try std.sys.Fs.write_all(fd, chunk)).is_ok() }
+    if got is .Err(Unfetched { status: 404, .. }) { got = try l.fetch("pytorch_model.bin") { chunk => (try std.sys.Fs.write_all(fd, chunk)).is_ok() } }
+    if got is .Err(e) { fail e.told() }
+    let weights = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(part)) catch { _ => fail failed("$part can't be read") }
+    defer close(move weights)
+    sic.embed.prepare(sic.embed.Files { config, tokenizer, weights: weights.view_of(), pooling }, path) catch {
+        e => fail embedding_error("user error: model `${l.model}` appears to be unsupported\n  - inner error: ${e.why}")
+    }
+}
+
+priv fn Local.small(l: Local, name: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Unfetched } {
+    let out: Vec<u8> = []
+    l.fetch(name) { chunk =>
+        for b in chunk { out.push(b) }
+        out.len() <= SMALL
+    }?
+    out
+}
+
+/// Hands the bytes of one of the model's files to `keep`, which says whether it could take them.
+priv fn Local.fetch(l: Local, name: str, keep: |[u8]| -> bool) needs { http.Client, std.sys.Clock } fails { Unfetched } {
+    let have: u64 = 0
+    provide { http.Client.Redirects(http.RedirectConfig {}) } {
+        for i in 1..TRIES + 1 {
+            let e = match try l.fetch_from(name, mut have, keep) { .Ok(_) => return, .Err(e) => e }
+            // An answer like 404 stays the same.
+            if i == TRIES || (e.status >= 300 && e.status < 500 && e.status != 429) { fail e }
+            std.sys.Clock.sleep(std.time.millis(WAIT * i.to_i64()))
+        }
+    }
+}
+
+/// The same from the byte `have`, which moves on with what arrives.
+priv fn Local.fetch_from(l: Local, name: str, mut have: u64, keep: |[u8]| -> bool) needs { http.Client } fails { Unfetched } {
+    let req = http.ClientRequest.get("$HUB/${l.model}/resolve/${l.revision.replace("/", "%2F")}/$name").with_timeout(http.ClientTimeout { total_ms: 0 }).with_max_response_bytes(u64.MAX)
+    if have > 0 { req = req.with_header("Range", "bytes=$have-") catch { _ => fail Unfetched { why: "no part of a file can be asked for" } } }
+    let (status, _, body) = http.OpenedResponse.into_parts(http.Client.open(req) catch { e => fail unanswered(e) })
+    defer http.BodyHandle.close_quiet(move body)
+    if status != (if have > 0 { 206 } else { 200 }) { fail Unfetched { status, why: "http status: $status" } }
+    while true {
+        let chunk = http.Client.read_body(mut body, CHUNK) catch { e => fail unanswered(e) }
+        if !keep(chunk.data) { fail Unfetched { status: 400, why: "$name can't be kept" } }
+        have += chunk.data.len()
+        if chunk.done { break }
+    }
+}
+
+priv fn unanswered(e: http.ClientError) -> Unfetched {
+    Unfetched { why: match e { .Request { kind, .. } => "$kind", .Response { kind, .. } => "$kind" } }
+}
+
+/// How many numbers its vectors have.
+fn Local.dimensions(l: Local) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock } fails { sic.vector.Error } {
+    let file = l.map()?
+    defer close(move file)
+    (sic.embed.Encoder.open(file.view_of()) catch { e => fail failed(e.why) }).dimensions
+}
+
+/// The vectors of these texts, in their order.
+fn Local.embed(l: Local, inputs: [std.json.Value]) -> Vec<Vec<f32>> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
+    let file = l.map()?
+    defer close(move file)
+    let model = sic.embed.Encoder.open(file.view_of()) catch { e => fail failed(e.why) }
+    if l.pooling == "forceCls" { model.pooling = .First }
+    if l.pooling == "forceMean" { model.pooling = .Mean }
+    if inputs.len() == 1 { return [encode(model, inputs[0])] }
+    std.tasks.par_map_dynamic([i for i in 0..inputs.len()], 1, { i => encode(model, inputs[i]) })
+}
+
+priv fn encode(model: sic.embed.Encoder, input: std.json.Value) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled<f32>(model.dimensions, 0.0)
+    let work = sic.embed.Work.new()
+    model.embed(std.bytes.of_str(input.as_str() ?? ""), mut work, mut out)
+    out
+}
