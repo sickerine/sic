@@ -67,6 +67,9 @@ class Gate:
 
 
 class Server:
+    # How long a start may take, in seconds.
+    PATIENCE = 120
+
     def __init__(self, program, folder, *more):
         self.program, self.folder, self.more = program, Path(folder), more
         with socket.socket() as s:
@@ -94,7 +97,7 @@ class Server:
                     break
             except (OSError, http.client.HTTPException):
                 pass
-            if self.process.poll() is not None or time.monotonic() - began > 120:
+            if self.process.poll() is not None or time.monotonic() - began > self.PATIENCE:
                 sys.exit(f"{self.program} didn't start: {(self.folder / 'output').read_text()[-2000:]}")
             time.sleep(0.005)
         return time.monotonic() - began

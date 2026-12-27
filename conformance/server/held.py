@@ -18,6 +18,7 @@ import os
 import random
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -189,10 +190,32 @@ for i in range(a.held):
     s.connect(("127.0.0.1", port))
     s.sendall(b"GET /indexes/films/documents?limit=4000 HTTP/1.1\r\nhost: a\r\n\r\n")
     held.append(s)
+    # macOS resets connections beyond the 128 that the server hasn't accepted yet.
+    time.sleep(0.001)
 time.sleep(1)
 others("while clients don't read their answers")
 for s in held:
     s.close()
+
+stop = threading.Event()
+
+
+def vanish():
+    """Connects and is gone at once, again and again."""
+    while not stop.wait(0.001):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            try:
+                s.connect(("127.0.0.1", port))
+            except OSError:
+                pass
+
+
+vanishing = [threading.Thread(target=vanish) for _ in range(4)]
+[t.start() for t in vanishing]
+others("while clients connect and vanish")
+stop.set()
+[t.join() for t in vanishing]
 
 time.sleep(1)
 before = files()
