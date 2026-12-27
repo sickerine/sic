@@ -7,11 +7,11 @@ namespace sic.rank
 @derive(Copy)
 struct Sorts { first: u64, last: u64, reading: bool }
 
-/// The first sort rules, if columns are of use for them.
+/// The first sort rules, or none at the end if only `words` and `typo` tell documents apart, if columns are of use for them.
 fn sort_run(settings: Settings, order: [str], words: u64) -> Option<Sorts> {
     let first = 0u64
     while first < order.len && !order[first].contains(":") { first += 1 }
-    if first == order.len || order.len > 8 { return .None }
+    if order.len > 8 { return .None }
     let last = first
     while last < order.len && order[last].contains(":") { last += 1 }
     let reading = false
@@ -23,6 +23,7 @@ fn sort_run(settings: Settings, order: [str], words: u64) -> Option<Sorts> {
         if rule == "attributeRank" && (settings.weightings().len() == 1 || (words <= 1 && (i > typo || typo == first))) { continue }
         reading = true
     }
+    if first == order.len { return if reading { .None } else { .Some(Sorts { first, last, reading }) } }
     // Only for places is it worth reading them, as the rest has other ways.
     if reading && (typo > 1 || (typo == 1 && order[0] != "words") || !order[first].starts_with("_geoPoint(")) { return .None }
     .Some(Sorts { first, last, reading })
@@ -110,7 +111,7 @@ fn Tier.put(mut t: Tier, disk: sic.index.Snapshot, window: u64, j: u64, bits: u6
 
 /// The answer to a question with words that sorts, if columns can do most of it. With `all` also what finds the documents that count.
 fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, all: bool) -> Option<(Answer, Option<sic.filter.Finder>)> {
-    if !parsed.negatives.is_empty() || !plain_order(settings, q) || settings.by_attribute || !settings.synonyms.is_empty() { return .None }
+    if !parsed.negatives.is_empty() || !plain_order(settings, q) || (settings.by_attribute && parsed.parts.len() > 1) || !settings.synonyms.is_empty() { return .None }
     for part in parsed.parts { if part.quoted || part.words[0].len() > sic.text.MAX_WORD { return .None } }
     let order = rules(settings, q, parsed.parts.is_empty())
     let .Some(run) = sort_run(settings, order, parsed.parts.len()) else { return .None }
@@ -127,7 +128,10 @@ fn by_column<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
             // Enough documents without typos make it needless to look for others.
             let page = Page.new(s, q, settings.maximum)
             if all || !typo || q.strategy != "last" || !p.settled(s, disk, settings, page.offset + page.limit, start, mut counts) { continue }
-        } else { p.derive(s, settings, Plan {}, mut counts) }
+        } else {
+            p.derive(s, settings, Plan {}, mut counts)
+            if p.loose(settings) { return .None }
+        }
         let job = bucket_plan(s, disk, settings, q, move p, order, capacity, start)
         let (tiers, wins) = job.tiers(s, disk, q, words, typo)
         if !full { tiers.retain { t => t.dropped == 0 && t.edits == 0 } }
@@ -306,6 +310,9 @@ fn strike_out(mut windows: Vec<Vec<u64>>, ids: [u32]) {
     }
 }
 
+/// How many documents to rank first. What came out equal may have gone beyond the page.
+fn Sorter.step(x: Sorter, job: Search) -> u64 { std.num.min(job.capacity, (x.page.offset + x.page.limit).saturating_sub(x.page.visited) + 44) }
+
 /// Ranks these. With `edge` they are only the first ones up to that document.
 fn Sorter.read<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, ids: [u32], complete: bool, edge: Option<u32>) -> bool {
     let .Some(pool) = job.pooled(disk, settings, q, ids, if complete { ids.len } else { 0 }) else { return false }
@@ -320,6 +327,12 @@ fn Sorter.read<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic
 /// Those that the rules before the sort find equal.
 fn Sorter.sorted<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, mut windows: Vec<Vec<u64>>, complete: bool) -> bool {
     let rules: Vec<str> = job.order.slice(x.run.first, x.run.last)
+    if rules.is_empty() {
+        if q.distinct.is_some() { x.page.seen.strike_all(disk, mut windows) }
+        let count = 0u64
+        for bits in windows { for b in bits { count += b.popcount() } }
+        return count == 0 || x.equal(job, s, disk, settings, q, parsed, windows.clone(), count, rules, 0, complete)
+    }
     let place = GAP
     for i in 0..rules.len() {
         if !rules[i].starts_with("_geoPoint(") { continue }
@@ -327,7 +340,7 @@ fn Sorter.sorted<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: s
         place = i
     }
     let later = x.run.last < job.order.len()
-    let step = std.num.min(job.capacity, x.page.offset + x.page.limit - x.page.visited + 44)
+    let step = x.step(job)
     while !x.page.full(q) {
         if settings.over(job.start) { return false }
         if q.distinct.is_some() { x.page.seen.strike_all(disk, mut windows) }
@@ -397,6 +410,11 @@ fn Sorter.tie<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.
         }
         tied[n] = bits
     }
+    x.equal(job, s, disk, settings, q, parsed, tied, count, rules, like, complete)
+}
+
+/// Documents that neither the rules before the sort nor `rules` tell apart, `count` of them and one of them `like`.
+fn Sorter.equal<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, move tied: Vec<Vec<u64>>, count: u64, rules: Vec<str>, like: u32, complete: bool) -> bool {
     if count <= job.capacity { return x.read(job, s, disk, settings, q, members_of(tied), complete, .None) }
     let left = x.page.offset + x.page.limit - x.page.visited
     if x.run.last == job.order.len() {
@@ -457,10 +475,11 @@ fn Sorter.tie<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.
 
 /// The nearest documents where rules before the distance ask for the places of words.
 fn Sorter.nearest<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, mut t: Tier) -> bool {
+    if x.page.full(q) { return true }
     let short = Search { start: job.start, plan: job.plan.clone(), initial: job.initial.clone(), order: job.order.slice(0, x.run.first + 1), anchors: [], capacity: job.capacity }
     let plain = q.clone()
     plain.distinct = .None
-    let step = std.num.min(job.capacity, x.page.offset + x.page.limit - x.page.visited + 44)
+    let step = x.step(job)
     x.page.upto = x.run.first + 1
     while !x.page.full(q) {
         if settings.over(job.start) { return false }

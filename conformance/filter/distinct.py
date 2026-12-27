@@ -1,5 +1,5 @@
 """Compares searches, most of them with distinct values, in indexes with more documents than a search looks at one by one, written
-in several parts: the hits, their scores and what makes them, how many there are, and the facets. Says which took longest.
+in several parts and some deleted again: the hits, their scores and what makes them, how many there are, and the facets. Says which took longest.
 
     python3 conformance/filter/distinct.py SIC MEILISEARCH [ROUNDS] [DOCUMENTS] [QUESTIONS] [SEED]
 """
@@ -90,6 +90,7 @@ def main():
         blank, parts = r.choice([0, 1]), r.choice([1, 3, 6])
         batches = [[document(r, i, blank) for i in range(count * p // parts, count * (p + 1) // parts)] for p in range(parts)]
         batches.append([document(r, r.randrange(count), blank) for _ in range(300)])
+        gone = r.sample(range(count), 300)
         asked = [question(r, most, own) for _ in range(questions)]
         for q in asked:
             if "sort" not in rules:
@@ -103,6 +104,7 @@ def main():
                     c.wait(c.ask("PATCH", "/indexes/i/settings", json.dumps(settings))["taskUid"])
                     for b in batches:
                         c.wait(c.ask("POST", "/indexes/i/documents", json.dumps(b))["taskUid"])
+                    c.wait(c.ask("POST", "/indexes/i/documents/delete-batch", json.dumps(gone))["taskUid"])
                     said.append([])
                     for q in asked:
                         start = time.perf_counter()
