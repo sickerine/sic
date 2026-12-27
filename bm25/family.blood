@@ -5,6 +5,7 @@ namespace sic.bm25
 /// sum of their frequencies and counts once for document frequency.
 struct Posting {
     rows: Option<sic.index.Rows> = .None
+    members: Vec<sic.index.Rows> = []
     combined: Vec<(u32, u32)> = []
     tops: Vec<f32> = []
 }
@@ -19,57 +20,92 @@ fn Posting.read(p: Posting, s: sic.index.Segment, block: u64, mut docs: [u32; 12
     n
 }
 
-priv fn Posting.merge(mut p: Posting, s: sic.index.Segment, r: sic.index.Rows) {
-    let out = Vec.with_capacity<(u32, u32)>(p.combined.len() + r.len())
-    let (rows, more) = ([0u32; 128], [0u32; 128])
-    let k = 0u64
-    for b in 0..(r.len()+127)/128 {
-        for j in 0..r.read(s, b, mut rows, mut more) {
-            while k < p.combined.len() && p.combined[k].0 < rows[j] { out.push(p.combined[k]); k += 1 }
-            let count = more[j]
-            if k < p.combined.len() && p.combined[k].0 == rows[j] {
-                count += p.combined[k].1 + 1
-                k += 1
-            }
-            out.push((rows[j], count))
-        }
-    }
-    while k < p.combined.len() { out.push(p.combined[k]); k += 1 }
-    p.combined = move out
+// A question keeps at most one window of merged rows per word, independent
+// of how many records have it. Singleton lists stay in the segment.
+const WINDOW: u32 = 65536
+
+fn Posting.open(mut p: Posting, s: sic.index.Segment, group: [str]) {
+    p.rows = .None
+    p.members.clear()
+    p.combined.clear()
+    p.tops.clear()
+    for word in group { if s.rows(word) is .Some(r) { p.members.push(r) } }
+    if p.members.len() == 1 { p.rows = .Some(p.members[0]) }
 }
 
-fn Posting.new(s: sic.index.Segment, group: [str], scale: Scale, table: Table) -> (Posting, u64) {
-    let lists: Vec<sic.index.Rows> = []
-    for word in group { if s.rows(word) is .Some(r) { lists.push(r) } }
-    if lists.is_empty() { return (Posting {}, 0) }
+fn reset_bits(mut bits: Vec<u64>, n: u32) {
+    bits.clear()
+    for _ in 0..(n.to_u64()+63)/64 { bits.push(0) }
+}
+
+fn mark(s: sic.index.Segment, r: sic.index.Rows, from: u32, end: u32, mut bits: Vec<u64>) {
+    if r.mark_contiguous(s, from, end, mut bits) { return }
     let dead = s.removed()
-    if lists.len() == 1 {
-        let r = lists[0]
-        let count = r.len()
-        if !dead.is_empty() {
-            let (rows, more) = ([0u32; 128], [0u32; 128])
-            for b in 0..(count + 127)/128 {
-                for j in 0..r.read(s, b, mut rows, mut more) {
-                    if removed(dead, rows[j]) { count -= 1 }
-                }
-            }
+    let (rows, more) = ([0u32; 128], [0u32; 128])
+    for b in r.first_block(s, from)..(r.len()+127)/128 {
+        for i in 0..r.read(s, b, mut rows, mut more) {
+            let d = rows[i]
+            if d >= end { return }
+            if d < from || (!dead.is_empty() && dead[d.to_u64() >> 6] & (1u64 << (d.to_u64() & 63)) != 0) { continue }
+            let at = (d - from).to_u64()
+            bits[at >> 6] |= 1u64 << (at & 63)
         }
-        return (Posting { rows: .Some(r) }, count)
     }
-    lists.sort_by { a, b => a.len().cmp(b.len()) }
-    let p = Posting {}
-    for r in lists { p.merge(s, r) }
-    let count = p.combined.len()
-    let top = 0.0f32
-    for i in 0..p.combined.len() {
-        let (row, more) = p.combined[i]
-        if removed(dead, row) { count -= 1 }
-        top = top.max(scale.value(table.norms[row.to_u64()], more))
-        if i % 128 == 127 || i+1 == p.combined.len() { p.tops.push(top); top = 0.0f32 }
-    }
-    (move p, count)
 }
 
-priv fn removed(dead: [u64], row: u32) -> bool {
-    !dead.is_empty() && dead[row.to_u64() >> 6] & (1u64 << (row.to_u64() & 63)) != 0
+/// Count the union of spellings before scoring. Document frequency, unlike
+/// term frequency, counts a record only once even if several variants occur.
+fn Posting.frequency(p: Posting, s: sic.index.Segment, mut bits: Vec<u64>) -> u64 {
+    if p.members.is_empty() { return 0 }
+    if p.rows is .Some(r) && s.removed().is_empty() { return r.len() }
+    let count = 0u64
+    let from = 0u32
+    while from < s.docs {
+        let end = from + std.num.min(WINDOW, s.docs - from)
+        reset_bits(mut bits, end - from)
+        for r in p.members { mark(s, r, from, end, mut bits) }
+        for word in bits { count += word.popcount() }
+        from = end
+    }
+    count
+}
+
+/// Accumulate frequencies before applying BM25. The bitset puts touched rows
+/// in order and lets the next family reuse the same cleared count array.
+fn Posting.window(mut p: Posting, s: sic.index.Segment, from: u32, end: u32, scale: Scale, table: Table, mut counts: Vec<u32>, mut bits: Vec<u64>) {
+    if p.members.len() < 2 { return }
+    if counts.is_empty() { counts = Vec.filled<u32>(WINDOW.to_u64(), 0) }
+    p.combined.clear()
+    p.tops.clear()
+    reset_bits(mut bits, end - from)
+    let (rows, more) = ([0u32; 128], [0u32; 128])
+    for r in p.members {
+        for b in r.first_block(s, from)..(r.len()+127)/128 {
+            let n = r.read(s, b, mut rows, mut more)
+            for i in 0..n {
+                let d = rows[i]
+                if d >= end { break }
+                if d < from { continue }
+                let at = (d - from).to_u64()
+                counts[at] += more[i] + 1
+                bits[at >> 6] |= 1u64 << (at & 63)
+            }
+            if rows[n-1] >= end-1 { break }
+        }
+    }
+    let top = 0.0f32
+    for j in 0..bits.len() {
+        let word = bits[j]
+        while word != 0 {
+            let at = j * 64 + word.trailing_zeros()
+            word &= word - 1
+            let d = from + at.to_u32()
+            let extra = counts[at] - 1
+            counts[at] = 0
+            p.combined.push((d, extra))
+            top = top.max(scale.value(table.norms[d.to_u64()], extra))
+            if p.combined.len() % 128 == 0 { p.tops.push(top); top = 0.0f32 }
+        }
+    }
+    if p.combined.len() % 128 != 0 { p.tops.push(top) }
 }
