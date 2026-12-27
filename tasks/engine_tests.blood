@@ -399,6 +399,7 @@ priv fn unlike_told(e: Engine, sent: [(u64, u32)], set: [(u32, str)]) -> str nee
 test "a batch that fails, is canceled or is cut off leaves the index as it was before" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let (at, edges, own, killed): (u64, u64, u64, bool) = (0, 0, rng.next(), rng.below(2) == 0)
+    let long: str = long_text(own)
     // The first pass only counts changes. In each of the others one fails, or the server is killed at it.
     while at <= edges {
         provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.SimFs } {
@@ -406,6 +407,8 @@ test "a batch that fails, is canceled or is cut off leaves the index as it was b
             let options = Options { dir: "/data/db" }
             // Which task has which document, and which one makes which field searchable.
             let (sent, set): (Vec<(u64, u32)>, Vec<(u32, str)>) = ([], [])
+            // One document that's too large for the log, if any.
+            let large: u64 = r.below(12)
             if killed { let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })? } else {
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
             }
@@ -426,7 +429,7 @@ test "a batch that fails, is canceled or is cut off leaves the index as it was b
                         },
                         _ => {
                             let uid: u32 = e.next_uid()
-                            let _ = try send(e, "films", i, "word ".repeat(1 + r.below(if r.below(2) == 0 { 80_000 } else { 9 })))
+                            let _ = try send(e, "films", i, if i == large { long.clone() } else { "word ".repeat(1 + r.below(9)) })
                             sent.push((i, if killed || e.next_uid() != uid { uid } else { NONE }))
                         },
                     }
@@ -439,7 +442,17 @@ test "a batch that fails, is canceled or is cut off leaves the index as it was b
                 }
             }
             if at == 0 { if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n } }
-            if killed { let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })? }
+            // The power goes at the same time, or only after somebody has read what the server left.
+            let later: bool = killed && rng.below(2) == 0
+            if later {
+                let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                {
+                    let e = Engine.open(options)?
+                    defer Engine.close(move e)
+                    assert unlike_told(e, sent, set)? == ""
+                }
+                std.sim.Disk.crash(rng.next())
+            } else if killed { let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })? }
             let e = Engine.open(options)?
             defer Engine.close(move e)
             // What was cut off isn't always done again.
@@ -451,54 +464,184 @@ test "a batch that fails, is canceled or is cut off leaves the index as it was b
     }
 }
 
-/// A disk that makes nothing safe while there's a file `/refuse`.
+/// A disk that makes nothing safe while there's a file `/refuse`, and maps no file while there's `/unread`.
 priv layer Refusing: std.sys.Fs needs { std.sys.Fs } {
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
         if std.sys.Fs.exists("/refuse") ?? false { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
         std.sys.Fs.sync(fd, how)?
     }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        std.sys.Fs.mmap_ro_os(if std.sys.Fs.exists("/unread") ?? false { std.path.OsPath.from_str("/missing") } else { path })?
+    }
     ..
 }
 
+/// As soon as the first index has something new, takes the only state of it that's open, as a search can do, and lets no other
+/// be opened.
+priv layer Grabbing(shelf: Shared<Mutex<Shelf>>, taken: Shared<Mutex<Vec<sic.index.Snapshot>>>): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn wall() -> std.time.Timestamp {
+        let held = Shared.with_mutex(shelf) { mut s => s.held_store(0) }
+        if move held is .Some(store) {
+            defer sic.index.Store.close(move store)
+            let first: bool = Shared.with_mutex(taken) { mut t => t.is_empty() }
+            if first && store.is_uncounted() {
+                if move (try store.snapshot()) is .Ok(s) { Shared.with_mutex(taken) { mut t => t.push_linear(move s) } }
+                let _ = try std.sys.Fs.write("/unread", [])
+            }
+        }
+        std.sys.Clock.wall()
+    }
+    ..
+}
+
+/// A text that takes a commit too large for the log.
+priv fn long_text(seed: u64) -> str {
+    let rng = std.rand.seeded(seed)
+    let out = ""
+    for _ in 0..16_000 { out.push("${rng.next()} ") }
+    out
+}
+
+priv fn searching(name: str) -> Work { .Configure { index: "films", settings: object_of([("searchableAttributes", texts([name.clone()]))]), reset: false, new_index: true } }
+
 test "a task that the disk refused isn't done, not even by the next start or if its batch was over" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Refusing } {
+    for way in 0..32 {
+        // Whether the batch had ended when the disk refused its task, and whether the next one is about the same index.
+        let (ended, same, adds, large, anew): (bool, bool, bool, bool, bool) = (way & 1 != 0, way & 2 != 0, way & 4 != 0, way & 8 != 0, way & 16 != 0)
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Refusing } {
+            let options = Options { dir: "/data" }
+            let text: str = if large { long_text(way) } else { "word" }
+            let sent: Vec<(u64, u32)> = [(1, 0), (2, NONE)]
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 1, text)?
+                while e.step()? { }
+                // Somebody else still waits for the disk with a task, and the worker has begun with it.
+                let work: Work = if adds { .Add { index: "films", file: write_lines(e, [object_of([("id", number(2)), ("text", sic.tasks.text(text))])])?, count: 1, primary: .None, partial: false, create: true, new_index: true } } else { searching("id") }
+                let (other, n) = Shared.with_mutex(e.ledger.queue) { mut q =>
+                    let uid: u32 = q.next_uid()
+                    q.add(uid, .Do { work }, .None, 1)?
+                    (uid, q.written)
+                }
+                let g = e.next_group()? ?? fail internal("no group")
+                let d = e.outcome(g) ?? fail internal("no outcome")
+                Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
+                let written: u64 = e.generation()
+                std.sys.Fs.write("/refuse", [])?
+                if ended { assert (try e.step()) is .Err(x) && x.code != "aborted" }
+                e.recover()
+                assert (try send(e, "films", 2, "word")) is .Err(_)
+                let _ = std.sys.Fs.remove("/refuse")?
+                // The disk is well again, but that says nothing about the task that was refused.
+                assert (try e.ledger.confirm(other, n)) is .Err(_)
+                while e.step()? { }
+                assert unlike_told(e, sent, [])? == ""
+                send(e, if same { "films" } else { "books" }, 3, "word")?
+                while e.step()? { }
+                if same {
+                    sent.push((3, e.next_uid() - 1))
+                    // Whoever still reads what was taken back mustn't take this for the same.
+                    assert e.generation() > written
+                }
+                assert unlike_told(e, sent, [])? == ""
+                // While the disk was ill already the second one didn't even get a uid.
+                assert e.next_uid() == other + if ended { 2 } else { 3 }
+                if anew {
+                    // Who was refused must not be taken for one that comes later, also with a log that was written anew.
+                    std.sys.Fs.write("/refuse", [])?
+                    let next: u32 = e.next_uid()
+                    assert (try send(e, "films", 4, "word")) is .Err(_)
+                    let _ = std.sys.Fs.remove("/refuse")?
+                    let _ = e.compact()?
+                    assert e.next_uid() == next + 1
+                }
+            }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            while e.step()? { }
+            assert unlike_told(e, sent, [])? == ""
+            let rows: u64 = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.len() }
+            assert rows == 2
+        }
+    }
+}
+
+test "a batch that fails after it was written to the index leaves nothing of it" {
+    for way in 0..16 {
+        let (adds, large, there, same): (bool, bool, bool, bool) = (way & 1 != 0, way & 2 != 0, way & 4 != 0, way & 8 != 0)
+        // An index without documents has no file that couldn't be opened.
+        if !adds && !there { continue }
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Refusing } {
+            let options = Options { dir: "/data" }
+            let sent: Vec<(u64, u32)> = []
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                if there {
+                    sent.push((1, e.next_uid()))
+                    send(e, "films", 1, if large { long_text(way) } else { "word" })?
+                    while e.step()? { }
+                }
+                let uid: u32 = e.next_uid()
+                if adds { send(e, "films", 2, if large { long_text(way + 16) } else { "word" })? } else { let _ = e.enqueue(searching("id"), .None)? }
+                let taken: Shared<Mutex<Vec<sic.index.Snapshot>>> = Shared.new_mutex(Vec.new<sic.index.Snapshot>())
+                defer Shared.release_mutex_with(move taken) { move all => all.drain_with { move s => sic.index.Snapshot.close(move s) } }
+                provide { Grabbing(e.shelf, taken) } { while e.step()? { } }
+                let _ = std.sys.Fs.remove("/unread")?
+                assert e.task(uid, Access {})?.contains("\"status\":\"failed\"")
+                sent.push((2, NONE))
+                assert unlike_told(e, sent, [])? == ""
+                assert (e.entry("films") ?? fail index_missing("films")).documents == contents(e, "films")?.len()
+                if same { sent.push((3, e.next_uid())) }
+                send(e, if same { "films" } else { "books" }, 3, "word")?
+                while e.step()? { }
+                assert unlike_told(e, sent, [])? == ""
+            }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert unlike_told(e, sent, [])? == ""
+        }
+    }
+}
+
+test "an index keeps its name if the key that came with a new one doesn't fit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "word")?
+        let _ = e.enqueue(.UpdateIndex { index: "films", primary: .Some("text"), name: .Some("books") }, .None)?
+        while e.step()? { }
+        assert e.task(1, Access {})?.contains("\"status\":\"failed\"")
+        assert e.entry("films") is .Some(_) && e.entry("books") is .None
+    }
+}
+
+test "an index that a kill left with a large commit in the log is safe without it once nothing is to be done" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let options = Options { dir: "/data" }
         {
             let e = Engine.open(options)?
             defer Engine.close(move e)
-            send(e, "films", 1, "word")?
+            send(e, "films", 1, long_text(1))?
+            // The manifest can't take the place of a directory.
+            std.sys.Fs.make_dir_all("/data/indexes/0/manifest/x")?
             while e.step()? { }
-            // Somebody else still waits for the disk with a task, and the worker has begun with it.
-            let settings: std.json.Value = object_of([("searchableAttributes", texts(["id"]))])
-            let job = Job.Do { work: .Configure { index: "films", settings, reset: false, new_index: true } }
-            let (other, n) = Shared.with_mutex(e.ledger.queue) { mut q =>
-                let uid: u32 = q.next_uid()
-                q.add(uid, job, .None, 1)?
-                (uid, q.written)
-            }
-            std.sys.Fs.write("/refuse", [])?
-            assert (try e.step()) is .Err(x) && x.code != "aborted"
-            e.recover()
-            assert (try send(e, "films", 2, "word")) is .Err(_)
-            let _ = std.sys.Fs.remove("/refuse")?
-            send(e, "films", 3, "word")?
-            // The disk is well again, but that says nothing about the task that was refused.
-            assert (try e.ledger.confirm(other, n)) is .Err(_)
-            while e.step()? { }
-            assert contents(e, "films")?.map({ x => x.0.clone() }) == ["1", "3"]
-            // While the disk was ill the second one didn't even get a uid.
-            assert e.next_uid() == other + 2
-            // Who was refused must not be taken for one that comes later, also with a log that was written anew.
-            std.sys.Fs.write("/refuse", [])?
-            assert (try send(e, "films", 4, "word")) is .Err(_)
-            let _ = std.sys.Fs.remove("/refuse")?
-            let _ = e.compact()?
-            assert e.next_uid() == other + 3
         }
-        let e = Engine.open(options)?
-        defer Engine.close(move e)
-        while e.step()? { }
-        assert unlike_told(e, [(1, 0), (2, 9), (3, 2), (4, 9)], [])? == ""
+        std.sys.Fs.remove_tree("/data/indexes/0/manifest")?
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert contents(e, "films")?.len() == 1 && !is_there("/data/indexes/0/manifest")
+            idle(e)
+            assert is_there("/data/indexes/0/manifest") && contents(e, "films")?.len() == 1
+        }
+        // That alone tells that it isn't what a kill left of an index that never came to be.
+        for name in ["log", "attempt", "indexes/0/known"] { std.sys.Fs.remove("/data/$name")? }
+        match try Engine.open(options) {
+            .Ok(e) => { Engine.close(move e); assert false },
+            .Err(x) => assert x.message.contains("doesn't know the index") && is_there("/data/indexes/0/manifest"),
+        }
     }
 }
 
@@ -521,6 +664,14 @@ test "an edit that leaves the documents as they were changes when the index was 
             assert ((e.entry("films") ?? fail index_missing("films")).updated > set) == changes
         }
     }
+}
+
+/// Which state of the first index is open.
+priv fn Engine.generation(e: Engine) -> u64 {
+    let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(0) }
+    let .Some(store) = move held else { return 0 }
+    defer sic.index.Store.close(move store)
+    store.marks().0
 }
 
 /// What the uid of the next task will be.
@@ -599,13 +750,16 @@ test "a start refuses a log that lacks something it had, and changes nothing" (s
         }
         let same: std.OrderedMap<str, Vec<u8>> = whole_tree("/data")?
         for _ in 0..40 {
-            let hurt: u64 = rng.below(end)
+            let how: u64 = rng.below(6)
+            // Up to the middle of the last record, so that no whole one comes after it.
+            let wiped: u64 = starts[starts.len() - 1] + 5
+            let hurt: u64 = rng.below(if how == 5 { wiped } else { end })
             let bad: Vec<u8> = log.clone()
-            let how: u64 = rng.below(5)
             match how {
                 0 => std.sys.Fs.remove("/data/log")?,
                 1 => { bad.truncate(hurt); std.sys.Fs.write("/data/log", bad)? },
                 2 => { for i in hurt..std.num.min(hurt + 4096, bad.len()) { bad[i] = 0 }; std.sys.Fs.write("/data/log", bad)? },
+                5 => { for i in hurt..wiped { bad[i] = 0 }; std.sys.Fs.write("/data/log", bad)? },
                 _ => { bad[hurt] = bad[hurt] ^ (1u8 << rng.below(8).to_u8()); std.sys.Fs.write("/data/log", bad)? },
             }
             let now: std.OrderedMap<str, Vec<u8>> = whole_tree("/data")?
@@ -621,7 +775,7 @@ test "a start refuses a log that lacks something it had, and changes nothing" (s
                 .Ok(again) => {
                     defer Engine.close(move again)
                     // What was cut was never said to be safe, or there's nothing left that could tell.
-                    assert if how == 0 { forgotten } else { hurt >= reached && (how == 1 || hurt >= safe || how == 2 && hurt + 4096 > told_at) }
+                    assert if how == 0 { forgotten } else { hurt >= reached && (how == 1 || how == 5 || hurt >= safe || how == 2 && hurt + 4096 > told_at) }
                     for dir in used { assert is_there(dir) }
                     if hurt >= safe && how > 1 { assert again.tasks(Query {}, Access {})? == tasks }
                 },
@@ -682,11 +836,12 @@ test "a batch can go on reading its documents while somebody asks for them and t
             }
             let e = Engine.open(Options { dir: "/data/db" })?
             defer Engine.close(move e)
-            let path: str = e.task_file(0, Access {})?
+            let _ = e.task_documents(0, Access {})?
+            let path: str = "/data/db/files/${names_of("/data/db/files")[0]}"
             let whole: Vec<u8> = std.sys.Fs.read(path)?
             assert whole.len() > 0
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
-            if (try e.task_file(0, Access {})) is .Err(_) {
+            if (try e.task_documents(0, Access {})) is .Err(_) {
                 failed += 1
                 assert std.sys.Fs.read(path)? == whole && names_of("/data/db/files").len() == 1
             }
@@ -1138,6 +1293,8 @@ test "the metrics are what the lists of tasks, batches and indexes tell" (seed: 
             let shown = std.json.Value.parse(e.index_stats(uid, false, false)?)?
             assert value_of(shown, "numberOfDocuments") == .Some(number(n)) && number_of(shown, "indexSize") != .Some(0)
             sizes += number_of(shown, "indexSize") ?? 0
+            // The settings and the names of the fields aren't documents.
+            assert (number_of(shown, "rawDocumentDbSize") ?? 0) < (number_of(shown, "indexSize") ?? 0)
         }
         assert sizes <= m.bytes
         assert m.running is .None
