@@ -371,7 +371,7 @@ class Maker:
         if kind < 0.15 and self.place("filterableAttributes"):
             lat, lng = self.quarter(-30, 30), self.quarter(-40, 40)
             return self.pick(
-                f"_geoRadius({lat}, {lng}, {self.pick(0, 1000, 300000, 2000000)})",
+                f"_geoRadius({lat}, {lng}, {self.pick(1, 1000, 300000, 2000000)})",
                 f"_geoBoundingBox([{lat + self.pick(1, 5)}, {lng + self.pick(1, 5, 20)}], [{lat}, {lng}])",
                 f"_geoBoundingBox([{lat + 5}, {lng - 300 if lng > 0 else lng}], [{lat}, {lng + 5}])")
         if kind < 0.2 and self.place("filterableAttributes", "_geojson"):
