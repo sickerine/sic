@@ -612,20 +612,21 @@ class Search:
             step = steps[place]
             kind = signature(step, found, real)
             maybe = known(steps[: place + 1])
-            if maybe or self.wants(kind):
+            taken = not maybe and self.wants(kind)
+            if maybe or taken:
                 if is_question(step) and pair.alive():
                     step = ask_less(pair, step, kind, self.options.shrink / 3)
                     real, other, found = pair.ask(step)
-                new.append((kind, maybe, [*steps[:place], step], found, real, other))
+                new.append((kind, taken, [*steps[:place], step], found, real, other))
             if not is_question(step):
                 # From here on they may hold different things.
                 break
         with self.lock:
             self.asked += len(steps)
             self.differing += bool(differed)
-        for kind, maybe, asked, *first in new:
+        for kind, taken, asked, *first in new:
             if self.big:
-                if not self.excused(asked, first[0]) and (not maybe or self.wants(kind)):
+                if not self.excused(asked, first[0], kind, taken) and (taken or self.wants(kind)):
                     self.report(case, kind, [step for step in asked[:-1] if "/settings" in step["path"]] + asked[-1:], first, first)
                 continue
             pair.fresh()
@@ -634,7 +635,7 @@ class Search:
             last = None
             for _, *last in pair.run(small):
                 pass
-            if not (sure and last and self.excused(small, last[0])) and (not maybe or self.wants(kind)):
+            if not (sure and last and self.excused(small, last[0], kind, taken)) and (taken or self.wants(kind)):
                 self.report(case, kind, small, first, last if sure else None)
         if differed:
             pair.fresh()
@@ -647,12 +648,17 @@ class Search:
             self.taken += wanted
             return wanted
 
-    def excused(self, steps, found):
-        """Counts a known difference, if it is one."""
+    def excused(self, steps, found, kind, taken):
+        """Counts a known difference, if it is one, and no longer as a new one that was taken for reporting."""
         name = known(steps, found)
         if name:
             with self.lock:
                 self.known[name] = self.known.get(name, 0) + 1
+                if taken:
+                    self.taken -= 1
+                    self.seen[kind] -= 1
+                    if not self.seen[kind]:
+                        del self.seen[kind]
         return name
 
     def report(self, case, kind, steps, first, last):

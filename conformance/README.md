@@ -58,6 +58,10 @@ Each failure is made as small as possible and written to a file, which `--replay
 
 It holds that many uploads open that send a little at a time, and answers that aren't read, with searches, uploads and changes of settings in between that have to stay quick. It ends with clients that hang up and a server that's killed, which may leave no files behind.
 
+    server/overload.py BINARY --clients 200 --waiting 5
+
+It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same. When they come and how many there are differs, see not-tested.md.
+
 ## Folders that aren't its own
 
     server/folders.py MEILISEARCH BINARY
