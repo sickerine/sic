@@ -28,6 +28,13 @@ The log goes to the standard error output, a line for each request and each batc
 ([logs.blood](logs.blood)). Threads that answer only put their lines in memory. The first one wakes a thread, which
 gathers for 50 ms and writes them all at once, so that a server at rest does nothing. `--log-level OFF` turns it off.
 
+## The page at `/`
+
+Unless it runs with `--env production`, the server shows a page there to try searches in: choose an index, type, and see
+the documents with what matched. It's one text in [front.blood](front.blood) without anything to build, and asks for the
+indexes and searches as any other client does. If the server has a master key, the page asks for a key and keeps it
+until the tab is closed.
+
 ## The way of a request
 
 1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
