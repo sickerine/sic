@@ -1,0 +1,113 @@
+namespace sic.server
+
+/// Refuses what a Boolean search can't be combined with.
+fn Wish.check_boolean(w: Wish) fails { sic.tasks.Error } {
+    if w.boolean is .None { return }
+    for (name, given) in [("q", !(w.q ?? "").trim().is_empty()), ("hybrid", w.embedder is .Some(_)), ("vector", w.vector is .Some(_)), ("media", w.media is .Some(_)), ("personalize", w.user is .Some(_)), ("rankingScoreThreshold", w.threshold is .Some(_))] {
+        if given { fail bad_boolean("`boolean` can't be used together with `$name`.") }
+    }
+}
+
+priv fn bad_boolean(message: str) -> sic.tasks.Error { sic.tasks.Error.new("invalid_search_boolean", message) }
+
+/// What the text of a Boolean search asks for in this index.
+fn Subject.clause(s: Subject, app: App, text: str, q: sic.rank.Query, forms: bool) -> sic.bm25.Clause fails { sic.tasks.Error } {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let languages = s.tuned.rank.languages(q)
+    let among: Vec<u16> = q.fields.clone() ?? []
+    // Attributes that no document has yet are no reason to search all others.
+    if among.is_empty() && q.fields is .Some(_) { among = [std.u16.MAX] }
+    let reader = sic.boolean.Reader {
+        splitter: s.tuned.splitter, languages, names: [(snapshot.fields()[f.to_u64()].clone(), f) for f in s.tuned.rank.fields], among, forms
+        spellings: sic.boolean.Live { snapshot, cache: app.questions, splitter: s.tuned.splitter, languages }
+    }
+    reader.read(text) catch { x => fail bad_boolean("Invalid `boolean`: ${x.message}") }
+}
+
+/// The best documents of a Boolean search and their exact number, or in the order of `sort` if there is one. `bare` only counts them.
+fn Subject.by_boolean(s: Subject, app: App, clause: sic.bm25.Clause, q: sic.rank.Query, bare: bool, finder: Option<sic.filter.Finder>, move sort: sic.filter.Sort, alone: bool, all: bool, mut some: Chosen) -> Finding needs { std.sys.Fs } {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let from = std.num.min(q.offset, s.tuned.rank.maximum)
+    let to = if bare { from } else { std.num.min(std.u64.saturating_add(from, q.limit), s.tuned.rank.maximum) }
+    let ranked = q.sort.is_empty()
+    if ranked && q.distinct is .None && !all {
+        let found = app.questions.find(snapshot, clause, finder, if from == to { 0 } else { to })
+        return Finding { answer: sic.rank.Answer { hits: [hit_of(h) for h in found.hits[std.num.min(from, found.hits.len())..]], total: found.total } }
+    }
+    let matches = sic.bm25.matches(snapshot, clause, finder)
+    let memory = sic.filter.Memory.new()
+    defer sic.filter.Memory.close(move memory)
+    let source: sic.rank.Reader<Lens> = sic.rank.Reader { snapshot, tokenizer: s.tuned.splitter, columns: Lens { filter: .Some(matches.clone()), found: memory, sort } }
+    let rank = s.tuned.rank.clone()
+    // Running out of time would change the order.
+    rank.cutoff_ms = .None
+    let plain = q.clone()
+    plain.offset = from
+    plain.limit = to - from
+    if q.distinct is .Some(_) {
+        // Values are only counted for pages with numbers.
+        plain.page = .Some(1)
+        plain.per_page = .Some(std.num.max(to, 1))
+    }
+    let kept: Option<sic.filter.Finder> = .Some(matches.clone())
+    let answer = sic.rank.Answer {}
+    if !ranked || q.distinct is .Some(_) {
+        let (a, f) = sic.rank.matching(source, rank, plain) { w, docs => if all { some.add(w, docs) } }
+        answer = a
+        kept = f
+        if q.distinct is .Some(_) { answer.hits = answer.hits.slice(std.num.min(from, answer.hits.len()), std.num.min(to, answer.hits.len())) }
+    }
+    if q.distinct is .None { answer.total = matches.estimate(snapshot) }
+    if ranked && from < to { answer.hits = s.best(app, clause, finder, q.distinct, from, to) }
+    if all && kept is .Some(f) { if alone { some.filter = .Some(f) } else { f.each(snapshot) { w, docs => some.add(w, docs) } } }
+    Finding { answer }
+}
+
+/// The hits from one place in the order of relevance up to another, each distinct value once.
+priv fn Subject.best(s: Subject, app: App, clause: sic.bm25.Clause, finder: Option<sic.filter.Finder>, distinct: Option<str>, from: u64, to: u64) -> Vec<sic.rank.Hit> needs { std.sys.Fs } {
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let k = to
+    loop {
+        let found = app.questions.find(snapshot, clause, finder, k)
+        let out: Vec<sic.rank.Hit> = []
+        let seen = if distinct is .Some(field) { sic.filter.Seen.new(snapshot, field) } else { sic.filter.Seen.none() }
+        for h in found.hits {
+            if out.len() == to { break }
+            if seen.has(snapshot, h.doc) { continue }
+            let _ = seen.add(snapshot, h.doc)
+            out.push(hit_of(h))
+        }
+        if out.len() == to || found.hits.len() < k { return out.slice(std.num.min(from, out.len()), out.len()) }
+        k = std.u64.saturating_mul(k, 8)
+    }
+}
+
+priv fn hit_of(h: sic.bm25.Hit) -> sic.rank.Hit { sic.rank.Hit { doc: h.doc, score: h.score.to_f64(), details: [] } }
+
+/// What to mark in a text. A phrase is marked as a whole, unless some letters or endings of its words are left open.
+fn push_terms(c: sic.bm25.Clause, mut out: Vec<sic.format.Term>) {
+    let n = out.len()
+    match c {
+        .Word { spellings, .. } => out.push(sic.format.Term { words: spellings.clone(), first: n, last: n })
+        .Beginning { start, .. } => out.push(beginning(start, n))
+        .Phrase { parts, .. } => {
+            if parts.all({ p => !p.beginning && p.spellings.len() == 1 }) {
+                let words: Vec<Option<str>> = []
+                for p in parts {
+                    while words.len() < p.at.to_u64() { words.push(.None) }
+                    words.push(.Some(p.spellings[0].clone()))
+                }
+                let last = n + words.len() - 1
+                out.push(sic.format.Term { phrases: [words], first: n, last })
+            } else { for p in parts { out.push(if p.beginning { beginning(p.spellings[0], n) } else { sic.format.Term { words: p.spellings.clone(), first: n, last: n } }) } }
+        }
+        .Near { left, right, .. } => {
+            push_terms(left.view(), mut out)
+            push_terms(right.view(), mut out)
+        }
+        .All { parts } | .Any { parts } => { for x in parts { push_terms(x, mut out) } }
+        .Not(_) => {}
+    }
+}
+
+priv fn beginning(start: str, n: u64) -> sic.format.Term { sic.format.Term { words: [start.clone()], first: n, last: n, prefix: true, typed: std.text.char_count(start) } }

@@ -11,6 +11,51 @@ pub struct MatchingTerm {
     pub typed: u64 = 0
 }
 
+/// The words that a search found, value by value.
+pub struct Seen {
+    /// All of them once, by number.
+    priv words: Vec<str>
+    priv ids: Map<str, u32>
+    priv values: Vec<Value>
+}
+
+// The words of a value in order. `hit` tells the documents apart.
+priv struct Value {
+    hit: u64
+    searched: bool
+    words: Vec<u32> = []
+}
+
+pub fn Seen.new() -> Seen { Seen { words: [], ids: Map.new<str, u32>(), values: [] } }
+
+/// Starts another value. `searched` tells whether the search looked in the field, cut into the same words.
+pub fn Seen.start(mut page: Seen, hit: u64, searched: bool) { page.values.push(Value { hit, searched }) }
+
+/// Adds the next word of the value.
+pub fn Seen.add(mut page: Seen, word: [u8]) {
+    let id = page.ids.lookup_bytes(word) ?? {
+        let new = page.words.len().to_u32()
+        page.words.push(std.text.from_utf8_lossy(word))
+        page.ids.insert(page.words[new.to_u64()].clone(), new)
+        new
+    }
+    page.values[page.values.len() - 1].words.push(id)
+}
+
+// Whether a word comes right after another one.
+priv fn Seen.follows(page: Seen, first: str, second: str) -> bool {
+    let (.Some(a), .Some(b)) = (page.ids.lookup(first), page.ids.lookup(second)) else { return false }
+    for v in page.values { for i in 1..v.words.len() { if v.words[i - 1] == a && v.words[i] == b { return true } } }
+    false
+}
+
+// Whether the search could find all these words in one of the documents.
+priv fn Seen.together(page: Seen, words: [str]) -> bool {
+    let hits: Vec<u64> = [v.hit for v in page.values if v.searched]
+    hits.dedup()
+    hits.any({ hit => words.all({ w => page.ids.lookup(w) is .Some(id) && page.values.any({ v => v.hit == hit && v.searched && v.words.contains(id) }) }) })
+}
+
 /// How many words of the query the best document that a search ranked by words lacks, and how many the last one does.
 pub struct Lacking {
     pub least: u64 = 0
@@ -85,8 +130,11 @@ fn Met.add_typos(mut met: Met, p: Plan, t: Term) {
 /// if the search got to it: with the strategy `last` it stops at the first word that no document has together with all
 /// words before it, and at a join once no document is left that it hasn't found another way or the page is full. `lacking`
 /// tells how far that was and comes from the function of that name. `s` has to have the filter of the search.
-pub fn terms<S: ?Discard + Source>(s: S, settings: Settings, q: Query, lacking: Option<Lacking>) -> Vec<MatchingTerm> {
-    let p = skeleton(parse(Source.splitter(s), q, settings), false)
+/// `page` has everything that's going to be marked, if it's little. What isn't in there may be left out of the terms.
+pub fn terms<S: ?Discard + Source>(s: S, settings: Settings, q: Query, lacking: Option<Lacking>, page: Option<Seen> = .None) -> Vec<MatchingTerm> {
+    let parsed = parse(Source.splitter(s), q, settings)
+    let p = skeleton(parsed, false)
+    let having = Having { plan: skeleton(parsed, Source.disk(s).is_some()), searched: [false for t in p.terms], ready: [t.quoted for t in p.terms] }
     let counts = Counts { always: true }
     let met = Met {}
     let single: Vec<u64> = []
@@ -112,6 +160,7 @@ pub fn terms<S: ?Discard + Source>(s: S, settings: Settings, q: Query, lacking: 
         met.add_forms(p, t.forms)
         p.terms[i] = t
     }
+    if page is .Some(seen) && p.from_page(s, settings, q, lacking, seen, all, common, mut counts, mut met) { return p.marking(all, met) }
     // Where each word is among those that can be dropped.
     let places: Vec<u64> = []
     let free: u64 = 0
@@ -140,7 +189,7 @@ pub fn terms<S: ?Discard + Source>(s: S, settings: Settings, q: Query, lacking: 
             let may = lacking is .Some(_) && open[t.first] && places[t.first] + range.least <= free
             if !must && !may { continue }
             if !must {
-                if reached[t.first] is .None { reached[t.first] = .Some(p.reaches(s, settings, q, common, t.first)) }
+                if reached[t.first] is .None { reached[t.first] = .Some(p.reaches(s, settings, q, mut having, common, t.first)) }
                 if reached[t.first] == .Some(false) { continue }
             }
             let parts = t.parts.clone()
@@ -149,13 +198,19 @@ pub fn terms<S: ?Discard + Source>(s: S, settings: Settings, q: Query, lacking: 
             expand(s, settings, mut p, mut t, parts, prefix, mut counts)
             if t.size > 1 && t.first + t.size <= ends[range.least] { late.push((i, if must { t.forms.len() } else { forms })) }
             searched.push(i)
+            having.searched[i] = true
         }
         if open[t.first] && (common[i] || !t.forms.is_empty()) { open[t.first + t.size] = true }
         p.terms[i] = t
     }
-    for i in p.unreached(s, settings, q, common, late, range, ends) { searched.retain { x => x != i } }
+    for i in p.unreached(s, settings, q, mut having, late, range, ends) { searched.retain { x => x != i } }
     searched.sort_by { a, b => p.sooner(q, a, b) }
     for i in searched { met.add_typos(p, p.terms[i]) }
+    p.marking(all, met)
+}
+
+// What to mark for these terms.
+fn Plan.marking(p: Plan, all: [u64], met: Met) -> Vec<MatchingTerm> {
     let result: Vec<MatchingTerm> = []
     for i in all {
         let t: Term = p.terms[i]
@@ -184,47 +239,93 @@ pub fn terms<S: ?Discard + Source>(s: S, settings: Settings, q: Query, lacking: 
     result
 }
 
+// Looks for typos and cuts of only those terms that could have some on the page. False if it takes more than the page to tell
+// whether the search got to such a term, or which of two beginnings of a word on the page counts.
+fn Plan.from_page<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, q: Query, lacking: Option<Lacking>, page: Seen, all: [u64], common: [bool], mut counts: Counts, mut met: Met) -> bool {
+    let free = 0u64
+    let places: Vec<u64> = []
+    for i in all {
+        let t: Term = p.terms[i]
+        if t.size > 1 { continue }
+        // Otherwise it's up to the typos how far the search got.
+        if !t.quoted && t.forms.is_empty() { return false }
+        places.push(free)
+        if !t.quoted { free += 1 }
+    }
+    for i in all {
+        let t = p.terms[i].clone()
+        if t.quoted { continue }
+        let word = std.text.join(t.parts, "")
+        let near = p.has_typos(settings, i, page.words)
+        let original: u64 = if t.size == 2 { t.parts[0].len() } else { 0 }
+        let cut = false
+        for j in 1..word.len() {
+            if j != original && word.is_char_boundary(j) && page.follows(word[..j], word[j..]) { cut = true }
+        }
+        if !near && !cut { continue }
+        if q.strategy == "last" && (t.first != 0 || free != places.len()) {
+            let .Some(range) = lacking else { continue }
+            if places[t.first] + range.least > free { continue }
+            // The search got to a word if a document has all before it, and to a join only if it needed more documents.
+            if t.size > 1 { return false }
+            if !page.together([p.terms[k].parts[0].clone() for k in all if p.terms[k].size == 1 && !p.terms[k].quoted && p.terms[k].first < t.first]) { return false }
+        }
+        let parts = t.parts.clone()
+        let prefix = t.prefix
+        expand(s, settings, mut p, mut t, parts, prefix, mut counts)
+        p.terms[i] = t
+    }
+    for i in all {
+        let t: Term = p.terms[i]
+        if t.quoted || !t.prefix { continue }
+        // What was met before any typos counts first. Then of beginnings with as many letters as the term each marks the same.
+        let some: Vec<str> = [p.words[f.words[0]].clone() for f in t.forms if !f.phrase]
+        let length = std.text.char_count(std.text.join(t.parts, ""))
+        for word in page.words {
+            let found = [x.clone() for x in some if word.starts_with(x)]
+            if found.len() > 1 && !found.any({ x => met.places.contains(x) }) && found.any({ x => std.text.char_count(x) < length }) { return false }
+        }
+    }
+    for i in all { met.add_forms(p, p.terms[i].forms) }
+    true
+}
+
+// Whether one of these words could be a typo of a term, or start with one. Those that start with the term itself are marked for that.
+fn Plan.has_typos(p: Plan, settings: Settings, i: u64, words: [str]) -> bool {
+    let t: Term = p.terms[i]
+    let word = std.text.join(t.parts, "")
+    let near = sic.index.Near.new(word, allowance(settings, word, t.size - 1))
+    // A shorter word that the query has too may count before it.
+    let own = t.forms.any({ f => !f.phrase && p.words[f.words[0]] == word }) && !p.terms.any({ o => o.forms.any({ f => !f.phrase && word.starts_with(p.words[f.words[0]]) && p.words[f.words[0]] != word }) })
+    let length = std.text.char_count(word)
+    for x in words {
+        if own && (x == word || (t.prefix && x.starts_with(word))) { continue }
+        if !t.prefix { if near.has(x) { return true }; continue }
+        let n = 0u64
+        for at in 1..x.len() + 1 {
+            if at < x.len() && !x.is_char_boundary(at) { continue }
+            n += 1
+            if n + 2 >= length && near.has(x[..at]) { return true }
+            if n == length + 2 { break }
+        }
+    }
+    false
+}
+
 // Whether a document has all words before a place. If none does, what the best ones have goes over the place with a join.
-fn Plan.reaches<S: ?Discard + Source>(p: Plan, s: S, settings: Settings, q: Query, common: [bool], place: u64) -> bool {
+fn Plan.reaches<S: ?Discard + Source>(p: Plan, s: S, settings: Settings, q: Query, mut having: Having, common: [bool], place: u64) -> bool {
     let over = false
     for i in 0..p.terms.len() {
         let t: Term = p.terms[i]
         if t.first < place && t.first + t.size > place && (common[i] || !t.forms.is_empty()) { over = true }
     }
-    if !over { return true }
-    p.before(place, [i for i in 0..p.terms.len()]).matches(s, settings, q)
-}
-
-// The plan for only the words before a place, with only those of these terms that end by then, and for all quoted words,
-// which every document has to have.
-fn Plan.before(p: Plan, place: u64, terms: [u64]) -> Plan {
-    let part = p.clone()
-    part.count = place
-    part.terms = [p.terms[i].clone() for i in terms if p.terms[i].first + p.terms[i].size <= place]
-    for t in p.terms {
-        if !t.quoted || t.first < place { continue }
-        let moved = t.clone()
-        moved.first = part.count
-        part.count += t.size
-        part.terms.push(moved)
-    }
-    // A single quoted word is looked up by all words of its plan, so the others have to go.
-    part.words.clear()
-    part.names = Map.new<str, u64>()
-    for i in 0..part.terms.len() {
-        for f in 0..part.terms[i].forms.len() {
-            let words = [if id == GAP { GAP } else { part.intern(p.words[id]) } for id in part.terms[i].forms[f].words]
-            part.terms[i].forms[f].words = words
-        }
-    }
-    part.renumber_negative(p.words)
-    part
+    !over || having.any(s, settings, q, Need { place, terms: [i for i in 0..p.terms.len()] }, [])
 }
 
 // Takes the typos back from the joins that a search didn't look at, and says which these are. `late` has each join
 // and how many of its forms stay in any case. `ends` has where the words end that documents have which lack none, one,
 // two and so on.
-fn Plan.unreached<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, q: Query, common: [bool], late: [(u64, u64)], lacking: Lacking, ends: [u64]) -> Vec<u64> {
+fn Plan.unreached<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, q: Query, mut having: Having, late: [(u64, u64)], lacking: Lacking, ends: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []
     // It makes no difference for those without any, and few joins have some.
     if late.all({ x => p.terms[x.0].forms.len() == x.1 }) { return out }
@@ -234,15 +335,6 @@ fn Plan.unreached<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, q
         let y: Term = p.terms[b.0]
         if x.first == y.first { x.size.cmp(y.size) } else { y.first.cmp(x.first) }
     }
-    let whole = p.clone()
-    // The words with a common beginning do find documents.
-    for i in 0..whole.terms.len() {
-        if !common[i] { continue }
-        let word = std.text.join(whole.terms[i].parts, "")
-        for w in Source.prefix(s, word, whole.terms[i].numbers(settings, word)) {
-            whole.terms[i].forms.push(Form { words: [whole.intern(w)] })
-        }
-    }
     let every: Vec<u64> = [i for i in 0..p.terms.len()]
     let used: Vec<u64> = [i for i in every if p.terms[i].size == 1]
     let there: Vec<bool> = [i == 0 for i in 0..p.count]
@@ -251,7 +343,7 @@ fn Plan.unreached<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, q
         let next = 0u64
         for k in 0..order.len() {
             let first = p.terms[order[k].0].first
-            if !there[first] { there[first] = whole.before(first, used).matches(s, settings, q) }
+            if !there[first] { there[first] = having.any(s, settings, q, Need { place: first, terms: used.clone() }, []) }
             if there[first] { next = k; break }
         }
         let (i, forms) = order[next]
@@ -261,14 +353,14 @@ fn Plan.unreached<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, q
             for n in 0..ends.len() {
                 if looked || n > lacking.most { break }
                 // The documents that this group found before, and the groups before it.
-                let found: Vec<Vec<u32>> = [whole.before(ends[n], used).finds(s, settings, q)]
+                let found: Vec<Need> = [Need { place: ends[n], terms: used.clone() }]
                 if n > lacking.least {
-                    let sooner = whole.before(ends[n - 1], every).finds(s, settings, q)
+                    let sooner = Need { place: ends[n - 1], terms: every.clone() }
                     // A new group only gets to the join if a document is left that has the words up to it.
-                    if !any_left(whole.before(p.terms[i].first, every).finds(s, settings, q), [sooner.clone()]) { continue }
+                    if !having.any(s, settings, q, Need { place: p.terms[i].first, terms: every.clone() }, [sooner.clone()]) { continue }
                     found.push(sooner)
                 }
-                looked = any_left(whole.having(0, .None).finds(s, settings, q), found) && whole.goes_on(s, settings, q, used, found, p.terms[i], ends[n])
+                looked = having.any(s, settings, q, Need { first: true }, found) && having.goes_on(s, settings, q, used, found, p.terms[i], ends[n])
             }
             if !looked {
                 out.push(i)
@@ -282,89 +374,158 @@ fn Plan.unreached<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, q
 
 // Whether there is a way from a join to the end for a search that has looked at the terms `used` and found the documents
 // `found`. It leaves out terms that it saw in no document with the words before the join.
-fn Plan.goes_on<S: ?Discard + Source>(p: Plan, s: S, settings: Settings, q: Query, used: [u64], found: [Vec<u32>], join: Term, end: u64) -> bool {
+fn Having.goes_on<S: ?Discard + Source>(mut x: Having, s: S, settings: Settings, q: Query, used: [u64], found: [Need], join: Term, end: u64) -> bool {
     let from = join.first + join.size
     if from > end { return false }
     // The words after the end can be left out one by one or as a join. So it takes each way twice, and the second time looks
     // for the last term only in documents that it hasn't found.
-    let twice = p.terms.any({ t => t.first == end && t.size > 1 })
+    let terms = x.plan.terms.clone()
+    let twice = terms.any({ t => t.first == end && t.size > 1 })
     let open: Vec<bool> = [i == from for i in 0..end + 1]
     for place in from..end {
         if !open[place] { continue }
         // A join opens another way to this place, on which it looks for what comes next only in documents that no way before
         // that join has found.
-        let ways: Vec<Vec<Vec<u32>>> = []
+        let ways: Vec<Vec<Need>> = []
         for k in 0..used.len() {
-            let u: Term = p.terms[used[k]]
+            let u: Term = terms[used[k]]
             let after = u.first + u.size
             if u.size == 1 || after > place { continue }
             let sooner = found.to_vec()
-            sooner[0] = p.before(end, used[0..k]).finds(s, settings, q)
-            let through: Vec<u64> = [i for i in used if i == used[k] || p.terms[i].first >= after || p.terms[i].first + p.terms[i].size <= u.first]
-            if any_left(p.before(place, through).finds(s, settings, q), sooner) { ways.push(move sooner) }
+            sooner[0] = Need { place: end, terms: used[0..k].to_vec() }
+            let through: Vec<u64> = [i for i in used if i == used[k] || terms[i].first >= after || terms[i].first + terms[i].size <= u.first]
+            if x.any(s, settings, q, Need { place, terms: through }, sooner) { ways.push(sooner) }
         }
-        for i in 0..p.terms.len() {
-            let t: Term = p.terms[i]
+        for i in 0..terms.len() {
+            let t: Term = terms[i]
             let to = place + t.size
             if t.first != place || to > end || open[to] { continue }
-            let docs = p.having(join.first, .Some(i)).finds(s, settings, q)
-            let there = t.quoted || any_left(docs, found[0..if to == end && twice { found.len() } else { 0 }]) && ways.all({ x => any_left(docs, x) })
-            open[to] = there || !p.before(place, used).matches(s, settings, q)
+            let there = t.quoted
+            if !there {
+                let docs = Need { place: join.first, terms: [i for i in 0..terms.len()], first: join.first == 0, also: .Some(i) }
+                there = x.any(s, settings, q, docs, found[0..if to == end && twice { found.len() } else { 0 }])
+                for way in ways { there = there && x.any(s, settings, q, docs, way) }
+            }
+            open[to] = there || !x.any(s, settings, q, Need { place, terms: used.to_vec() }, [])
         }
     }
     open[end]
 }
 
-// The plan for all documents that the search can find: with all quoted words or, without any, with something that starts at
-// the first word. They also have all words before a place, and a term after it.
-fn Plan.having(p: Plan, place: u64, term: Option<u64>) -> Plan {
-    let part = p.clone()
-    let terms: Vec<u64> = [i for i in 0..p.terms.len() if p.terms[i].first + p.terms[i].size <= place]
-    let count = place
-    if place == 0 && !p.terms.any({ t => t.quoted }) {
-        terms = [i for i in 0..p.terms.len() if p.terms[i].first == 0]
-        for i in terms { part.terms[i].size = 1 }
-        count = 1
-    }
-    if term is .Some(i) {
-        part.terms[i].first = count
-        part.terms[i].size = 1
-        count += 1
-        terms.push(i)
-    }
-    part.before(count, terms)
+// What documents have: all words before a place, found with only some terms, and all quoted words from there on.
+struct Need {
+    place: u64 = 0
+    terms: Vec<u64> = []
+    /// Something that starts at the first word, if no words are quoted. A search only finds such documents.
+    first: bool = false
+    also: Option<u64> = .None
 }
 
-// Whether one of these documents isn't among those already found, all in order.
-fn any_left(docs: [u32], found: [Vec<u32>]) -> bool { docs.any({ d => found.all({ f => !has(f, d) }) }) }
+// Finds out what documents have. What a term is in is looked up once for each window, and only as far as a question needs.
+struct Having {
+    plan: Plan
+    /// Whether the search looked for the typos of each term.
+    searched: Vec<bool>
+    /// Which terms have their forms.
+    ready: Vec<bool>
+    counts: Counts = Counts { always: true }
+    /// The documents for each window and term.
+    known: Vec<Vec<Vec<u64>>> = []
+}
 
-fn has(docs: Vec<u32>, doc: u32) -> bool { try { let _ = docs.binary_search(doc)?; true } catch { _ => false } }
+fn Having.term<S: ?Discard + Source>(mut x: Having, s: S, settings: Settings, q: Query, w: sic.index.Window, i: u64) -> Vec<u64> {
+    let n = w.start.to_u64() >> 16
+    while x.known.len() <= n { x.known.push(Vec.filled<Vec<u64>>(x.plan.terms.len(), [])) }
+    if x.known[n][i].is_empty() {
+        if !x.ready[i] {
+            let t = x.plan.terms[i].clone()
+            let parts = t.parts.clone()
+            let prefix = t.prefix
+            spell(s, settings, mut x.plan, mut t, parts, prefix, mut x.counts)
+            if x.searched[i] { expand(s, settings, mut x.plan, mut t, parts, prefix, mut x.counts) }
+            x.plan.terms[i] = t
+            x.ready[i] = true
+        }
+        x.known[n][i] = if Source.disk(s) is .Some(disk) {
+            x.plan.complete(disk)
+            let slots = Slots.new(x.plan, w)
+            slots.term(x.plan, disk, settings, q, x.plan.terms[i])
+        } else { read_all(s, x.plan, settings, q, w) { d => !d.matches[i].is_empty() } }
+    }
+    x.known[n][i].clone()
+}
 
-// The documents that a plan finds with all its words, in order.
-fn Plan.finds<S: ?Discard + Source>(p: Plan, s: S, settings: Settings, q: Query) -> Vec<u32> {
-    let (every, wanted) = alone(settings, q)
-    let out: Vec<u32> = []
-    let _ = from_plan(s, every, wanted, 4096, p.clone(), every.begin()).collect(s, every, wanted, true) { w, docs => for d in docs { out.push(d) } }
+// The documents of a window for which something is true, by reading them all.
+fn read_all<S: ?Discard + Source>(s: S, p: Plan, settings: Settings, q: Query, w: sic.index.Window, wanted: (Document) -> bool) -> Vec<u64> {
+    let bits = Vec.filled<u64>(1024, 0)
+    for id in Source.documents(s, w) {
+        if wanted(Block {}.read(s, p, settings, q, id)) { bits[((id - w.start) >> 6).to_u64()] |= 1u64 << (id & 63) }
+    }
+    bits
+}
+
+fn Having.window<S: ?Discard + Source>(mut x: Having, s: S, settings: Settings, q: Query, need: Need, w: sic.index.Window) -> Vec<u64> {
+    let none = Vec.filled<u64>(1024, 0)
+    let bits: Vec<u64> = []
+    if !Source.allows(s, w, mut bits) { return none }
+    if bits.is_empty() { bits = Vec.filled<u64>(1024, std.u64.MAX) }
+    let terms = x.plan.terms.clone()
+    let all: Vec<u64> = [i for i in 0..terms.len() if terms[i].quoted && terms[i].first >= need.place]
+    if need.also is .Some(i) { all.push(i) }
+    for i in all {
+        let some = x.term(s, settings, q, w, i)
+        for j in 0..1024 { bits[j] &= some[j] }
+        if bits.all({ b => b == 0 }) { return none }
+    }
+    // What has all words before each place.
+    let before = Vec.filled<Vec<u64>>(need.place + 1, [])
+    before[0] = move bits
+    for place in 1..need.place + 1 {
+        let out = none.clone()
+        for i in need.terms {
+            let t: Term = terms[i]
+            if t.first + t.size != place || before[t.first].is_empty() { continue }
+            let some = x.term(s, settings, q, w, i)
+            for j in 0..1024 { out[j] |= before[t.first][j] & some[j] }
+        }
+        if out.any({ b => b != 0 }) { before[place] = move out }
+    }
+    let out = before[need.place].clone()
+    if out.is_empty() { return none }
+    if need.first && !terms.any({ t => t.quoted }) {
+        let some = none.clone()
+        for i in 0..terms.len() {
+            if terms[i].first != 0 { continue }
+            let more = x.term(s, settings, q, w, i)
+            for j in 0..1024 { some[j] |= more[j] }
+        }
+        for j in 0..1024 { out[j] &= some[j] }
+    } else if need.place == 0 && all.is_empty() {
+        let some = none.clone()
+        for id in Source.documents(s, w) { some[((id - w.start) >> 6).to_u64()] |= 1u64 << (id & 63) }
+        for j in 0..1024 { out[j] &= some[j] }
+    }
+    if !x.plan.negative.is_empty() && out.any({ b => b != 0 }) {
+        let gone = if Source.disk(s) is .Some(disk) { x.plan.complete(disk); x.plan.excluded(disk, settings, q, w) }
+                   else { read_all(s, x.plan, settings, q, w) { d => d.excluded(x.plan, settings, q) } }
+        for j in 0..1024 { out[j] &= ~gone[j] }
+    }
     out
 }
 
-// Whether a plan finds a document with all its words.
-fn Plan.matches<S: ?Discard + Source>(p: Plan, s: S, settings: Settings, q: Query) -> bool {
-    let (every, wanted) = alone(settings, q)
-    from_plan(s, every, wanted, 4096, p.clone(), every.begin()).execute(s, every, wanted).total > 0
-}
-
-// How to search for all words of a plan only.
-fn alone(settings: Settings, q: Query) -> (Settings, Query) {
-    let every = settings.clone()
-    every.maximum = std.u64.MAX
-    every.cutoff_ms = .None
-    every.rules = ["words"]
-    let wanted = q.clone()
-    wanted.strategy = "all"
-    wanted.offset = 0
-    wanted.limit = 1
-    (every, wanted)
+// Whether there's a document that has this and none of the others.
+fn Having.any<S: ?Discard + Source>(mut x: Having, s: S, settings: Settings, q: Query, need: Need, others: [Need]) -> bool {
+    for n in 0..Source.windows(s) {
+        let w = sic.index.Window.new(n)
+        let bits = x.window(s, settings, q, need, w)
+        for other in others {
+            if bits.all({ b => b == 0 }) { break }
+            let gone = x.window(s, settings, q, other, w)
+            for j in 0..1024 { bits[j] &= ~gone[j] }
+        }
+        if bits.any({ b => b != 0 }) { return true }
+    }
+    false
 }
 
 // In what order Meilisearch looks for the typos of two terms.
