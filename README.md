@@ -412,12 +412,12 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 Public sets of questions with documents that people judged, asked of the real servers. nDCG@10 goes from 0 to 100 and is 100 if the best documents come first. **Bold** is where no other is more than a point better. sic eb6c1df, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 December 2026.
 
 <!-- retrieval -->
-| nDCG@10, mean of 3 sets | sic | Meilisearch | Elasticsearch |
+| nDCG@10, mean of 4 sets | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| words, with the defaults | 26.2 | 26.2 | 47.5 |
-| words, set up for questions | 47.4 | 31.1 | 49.6 |
-| by meaning | **55.6** | 55.6 | 55.4 |
-| words and meaning | **55.1** | 55.7 | 54.0 |
+| words, with the defaults | 20.8 | 20.8 | 39.4 |
+| words, set up for questions | 39.4 | 25.4 | 41.0 |
+| by meaning | **46.7** | 46.7 | 46.5 |
+| words and meaning | **47.1** | 46.7 | 45.5 |
 
 <details>
 <summary>Every set</summary>
@@ -426,25 +426,29 @@ Public sets of questions with documents that people judged, asked of the real se
 |---|---:|---:|---:|
 | scifact | 37.7 | 37.7 | 66.1 |
 | nfcorpus | 25.7 | 25.7 | 30.7 |
+| scidocs | 4.7 | 4.7 | 14.9 |
 | arguana | 15.1 | 15.1 | 45.8 |
 
 | words, set up for questions | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
 | scifact | **69.0** | 46.7 | 68.3 |
 | nfcorpus | **32.5** | 26.9 | 32.2 |
+| scidocs | **15.6** | 8.6 | 15.5 |
 | arguana | 40.7 | 19.6 | 48.3 |
 
 | by meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
 | scifact | **70.6** | 70.6 | 70.0 |
 | nfcorpus | **36.6** | 36.6 | 36.6 |
+| scidocs | **19.8** | 19.8 | 19.7 |
 | arguana | **59.8** | 59.8 | 59.7 |
 
 | words and meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
 | scifact | **72.1** | 70.6 | 71.6 |
 | nfcorpus | **37.5** | 36.6 | 37.4 |
-| arguana | 55.5 | 59.8 | 52.9 |
+| scidocs | **19.8** | 19.8 | 20.0 |
+| arguana | **59.2** | 59.8 | 52.9 |
 
 </details>
 <!-- end -->
