@@ -55,7 +55,9 @@ def ask(port, method, path, body=None, key=None):
     try:
         connection.request(method, path, None if body is None else body if isinstance(body, str) else json.dumps(body), headers)
         answer = connection.getresponse()
-        return answer.status, answer.read().decode(errors="replace")
+        body = answer.read().decode(errors="replace")
+        # Each has its own page to try searches in.
+        return answer.status, "a page" if body.startswith("<!doctype html>") else body
     except (OSError, http.client.HTTPException) as e:
         return type(e).__name__, ""
     finally:
