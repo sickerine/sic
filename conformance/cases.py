@@ -320,9 +320,11 @@ class Maker:
         if name == "proximityPrecision":
             return self.pick("byWord", "byAttribute")
         if name == "typoTolerance":
+            # Where only words without typos begin with it, Meilisearch takes 1,000 words for a beginning.
             return self.parts({
-                "enabled": self.chance(0.7), "disableOnWords": words(3), "disableOnAttributes": self.some(self.names, 0, 2),
-                **({} if self.begun else {"disableOnNumbers": self.chance(0.5)}),
+                "enabled": self.chance(0.7), "disableOnWords": words(3),
+                **({} if self.large else {"disableOnAttributes": self.some(self.names, 0, 2)}),
+                **({} if self.large or self.begun else {"disableOnNumbers": self.chance(0.5)}),
                 "minWordSizeForTypos": self.parts({"oneTypo": size(0, 6), "twoTypos": size(4, 10)})})
         if name == "wordPosition":
             return self.parts({"enabled": self.chance(0.5)})
