@@ -45,14 +45,20 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 `compare.py` asks for everything a search or an index can do, except:
 
 - keys and tenant tokens, dumps, snapshots, webhooks, logs, batches, cancelling and deleting tasks: only the integration tests, and `server/metrics.py` and `server/logs.py` for the metrics and the stream of logs;
-- embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, personalization, chat: the integration tests have the ones with a server;
-- search rules, foreign keys and editing documents by function, which `server/rules.py`, `server/foreign.py` and `tasks/scripts.py` compare; other experimental features than `containsFilter` and, with `--network`, `network`;
-- `documents/fetch` with `useNetwork`, sorted by distance: Meilisearch puts together what the servers send by the values of `_geo` and not by distance. The nearest documents of one server can come after the farthest of another;
+- embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, chat: the integration tests have the ones with a server;
+- search rules, foreign keys, personalization and editing documents by function, which `server/rules.py`, `server/foreign.py`, `server/personal.py` and `tasks/scripts.py` compare; other experimental features than `containsFilter` and, with `--network`, `network`;
+- `documents/fetch` with `useNetwork`, sorted by distance: putting together what the servers send, Meilisearch takes the farther document first, also when the nearest are asked for, and goes by the type of `_geo` when some coordinates are strings. sic does the same for numbers, and goes by the distance for strings too;
 - networks of more than two servers, and servers that answer slowly or stop while they do;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;
 - `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
+- `rankingScoreThreshold` with such documents: `totalHits` then depends on `hitsPerPage` in Meilisearch, 11 for one per page and 26 for sixty. With one vector each it doesn't;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
+- `IS EMPTY` for such fields: Meilisearch finds no document with `[]` or `{}` there;
+- another number of `dimensions` for an embedder with documents: Meilisearch keeps the old vectors, and refuses searches of the new length until the first new vector comes. sic drops those that don't fit;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
+- searches right after a change of settings that changes the words, when 100 words or more begin the same way: Meilisearch keeps the documents and positions it noted for that beginning. With no searchable field left it still counts 1,000 hits, and shows none. `--large` switches `prefixSearch` off and on again after such a change, which puts it right;
+- documents with both `"deep": {"key": …}` and `"deep.key"`: Meilisearch counts the words of `deep.key` in the order of the document, until settings or a part of the document change. Then both start at the first position. sic goes by which form its index saw first;
+- a `maxValuesPerFacet` of 0 with thousands of documents: Meilisearch then shows some values anyway;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
 - words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round;
@@ -88,6 +94,8 @@ The tests named here count as failures in the scores.
 - When the `dimensions` of an embedder change, the vectors that documents brought themselves don't fit any more. sic drops them, and `embeddings` is empty until the document comes with new ones. Meilisearch goes on showing and counting them, refuses searches of the new length until a document with such a vector comes, and then also finds the documents with old ones.
 - After a start from a dump, `canceledBy` in a question about tasks finds nothing in Meilisearch, though the tasks still show it. In sic it finds them.
 - `/batches` with `indexUids`, or with a key for some indexes only: Meilisearch leaves out a batch if the task that has the same number is a swap, a cancelation, a deletion of tasks, a dump or a snapshot, though `total` counts it. `batches::list_batches_type_filtered` fails there too if other tests' tasks come in that order. sic only leaves out batches that are such tasks themselves.
+- `/logs/stream` refuses `"mode": "profile"`, which is about the inside of Meilisearch, and has no lines about the parts of a batch.
+- While the service for personalization is down, Meilisearch asks it again for weeks, and the search has no answer. sic shows the hits as they are once `searchCutoffMs` is over, as Meilisearch means to.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
 
 In what the server itself does:
@@ -104,3 +112,5 @@ Copied on purpose, though it looks like a fault: words that start like the last 
 ## Tests that fail on a machine whose clock steps
 
 In WSL the time of day can step back by a second or two every half minute (compare `time.time()` with `time.monotonic()` for a while to see it). Whatever measures a wait with it then fails now and then, against Meilisearch as well as sic: in the Python SDK `wait_for_task` takes a step back for a wait of a day, and three to five tests of a run end in `MeilisearchTimeoutError`, others each time.
+
+Lists that are sorted by time have another order then, such as rules in `dynamic_search_rules::list_many_rules`. The saved requests show it: an `enqueuedAt` that's earlier than the one before.
