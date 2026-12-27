@@ -16,6 +16,8 @@ Meilisearch's authors have switched off nine more (`#[ignore]`): `settings::vect
 
 [js-left-out.txt](js-left-out.txt) has the tests of the JavaScript SDK that need the Enterprise Edition, which the SDK's authors test with, and those that need a key for Voyage.
 
+Four tests of the Go SDK, those of `TestIndex_GetStats`, expect the few documents of an index to take 4,096 bytes, a page of Meilisearch's database on most machines. sic gives the size of its own files, 1,381 bytes there. (Meilisearch fails them too where a page has 16 KiB, as on a Mac.)
+
 ## 2. Changed or not built
 
 In the integration tests:
