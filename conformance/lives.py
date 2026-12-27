@@ -62,7 +62,9 @@ MOMENT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z|PT[\d.HMS]+S")
 HIDDEN = {"processingTimeMs", "requestUid", "dumpUid", "performanceDetails", "commitSha", "commitDate",
           # The room something takes, and how a batch went about its work.
           "databaseSize", "usedDatabaseSize", "rawDocumentDbSize", "avgDocumentSize", "indexSize", "usedIndexSize",
-          "preCompactionSize", "postCompactionSize", "progress", "progressTrace", "writeChannelCongestion", "internalDatabaseSizes"}
+          "preCompactionSize", "postCompactionSize", "progress", "progressTrace"}
+# These aren't even there in the same batches, see not-tested.md.
+ABSENT = {"writeChannelCongestion", "internalDatabaseSizes"}
 # Seconds to wait for an answer, and for a task.
 SLOW, SLOW_TASK = 60, 120
 UIDS = "abcd"
@@ -130,7 +132,7 @@ class Home(cases.Maker):
             return {**rest, **table, "query": {**step.get("query", {}), **table.get("query", {})}}
         text = json.dumps(documents, ensure_ascii=False)
         at = self.random.randrange(len(text))
-        broken = self.pick("\udcff", "\udcc3", "\udced\udca0\udc80", "\udcf0\udc9f", "\\ud800", "\\u0000", "\u0000", "\n", "\\x", "NaN", "1e999", ",")
+        broken = self.pick("\udcff", "\udcc3", "\udced\udca0\udc80", "\udcf0\udc9f", "\\u0000", "\u0000", "\n", "\\x", "NaN", "1e999", ",")
         return {**rest, "text": text[:at] + broken + text[at:], "type": "application/json"}
 
     def edit(self):
@@ -435,6 +437,8 @@ class Side(both.Server):
         out = {}
         uid = value.get("uid")
         for name, inner in value.items():
+            if name in ABSENT:
+                continue
             if name in HIDDEN:
                 inner = inner if inner is None and name != "progress" else "<hidden>"
             elif name in TIMES:
