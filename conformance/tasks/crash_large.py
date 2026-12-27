@@ -22,6 +22,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import signal
 import sys
@@ -53,7 +54,8 @@ class Load:
         for body in self.bodies:
             documents = [json.loads(line) for line in body.splitlines()]
             self.digests.append({d["id"]: digest(d) for d in documents})
-            self.titles.append([(d["id"], d["title"]) for d in documents if len(d.get("title", "").split()) > 3][:1000])
+            # A search leaves out words after a minus, and looks for what's in quotes as it is.
+            self.titles.append([(d["id"], d["title"]) for d in documents if len(d.get("title", "").split()) > 3 and not re.search(r'(^|\s)-|"', d["title"])][:1000])
         total = sum(map(len, self.digests))
         if len(set().union(*self.digests)) != total:
             sys.exit("The ids aren't unique.")
@@ -171,7 +173,8 @@ class Run:
 
     def pids(self):
         first = self.server.process.pid
-        return [first, *map(int, Path(f"/proc/{first}/task/{first}/children").read_text().split())]
+        # Any thread of it may have started the process that does the work.
+        return [first, *(int(pid) for p in Path(f"/proc/{first}/task").glob("*/children") for pid in p.read_text().split())]
 
     def left_over(self):
         """Files that nothing needs, once it's quiet."""
