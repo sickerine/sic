@@ -1,0 +1,217 @@
+namespace sic.bm25
+
+/// What a Boolean search found.
+pub struct Found {
+    /// The best, best first.
+    pub hits: Vec<Hit> = []
+    /// How many records match, exactly.
+    pub total: u64 = 0
+}
+
+/// Finds the records that a clause and the filter match: how many there are, and the `k` best of them. Without any to list, or
+/// for an order that isn't by relevance, no statistics are read or made.
+pub fn Cache.find(c: Cache, s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, k: u64) -> Found needs { std.sys.Fs } {
+    s.prefetch_rows() { => clause.words() }
+    if k == 0 {
+        let q = Prepared.new(s, clause, false)
+        return Prepared.run(move q, s, finder, [], 0)
+    }
+    let held = c.pin(s)
+    defer Slots.close(move held)
+    let set = held.acquire(s)
+    defer held.put(move set)
+    let q = Prepared.new(s, clause, true)
+    Prepared.run(move q, s, finder, [f.table() for f in set.files], k)
+}
+
+/// The words that a clause looks up.
+priv fn Clause.words(c: Clause) -> Vec<sic.index.ReadWord> {
+    let out: Vec<sic.index.ReadWord> = []
+    c.each_word() { word, prefix => out.push(sic.index.ReadWord { word: word.clone(), prefix, edits: 0 }) }
+    out
+}
+
+priv fn Clause.each_word(c: Clause, emit: (str, bool) -> ()) {
+    match c {
+        .Word { spellings, .. } => for w in spellings { emit(w, false) }
+        .Beginning { start, .. } => emit(start, true)
+        .Phrase { parts, .. } => for p in parts { for w in p.spellings { emit(w, p.beginning) } }
+        .Near { left, right, .. } => { left.view().each_word(emit); right.view().each_word(emit) }
+        .All { parts } | .Any { parts } => for p in parts { p.each_word(emit) }
+        .Not { inner } => inner.view().each_word(emit)
+    }
+}
+
+/// A clause made ready for every segment.
+struct Prepared {
+    clause: view Clause
+    trees: Vec<Tree> = []
+    work: Vec<Work> = []
+    census: Census = Census {}
+}
+
+fn Prepared.new(s: sic.index.Snapshot, clause: Clause, scored: bool) -> Prepared {
+    let q = Prepared { clause }
+    for i in 0..s.segments() {
+        q.census.word = 0
+        q.census.leaf = 0
+        let b = Builder { scored }
+        b.tree.top = b.add(s.segment(i), clause, scored, mut q.census)
+        let Builder { tree, work, .. } = move b
+        q.trees.push(move tree)
+        q.work.push(move work)
+    }
+    q
+}
+
+/// The weight of every leaf that counts for the score.
+priv fn weigh(clause: Clause, df: [u64], filled: u64, mut word: u64, mut out: Vec<f32>) {
+    match clause {
+        .All { parts } | .Any { parts } => for p in parts { weigh(p, df, filled, mut word, mut out) }
+        .Not(_) => {}
+        _ => out.push(weight(clause, df, filled, mut word))
+    }
+}
+
+priv fn weight(clause: Clause, df: [u64], filled: u64, mut word: u64) -> f32 {
+    match clause {
+        .Word { .. } | .Beginning { .. } => {
+            word += 1
+            term_weight(std.num.min(filled, df[word - 1]).to_u32(), filled.to_u32())
+        }
+        .Phrase { parts, .. } => {
+            let sum = 0.0f32
+            for _ in parts { sum += term_weight(std.num.min(filled, df[word]).to_u32(), filled.to_u32()); word += 1 }
+            sum
+        }
+        .Near { left, right, .. } => {
+            let sum = weight(left.view(), df, filled, mut word)
+            sum + weight(right.view(), df, filled, mut word)
+        }
+        .All { parts } | .Any { parts } => {
+            let sum = 0.0f32
+            for p in parts { sum += weight(p, df, filled, mut word) }
+            sum
+        }
+        .Not(_) => 0.0
+    }
+}
+
+/// Asks the filter and a tree about one stretch of rows after another.
+struct Asker {
+    /// Whether the filter comes first, because it finds less than the tree does.
+    before: bool = false
+    room: sic.filter.Room = sic.filter.Room.new()
+    run: Vec<u8> = []
+    all: Vec<u64> = Vec.filled<u64>(1024, 0)
+    /// The rows found in the last stretch, and how many.
+    bits: Vec<u64> = Vec.filled<u64>(1024, 0)
+    count: u64 = 0
+}
+
+fn Asker.begin(mut a: Asker, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, t: Tree) {
+    let size = t.sizes[t.top]
+    a.before = if finder is .Some(f) { size > STEP.to_u64() && f.estimate(s, size) < size } else { false }
+}
+
+/// The next stretch from the `n`th on in which there can be something to find.
+fn Asker.next(a: Asker, t: Tree, mut w: Work, part: sic.index.Segment, n: u64) -> Option<u64> {
+    if n << 16 >= part.docs.to_u64() { return .None }
+    // Many rows are in every stretch anyway.
+    if t.sizes[t.top] >= part.docs.to_u64() >> 14 { return .Some(n) }
+    if w.next(t, part, t.top, (n << 16).to_u32()) is .Some(row) { .Some((row >> 16).to_u64()) } else { .None }
+}
+
+fn Asker.ask(mut a: Asker, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, segment: u64, t: Tree, mut w: Work, x: Place) {
+    let left = (x.part.docs - x.from).to_u64()
+    let dead = x.part.removed()
+    for i in 0..1024 {
+        let row = 64 * i
+        a.all[i] = if row + 64 <= left { std.u64.MAX } else if row >= left { 0 } else { (1u64 << (left - row)) - 1 }
+        if !dead.is_empty() && row < left { a.all[i] &= ~dead[(x.from.to_u64() >> 6) + i] }
+    }
+    if a.before && finder is .Some(f) {
+        f.rows(s, segment, x.from, std.num.min(left, 65536).to_u32(), mut a.room, mut a.run)
+        for i in 0..1024 { a.all[i] &= if i * 8 < a.run.len() { std.bytes.load_u64_le(a.run, i * 8) } else { 0 } }
+    }
+    w.find(t, x, t.top, a.all, mut a.bits)
+    a.count = 0
+    for word in a.bits { a.count += word.popcount() }
+    if a.count > 0 && !a.before && finder is .Some(f) {
+        let rows: Vec<u32> = []
+        list_rows(a.bits, x.from, mut rows)
+        f.keep_rows(s, segment, mut rows)
+        clear(mut a.bits)
+        set_rows(rows, x.from, mut a.bits)
+        a.count = rows.len()
+    }
+}
+
+priv const STEP: u32 = 65536
+
+/// Finds what a clause and the filter find, for asking about it in other ways.
+pub fn matches(s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>) -> sic.filter.Finder needs { std.sys.Fs } {
+    s.prefetch_rows() { => clause.words() }
+    let Prepared { trees, work, .. } = Prepared.new(s, clause, false)
+    let a = Asker {}
+    let parts: Vec<Vec<u64>> = []
+    for i in 0..trees.len() {
+        let part = s.segment(i)
+        let t: view Tree = trees[i]
+        if t.nodes[t.top] is .Nothing { parts.push([]); continue }
+        a.begin(s, finder, t)
+        let bits = Vec.filled<u64>((part.docs.to_u64() + 63) / 64, 0)
+        let n = 0u64
+        while a.next(t, mut work[i], part, n) is .Some(m) {
+            n = m
+            a.ask(s, finder, i, t, mut work[i], Place { part, from: (n << 16).to_u32() })
+            for j in 0..std.num.min(1024, bits.len() - 1024 * n) { bits[1024 * n + j] = a.bits[j] }
+            n += 1
+        }
+        parts.push(move bits)
+    }
+    sic.filter.Finder.marked(move parts)
+}
+
+priv fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, tables: [Table], k: u64) -> Found {
+    let Prepared { clause, trees, work, census } = move q
+    let found = Found {}
+    let (tokens, filled) = (0u64, 0u64)
+    for i in 0..tables.len {
+        let (n, rows) = tables[i].live(s.segment(i))
+        tokens += n
+        filled += rows
+    }
+    let weights: Vec<f32> = []
+    let word = 0u64
+    if k > 0 { weigh(clause, census.df, filled, mut word, mut weights) }
+    let scale = Scale.new(tokens, filled, weights.len())
+    let (r, a) = (Ranker { best: Best { k } }, Asker {})
+    for i in 0..trees.len() {
+        let part = s.segment(i)
+        let t: view Tree = trees[i]
+        if t.nodes[t.top] is .Nothing { continue }
+        a.begin(s, finder, t)
+        if k > 0 { r.begin(t, work[i], tables[i], weights) }
+        let n = 0u64
+        while a.next(t, mut work[i], part, n) is .Some(m) {
+            n = m + 1
+            let x = Place { part, from: (m << 16).to_u32() }
+            a.ask(s, finder, i, t, mut work[i], x)
+            found.total += a.count
+            if a.count > 0 && k > 0 { r.offer(t, mut work[i], x, tables[i], scale, a.bits, a.count) }
+        }
+    }
+    found.hits = r.best.ranked()
+    found
+}
+
+/// Sets how often a leaf is in each of the rows.
+fn Work.tally(mut w: Work, t: Tree, x: Place, n: u64, rows: [u32], mut counts: Vec<u32>) {
+    if t.nodes[n] is .Words { set } { w.sets[set].count(x.part, x.from, rows, mut counts); return }
+    let i = 0u64
+    for s in w.spans(t, x, n, rows) {
+        while rows[i] < s.row { i += 1 }
+        counts[i] += 1
+    }
+}
