@@ -53,7 +53,7 @@ class Engine:
     cold = True  # whether its files are taken out of the cache before it starts
 
     def __init__(self, name, folder):
-        self.set, self.plan, self.folder, self.data = name, SETS[name], folder, folder + "/data"
+        self.set, self.plan, self.folder, self.data = name, SETS.get(name), folder, folder + "/data"
         self.process = self.group = None
         self.port += PORTS
 
@@ -283,7 +283,7 @@ class Quickwit(Engine):
         self.config = self.folder + "/node.yaml"
         os.makedirs(self.data, exist_ok=True)
         open(self.config, "w").write(
-            f"version: 0.8\nlisten_address: 127.0.0.1\nrest:\n  listen_port: {self.port}\ngrpc_listen_port: {self.port + 50}\ngossip_listen_port: {self.port + 51}\ndata_dir: {self.data}\n"
+            f"version: 0.8\nlisten_address: 127.0.0.1\nrest:\n  listen_port: {self.port}\ngrpc_listen_port: {self.port + 50}\ngossip_listen_port: {self.port + 60}\ndata_dir: {self.data}\n"
             "searcher:\n  partial_request_cache_capacity: 0\n")
         self.command = [self.home + "/quickwit", "run", "--config", self.config]
 
@@ -345,7 +345,7 @@ class Typesense(Engine):
     def __init__(self, *a):
         super().__init__(*a)
         self.command = [f"{APPS}/typesense/typesense-server", "--data-dir", self.data, "--api-key", "k", "--api-address", "127.0.0.1",
-                        "--api-port", str(self.port), "--peering-address", "127.0.0.1", "--peering-port", str(self.port + 51),
+                        "--api-port", str(self.port), "--peering-address", "127.0.0.1", "--peering-port", str(self.port + 50),
                         "--snapshot-interval-seconds", "20"]
 
     def setup(self):
@@ -504,7 +504,7 @@ class Vespa(Engine):
     def floor(self):
         self.http.raw("GET", "/state/v1/health")
 
-    def deploy(self):
+    def schema(self):
         def field(name, kind, *lines):
             return f"field {name} type {kind} {{\n" + "\n".join(lines) + "\n}\n"
         quick = ("indexing: summary | attribute", "attribute: fast-search", "rank: filter")
@@ -512,16 +512,18 @@ class Vespa(Engine):
         fields += field("text", "string", "indexing: index", "index: enable-bm25", "stemming: none", "normalizing: none")
         fields += "".join(field(f, "long", *quick) for f in self.plan["numbers"]) + "".join(field(f, "bool", quick[0]) for f in self.plan["flags"])
         fields += "".join(field(f + "_", "string", *quick) for f in self.plan["names"]) + "".join(field(f, "array<string>", *quick) for f in self.plan["lists"])
-        schema = f"""schema doc {{\ndocument doc {{\n{fields}}}
+        return f"""schema doc {{\ndocument doc {{\n{fields}}}
             rank-profile plain {{\nfirst-phase {{\nexpression: bm25(text)\n}}\n}}
             document-summary key {{\nsummary id {{}}\n}}
             document-summary whole {{\nsummary id {{}}\nsummary source {{}}\n}}\n}}"""
+
+    def deploy(self):
         services = """<services version="1.0"><container id="default" version="1.0"><search/><document-api/><nodes><jvm options="-Xms512M -Xmx512M"/><node hostalias="node1"/></nodes></container>
             <content id="docs" version="1.0"><redundancy>1</redundancy><documents><document type="doc" mode="index"/></documents><nodes><node hostalias="node1" distribution-key="0"/></nodes>
             <engine><proton><tuning><searchnode><summary><store><logstore><chunk><compression><type>zstd</type><level>9</level></compression></chunk></logstore></store></summary></searchnode></tuning></proton></engine></content></services>"""
         app = self.root + "/tmp/app"
         os.makedirs(app + "/schemas", exist_ok=True)
-        for path, text in {"schemas/doc.sd": schema, "services.xml": services, "hosts.xml": '<hosts><host name="vespa"><alias>node1</alias></host></hosts>'}.items():
+        for path, text in {"schemas/doc.sd": self.schema(), "services.xml": services, "hosts.xml": '<hosts><host name="vespa"><alias>node1</alias></host></hosts>'}.items():
             open(f"{app}/{path}", "w").write(text)
         self.inside("vespa", "deploy", "--wait", "120", "/tmp/app")
 
