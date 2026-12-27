@@ -1,0 +1,262 @@
+namespace sic.bm25
+
+// Questions of so many words that in any few documents a block of one of them ends. Stretches have the same length whatever
+// the blocks, a word needed there adds up all its blocks that reach in, and a family's lists are never merged.
+
+/// A question with more words than this is long.
+const LONG: u64 = 32
+/// More often in a record than the bounds can say.
+priv const UNBOUNDED: u32 = 1 << 24
+
+/// A word of a long question: which cursors are its spellings' and the most points it can add in the stretch.
+@derive(Copy)
+priv struct Family {
+    first: u64
+    end: u64
+    weight: f32
+    top: i64 = 0
+}
+
+struct Long {
+    best: Best
+    /// One list for each spelling the segment has.
+    lists: Vec<Posting>
+    cursors: Vec<Cursor>
+    families: Vec<Family>
+    /// The families by the most they can add, least first, and `rest[i]` is the most the first `i` can add together.
+    order: Vec<u64>
+    rest: Vec<i64>
+    sums: Vec<i64>
+    seen: Vec<u64>
+    counts: Vec<u32>
+    marks: Vec<u64>
+    docs: Vec<u32>
+    scores: Vec<i64>
+    n: u64
+}
+
+fn Long.new() -> Long {
+    Long {
+        best: Best {}, lists: [], cursors: [], families: [], order: [], rest: []
+        sums: Vec.filled<i64>(SPAN, 0), seen: Vec.filled<u64>(SPAN / 64, 0)
+        counts: Vec.filled<u32>(SPAN, 0), marks: Vec.filled<u64>(SPAN / 64, 0)
+        docs: Vec.filled<u32>(SPAN + 1, 0), scores: Vec.filled<i64>(SPAN + 1, 0), n: 0
+    }
+}
+
+/// Points at the lists of a segment, where `groups` are the spellings of each word.
+fn Long.open(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, groups: [Vec<str>], weights: [f32]) {
+    s.lists.clear()
+    s.families.clear()
+    s.order.clear()
+    s.rest.clear()
+    s.rest.push(0)
+    for i in 0..groups.len() {
+        let first = s.lists.len()
+        for word in groups[i] { if part.rows(word) is .Some(r) { s.lists.push(Posting { rows: .Some(r) }) } }
+        if s.lists.len() == first { continue }
+        s.order.push(s.families.len())
+        s.rest.push(0)
+        s.families.push(Family { first, end: s.lists.len(), weight: weights[i] })
+    }
+    let x = Index { from: 0, docs: part.docs, part, table, scale, lists: s.lists }
+    for f in s.families {
+        for i in f.first..f.end {
+            if i == s.cursors.len() { s.cursors.push(Cursor.new()) }
+            s.cursors[i].open(x, i, f.weight)
+        }
+    }
+}
+
+/// Offers the best documents `from..end` of the segment, or those of them whose bits are set in `within` if it isn't empty.
+/// Later calls have to go on from there.
+fn Long.search(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, from: u32, end: u32, within: [u8]) {
+    if s.best.k == 0 { return }
+    let lists = std.mem.replace(mut s.lists, [])
+    let x = Index { from, docs: end, part, table, scale, lists }
+    let lo = from
+    while lo < end {
+        let hi = lo + std.num.min(SPAN.to_u32(), end - lo) - 1
+        let first = s.split(x, lo, hi)
+        let words = 0u64
+        for i in first..s.order.len() { words |= s.add(x, s.families[s.order[i]], lo, hi) }
+        if !within.is_empty() { words = s.keep(within, (lo - from).to_u64(), words) }
+        if words != 0 {
+            s.n = collect(words, lo, scale.needed(s.best.floor) - s.rest[first], mut s.seen, mut s.sums, mut s.docs, mut s.scores)
+            let i = first
+            while i > 0 && s.n > 0 {
+                i -= 1
+                s.refine(x, s.families[s.order[i]], scale.needed(s.best.floor) - s.rest[i])
+            }
+            for i in 0..s.n {
+                let score = scale.score(s.scores[i])
+                if score > s.best.floor { s.best.keep(Hit { score, doc: s.docs[i], segment: 0 }) }
+            }
+        }
+        lo = hi + 1
+    }
+    s.lists = move lists
+}
+
+/// Orders the families by the most they can add in `lo..=hi`, and returns how many of the weakest
+/// could not lift a document over the floor together.
+priv fn Long.split(mut s: Long, x: Index, lo: u32, hi: u32) -> u64 {
+    for j in 0..s.families.len() { s.families[j].top = s.most(x, s.families[j], lo, hi) }
+    for i in 1..s.order.len() {
+        let j = s.order[i]
+        let p = i
+        while p > 0 && s.families[s.order[p - 1]].top > s.families[j].top {
+            s.order[p] = s.order[p - 1]
+            p -= 1
+        }
+        s.order[p] = j
+    }
+    let first = 0u64
+    let need = x.scale.needed(s.best.floor)
+    for i in 0..s.order.len() {
+        s.rest[i + 1] = s.rest[i] + s.families[s.order[i]].top
+        if s.rest[i + 1] <= need { first = i + 1 }
+    }
+    first
+}
+
+/// The most points a family can add to any document in `lo..=hi`.
+@inline
+priv fn Long.most(mut s: Long, x: Index, f: Family, lo: u32, hi: u32) -> i64 {
+    let (shortest, times) = (255u8, 0u32)
+    for i in f.first..f.end {
+        let (norm, n) = s.cursors[i].extremes(x, lo, hi)
+        shortest = std.num.min(shortest, norm)
+        times += n
+    }
+    if times == 0 { return 0 }
+    x.scale.whole(if times >= UNBOUNDED { f.weight } else { f.weight * x.scale.value(shortest, times - 1) * SLACK })
+}
+
+/// The least length code and the greatest count in `lo..=hi`, 0 if the term isn't there. Moves to the first block that can be.
+priv fn Cursor.extremes(mut c: Cursor, x: Index, lo: u32, hi: u32) -> (u8, u32) {
+    c.seek_block(x, lo)
+    let (shortest, times) = (255u8, 0u32)
+    if c.b >= c.blocks { return (shortest, times) }
+    if c.is_small() {
+        for i in c.find(lo)..std.num.min(c.n, 128) {
+            if c.docs[i] > hi { break }
+            shortest = std.num.min(shortest, x.table.norms[c.docs[i].to_u64()])
+            times = std.num.max(times, c.more[i] + 1)
+        }
+        return (shortest, times)
+    }
+    let b = c.b
+    while true {
+        let at = c.tops_at + 2 * b
+        shortest = std.num.min(shortest, x.table.bounds[at])
+        let more = x.table.bounds[at + 1]
+        times = std.num.max(times, if more == 255 { UNBOUNDED } else { more.to_u32() + 1 })
+        if c.block_last(x, b) >= hi || b + 1 == c.blocks { break }
+        b += 1
+    }
+    (shortest, times)
+}
+
+/// Adds a family's points for the documents `lo..=hi` to `sums`. Returns which words of `seen` it touched.
+priv fn Long.add(mut s: Long, x: Index, f: Family, lo: u32, hi: u32) -> u64 {
+    if f.top == 0 { return 0 }
+    if f.end == f.first + 1 { return s.cursors[f.first].add_blocks(x, lo, hi, mut s.sums, mut s.seen) }
+    // A document with several spellings scores once, for how often it has any of them.
+    let words = 0u64
+    for i in f.first..f.end { words |= s.cursors[i].count_blocks(x, lo, hi, mut s.counts, mut s.marks) }
+    settle(words, lo, x, f.weight, mut s.counts, mut s.marks, mut s.sums, mut s.seen)
+    words
+}
+
+/// Turns the counts of the marked documents into points, and leaves counts and marks at zero.
+priv fn settle(marked: u64, lo: u32, x: Index, weight: f32, mut counts: [u32], mut marks: [u64], mut sums: [i64], mut seen: [u64])
+    requires counts.len() == 4096 && marks.len() == 64 && sums.len() == 4096 && seen.len() == 64 {
+    let words = marked
+    while words != 0 {
+        let w = words.trailing_zeros() & 63
+        words &= words - 1
+        let bits = marks[w]
+        marks[w] = 0
+        seen[w] |= bits
+        while bits != 0 {
+            let at = w * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            sums[at] += x.scale.points_of(weight, x.table.norms[lo.to_u64() + at], counts[at] - 1)
+            counts[at] = 0
+        }
+    }
+}
+
+/// Adds how often the term is in the documents `lo..=hi` to `counts`, and marks them.
+priv fn Cursor.count_blocks(mut c: Cursor, x: Index, lo: u32, hi: u32, mut counts: [u32], mut marks: [u64]) -> u64
+    requires counts.len() == 4096 && marks.len() == 64 {
+    let words = 0u64
+    while c.b < c.blocks {
+        c.load(x)
+        for i in c.find(lo)..std.num.min(c.n, 128) {
+            let d = c.docs[i]
+            if d > hi { break }
+            let at = (d - lo).to_u64() & 4095
+            counts[at] += c.more[i] + 1
+            marks[at >> 6] |= 1u64 << (at & 63)
+            words |= 1u64 << (at >> 6)
+        }
+        if c.last >= hi || c.b + 1 == c.blocks { break }
+        c.enter(x, c.b + 1)
+    }
+    words
+}
+
+/// Takes out the documents that aren't in `within`, whose bit `start` stands for the first of the stretch.
+priv fn Long.keep(mut s: Long, within: [u8], start: u64, marked: u64) -> u64 {
+    let (words, left) = (marked, 0u64)
+    while words != 0 {
+        let w = words.trailing_zeros() & 63
+        words &= words - 1
+        let allowed = std.bytes.load_u64_le(within, (start >> 3) + w * 8)
+        let gone = s.seen[w] & ~allowed
+        s.seen[w] &= allowed
+        if s.seen[w] != 0 { left |= 1u64 << w }
+        while gone != 0 {
+            s.sums[w * 64 + gone.trailing_zeros()] = 0
+            gone &= gone - 1
+        }
+    }
+    left
+}
+
+/// Adds a family to the documents in the running, and keeps those that then have more than `need` points.
+priv fn Long.refine(mut s: Long, x: Index, f: Family, need: i64) {
+    if f.top == 0 || f.end == f.first + 1 {
+        s.n = s.cursors[f.first].refine(x, s.n, need, false, mut s.docs, mut s.scores)
+        return
+    }
+    let n = 0u64
+    for i in 0..s.n {
+        s.docs[n] = s.docs[i]
+        s.scores[n] = s.scores[i]
+        n += if s.scores[i] + f.top > need { 1 } else { 0 }
+    }
+    for j in f.first..f.end { s.cursors[j].count_at(x, n, s.docs, mut s.counts) }
+    s.n = 0
+    for i in 0..n {
+        let (d, score) = (s.docs[i], s.scores[i])
+        if s.counts[i] > 0 { score += x.scale.points_of(f.weight, x.table.norms[d.to_u64()], s.counts[i] - 1) }
+        s.counts[i] = 0
+        s.docs[s.n] = d
+        s.scores[s.n] = score
+        s.n += if score > need { 1 } else { 0 }
+    }
+}
+
+/// Adds how often the term is in each of the first `n` documents, which ascend, to `counts`.
+priv fn Cursor.count_at(mut c: Cursor, x: Index, n: u64, docs: [u32], mut counts: [u32]) {
+    for i in 0..n {
+        c.seek_block(x, docs[i])
+        if c.b >= c.blocks { return }
+        c.load(x)
+        let p = c.find(docs[i])
+        if c.docs[p] == docs[i] { counts[i] += c.more[p] + 1 }
+    }
+}
