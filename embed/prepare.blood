@@ -1,0 +1,184 @@
+namespace sic.embed
+
+// Makes the one file that a model is used from. It holds what the model's own files say, laid out
+// so that nothing has to be read before use: the numbers in single precision, matrices as panels,
+// and the tokenizer's tables. The file is mapped, so its pages are the system's to keep or drop.
+//
+// After 64 bytes that start with FORMAT come sections: eight numbers (width, inner width, heads,
+// layers, most pieces, width of a last matrix or 0, pooling, the least spread), the tokenizer, the
+// vectors of the pieces, those of the places, and then the parts in the order a text goes through.
+
+/// `sicmodel` as a number, plus the version.
+const FORMAT: u64 = 0x6c65_646f_6d63_6973 + 1
+/// How much is collected before it's written.
+priv const BLOCK: u64 = 4 << 20
+
+/// The files of a model, as they are on the Hugging Face Hub.
+pub struct Files {
+    /// `config.json`
+    pub config: [u8]
+    /// `tokenizer.json`
+    pub tokenizer: [u8]
+    /// `model.safetensors` or `pytorch_model.bin`
+    pub weights: [u8]
+    /// `1_Pooling/config.json`, or empty
+    pub pooling: [u8] = []
+    /// `2_Dense/model.safetensors`, a last matrix that every vector goes through, or empty
+    pub dense: [u8] = []
+}
+
+priv struct Config { size: u64, wide: u64, heads: u64, layers: u64, places: u64, skipped: u64, kinds: u64, least: f32 }
+
+/// Writes the file for [[Encoder.open]]. Only a whole one appears at `path`.
+pub fn prepare(files: Files, path: str) needs { std.sys.Fs } fails { Error } {
+    let unwritten = Error { why: "$path can't be written" }
+    let file = std.sys.AtomicFile.create(path, 420) catch { _ => fail unwritten }
+    if (try write_model(files, file)) is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable) catch { _ => fail unwritten }
+}
+
+priv fn write_model(files: Files, file: std.sys.AtomicFile) needs { std.sys.Fs } fails { Error } {
+    let c = try { read_config(files.config)? } catch {
+        std.json.Bad { .. } => fail Error { why: "config.json: can't be read" },
+        _ => ?,
+    }
+    let tokenizer = Tokenizer.pack(files.tokenizer)?
+    let t = Tokenizer.open(tokenizer)?
+    if t.first == NONE { fail Error { why: "tokenizer.json: the pieces around a text are missing" } }
+    let w = Weights.open(files.weights)?
+    let from: [u8] = files.weights
+    let n: u64 = c.size
+    let after: u64 = 0
+    if files.dense.len() > 0 { after = Weights.open(files.dense)?.rows("linear.weight") }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(FORMAT)
+    out.resize(64, 0)
+    begin_section(mut out, 32)
+    for x in [n, c.wide, c.heads, c.layers, c.places - c.skipped, after, read_pooling(files.pooling)?] { out.push_u32_le(x.to_u32()) }
+    out.push_u32_le(c.least.to_bits())
+    end_section(mut out)
+    add_section(mut out, tokenizer)
+    let rows: u64 = w.rows("embeddings.word_embeddings.weight")
+    if rows < t.len() { fail missing("a vector for each piece") }
+    let words: Tensor = w.sized("embeddings.word_embeddings.weight", rows * n)?
+    begin_section(mut out, rows * n * 4)
+    for i in 0..rows {
+        for d in 0..n { out.push_u32_le(words.number(from, i * n + d).to_bits()) }
+        // A section's end is a multiple of 64 only as a whole, so what's written on the way must be too.
+        if out.len() >= BLOCK && out.len() % 64 == 0 { flush(mut out, file)? }
+    }
+    end_section(mut out)
+    // Every text here is the first of its kind, so what's added for that is added to the places.
+    let places: Vec<f32> = w.numbers(from, "embeddings.position_embeddings.weight", c.places * n)?
+    let kinds: Vec<f32> = w.numbers(from, "embeddings.token_type_embeddings.weight", c.kinds * n)?
+    add_numbers(mut out, [places[i] + kinds[i % n] for i in c.skipped * n..places.len()])
+    w.add_norm(mut out, from, "embeddings.LayerNorm", n)?
+    for i in 0..c.layers {
+        let at: str = "encoder.layer.$i"
+        w.add_linear(mut out, from, "$at.attention.self.query", n, n)?
+        w.add_linear(mut out, from, "$at.attention.self.key", n, n)?
+        w.add_linear(mut out, from, "$at.attention.self.value", n, n)?
+        w.add_linear(mut out, from, "$at.attention.output.dense", n, n)?
+        w.add_norm(mut out, from, "$at.attention.output.LayerNorm", n)?
+        w.add_linear(mut out, from, "$at.intermediate.dense", n, c.wide)?
+        w.add_linear(mut out, from, "$at.output.dense", c.wide, n)?
+        w.add_norm(mut out, from, "$at.output.LayerNorm", n)?
+        flush(mut out, file)?
+    }
+    if after > 0 { Weights.open(files.dense)?.add_linear(mut out, files.dense, "linear", n, after)? }
+    flush(mut out, file)?
+}
+
+priv fn flush(mut out: std.bytes.Bytes, file: std.sys.AtomicFile) needs { std.sys.Fs } fails { Error } {
+    file.write_all(out) catch { _ => fail Error { why: "a model's file can't be written" } }
+    out.clear()
+}
+
+priv fn missing(what: str) -> Error { Error { why: "the model has no $what" } }
+
+priv fn read_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let kind: str = c.str_or("model_type", "")?
+    if kind != "bert" && kind != "xlm-roberta" { fail Error { why: "models of the kind `$kind` can't be run, only `bert` and `xlm-roberta`" } }
+    let act: str = c.str_or("hidden_act", "gelu")?
+    if act != "gelu" { fail Error { why: "models with the function `$act` can't be run, only `gelu`" } }
+    let x = Config {
+        size: c.field("hidden_size")?.as_u64()?
+        wide: c.field("intermediate_size")?.as_u64()?
+        heads: c.field("num_attention_heads")?.as_u64()?
+        layers: c.field("num_hidden_layers")?.as_u64()?
+        places: c.field("max_position_embeddings")?.as_u64()?
+        // The first places of XLM-RoBERTa aren't used: one for padding, and those before it.
+        skipped: if kind == "bert" { 0 } else { c.u64_or("pad_token_id", 1)? + 1 }
+        kinds: c.field("type_vocab_size")?.as_u64()?
+        least: c.field("layer_norm_eps")?.as_f64()?.to_f32()
+    }
+    let most: u64 = 1 << 20
+    let sizes: [u64; 6] = [x.size, x.wide, x.heads, x.layers, x.places, x.kinds]
+    for v in sizes { if v == 0 || v > most { fail Error { why: "config.json: a size is out of range" } } }
+    if x.size % x.heads != 0 || x.skipped > most || x.places < x.skipped + 3 { fail Error { why: "config.json: the sizes don't fit together" } }
+    x
+}
+
+/// The number of the pooling in the file. If a model says several, the first of these counts.
+priv fn read_pooling(json: [u8]) -> u64 fails { Error } {
+    if json.len() == 0 { return 0 }
+    try {
+        let c = std.json.Cursor.new(json)
+        for (name, i) in [("cls_token", 1u64), ("mean_tokens", 0), ("lasttoken", 2), ("mean_sqrt_len_tokens", 3), ("max_tokens", 4)] {
+            if c.bool_or("pooling_mode_$name", false)? { return i }
+        }
+        0
+    } catch { std.json.Bad { .. } => fail Error { why: "1_Pooling/config.json: can't be read" } }
+}
+
+/// The tensor of that name. Some files have the model's kind before every name, and old ones call
+/// the two parts of a norm otherwise.
+priv fn Weights.named(w: Weights, name: str) -> Option<Tensor> {
+    let old: str = name.replace("LayerNorm.weight", "LayerNorm.gamma").replace("LayerNorm.bias", "LayerNorm.beta")
+    for x in [name.clone(), old] { for before in ["", "bert.", "roberta."] {
+        if w.tensors.lookup("$before$x") is .Some(t) { return .Some(t) }
+    } }
+    .None
+}
+
+priv fn Weights.rows(w: Weights, name: str) -> u64 {
+    if w.named(name) is .Some(t) { if t.shape.len() > 0 { return t.shape[0] } }
+    0
+}
+
+/// The tensor that must have `count` numbers.
+priv fn Weights.sized(w: Weights, name: str, count: u64) -> Tensor fails { Error } {
+    let .Some(t) = w.named(name) else { fail missing("`$name`") }
+    let n: u64 = 1
+    for x in t.shape { n *= x }
+    if n != count { fail Error { why: "`$name` has another size than config.json says" } }
+    t
+}
+
+priv fn Weights.numbers(w: Weights, file: [u8], name: str, count: u64) -> Vec<f32> fails { Error } {
+    let t: Tensor = w.sized(name, count)?
+    [t.number(file, i) for i in 0..count]
+}
+
+priv fn add_numbers(mut out: std.bytes.Bytes, all: [f32]) {
+    begin_section(mut out, all.len() * 4)
+    for x in all { out.push_u32_le(x.to_bits()) }
+    end_section(mut out)
+}
+
+priv fn Weights.add_linear(w: Weights, mut out: std.bytes.Bytes, file: [u8], name: str, from: u64, to: u64) fails { Error } {
+    let all: Vec<f32> = w.numbers(file, "$name.weight", from * to)?
+    let cells: Vec<u8> = []
+    lay_out(from, to, all, 0, 1, from, mut cells)
+    add_section(mut out, cells)
+    add_numbers(mut out, w.numbers(file, "$name.bias", to)?)
+}
+
+priv fn Weights.add_norm(w: Weights, mut out: std.bytes.Bytes, file: [u8], name: str, n: u64) fails { Error } {
+    add_numbers(mut out, w.numbers(file, "$name.weight", n)?)
+    add_numbers(mut out, w.numbers(file, "$name.bias", n)?)
+}
