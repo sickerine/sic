@@ -1,4 +1,5 @@
 //! Prints what charabia makes of texts, one JSON request per line on stdin, one answer per line.
+//! With `speed FILE`, how fast it splits the texts of a file, a JSON string to a line.
 //! Request: {"text", "stop"?, "separators"?, "nonSeparators"?, "dictionary"?, "locales"?, "map"?}
 //! Answer: {"tokens": [[kind, lemma, start, end, script, language, map?]], "words": [[lemma, position]], "place": n}
 use std::collections::BTreeSet;
@@ -82,7 +83,32 @@ fn search(s: &str, locales: Option<&[Language]>) -> String {
     t.normalize(&options).lemma.into_owned()
 }
 
+/// How fast it splits the texts of a file, a JSON string to a line, on one core. The median of five times.
+fn speed(file: &str) {
+    let lines = std::fs::read_to_string(file).unwrap();
+    let texts: Vec<String> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let mut b = TokenizerBuilder::<Vec<u8>>::new();
+    let t = b.build();
+    let mut count = 0;
+    let mut run = || {
+        let before = std::time::Instant::now();
+        count = texts.iter().map(|x| words(&t.tokenize(x).collect::<Vec<_>>(), 0).0.len()).sum();
+        before.elapsed().as_secs_f64()
+    };
+    // Dictionaries are unpacked the first time.
+    run();
+    let mut times: Vec<f64> = (0..5).map(|_| run()).collect();
+    times.sort_by(f64::total_cmp);
+    let bytes: usize = texts.iter().map(|t| t.len()).sum();
+    eprintln!("{:.1} MB/s, {:.2} million words per second, {count} words", bytes as f64 / times[2] / 1e6, count as f64 / times[2] / 1e6);
+}
+
 fn main() {
+    if let [_, mode, file] = &std::env::args().collect::<Vec<_>>()[..] {
+        if mode == "speed" {
+            return speed(file);
+        }
+    }
     let input = std::io::stdin().lock();
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     for line in input.lines() {

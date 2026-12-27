@@ -6,11 +6,13 @@ ORACLE prints charabia's answers and TEXT ours, for the same requests: they are 
 oracle/ and from text/main.blood. KIND is one of:
   points    every code point, alone and between letters
   random    random text of every script, with random settings and languages
+  words     words from files, one per line and with a tab, a comma or a number after it: together
+            without spaces, cut short, and with other things in between
   files     every string in files of JSON, one document per line or one array of them
 Nothing of the files is printed unless --show is given.
 """
 
-import argparse, collections, json, random, subprocess, sys, tempfile
+import argparse, collections, json, random, re, subprocess, sys, tempfile
 
 RANGES = {
     "Latin": [(0x41, 0x5A), (0x61, 0x7A), (0x61, 0x7A), (0x61, 0x7A), (0xC0, 0x24F), (0x1E00, 0x1EFF), (0x300, 0x36F)],
@@ -64,26 +66,53 @@ def text(r, script):
     return "".join(out)
 
 
+def request(r, text):
+    q = {"text": text}
+    pieces = text.split()
+    if r.random() < 0.3:
+        q["locales"] = r.sample(LANGUAGES, r.choice([1, 1, 2, 3]))
+    if r.random() < 0.15 and pieces:
+        q["stop"] = r.sample(pieces, r.randint(1, len(pieces)))
+    if r.random() < 0.1:
+        q["separators"] = r.sample(["&sep", "a", "|", "e ", "ab", "é", "\u4e00"], r.randint(1, 3))
+    if r.random() < 0.1:
+        q["nonSeparators"] = r.sample([" ", ".", ". ", ", ", ",", "-", "_", "'", "’", "@", "#", "…"], r.randint(1, 4))
+    if r.random() < 0.1 and pieces:
+        q["dictionary"] = r.sample(pieces, 1) + ["J. R. R."]
+    if r.random() < 0.1:
+        q["place"] = r.randint(0, 70000)
+    return q
+
+
 def random_requests(r, count, only):
     for script in RANGES:
         if only and script != only:
             continue
         for _ in range(count):
-            q = {"text": text(r, script)}
-            pieces = q["text"].split()
-            if r.random() < 0.3:
-                q["locales"] = r.sample(LANGUAGES, r.choice([1, 1, 2, 3]))
-            if r.random() < 0.15 and pieces:
-                q["stop"] = r.sample(pieces, r.randint(1, len(pieces)))
-            if r.random() < 0.1:
-                q["separators"] = r.sample(["&sep", "a", "|", "e ", "ab", "é", "\u4e00"], r.randint(1, 3))
-            if r.random() < 0.1:
-                q["nonSeparators"] = r.sample([" ", ".", ". ", ", ", ",", "-", "_", "'", "’", "@", "#", "…"], r.randint(1, 4))
-            if r.random() < 0.1 and pieces:
-                q["dictionary"] = r.sample(pieces, 1) + ["J. R. R."]
-            if r.random() < 0.1:
-                q["place"] = r.randint(0, 70000)
-            yield script, q
+            yield script, request(r, text(r, script))
+
+
+def word_requests(r, names, count):
+    for name in names:
+        with open(name, encoding="utf-8-sig") as f:
+            words = [w for w in (re.split("[\t,]| [0-9]", x.strip("\n"))[0] for x in f if not x.startswith("#")) if w]
+        for _ in range(count):
+            out = []
+            for _ in range(r.choice([1, 2, 3, 5, 8, 13, 40])):
+                w = r.choice(words)
+                x = r.random()
+                if x < 0.1:
+                    w = w[:r.randint(1, len(w))]
+                elif x < 0.2:
+                    w = w[r.randint(0, len(w) - 1):]
+                elif x < 0.25:
+                    w = r.choice(w) * r.randint(1, 12)
+                elif x < 0.35:
+                    w = r.choice(BETWEEN)
+                elif x < 0.4:
+                    w = word(r, r.choice(list(RANGES)))
+                out.append(w)
+            yield name.rsplit("/", 1)[-1], request(r, "".join(out))
 
 
 def points(only):
@@ -132,11 +161,14 @@ def answers(program, lines):
         return out
 
 
-def agree(theirs, ours):
-    wanted = [t[:4] for t in theirs["tokens"]]
-    same = sum((collections.Counter(map(tuple, wanted)) & collections.Counter(map(tuple, ours["tokens"]))).values())
+def agree(theirs, ours, length):
+    wanted, got = [t[:4] for t in theirs["tokens"]], ours["tokens"]
+    if wanted and wanted[-1][3] < length:
+        # Spaces that lindera leaves out move all later tokens of charabia's to the front, which isn't followed.
+        wanted, got = [t[:2] for t in wanted], [t[:2] for t in got]
+    same = sum((collections.Counter(map(tuple, wanted)) & collections.Counter(map(tuple, got))).values())
     wrong = [k for k, a, b in (
-        ("tokens", wanted, ours["tokens"]), ("words", theirs["words"], ours["words"]),
+        ("tokens", wanted, got), ("words", theirs["words"], ours["words"]),
         ("place", theirs["place"], ours["place"]),
         ("facet", theirs["facet"], ours["facet"]), ("search", theirs["search"], ours["search"])) if a != b]
     return len(wanted), same, wrong
@@ -146,7 +178,7 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument("oracle")
     a.add_argument("text")
-    a.add_argument("kind", choices=["points", "random", "files"])
+    a.add_argument("kind", choices=["points", "random", "words", "files"])
     a.add_argument("files", nargs="*")
     a.add_argument("--seed", type=int, default=1)
     a.add_argument("--count", type=int, default=2000)
@@ -159,6 +191,8 @@ def main():
         every = points(a.only)
     elif a.kind == "random":
         every = random_requests(random.Random(a.seed), a.count, a.only)
+    elif a.kind == "words":
+        every = word_requests(random.Random(a.seed), a.files, a.count)
     else:
         every = file_requests(a.files, a.count)
     totals = collections.defaultdict(lambda: [0, 0, 0, 0, 0])
@@ -181,7 +215,7 @@ def main():
             x, y = json.loads(x), json.loads(y)
             if any(t[4] in without or t[5] in without for t in x["tokens"]):
                 continue
-            n, same, wrong = agree(x, y)
+            n, same, wrong = agree(x, y, len(q["text"].encode()))
             t = totals[group]
             t[0] += 1
             t[1] += not wrong
