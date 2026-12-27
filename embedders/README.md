@@ -56,5 +56,6 @@ wait for it. To move a model to a computer without internet, copy its file.
 - On a computer that can't reach the Hub, whatever needs the model fails with a
   message that names the file to copy, a start with `--import-dump` included.
   Dumps and snapshots don't have the models in them. Something half fetched is
-  never used: after a crash it's deleted and fetched again.
+  never used: after a crash it's deleted and fetched again. So is a file from
+  another version of this program that keeps models differently.
 - Fetching takes about 80 MB of memory for any model, since it comes in pieces.
