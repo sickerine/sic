@@ -182,7 +182,8 @@ Errors leave the whole batch unpublished.
 The old document includes stored vectors. The merged document includes any vectors
 the user supplied. On an embedder settings change the existing documents are passed
 through with identical old and new versions. Each `segment.attachment(name)` borrows
-a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
+a part for one embedder. Read ordinary parts with `sic.vector.Part.open` and
+clustered parts with `sic.vector.Lists.open`. Their document numbers
 are global. Apply the same live-row checks as for column data.
 
 For exact and binary embedders, only the part holds the numbers. The stored
@@ -198,7 +199,13 @@ segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model.
 The immutable model file belongs to the generation and all its segments.
 
-Use `b.attach(name, bytes)` for an embedder's shared table. Replacing the table
-or removing it with empty bytes rebuilds the affected index in the same commit.
+Use `b.attach(name, bytes)` to supply a shared table before writing lists.
+The built-in embedder trains one automatically when none has been supplied.
+A table cannot change while any lists depend on it. Each detail file belongs
+to one segment and is published in the same manifest with its checksum.
+Updates with unchanged text reuse both records. A merge drops removed
+rows in both files in the same order. For these vectors the document
+reader returns empty component lists internally. The server regenerates
+the actual values from the stored document only when requested.
 `s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
 those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.

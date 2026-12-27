@@ -5,7 +5,7 @@ import shutil
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, sleep
 
 from storage import INDEX, Server, task
 
@@ -80,12 +80,24 @@ def run(binary, folder, model=None):
                 assert rows[3] == dict(regenerate=False, embeddings=[GIVEN])
             task(server, 'POST', '/snapshots')
             snap = next((original / 'snapshots').glob('*.snapshot'))
+            with tarfile.open(snap) as archive:
+                paths = archive.getnames()
+                assert any(path.endswith('.part') for path in paths)
+                assert not any(path.endswith('.model') for path in paths)
+            clock = "{{ doc.title }} {{ 'now' | date: '%s' }}"
+            task(server, 'PATCH', INDEX + '/settings',
+                 dict(embedders=dict(local=dict(documentTemplate=clock))))
+            stamped = read(server, 1)
+            assert stamped != before
+            sleep(1.05)
+            assert read(server, 1) == stamped
+            task(server, 'PATCH', INDEX + '/settings', dict(embedders=dict(local=None)))
+            assert get(server, '/settings')['embedders'] == {}
         finally:
             server.stop()
         for kind, file in [('dump', dump), ('snapshot', snap)]:
             dest = work / kind
-            if kind == 'dump':
-                shutil.copytree(cache, dest / 'data/models')
+            shutil.copytree(cache, dest / 'data/models')
             restored = Server(binary, dest, '--import-' + kind, str(file))
             try:
                 restored.settle()

@@ -106,14 +106,23 @@ of retrievable manual vectors and the path for small live sets.
   + 4 bytes. The mean projection adds four bytes per leaf. No original
   vectors are retained in this mode.
 
-To opt in, pass the trained table to the index's `batch.attach(name, table)`.
-The segment writer uses one bit for a calibrated 512-dimensional table
-and two bits otherwise. It compresses only generated, nonempty,
-single-vector documents without failure flags. It keeps the whole segment
-exact if any row is manual, binary, missing, zero, a fragment or carries
-failure state. Use `clustered(bytes)` before opening an attachment. For
-compressed data call `Lists.open` with the snapshot's table. Open everything
-else with `Part.open`. An empty shared table keeps all writes exact.
+With the experimental `{"source":"builtIn"}` embedder, the index trains
+one table from up to 98,304 generated vectors in the first run. Only
+this pinned local model uses paired lists (`SCL2`). The list count
+depends on that sample, up to 4,096. A small first write may therefore
+leave few lists. With at most 128 lists every query scans all of them.
+The index keeps user-supplied vectors, remote results, binary values
+and failed rows in ordinary parts. It separates those rows even when
+they arrive with local results in the same batch. Check `clustered`
+before opening a part with `Lists.open` or `Part.open`.
+
+For local results the server requests 128 lists and refines up to
+200 vector hits before the standard hybrid merge. A small filter
+selects all matching rows directly. Similarity reconstructs a query
+direction from both parts. Public vector retrieval runs the local
+model again on the original prompt, in batches for document pages.
+Dumps carry `regenerate: true` for these rows. Snapshots keep both
+files. The model cache is separate and may need to be restored too.
 
 For explicit disk reads, pass the sorted ranges from `lists.spans` or
 `lists.filtered` to `lists.nearest(route, spans)?`. A range covering
