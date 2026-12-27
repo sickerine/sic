@@ -168,13 +168,14 @@ test "batches leave what the tasks would leave one by one" (seed: u64) {
     }
 }
 
-/// Sends tasks, each with one document, and does some of them. Tells what the documents of those that were
-/// acknowledged say.
-priv fn send_some(rng_seed: u64, mut told: Vec<str>) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+/// Sends tasks, each with one document, does some of them, and may write the log anew. Tells what the documents of
+/// those that were acknowledged say.
+priv fn send_some(options: Options, rng_seed: u64, mut told: Vec<str>) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     let rng = std.rand.seeded(rng_seed)
-    let e = Engine.open(Options { dir: "/data/db" })?
+    let e = Engine.open(options)?
     defer Engine.close(move e)
-    for i in 0..3 + rng.below(6) {
+    for _ in 0..3 + rng.below(6) {
+        let i: u64 = told.len()
         let word: str = std.text.repeat("word$i ", 1 + rng.below(400))
         // The payload comes as it does from a request: nobody has made it safe yet.
         let file: str = e.new_file()
@@ -186,7 +187,21 @@ priv fn send_some(rng_seed: u64, mut told: Vec<str>) needs { std.sys.Fs, http.Cl
         let _ = e.enqueue(work, .None)?
         told.push(word)
         if rng.below(3) == 0 { let _ = e.step()? }
+        if rng.below(6) == 0 { let _ = e.compact()? }
     }
+}
+
+/// Whether every document is in one of the indexes, once all tasks are done. One that wasn't acknowledged may be there too,
+/// with the same id as another.
+priv fn all_there(e: Engine, told: [str]) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    while e.step()? { }
+    let found: Map<str, str> = Map.new()
+    for n in 0..3 {
+        if e.entry("index$n") is .None { continue }
+        for (key, doc) in contents(e, "index$n")? { found.insert(key.clone(), "${found.get_cloned(key) ?? ""}$doc") }
+    }
+    for i in 0..told.len() { if !(found.get_cloned("$i") ?? "").contains("\"text\":\"${told[i]}\"") { return false } }
+    true
 }
 
 test "what was acknowledged survives a power cut, with its documents" (seed: u64) {
@@ -197,26 +212,81 @@ test "what was acknowledged survives a power cut, with its documents" (seed: u64
         provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
             let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })?
             let told: Vec<str> = []
-            provide { std.sys.SimFs } { let _ = try send_some(own, mut told) }
+            provide { std.sys.SimFs } { let _ = try send_some(Options { dir: "/data/db" }, own, mut told) }
             let state = std.sim.Disk.run(.CutState)?
             if pass == 0 { if state is .Cut { edges, .. } { at = 1 + rng.below(edges) } }
             let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
             provide { std.sys.SimFs } {
                 let e = Engine.open(Options { dir: "/data/db" })?
                 defer Engine.close(move e)
-                while e.step()? { }
-                for i in 0..told.len() {
-                    let task: str = e.task(i.to_u32(), Access {})?
-                    assert task.contains("\"status\":\"succeeded\"")
-                    let found: bool = false
-                    for n in 0..3 {
-                        if e.entry("index$n") is .None { continue }
-                        for (key, doc) in contents(e, "index$n")? { if key == "$i" && doc.contains("\"text\":\"${told[i]}\"") { found = true } }
-                    }
-                    assert found
-                }
+                assert all_there(e, told)?
+                for i in 0..told.len() { assert e.task(i.to_u32(), Access {})?.contains("\"status\":\"succeeded\"") }
             }
         }
+    }
+}
+
+test "a start after a kill that came between moving a log into place and syncing its directory syncs it" {
+    // Whether the move is lost in the power cut is up to the crash's seed: of these, some lose it.
+    for seed in 0..16 {
+        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.SimFs } {
+            make_index("/data/db", "first")?
+            make_dir("/new")?
+            for name in ["db", "db/indexes", "db/files"] { make_dir("/new/$name")? }
+            std.sys.Fs.write("/new/db/log.new", std.sys.Fs.read("/data/db/log")?)?
+            put_log("/new/db/log.new", "/new/db/log")?
+            make_index("/new/db", "second")?
+            std.sim.Disk.crash(seed)
+            let e = Engine.open(Options { dir: "/new/db" })?
+            defer Engine.close(move e)
+            while e.step()? { }
+            assert e.entry("first") is .Some(_) && e.entry("second") is .Some(_)
+        }
+    }
+}
+
+/// Starts, takes the task to make an index, and stops without having done it.
+priv fn make_index(move dir: str, move name: str) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let e = Engine.open(Options { dir })?
+    defer Engine.close(move e)
+    let _ = e.enqueue(.CreateIndex { index: name, primary: .None }, .None)?
+}
+
+test "what was acknowledged survives a power cut after a kill, whatever the start came from" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (at, edges, own): (u64, u64, u64) = (0, 0, rng.next())
+    let from_snapshot: bool = rng.below(2) == 0
+    // The first pass only counts how many writes and syncs there are, and the others are killed at one each.
+    while at <= edges {
+        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let told: Vec<str> = []
+            let options = Options { dir: "/data/db", snapshots: "/kept" }
+            provide { std.sys.SimFs } {
+                if from_snapshot {
+                    send_some(options, own + 1, mut told)?
+                    let e = Engine.open(options)?
+                    defer Engine.close(move e)
+                    let _ = e.enqueue(.Snapshot, .None)?
+                    while e.step()? { }
+                    options.dir = "/new/db"
+                    options.snapshot = .Some("/kept/db.snapshot")
+                    options.ignore_existing = true
+                }
+            }
+            let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })?
+            provide { std.sys.SimFs } { let _ = try send_some(options, own, mut told) }
+            if at == 0 { if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n } }
+            // Nothing goes any more from the cut on, as after a kill, but what was written is still there for the next start.
+            let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+            provide { std.sys.SimFs } { send_some(options, own + 2, mut told)? }
+            std.sim.Disk.crash(rng.next())
+            provide { std.sys.SimFs } {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                assert all_there(e, told)?
+            }
+        }
+        at += 1
     }
 }
 
@@ -279,6 +349,43 @@ test "a ranking rule sorts by a field that's neither sortable nor filterable" (s
             assert sort.order(s, "price:desc", a, b) == prices[i].cmp(prices[i - 1])
         }
         assert (try sic.filter.check_search_sort(s, ["price:desc"], ["words", "sort", "price:desc"], .None)) is .Err(_)
+    }
+}
+
+test "the network is the same after a restart, a new log, and a dump" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data", dumps: "/dumps" }
+        let want: str = ""
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            for _ in 0..1 + rng.below(6) {
+                let remotes: Vec<(str, std.json.Value)> = []
+                let shards: Vec<(str, std.json.Value)> = []
+                for name in ["a", "b", "c"] {
+                    match rng.below(4) {
+                        0 => remotes.push((name.clone(), .Null)),
+                        1 => remotes.push((name.clone(), object_of([("url", text("http://$name")), ("searchApiKey", text("key"))]))),
+                        2 => shards.push((name.clone(), object_of([("addRemotes", texts(["a", "c"])), ("removeRemotes", texts(["b"]))]))),
+                        _ => (),
+                    }
+                }
+                want = e.change_network(object_of([("self", text("a")), ("remotes", object_of(move remotes)), ("shards", object_of(move shards))]))?
+                if rng.below(2) == 0 { let _ = e.compact()? }
+            }
+            let _ = e.enqueue(.Dump, .None)?
+            while e.step()? { }
+        }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert e.network() == want
+        }
+        let dumps = std.sys.Fs.list("/dumps")?
+        let e = Engine.open(Options { dir: "/other", dump: .Some("/dumps/${dumps[0].name}") })?
+        defer Engine.close(move e)
+        assert e.network() == want
     }
 }
 

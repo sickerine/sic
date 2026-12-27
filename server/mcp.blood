@@ -1,0 +1,95 @@
+namespace sic.server
+
+// The Model Context Protocol: how language models find out what can be asked here, and ask it. A tool's call is a request
+// to the route it stands for, with the key of the call, so what a tool may do is decided where it is for everyone else.
+
+priv const ADVICE: str = "This server finds documents by words, even mistyped or unfinished ones, by filters, and, where an index has embedders, by meaning. Call listIndexes to see what there is, then describeIndex to see what the documents look like, then searchInIndexes to find some."
+
+/// What went wrong with a call itself, not with what it asked for.
+priv struct Misuse { code: i64, message: str }
+
+priv fn wrong_params(message: str) -> Misuse { Misuse { code: -32602, message: "Invalid params: $message" } }
+
+fn Call.mcp(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, http.Client, std.tasks.Tasks, std.Log } fails { sic.tasks.Error } {
+    let b = body_like(c.r, mcp_form())?
+    let id: std.json.Value = match b.root().get("id") { .Some(x) => x.to_value(), .None => .Null }
+    if !(id is .Str { .. }) && !id.is_number() { fail sic.tasks.Error.new("bad_parameter", "Invalid type: expected integer or string") }
+    need_feature(e.features().mcp, "mcp_route", "calling the /mcp route", "orgs/meilisearch/discussions/892")?
+    a.say("{\"jsonrpc\":${std.json.encode(text_in(b.root(), "jsonrpc") ?? "")},\"id\":${id.encode()},")
+    let method = text_in(b.root(), "method") ?? ""
+    match method {
+        "server/discover" => a.say("\"result\":{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"],\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"Meilisearch\",\"version\":\"1.60.1\"}},\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode(ADVICE)},${kept_for(500_000)}}}"),
+        "tools/list" => a.say("\"result\":{\"resultType\":\"complete\",\"tools\":${(std.json.Value.parse(tools_json()) ?? std.json.Value.Null).encode()},${kept_for(86_400_000)}}}"),
+        "resources/list" => a.say("\"result\":{\"resultType\":\"complete\",\"resources\":[],${kept_for(86_400_000)}}}"),
+        "prompts/list" => a.say("\"result\":{\"resultType\":\"complete\",\"prompts\":[],${kept_for(86_400_000)}}}"),
+        "tools/call" => {
+            let params = value_in(b.root(), "params") ?? std.json.Value.Null
+            try { c.call_tool(app, e, params, mut a)? } catch { x => a.say(x.json()) }
+        }
+        _ => a.say(Misuse { code: -32601, message: "Unknow method: $method" }.json()),
+    }
+}
+
+priv fn Misuse.json(f: Misuse) -> str { "\"error\":{\"code\":${f.code},\"message\":${std.json.encode(f.message)}}}" }
+
+/// How long the client may keep an answer, in milliseconds.
+priv fn kept_for(time: u64) -> str { "\"ttlMs\":$time,\"cacheScope\":\"private\"" }
+
+priv fn Call.call_tool(c: Call, app: App, e: sic.tasks.Engine, params: std.json.Value, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, http.Client, std.tasks.Tasks, std.Log } fails { Misuse } {
+    let given = member(params, "arguments")
+    let name = member(params, "name").as_str() ?? fail wrong_params("missing tool name")
+    match name {
+        "searchInIndexes" => c.ask(app, e, name, .Post, "/multi-search", "", given.encode(), 0, mut a)?,
+        "facetSearch" => {
+            if !(given is .Object { .. }) { fail wrong_params("expected JSON Object") }
+            let uid = given.get_view("indexUid") ?? fail wrong_params("missing indexUid")
+            let uid = uid.as_str() ?? fail wrong_params("expected the indexUid to be a string")
+            let rest = std.json.object()
+            if given is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "indexUid" { rest.push(keys[i], values[i].clone()) } } }
+            c.ask(app, e, name, .Post, "/indexes/${escaped(uid)}/facet-search", "", std.json.ObjectBuilder.finish(move rest).encode(), 0, mut a)?
+        }
+        "listIndexes" => {
+            if !(given is .Object { .. }) { fail wrong_params("expected JSON Object") }
+            let query: Vec<str> = []
+            for key in ["offset", "limit"] { if member(given, key).as_u64() is .Some(n) { query.push("$key=$n") } }
+            c.ask(app, e, name, .Get, "/indexes", std.text.join(query, "&"), "", 500_000, mut a)?
+        }
+        "describeIndex" => {
+            if given.is_null() { fail wrong_params("expected arguments found none") }
+            let uid = given.get_view("indexUid") ?? fail wrong_params("missing field `indexUid`")
+            let uid = uid.as_str() ?? fail wrong_params("invalid type: ${if uid.is_null() { "null" } else if uid.is_number() { "integer `${uid.encode()}`" } else { uid.encode() }}, expected a string")
+            if !is_index_uid(uid) { fail wrong_params(index_uid_complaint(uid)) }
+            c.ask(app, e, name, .Post, "/indexes/$uid/documents/fetch", "", "{\"limit\":5}", 500_000, mut a)?
+        }
+        _ => fail Misuse { code: -32602, message: "Unknown tool: $name" },
+    }
+}
+
+/// Sends a request to a route of ours and says what comes back, both as a text and as what it is.
+priv fn Call.ask(c: Call, app: App, e: sic.tasks.Engine, name: str, method: Method, path: str, query: str, body: str, time: u64, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, http.Client, std.tasks.Tasks, std.Log } fails { Misuse } {
+    let head = c.r.head
+    head.method = method
+    let r = Request { head, lines: c.r.lines, path: std.bytes.of_str(path), query: std.bytes.of_str(query), body: std.bytes.of_str(body) }
+    let inner = Answer.new()
+    match app.enter(e, r, false) {
+        .Page { call } => {
+            // What the form of the request forbids is the caller's fault, as is a wrong key.
+            let form: Option<Form> = match call.page { .SearchMany => .Some(app.forms.many.clone()), .Values => .Some(app.forms.values.clone()), _ => .None }
+            if form is .Some(f) { let _ = body_like(r, f) catch { x => fail Misuse { code: -32603, message: "Internal error: ${x.message}" } } }
+            try {
+                if call.names[0] != "" && !call.access.allows(call.names[0]) { fail wrong_key() }
+                call.turn(app, e, mut inner)?
+            } catch { x => inner.refuse(x) }
+        }
+        .Refused { error } => fail Misuse { code: -32603, message: "Internal error: ${error.message}" },
+        _ => fail Misuse { code: -32603, message: "Internal error: no such route" },
+    }
+    let said: str = std.text.from_utf8_lossy(inner.body.view_of())
+    let wrong = inner.status >= 400
+    let text = if wrong { member(std.json.Value.parse(said) ?? std.json.Value.Null, "message").as_str() ?? "" } else {
+        // Only the documents themselves describe an index.
+        if name == "describeIndex" { said = "{\"sampleHits\":${member(std.json.Value.parse(said) ?? std.json.Value.Null, "results").encode()}}" }
+        said.clone()
+    }
+    a.say("\"result\":{\"resultType\":\"complete\",${if wrong { "\"isError\":true," } else { "" }}\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"structuredContent\":$said,${kept_for(if wrong { 0 } else { time })}}}")
+}
