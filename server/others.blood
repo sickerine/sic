@@ -1,0 +1,113 @@
+namespace sic.server
+
+// Asks other instances of a network.
+
+/// A request to another instance.
+struct Errand {
+    to: sic.tasks.Remote
+    what: Matter
+    /// The index in the path, where there's one.
+    index: str = ""
+    body: str
+    /// Whether the client wants to know about indexes and searches.
+    named: bool = false
+}
+
+@derive(Copy, Eq)
+enum Matter { Search, Values, Documents }
+
+/// What came of a request to another instance.
+struct Reply { from: str, answer: Result<std.json.Value, sic.tasks.Error> }
+
+/// How often a request is sent at most.
+priv const ATTEMPTS: u64 = 4
+
+/// Asks all at the same time, and gives their answers in the same order. Nobody is waited for longer than Meilisearch does.
+fn ask_all(errands: [Errand]) -> Vec<Reply> needs { std.sys.Clock, std.sys.Env, http.Client, std.tasks.Tasks } {
+    let patience: u64 = parse_whole(std.sys.Env.var("MEILI_EXPERIMENTAL_REMOTE_SEARCH_TIMEOUT_SECONDS") ?? "", 1_000_000) ?? 25
+    let end = std.sys.Clock.now() + patience * 1_000_000_000
+    let out: Vec<Reply> = [Reply { from: x.to.name.clone(), answer: .Err(late()) } for x in errands]
+    let left: Vec<u64> = [i for i in 0..errands.len()]
+    for _ in 0..ATTEMPTS {
+        let now = std.sys.Clock.now()
+        if left.is_empty() || now >= end { break }
+        let time = (end - now) / 1_000_000 + 1
+        let requests: Vec<http.ClientRequest> = []
+        let sent: Vec<u64> = []
+        for i in left {
+            match try errands[i].request(time) {
+                .Ok(r) => { requests.push(move r); sent.push(i) }
+                .Err(_) => out[i].answer = .Err(trouble("remote_could_not_send_request", "builder error"))
+            }
+        }
+        let replies = http.Client.execute_all(requests, requests.len())
+        left.clear()
+        for k in 0..sent.len() {
+            let (answer, again) = errands[sent[k]].read(replies[k])
+            out[sent[k]].answer = move answer
+            if again { left.push(sent[k]) }
+        }
+    }
+    out
+}
+
+priv fn trouble(code: str, message: str) -> sic.tasks.Error { sic.tasks.Error.new(code, message) }
+
+priv fn late() -> sic.tasks.Error { trouble("remote_timeout", "remote host did not answer before the deadline") }
+
+priv fn Errand.request(x: Errand, time: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let path = match x.what { .Search => "/multi-search", .Values => "/indexes/${x.index}/facet-search", .Documents => "/indexes/${x.index}/documents/fetch" }
+    let r = http.ClientRequest.post("${root_of(x.to.url)}$path").with_json_body(x.body).with_header("Meili-Proxy-Search", "true")?
+        .with_timeout(http.ClientTimeout { connect_ms: time, headers_ms: time, total_ms: time, idle_ms: time })
+    if x.to.key is .Some(k) { r = r.with_bearer(k)? }
+    if x.named { r = r.with_header("Meili-Include-Metadata", "true")? }
+    r
+}
+
+/// An address without its path, which Meilisearch puts its own in place of.
+priv fn root_of(url: str) -> str {
+    let from = (url.find("://") ?? return url.clone()) + 3
+    let end = from
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    url[0..end].clone()
+}
+
+/// What an answer says, and whether it's worth asking again.
+priv fn Errand.read(x: Errand, reply: Result<http.ClientResponse, http.ClientError>) -> (Result<std.json.Value, sic.tasks.Error>, bool) {
+    let r = match reply {
+        .Ok(r) => r,
+        .Err(.Request { kind: .Timeout { .. }, .. }) => return (.Err(late()), false),
+        .Err(.Request { kind: .PrivateAddress { .. }, .. }) => return (.Err(trouble("remote_could_not_send_request", "Rejected IP")), false),
+        .Err(.Response { .. }) =>
+            return (.Err(trouble("remote_bad_response", "$UNREADABLE\n  - additionally, could not retrieve response from remote: error decoding response body$SAME_VERSION")), true),
+        .Err(_) => return (.Err(trouble("remote_could_not_send_request", "error sending request")), true),
+    }
+    let v: Option<std.json.Value> = match try std.json.Value.parse_bytes(r.body) { .Ok(v) => .Some(v), .Err(_) => .None }
+    let told = match v { .Some(v) => v.encode(), .None => std.text.from_utf8_lossy(r.body) }
+    let said = "responded with code ${r.status}:\n  - response from remote: $told"
+    if r.status == 401 || r.status == 403 {
+        return (.Err(trouble("remote_invalid_api_key", "could not authenticate against the remote host\n  - hint: check that the remote instance was registered with a valid API key having the `search` action")), false)
+    }
+    if r.status >= 500 { return (.Err(trouble("remote_remote_error", "remote host $said")), true) }
+    if r.status >= 400 {
+        return (.Err(trouble("remote_bad_request", "remote host $said\n  - hint: check that the remote instance has the correct index configuration for that request\n  - hint: check that the `network` experimental feature is enabled on the remote instance")), false)
+    }
+    if v is .Some(v) { if x.what.fits(v) { return (.Ok(v.clone()), false) } }
+    (.Err(trouble("remote_bad_response", "$UNREADABLE\n  - response from remote: $told$SAME_VERSION")), true)
+}
+
+const UNREADABLE: str = "could not parse response from the remote host as a federated search response:"
+const SAME_VERSION: str = "\n  - hint: check that the remote instance is a Meilisearch instance running the same version"
+
+/// Whether an answer has what such an answer has.
+priv fn Matter.fits(m: Matter, v: std.json.Value) -> bool {
+    let (list, numbers): (str, Vec<str>) = match m {
+        .Search => ("hits", ["processingTimeMs", if v.get_view("totalHits") is .Some(_) { "totalHits" } else { "estimatedTotalHits" }])
+        .Values => ("facetHits", ["processingTimeMs"])
+        .Documents => ("results", ["offset", "limit", "total"])
+    }
+    member(v, list) is .List { .. } && numbers.all({ n => member(v, n).as_u64() is .Some(_) })
+}
+
+/// The errors of instances as JSON, by name.
+fn remote_errors(all: [(str, sic.tasks.Error)]) -> str { "{${std.text.join(["${std.json.encode<str>(name)}:${x.json()}" for (name, x) in all], ",")}}" }
