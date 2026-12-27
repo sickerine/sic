@@ -146,5 +146,5 @@ the decode buffer between calls.
 
 When the sample already fits in memory, `learn_for` handles both passes. It
 takes `rows_to_learn(expected_rows)` rows evenly from the sample: 5% of the
-expected collection, but at least 5,000 and at most 200,000, or the whole
+expected collection, but at least 5,000 and at most 100,000, or the whole
 sample if that's smaller.
