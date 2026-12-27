@@ -185,6 +185,12 @@ through with identical old and new versions. Each `segment.attachment(name)` bor
 a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
 are global. Apply the same live-row checks as for column data.
 
+For exact and binary embedders, only the part holds the numbers. The stored
+document preserves the shape of each nonempty array with a boolean and keeps
+its flags, nulls, empty lists and unconfigured vectors. Reads restore the
+components from the part. HTTP reads the part directly so the document reader
+can skip that work. Merges copy the live vector rows in document order.
+
 ## Stored documents and shared tables
 
 Each row can be read on its own. A compact list of lengths locates it in the
