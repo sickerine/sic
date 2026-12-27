@@ -70,7 +70,7 @@ s.numbers(keys: [str]) -> Vec<Option<u32>>  // In request order, including dupli
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
 Selection.new(names: [str]) -> Selection
-s.selected(doc: u32, mut pick: Selection, mut out: std.bytes.Bytes) -> bool fails { Error }
+s.selected(doc: u32, mut pick: Selection, mut out: std.bytes.Bytes, components: bool = true) -> bool fails { Error }
 s.attachment(name: str) -> Option<[u8]>
 s.segments() -> u64
 s.segment(i: u64) -> Segment
@@ -98,14 +98,14 @@ A live document with no selected fields returns true and writes `{}`.
 
 ```blood
 s.df(word: str) -> u64
-s.adjacent(left: str, right: str, by_attribute: bool, limit: u64 = std.u64.MAX) -> u64
-s.prefix(word: str) -> Vec<str>
-s.frequent_prefix(word: str) -> bool
-s.typos(word: str, prefix: bool, max: u8) -> Typos
-s.typo_postings(word: str, prefix: bool, max: u8) -> Postings
+s.adjacent(left: str, right: str, together: Option<Vec<u16>>, limit: u64 = std.u64.MAX) -> u64
+s.prefix(word: str, numbers: bool = true) -> Vec<str>
+s.frequent_prefix(word: str, exact: [u16] = [], numbers: bool = true) -> bool
+s.typos(word: str, prefix: bool, max: u8, numbers: bool = true) -> Typos
+s.typo_postings(word: str, prefix: bool, max: u8, numbers: bool = true) -> Postings
 s.postings(word: str) -> Postings
 s.union(words: [str]) -> Postings
-s.prefix_postings(word: str) -> Postings
+s.prefix_postings(word: str, numbers: bool = true) -> Postings
 s.positions(word: str, doc: u32) -> Vec<Position>
 s.starts(word: str, visit: (Window, [u64], [u64]) -> bool) -> bool
 s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16, u16, u32) -> ()) -> bool
@@ -292,6 +292,10 @@ Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model.
 The immutable model file belongs to the generation and all its segments.
+
+Segments have no checksum yet. Opening one checks its size, its format and where its
+sections are, not what's in them. So a damaged one can give wrong answers or end the
+server, and a join copies the damage. Shared files and the manifest have one.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
