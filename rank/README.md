@@ -186,10 +186,21 @@ that proof, consider every remaining match. If position is also perfect
 and only exactness remains, a later document needs the last word literally
 to win. It may still need an extension for proximity in another field.
 
+When only a whole field can improve the last hit, check the field
+lengths of the rarest literal. Every literal must occur in that field.
+Once the last hit has perfect proximity and field rank, a later hit
+must match every term in the highest priority field if that field is
+unique. For a term with one occurrence across all spellings, its offset
+in the document then gives its position in the field. A repeated word
+can have a better position elsewhere.
+
 When trailing words can be dropped, read the final prefix's extensions
-only for documents that match all the words. On a single path, if the
-earlier pairs already exceed the page's proximity cost, the final pair
-cannot improve it.
+only for documents that match all the words. On a single path, the last
+word cannot lower the costs of earlier words or pairs. Check proximity,
+field rank and position in order against the last hit on the page. For
+a prefix with many lists and no stored summary, gather the surviving
+document numbers and positions from up to sixteen windows. Open the lists
+once for those documents, then score them in document order.
 
 If a column sorts before word position, restrict the column sort to the
 matching documents. When field rank alone can win before sort, try the
