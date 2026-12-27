@@ -57,7 +57,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 
 - `e.indexes(offset: u64, limit: u64, a: Access) -> str`, `e.index(uid: str) -> str`
 - `e.stats(a: Access, human: bool, parts: bool) -> str`, `e.index_stats(uid: str, human: bool, parts: bool) -> str`, where `human`
-  stands for `sizeFormat=human` and `parts` for `showInternalDatabaseSizes=true`
+  stands for `sizeFormat=human` and `parts` for `showInternalDatabaseSizes=true`. For one index `parts` also gives
+  `segmentsToMerge`, the bytes that are merged next. `isIndexing` doesn't tell about merging, as in Meilisearch.
 - `e.settings(uid: str) -> std.json.Value`: all of them, with defaults and hidden secrets, in the order
   of `GET /indexes/{uid}/settings`, without those of features that are off. A sub-route answers with one
   member.
@@ -129,6 +130,7 @@ They need a Meilisearch 1.60.1. Every one takes `--seed` and prints what differs
 
 - `conformance/tasks/both.py MEILISEARCH SIC`: random tasks, with everything that comes of them. `--vectors`, `--dumps` and `--kill` add those.
 - `conformance/tasks/keys.py MEILISEARCH SIC`: what keys and tenant tokens may do.
+- `conformance/tasks/doors.py MEILISEARCH SIC`: who is let in where, for every route and a key for every action. Those that sic lets in and Meilisearch doesn't come first.
 - `conformance/tasks/crash.py SIC`: kills during long tasks, exports, dumps, snapshots and starts from them.
 - `conformance/tasks/full.py SIC FILE --disk FOLDER`: a small disk that runs full at every stage of the work, and what goes on when there's room again.
 - `conformance/tasks/crash_large.py SIC FILE...`: kills while a large index loads, learns, joins and changes.

@@ -133,8 +133,9 @@ class Server:
         if self.connection:
             self.connection.close()
             self.connection = None
-        # sic is two processes, of which the first starts the second again.
-        (os.killpg if how == signal.SIGKILL else os.kill)(self.process.pid, how)
+        # sic is two processes, of which the first starts the second again. One that didn't start is gone already.
+        with contextlib.suppress(ProcessLookupError):
+            (os.killpg if how == signal.SIGKILL else os.kill)(self.process.pid, how)
         self.process.wait()
         with contextlib.suppress(ProcessLookupError):
             while how == signal.SIGKILL:

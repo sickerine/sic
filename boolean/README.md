@@ -10,7 +10,7 @@
 }
 ```
 
-It works on `/search` (also as a parameter of its `GET`) and in `/multi-search`, together with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. [`/ask`](../bm25/README.md) takes it too, but not `sort`, `distinct`, `facets`, `attributesToSearchOn` or numbered pages. It can't be used together with a `q`, `hybrid`, `vector`, `media`, `personalize` or `rankingScoreThreshold`. Meilisearch has nothing like it.
+It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and on [`/ask`](../bm25/README.md), together with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. It can't be used together with a `q`, `hybrid`, `vector`, `media`, `personalize` or `rankingScoreThreshold`. Meilisearch has nothing like it.
 
 - **The number of records is exact.** `estimatedTotalHits` and `totalHits` aren't cut at `maxTotalHits`. That still limits which hits can be listed, so `totalPages` counts only the pages that can be reached. `"limit": 0` only counts.
 - **Nothing is left out.** `*` stands for all words there are, there are no typos, and no time limit changes the hits or their order.
@@ -31,7 +31,9 @@ It works on `/search` (also as a parameter of its `GET`) and in `/multi-search`,
 | `wom?n`, `behavio*r`, `colo$r` | `?` is one letter, `*` any letters or none, `$` one letter or none. |
 | `"heart fail*"` | Both work in phrases too. |
 | `heart NEAR/3 lung` | At most three words between the two, in any order. `W/3` is the same, `PRE/3` wants them in this order, and `ADJ3` allows two words between, as in Ovid. `NEAR` alone is `NEAR/15`. |
+| `"heart lung"~3` | The same as `heart NEAR/3 lung`, as it's written in OpenAlex and Elasticsearch. It takes two words. |
 | `(heart OR "left ventricle") NEAR/3 fail*` | Each side is a word, a phrase or a group with `OR`. |
+| `(trauma* NEAR/5 cardiac) NEAR/2 arrest*` | A side can have a `NEAR` of its own. The third word may stand before, after or between the two others. |
 | `title:heart`, `title:(heart OR lung)` | Only in this attribute, or those below it, as in `authors:`. It has to be one that can be searched. |
 | `title,abstract:(heart OR lung)` | In either of them. |
 
@@ -115,10 +117,21 @@ Databases disagree about details. Where they do, this follows [OpenAlex](https:/
 It's different from OpenAlex in these ways:
 
 - **What can't be read is an error.** OpenAlex closes a bracket that was left open and ignores an operator at the end. In a search of a hundred terms, that finds the wrong records without a word.
-- **`NEAR/3` works inside a search.** OpenAlex writes `"heart lung"~3`, which only takes words. Here `~`, `[heart OR lung]` and `{heart attack}` are refused with a hint, rather than searched for as words.
+- **`NEAR/3` works inside a search.** OpenAlex writes `"heart lung"~3`, which only takes words. That works here too, but for two words only: databases count the words between three or more in different ways, so that's refused with a hint. So are a `~` anywhere else, `[heart OR lung]` and `{heart attack}`, rather than searched for as words.
 - **`NEAR` counts a comma, a semicolon or the end of a sentence as seven words.** So `aspirin NEAR/3 ibuprofen` misses "aspirin, paracetamol, ibuprofen", which it should find. It will once the files say where these signs are.
 - **A phrase ends at a comma, a semicolon or the end of a sentence.** `"lung cancer"` doesn't find "lung, cancer", and `"lung, cancer"` finds only that. In OpenAlex either finds both.
 - **A `?` at the end of a word** is only a wildcard if the word is the whole search. Otherwise it's taken for the end of a question.
+
+**A `NEAR` within a `NEAR`** leaves two questions that the databases don't answer:
+
+| | What it says about nesting | A word between the two others | The same word for both sides |
+|---|---|---|---|
+| [Web of Science](http://web.archive.org/web/20250420120035/https://images.webofknowledge.com/images/help/WOS/hs_search_operators.html) | allowed, as in `Germany NEAR/10 (monetary NEAR/0 union)` | not said | not said |
+| [Ovid](https://ospguides.ovid.com/OSPguides/medline.htm) | brackets go first, and it advises joining only two at a time "to avoid missing out on results" | not said | not said |
+| [Scopus](https://www.elsevier.support/scopus/answer/how-can-i-best-use-the-advanced-search) | nothing | not said | not said |
+| [OpenAlex](https://help.openalex.org/access/oql-spec.md) | only words and phrases can be near each other | | not said |
+
+Here a word between the two others counts, because its distance to them is none, and a missing record is worse than one too many. So `(trauma* NEAR/5 cardiac) NEAR/2 arrest*` finds "traumatic arrest of cardiac origin". With `PRE` the left side still has to end before the right one begins. No word counts for both sides: `"functional assessment" NEAR/2 assessment` needs the word "assessment" twice. Elasticsearch takes the same word for both, so there it finds every record with the phrase.
 
 ## How it's checked
 
