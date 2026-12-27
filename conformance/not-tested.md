@@ -8,7 +8,6 @@ Meilisearch 1.60.1 itself gets 100% of what's counted. This is what isn't counte
 
 | Tests | Reason |
 |---|---|
-| `network::`, `search::multi::proxy::` | Sharding, replication and searching other servers. Not part of sic. |
 | `upgrade::` | Opens databases written by older Meilisearch versions. |
 | `search::search_queue::` | Takes and drops permits of the queue for searches in a set order, as a library. What a client sees of it, a 503 when too many searches wait, has no test. |
 | `milli::search::query_criteria::criteria_ascdesc` | Its documents have no `id`, so nothing gets indexed and nothing is tested. |
@@ -45,10 +44,13 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 
 `compare.py` asks for everything a search or an index can do, except:
 
-- keys and tenant tokens, dumps, snapshots, webhooks, logs, metrics, batches, cancelling and deleting tasks: only the integration tests;
+- keys and tenant tokens, dumps, snapshots, webhooks, logs, batches, cancelling and deleting tasks: only the integration tests, and `server/metrics.py` and `server/logs.py` for the metrics and the stream of logs;
 - embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`, which [embed/servers.py](embed/servers.py) compares), fragments and media, personalization, chat: the integration tests have the ones with a server;
-- search rules, foreign keys, editing documents by function, network, and other experimental features than `containsFilter`;
+- search rules, foreign keys and editing documents by function, which `server/rules.py`, `server/foreign.py` and `tasks/scripts.py` compare; other experimental features than `containsFilter` and, with `--network`, `network`;
+- `documents/fetch` with `useNetwork`, sorted by distance: Meilisearch puts together what the servers send by the values of `_geo` and not by distance. The nearest documents of one server can come after the farthest of another;
+- networks of more than two servers, and servers that answer slowly or stop while they do;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;
+- `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
@@ -61,7 +63,9 @@ What it lets differ, because Meilisearch itself isn't consistent there:
 - times and durations, `requestUid`, `showPerformanceDetails`, and the version's commit;
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
 - which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
-- which embedder is named, when several have missing or bad vectors: Meilisearch goes through them in random order;
+- which embedder is named, when several have missing or bad vectors, and which document, when several have none: Meilisearch goes through them in random order;
+- whether `facets: ["*"]` lists `_geo.lat` and `_geo.lng` without values: Meilisearch does once a document had them, even if `skipCreation` kept it out;
+- the place shown for a sort by distance, when several documents are equally far away. The distance has to agree;
 - all answers where Meilisearch panics. It does that for some crops of a few words, such as `"attributesToCrop": ["*:1"]`. These are counted and shown at the end.
 
 And because it's up to a program: the sizes in statistics. The order of names in objects is only compared with `--order`.
@@ -75,6 +79,16 @@ The tests named here count as failures in the scores.
 - In a federated search with `distinct`, when an index has no facets in `facetsByIndex`, Meilisearch leaves values out of the others' `facetDistribution`, even those of documents it shows. sic counts them.
 - `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` differ for the same reason: Meilisearch splits `hause` in two, and doesn't find `house`.
 - `retrieveVectors` with `_vectors` among the `displayedAttributes`: Meilisearch shows the vectors until a document brings its own, and never again after that. sic shows them again when no document has its own any more.
+- `tasks::webhook::` (three tests) read the body of a webhook only if it comes as `transfer-encoding: chunked`. sic sends it with a `content-length`, which every other receiver takes. Address, headers, compression and lines are the same.
+- `vector::openai::tokenize_long_text`: when OpenAI refuses a text, Meilisearch counts its tokens and sends the first 8,191 as numbers. sic doesn't have OpenAI's vocabulary. It sends the first 32,764 bytes, then the first 16,382, then 8,191, until one is taken. English has about 4 bytes to a token, so the cut is close there, and in other languages more of the text goes.
+- A tenant token that isn't made of a JSON object is refused with the same status and code, but another text after `Could not decode tenant token`.
+- A batch with documents of several tasks, of which one has a bad `_geo`: in sic only that task fails, as it would by itself. In Meilisearch all of them can.
+- Several tasks that each set embedders and end up in one batch: Meilisearch only does what the last of them says, and an embedder that an earlier one added is gone though its task succeeded. In sic each of them counts, as when they come one by one.
+- A document that two tasks of a batch write: Meilisearch only looks at the vectors of the last version. sic also checks, and embeds, the one before, so wrong vectors there fail the batch. When no embedder has the names and both tasks update the document with vectors of different names, Meilisearch only keeps those of the last task, though it keeps both when the tasks come in two batches. sic always keeps both.
+- When the `dimensions` of an embedder change, the vectors that documents brought themselves don't fit any more. sic drops them, and `embeddings` is empty until the document comes with new ones. Meilisearch goes on showing and counting them, refuses searches of the new length until a document with such a vector comes, and then also finds the documents with old ones.
+- After a start from a dump, `canceledBy` in a question about tasks finds nothing in Meilisearch, though the tasks still show it. In sic it finds them.
+- `/batches` with `indexUids`, or with a key for some indexes only: Meilisearch leaves out a batch if the task that has the same number is a swap, a cancelation, a deletion of tasks, a dump or a snapshot, though `total` counts it. `batches::list_batches_type_filtered` fails there too if other tests' tasks come in that order. sic only leaves out batches that are such tasks themselves.
+- A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
 
 In what the server itself does:
 

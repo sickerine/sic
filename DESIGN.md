@@ -67,7 +67,7 @@ What matches at all has to be exactly the same too, including the limits Meilise
 ## Writing
 
 - Tasks are answered at once and done in the background, one batch at a time, in order.
-- A write is durable once its task says `succeeded`.
+- A write is durable once its task says `succeeded`. For a few documents that takes two syncs, both of the log of tasks: one when the task is enqueued and one when its batch ends. The log has small documents and small segments itself.
 - Readers use a snapshot: they never wait for a writer and never see half a batch.
 - Bulk loading uses all cores and a fixed amount of memory.
 
