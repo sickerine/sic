@@ -78,6 +78,7 @@ The tests named here count as failures in the scores.
 - What `documents/fetch` and `/facet-search` lose in Meilisearch (see part 3), sic returns.
 - In a federated search with `distinct`, when an index has no facets in `facetsByIndex`, Meilisearch leaves values out of the others' `facetDistribution`, even those of documents it shows. sic counts them.
 - `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` differ for the same reason: Meilisearch splits `hause` in two, and doesn't find `house`.
+- `retrieveVectors` with `_vectors` among the `displayedAttributes`: Meilisearch shows the vectors until a document brings its own, and never again after that. sic shows them again when no document has its own any more.
 - `tasks::webhook::` (three tests) read the body of a webhook only if it comes as `transfer-encoding: chunked`. sic sends it with a `content-length`, which every other receiver takes. Address, headers, compression and lines are the same.
 - `vector::openai::tokenize_long_text`: when OpenAI refuses a text, Meilisearch counts its tokens and sends the first 8,191 as numbers. sic doesn't have OpenAI's vocabulary. It sends the first 32,764 bytes, then the first 16,382, then 8,191, until one is taken. English has about 4 bytes to a token, so the cut is close there, and in other languages more of the text goes.
 - A tenant token that isn't made of a JSON object is refused with the same status and code, but another text after `Could not decode tenant token`.
@@ -90,6 +91,15 @@ The tests named here count as failures in the scores.
 - `/logs/stream` refuses `"mode": "profile"`, which is about the inside of Meilisearch, and has no lines about the parts of a batch.
 - While the service for personalization is down, Meilisearch asks it again for weeks, and the search has no answer. sic shows the hits as they are once `searchCutoffMs` is over, as Meilisearch means to.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
+
+In what the server itself does:
+
+- Chat completions: a token whose filter doesn't fit the index makes Meilisearch drop the connection, and sic answers with a 400 that says why. An unusable `baseUrl` ends Meilisearch's stream without a word, and sic's with an error event. A message written as a list instead of an object is refused in other words, and a redirected request has no `Referer`. sic answers at most 64 chats at once, then 503, and drops a client that takes nothing for a minute.
+- Searches in other instances: one that sends its answer too slowly ends in `remote_timeout`, not `bad_response`, and a hit from it whose `indexUid` is `null` isn't shown.
+- Bodies: sic also takes `Content-Encoding: zstd`, which Meilisearch ignores. It refuses a deflate or Brotli body that's cut off, where Meilisearch goes on with what it could read.
+- `/tasks/stream` sends each change once.
+- `/mcp`: the tools are described in other words and without `inlineRule`, and the last digits of a number may differ.
+- `/version` doesn't know its commit, `internalDatabaseSizes` has one part, and the steps in `showPerformanceDetails` and in batches have names of their own.
 
 Copied on purpose, though it looks like a fault: words that start like the last word of a search aren't marked if 100 or more words of the index share that beginning, which has up to four bytes, unless the beginning is a word itself. Typing `st` in a large index then marks nothing.
 
