@@ -98,7 +98,7 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
         over = kept.add(s, disk, answer.hits, want)
     }
     plain.limit = 0
-    if kept.hits.len() >= most {
+    if kept.hits.len() >= most || (kept.hits.len() >= want && !all && !page.exhaustive && many(s, disk, q, parsed, field, most)) {
         for i in page.offset..want { page.answer.hits.push(kept.hits[i].clone()) }
         page.answer.total = most
         return .Some((page.answer, .None))
@@ -127,7 +127,7 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
     if every.degraded { return .None }
     kept.seen.strike_all(disk, mut found)
     if !over && next == first {
-        let ok = if kept.hits.len() >= want { kept.level(s, disk, settings, q, job, mut found, want, most) }
+        let ok = if kept.hits.len() >= want { kept.level(s, disk, settings, q, parsed, job, mut found, want, most) }
                  else { kept.gather(s, disk, settings, q, plain, parsed, job, mut found, want, most) }
         if !ok { return .None }
     }
@@ -135,6 +135,34 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
     let (total, finder) = rest(disk, mut kept.seen, move found, page.exhaustive, true, most)
     page.answer.total = total
     .Some((page.answer, finder))
+}
+
+/// Whether the documents with the words as they are, which all match, are enough to know that at least `most` count.
+fn many<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, q: Query, parsed: Parsed, field: str, most: u64) -> bool {
+    let seen = Source.unseen(s, field)
+    if seen.several(disk) { return false }
+    let needed = if q.strategy == "last" { 1u64 } else { parsed.parts.len() }
+    let cursors: Vec<sic.index.Postings> = []
+    for part in parsed.parts.slice(0, needed) {
+        let word = part.words[0]
+        if word.len() > sic.text.MAX_WORD { return false }
+        cursors.push(if part.prefix { disk.prefix_postings(word) } else { disk.postings(word) })
+    }
+    let (kept, room) = (Vec.new<u32>(), sic.filter.Room.new())
+    for n in 0..disk.windows() {
+        let w = sic.index.Window.new(n)
+        let allowed: Vec<u64> = []
+        if !Source.allows(s, w, mut allowed) { continue }
+        let bits = cursors[0].bitmap(disk, w)
+        for c in cursors.slice(1, cursors.len()) {
+            let others = c.bitmap(disk, w)
+            for j in 0..1024 { bits[j] &= others[j] }
+        }
+        if !allowed.is_empty() { for j in 0..1024 { bits[j] &= allowed[j] } }
+        seen.take_window(disk, w, mut room, mut bits, most, mut kept)
+        if kept.len() >= most { return true }
+    }
+    false
 }
 
 /// Ranks what's found until there are as many as wanted, or `most`. Of what's found those with a seen value are taken out. False
@@ -153,19 +181,23 @@ fn Kept.gather<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snaps
         let over = kept.add(s, disk, answer.hits, want)
         kept.seen.strike_all(disk, mut found)
         if over || answer.hits.len() < STEP { return true }
-        if kept.hits.len() >= want { return kept.level(s, disk, settings, q, job, mut found, want, most) }
+        if kept.hits.len() >= want { return kept.level(s, disk, settings, q, parsed, job, mut found, want, most) }
     }
     true
 }
 
 /// Goes on with those that come out equal to the last hit that's wanted, in the order of numbers. As nothing left comes
 /// before them, and what has a seen value is never read, this takes about as long as there are values.
-fn Kept.level<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, job: Search, mut found: Vec<Vec<u64>>, want: u64, most: u64) -> bool {
+fn Kept.level<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, job: Search, mut found: Vec<Vec<u64>>, want: u64, most: u64) -> bool {
     let left = found.clone()
     strike_out(mut left, kept.blank)
-    let step = std.num.min(job.capacity, FEW)
+    if parsed.parts.len() == 1 && kept.same(s, disk, settings, q, parsed, job, mut left, want, most) { kept.seen.strike_all(disk, mut found); return true }
+    let (step, few) = (std.num.min(job.capacity, FEW), false)
     while kept.hits.len() < most {
-        let ids = unranked(left, [], step - 1)
+        let ids = if few { [] } else { apart(disk, Source.unseen(s, q.distinct ?? ""), left, step) }
+        // With few values what's read is mostly what turns out to be further down.
+        few = few || ids.len() < step / 2
+        if few { ids = unranked(left, [], step - 1) }
         if ids.is_empty() { break }
         if !job.finish(s, disk, settings, q, ids, want, mut kept) { return false }
         strike_out(mut left, ids)
@@ -174,6 +206,58 @@ fn Kept.level<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapsh
     }
     kept.seen.strike_all(disk, mut found)
     true
+}
+
+/// The same for one common word, going through all of a window's places at once. False if that's not possible.
+fn Kept.same<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, job: Search, mut left: Vec<Vec<u64>>, want: u64, most: u64) -> bool {
+    let last = kept.hits[want - 1].clone()
+    for d in last.details { if d.rule.contains(":") || (d.rule == "typo" && d.rank != d.maximum) { return false } }
+    let part = parsed.parts[0]
+    let word = part.words[0]
+    if word.len() > sic.text.MAX_WORD { return false }
+    let cursor = if part.prefix { disk.prefix_postings(word) } else { disk.postings(word) }
+    if cursor.df() < settings.maximum { return false }
+    let x = Single.new(one_word(s, disk, settings, q, parsed, job.order, job.capacity, job.start), settings, 0)
+    let literal = disk.df(word) != 0
+    let rows = Vec.filled<Minimum>(65536, Minimum {})
+    let costs: Option<[u64; 8]> = .None
+    let own = Vec.filled<u64>(1024, 0)
+    own[((last.doc & 0xffff) >> 6).to_u64()] = 1u64 << (last.doc & 63)
+    x.rows(s, disk, settings, settings.by_field(), sic.index.Window.new((last.doc >> 16).to_u64()), own, cursor, literal, mut rows) { row, id => costs = .Some(x.candidate(row, id).costs) }
+    let .Some(wanted) = costs else { return false }
+    let (room, ids) = (sic.filter.Room.new(), Vec.new<u32>())
+    for n in 0..left.len() {
+        if left[n].is_empty() { continue }
+        if settings.over(job.start) { return false }
+        let w = sic.index.Window.new(n)
+        kept.seen.strike(disk, w, mut room, mut left[n])
+        let same = x.equals(s, disk, settings, w, left[n], cursor, literal, mut rows, wanted)
+        kept.seen.take_window(disk, w, mut room, mut same, most - kept.hits.len(), mut ids)
+        if kept.hits.len() + ids.len() >= most { break }
+    }
+    for id in ids { kept.hits.push(Hit { doc: id, score: last.score, details: last.details.clone() }) }
+    true
+}
+
+/// Of the first documents found those that have no value of one before, at most `most`.
+fn apart(disk: sic.index.Snapshot, move seen: sic.filter.Seen, found: [Vec<u64>], most: u64) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let own = seen
+    let tried = 0u64
+    for w in 0..found.len {
+        for i in 0..found[w].len() {
+            let bits = found[w][i]
+            while bits != 0 {
+                let id = ((w << 16) + i * 64 + bits.trailing_zeros()).to_u32()
+                bits &= bits - 1
+                tried += 1
+                if !own.has(disk, id) { ids.push(id) }
+                let _ = own.add(disk, id)
+                if ids.len() == most || tried == most * 8 { return ids }
+            }
+        }
+    }
+    ids
 }
 
 /// The documents found that aren't among the blank ones, or more than `most`.

@@ -40,15 +40,16 @@ def document(r, i, blank):
     return d
 
 
-def question(r, most, own):
-    q = {"q": r.choice(["", "", "red", "green blue", "re", "smal", "slow warm old"])}
-    if r.random() < (.3 if own else .8):
+def question(r, most, own, near):
+    """With `near` mostly several words by distance, on small pages."""
+    q = {"q": r.choice(["red", "green blue", "green blue", "blue re", "re", "smal", "slow warm old", "old r", "gren blue"] if near else ["", "", "red", "green blue", "re", "smal", "slow warm old"])}
+    if r.random() < (.4 if near else .3 if own else .8):
         q["distinct"] = r.choice(["few", "some", "many", "all", "c", "n"])
     if r.random() < .4:
         q["filter"] = r.choice(["c = a", "c != b", "n < 3", "n > 100 AND n < 160", "few = 'key 1'", "few = 0 OR some = 3", "n > 5000"])
     if r.random() < .5:
         q["sort"] = r.sample([f"{f}:{w}" for f in ("n", "c", "some") for w in ("asc", "desc")], r.choice([1, 1, 2]))
-    if r.random() < .2:
+    if r.random() < (.9 if near else .2):
         q["sort"] = r.sample(q.get("sort", []), 1 if "sort" in q and r.random() < .5 else 0) + [f"_geoPoint({r.randint(-9, 9) / 4}, {r.randint(-9, 9) / 4}):{r.choice(['asc', 'desc'])}"]
     if r.random() < .1:
         q["rankingScoreThreshold"] = r.choice([.3, .8, .95])
@@ -57,7 +58,7 @@ def question(r, most, own):
     if r.random() < .25:
         q |= {"page": r.choice([0, 1, 1, 2, 5]), "hitsPerPage": r.choice([0, 1, 5, 20])}
     else:
-        q |= {"offset": r.choice([0, 0, 0, 1, 7, 30, most - 1, most, most + 3]), "limit": r.choice([0, 1, 5, 20, 20, 60])}
+        q |= {"offset": r.choice([0, 0, 0, 0, 1, 7, 30] if near else [0, 0, 0, 1, 7, 30, most - 1, most, most + 3]), "limit": r.choice([1, 2, 5, 20] if near else [0, 1, 5, 20, 20, 60])}
     return q
 
 
@@ -87,11 +88,11 @@ def main():
         rules = r.choice([RULES, RULES, ["n:desc"] + RULES, ["c:asc", "n:asc"], RULES[:2] + ["some:asc"] + RULES[2:], r.sample(RULES, 6), r.choice([["words"], RULES[:2], ["typo"]])])
         settings = {"rankingRules": rules, "filterableAttributes": ["few", "some", "many", "all", "c", "n"], "sortableAttributes": ["n", "c", "some", "_geo"], "searchableAttributes": r.choice([["t"], ["t", "u"], ["u", "t"], ["*"]]),
                     "distinctAttribute": own, "proximityPrecision": r.choice(["byWord", "byWord", "byAttribute"]), "pagination": {"maxTotalHits": most}, "faceting": {"maxValuesPerFacet": 5000}}
-        blank, parts = r.choice([0, 1]), r.choice([1, 3, 6])
+        blank, parts = r.choice([0, 1]), r.choice([1, 3, 6, 12])
         batches = [[document(r, i, blank) for i in range(count * p // parts, count * (p + 1) // parts)] for p in range(parts)]
         batches.append([document(r, r.randrange(count), blank) for _ in range(300)])
         gone = r.sample(range(count), 300)
-        asked = [question(r, most, own) for _ in range(questions)]
+        asked = [question(r, most, own, n % 2) for _ in range(questions)]
         for q in asked:
             if "sort" not in rules:
                 q.pop("sort", None)
@@ -121,7 +122,7 @@ def main():
                 kind = (("words" if q["q"] else "none"), "sort" in q, "page" in q, "own" if "distinct" not in q else "asked", tuple(differ))
                 kinds[kind] = kinds.get(kind, 0) + 1
                 if kinds[kind] <= 2:
-                    print("round", n, "rules", rules, "own", own, "most", most, "parts", parts, json.dumps(q), *(f"\n  {k}: ours {first(a[k], b[k])} theirs {first(b[k], a[k])}" for k in differ), flush=True)
+                    print("round", n, settings["proximityPrecision"], "rules", rules, "own", own, "most", most, "parts", parts, json.dumps(q), *(f"\n  {k}: ours {first(a[k], b[k])} theirs {first(b[k], a[k])}" for k in differ), flush=True)
                     if "hits" in differ:
                         newest = {d["id"]: d for b_ in batches for d in b_}
                         i = next((i for i, (x, y) in enumerate(zip(a["hits"], b["hits"])) if x != y), 0)
