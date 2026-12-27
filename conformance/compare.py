@@ -482,7 +482,7 @@ class Search:
             paths = {cases.kebab(name) for name in skip}
             steps = [
                 {name: value if isinstance(value, str) else drop(value, skip) for name, value in step.items()}
-                for step in steps if step["path"].split("/")[-1] not in paths]
+                for step in map(as_json, steps) if step["path"].split("/")[-1] not in paths]
         new, differed = [], 0
         for place, found, real, other in pair.run(steps):
             differed += 1
