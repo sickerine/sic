@@ -379,6 +379,142 @@ priv fn keep_sending(options: Options, rng_seed: u64, mut told: Vec<str>, mut ui
     for i in 0..uids.len() { if failed.contains(uids[i]) { told[i] = "" } }
 }
 
+/// What an index has to have after its tasks: the documents and the settings of those that succeeded, and nothing of the others.
+priv fn is_as_told(e: Engine, sent: [(u64, u32)], set: [(u32, str)]) -> bool needs { std.sys.Fs } fails { Error } {
+    let succeeded: Vec<(u32, Kind)> = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.filter({ r => r.status == .Succeeded }).map({ r => (r.uid, r.kind) }) }
+    let want: Vec<str> = ["*"]
+    for (uid, name) in set { if succeeded.contains((uid, Kind.Settings)) { want = [name.clone()] } }
+    if e.entry("films") is .None { return !sent.any({ x => succeeded.contains((x.1, Kind.Addition)) }) && want == ["*"] }
+    let keys: Vec<str> = contents(e, "films")?.map({ x => x.0.clone() })
+    for (id, uid) in sent { if keys.contains("$id") != succeeded.contains((uid, Kind.Addition)) { return false } }
+    let told: std.json.Value = Shared.with_mutex(e.ledger.catalog) { mut c => c.settings_of("films") }
+    let r = e.read("films")?
+    defer Reader.close(move r)
+    let told_searchable: Vec<str> = if told.get_view("searchableAttributes") is .Some(v) { texts_of(v) } else { ["*"] }
+    r.snapshot.settings().searchable == want && told_searchable == want
+}
+
+test "a batch that fails, is canceled or is cut off leaves the index as it was before" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (at, edges, own, killed): (u64, u64, u64, bool) = (0, 0, rng.next(), rng.below(2) == 0)
+    // The first pass only counts changes. In each of the others one fails, or the server is killed at it.
+    while at <= edges {
+        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.SimFs } {
+            let r = std.rand.seeded(own)
+            let options = Options { dir: "/data/db" }
+            // Which task has which document, and which one makes which field searchable.
+            let (sent, set): (Vec<(u64, u32)>, Vec<(u32, str)>) = ([], [])
+            if killed { let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })? } else {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+            }
+            if move (try Engine.open(options)) is .Ok(e) {
+                defer Engine.close(move e)
+                for i in 0..10 {
+                    match r.below(5) {
+                        0 | 1 => { if (try e.step()) is .Err(_) { e.recover() } },
+                        2 => {
+                            let name: str = ["text", "more", "id"][r.below(3)].clone()
+                            set.push((e.next_uid(), name.clone()))
+                            let settings: std.json.Value = object_of([("searchableAttributes", texts([name]))])
+                            let _ = try e.enqueue(.Configure { index: "films", settings, reset: false, new_index: true }, .None)
+                        },
+                        _ => {
+                            sent.push((i, e.next_uid()))
+                            let _ = try send(e, "films", i, "word ".repeat(1 + r.below(if r.below(2) == 0 { 80_000 } else { 9 })))
+                        },
+                    }
+                }
+                if !killed {
+                    // It counts for the process that goes on as well.
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    while (try e.step()) is .Ok(true) { }
+                    assert is_as_told(e, sent, set)?
+                }
+            }
+            if at == 0 { if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n } }
+            if killed { let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })? }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            // What was cut off isn't always done again.
+            if rng.below(2) == 0 { let _ = try e.cancel(Query { statuses: .Some([.Enqueued]) }, "?statuses=enqueued", Access {}) }
+            while e.step()? { }
+            assert is_as_told(e, sent, set)?
+        }
+        at += 1
+    }
+}
+
+/// A disk that makes nothing safe while there's a file `/refuse`.
+priv layer Refusing: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/refuse") ?? false { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a task that the disk refused isn't done, not even by the next start or if its batch was over" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Refusing } {
+        let options = Options { dir: "/data" }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            send(e, "films", 1, "word")?
+            while e.step()? { }
+            // Somebody else still waits for the disk with a task, and the worker has begun with it.
+            let settings: std.json.Value = object_of([("searchableAttributes", texts(["id"]))])
+            let job = Job.Do { work: .Configure { index: "films", settings, reset: false, new_index: true } }
+            let (other, n) = Shared.with_mutex(e.ledger.queue) { mut q =>
+                let uid: u32 = q.next_uid()
+                q.add(uid, job, .None, 1)?
+                (uid, q.written)
+            }
+            std.sys.Fs.write("/refuse", [])?
+            assert (try e.step()) is .Err(x) && x.code != "aborted"
+            e.recover()
+            assert (try send(e, "films", 2, "word")) is .Err(_)
+            let _ = std.sys.Fs.remove("/refuse")?
+            send(e, "films", 3, "word")?
+            // The disk is well again, but that says nothing about the task that was refused.
+            assert (try e.ledger.confirm(other, n)) is .Err(_)
+            while e.step()? { }
+            assert contents(e, "films")?.map({ x => x.0.clone() }) == ["1", "3"]
+            assert e.next_uid() == other + 3
+            // Who was refused must not be taken for one that comes later, also with a log that was written anew.
+            std.sys.Fs.write("/refuse", [])?
+            assert (try send(e, "films", 4, "word")) is .Err(_)
+            let _ = std.sys.Fs.remove("/refuse")?
+            let _ = e.compact()?
+            assert e.next_uid() == other + 4
+        }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        while e.step()? { }
+        assert is_as_told(e, [(1, 0), (2, 9), (3, 3), (4, 9)], [])?
+    }
+}
+
+test "an edit that leaves the documents as they were changes when the index was updated" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "word")?
+        while e.step()? { }
+        for (filter, changes) in [("id = 1", true), ("id = 2", false)] {
+            let before: i64 = (e.entry("films") ?? fail index_missing("films")).updated
+            std.sys.Clock.sleep(std.time.seconds(1))
+            let _ = e.enqueue(.Configure { index: "films", settings: object_of([("filterableAttributes", texts(["id"]))]), reset: false, new_index: false }, .None)?
+            while e.step()? { }
+            let set: i64 = (e.entry("films") ?? fail index_missing("films")).updated
+            assert set > before
+            std.sys.Clock.sleep(std.time.seconds(1))
+            let _ = e.enqueue(.Edit { index: "films", filter: .Some(text(filter)), context: .None, function: "doc.remove(\"b\")" }, .None)?
+            while e.step()? { }
+            assert ((e.entry("films") ?? fail index_missing("films")).updated > set) == changes
+        }
+    }
+}
+
 /// What the uid of the next task will be.
 priv fn Engine.next_uid(e: Engine) -> u32 { Shared.with_mutex(e.ledger.queue) { mut q => q.next_uid() } }
 
@@ -665,7 +801,7 @@ priv layer Forgetful(dir: str): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-test "an index whose manifest the disk never kept can still be filled" {
+test "an index whose manifest the disk never kept has what the log says, and can still be filled" {
     // More than a commit may have that goes into the log.
     let rng = std.rand.seeded(1)
     let words: str = ""
@@ -676,7 +812,7 @@ test "an index whose manifest the disk never kept can still be filled" {
             let e = Engine.open(options)?
             defer Engine.close(move e)
             send(e, "films", 1, words)?
-            assert e.step()? && e.tasks(Query {}, Access {})?.contains("\"status\":\"failed\"")
+            assert e.step()? && e.tasks(Query {}, Access {})?.contains("\"status\":\"succeeded\"")
         }
         // A power cut in the simulator keeps it, for the sync of the log comes after it.
         std.sys.Fs.remove("/data/indexes/0/manifest")?
@@ -684,7 +820,7 @@ test "an index whose manifest the disk never kept can still be filled" {
         defer Engine.close(move e)
         send(e, "films", 2, "word")?
         while e.step()? { }
-        assert contents(e, "films")?.map({ x => x.0.clone() }) == ["2"]
+        assert contents(e, "films")?.map({ x => x.0.clone() }) == ["1", "2"]
     }
 }
 
