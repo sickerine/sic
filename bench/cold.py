@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "eng
 import machine
 from bench import SETS, questions
 
-FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8"}
+FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8", b"SIC.S9.1", b"SIC.N9.1"}
 SHIM = """
 #define _GNU_SOURCE
 #include <sys/mman.h>
@@ -55,7 +55,7 @@ def parts(path):
         if header >> 63:
             prefix >>= 30
         spans = 0
-        if prefix and magic in (b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8"):
+        if prefix and not magic.endswith(b"6.1"):
             f.seek(words + 2)
             if struct.unpack("<H", f.read(2))[0] == 3:
                 spans = rows + (rows + 7) // 8
