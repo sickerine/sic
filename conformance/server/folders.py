@@ -50,8 +50,17 @@ class Server:
             time.sleep(0.05)
 
     def end(self, how=signal.SIGTERM):
+        # The server is a child of the one that was started, and would go on for a moment without it.
+        children = subprocess.run(["pgrep", "-P", str(self.process.pid)], capture_output=True, text=True).stdout.split() if how == signal.SIGKILL else []
         self.process.send_signal(how)
         self.process.wait()
+        for child in map(int, children):
+            try:
+                while True:
+                    os.kill(child, how)
+                    time.sleep(0.002)
+            except ProcessLookupError:
+                pass
 
     def text(self):
         self.said.seek(0)
