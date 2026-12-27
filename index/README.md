@@ -262,6 +262,13 @@ It counts keys, row maps, column ranks, field starts and a spelling cursor per i
 and worker. Stored records stream from their mappings. Large posting lists pass through
 three temporary streams. The input mappings have already closed their file descriptors.
 
+Use `store.merge_with_room(memory, bell) { bytes => ... }?` to check disk space
+before writing. Returning false postpones the job. The estimate covers the larger
+of the output with a new manifest and the unfinished segment with its temporary
+streams. Training uses the size of the new model. Both include a 10% allowance.
+Compression and other writers can still change what fits. A failed write or
+merge releases its unpublished files before returning `no_space_left_on_device`.
+
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
 segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
