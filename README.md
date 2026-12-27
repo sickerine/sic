@@ -2,7 +2,7 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** There is no release, and the format of its files may still change.
+**Don't use it for real work yet.** There is no release, and the format of its files may still change. Never start it on a folder that holds Meilisearch's data: today's version deletes Meilisearch's index files there. Give it a folder of its own and load a dump instead.
 
 <!-- short -->
 | 100,000 papers | Meilisearch 1.60.1 | sic | sic is |
