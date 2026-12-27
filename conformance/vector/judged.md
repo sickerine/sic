@@ -121,3 +121,42 @@ give little evidence of a gain from this merge on this corpus. The BM25
 experiment used a different keyword ranking, candidate depth and
 normalization, so the difference from its 56.750 cannot be attributed
 to any one of those choices.
+
+## Leaf IR with 10.30 million additional papers
+
+The paired experiment uses one index of 10,506,465 unit vectors. It
+includes 269,988 records from SciFact, NFCorpus, SciDocs, LitSearch
+and TREC-COVID, plus 10,236,477 OpenAlex records with titles. The
+remaining 63,833 OpenAlex records had no vectors. We average each
+metric over the five sets equally, with 2,270 judged queries in all.
+We normalize each of two prefixes of 1,000 hits separately, then use
+30% BM25 and 70% vector score. The best 200 combined hits get a second
+look, including those found only by their words. This experiment uses
+the benchmark's stemmed BM25 ranking and projected Leaf IR embeddings.
+The HTTP hybrid route follows Meilisearch's different scoring rule.
+
+| Method | nDCG@10 | Recall@100 | nDCG gap to full, 95% paired interval | Warm ms | Cold ms |
+|---|---:|---:|---:|---:|---:|
+| Words only | 25.775 | 33.497 | | | |
+| Words and 64 lists | 36.636 | 38.287 | −0.541 ±0.502 | 19.84 | 66.65 |
+| Words and 128 lists | 36.955 | 39.309 | −0.222 ±0.423 | 37.25 | 146.09 |
+| Words and 256 lists | 36.957 | 39.184 | −0.220 ±0.398 | 99.65 | 336.94 |
+| Words and full vectors | 37.177 | 40.305 | | | |
+
+The table had 4,096 lists. Building from precomputed vectors took
+123 seconds with four workers on the shared PC. The two files and
+table cost 172.16 bytes per vector. Positions add eight bytes in RAM
+per row. The build, scoring and retrieval commands are in the
+[reproduction notes](README.md#two-files-for-leaf-ir).
+
+Times are medians for 300 SciFact questions on one Zen 5 physical
+core under Linux on WSL. Eight I/O workers issue requests together.
+Warm measurements take the median of three passes after warmup for
+each question. Cold measurements request Linux cache eviction before
+each query. Host caches may still serve reads. All three rankings
+(first pass, second pass and vector alone) agreed between cold and warm
+runs at every probe count. Times omit keyword search and the encoder.
+They measure the two-file scorer with a shared table trained on a
+sample, not an HTTP index built incrementally. The native model derives
+a different basis for the same 384-dimensional subspace. Distances
+before compression agree up to rounding. Quantization can differ.
