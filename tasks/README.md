@@ -101,6 +101,11 @@ Only the log is synced for a small task: once when it's enqueued, with its docum
 when its batch ends, with what the index committed if that's at most 256 KiB. After a start, whatever the disk lacks is
 written again from the log. Larger documents and commits are files that are synced themselves before the log names them.
 
+When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
+what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
+fails too, new tasks and changes are refused until it succeeds, and searches go on. A request that was refused because its
+own sync failed may be done nevertheless.
+
 `Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
 
 ## Webhooks and exports

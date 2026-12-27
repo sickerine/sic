@@ -9,6 +9,8 @@ struct Page {
     offset: u64
     limit: u64
     exhaustive: bool
+    /// Whether all that matches is ranked to know what reaches the threshold, however full the page is.
+    whole: bool
     seen: sic.filter.Seen
     pairs: Pairs = Pairs { used: Set.new<u64>() }
     visited: u64 = 0
@@ -38,12 +40,13 @@ fn Page.new<S: ?Discard + Source>(s: S, q: Query, maximum: u64) -> Page {
         }
     }
     offset = std.num.min(maximum, offset)
-    Page { offset, limit: std.num.min(limit, maximum - offset), exhaustive, seen: if q.distinct is .Some(field) { Source.unseen(s, field) } else { sic.filter.Seen.none() } }
+    limit = std.num.min(limit, maximum - offset)
+    Page { offset, limit, exhaustive, whole: exhaustive && q.threshold.is_some() && limit < maximum, seen: if q.distinct is .Some(field) { Source.unseen(s, field) } else { sic.filter.Seen.none() } }
 }
 
 // Documents before the page are gone through even if there are none on it.
 fn Page.full(page: Page, q: Query) -> bool {
-    page.visited >= page.offset + page.limit && !(page.exhaustive && q.threshold.is_some())
+    page.visited >= page.offset + page.limit && !page.whole
 }
 
 @derive(Copy)
@@ -190,8 +193,9 @@ pub fn search<S: ?Discard + Source>(s: S, settings: Settings, q: Query) -> Answe
     run(s, settings, q, 4096)
 }
 
-fn Settings.begin(settings: Settings) -> u64 {
-    if settings.cutoff_ms.is_some() { std.perf.now_ns() } else { 0u64 }
+fn Settings.begin(settings: Settings, started: Option<u64> = .None) -> u64 {
+    if settings.cutoff_ms.is_none() { return 0 }
+    started ?? std.perf.now_ns()
 }
 
 fn Settings.over(settings: Settings, start: u64) -> bool {
@@ -200,7 +204,7 @@ fn Settings.over(settings: Settings, start: u64) -> bool {
 }
 
 fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) -> Answer {
-    let start = settings.begin()
+    let start = settings.begin(q.started)
     let parsed = parse(Source.splitter(s), q, settings)
     if !parsed.negatives.is_empty() && Source.disk(s) is .Some(disk) {
         let kept: Only<S> = Only { all: s, disk, only: parsed.spared(disk, settings, q) }
@@ -223,7 +227,7 @@ fn Parsed.spared(parsed: Parsed, disk: sic.index.Snapshot, settings: Settings, q
 
 fn run_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Answer {
     if ready(s, settings, q, parsed, capacity, start) is .Some(answer) { return answer }
-    if passing(s, settings, q, parsed, capacity, start) is .Some(answer) { return answer }
+    if passing(s, settings, q, parsed, capacity, start) is .Some((answer, _)) { return answer }
     if q.threshold.is_none() && q.distinct.is_none() && Page.new(s, q, settings.maximum).limit == 0 && Source.disk(s) is .Some(disk) {
         return Answer { total: std.num.min(count_of(found(s, disk, settings, q, parsed, start)), settings.maximum) }
     }
@@ -249,20 +253,31 @@ fn often<S: ?Discard + Source>(s: S, parsed: Parsed, least: u64) -> bool {
     true
 }
 
-/// The answer with a threshold, if enough of the first documents reach it. Those before the last hit that don't are left out of the total.
-fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Option<Answer> {
+/// The answer with a threshold, if enough of the first documents reach it. Those before the last hit that don't are left out of
+/// the total. If all that reach it were gone through, these come with it.
+fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Option<(Answer, Option<Vec<u32>>)> {
     let .Some(threshold) = q.threshold else { return .None }
-    if q.page.is_some() || q.per_page.is_some() { return .None }
     let plain = q.clone()
     plain.threshold = .None
     plain.offset = 0
+    plain.page = .None
+    plain.per_page = .None
     let sorted = rules(settings, plain, parsed.parts.is_empty()).any({ rule => rule.contains(":") })
-    // With a sort the first document of a value can fall short and a later one not.
-    if q.distinct.is_some() && sorted { return .None }
     let page = Page.new(s, q, settings.maximum)
-    let want = page.offset + page.limit
+    // With a sort the first document of a value can fall short and a later one not.
+    if sorted && (q.distinct.is_some() || page.whole) { return .None }
+    // Pages with numbers need to know how many reach it, up to the maximum.
+    let want = if page.whole { settings.maximum } else { page.offset + page.limit }
+    if want > std.num.max(capacity, page.offset + page.limit) { return .None }
+    if page.whole {
+        // Few enough are ranked in one go.
+        let first = parsed.clone()
+        if q.strategy == "last" { first.parts.truncate(1) }
+        if !often(s, first, capacity) { return .None }
+    }
     let more = settings.clone()
     more.maximum = settings.maximum + STEP
+    let ids: Vec<u32> = []
     if q.distinct.is_some() {
         // Few documents may reach it, and looking for the distinct values of a whole page would then take long.
         let bare = plain.clone()
@@ -273,11 +288,16 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
                 if h.score < threshold { break }
                 if page.duplicate(s, q, h.doc) { continue }
                 Source.keep(s, mut page.seen, h.doc)
+                ids.push(h.doc)
                 page.put(h.clone())
             }
             page.answer.total = page.visited
-            return .Some(page.answer)
+            return .Some((page.answer, .Some(ids)))
         }
+    }
+    // With fewer values than that everything has to be gone through.
+    if page.whole && Source.disk(s) is .Some(disk) && page.seen.largest(disk) < want {
+        if reaching(s, disk, settings, q, parsed, threshold, start) is .Some((answer, all)) { return .Some((answer, .Some(all))) }
     }
     for limit in [want, want + STEP] {
         plain.limit = limit
@@ -285,22 +305,26 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         if answer.degraded { return .None }
         let low = 0u64
         for h in answer.hits {
-            if page.visited == want { break }
-            if h.score < threshold { low += 1 } else { page.put(h.clone()) }
+            if page.visited == want {
+                // Nobody looks at the scores of those after a full page.
+                if !page.whole || h.score >= threshold { ids.push(h.doc) }
+            } else if h.score < threshold { low += 1 } else { page.put(h.clone()); ids.push(h.doc) }
         }
+        let all = answer.hits.len() < limit
         // With no column sort, the first differing rule orders the
         // scores. Once one falls short, the rest fall short too.
         if low != 0 && !sorted {
             page.answer.total = page.visited
-            return .Some(page.answer)
+            return .Some((page.answer, .Some(ids)))
         }
-        if page.visited == want || answer.hits.len() < limit {
+        if page.visited == want || all {
             // With distinct values whoever asked still leaves out blank ones that come again.
-            page.answer.total = if q.distinct.is_some() { answer.total } else { std.num.min(answer.total - low, settings.maximum) }
-            return .Some(page.answer)
+            page.answer.total = if page.whole && !all { want } else if q.distinct.is_some() { answer.total } else { std.num.min(answer.total - low, settings.maximum) }
+            return .Some((page.answer, if all { .Some(ids) } else { .None }))
         }
         page.visited = 0
         page.answer.hits.clear()
+        ids.clear()
     }
     .None
 }
@@ -347,7 +371,7 @@ fn listed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
 }
 
 fn with_previous<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64, previous: Plan) -> Search {
-    let start = settings.begin()
+    let start = settings.begin(q.started)
     from_plan(s, settings, q, capacity, prepare(s, settings, q, previous), start)
 }
 
@@ -363,7 +387,7 @@ fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity:
 /// finds them if that's known without going through them. Threshold and
 /// distinct exclusions follow the same buckets as the returned page.
 pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
-    let start = settings.begin()
+    let start = settings.begin(q.started)
     let parsed = parse(Source.splitter(s), q, settings)
     if !parsed.negatives.is_empty() && Source.disk(s) is .Some(disk) {
         let kept: Only<S> = Only { all: s, disk, only: parsed.spared(disk, settings, q) }
@@ -375,6 +399,20 @@ pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: 
 
 fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64,
     emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
+    if q.threshold.is_some() && Source.disk(s) is .Some(disk) && passing(s, settings, q, parsed, 4096, start) is .Some((answer, every)) {
+        if every is .Some(ids) { return (answer, .Some(sic.filter.Finder.of(disk, ids))) }
+        if Page.new(s, q, settings.maximum).whole {
+            if reaching(s, disk, settings, q, parsed, q.threshold ?? 0.0, start) is .Some((_, ids)) { return (answer, .Some(sic.filter.Finder.of(disk, ids))) }
+        }
+        let plain = q.clone()
+        plain.threshold = .None
+        // Then the threshold changes nothing.
+        if !Page.new(s, q, settings.maximum).whole && !rules(settings, q, parsed.parts.is_empty()).any({ rule => rule.contains(":") }) {
+            let (same, found) = matching_kept(s, settings, plain, parsed, start, emit)
+            answer.total = same.total
+            return (answer, found)
+        }
+    }
     if listed(s, settings, q, parsed, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if by_column(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if unlike(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
@@ -467,7 +505,7 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
     let page = Page.new(s, q, settings.maximum)
     page.start = job.start
     if q.strategy != "last" { page.pairs.probed = std.u64.MAX }
-    let distinct_tail = page.exhaustive && q.distinct.is_some() && q.threshold.is_none()
+    let distinct_tail = page.exhaustive && q.distinct.is_some() && !page.whole
     page.replay = q.distinct.is_some() || (facets && q.threshold.is_some())
     let details: Vec<Detail> = []
     let pool = Pool {}

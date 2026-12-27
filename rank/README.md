@@ -79,7 +79,9 @@ single words. The last strategy skips the later join and the second title
 gets 4/7 for proximity. Adding `red deer` leaves a candidate to try the
 join on, so the same second title gets 7/7.
 
-Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
+Set `Settings.cutoff_ms` for a search cutoff. A federation supplies the same
+`Query.started` time in monotonic nanoseconds for every search of one index.
+Separate searches start their own clocks. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
 If time runs out during a ranking pass, its partial order is discarded and the
@@ -132,6 +134,20 @@ intersection per path give the word buckets. On paths with no competing joins
 five bit planes add the edit counts for 64 documents at a time. Competing paths
 stay together because the next rule needs all their winners. Only buckets
 through the end of the page need positions, except for verifying splits.
+
+When unedited matches of every word fill the page, a join or split
+cannot improve it. To skip looking for edits altogether, the same pass
+must also reach the cap on total hits after filtering. With trailing
+drops the first word alone can reach that cap. With `all` it takes the
+intersection. A count with no page needs only the second check.
+
+For each split, the rarer half bounds the number of adjacent pairs.
+Count the pair with the largest bound last, stopping as soon as it
+beats the other splits. On a tie the earlier boundary wins. To test a
+document for adjacency, first check whether it matches the preceding
+words, allowing joins. Skip this check with `frequency` because any of
+those words could be dropped.
+
 For a broad union the reader scans the lists once and decodes positions
 only where the selection bitmap has a bit set. When a tie overflows the
 pool, try filling the page with the cheapest spelling of each remaining
