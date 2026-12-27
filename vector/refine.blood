@@ -5,6 +5,30 @@ namespace sic.vector
 // Two low magnitude bits per coordinate and two fresh factors live apart.
 const DETAIL: u64 = 100
 
+// Beside its code, each row of the scan keeps the shared list of its center
+// (12 bits), so rows can move without being encoded again, its offset in
+// steps of 1/1024 (11 bits) and its scale with five fractional bits (9 bits).
+priv const SMALLEST: u32 = 3456
+
+fn pack(list: u64, scale: f32, offset: f32) -> u32 {
+    let top = (scale.to_bits() + 131072) >> 18
+    let short = if top > SMALLEST { std.num.min(top - SMALLEST, 511u32) } else { 0u32 }
+    let steps = (offset * 1024.0f32).round().clamp(-1024.0f32, 1023.0f32).to_i32() + 1024
+    list.to_u32() | (steps.to_u32() << 12) | (short << 23)
+}
+
+@inline
+fn list_of(pair: u32) -> u64 { (pair & 4095).to_u64() }
+
+@inline
+fn scale_of(pair: u32) -> f32 {
+    let short = pair >> 23
+    if short == 0 { 0.0f32 } else { std.f32.from_bits((short + SMALLEST) << 18) }
+}
+
+@inline
+fn offset_of(pair: u32) -> f32 { (((pair >> 12) & 2047).to_i32() - 1024).to_f32() / 1024.0f32 }
+
 @inline
 priv fn magnitude(x: f32, t: f32, high: bool) -> u32 {
     if high { (x.abs() * t).min(7.0f32).to_u32() }
@@ -80,37 +104,32 @@ fn Residual.split(mut r: Residual, list: u64, doc: u32, row: [f32], mut first: s
     }
     let rough = if t == 0.0f32 { 0.0f32 } else { length / dot }
     let precise = if t == 0.0f32 { 0.0f32 } else { length / full }
-    factors(mut first, a, rough, original - rough * short_center)
+    put(mut first, a, pack(list, rough, original - rough * short_center))
     factors(mut more, b, precise, original - precise * full_center)
 }
 
-/// Write in the exact physical order of the primary lists, with no document IDs.
+/// Write in the exact physical order of the primary lists, then the places of the documents.
 pub fn Buckets.finish_details(b: Buckets, mut out: std.bytes.Bytes) fails { Error } {
     if !b.shape.refined { fail invalid("Missing refinement codes") }
     for row in b.details { out.push_bytes(row) }
+    let docs: Vec<u32> = []
+    for rows in b.rows { for i in 0..rows.len() / b.shape.width { docs.push(std.bytes.load_u32_le(rows, i * b.shape.width)) } }
+    write_places(docs, mut out)
 }
 
 /// Byte length of the refinement file paired with these lists.
 pub fn Lists.detail_bytes(p: Lists) -> u64 fails { Error } {
     if !p.shape.refined { fail invalid("This segment has no refinement codes") }
-    (p.data.len() - p.offset(0)) / p.shape.width * DETAIL
+    p.rows() * DETAIL + places_size(p.rows())
 }
 
-/// Locate at most 200 candidates, including hits from a keyword search.
-/// Missing vectors have no range. Rows are returned in physical order.
-pub fn Lists.details(p: Lists, index: Positions, docs: [u32]) -> Vec<Span> fails { Error } {
-    let size = p.detail_bytes()?
-    if docs.len() > REFINEMENT || index.rows.len() * DETAIL != size { fail invalid("Invalid refinement shortlist") }
-    let rows: Vec<u32> = []
-    for d in docs {
-        let i = index.lower(0, d)
-        if i < index.rows.len() && index.rows[i] >> 32 == d.to_u64() { rows.push(index.rows[i].to_u32()) }
-    }
+/// The details of some rows, in their order.
+pub fn Lists.details(p: Lists, move rows: Vec<u32>) -> Vec<Span> {
     rows.sort()
     let ranges: Vec<Span> = []
     for row in rows {
         let start = row.to_u64() * DETAIL
-        if ranges.len() == 0 || ranges[ranges.len() - 1].start != start { ranges.push(Span { start, end: start + DETAIL }) }
+        if ranges.is_empty() || ranges[ranges.len() - 1].start != start { ranges.push(Span { start, end: start + DETAIL }) }
     }
     ranges
 }
@@ -134,28 +153,24 @@ priv fn Lists.component(p: Lists, at: u64, bytes: [u8], i: u64) -> f32 {
 
 /// A similar-document query can start with the stored direction. This
 /// approximation never leaves the scorer as a document embedding.
-pub fn Lists.similar(p: Lists, c: Centers, index: Positions, extra: [u8], doc: u32, limit: u64) -> Search fails { Error } {
-    if extra.len() != p.detail_bytes()? { fail invalid("Wrong vector detail file") }
-    let spans = p.details(index, [doc])?
-    if spans.len() != 1 { fail invalid("Missing vector for similarity search") }
-    let span = spans[0]
-    let at = p.offset(0) + span.start / DETAIL * p.shape.width
-    let bytes = extra[span.start..span.end]
+pub fn Lists.similar(p: Lists, c: Centers, row: u32, extra: [u8], limit: u64) -> Search fails { Error } {
+    if extra.len() != p.detail_bytes()? || row.to_u64() >= p.rows() { fail invalid("Wrong vector detail file") }
+    let at = p.offset(0) + row.to_u64() * p.shape.width
+    let bytes = extra[row.to_u64() * DETAIL..][..DETAIL]
     let scale = std.f32.from_bits(std.bytes.load_u32_le(bytes, 0) << 16)
-    let row: Vec<f32> = [scale * p.component(at, bytes, i) for i in 0..384]
-    rotate(mut row, true)
-    let center = c.mean(p.list_at(at))
-    for i in 0..384 { row[i] += center[i] }
-    Search.new(row, limit, .Some(doc))
+    let values: Vec<f32> = [scale * p.component(at, bytes, i) for i in 0..384]
+    rotate(mut values, true)
+    let center = c.mean(list_of(std.bytes.load_u32_le(p.data, at + 4)))
+    for i in 0..384 { values[i] += center[i] }
+    Search.new(values, limit, .Some(p.doc(row)))
 }
 
 priv fn Lists.precise(p: Lists, q: [f32], route: Route, start: u64, bytes: [u8], mut s: Search) fails { Error } {
-    let size = p.detail_bytes()?
-    if start >= size || start % DETAIL != 0 || bytes.len() != DETAIL || route.scores.len() != p.count || q.len() != 384 {
+    if start >= p.rows() * DETAIL || start % DETAIL != 0 || bytes.len() != DETAIL || q.len() != 384 {
         fail invalid("Mismatched refinement record")
     }
     let at = p.offset(0) + start / DETAIL * p.shape.width
-    let list = p.list_at(at)
+    let list = list_of(std.bytes.load_u32_le(p.data, at + 4))
     let dot = 0.0f32
     for i in 0..384 {
         dot += q[i] * p.component(at, bytes, i)

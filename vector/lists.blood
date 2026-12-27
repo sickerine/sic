@@ -3,9 +3,12 @@ namespace sic.vector
 // One single-vector segment: magic, dimensions, bits and list count (u32),
 // then count+1 byte offsets (u64) and lists of fixed-width rows. Bit 4 of
 // the precision marks two bfloat16 residual factors in place of the norm.
-// Bit 5 pairs these rows with a separate refinement file. Each row
-// holds a global document number, reciprocal length and a packed direction.
-priv const LIST_MAGIC: u32 = 0x324c4353 // SCL2
+// Bit 5 pairs these rows with a separate refinement file and keeps the list
+// of the center with the factors. Bit 6 marks a segment with lists of its own,
+// described in own.blood. Without it there's one list for each shared center.
+// Each row holds a global document number, reciprocal length and a packed
+// direction.
+priv const LIST_MAGIC: u32 = 0x334c4353 // SCL3
 priv const LIST_HEADER: u64 = 16
 
 /// One bounded run of generated vectors. Finish and flush before the next run.
@@ -47,10 +50,10 @@ pub fn Buckets.add(mut b: Buckets, c: Centers, doc: u32, row: [f32]) fails { Err
     else { b.shape.encode(doc, row, b.q, norm, mut b.rows[i]) }
 }
 
-priv fn directory(l: Layout, sizes: [u64], mut out: std.bytes.Bytes) {
+priv fn directory(l: Layout, own: bool, sizes: [u64], mut out: std.bytes.Bytes) {
     out.push_u32_le(LIST_MAGIC)
     out.push_u32_le(l.d.to_u32())
-    out.push_u32_le(l.bits.to_u32() | (if l.refined { 48u32 } else if l.corrected { 16u32 } else { 0u32 }))
+    out.push_u32_le(l.bits.to_u32() | (if l.refined { 48u32 } else if l.corrected { 16u32 } else { 0u32 }) | (if own { 64u32 } else { 0u32 }))
     out.push_u32_le(sizes.len().to_u32())
     let at = LIST_HEADER + (sizes.len() + 1) * 8
     out.push_u64_le(at)
@@ -61,7 +64,7 @@ priv fn directory(l: Layout, sizes: [u64], mut out: std.bytes.Bytes) {
 pub fn Buckets.finish(b: Buckets, mut out: std.bytes.Bytes) {
     let sizes: Vec<u64> = []
     for row in b.rows { sizes.push(row.len()) }
-    directory(b.shape, sizes, mut out)
+    directory(b.shape, false, sizes, mut out)
     for row in b.rows { out.push_bytes(row) }
 }
 
@@ -70,19 +73,21 @@ pub struct Lists {
     priv data: [u8]
     priv shape: Layout
     priv count: u64
+    priv own: bool
 }
 
 fn Lists.offset(p: Lists, i: u64) -> u64 { std.bytes.load_u64_le(p.data, LIST_HEADER + i * 8) }
 
-/// Checks the directory once, without touching any vectors.
+/// Reads the header. A file from outside must also pass `check`.
 pub fn Lists.open(c: Centers, data: [u8]) -> Lists fails { Error } {
-    let count = c.count()
-    let start = LIST_HEADER + (count + 1) * 8
-    if data.len() < start || std.bytes.load_u32_le(data, 0) != LIST_MAGIC ||
-        std.bytes.load_u32_le(data, 4).to_u64() != c.dimensions || std.bytes.load_u32_le(data, 12).to_u64() != count {
-        fail invalid("Mismatched vector list header")
-    }
+    if data.len() < LIST_HEADER || std.bytes.load_u32_le(data, 0) != LIST_MAGIC ||
+        std.bytes.load_u32_le(data, 4).to_u64() != c.dimensions { fail invalid("Mismatched vector list header") }
+    let count = std.bytes.load_u32_le(data, 12).to_u64()
     let flags = std.bytes.load_u32_le(data, 8).to_u64()
+    let own = flags == 114
+    let start = LIST_HEADER + (count + 1) * 8
+    if data.len() < start || (!own && count != c.count()) { fail invalid("Mismatched vector list header") }
+    if own { flags = 50 }
     let shape = layout(c.dimensions, flags & 0xffffffcfu64)?
     if flags & 32 != 0 {
         if flags != 50 || c.dimensions != 384 { fail invalid("Invalid refinement layout") }
@@ -92,15 +97,39 @@ pub fn Lists.open(c: Centers, data: [u8]) -> Lists fails { Error } {
         if !c.corrected() { fail invalid("Invalid residual layout") }
         shape.calibrate()?
     } else if shape.corrected { fail invalid("Missing residual factors") }
-    let part = Lists { data, shape, count }
-    if part.offset(0) != start || part.offset(count) != data.len() { fail invalid("Incomplete vector lists") }
-    let previous = start
-    for i in 1..count + 1 {
-        let at = part.offset(i)
-        if at < previous || at > data.len() || (at - previous) % part.shape.width != 0 { fail invalid("Invalid vector list boundary") }
-        previous = at
+    let part = Lists { data, shape, count, own }
+    let end = part.offset(count)
+    if part.offset(0) != start || end < start || end > data.len() || (!own && end != data.len()) || (end - start) % part.shape.width != 0 {
+        fail invalid("Incomplete vector lists")
     }
     part
+}
+
+/// Checks the whole directory once, without touching any vectors.
+pub fn Lists.check(p: Lists) fails { Error } {
+    for i in 0..p.count {
+        let (start, end) = (p.offset(i), p.offset(i + 1))
+        if end < start || end > p.offset(p.count) || (end - start) % p.shape.width != 0 { fail invalid("Invalid vector list boundary") }
+    }
+    if p.own {
+        let (over, heads) = p.above()?
+        heads.check()?
+    }
+}
+
+/// How many vectors there are.
+pub fn Lists.rows(p: Lists) -> u64 { (p.offset(p.count) - p.offset(0)) / p.shape.width }
+
+/// The groups of a segment's own lists, and the centers of the lists over them.
+fn Lists.above(p: Lists) -> (Centers, Lists) fails { Error } {
+    let at = p.offset(p.count)
+    if p.data.len() < at + 8 { fail invalid("Missing centers of vector lists") }
+    let size = std.bytes.load_u64_le(p.data, at)
+    if size > p.data.len() - at - 8 { fail invalid("Missing centers of vector lists") }
+    let over = Centers.open(p.data[at + 8..at + 8 + size])?
+    let heads = Lists.open(over, p.data[at + 8 + size..])?
+    if heads.own || heads.shape.refined || heads.rows() != p.count { fail invalid("Mismatched centers of vector lists") }
+    (over, heads)
 }
 
 /// Ordered, disjoint byte ranges to read in parallel. They exclude the resident directory.
@@ -112,6 +141,7 @@ pub struct Route {
     priv order: Vec<Probe>
     priv values: Vec<f32>
     priv scores: Vec<f32>
+    priv inverse: f32
 }
 
 /// Ranks the generation's leaf centers once. Probe counts can change without rerouting.
@@ -124,11 +154,11 @@ pub fn Centers.plan(c: Centers, values: [f32]) -> Route fails { Error } {
     for x in values { owned.push(x) }
     let order = c.order(q)
     let scores = Vec.filled<f32>(c.count(), 0.0f32)
+    let inverse = 1.0f32 / norm.sqrt()
     if c.corrected() {
-        let inverse = 1.0f32 / norm.sqrt()
         for probe in order { scores[probe.list] = probe.score * inverse * c.radius(probe.list) }
     }
-    Route { order, values: owned, scores }
+    Route { order, values: owned, scores, inverse }
 }
 
 fn append_span(mut out: Vec<Span>, start: u64, end: u64) {
@@ -141,9 +171,11 @@ fn append_span(mut out: Vec<Span>, start: u64, end: u64) {
 /// Coalesces neighboring probes before they are issued.
 pub fn Lists.spans(p: Lists, route: Route, probes: u64) -> Vec<Span> fails { Error } {
     if p.count != route.order.len() || p.shape.d != route.values.len() { fail invalid("Mismatched query route") }
-    let chosen: Vec<u64> = []
-    let n = if probes < p.count { probes } else { p.count }
-    for i in 0..n { chosen.push(route.order[i].list) }
+    p.join([route.order[i].list for i in 0..std.num.min(probes, p.count)])
+}
+
+/// The ranges of some lists, in the order of the file.
+fn Lists.join(p: Lists, move chosen: Vec<u64>) -> Vec<Span> {
     chosen.sort()
     let out: Vec<Span> = []
     for i in chosen { append_span(mut out, p.offset(i), p.offset(i + 1)) }
@@ -152,19 +184,29 @@ pub fn Lists.spans(p: Lists, route: Route, probes: u64) -> Vec<Span> fails { Err
 
 /// Scores only live candidates. A document must be live in at most one segment.
 pub fn Lists.scan(p: Lists, route: Route, ranges: [Span], mut search: Search, accept: u32 -> bool) fails { Error } {
-    if p.count != route.scores.len() || p.shape.d != route.values.len() { fail invalid("Mismatched query dimensions") }
+    p.visit(route, ranges, accept) { doc, _, score => search.offer(doc, score, false) }?
+}
+
+/// The same, but offers the rows, counted from `first`, in place of their documents.
+pub fn Lists.scan_rows(p: Lists, route: Route, ranges: [Span], first: u64, mut search: Search, accept: u32 -> bool) fails { Error } {
+    if first + p.rows() > 4294967296 { fail invalid("Too many vectors") }
+    p.visit(route, ranges, accept) { _, at, score => search.offer((first + (at - p.offset(0)) / p.shape.width).to_u32(), score, false) }?
+}
+
+priv fn Lists.visit(p: Lists, route: Route, ranges: [Span], accept: u32 -> bool, found: (u32, u64, f32) -> ()) fails { Error } {
+    if (!p.shape.refined && p.count != route.scores.len()) || p.shape.d != route.values.len() { fail invalid("Mismatched query dimensions") }
     let q = p.shape.query(route)
     let first = p.offset(0)
     for span in ranges {
-        if span.start < first || span.end < span.start || span.end > p.data.len() ||
+        if span.start < first || span.end < span.start || span.end > p.offset(p.count) ||
             (span.start - first) % p.shape.width != 0 || (span.end - span.start) % p.shape.width != 0 {
             fail invalid("Invalid vector list span")
         }
-        p.walk(route, q, span.start, p.data[span.start..span.end], mut search, accept)
+        p.walk(route, q, span.start, p.data[span.start..span.end], accept, found)
     }
 }
 
-priv fn Layout.query(l: Layout, route: Route) -> PackedQuery {
+fn Layout.query(l: Layout, route: Route) -> PackedQuery {
     if !l.corrected { return l.prepare(route.values) }
     let values = route.values.clone()
     rotate(mut values)
@@ -181,8 +223,19 @@ fn Lists.list_at(p: Lists, start: u64) -> u64 {
     lo
 }
 
-priv fn Lists.walk(p: Lists, route: Route, q: PackedQuery, start: u64, bytes: [u8], mut s: Search, accept: u32 -> bool) {
+fn Lists.walk(p: Lists, route: Route, q: PackedQuery, start: u64, bytes: [u8], accept: u32 -> bool, found: (u32, u64, f32) -> ()) {
     let at: u64 = 0
+    if p.shape.refined {
+        while at < bytes.len() {
+            let doc = std.bytes.load_u32_le(bytes, at)
+            if accept(doc) {
+                let center = route.scores[list_of(std.bytes.load_u32_le(bytes, at + 4))]
+                found(doc, start + at, p.shape.score(q, bytes, at, center))
+            }
+            at += p.shape.width
+        }
+        return
+    }
     let list = if p.shape.corrected { p.list_at(start) } else { 0u64 }
     while at < bytes.len() {
         let end = bytes.len()
@@ -194,7 +247,7 @@ priv fn Lists.walk(p: Lists, route: Route, q: PackedQuery, start: u64, bytes: [u
         }
         while at < end {
             let doc = std.bytes.load_u32_le(bytes, at)
-            if accept(doc) { s.offer(doc, p.shape.score(q, bytes, at, center), false) }
+            if accept(doc) { found(doc, start + at, p.shape.score(q, bytes, at, center)) }
             at += p.shape.width
         }
     }
@@ -203,77 +256,72 @@ priv fn Lists.walk(p: Lists, route: Route, q: PackedQuery, start: u64, bytes: [u
 /// Scores a batch read from the planned ranges, in the same order as the requests.
 pub fn Lists.scan_read(p: Lists, route: Route, spans: [Span], blocks: [Vec<u8>], mut search: Search,
     accept: u32 -> bool) fails { Error } {
-    if p.count != route.scores.len() || p.shape.d != route.values.len() || blocks.len() != spans.len() { fail invalid("Mismatched read batch") }
+    if (!p.shape.refined && p.count != route.scores.len()) || p.shape.d != route.values.len() || blocks.len() != spans.len() { fail invalid("Mismatched read batch") }
     let q = p.shape.query(route)
     for i in 0..blocks.len() {
         let span = spans[i]
         if span.start < p.offset(0) || (span.start - p.offset(0)) % p.shape.width != 0 ||
-            span.end < span.start || span.end > p.data.len() || span.end - span.start != blocks[i].len() ||
+            span.end < span.start || span.end > p.offset(p.count) || span.end - span.start != blocks[i].len() ||
             blocks[i].len() % p.shape.width != 0 { fail invalid("Incomplete vector read") }
-        p.walk(route, q, span.start, blocks[i], mut search, accept)
+        p.walk(route, q, span.start, blocks[i], accept) { doc, _, score => search.offer(doc, score, false) }
     }
-}
-
-/// Merges runs from the same table without retraining or decoding any directions.
-/// The live predicate receives the input run and global doc. It must be stable
-/// for both passes. The sink can flush each chunk as it arrives.
-pub fn merge_lists(parts: [Lists], live: (u64, u32) -> bool, write: [u8] -> () fails E) fails { Error, E } {
-    merge_rows(parts, [], live, write)?
 }
 
 /// A refinement file borrowed alongside its matching list segment.
 pub struct Details { pub data: [u8] }
 
-/// Merge the companion files with the same inputs and live predicate as the primary lists.
-pub fn merge_details(parts: [Lists], details: [Details], live: (u64, u32) -> bool, write: [u8] -> () fails E) fails { Error, E } {
-    if parts.len() != details.len() { fail invalid("Missing refinement files") }
-    for i in 0..parts.len() {
-        if parts[i].detail_bytes()? != details[i].data.len() { fail invalid("Incomplete refinement file") }
-    }
-    merge_rows(parts, details, live, write)?
-}
-
-priv fn merge_rows(parts: [Lists], details: [Details], live: (u64, u32) -> bool, write: [u8] -> () fails E) fails { Error, E } {
-    if parts.len() == 0 { fail invalid("Expected at least one vector segment") }
-    let count = parts[0].count
-    let sizes = Vec.filled<u64>(count, 0)
+/// Joins runs that use the same table. The live predicate receives the input
+/// run and global document. Rows keep their codes, so nothing is lost however
+/// often they move. A run that outgrew the shared lists gets lists of its own.
+/// The second file, in the order of the rows, goes to `extra`.
+pub fn merge_lists(c: Centers, parts: [Lists], details: [Details], live: (u64, u32) -> bool, mut out: std.bytes.Bytes, mut extra: std.bytes.Bytes)
+    needs { std.tasks.Tasks } fails { Error } {
+    if parts.is_empty() { fail invalid("Expected at least one vector segment") }
+    let shape = parts[0].shape
+    let refined = shape.refined
+    if details.len() != (if refined { parts.len() } else { 0u64 }) { fail invalid("Missing refinement files") }
+    let rows: Vec<u64> = []
+    let lists: Vec<u32> = []
     for i in 0..parts.len() {
         let p = parts[i]
-        if p.count != count || p.shape.d != parts[0].shape.d || p.shape.bits != parts[0].shape.bits ||
-            p.shape.corrected != parts[0].shape.corrected || p.shape.refined != parts[0].shape.refined {
-            fail invalid("Cannot merge different vector layouts")
-        }
-        if details.len() != 0 { continue }
-        for list in 0..count {
-            let at = p.offset(list)
-            let end = p.offset(list + 1)
-            while at < end {
-                if live(i, std.bytes.load_u32_le(p.data, at)) { sizes[list] += p.shape.width }
-                at += p.shape.width
-            }
-        }
-    }
-    let out = std.bytes.Bytes.new()
-    if details.len() == 0 { directory(parts[0].shape, sizes, mut out) }
-    for list in 0..count {
-        for i in 0..parts.len() {
-            let p = parts[i]
-            let at = p.offset(list)
-            let end = p.offset(list + 1)
-            while at < end {
+        if p.shape.d != shape.d || p.shape.bits != shape.bits || p.shape.corrected != shape.corrected || p.shape.refined != refined ||
+            (!p.own && p.count != c.count()) { fail invalid("Cannot merge different vector layouts") }
+        if refined && p.detail_bytes()? != details[i].data.len() { fail invalid("Incomplete refinement file") }
+        let at = p.offset(0)
+        for list in 0..p.count {
+            while at < p.offset(list + 1) {
                 if live(i, std.bytes.load_u32_le(p.data, at)) {
-                    if details.len() == 0 { out.push_bytes(p.data[at..at + p.shape.width]) }
-                    else {
-                        let pos = (at - p.offset(0)) / p.shape.width * DETAIL
-                        out.push_bytes(details[i].data[pos..pos + DETAIL])
-                    }
-                    if out.len() >= 1048576 { write(out)?; out.clear() }
+                    rows.push((i << 32) | (at - p.offset(0)) / shape.width)
+                    let own = if refined { list_of(std.bytes.load_u32_le(p.data, at + 4)) } else { list }
+                    if own >= c.count() { fail invalid("Unknown center of a vector") }
+                    lists.push(own.to_u32())
                 }
-                at += p.shape.width
+                at += shape.width
             }
         }
     }
-    if out.len() != 0 { write(out)? }
+    let (order, sizes) = sorted(rows, lists, c.count())
+    rows = move order
+    let own = refined && outgrown(sizes)
+    let tail = std.bytes.Bytes.new()
+    if own {
+        let (cut, above) = cut_lists(c, parts, details, mut rows)?
+        sizes = move cut
+        tail = move above
+    }
+    directory(shape, own, [n * shape.width for n in sizes], mut out)
+    for row in rows {
+        let p = parts[row >> 32]
+        let at = p.offset(0) + (row & 0xffffffff) * shape.width
+        out.push_bytes(p.data[at..at + shape.width])
+    }
+    out.push_bytes(tail)
+    if !refined { return }
+    for row in rows {
+        let at = (row & 0xffffffff) * DETAIL
+        extra.push_bytes(details[row >> 32].data[at..at + DETAIL])
+    }
+    write_places([parts[row >> 32].doc(row.to_u32()) for row in rows], mut extra)
 }
 
 /// Distinguishes compressed attachments from exact ones before opening the part.
