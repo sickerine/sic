@@ -32,6 +32,8 @@ def main():
                 asked = [{"filter": f, "facets": r.sample(PATTERNS, r.choice([1, 1, 2, 3]))} for f in filters(r, m, questions)]
                 for q, a in zip(asked, b.ask(asked)):
                     status, theirs = m.call("POST", "/indexes/i/search", {**q, "limit": 0}, exact=True)
+                    # Up to a thousand documents are the whole sample, and no more are counted here.
+                    sampled = status == 200 and dict(theirs)["estimatedTotalHits"] >= 1000
                     checked += 1
                     ours = json.loads(a, object_pairs_hook=list, parse_float=str)
                     if status != 200:
@@ -40,7 +42,7 @@ def main():
                         same = dict(ours).get("message") == theirs["message"].replace("Index `i`: ", "", 1) and theirs["code"] == dict(ours)["code"]
                     else:
                         theirs = [(k, v) for k, v in theirs if k in ("facetDistribution", "facetStats")]
-                        same = like(ours, theirs, orders)
+                        same = like(ours, theirs, orders, sampled)
                     if not same:
                         wrong += 1
                         if wrong <= 5:
@@ -59,16 +61,17 @@ def filters(r, m, n):
     return out
 
 
-def like(ours, theirs, orders):
+def like(ours, theirs, orders, sampled):
     if dict(ours).keys() != dict(theirs).keys():
         return False
     a, b = dict(ours), dict(theirs)
     if a["facetStats"] != b["facetStats"] or [k for k, _ in a["facetDistribution"]] != [k for k, _ in b["facetDistribution"]]:
         return False
     for (k, x), (_, y) in zip(a["facetDistribution"], b["facetDistribution"]):
-        if orders.get(k) == "sampledCount":
-            # Meilisearch looks at a sample, and lists numbers with the same count in any order.
-            if len(y) <= len(x):
+        if orders.get(k, orders.get("*")) == "sampledCount":
+            # Which texts Meilisearch sees in a sample, and how they're written there, is up to chance. It lists numbers with the
+            # same count in any order.
+            if sampled or len(y) <= len(x):
                 continue
         if x != y:
             return False
