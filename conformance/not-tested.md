@@ -124,7 +124,7 @@ In what the server itself does:
 - Starting: sic refuses to start with the options for snapshots in S3 (`--s3-…`) or for TLS (`--ssl-…`), which it doesn't have yet. A mistake in the configuration file is told with the name of the option instead of its line. An unknown word in `--experimental-config-embedder-failure-modes` is refused like any wrong value, where Meilisearch panics.
 - `/mcp`: the tools are described in other words and without `inlineRule`, and the last digits of a number may differ.
 - `writeChannelCongestion` in the statistics of a batch is there when documents were written, always without waits. Meilisearch also has it for a change of settings that makes it index again.
-- `/version` doesn't know its commit, `internalDatabaseSizes` has one part, and the steps in `showPerformanceDetails` and in batches have names of their own.
+- `/version` doesn't know its commit, `internalDatabaseSizes` has parts of its own (for one index `segmentsToMerge` says how many bytes are merged next, and is 0 once searches are as fast as they get), and the steps in `showPerformanceDetails` and in batches have names of their own.
 
 Copied on purpose, though it looks like a fault: words that start like the last word of a search aren't marked if 100 or more words of the index share that beginning, which has up to four bytes, unless the beginning is a word itself. Typing `st` in a large index then marks nothing.
 
