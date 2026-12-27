@@ -94,6 +94,25 @@ A live document with no selected fields returns true and writes `{}`.
 `Window.new(i)` covers the ith group of 65,536 numbers. Iterate `0..s.windows()` for a full scan.
 `s.documents(w)` returns live numbers in ascending order. Holes and empty windows are possible.
 
+### When the files aren't in memory
+
+Every page that a search touches would be a wait of its own, so the pages are requested ahead,
+many at once. `s.prefetch(page, maximum) { words }` looks at one dictionary head, another one each time.
+If that takes more than 8 µs it requests the lists of the words as written and returns true. Otherwise
+it has cost two looks at the clock. These follow only on true:
+
+```blood
+s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits and splits reads.
+s.prefetch_counts(docs: [u32])                        // The word counts of a few documents.
+s.prefetch_all_counts()                               // Those of all documents, in fewer, longer reads.
+s.prefetch_documents(docs: [u32])                     // The stored records of a page.
+s.prefetch_model()                                    // What reading records of any kind needs, all of it.
+```
+
+They only ask the kernel, and never change what a search finds. Where one read tells the place of the next,
+they do one step for all words in all segments before the next step. `sic.rank.ahead` says which of the first
+three a search needs.
+
 ## Words and matches
 
 ```blood
@@ -294,7 +313,8 @@ from a bounded sample. Smaller writes use the codec without a learned model.
 The immutable model file belongs to the generation and all its segments.
 
 A segment has a checksum of each 16 KB of it. A join compares all it copies and fails with
-the segment's number and the damaged place, so damage never gets into a new segment. Opening
+the segment's number and the damaged place, so damage never gets into a new segment. The
+damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
 one compares its end, the checksums themselves and the starts of its directories, not the rest:
 that would mean reading the whole index. Searches don't compare anything, so a damaged segment
 can still give wrong answers or end the server. Segments of SIC.SEG8 and before have no
