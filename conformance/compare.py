@@ -36,11 +36,18 @@ RANDOM = {"requestUid"}
 NUMBERS = {"taskUid", "batchUid", "uid", "from", "next", "total"}
 # How much room something takes is up to the program.
 SIZES = {"databaseSize", "usedDatabaseSize", "rawDocumentDbSize", "avgDocumentSize", "indexSize", "usedIndexSize"}
+# Which of the documents without vectors is named depends on which is looked at first.
+UNNAMED = re.compile(r"(no vectors provided for document) `.*?`( and at least \d+ other document\(s\))?")
+# Meilisearch lists these without values once a document had them, even one that was refused.
+GHOST = re.compile(r"facetDistribution\._geo\.(lat|lng)$")
+# Of documents at the same distance, Meilisearch shows the place of one, and not always of the same.
+PLACE = re.compile(r"\._geoPoint\([^)]*\):(?:asc|desc)\.value\.(?:lat|lng)$")
 # With several embedders, chance decides which one's bad or missing vectors are complained about.
 EMBEDDER = re.compile(r".*?(?:While embedding documents for embedder `|in `\._vectors\.)(\w+)", re.S)
 # Meilisearch 1.60.1 does this for some crops of a few words.
 PANIC = " panicked with message "
-SLOW = 60
+# Seconds to wait for an answer, and for a task.
+SLOW, SLOW_TASK = 60, 1800
 # An answer that takes this many seconds, and this many times as long as Meilisearch's, is a difference too.
 LONG_WAIT, TIMES_LONGER = 3, 50
 
@@ -104,18 +111,28 @@ def calls_out(step):
 class Side:
     """One of the two programs, and how to talk to it."""
 
-    def __init__(self, binary, folder):
+    def __init__(self, binary, folder, far=None):
         self.binary, self.folder, self.times = binary, folder, 0
         self.engine = None
+        # Another server of the same network, if there is to be one.
+        self.far = Side(far, f"{folder}/far") if far else None
         self.start()
 
     def start(self):
         self.stop()
+        if self.far:
+            self.far.start()
         self.times += 1
-        self.engine = Engine(self.binary, f"{self.folder}/{self.times}")
+        self.engine = Engine(self.binary, f"{self.folder}/{self.times}", "--experimental-allowed-ip-networks", "any")
         self.connection = http.client.HTTPConnection("127.0.0.1", self.engine.port, timeout=SLOW)
         self.connection.connect()
         self.send("PATCH", "/experimental-features", b'{"containsFilter":true}')
+        if self.far:
+            both = {"near": self, "far": self.far}
+            network = {name: {"url": f"http://127.0.0.1:{side.engine.port}"} for name, side in both.items()}
+            for name, side in both.items():
+                side.send("PATCH", "/experimental-features", b'{"network":true}')
+                side.send("PATCH", "/network", json.dumps({"self": name, "remotes": network}).encode())
 
     def stop(self):
         if self.engine:
@@ -123,6 +140,8 @@ class Side:
             self.engine.stop()
             shutil.rmtree(self.engine.folder, ignore_errors=True)
             self.engine = None
+        if self.far:
+            self.far.stop()
 
     def send(self, method, path, body=None, kind="application/json"):
         try:
@@ -139,10 +158,15 @@ class Side:
             answer = json.loads(answer)
         except ValueError:
             answer = answer.decode(errors="replace")
+        if self.far:
+            for name, side in {"near": self, "far": self.far}.items():
+                answer = json.loads(json.dumps(answer).replace(f"127.0.0.1:{side.engine.port}", name))
         return {"status": response.status, "type": kind, "body": answer}
 
     def ask(self, step):
         """The answer to a request, together with its task when that's done."""
+        if step.get("to") == "far":
+            return self.far.ask({**step, "to": "near"})
         path = urllib.parse.quote(step["path"], safe="/%,")
         if step.get("query"):
             path += "?" + urllib.parse.urlencode(step["query"])
@@ -161,7 +185,7 @@ class Side:
         return answer
 
     def wait(self, task):
-        until, pause = time.monotonic() + SLOW, 0.001
+        until, pause = time.monotonic() + SLOW_TASK, 0.001
         while time.monotonic() < until:
             answer = self.send("GET", f"/tasks/{task}")
             if answer["status"] != 200 or not isinstance(answer["body"], dict):
@@ -179,6 +203,8 @@ def differences(real, other, tolerance=0, at="", found=None):
     if isinstance(real, dict) and isinstance(other, dict):
         for name in [*real, *(name for name in other if name not in real)]:
             inner = f"{at}.{name}" if at else name
+            if GHOST.search(inner) and {str(real.get(name)), str(other.get(name))} == {"{}", "None"}:
+                continue
             if name not in other:
                 found.append((inner, real[name], "<missing>"))
             elif name not in real:
@@ -195,9 +221,11 @@ def differences(real, other, tolerance=0, at="", found=None):
     elif type(real) is not type(other) or real != other or str(real) != str(other):
         if isinstance(real, float) and isinstance(other, float) and abs(real - other) <= tolerance:
             return found
+        if isinstance(real, float) and isinstance(other, float) and PLACE.search(at):
+            return found
         if isinstance(real, str) and isinstance(other, str):
             one, two = EMBEDDER.match(real), EMBEDDER.match(other)
-            if one and two and one[1] != two[1]:
+            if one and two and one[1] != two[1] or UNNAMED.sub(r"\1", real) == UNNAMED.sub(r"\1", other):
                 return found
         found.append((at, real, other))
     return found
@@ -234,10 +262,15 @@ def with_order(value):
 class Pair:
     """Meilisearch and the other program, side by side."""
 
-    def __init__(self, real, other, folder, tolerance, order):
-        self.tolerance, self.order, self.panics, self.made, self.ties = tolerance, order, 0, [], False
+    def __init__(self, options, folder):
+        self.order, self.panics, self.made, self.ties = options.order, 0, [], False
+        # Meilisearch reads the last digit of some scores wrong when they come from another server.
+        self.tolerance = max(options.tolerance, 1e-14 if options.network else 0)
         self.pool = ThreadPoolExecutor(2)
-        self.sides = list(self.pool.map(lambda side: Side(*side), [(real, f"{folder}/real"), (other, f"{folder}/other")]))
+        real, other, network = options.real, options.binary, options.network
+        sides = [(real, f"{folder}/real", real if network else None),
+                 (real if network == "far" else other, f"{folder}/other", network and (real if network == "near" else other))]
+        self.sides = list(self.pool.map(lambda side: Side(*side), sides))
 
     def both(self, act):
         return list(self.pool.map(act, self.sides))
@@ -249,6 +282,9 @@ class Pair:
     def stop(self):
         self.both(Side.stop)
         self.pool.shutdown()
+
+    def alive(self):
+        return all(one.engine.process.poll() is None for side in self.sides for one in (side, side.far) if one)
 
     def ask(self, step):
         """The answers to one request, and where they differ."""
@@ -264,17 +300,16 @@ class Pair:
         fast, slow = (side.took for side in self.sides)
         if not found and slow > max(LONG_WAIT, fast * TIMES_LONGER):
             found = [("seconds", round(fast, 3), round(slow, 3))]
-        if any("no answer" in str(answer["status"]) for answer in (real, other)):
-            for side in self.sides:
-                if side.engine.process.poll() is not None:
-                    raise Ended(step, side, differences(real, other), real, other)
+        if any("no answer" in str(answer["status"]) for answer in (real, other)) and not self.alive():
+            raise Ended(differences(real, other), real, other)
         return real, other, found
 
     def empty(self, steps):
         """Deletes what the last case made, and notes what this one will."""
         for name in self.made:
-            self.both(lambda side: side.ask({"method": "DELETE", "path": f"/indexes/{name}"}))
-        text = json.dumps(steps)
+            for to in ["near", "far"][: 1 + bool(self.sides[0].far)]:
+                self.both(lambda side: side.ask({"method": "DELETE", "path": f"/indexes/{name}", "to": to}))
+        text = json.dumps([step if is_question(step) else step["path"] for step in steps])
         self.made = [name for name in "ab" if f"/indexes/{name}/" in text or f'"{name}"' in text]
 
     def run(self, steps):
@@ -282,7 +317,7 @@ class Pair:
         self.empty(steps)
         # Which of equally frequent facet values Meilisearch gives depends on how documents came in.
         writes = [step for step in steps if step["method"] != "GET" and "/documents" in step["path"] and not is_question(step)]
-        self.ties = len(writes) > 1 and '": "count"' in json.dumps(steps)
+        self.ties = len(writes) > 1 and '": "count"' in json.dumps([step for step in steps if step not in writes])
         for place, step in enumerate(steps):
             try:
                 real, other, found = self.ask(step)
@@ -295,8 +330,9 @@ class Pair:
 
 
 class Ended(Exception):
-    def __init__(self, step, side, found, real, other):
-        super().__init__(f"{side.binary} ended")
+    """One of the servers did."""
+
+    def __init__(self, found, real, other):
         self.found, self.real, self.other = found, real, other
 
 
@@ -381,6 +417,22 @@ def shrink(pair, steps, place, wanted, seconds):
                 break
             skipped, better = 0, False
     return steps, True
+
+
+def ask_less(pair, step, wanted, seconds):
+    """The smallest question that still differs in the same way, asked of what's there now."""
+    until, tried = time.monotonic() + seconds, True
+    while tried:
+        tried = False
+        for name in ("body", "query", "text"):
+            for less in smaller(step.get(name)):
+                if time.monotonic() > until:
+                    return step
+                real, _, found = pair.ask({**step, name: less})
+                if found and signature(step, found, real) == wanted:
+                    step, tried = {**step, name: less}, True
+                    break
+    return step
 
 
 def as_json(step):
@@ -470,7 +522,7 @@ def describe(steps, found, real, other, most=2000):
     for step in steps:
         query = "?" + urllib.parse.urlencode(step["query"]) if step.get("query") else ""
         body = short(step["body"], most) if "body" in step else short(step.get("text", ""), most)
-        lines.append(f"  {step['method']} {step['path']}{query} {body}")
+        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}")
     for path, expected, got in found[:8]:
         lines += [f"    {path}", f"      expected {short(expected)}", f"      got      {short(got)}"]
     if len(found) > 8:
@@ -487,6 +539,8 @@ class Search:
         self.until = time.monotonic() + options.seconds
         self.next = self.asked = self.differing = self.taken = 0
         self.seen, self.failures, self.panics = {}, 0, 0
+        # Too many documents to load them again and again.
+        self.big = options.large > 20000
 
     def claim(self):
         with self.lock:
@@ -494,10 +548,10 @@ class Search:
             if done or self.taken >= self.options.failures:
                 return None
             self.next += 1
-            return self.next - 1
+            return self.next - 1 if self.options.case is None else self.options.case
 
     def work(self, number):
-        pair = Pair(self.options.real, self.options.binary, f"{self.folder}/{number}", self.options.tolerance, self.options.order)
+        pair = Pair(self.options, f"{self.folder}/{number}")
         try:
             while (case := self.claim()) is not None:
                 self.one(pair, case)
@@ -508,8 +562,8 @@ class Search:
 
     def one(self, pair, case):
         skip = set(filter(None, self.options.skip.split(",")))
-        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large)
-        if skip:
+        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large, bool(self.options.network))
+        if skip and not self.big:
             paths = {cases.kebab(name) for name in skip}
             steps = [
                 {name: value if isinstance(value, str) else drop(value, skip) for name, value in step.items()}
@@ -517,21 +571,29 @@ class Search:
         new, differed = [], 0
         for place, found, real, other in pair.run(steps):
             differed += 1
-            kind = signature(steps[place], found, real)
+            step = steps[place]
+            kind = signature(step, found, real)
             with self.lock:
                 self.seen[kind] = self.seen.get(kind, 0) + 1
-                if self.seen[kind] <= self.options.each and self.taken < self.options.failures:
-                    self.taken += 1
-                    new.append((kind, place, found, real, other))
-            if not is_question(steps[place]):
+                wanted = self.seen[kind] <= self.options.each and self.taken < self.options.failures
+                self.taken += wanted
+            if wanted:
+                if is_question(step) and pair.alive():
+                    step = ask_less(pair, step, kind, self.options.shrink / 3)
+                    real, other, found = pair.ask(step)
+                new.append((kind, [*steps[:place], step], found, real, other))
+            if not is_question(step):
                 # From here on they may hold different things.
                 break
         with self.lock:
             self.asked += len(steps)
             self.differing += bool(differed)
-        for kind, place, *first in new:
+        for kind, asked, *first in new:
+            if self.big:
+                self.report(case, kind, [step for step in asked[:-1] if "/settings" in step["path"]] + asked[-1:], first, first)
+                continue
             pair.fresh()
-            small, sure = shrink(pair, steps, place, kind, self.options.shrink)
+            small, sure = shrink(pair, asked, len(asked) - 1, kind, self.options.shrink)
             pair.fresh()
             last = None
             for _, *last in pair.run(small):
@@ -577,7 +639,11 @@ def main():
     parser.add_argument("--cases", type=int, help="how many cases, instead of a time")
     parser.add_argument("--documents", type=Path, help="take documents from this file")
     parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
-    parser.add_argument("--large", action="store_true", help="thousands of documents, in several parts")
+    parser.add_argument("--large", type=int, nargs="?", const=10000, default=0,
+                        help="about so many documents, in several parts, 10000 if no number is given; above 20000, only questions are made small")
+    parser.add_argument("--network", choices=["both", "near", "far"],
+                        help="two servers that search each other, both of them the program, or only the one that's asked, or only the other")
+    parser.add_argument("--case", type=int, help="only the case of this number")
     parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
@@ -591,13 +657,15 @@ def main():
         sys.exit("say where Meilisearch 1.60.1 is with --real or $MEILISEARCH_BINARY")
     options.binary, options.real = program(options.binary), program(options.real)
     options.shrink = options.shrink or (300 if options.large else 30)
+    if options.case is not None:
+        options.cases = 1
     options.out = options.out or WORK / "runs" / f"{time.strftime('%m%d-%H%M%S')}-compare-{os.getpid()}"
     (WORK / "tmp").mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=WORK / "tmp") as folder:
         if options.replay:
             steps = json.loads(options.replay.read_text())
-            pair = Pair(options.real, options.binary, folder, options.tolerance, options.order)
+            pair = Pair(options, folder)
             differed = 0
             try:
                 for place, found, real, other in pair.run(steps):

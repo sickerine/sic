@@ -124,7 +124,9 @@ pool, try filling the page with the cheapest spelling of each remaining
 word on a single path. The scorer keeps only the best hits from each
 window while preserving the typo maximum from all paths that won on
 words. A small page with hundreds of unedited matches on one unjoined
-path can use this approach even if the tie fits in the pool.
+path can use this approach even if the tie fits in the pool. In that
+case all its document numbers are known and already filtered, so seek
+straight to their positions.
 
 When the cheapest spellings leave the page short after dropping words,
 keep all paths that won the words rule. A frequency tie needs these
