@@ -29,6 +29,12 @@ only “sunflower” in its title. The joined spelling now wins for that documen
 it for attributeRank. The first document now scores 289/324. This happens in Meilisearch 1.60.1
 even though its dictionary and the first document have not changed.
 
+There is also a bucket effect for a phrase followed by a frequent prefix.
+Meilisearch checks whether the phrase occurs in the bucket before looking
+up its last word next to the prefix. The lookup covers the whole bucket.
+For example, “america in town” can let “american hills far away in india”
+score the pair “in india” when searching for `americain in`.
+
 `Source.union(words, window)` supplies the live document numbers of the union, in
 ascending order. Use `snapshot.union(words).window(snapshot, window).docs` with a cursor
 reused for consecutive windows. Frequency and split decisions are made before ranking.
@@ -60,6 +66,13 @@ For a sequence of related queries over the same snapshot, `batch(source, setting
 carries the preceding query's derivations forward for unchanged words and joins. It expands
 the final word again when it becomes a completed word. Attribute precision disables reuse
 because the pairs examined while splitting words affect later proximity costs.
+With attribute precision, Meilisearch caches each directed pair in the first
+bucket that asks for it. A split lookup can populate that cache for the whole
+index. For example, search for `red fox fox ` with wordPosition then proximity.
+If the two titles are `red fox fox blue` and `other red fox`, both satisfy the
+single words. The last strategy skips the later join and the second title
+gets 4/7 for proximity. Adding `red deer` leaves a candidate to try the
+join on, so the same second title gets 7/7.
 
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
@@ -123,9 +136,14 @@ For a broad pair, first try documents with both words in the best field
 and the first word near position zero. A full page with perfect proximity
 and field rank gives an upper bound on position cost. If that bound is
 higher than the initial allowance, repeat with the larger bound. Without
-that proof, consider every remaining match. When trailing words can be
-dropped, read the final prefix's extensions only for documents that match
-all the words.
+that proof, consider every remaining match. If position is also perfect
+and only exactness remains, a later document needs the last word literally
+to win. It may still need an extension for proximity in another field.
+
+When trailing words can be dropped, read the final prefix's extensions
+only for documents that match all the words. On a single path, if the
+earlier pairs already exceed the page's proximity cost, the final pair
+cannot improve it.
 
 If a column sorts before word position, restrict the column sort to the
 matching documents. When field rank alone can win before sort, try the

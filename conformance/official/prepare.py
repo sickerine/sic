@@ -74,7 +74,8 @@ def main():
         shutil.copy(HERE / name, crates / "meilisearch/tests/common" / name)
     for path in (crates / "meilisearch/tests").rglob("*.rs"):
         if path.is_file():
-            path.write_text(limit(path.read_text()))
+            # The address is that of an embedder. Its name isn't looked up elsewhere this way.
+            path.write_text(limit(path.read_text()).replace('"http://test"', '"http://127.0.0.1:9"'))
 
     milli, ours = crates / "milli", crates / "milli-over-http"
     shutil.copytree(HERE / "milli", ours)
