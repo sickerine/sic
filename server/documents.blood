@@ -2,19 +2,89 @@ namespace sic.server
 
 // Reading and changing documents. Adding them is in upload.blood.
 
-fn Call.read_documents(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sic.tasks.Error } {
-    if c.page == .Document {
-        let p = params_like(c.r, document_params())?
-        let reader = e.read(c.index()?)?
-        defer sic.tasks.Reader.close(move reader)
-        let pick = Pick.listed(words_in(p.root(), "fields"), is_set(p.root(), "retrieveVectors"), reader.snapshot)
-        let missing = sic.tasks.Error.new("document_not_found", "Document `${c.names[1]}` not found.")
-        let number = reader.snapshot.number(c.names[1]) ?? fail missing
-        push_document(reader.snapshot, number, mut pick, mut a.body)?
-        return
-    }
+fn Call.read_documents(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.tasks.Tasks } fails { sic.tasks.Error } {
+    if c.page == .Document { return c.read_document(e, mut a)? }
     let ask = if c.page == .DocumentsFetch { asked_by_body(c.r)? } else { asked_by_query(c.r)? }
-    let uid = c.index()?
+    if ask.network is .Some(_) { need_network(e.features(), "passing `useNetwork` in a search query")? }
+    if ask.network == .Some(true) { return c.gather(e, c.index()?, ask, mut a.body)? }
+    c.push_documents(e, c.index()?, ask, c.page == .DocumentsFetch && c.asked(), mut a.body)?
+}
+
+priv fn Call.read_document(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let p = params_like(c.r, document_params())?
+    let reader = e.read(c.index()?)?
+    defer sic.tasks.Reader.close(move reader)
+    let number = reader.snapshot.number(c.names[1]) ?? fail sic.tasks.Error.new("document_not_found", "Document `${c.names[1]}` not found.")
+    let pick = Pick.listed(words_in(p.root(), "fields"), is_set(p.root(), "retrieveVectors"), reader.snapshot)
+    push_document(reader.snapshot, number, mut pick, mut a.body)?
+}
+
+/// Adds the documents of all instances of the network, as if they were in one.
+priv fn Call.gather(c: Call, e: sic.tasks.Engine, uid: str, ask: Ask, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.tasks.Tasks } fails { sic.tasks.Error } {
+    if !c.r.patient { fail elsewhere() }
+    let (me, remotes) = e.remotes()
+    let whole = ask.clone()
+    whole.offset = 0
+    if ask.filter is .Some(f) { whole.filter = match read_filter(f, e.features(), "invalid_document_filter")? { .Some(x) => .Some(.Str { value: x.text() }), .None => .None } }
+    whole.limit = std.u64.saturating_add(ask.offset, ask.limit)
+    let sources: Vec<(u64, std.json.Value)> = []
+    let errands: Vec<Errand> = []
+    let places: Vec<u64> = []
+    for i in 0..remotes.len() {
+        if me == .Some(remotes[i].name.clone()) {
+            let own = std.bytes.Bytes.new()
+            let mine = whole.clone()
+            mine.filter = ask.filter.clone()
+            c.push_documents(e, uid, mine, true, mut own)?
+            sources.push((i, std.json.Value.parse_bytes(own.view_of()) ?? .Null))
+        } else {
+            errands.push(Errand { to: remotes[i].clone(), what: .Documents, index: uid.clone(), body: whole.json() })
+            places.push(i)
+        }
+    }
+    let absent: Vec<(str, sic.tasks.Error)> = []
+    let replies = ask_all(errands)
+    for k in 0..replies.len() {
+        match replies[k].answer { .Ok(v) => sources.push((places[k], v.clone())), .Err(x) => absent.push((replies[k].from.clone(), x.clone())) }
+    }
+    // Meilisearch wants to remember then that an instance is gone, which its free edition doesn't do.
+    if absent.any({ x => x.1.status() >= 500 }) { fail sic.tasks.Error.new("requires_enterprise_edition", "marking a remote as unavailable requires the Enterprise Edition") }
+    let total: u64 = 0
+    let lists: Vec<Vec<(u64, Vec<Mark>, std.json.Value)>> = []
+    for (i, v) in sources {
+        total += member(v, "total").as_u64() ?? 0
+        let list: Vec<(u64, Vec<Mark>, std.json.Value)> = []
+        for d in items_of(member(v, "results")) {
+            let place = d.get_view("_federation") ?? fail lacks("._federation")
+            let written = place.get_view("weightedScoreValues") ?? fail lacks("._federation.weightedScoreValues")
+            let marks: Vec<Mark> = []
+            for x in items_of(written) { marks.push(read_mark(x) ?? fail wrong_reply("could not parse weighted score values in the remote hit: ${x.encode()}")) }
+            list.push((i, move marks, d.clone()))
+        }
+        lists.push(list)
+    }
+    let all = merge_lists(lists) { a, b => match compare_lists(a.1, b.1) { .Some(.Greater) => true, .Some(.Equal) => a.0 < b.0, _ => false } }
+    out.push_str("{\"results\":[")
+    let from = std.num.min(ask.offset, all.len())
+    for i in from..std.num.min(whole.limit, all.len()) {
+        if i > from { out.push_byte(',') }
+        out.push_str(without(all[i].2, "_federation").encode())
+    }
+    out.push_str("],\"offset\":${ask.offset},\"limit\":${ask.limit},\"total\":$total")
+    if absent.len() > 0 { out.push_str(",\"remoteErrors\":${remote_errors(absent)}") }
+    out.push_byte('}')
+}
+
+/// An object without one of its members.
+fn without(v: std.json.Value, name: str) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { if keys[i] != name { out.push(keys[i], values[i].clone()) } }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// Adds the documents of an index. Another instance is told what they're sorted by.
+priv fn Call.push_documents(c: Call, e: sic.tasks.Engine, uid: str, ask: Ask, asked: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.tasks.Tasks } fails { sic.tasks.Error } {
     let filter: Option<sic.filter.Filter> = match ask.filter { .Some(f) => read_filter(f, e.features(), "invalid_document_filter")?, .None => .None }
     if ask.sort is .Some(all) { for s in all { if sort_complaint(s) is .Some(m) { fail sic.tasks.Error.new("invalid_document_sort", m) } } }
     let reader = e.read(uid)?
@@ -33,13 +103,40 @@ fn Call.read_documents(c: Call, e: sic.tasks.Engine, mut a: Answer) needs { std.
         total = found.len()
     }
     let pick = Pick.listed(ask.fields, ask.vectors, s)
-    a.body.push_str("{\"results\":[")
-    let some = sic.filter.Sort.prepare(s, ask.sort ?? []).list(s, found, ask.offset, ask.limit)
+    out.push_str("{\"results\":[")
+    let sort = sic.filter.Sort.prepare(s, ask.sort ?? [])
+    let some = sort.list(s, found, ask.offset, ask.limit)
     for i in 0..some.len() {
-        if i > 0 { a.body.push_byte(',') }
-        push_document(s, some[i], mut pick, mut a.body)?
+        if i > 0 { out.push_byte(',') }
+        push_document(s, some[i], mut pick, mut out)?
+        if !asked { continue }
+        out.truncate(out.len() - 1)
+        let text = s.document(some[i]) ?? .None
+        let json: std.json.Value = if text is .Some(t) { std.json.Value.parse(t) ?? .Null } else { .Null }
+        let id: Vec<std.json.Value> = leaves(json, s.primary() ?? "")
+        push_member(mut out, "_federation", "{\"weightedScoreValues\":${marks_json(sort_marks(s, sort, ask.sort ?? [], some[i], json))},\"id\":${if id.is_empty() { "null" } else { id[0].encode() }}}")
+        out.push_byte('}')
     }
-    a.body.push_str("],\"offset\":${ask.offset},\"limit\":${ask.limit},\"total\":$total}")
+    out.push_str("],\"offset\":${ask.offset},\"limit\":${ask.limit},\"total\":$total}")
+}
+
+/// What a document is sorted by, for comparing it with those of other instances: the best of its values.
+priv fn sort_marks(s: sic.index.Snapshot, sort: sic.filter.Sort, rules: [str], doc: u32, json: std.json.Value) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for r in rules {
+        let down = r.ends_with(":desc")
+        if r.starts_with("_geoPoint(") { out.push(.Distance { down, metres: sort.distance(s, r, doc) }); continue }
+        let best: Mark = .Value { down, value: .Null }
+        for v in leaves(json, r[0..r.rfind(":") ?? r.len()].clone()) {
+            for x in flat(v) {
+                let value: std.json.Value = match x { .Number { .. } => x.clone(), .Bool { value } => .Str { value: "$value" }, .Str { value } => .Str { value: folded(value) }, _ => continue }
+                let mark: Mark = .Value { down, value }
+                if compare_lists([mark.clone()], [best.clone()]) == .Some(.Greater) { best = mark }
+            }
+        }
+        out.push(best)
+    }
+    out
 }
 
 /// Which documents a request wants to read, and what of them.
@@ -49,8 +146,17 @@ priv struct Ask {
     fields: Option<Vec<str>>
     vectors: bool
     ids: Option<Vec<str>>
-    filter: Option<std.json.Value>
-    sort: Option<Vec<str>>
+    filter: Option<std.json.Value> = .None
+    sort: Option<Vec<str>> = .None
+    network: Option<bool> = .None
+}
+
+/// The same question for another instance.
+priv fn Ask.json(x: Ask) -> str {
+    let out: Vec<str> = ["\"offset\":${x.offset},\"limit\":${x.limit},\"retrieveVectors\":${x.vectors}"]
+    for (name, list) in [("fields", x.fields.clone()), ("ids", x.ids.clone()), ("sort", x.sort.clone())] { if list is .Some(all) { out.push("\"$name\":${std.json.encode(all)}") } }
+    if x.filter is .Some(f) { out.push("\"filter\":${f.encode()}") }
+    "{${std.text.join(out, ",")}}"
 }
 
 /// The name of a document, which may be a whole number. An error starts with `place`.
@@ -93,7 +199,7 @@ priv fn asked_by_body(r: Request) -> Ask fails { sic.tasks.Error } {
     }
     Ask {
         offset: whole_in(b.root(), "offset", 0), limit: whole_in(b.root(), "limit", 20), fields: texts_in(b.root(), "fields"), vectors: is_set(b.root(), "retrieveVectors")
-        ids, filter: value_in(b.root(), "filter"), sort: texts_in(b.root(), "sort")
+        ids, filter: value_in(b.root(), "filter"), sort: texts_in(b.root(), "sort"), network: some_flag(b.root(), "useNetwork")
     }
 }
 
