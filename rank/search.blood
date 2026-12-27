@@ -123,7 +123,7 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
     let max = graph.maximum(p, settings, rule)
     let literal = if rule == "exactness" { graph.literal(p) } else { Literal {} }
     let ranked: Vec<Place> = []
-    let words = Unjoined {}
+    let (follow, joins) = (rule == "words" && page.pairs.follows(p), Joins {})
     if rule == "proximity" && p.needs_visible(settings, q) {
         page.pairs.visible = Set.new<u64>()
         for row in rows { docs[row.row].mark(mut page.pairs.visible) }
@@ -133,10 +133,9 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
         if page.interrupt(s, settings, mut steps) { return }
         if page.edge != .Some(docs[row.row].id) && page.duplicate(s, q, docs[row.row].id) { continue }
         let win = evaluate(s, settings, q, p, graph, docs[row.row], rule, literal, page.pairs)
-        if rule == "words" && !p.primed.is_empty() && page.pairs.probed != std.u64.MAX { words.observe(docs[row.row], p, win) }
+        if follow { joins.add(docs[row.row]) }
         if win.cost < max { ranked.push(Place { row: row.row, win }) }
     }
-    if rule == "words" { page.pairs.probed |= words.joins(p) }
     let attribute = rule == "proximity" && settings.by_attribute
     let probes = Probes.new(if attribute { graph.paths.len() } else { 0 })
     // Stable sorting retains increasing internal numbers on every tie.
@@ -167,6 +166,7 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
             for i in start..end { if docs[ranked[i].row].id == last { page.edge = edge } }
             if page.edge.is_some() && (depth + 1 == page.upto || (geo && Source.distance(s, rule, last).is_some())) { page.stopped = true; return }
         }
+        if follow { page.pairs.probed |= joins.reach(p, ranked[start].win.cost) }
         let representative: Option<u32> = if geo { .Some(docs[ranked[start].row].id) } else { .None }
         details.push(Detail { rule: rule.clone(), rank: max - ranked[start].win.cost, maximum: max, representative })
         let group: Vec<Place> = []
@@ -208,14 +208,24 @@ fn Settings.over(settings: Settings, start: u64) -> bool {
     (std.perf.now_ns() - start) / 1000000 >= ms
 }
 
+// Which word goes first makes no difference to a single one, so there it's as good as the usual strategy, which has more shortcuts.
+fn Query.alone(q: Query, parsed: Parsed) -> Option<Query> {
+    if q.strategy != "frequency" || parsed.parts.len() != 1 { return .None }
+    let same = q.clone()
+    same.strategy = "last"
+    .Some(same)
+}
+
 fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) -> Answer {
     let start = settings.begin(q.started)
     let parsed = parse(Source.splitter(s), q, settings)
+    if q.alone(parsed) is .Some(same) { return run(s, settings, same, capacity) }
     if !parsed.negatives.is_empty() && Source.disk(s) is .Some(disk) {
         let kept: Only<S> = Only { all: s, disk, only: parsed.spared(disk, settings, q) }
         parsed.negatives.clear()
         return run_words(kept, settings, q, parsed, capacity, start)
     }
+    if reached(s, settings, q, parsed, capacity, start, false) is .Some((answer, _)) { return answer }
     run_words(s, settings, q, parsed, capacity, start)
 }
 
@@ -232,7 +242,7 @@ fn Parsed.spared(parsed: Parsed, disk: sic.index.Snapshot, settings: Settings, q
 
 fn run_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Answer {
     if ready(s, settings, q, parsed, capacity, start) is .Some(answer) { return answer }
-    if passing(s, settings, q, parsed, capacity, start) is .Some((answer, _)) { return answer }
+    if passing(s, settings, q, parsed, capacity, start) is .Some((answer, _, _)) { return answer }
     if q.threshold.is_none() && q.distinct.is_none() && Page.new(s, q, settings.maximum).limit == 0 && Source.disk(s) is .Some(disk) {
         return Answer { total: std.num.min(count_of(found(s, disk, settings, q, parsed, start)), settings.maximum) }
     }
@@ -245,6 +255,7 @@ fn ready<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
     if ranked_first(s, settings, q, parsed, start, false) is .Some((answer, _)) { return .Some(answer) }
     if by_column(s, settings, q, parsed, capacity, start, false) is .Some((answer, _)) { return .Some(answer) }
     if unlike(s, settings, q, parsed, capacity, start, false) is .Some((answer, _)) { return .Some(answer) }
+    if apart_by_level(s, settings, q, parsed, capacity, start, false) is .Some((answer, _)) { return .Some(answer) }
     if run_out(s, settings, q, parsed, start, false) is .Some((answer, _)) { return .Some(answer) }
     quick(s, settings, q, parsed, capacity, start)
 }
@@ -267,6 +278,45 @@ fn sorts_first(order: [str]) -> bool {
     !only_sorts(order[i..order.len])
 }
 
+/// The answer with a threshold where a sort comes before other rules and there's one word. Sorting changes no score, and one word means
+/// the same for these alone, so those that reach it can be ranked without the threshold. With `all` also what finds the documents that
+/// count. Pages without numbers only leave out what falls short before their last hit.
+fn reached<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, all: bool) -> Option<(Answer, Option<sic.filter.Finder>)> {
+    let .Some(threshold) = q.threshold else { return .None }
+    let .Some(disk) = Source.disk(s) else { return .None }
+    let plain = q.clone()
+    plain.threshold = .None
+    let order = rules(settings, plain, false)
+    let page = Page.new(s, q, settings.maximum)
+    if q.distinct.is_some() || parsed.parts.len() != 1 || !parsed.negatives.is_empty() || !sorts_first(order) { return .None }
+    let sorts = 0u64
+    while order[sorts].contains(":") { sorts += 1 }
+    // After the first sorts those that fall short have to come last among equal ones.
+    if !page.whole && (page.exhaustive || page.limit == 0 || sorts == 0 || order.slice(sorts, order.len()).any({ rule => rule.contains(":") })) { return .None }
+    let others = settings.clone()
+    others.rules.retain { rule => !rule.contains(":") && rule != "sort" }
+    let bare = plain.clone()
+    bare.sort = []
+    let .Some((_, ids, _)) = reaching(s, disk, others, bare, parsed, threshold, start) else { return .None }
+    let only = sic.filter.Finder.of(disk, ids)
+    let some: Only<S> = Only { all: s, disk, only: only.clone() }
+    let answer = run_words(some, settings, plain, parsed, capacity, start)
+    if page.whole || answer.degraded || answer.hits.len() < page.limit { return .Some((answer, .Some(only))) }
+    let windows = found(s, disk, settings, q, parsed, start)
+    let rest = windows.clone()
+    let _ = strike_out(mut rest, ids)
+    let low = members_of(rest)
+    low.push(answer.hits[page.limit - 1].doc)
+    let before = Vec.filled<Ordering>(low.len(), .Equal)
+    for rule in order.slice(0, sorts) {
+        let keys = Source.ranks(s, rule, low)
+        for i in 0..low.len() { if before[i] == .Equal { before[i] = keys[i].cmp(keys[low.len() - 1]) } }
+    }
+    let _ = strike_out(mut windows, [low[i] for i in 0..low.len() if before[i] == .Less])
+    answer.total = std.num.min(count_of(windows), settings.maximum)
+    .Some((answer, if all { .Some(sic.filter.Finder.among(disk, windows)) } else { .None }))
+}
+
 /// Whether a rule can leave documents out, which count all the same. With only some fields the places of words count wherever they
 /// are, so a document can take a way through the words that it doesn't have in these fields, and the next rule finds none for it.
 fn loses<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed) -> bool {
@@ -284,8 +334,8 @@ fn loses<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
 }
 
 /// The answer with a threshold, if enough of the first documents reach it. Those before the last hit that don't are left out of
-/// the total. If all that reach it were gone through, these come with it.
-fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Option<(Answer, Option<Vec<u32>>)> {
+/// the total and come with it. If all that reach it were gone through, these come as well, between the two.
+fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Option<(Answer, Option<Vec<u32>>, Vec<u32>)> {
     let .Some(threshold) = q.threshold else { return .None }
     let plain = q.clone()
     plain.threshold = .None
@@ -308,14 +358,14 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
     }
     let short = q.distinct.is_some() && Source.disk(s) is .Some(d) && page.seen.largest(d) < want
     if page.whole && Source.disk(s) is .Some(disk) && reaching(s, disk, settings, q, parsed, threshold, start, if short && parsed.parts.len() == 1 { std.u64.MAX } else { TOGETHER }) is .Some((answer, all, _)) {
-        if q.distinct.is_some() { return .Some((answer, .Some(all))) }
+        if q.distinct.is_some() { return .Some((answer, .Some(all), [])) }
         page.answer.total = std.num.min(all.len(), settings.maximum)
         plain.limit = std.num.min(page.offset + page.limit, page.answer.total)
-        if plain.limit <= page.offset { return .Some((page.answer, .Some(all))) }
+        if plain.limit <= page.offset { return .Some((page.answer, .Some(all), [])) }
         let .Some(first) = ready(s, settings, plain, parsed, capacity, start) else { return .None }
         if first.degraded { return .None }
         for h in first.hits { page.put(h.clone()) }
-        return .Some((page.answer, .Some(all)))
+        return .Some((page.answer, .Some(all), []))
     }
     let more = settings.clone()
     more.maximum = std.num.max(settings.maximum, want) + STEP
@@ -335,7 +385,7 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
                 page.put(h.clone())
             }
             page.answer.total = page.visited
-            return .Some((page.answer, .Some(ids)))
+            return .Some((page.answer, .Some(ids), []))
         }
     }
     for limit in [want, want + STEP] {
@@ -344,25 +394,25 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         if q.distinct.is_some() && page.exhaustive && !page.whole { plain.page = .Some(1); plain.per_page = .Some(limit) }
         let .Some(answer) = ready(s, more, plain, parsed, capacity, start) else { return .None }
         if answer.degraded { return .None }
-        let low = 0u64
+        let low: Vec<u32> = []
         for h in answer.hits {
             if page.visited == want {
                 // Nobody looks at the scores of those after a full page.
                 if !page.whole || h.score >= threshold { ids.push(h.doc) }
-            } else if h.score < threshold { low += 1 } else { page.put(h.clone()); ids.push(h.doc) }
+            } else if h.score < threshold { low.push(h.doc) } else { page.put(h.clone()); ids.push(h.doc) }
         }
         let all = answer.hits.len() < limit
         // Otherwise the first differing rule orders the
         // scores. Once one falls short, the rest fall short too.
-        if low != 0 && !sorted {
+        if !low.is_empty() && !sorted {
             if loses(s, settings, plain, parsed) { return .None }
             page.answer.total = page.visited
-            return .Some((page.answer, .Some(ids)))
+            return .Some((page.answer, .Some(ids), []))
         }
         if page.visited == want || all {
             // With distinct values whoever asked still leaves out blank ones that come again.
-            page.answer.total = if page.whole && !all { want } else if q.distinct.is_some() { answer.total } else { std.num.min(answer.total - low, settings.maximum) }
-            return .Some((page.answer, if all && !loses(s, settings, plain, parsed) { .Some(ids) } else { .None }))
+            page.answer.total = if page.whole && !all { want } else if q.distinct.is_some() { answer.total } else { std.num.min(answer.total - low.len(), settings.maximum) }
+            return .Some((page.answer, if all && !loses(s, settings, plain, parsed) { .Some(ids) } else { .None }, low))
         }
         page.visited = 0
         page.answer.hits.clear()
@@ -421,7 +471,7 @@ fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity:
     let graph = initial(s, plan, settings, q)
     let order = rules(settings, q, plan.count == 0)
     let words = anchors(s, plan, graph)
-    if plan.words.len() > 8 && !settings.by_attribute { plan.compact() }
+    if plan.words.len() > 8 && !settings.by_attribute && !q.tells_typos_apart(settings, order, plan.count) { plan.compact() }
     Search { start, anchors: words, plan, initial: graph, order, capacity }
 }
 
@@ -431,6 +481,7 @@ fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity:
 pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
     let start = settings.begin(q.started)
     let parsed = parse(Source.splitter(s), q, settings)
+    if q.alone(parsed) is .Some(same) { return matching(s, settings, same, emit) }
     if !parsed.negatives.is_empty() && Source.disk(s) is .Some(disk) {
         let kept: Only<S> = Only { all: s, disk, only: parsed.spared(disk, settings, q) }
         parsed.negatives.clear()
@@ -441,15 +492,19 @@ pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: 
 
 fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64,
     emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
-    if q.threshold.is_some() && Source.disk(s) is .Some(disk) && passing(s, settings, q, parsed, 4096, start) is .Some((answer, every)) {
+    if reached(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(only))) { return (answer, .Some(only)) }
+    if q.threshold.is_some() && Source.disk(s) is .Some(disk) && passing(s, settings, q, parsed, 4096, start) is .Some((answer, every, low)) {
         if every is .Some(ids) { return (answer, .Some(sic.filter.Finder.of(disk, ids))) }
         if Page.new(s, q, settings.maximum).whole {
             if reaching(s, disk, settings, q, parsed, q.threshold ?? 0.0, start) is .Some((_, ids, _)) { return (answer, .Some(sic.filter.Finder.of(disk, ids))) }
-        }
-        let plain = q.clone()
-        plain.threshold = .None
-        // Then the threshold changes nothing.
-        if !Page.new(s, q, settings.maximum).whole && !sorts_first(rules(settings, q, parsed.parts.is_empty())) {
+        } else if sorts_first(rules(settings, q, parsed.parts.is_empty())) {
+            let windows = found(s, disk, settings, q, parsed, start)
+            let _ = strike_out(mut windows, low)
+            return (answer, .Some(sic.filter.Finder.among(disk, windows)))
+        } else {
+            // The threshold changes nothing.
+            let plain = q.clone()
+            plain.threshold = .None
             let (same, found) = matching_kept(s, settings, plain, parsed, start, emit)
             answer.total = same.total
             return (answer, found)
@@ -459,6 +514,7 @@ fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parse
     if ranked_first(s, settings, q, parsed, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if by_column(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if unlike(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
+    if apart_by_level(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if run_out(s, settings, q, parsed, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if q.threshold.is_none() && q.distinct.is_none() && fast_order(settings, q, parsed, true).is_empty() && Source.disk(s) is .Some(disk) {
         let windows = found(s, disk, settings, q, parsed, start)
@@ -482,11 +538,11 @@ fn matching_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, pars
         // The bitmap pass emits all windows before it can decline ranking.
         // A fallback only has to find the page.
         if job.buckets(s, disk, settings, q, true, emit) is .Some(answer) { return answer }
-        return from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
+        return levelled(s, settings, q, parsed, 4096, start) ?? from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
     }
     if Source.disk(s) is .Some(disk) && reordered(s, disk, settings, q, parsed, 4096, start) is .Some((search, together)) {
         if search.buckets(s, disk, settings, q, true, emit, false, together) is .Some(answer) { return answer }
-        return from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
+        return levelled(s, settings, q, parsed, 4096, start) ?? from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
     }
     let job = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start)
     if job.independent(settings, q) {
