@@ -410,6 +410,11 @@ true > false
 "a".to_char()
 'a'.to_int()
 'a'.to_upper()
+'ß'.to_upper()
+'İ'.to_lower()
+let c = 'é'; c.make_upper(); c
+"Straße ŉ ΣΑΣ İ".to_upper()
+"Straße ŉ ΣΑΣ İ".to_lower()
 65.to_char()
 loop { break 5 }
 while false { }
