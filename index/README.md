@@ -218,6 +218,17 @@ or removing it with empty bytes rebuilds the affected index in the same commit.
 `s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
 those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.
 
+## Idle merges
+
+The writer takes consecutive segments that fit the working memory budget, up to 4 GiB.
+It counts keys, row maps, column ranks, field starts and a spelling cursor per input
+and worker. Stored records stream from their mappings. Large posting lists pass through
+three temporary streams. The input mappings have already closed their file descriptors.
+
+The largest segment in a group must cost at most four times the rest of the group
+together. A few edits can therefore merge with one another while leaving a large
+segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
+
 ## Space on disk
 
 Bytes per live document in SEG7, using the settings and files in [bench.py](../bench/bench.py).
