@@ -11,7 +11,7 @@ usual     what people get who change nothing. sic wants all words and drops some
           its total counts. Elasticsearch takes records with any of the words
 typos     sic's work: all words, with typos from 5 and 9 letters on, and the last one unfinished
 exact     Elasticsearch's work: all words as they are, also with a filter
-ask       `any` of race.py, but over HTTP: any of the words, ranked by BM25 on both sides, 10 whole records
+ask       `any` and `all` of race.py, but over HTTP: any of the words or all, ranked by BM25 on both sides, 10 whole records
 the rest  what race.py asks over HTTP, with the same requests: sic gets each word in quotes
 
 sic counts what it found up to 1,000 by itself, so Elasticsearch does the same in the rows without another word on it. It counts
@@ -31,7 +31,8 @@ FILTER = {"filter": True}
 ROWS = {r["name"]: r for r in (
     row("usual", None), row("usual, all counted", True), row("typos"), row("typos, all counted", True), row("exact"), row("exact, all counted", True),
     row("exact, not counted", False), row("exact, filter", **FILTER), row("exact, filter, all counted", True, **FILTER),
-    row("ask", False), row("ask, all counted", True), row("ask, filter", False, **FILTER))}
+    row("ask", False), row("ask, all counted", True), row("ask, filter", False, **FILTER),
+    row("ask, all words", False), row("ask, all words, all counted", True), row("ask, all words, filter", False, **FILTER))}
 CUT = WORK + "/cut"  # the name of a row for each answer sic gave before it was done, because its time was up
 # Everything goes back to what sic has by itself, but for the fields that can be searched, filtered and sorted by.
 USUAL = {"rankingRules": None, "pagination": None, "faceting": None, "typoTolerance": None, "prefixSearch": None}
@@ -39,11 +40,13 @@ ALL, EXACT = {"pagination": {"maxTotalHits": 1 << 30}}, {"typoTolerance": {"enab
 COUNTS = {name: {**r, "name": name} for name, r in race.ROWS.items() if "top" not in r}
 ROWS |= COUNTS
 # These are asked as in race.py.
-RACE = {**COUNTS, "ask": race.ROWS["any"], "ask, all counted": race.ROWS["any, total"], "ask, filter": race.ROWS["any, filter"]}
+RACE = {**COUNTS, "ask": race.ROWS["any"], "ask, all counted": race.ROWS["any, total"], "ask, filter": race.ROWS["any, filter"],
+        "ask, all words": race.ROWS["all"], "ask, all words, all counted": race.ROWS["all, total"], "ask, all words, filter": race.ROWS["all, filter"]}
 FACETS = {"faceting": {"maxValuesPerFacet": 100, "sortFacetValuesBy": {"*": "count"}}}
 SIC = [("as in race.py", {"rankingRules": ["sort"], **ALL, **FACETS}, list(COUNTS)), ("defaults", {}, ["usual", "typos"]), ("all counted", ALL, ["typos, all counted"]),
        ("exact", EXACT, ["exact", "exact, filter"]), ("exact, all counted", {**EXACT, **ALL}, ["exact, all counted", "exact, filter, all counted"]),
-       ("ask", {}, ["ask", "ask, filter"]), ("ask, all counted", ALL, ["ask, all counted"])]
+       ("ask", {}, ["ask", "ask, filter", "ask, all words", "ask, all words, filter"]),
+       ("ask, all counted", ALL, ["ask, all counted", "ask, all words, all counted"])]
 
 
 class Theirs(Plain):
@@ -97,6 +100,8 @@ class Copy(Ours):
             return super().request(row, q)
         if row["name"] in RACE:
             body = {"q": " ".join(q["words"]), "wordForms": False, "limit": limit, **({"filter": self.filter(q)} if "filter" in row else {})}
+            if not RACE[row["name"]]["any"]:
+                body["matchingStrategy"] = "all"
             return "POST", "/indexes/docs/ask", json.dumps(body)
         body = {"q": " ".join(q["words"]), "limit": limit, "attributesToRetrieve": ["title"]}
         if not row["any"]:
@@ -202,7 +207,7 @@ def main(called, folder=None):
         ours.arrange(called, name, settings)
         measured(ours, called, rows, asked)
         for row in rows:
-            if row not in RACE:
+            if row not in RACE or row.startswith("ask") and ROWS[row]["total"]:
                 totals(ours, theirs, called, row, asked)
 
 
