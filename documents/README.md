@@ -106,7 +106,8 @@ first digits aren't evenly spread, as in ids and scores, learning makes them
 part of the symbol.
 
 The previous word can select a short alphabet for the next one (`pairs.blood`).
-On a miss, the writer can refer back to one of the last
+If the last two words have an alphabet together, that one goes first
+(`triples.blood`). On a miss, the writer can refer back to one of the last
 64 less common dictionary words in the record (`known.blood`).
 
 A word that no alphabet has is spelled out. Each letter's odds depend on up to
