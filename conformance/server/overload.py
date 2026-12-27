@@ -3,9 +3,9 @@
 
     overload.py SERVER [--clients 200] [--waiting 5] [--each 1]
 
-Every client has a connection of its own and asks once, all at the same time, for something that takes a while. As many
-have to get their answer as may run (--each for every processor) and wait, and all others a 503. Which of them that is
-depends on chance in Meilisearch too, and so does the number by a few, since those who are done make room for others.
+Every client has a connection of its own and asks once, all at the same time, for something that takes a while.
+Meilisearch refuses at once all that may neither run (--each for every processor) nor wait. sic refuses those that
+have waited for 5 seconds while too many others still wait, see not-tested.md.
 """
 
 import argparse

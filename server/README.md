@@ -26,8 +26,9 @@ Chats have a thread each, up to 64 at once, since they wait for a model.
 
 While all quick threads are busy, requests wait in their sockets. `--experimental-search-queue-size` limits how
 many searches may: once there are more connections than searches may run and wait, the thread that closes late
-connections reads what arrives and lines it up ([line.blood](line.blood)). One search is refused with a 503 for
-each beyond the limit, and one that waited for more than `--experimental-drop-search-after` seconds when its turn comes.
+connections reads what arrives and lines it up ([line.blood](line.blood)). When the turn of a search comes, it's refused with a
+503 if it has waited for 5 seconds and there are still more than may wait, or if it has waited for more than
+`--experimental-drop-search-after` seconds. So many clients with quick searches all get their answers.
 With fewer connections it only looks every half second, for the time that they wait.
 
 ## Bodies

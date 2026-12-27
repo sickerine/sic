@@ -50,7 +50,7 @@ It holds that many uploads open that send a little at a time, and answers that a
 
     server/overload.py BINARY --clients 200 --waiting 5
 
-It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same, and their number about the same.
+It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same. When they come and how many there are differs, see not-tested.md.
 
 ## Folders that aren't its own
 
