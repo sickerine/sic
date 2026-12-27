@@ -152,9 +152,9 @@ drop the last word and do it again. Once every word is looked up, all
 shorter paths that go through the same documents are found in one pass.
 With more than 256 documents per window or 32,768 in all to go through,
 look up the rest too and use the walk over all windows. All this is only
-for searches where the first word as typed is in enough documents to reach
-the cap on total hits, or with `all`. Otherwise its spellings have to be
-counted anyway.
+for searches that may drop words and whose first word as typed is in enough
+documents to reach the cap on total hits. Otherwise its spellings have to
+be counted anyway.
 
 For sparse matches, start with the cheapest word that every winning path
 has to cover. Include each join that spans it and the rarer half of each
