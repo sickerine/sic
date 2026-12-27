@@ -360,9 +360,6 @@ def ask(kind, plan, name):
 def measure(engine, kind, plan, name):
     file = engine.folder + "/feed"
     out = {"engine": kind, "plan": plan, "set": name, "sent": feed(engine, name, file)}
-    if plan == "built-in":
-        os.makedirs(engine.data, exist_ok=True)
-        os.symlink(os.environ["MODELS"], engine.data + "/models")
     if hasattr(engine, "convert"):
         with open(file) as given, open(file + ".own", "w") as own:
             own.writelines(json.dumps(engine.convert(json.loads(line))) + "\n" for line in given)
@@ -373,6 +370,8 @@ def measure(engine, kind, plan, name):
         engine.start()
     else:
         engine.start()
+        if plan == "built-in":
+            os.symlink(os.environ["MODELS"], engine.data + "/models")
         engine.setup()
         before, began = engine.group.cpu(), machine.now()
         engine.load(file)
