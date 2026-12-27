@@ -4,8 +4,8 @@
     both.py MEILISEARCH SIC [--rounds N] [--seed N] [--kill] [--dumps] [--keep FOLDER]
     both.py MEILISEARCH SIC --from DUMP...
 
-Every round has a slow task first, so that both have the rest of the round in their queue before they
-look at it and have to group it alike. Then the tasks, batches, indexes, settings and documents of
+Every round has a task first that waits for an embedder of ours, so that both have the rest of the round
+in their queue before they look at it and have to group it alike. Then the tasks, batches, indexes, settings and documents of
 both are compared, and the answers to random questions about tasks. With --kill, sic is killed and
 started again at random moments. It then groups what's left anew, as Meilisearch does, so that batches
 aren't compared, and there are no requests that depend on what was done when they came. With --dumps, each round ends with a dump of each that a new server
@@ -15,6 +15,7 @@ of the other kind starts from. With --from, only servers started from those dump
 import argparse
 import contextlib
 import http.client
+import http.server
 import json
 import os
 import random
@@ -25,10 +26,44 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 KEY = "masterkeymasterkey"
+NETWORK = "--experimental-allowed-ip-networks", "127.0.0.1/32"
+
+
+class Gate:
+    """An embedder that answers nobody while it's shut."""
+
+    def __init__(self):
+        self.open, self.asked = threading.Event(), threading.Event()
+        gate = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                texts = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["texts"]
+                gate.asked.set()
+                gate.open.wait()
+                body = json.dumps({"rows": [[1] for _ in texts]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                with contextlib.suppress(OSError):
+                    self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.server.handle_error = lambda *_: None
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.embedder = {"source": "rest", "url": f"http://127.0.0.1:{self.server.server_port}", "dimensions": 1, "documentTemplate": "{{doc.id}}",
+                         "request": {"texts": ["{{text}}", "{{..}}"]}, "response": {"rows": ["{{embedding}}", "{{..}}"]}}
 
 
 class Server:
@@ -45,7 +80,11 @@ class Server:
         command = [str(self.program), "--db-path", "data", "--dump-dir", "dumps", "--snapshot-dir", "snapshots", "--http-addr",
                    f"127.0.0.1:{self.port}", "--no-analytics", "--master-key", KEY, "--experimental-contains-filter", "--log-level", "ERROR", "--max-indexing-threads", "1"]
         self.log = open(self.folder / "output", "ab")
-        self.process = subprocess.Popen([*command, *self.more, *more], cwd=self.folder, stdout=self.log, stderr=self.log)
+        self.process = subprocess.Popen([*command, *NETWORK, *self.more, *more], cwd=self.folder, stdout=self.log, stderr=self.log, start_new_session=True)
+        self.took = self.wait()
+
+    def wait(self):
+        """Waits until it answers and returns how long that took."""
         began = time.time()
         while True:
             try:
@@ -56,7 +95,7 @@ class Server:
             if self.process.poll() is not None or time.time() - began > 120:
                 sys.exit(f"{self.program} didn't start: {(self.folder / 'output').read_text()[-2000:]}")
             time.sleep(0.005)
-        self.took = time.time() - began
+        return time.time() - began
 
     def ask(self, method, path, body=None, kind="application/json"):
         data = body if body is None or isinstance(body, (bytes, str)) else json.dumps(body)
@@ -86,7 +125,8 @@ class Server:
         if self.connection:
             self.connection.close()
             self.connection = None
-        self.process.send_signal(how)
+        # sic is two processes, of which the first starts the second again.
+        (os.killpg if how == signal.SIGKILL else os.kill)(self.process.pid, how)
         self.process.wait()
         self.log.close()
 
@@ -235,6 +275,7 @@ def plain(x, since=""):
     if isinstance(x, list):
         return [plain(v, since) for v in x]
     if isinstance(x, str):
+        x = re.sub(r"^http://127\.0\.0\.1:\d+$", "gate", x)
         x = DUMP.sub(lambda m: "dump" if m[0] >= re.sub("[:-]", "", since).replace("T", "-") else m[0], x)
         return MOMENT.sub(lambda m: "moment" if m[0] >= since else m[0], x)
     return x
@@ -264,7 +305,7 @@ def differences(a, b, path=""):
 class Both:
     def __init__(self, options, folder):
         self.options, self.folder = options, Path(folder)
-        self.compared = self.failed = 0
+        self.compared = self.failed = self.rounds = 0
         self.since = ""
         self.servers = []
 
@@ -273,7 +314,10 @@ class Both:
         self.ours = Server(self.options.sic, self.folder / "ours")
         self.servers = [self.real, self.ours]
         for s in self.servers:
+            s.gate = Gate()
             s.ask("PATCH", "/experimental-features", {"editDocumentsByFunction": True})
+            s.ask("PATCH", "/indexes/blocker/settings", {"embedders": {"gate": s.gate.embedder}})
+            s.settle()
 
     def compare(self, real, ours, method, path, body=None):
         a, b = real.ask(method, path, body), ours.ask(method, path, body)
@@ -324,9 +368,12 @@ class Both:
         return good
 
     def round(self, r):
-        for s, words in ((self.real, self.options.slow), (self.ours, self.options.slow * 12)):
-            lines = (json.dumps({"id": i, "text": " ".join(f"w{int(r.random() * 50000)}" for _ in range(words))}) for i in range(self.options.block))
-            s.ask("POST", "/indexes/blocker/documents", "\n".join(lines).encode(), "application/x-ndjson")
+        for s in (self.real, self.ours):
+            s.gate.open.clear()
+            s.gate.asked.clear()
+            s.ask("POST", "/indexes/blocker/documents", [{"id": self.rounds}])
+            s.gate.asked.wait(60)
+        self.rounds += 1
         uids = self.real.ask("GET", "/tasks?limit=1")[1]["results"][0]["uid"]
         side = r.randrange(2)
         plan = [request(r, uids + 30, not self.options.no_edits, side, self.options.kill) for _ in range(r.choice([3, 10, 30]))]
@@ -336,15 +383,13 @@ class Both:
             answers.append([])
             for p in plan:
                 if killed and r.random() < 0.1:
-                    self.kill()
+                    self.kill(r)
                 answers[-1].append(s.ask(*p))
-            blocker = s.ask("GET", "/tasks?indexUids=blocker&limit=1")[1]["results"][0]
-            if blocker["status"] not in ("enqueued", "processing"):
-                print(f"the slow task took only {blocker['duration']} with {s.program.name}: raise --block or --slow")
+            s.gate.open.set()
             for i in range(8):
                 if killed and s.busy():
                     time.sleep(r.random() * r.choice([0.01, 0.1, i]))
-                    self.kill()
+                    self.kill(r)
         self.compared += len(plan)
         for p, a, b in zip(plan, *answers):
             found = list(differences(plain(a[1]), plain(b[1]))) if a[0] == b[0] else [("", a, b)]
@@ -360,9 +405,16 @@ class Both:
                 print(f"  {a and a.get('taskUid')} {method} {path} {json.dumps(body)[:200] if body is not None else ''}")
         return good
 
-    def kill(self):
-        self.ours.stop(signal.SIGKILL)
-        self.ours.start()
+    def kill(self, r):
+        """Kills sic, or only the process that does the work, which the other one then starts again."""
+        if r.random() < 0.7:
+            self.ours.stop(signal.SIGKILL)
+            self.ours.start()
+            return
+        child = subprocess.run(["pgrep", "-P", str(self.ours.process.pid)], capture_output=True, text=True).stdout.split()
+        for pid in child:
+            os.kill(int(pid), signal.SIGKILL)
+        self.ours.wait()
 
     def dumps(self, r):
         """Starts a server of each kind from the dump of each. Tasks that aren't done go along."""
@@ -410,8 +462,6 @@ def main():
     parser.add_argument("sic", type=lambda p: Path(p).expanduser().resolve())
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--seed", type=int, default=random.randrange(1 << 30))
-    parser.add_argument("--block", type=int, default=3000, help="documents of the slow task")
-    parser.add_argument("--slow", type=int, default=200, help="words in each, of which sic gets twelve times as many")
     parser.add_argument("--kill", action="store_true")
     parser.add_argument("--dumps", action="store_true")
     parser.add_argument("--from", dest="files", nargs="+", type=lambda p: Path(p).expanduser().resolve(), default=[])
