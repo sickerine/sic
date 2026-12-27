@@ -1,0 +1,554 @@
+namespace sic.tasks
+
+// The vectors of documents: those that come with them, and those that embedders make.
+//
+// An index keeps `_vectors` in its documents: for each embedder it has, an object with a list of vectors as
+// `embeddings`, and `regenerate`. Besides that, `generated` says that they didn't come with the document,
+// `renderingError` and `embeddingError` that making them failed, and `slots` which fragment each of them is of if
+// some are missing. What was sent for a name that's no embedder's stays as it was sent.
+
+/// An embedder during a write.
+struct Maker {
+    name: str
+    config: std.json.Value
+    /// Vectors only come with the documents.
+    manual: bool
+    dimensions: u64
+    /// Its settings before the write, and what their change asks for.
+    before: std.json.Value
+    change: sic.embedders.Change
+    prompt: sic.embedders.Prompt
+    prompt_before: sic.embedders.Prompt
+    fragments: Vec<str>
+    fragments_before: Vec<str>
+    endpoint: Option<sic.embedders.Endpoint>
+}
+
+/// Completes the documents of one write.
+struct Filler {
+    makers: Vec<Maker>
+    /// The names of the embedders that go.
+    gone: Vec<str>
+    searchable: Vec<str>
+    searchable_before: Vec<str>
+    /// The write changes settings, so documents come with the vectors they have.
+    rebuilds: bool
+    /// A document whose vectors can't be made is kept without them.
+    lenient: bool
+    /// How many documents had each field before.
+    fields: Vec<(str, u64)>
+}
+
+/// The vectors of a document for one embedder. A new document has none, and wants them made.
+priv struct Vectors {
+    rows: Vec<str> = []
+    /// The place of each vector's fragment among the embedder's.
+    slots: Vec<u64> = []
+    regenerate: bool = true
+    generated: bool = true
+    unrendered: bool = false
+    unembedded: bool = false
+}
+
+/// What was sent for one embedder.
+priv struct Sent {
+    /// Only the vectors, without `regenerate`.
+    bare: bool
+    regenerate: bool
+    /// The vectors as they were sent, if any.
+    raw: Option<str>
+}
+
+/// A vector to make: of which document, and in which slot it goes.
+priv struct Need { doc: u64, slot: u64, input: std.json.Value }
+
+priv fn wrong_vectors(id: str, why: str) -> sic.index.Error {
+    sic.index.Error { code: "invalid_vectors_type", message: "Bad embedder configuration in the document with id: `$id`. $why" }
+}
+
+priv fn as_index_error(e: sic.vector.Error) -> sic.index.Error { sic.index.Error { code: e.code.clone(), message: e.why.clone() } }
+
+/// Says which document a template doesn't work for.
+priv fn unrenderable(id: str, e: sic.vector.Error) -> sic.index.Error {
+    sic.index.Error { code: e.code.clone(), message: e.why.replace("missing field in document:", "missing field in document `$id`:") }
+}
+
+priv fn Maker.new(name: str, config: std.json.Value, dimensions: u64, before: std.json.Value) -> Maker needs { std.sys.Env } fails { sic.vector.Error } {
+    let (now_used, then_used) = (sic.embedders.for_use(config, false), sic.embedders.for_use(before, false))
+    let manual: bool = member_text(config, "source") == "userProvided"
+    let endpoint: Option<sic.embedders.Endpoint> = .None
+    if !manual {
+        let e = sic.embedders.Endpoint.new(config, false)?
+        e.dimensions = dimensions
+        endpoint = .Some(e)
+    }
+    Maker {
+        name: name.clone(), config: config.clone(), before: before.clone(), manual, endpoint, change: sic.embedders.changed(before, config)
+        dimensions, prompt: prompt_of(now_used)?, prompt_before: prompt_of(then_used)?
+        fragments: fragments_of(now_used), fragments_before: fragments_of(then_used)
+    }
+}
+
+priv fn prompt_of(config: std.json.Value) -> sic.embedders.Prompt fails { sic.vector.Error } {
+    sic.embedders.Prompt.parse(text_of(config, "documentTemplate") ?? default_template(), number_of(config, "documentTemplateMaxBytes") ?? 400)?
+}
+
+priv fn fragments_of(config: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value_of(config, "indexingFragments") is .Some(all) { for (name, _) in move members(all) { out.push(name.clone()) } }
+    out.sort()
+    out
+}
+
+/// Prepares a write to an index with these settings before and after it. `full` are the settings as they were made.
+fn Filler.new(before: sic.index.Settings, now: sic.index.Settings, full: std.json.Value, lenient: bool, move fields: Vec<(str, u64)>) -> Filler
+    needs { std.sys.Env } fails { sic.vector.Error }
+{
+    let old: std.json.Value = std.json.decode<std.json.Value>(before.embedders) ?? object_of([])
+    let new: std.json.Value = std.json.decode<std.json.Value>(now.embedders) ?? object_of([])
+    let all: std.json.Value = value_of(full, "embedders") ?? object_of([])
+    let makers: Vec<Maker> = []
+    let gone: Vec<str> = []
+    for (name, config) in move members(new) {
+        // What it takes to call the embedder isn't in the index.
+        makers.push(Maker.new(name, value_of(all, name) ?? config.clone(), number_of(config, "dimensions") ?? 0, value_of(old, name) ?? std.json.Value.Null)?)
+        if value_of(old, name) is .Some(x) { makers[makers.len() - 1].change = sic.embedders.changed(x, config) }
+    }
+    for (name, _) in move members(old) { if value_of(new, name) is .None { gone.push(name.clone()) } }
+    Filler { makers, gone, rebuilds: now != before, lenient, searchable: now.searchable.clone(), searchable_before: before.searchable.clone(), fields }
+}
+
+priv fn Filler.maker(f: Filler, name: str) -> Option<u64> {
+    for i in 0..f.makers.len() { if f.makers[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The `_vectors` that each document gets.
+fn Filler.fill(f: Filler, chunk: [sic.index.Pending], asked: Shared<Mutex<sic.embedders.Tally>>) -> Vec<Option<str>> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.index.Error } {
+    // What isn't for an embedder, as JSON by name.
+    let plain: Vec<Map<str, str>> = []
+    let sent: Vec<Vec<Option<Sent>>> = []
+    let had: Vec<Vec<Option<Vectors>>> = []
+    for p in chunk {
+        let kept: Map<str, str> = Map.new()
+        let given: Vec<Option<Sent>> = Vec.filled<Option<Sent>>(f.makers.len(), .None)
+        let old: Vec<Option<Vectors>> = Vec.filled<Option<Vectors>>(f.makers.len(), .None)
+        if p.old is .Some(json) { f.recall(json, f.rebuilds || p.partial, mut kept, mut old, mut given) }
+        if !f.rebuilds { f.receive(p, mut kept, mut given)? }
+        plain.push(move kept)
+        sent.push(move given)
+        had.push(move old)
+    }
+    // By embedder, then by document.
+    let made: Vec<Vec<Vectors>> = []
+    for m in 0..f.makers.len() {
+        let maker: view Maker = f.makers[m]
+        let all: Vec<Vectors> = []
+        let needs: Vec<Need> = []
+        for d in 0..chunk.len() {
+            let new: Vectors = if f.rebuilds { maker.rebuilt(f, chunk[d], d, had[d][m], sent[d][m], mut needs)? } else { maker.written(f, chunk[d], d, had[d][m], sent[d][m], mut needs)? }
+            all.push(move new)
+            if maker.manual && needs.len() > MISSING && !f.lenient { fail f.unprovided(maker, chunk[0..d + 1], chunk[needs[0].doc].key, MISSING - 1) }
+        }
+        if maker.manual && needs.len() > 0 && !f.lenient { fail f.unprovided(maker, chunk, chunk[needs[0].doc].key, needs.len() - 1) }
+        maker.embed(f.lenient, needs, asked, mut all)?
+        made.push(move all)
+    }
+    let out: Vec<Option<str>> = []
+    for d in 0..chunk.len() {
+        let parts: Vec<str> = []
+        let names: Vec<str> = plain[d].keys()
+        names.sort()
+        for name in names { parts.push("${std.json.encode(name)}:${plain[d].lookup(name) ?? ""}") }
+        for m in 0..f.makers.len() { parts.push("${std.json.encode(f.makers[m].name)}:${made[m][d].json(f.makers[m].fragments.len())}") }
+        out.push(if parts.len() == 0 { .None } else { .Some("{${std.text.join(parts, ",")}}") })
+    }
+    out
+}
+
+/// Reads the vectors a document had. When settings change, what was sent for a name that's a new embedder's counts
+/// as sent to it.
+priv fn Filler.recall(f: Filler, json: str, keeps: bool, mut kept: Map<str, str>, mut old: Vec<Option<Vectors>>, mut given: Vec<Option<Sent>>) {
+    let doc = std.json.Doc.parse(json) ?? return
+    let .Some(all) = doc.root().get("_vectors") else { return }
+    let cursor = all.fields()
+    while cursor.next(all) is .Some(field) {
+        let (name, node): (str, std.json.DocNode) = (std.text.from_utf8_lossy(field.key()), field.value)
+        let place: Option<u64> = f.maker(name)
+        if place is .Some(m) {
+            if f.makers[m].before.is_null() { if (try read_sent("", name, node)) is .Ok(x) { given[m] = .Some(x) } } else { old[m] = .Some(Vectors.read(node, f.makers[m].fragments_before.len())) }
+        } else if f.gone.contains(name) {
+            // Only what the documents came with outlives the embedder.
+            let v = Vectors.read(node, 0)
+            if !v.regenerate { kept.insert(name.clone(), "{\"regenerate\":false,\"embeddings\":[${std.text.join([as_floats(row) for row in v.rows], ",")}]}") }
+        } else if keeps { kept.insert(name.clone(), std.text.from_utf8_lossy(node.raw_bytes())) }
+    }
+}
+
+/// Reads the vectors that came with a document.
+priv fn Filler.receive(f: Filler, p: sic.index.Pending, mut kept: Map<str, str>, mut given: Vec<Option<Sent>>) fails { sic.index.Error } {
+    let doc = std.json.Doc.parse(p.new) ?? fail sic.index.Error { code: "internal", message: "A document is damaged." }
+    let .Some(all) = doc.root().get("_vectors") else { return }
+    if !all.is_object() { fail sic.index.Error { code: "internal", message: not_a_map(all) } }
+    let cursor = all.fields()
+    while cursor.next(all) is .Some(field) {
+        let (name, node): (str, std.json.DocNode) = (std.text.from_utf8_lossy(field.key()), field.value)
+        let s = read_sent(p.key, name, node)?
+        if f.maker(name) is .Some(m) { given[m] = .Some(move s) } else { kept.insert(name.clone(), s.json()) }
+    }
+}
+
+/// What Meilisearch says about vectors that are no object.
+priv fn not_a_map(v: std.json.DocNode) -> str {
+    "invalid type: ${sic.embedders.unexpected(v.to_value())}, expected a map at line 1 column ${if v.is_array() { 0 } else { v.raw_bytes().len() }}"
+}
+
+/// How long the text of an object is up to the colon after a key, that included.
+priv fn colon_after(node: std.json.DocNode, key: str) -> u64 {
+    let all: [u8] = node.raw_bytes()
+    let quoted: str = std.json.encode(key)
+    let at: u64 = (std.text.from_utf8_lossy(all).find(quoted) ?? 0) + quoted.len()
+    while at < all.len() && all[at] != ':' { at += 1 }
+    at + 1
+}
+
+/// How long it is up to the end of the key's value.
+priv fn value_after(node: std.json.DocNode, key: str, v: std.json.DocNode) -> u64 {
+    let all: [u8] = node.raw_bytes()
+    let at: u64 = colon_after(node, key)
+    while at < all.len() && all[at] <= ' ' { at += 1 }
+    at + v.raw_bytes().len()
+}
+
+priv fn read_sent(id: str, name: str, node: std.json.DocNode) -> Sent fails { sic.index.Error } {
+    let path: str = "._vectors.$name"
+    match node.kind() {
+        .Null => return Sent { bare: true, regenerate: false, raw: .None },
+        .Array => return Sent { bare: true, regenerate: false, raw: .Some(std.text.from_utf8_lossy(node.raw_bytes())) },
+        .Object => (),
+        kind => {
+            let raw: str = std.text.from_utf8_lossy(node.raw_bytes())
+            let what: str = match kind { .Bool => "boolean", .Str => "string", _ => if node.as_i64() is .Some(_) || node.as_u64() is .Some(_) { "integer" } else { "number" } }
+            fail wrong_vectors(id, "Expected `$path` to be an array of floats, an array of arrays of floats, or an object with at least the field `regenerate`, but got the $what `${node.as_str() ?? raw}`")
+        },
+    }
+    let regenerate: Option<bool> = .None
+    let raw: Option<str> = .None
+    let cursor = node.fields()
+    while cursor.next(node) is .Some(field) {
+        let (key, v): (str, std.json.DocNode) = (std.text.from_utf8_lossy(field.key()), field.value)
+        match key {
+            "regenerate" => {
+                if v.as_bool() is .None { fail wrong_vectors(id, "Could not parse `$path.regenerate`: invalid type: ${sic.embedders.unexpected(v.to_value())}, expected a boolean at line 1 column ${value_after(node, key, v)}") }
+                regenerate = v.as_bool()
+            },
+            "embeddings" => if !v.is_null() { raw = .Some(std.text.from_utf8_lossy(v.raw_bytes())) },
+            // Meilisearch has a message for this, but its parser stops at the colon first.
+            _ => fail wrong_vectors(id, "Could not parse `$path`: trailing characters at line 1 column ${colon_after(node, key)}"),
+        }
+    }
+    let .Some(again) = regenerate else {
+        fail wrong_vectors(id, "Missing field `$path.regenerate`\n  - note: `$path` must be an array of floats, an array of arrays of floats, or an object with field `regenerate`")
+    }
+    Sent { bare: false, regenerate: again, raw }
+}
+
+/// What the index keeps of it if no embedder has the name.
+priv fn Sent.json(s: Sent) -> str {
+    if s.bare { return s.raw.clone() ?? "[]" }
+    "{\"regenerate\":${s.regenerate},\"embeddings\":${s.raw ?? "null"}}"
+}
+
+priv fn raw_rows(node: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    if node.at(0) is .Some(first) {
+        if !first.is_array() { return [std.text.from_utf8_lossy(node.raw_bytes())] }
+        let cursor = node.elems()
+        while cursor.next(node) is .Some(x) { out.push(std.text.from_utf8_lossy(x.raw_bytes())) }
+    }
+    out
+}
+
+priv fn says(node: std.json.DocNode, key: str) -> bool { match node.get(key) { .Some(x) => x.as_bool() ?? false, .None => false } }
+
+/// Reads what an index has kept, for an embedder with so many fragments.
+priv fn Vectors.read(node: std.json.DocNode, fragments: u64) -> Vectors {
+    let v = Vectors { regenerate: says(node, "regenerate"), generated: says(node, "generated"), unrendered: says(node, "renderingError"), unembedded: says(node, "embeddingError") }
+    if node.get("embeddings") is .Some(x) { v.rows = raw_rows(x) }
+    if node.get("slots") is .Some(all) { for i in 0..all.len() { if all.at(i) is .Some(x) { v.slots.push(x.as_u64() ?? 0) } } } else { for i in 0..v.rows.len() { v.slots.push(i) } }
+    v
+}
+
+/// What the index keeps, for an embedder with so many fragments.
+priv fn Vectors.json(v: Vectors, fragments: u64) -> str {
+    let out: str = "{\"embeddings\":[${std.text.join(v.rows, ",")}],\"regenerate\":${v.regenerate}"
+    if v.generated {
+        out.push(",\"generated\":true")
+        if v.unrendered { out.push(",\"renderingError\":true") }
+        if v.unembedded { out.push(",\"embeddingError\":true") }
+        if fragments > 0 && v.rows.len() != fragments {
+            let slots: Vec<str> = []
+            for s in v.slots { slots.push("$s") }
+            out.push(",\"slots\":[${std.text.join(slots, ",")}]")
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Takes the vectors that were sent.
+priv fn Maker.taken(m: Maker, id: str, s: Sent) -> Vectors fails { sic.index.Error } {
+    let raw: str = s.raw ?? "[]"
+    let whole: std.json.Value = std.json.decode<std.json.Value>(if s.bare { raw } else { "{\"embeddings\":$raw,\"regenerate\":${s.regenerate}}" }) ?? std.json.Value.Null
+    let _ = sic.vector.Vectors.parse(id, m.name, whole, m.dimensions) catch { x => fail as_index_error(x) }
+    let doc = std.json.Doc.parse(raw) ?? fail wrong_vectors(id, "")
+    let rows: Vec<str> = raw_rows(doc.root())
+    let slots: Vec<u64> = []
+    for i in 0..rows.len() { slots.push(i) }
+    Vectors { rows, slots, regenerate: s.regenerate, generated: false }
+}
+
+/// The vectors of a document that was written.
+priv fn Maker.written(m: Maker, f: Filler, p: sic.index.Pending, doc: u64, had: Option<Vectors>, sent: Option<Sent>, mut needs: Vec<Need>) -> Vectors fails { sic.index.Error } {
+    if sent is .Some(s) {
+        if s.raw is .Some(_) || s.bare { return m.taken(p.key, s)? }
+        if !s.regenerate { return if p.old is .Some(_) { had.clone() ?? Vectors {} } else { Vectors { regenerate: false } } }
+    }
+    let .Some(old_json) = p.old else { return m.remade(f, p.key, p.new, doc, Vectors {}, false, mut needs)? }
+    let v: Vectors = had.clone() ?? Vectors {}
+    if !v.regenerate {
+        if sent is .None { return v }
+        return m.remade(f, p.key, p.new, doc, v, true, mut needs)?
+    }
+    m.updated(f, p.key, old_json, p.new, false, doc, v, mut needs)?
+}
+
+/// The vectors of a document after its embedder has changed.
+priv fn Maker.rebuilt(m: Maker, f: Filler, p: sic.index.Pending, doc: u64, had: Option<Vectors>, sent: Option<Sent>, mut needs: Vec<Need>) -> Vectors fails { sic.index.Error } {
+    if m.before.is_null() {
+        if sent is .Some(s) {
+            if s.raw is .Some(_) || s.bare { return m.taken(p.key, s)? }
+            if !s.regenerate { return Vectors { regenerate: false } }
+        }
+        return m.remade(f, p.key, p.new, doc, Vectors {}, false, mut needs)?
+    }
+    let v: Vectors = had.clone() ?? Vectors {}
+    if !v.regenerate || m.change == .None { return v }
+    if m.change == .All { return m.remade(f, p.key, p.new, doc, v, true, mut needs)? }
+    m.updated(f, p.key, p.new, p.new, true, doc, v, mut needs)?
+}
+
+/// Makes all vectors of a document. Those it had stay if they can't be made, unless they're to be cleared.
+priv fn Maker.remade(m: Maker, f: Filler, id: str, json: str, doc: u64, had: Vectors, clear: bool, mut needs: Vec<Need>) -> Vectors fails { sic.index.Error } {
+    let v: Vectors = had.clone()
+    v.regenerate = true
+    if clear || !had.generated { v.rows.clear(); v.slots.clear() }
+    v.generated = true
+    let root: std.json.Value = whole_of(json)
+    if m.fragments.len() > 0 {
+        for (slot, input) in move m.fragments_in(m.config, m.fragments, root)? { needs.push(Need { doc, slot, input }) }
+        return v
+    }
+    let made = try m.prompt.document(root) { key => is_searchable(f.searchable, key) }
+    match made {
+        .Ok(s) => {
+            v.unrendered = false
+            needs.push(Need { doc, slot: 0, input: text(s) })
+        },
+        .Err(x) => {
+            if !f.lenient { fail unrenderable(id, x) }
+            v.unrendered = true
+        },
+    }
+    v
+}
+
+/// Makes the vectors that change with a document, or with the settings.
+priv fn Maker.updated(m: Maker, f: Filler, id: str, old: str, new: str, settings: bool, doc: u64, had: Vectors, mut needs: Vec<Need>) -> Vectors fails { sic.index.Error } {
+    let v: Vectors = had.clone()
+    v.regenerate = true
+    v.generated = true
+    let (before, after): (std.json.Value, std.json.Value) = (whole_of(old), whole_of(new))
+    if m.fragments.len() > 0 {
+        // Nobody knows of which fragments the vectors are that came with a document.
+        if !had.generated { return m.remade(f, id, new, doc, had, true, mut needs)? }
+        let olds: Vec<(u64, std.json.Value)> = if settings { m.fragments_in(m.before, m.fragments_before, before)? } else { m.fragments_in(m.config, m.fragments, before)? }
+        let names: view Vec<str> = if settings { m.fragments_before } else { m.fragments }
+        v.rows.clear()
+        v.slots.clear()
+        for (slot, input) in move m.fragments_in(m.config, m.fragments, after)? {
+            let kept: Option<str> = .None
+            for (at, x) in olds { if names[at] == m.fragments[slot] && x == input { for i in 0..had.slots.len() { if had.slots[i] == at { kept = .Some(had.rows[i].clone()) } } } }
+            if kept is .Some(row) {
+                v.slots.push(slot)
+                v.rows.push(row)
+            } else { needs.push(Need { doc, slot, input }) }
+        }
+        return v
+    }
+    let earlier = if settings { try m.prompt_before.document(before) { key => is_searchable(f.searchable_before, key) } } else { try m.prompt.document(before) { key => is_searchable(f.searchable, key) } }
+    let old_text: Option<str> = match move earlier { .Ok(s) => .Some(s), .Err(_) => .None }
+    let made = try m.prompt.document(after) { key => is_searchable(f.searchable, key) }
+    match made {
+        .Ok(s) => {
+            v.unrendered = false
+            if !(old_text is .Some(o) && o == s) {
+                if !had.generated { v.rows.clear(); v.slots.clear() }
+                needs.push(Need { doc, slot: 0, input: text(s) })
+            }
+        },
+        .Err(x) => {
+            if !f.lenient { fail unrenderable(id, x) }
+            v.unrendered = true
+            v.rows.clear()
+            v.slots.clear()
+        },
+    }
+    v
+}
+
+priv fn whole_of(json: str) -> std.json.Value { std.json.decode<std.json.Value>(json) ?? std.json.Value.Null }
+
+fn is_searchable(names: [str], field: str) -> bool {
+    for n in names { if n == "*" || sic.index.matches_field(field, n) { return true } }
+    false
+}
+
+/// The fragments that can be made of a document, each with its slot.
+priv fn Maker.fragments_in(m: Maker, config: std.json.Value, names: [str], root: std.json.Value) -> Vec<(u64, std.json.Value)> fails { sic.index.Error } {
+    let out: Vec<(u64, std.json.Value)> = []
+    let found = sic.embedders.render_fragments(config, object_of([("doc", root.clone())]), false) catch { x => fail as_index_error(x) }
+    for x in found { for i in 0..names.len() { if names[i] == x.name { out.push((i, x.input.clone())) } } }
+    out
+}
+
+/// How many vectors are lost at most when one can't be made and that's all right.
+priv const TOGETHER: u64 = 40
+
+/// Asks for vectors and puts them into their documents.
+priv fn Maker.embed(m: Maker, lenient: bool, needs: [Need], asked: Shared<Mutex<sic.embedders.Tally>>, mut all: Vec<Vectors>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.index.Error } {
+    let at: u64 = 0
+    while at < needs.len() {
+        let end: u64 = if lenient { std.num.min(at + TOGETHER, needs.len()) } else { needs.len() }
+        let inputs: Vec<std.json.Value> = []
+        for n in needs[at..end] { inputs.push(n.input.clone()) }
+        let result = try m.ask(inputs, asked)
+        match move result {
+            .Ok(rows) => for i in 0..rows.len() {
+                let n: view Need = needs[at + i]
+                let place: u64 = 0
+                while place < all[n.doc].slots.len() && all[n.doc].slots[place] < n.slot { place += 1 }
+                if place < all[n.doc].slots.len() && all[n.doc].slots[place] == n.slot { all[n.doc].rows[place] = row_text(rows[i]) } else {
+                    all[n.doc].slots.insert(place, n.slot) ?? ()
+                    all[n.doc].rows.insert(place, row_text(rows[i])) ?? ()
+                }
+                all[n.doc].unembedded = false
+            },
+            .Err(x) => {
+                let start: str = "Error while generating embeddings: "
+                let why: str = if x.why.starts_with(start) { x.why[start.len()..x.why.len()].clone() } else { x.why.clone() }
+                if !lenient { fail sic.index.Error { code: "vector_embedding_error", message: "While embedding documents for embedder `${m.name}`: $why" } }
+                for n in needs[at..end] { all[n.doc].unembedded = true }
+            },
+        }
+        at = end
+    }
+}
+
+priv fn Maker.ask(m: Maker, inputs: [std.json.Value], asked: Shared<Mutex<sic.embedders.Tally>>) -> Vec<Vec<f32>> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
+    match m.endpoint { .Some(e) => e.embed_with(inputs, .None, asked)?, .None => fail sic.vector.Error { why: "no vectors provided" } }
+}
+
+/// The numbers of a vector as they are once an embedder had them.
+priv fn as_floats(row: str) -> str {
+    let out: Vec<str> = []
+    for x in items_of(std.json.decode<std.json.Value>(row) ?? std.json.Value.Null) {
+        let s: str = ""
+        std.text.push_f64_shortest(mut s, (x.as_f64() ?? 0.0).to_f32().to_f64())
+        out.push(s)
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn row_text(row: [f32]) -> str {
+    let out: str = "["
+    for i in 0..row.len() {
+        if i > 0 { out.push(",") }
+        std.text.push_f32_shortest(mut out, row[i])
+    }
+    out.push("]")
+    out
+}
+
+/// How many documents without vectors are looked for before giving up.
+priv const MISSING: u64 = 100
+
+/// The error for a document without vectors that only it could have brought, and so many others.
+priv fn Filler.unprovided(f: Filler, m: Maker, chunk: [sic.index.Pending], id: str, others: u64) -> sic.index.Error {
+    let name: str = m.name.clone()
+    let out: str = "While embedding documents for embedder `$name`: no vectors provided for document `$id`${if others > 0 { " and at least $others other document(s)" } else { "" }}\n- Note: `$name` has `source: userProvided`, so documents must provide embeddings as an array in `_vectors.$name`."
+    let fields: Map<str, u64> = Map.new()
+    let names: Map<str, u64> = Map.new()
+    if !f.rebuilds { for (field, count) in f.fields { fields.insert(field.clone(), count) } }
+    for p in chunk {
+        let doc = std.json.Doc.parse(p.new) ?? continue
+        for field in keys_of(doc.root()) { fields.insert(field.clone(), (fields.lookup(field) ?? 0) + 1) }
+        if f.rebuilds { continue }
+        if doc.root().get("_vectors") is .Some(all) { for x in keys_of(all) { if f.maker(x) is .None { names.insert(x.clone(), (names.lookup(x) ?? 0) + 1) } } }
+    }
+    let hints: str = ""
+    for (field, count) in similar(fields, "_vectors") { if !field.contains(".") { hints.push("\n- Hint: try replacing `$field` by `_vectors` in $count document(s).") } }
+    for (x, count) in similar(names, name) { hints.push("\n- Hint: try replacing `_vectors.$x` by `_vectors.$name` in $count document(s).") }
+    if hints == "" { hints = "\n- Hint: opt-out for a document with `_vectors.$name: null`" }
+    sic.index.Error { code: "vector_embedding_error", message: "$out$hints" }
+}
+
+priv fn keys_of(node: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    let cursor = node.fields()
+    while cursor.next(node) is .Some(field) { out.push(std.text.from_utf8_lossy(field.key())) }
+    out
+}
+
+/// The first two names that are one or two mistakes away from another.
+priv fn similar(names: Map<str, u64>, wanted: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for x in names.keys() { if x != wanted && sic.embedders.mistakes(x, wanted) <= 2 { out.push((x.clone(), names.lookup(x) ?? 0)) } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out.truncate(2)
+    out
+}
+
+/// How many vectors the documents of an index have, and how many documents have any.
+fn count_vectors(s: sic.index.Snapshot) -> (u64, u64) {
+    let embedders: std.json.Value = std.json.decode<std.json.Value>(s.settings().embedders) ?? object_of([])
+    let (vectors, documents): (u64, u64) = (0, 0)
+    for (name, _) in move members(embedders) {
+        for i in 0..s.segments() {
+            let segment = s.segment(i)
+            let .Some(bytes) = segment.attachment(name) else { continue }
+            let all: Vec<u32> = []
+            for w in 0..s.windows() { for doc in segment.documents(sic.index.Window.new(w)) { all.push(doc) } }
+            // These have exactly one vector for each document.
+            if sic.vector.clustered(bytes) {
+                vectors += all.len()
+                documents += all.len()
+                continue
+            }
+            let part = sic.vector.Part.open(bytes) ?? continue
+            let (row, last): (u64, Option<u32>) = (0, .None)
+            for doc in all {
+                while row < part.len() && part.entry(row).doc < doc { row += 1 }
+                while row < part.len() && part.entry(row).doc == doc {
+                    if part.row_matches(row, .Any, false) {
+                        vectors += 1
+                        if last != .Some(doc) { documents += 1 }
+                        last = .Some(doc)
+                    }
+                    row += 1
+                }
+            }
+        }
+    }
+    (vectors, documents)
+}
