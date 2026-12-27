@@ -34,7 +34,7 @@ priv fn Route.walk(mut r: Route, v: std.json.Value, at: str, nested: bool, mut p
         let repeated = false
         for i in 0..items.len() {
             if items[i].as_str() != .Some("{{..}}") { continue }
-            if nested { fail r.error(at.replace("[0]", ""), "\"{{..}}\" appears nested inside of a value that is itself repeated") }
+            if nested { fail r.error(at, "\"{{..}}\" appears nested inside of a value that is itself repeated") }
             if i != 1 { fail r.error(at, "\"{{..}}\" expected at position #1, but found at position #$i") }
             if r.repeat != "" { fail r.error(at, "Found \"{{..}}\", but it was already present in `${r.repeat}`") }
             repeated = true
@@ -43,15 +43,19 @@ priv fn Route.walk(mut r: Route, v: std.json.Value, at: str, nested: bool, mut p
         for i in 0..items.len() {
             if repeated && i == 1 { continue }
             path.push(if repeated && i == 0 { "*" } else { "$i" })
-            r.walk(items[i], "$at[$i]", nested || repeated, mut path)?
+            if repeated && i == 0 {
+                // What's repeated is told like a value of its own, and only seen from outside with its place.
+                let outside = std.mem.replace(mut r.found, "")
+                r.walk(items[0], at, true, mut path)?
+                if r.found == "" { fail r.error("$at[0]", "Expected \"${r.target}\" inside of the repeated value") }
+                r.found = "$at[0]${r.found[at.len()..r.found.len()]}"
+                if outside != "" { fail r.error(outside, "Found \"${r.target}\", but it was already present in `${r.found}` (repeated)") }
+            } else { r.walk(items[i], "$at[$i]", nested, mut path)? }
             path.truncate(path.len() - 1)
-            if repeated && i == 0 && !r.steps.contains("*") {
-                fail r.error("$at[0]", "Expected \"${r.target}\" inside of the repeated value")
-            }
         }
     } else if v.as_str() == .Some(r.target.clone()) {
         if r.found != "" {
-            let suffix = if r.steps.contains("*") { " (repeated)" } else { "" }
+            let suffix = if r.steps.contains("*") && !nested { " (repeated)" } else { "" }
             fail r.error(at, "Found \"${r.target}\", but it was already present in `${r.found}`$suffix")
         }
         r.found = at.clone()
@@ -77,14 +81,32 @@ pub struct Template {
 
 /// Validates the two templates together before any HTTP requests are issued.
 pub fn Template.new(request: std.json.Value, response: std.json.Value, fragments: bool) -> Template fails { sic.vector.Error } {
-    let input = route(request, "request", if fragments { "{{fragment}}" } else { "{{text}}" })?
+    let input = way_in(request, fragments)?
+    let output = way_out(response, input)?
+    Template { request: request.clone(), multiple: input.repeat != "", input, output }
+}
+
+priv fn way_in(request: std.json.Value, fragments: bool) -> Route fails { sic.vector.Error } {
+    route(request, "request", if fragments { "{{fragment}}" } else { "{{text}}" })?
+}
+
+priv fn way_out(response: std.json.Value, input: Route) -> Route fails { sic.vector.Error } {
     let output = route(response, "response", "{{embedding}}")?
     let multiple = input.repeat != ""
     if multiple != (output.repeat != "") {
         fail output.error("response", if multiple { "`response` has a single embedding, but `request` has multiple texts to embed" }
             else { "`response` has multiple embeddings, but `request` has only one text to embed" })
     }
-    Template { request: request.clone(), input, output, multiple }
+    output
+}
+
+/// Checks the templates of a change of settings. Unless it says whether there are fragments, the request may be for either.
+fn check_templates(request: std.json.Value, response: std.json.Value, fragments: Option<bool>) fails { sic.vector.Error } {
+    let input = match fragments {
+        .Some(known) => way_in(request, known)?,
+        .None => match try way_in(request, true) { .Ok(r) => r, .Err(_) => way_in(request, false)? },
+    }
+    if !response.is_null() { let _ = way_out(response, input)? }
 }
 
 priv fn inject(v: std.json.Value, path: [str], inputs: [std.json.Value]) -> std.json.Value {
@@ -120,38 +142,109 @@ pub fn Template.body(t: Template, inputs: [std.json.Value]) -> std.json.Value fa
     inject(t.request, t.input.steps, inputs)
 }
 
-priv fn extract(v: std.json.Value, path: [str], dimensions: u64, mut out: Vec<Vec<f32>>) fails { sic.vector.Error } {
-    if path.is_empty() {
-        if !v.is_array() { fail embedding_error("runtime error: expected an array of numbers") }
-        if dimensions != 0 && dimensions != v.len() {
-            fail embedding_error("runtime error: was expecting embeddings of dimension `$dimensions`, got embeddings of dimensions `${v.len()}`")
+/// A path as the messages show it.
+priv fn shown(path: [str]) -> str {
+    let out = "`response"
+    for p in path { out.push(if p.starts_with("k") { ".${p[1..p.len()]}" } else { "[$p]" }) }
+    out.push("`")
+    out
+}
+
+/// What a path leads to, by the last name in it.
+priv fn named(path: [str]) -> str {
+    let (name, place) = ("response", "")
+    let depth: u64 = 0
+    for p in path {
+        if p.starts_with("k") {
+            name = p[1..p.len()].clone()
+            depth = 0
+        } else {
+            place = p.clone()
+            depth += 1
         }
-        let row: Vec<f32> = []
-        for i in 0..v.len() {
-            let .Some(x) = (v.at(i) ?? .Null).as_f64() else { fail embedding_error("runtime error: expected a number") }
-            if !x.to_f32().is_finite() { fail embedding_error("runtime error: non-finite component") }
-            row.push(x.to_f32())
+    }
+    match depth {
+        0 => "`$name`",
+        1 => "item #$place inside `$name`",
+        2 => "item #$place inside nested array in `$name`",
+        _ => "item #$place inside nested array (${depth - 1} levels of nesting) in `$name`",
+    }
+}
+
+priv fn unextracted(why: str) -> sic.vector.Error { embedding_error("runtime error: error extracting embeddings from the response:\n  - $why") }
+
+priv fn mismatch(path: [str], at: u64, doing: str, v: std.json.Value) -> sic.vector.Error {
+    let step = if at < path.len() { path[at].clone() } else { "0" }
+    let expected = if step.starts_with("k") { "an object with key `${step[1..step.len()]}`" } else { "an array with at least ${(std.num.parse_u64(step) ?? 0) + 1} item(s)" }
+    let sent = match v { .List { .. } => "an array of size ${v.len()}", .Object { .. } => "an object with ${v.len()} field(s)", _ => v.encode() }
+    unextracted("in ${shown(path[0..at])}, while $doing, configuration expects ${named(path[0..at])} to be $expected but server sent $sent")
+}
+
+/// The value a path leads to.
+priv fn follow(root: std.json.Value, path: [str], doing: str) -> std.json.Value fails { sic.vector.Error } {
+    let v = root.clone()
+    for i in 0..path.len() {
+        let step = path[i]
+        if step.starts_with("k") {
+            let key = step[1..step.len()].clone()
+            let .Object { keys, .. } = v else { fail mismatch(path, i, doing, v) }
+            if v.get_view(key).is_none() {
+                let hint = ""
+                for j in 0..keys.len() {
+                    if mistakes(key, keys[j]) <= 2 {
+                        let near: Vec<str> = [p.clone() for p in path[0..i]]
+                        near.push("k${keys[j]}")
+                        hint = "\n  - Hint: ${named(path[0..i])} has key `${keys[j]}`, did you mean ${shown(near)} in embedder configuration?"
+                        break
+                    }
+                }
+                fail unextracted("in ${shown(path[0..i])}, while $doing, configuration expects key \"$key\", which is missing in response$hint")
+            }
+            v = value(v, key)
+        } else {
+            if !v.is_array() { fail mismatch(path, i, doing, v) }
+            let n = std.num.parse_u64(step) ?? 0
+            if n >= v.len() { fail unextracted("in ${shown(path[0..i])}, while $doing, configuration expects item #$step, which is missing in response") }
+            v = v.at(n) ?? .Null
         }
-        out.push(row)
-        return
     }
-    let step = path[0]
-    let tail = path[1..path.len()]
-    if step == "*" {
-        if !v.is_array() { fail embedding_error("runtime error: expected an array of embeddings") }
-        for i in 0..v.len() { extract(v.at(i) ?? .Null, tail, dimensions, mut out)? }
-    } else if step.starts_with("k") {
-        extract(value(v, step[1..step.len()]), tail, dimensions, mut out)?
-    } else {
-        extract(v.at(std.num.parse_u64(step) ?? 0) ?? .Null, tail, dimensions, mut out)?
+    v
+}
+
+priv fn row_at(root: std.json.Value, path: [str], doing: str, dimensions: u64) -> Vec<f32> fails { sic.vector.Error } {
+    let v = follow(root, path, doing)?
+    let start = "in ${shown(path)}, while $doing, expected ${named(path)} to be an array of numbers, but failed to parse server response:\n  - invalid type: "
+    if !v.is_array() { fail unextracted("$start${unexpected(v)}, expected a sequence") }
+    let row: Vec<f32> = []
+    for i in 0..v.len() {
+        let x = v.at(i) ?? .Null
+        let .Some(number) = x.as_f64() else { fail unextracted("$start${unexpected(x)}, expected f32") }
+        if !number.to_f32().is_finite() { fail embedding_error("runtime error: non-finite component") }
+        row.push(number.to_f32())
     }
+    if dimensions != 0 && dimensions != row.len() {
+        fail embedding_error("runtime error: was expecting embeddings of dimension `$dimensions`, got embeddings of dimensions `${row.len()}`")
+    }
+    row
 }
 
 /// Reads exactly the expected number of vectors. Zero dimensions allows a discovery request.
 pub fn Template.read(t: Template, response: std.json.Value, count: u64, dimensions: u64) -> Vec<Vec<f32>> fails { sic.vector.Error } {
+    let steps: view Vec<str> = t.output.steps
+    let star: u64 = 0
+    while star < steps.len() && steps[star] != "*" { star += 1 }
+    if star == steps.len() { return [row_at(response, steps[..], "extracting a single \"{{embedding}}\"", dimensions)?] }
+    let doing = "extracting the array of \"{{embedding}}\"s"
+    let all = follow(response, steps[0..star], doing)?
+    if !all.is_array() { fail mismatch(steps[0..star], star, doing, all) }
     let out: Vec<Vec<f32>> = []
-    extract(response, t.output.steps, dimensions, mut out)?
-    if out.len() != count { fail embedding_error("runtime error: expected $count embeddings, got ${out.len()}") }
+    for i in 0..all.len() { out.push(row_at(all.at(i) ?? .Null, steps[star + 1..steps.len()], "extracting item #$i from the array of \"{{embedding}}\"s", 0)?) }
+    if out.len() != count { fail embedding_error("runtime error: expected a response containing $count embeddings, got only ${out.len()}") }
+    for row in out {
+        if dimensions != 0 && dimensions != row.len() {
+            fail embedding_error("runtime error: was expecting embeddings of dimension `$dimensions`, got embeddings of dimensions `${row.len()}`")
+        }
+    }
     out
 }
 
