@@ -95,7 +95,7 @@ def warm(engine, asked, result, save):
     out = result["warm"] = {"start_seconds": engine.took, "floor": statistics.median(floor)}
     result["counts"], result["hits"] = {}, {}
     for kind in KINDS:
-        if kind not in engine.able:
+        if kind not in engine.able or kind not in asked:
             continue
         # What runs on Java or keeps things in memory needs a while to get fast.
         until = time.perf_counter() + 5
@@ -118,9 +118,9 @@ def cold(engine, asked, result, save):
     engine.start()
     out["start_seconds"] = engine.took
     engine.evict()
-    out["first"] = timed(engine, asked["word"][-1])[0]
+    out["first"] = timed(engine, next(iter(asked.values()))[-1])[0]
     for kind in KINDS:
-        if kind not in engine.able:
+        if kind not in engine.able or kind not in asked:
             continue
         times, reads, left = [], [], 0
         for q in asked[kind][-15:]:
