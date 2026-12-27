@@ -38,6 +38,8 @@ NUMBERS = {"taskUid", "batchUid", "uid", "from", "next", "total"}
 SIZES = {"databaseSize", "usedDatabaseSize", "rawDocumentDbSize", "avgDocumentSize", "indexSize", "usedIndexSize"}
 # Which of the documents without vectors is named depends on which is looked at first.
 UNNAMED = re.compile(r"(no vectors provided for document) `.*?`( and at least \d+ other document\(s\))?")
+# Meilisearch lists these without values once a document had them, even one that was refused.
+GHOST = re.compile(r"facetDistribution\._geo\.(lat|lng)$")
 # Of documents at the same distance, Meilisearch shows the place of one, and not always of the same.
 PLACE = re.compile(r"\._geoPoint\([^)]*\):(?:asc|desc)\.value\.(?:lat|lng)$")
 # With several embedders, chance decides which one's bad or missing vectors are complained about.
@@ -201,6 +203,8 @@ def differences(real, other, tolerance=0, at="", found=None):
     if isinstance(real, dict) and isinstance(other, dict):
         for name in [*real, *(name for name in other if name not in real)]:
             inner = f"{at}.{name}" if at else name
+            if GHOST.search(inner) and {str(real.get(name)), str(other.get(name))} == {"{}", "None"}:
+                continue
             if name not in other:
                 found.append((inner, real[name], "<missing>"))
             elif name not in real:
