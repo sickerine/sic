@@ -21,6 +21,8 @@ priv struct Block {
     top: Vec<u16>
     names: Vec<str>
     counts: Vec<u64>
+    /// By field, whether nothing in the block depends on its number.
+    unused: Vec<bool>
     records: Records
     fields: Vec<u16>
     columns: Vec<ColumnWriter>
@@ -41,7 +43,7 @@ fn Lines.line(lines: Lines, i: u64) -> [u8] from { lines } {
     lines.text[from..to]
 }
 
-priv fn read_block(rows: [Row], start: u64, end: u64, info: Manifest, model: sic.documents.Model, input: Option<Lines>)
+priv fn read_block(rows: [Row], start: u64, end: u64, info: Manifest, model: sic.documents.Model, input: Option<Lines>, encode: bool = true)
     -> Block fails { Error } {
     let m = Manifest.new()
     m.settings = info.settings.clone()
@@ -79,12 +81,13 @@ priv fn read_block(rows: [Row], start: u64, end: u64, info: Manifest, model: sic
                     if sorted.len() != json.len() { fail damaged("input size") }
                     parse_object(mut doc, sorted)?
                     x.row(mut fields, mut m, i.to_u32(), row.number, row.key, doc.root(), order)?
-                    records.add(model, sorted)?
+                    if encode { records.add(model, sorted)? }
                     continue
                 }
             }
             x.row(mut fields, mut m, i.to_u32(), row.number, row.key, doc.root(), row.order)?
         }
+        if !encode { continue }
         if embedded && !json.is_empty() {
             records.add(model, omit_components(doc.root(), x.vectors)?)?
         } else { records.add(model, json)? }
@@ -92,8 +95,8 @@ priv fn read_block(rows: [Row], start: u64, end: u64, info: Manifest, model: sic
     for i in 0..x.columns.len() { x.columns[i].end() }
     let words = x.inverted.sort()
     let Manifest { names, counts, .. } = move m
-    let Extract { numbers, columns, vectors, shapes, .. } = move x
-    Block { top, names, counts, records, fields: numbers, columns, words, vectors, shapes }
+    let Extract { numbers, columns, vectors, shapes, unused, .. } = move x
+    Block { top, names, counts, unused, records, fields: numbers, columns, words, vectors, shapes }
 }
 
 priv fn blocks(rows: [Row], mut st: Generation, mut fields: Fields, input: Option<Lines>) -> Vec<Block> needs { std.tasks.Tasks } fails { Error } {
@@ -113,16 +116,33 @@ priv fn blocks(rows: [Row], mut st: Generation, mut fields: Fields, input: Optio
         for id in b.top { let _ = fields.id(mut st.info, b.names[id.to_u64()])? }
         result.push(move b)
     }
+    let moved: Vec<u64> = []
     for i in 0..result.len() {
-        let retry = result[i].top.any({ id => fields.ids.lookup(result[i].names[id.to_u64()]) != .Some(id) })
-        if !retry {
-            for j in known..result[i].names.len() {
-                if fields.id(mut st.info, result[i].names[j])?.to_u64() != j { retry = true }
+        if result[i].top.any({ id => fields.ids.lookup(result[i].names[id.to_u64()]) != .Some(id) }) {
+            // The records have their fields in another order too.
+            result[i] = read_block(rows, rows.len() * i / n, rows.len() * (i + 1) / n, st.info, st.model()?, input)?
+        }
+        let same = true
+        for j in known..result[i].names.len() {
+            if fields.id(mut st.info, result[i].names[j])?.to_u64() != j && j < result[i].unused.len() && !result[i].unused[j] { same = false }
+        }
+        if !same { moved.push(i) }
+    }
+    // By now all names have their numbers.
+    if !moved.is_empty() {
+        let again = {
+            let model = st.model()?
+            let info = st.info
+            std.tasks.run_workers(moved.len()) { k =>
+                try read_block(rows, rows.len() * moved[k] / n, rows.len() * (moved[k] + 1) / n, info, model, input, false)
             }
         }
-        if retry {
-            result[i] = read_block(rows, rows.len() * i / n, rows.len() * (i + 1) / n, st.info, st.model()?, input)?
-            for j in st.info.names.len()..result[i].names.len() { let _ = fields.id(mut st.info, result[i].names[j])? }
+        let k = 0u64
+        for answer in move again {
+            let b = match move answer { .Ok(block) => move block, .Err(e) => fail e }
+            b.records = std.mem.replace(mut result[moved[k]].records, Records {})
+            result[moved[k]] = move b
+            k += 1
         }
     }
     // A direct append can still fall back to the regular writer until
@@ -133,22 +153,21 @@ priv fn blocks(rows: [Row], mut st: Generation, mut fields: Fields, input: Optio
     result
 }
 
+// A block has columns only for the names it met, so the same field can be at another place in each.
 priv fn columns(blocks: [Block], docs: u32) -> Vec<EncodedColumn> needs { std.tasks.Tasks } {
-    let widest: u64 = 0
-    for i in 1..blocks.len() {
-        if blocks[i].columns.len() > blocks[widest].columns.len() { widest = i }
-    }
-    let jobs: Vec<u64> = []
-    for i in 0..blocks[widest].columns.len() {
-        for b in blocks {
-            if i < b.columns.len() && (!b.columns[i].docs.is_empty() || !b.columns[i].bare.is_empty()) { jobs.push(i); break }
+    let fields: Vec<u16> = []
+    for b in blocks {
+        for i in 0..b.columns.len() {
+            if !b.columns[i].docs.is_empty() || !b.columns[i].bare.is_empty() { fields.push(b.fields[i]) }
         }
     }
-    std.tasks.par_map_dynamic(jobs, 1, { i =>
-        let out = EncodedColumn { field: blocks[widest].fields[i] }
+    fields.sort()
+    fields.dedup()
+    std.tasks.par_map_dynamic(fields, 1, { field =>
+        let out = EncodedColumn { field }
         let combined = ColumnWriter.new()
         for b in blocks {
-            if i < b.columns.len() { combined.append(b.columns[i]) }
+            if (try b.fields.binary_search(field)) is .Ok(i) { combined.append(b.columns[i]) }
         }
         combined.finish(docs, mut out.bytes)
         out
