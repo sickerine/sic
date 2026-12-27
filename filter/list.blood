@@ -45,7 +45,8 @@ pub fn Finder.list(f: Finder, s: sic.index.Snapshot, w: Page) -> Listed {
     if w.only is .Some(some) { found = found.and(some) }
     if w.like is .Some(d) { found = found.and(sort.tied(s, d)) }
     if w.distinct is .Some(field) { return sort.unlike(s, found, field, w) }
-    let (docs, nearest) = sort.order_alone(s, found, w.offset, w.limit)
+    let most = std.num.min(s.len(), w.offset.saturating_add(w.limit))
+    let (docs, nearest) = if w.offset < most && sort.climb(s, found, most, tries(s)) is .Some(piles) { sort.finish(s, piles, w.offset, most) } else { sort.order_alone(s, found, w.offset, w.limit) }
     Listed { docs, nearest, total: count_upto(s, found, w.most), found: .Some(found) }
 }
 
@@ -142,17 +143,19 @@ fn Within.upto(x: Within, key: u32, same: bool) -> Node {
 fn Within.no_later(x: Within, v: Value) -> Node {
     if v.kind == .Nothing { return .All }
     match x {
-        .Field { field, column, down } => {
-            let numbers = v.kind == .Number
-            let p = if numbers { column.past_number(v.number, !down) } else { column.past_key(v.text, !down) }
-            if !down { return values(column, field, [(0, p)]) }
-            values(column, field, if numbers { [(p, column.numbers)] } else { [(0, column.numbers), (p, column.values)] })
-        }
+        .Field { field, column, down } => values(column, field, no_later(column, down, v))
         .Point { down, .. } => {
             let metres = v.number.to_u32()
             x.upto(if down { FURTHEST - metres } else { metres }, true)
         }
     }
+}
+
+/// The places of the values that come no later than one from another segment.
+fn no_later(c: sic.index.Column, down: bool, v: Value) -> Vec<(u32, u32)> {
+    let numbers = v.kind == .Number
+    let p = if numbers { c.past_number(v.number, !down) } else { c.past_key(v.text, !down) }
+    if !down { [(0, p)] } else if numbers { [(p, c.numbers)] } else { [(0, c.numbers), (p, c.values)] }
 }
 
 /// The best rows of a segment.
@@ -304,11 +307,16 @@ fn Better.mark(mut b: Better, p: Pile, rules: [Within], s: sic.index.Segment, ro
         b.made = p.changes
         b.ready = true
     }
-    let later = rows.first > p.worst[p.n]
+    let last = p.worst[p.n]
     out.clear()
     for _ in 0..sic.index.run_size(rows.len()) { out.push(0) }
-    if p.n == 1 && later && !rules[0].is_point() { b.above.add(s, rows.from, rows.len(), mut room, mut out) }
-    else { b.same.add(s, rows.from, rows.len(), mut room, mut out) }
+    if p.n > 1 || rules[0].is_point() { b.same.add(s, rows.from, rows.len(), mut room, mut out); return }
+    // One that's as good counts only if it comes before the last one in the pile.
+    if rows.first <= last {
+        b.same.add(s, rows.from, rows.len(), mut room, mut out)
+        if last < rows.end { sic.index.cut_run(mut out, (last - rows.from).to_u64()) } else { return }
+    }
+    b.above.add(s, rows.from, rows.len(), mut room, mut out)
 }
 
 /// What the first rule sorts by in the last of the rows asked for, from the segment where that's the best.
@@ -323,18 +331,51 @@ fn Sort.enough(x: Sort, s: sic.index.Snapshot, piles: [Pile]) -> Option<Value> {
     best
 }
 
-/// The `i`th of `n` numbers when they are gone through from the last down in steps of `step`, and then those between.
-fn apart(n: u64, step: u64, i: u64) -> u64 requires i < n {
+/// The `i`th of `n` numbers when they are gone through in steps of `step`, and then those between, from the last down if `back`.
+fn apart(n: u64, step: u64, i: u64, back: bool) -> u64 requires i < n {
     let whole = n / step
     let rest = n % step
     // The first `rest` rounds have one more than the others.
     let long = rest * (whole + 1)
     let (round, at) = if i < long { (i / (whole + 1), i % (whole + 1)) } else { (rest + (i - long) / whole, (i - long) % whole) }
-    n - 1 - round - at * step
+    let k = round + at * step
+    if back { n - 1 - k } else { k }
+}
+
+/// Whether what comes first in the order is rather among the later ones of the documents found, going by a few of them. Not if those
+/// are all equal. If looking for them isn't free it goes by any documents.
+fn Sort.is_late<C: Documents>(x: Sort, s: sic.index.Snapshot, found: C) -> bool {
+    let j = 0u64
+    for i in 1..s.segments() { if s.segment(i).docs > s.segment(j).docs { j = i } }
+    let n = std.num.min(s.windows(), 4)
+    if s.segments() == 0 || n == 0 { return false }
+    let segment = s.segment(j)
+    let rules = x.within(segment)
+    if rules.is_empty() { return false }
+    let free = !(found.known(s) is .Nothing)
+    let (bits, run, keys) = (Vec.filled<u64>(1024, std.u64.MAX), Vec.new<u8>(), Vec.new<u32>())
+    for i in 0..n {
+        let w = sic.index.Window.new(s.windows() * (2 * i + 1) / (2 * n))
+        let .Some(rows) = rows_in(segment, w) else { continue }
+        if free && !found.window(s, w, mut bits) { continue }
+        rows.of_documents(segment, bits, w, mut run)
+        let (words, parts) = (run.len() / 8, 32 / n)
+        for part in 0..parts {
+            for k in words * part / parts..words * (part + 1) / parts {
+                let b = std.bytes.load_u64_le(run, k * 8)
+                if b == 0 { continue }
+                keys.push(rules[0].key(rows.from + (k * 64 + b.trailing_zeros()).to_u32()))
+                break
+            }
+        }
+    }
+    let best = [std.u32.MAX; 2]
+    for i in 0..keys.len() { let half = i * 2 / keys.len(); best[half] = std.num.min(best[half], keys[i]) }
+    best[1] < best[0]
 }
 
 /// Goes through some windows.
-fn Sort.pile<C: Documents + std.Shareable>(x: Sort, s: sic.index.Snapshot, windows: [u64], found: C, move start: Vec<Pile>) -> Vec<Pile> {
+fn Sort.pile<C: Documents + std.Shareable>(x: Sort, s: sic.index.Snapshot, windows: [u64], found: C, back: bool, move start: Vec<Pile>) -> Vec<Pile> {
     let piles = start
     let rules: Vec<Vec<Within>> = [x.within(s.segment(j)) for j in 0..s.segments()]
     let better: Vec<Better> = [Better { above: .All, same: .All, made: std.u64.MAX, ready: false } for _ in rules]
@@ -361,8 +402,8 @@ fn Sort.pile<C: Documents + std.Shareable>(x: Sort, s: sic.index.Snapshot, windo
             rows.of_documents(segment, bits, w, mut run)
             let many = run.len() / 8
             for part in 0..many {
-                // Every sixteenth first, from the end, so that rows that get better and better don't all go in the pile.
-                let k = apart(many, 16, part)
+                // Every sixteenth first, so that rows that get better and better don't all go in the pile.
+                let k = apart(many, 16, part, back)
                 let b = std.bytes.load_u64_le(run, k * 8)
                 if b == 0 { continue }
                 if n > 0 && (piles[j].full() || better[j].ready) {
@@ -395,12 +436,13 @@ pub fn Sort.list<C: Documents + std.Shareable>(x: Sort, s: sic.index.Snapshot, f
     // A few windows from all over give an idea of what's good enough.
     let (some, others) = (Vec.new<u64>(), Vec.new<u64>())
     for i in 0..s.windows() { if s.windows() > 16 && i % (s.windows() / 8) == s.windows() / 16 { some.push(i) } else { others.push(i) } }
-    if !some.is_empty() { piles = x.pile(s, some, found, move piles) }
+    let back = x.is_late(s, found)
+    if !some.is_empty() { piles = x.pile(s, some, found, back, move piles) }
     let n = std.num.min(std.tasks.Tasks.width(), others.len())
     let threads: Vec<u64> = [i for i in 0..n]
     let done = std.tasks.par_map(threads) { i =>
         let own: Vec<Pile> = [p.after() for p in piles]
-        x.pile(s, others.slice(others.len() * i / n, others.len() * (i + 1) / n), found, move own)
+        x.pile(s, others.slice(others.len() * i / n, others.len() * (i + 1) / n), found, back, move own)
     }
     for d in done { for j in 0..piles.len() { piles[j].join(d[j]) } }
     x.finish(s, move piles, offset, most).0
@@ -418,7 +460,8 @@ fn Sort.order_alone<C: Documents + std.Shareable>(x: Sort, s: sic.index.Snapshot
     if x.rules.is_empty() { return (unsorted(s, found, offset, limit), []) }
     if found.known(s) is .Few(all) { return x.few(s, all, offset, most) }
     let piles: Vec<Pile> = [Pile.new(x.within(s.segment(j)), most) for j in 0..s.segments()]
-    x.finish(s, x.pile(s, [apart(s.windows(), 8, i) for i in 0..s.windows()], found, move piles), offset, most)
+    let back = x.is_late(s, found)
+    x.finish(s, x.pile(s, [apart(s.windows(), 8, i, back) for i in 0..s.windows()], found, back, move piles), offset, most)
 }
 
 /// Sorts these documents, which are in order.
