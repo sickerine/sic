@@ -8,6 +8,8 @@ medians of the rounds, in the order of the servers. The folders go below FOLDER,
 """
 import argparse, json, multiprocessing, os, shutil, signal, socket, statistics, subprocess, tempfile, time
 
+from bench import clock
+
 
 class Line:
     """A connection that sends a request and reads the answer with as little of its own as Python allows."""
@@ -41,7 +43,7 @@ class Server:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
-        began = time.perf_counter()
+        began = clock()
         with open(f"{self.folder}/output", "ab") as out:
             self.process = subprocess.Popen([self.program, "--db-path", "data", "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--log-level", "ERROR"],
                                             cwd=self.folder, stdout=out, stderr=out, start_new_session=True)
@@ -49,9 +51,9 @@ class Server:
             try:
                 self.line = Line(self.port)
                 self.line.ask(b"GET", b"/health")
-                return time.perf_counter() - began
+                return clock() - began
             except OSError:
-                if self.process.poll() is not None or time.perf_counter() - began > 300:
+                if self.process.poll() is not None or clock() - began > 300:
                     raise SystemExit(f"{self.program} didn't start: {open(f'{self.folder}/output').read()[-2000:]}")
                 time.sleep(0.0002)
 
@@ -91,19 +93,19 @@ def together(port, lines, count, first):
         p.start()
     for _ in senders:
         ready.acquire()
-    began = time.perf_counter()
+    began = clock()
     go.set()
     for p in senders:
         p.join()
-    return time.perf_counter() - began
+    return clock() - began
 
 
 def median_ms(line, path, n=50):
     took = []
     for _ in range(n):
-        began = time.perf_counter()
+        began = clock()
         line.ask(b"GET", path)
-        took.append(time.perf_counter() - began)
+        took.append(clock() - began)
     return statistics.median(took) * 1e3
 
 
@@ -113,19 +115,19 @@ def measure(program, folder, options):
     s.line.ask(b"POST", b"/indexes", b'{"uid":"films","primaryKey":"id"}')
     one = []
     for i in range(50):
-        began = time.perf_counter()
+        began = clock()
         uid = json.loads(s.line.ask(b"POST", b"/indexes/films/documents", b'[{"id":%d,"title":"first"}]' % i))["taskUid"]
         while b'"succeeded"' not in s.line.ask(b"GET", b"/tasks/%d" % uid):
             pass
-        one.append(time.perf_counter() - began)
+        one.append(clock() - began)
     out["one document until done (ms)"] = statistics.median(one) * 1e3
     n, first = options.tasks, 1000
     for lines in (1, 16):
-        began = time.perf_counter()
+        began = clock()
         out[f"accepted a second, {lines} connections"] = n / together(s.port, lines, n // lines, first)
         while s.left():
             time.sleep(0.002)
-        out[f"done a second, {lines} connections"] = n / (time.perf_counter() - began)
+        out[f"done a second, {lines} connections"] = n / (clock() - began)
         first += n
     out["newest 20 tasks (ms)"] = median_ms(s.line, b"/tasks")
     out["tasks that failed (ms)"] = median_ms(s.line, b"/tasks?statuses=failed")
