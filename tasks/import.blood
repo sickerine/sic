@@ -12,7 +12,11 @@ fn Options.start(o: Options) -> bool needs { std.sys.Fs, http.Client, std.sys.En
         match try o.fill(path) {
             .Ok(_) => return o.snapshot is .None,
             .Err(e) => {
-                for name in ["indexes", "files", "scratch", "log.new"] { let _ = try std.sys.Fs.remove_tree("${o.dir}/$name") }
+                // The log may have its name already, and has to be gone before what it tells about.
+                let _ = try std.sys.Fs.remove("${o.dir}/log")
+                let _ = try sync_dir("${o.dir}/log")
+                if std.sys.Fs.exists("${o.dir}/log") ?? true { fail e }
+                for name in ["indexes", "files", "scratch", "log.new", "log.moved"] { let _ = try std.sys.Fs.remove_tree("${o.dir}/$name") }
                 fail e
             },
         }
@@ -30,7 +34,7 @@ priv fn Options.fill(o: Options, path: str) needs { std.sys.Fs, http.Client, std
     for name in ["indexes", "files", "log.new"] { let _ = try std.sys.Fs.remove_tree("${o.dir}/$name") }
     let dir: str = scratch(o.dir)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
-    unpack(path, dir)?
+    let left: Vec<Left> = unpack(path, dir, o.memory, is_documents)?
     if o.snapshot is .Some(_) {
         if !is_there("$dir/log") { fail internal("The file isn't a snapshot.") }
         for name in ["indexes", "files"] {
@@ -40,11 +44,15 @@ priv fn Options.fill(o: Options, path: str) needs { std.sys.Fs, http.Client, std
         move_file("$dir/log", "${o.dir}/log.new")?
     } else {
         for name in ["indexes", "files"] { make_dir("${o.dir}/$name")? }
+        if !left.is_empty() && member_text(json_in("$dir/metadata.json")?, "dumpVersion") != "V6" {
+            // The documents of an older dump are looked at and moved before they're loaded.
+            left = unpack(path, dir, o.memory, { _ => false })?
+        }
         let from: str = modernize(dir)?
         let q = Queue.new(Log.open("${o.dir}/log.new")?)
         defer Queue.close(move q)
         import_catalog(from, mut q)?
-        o.import_indexes(from, mut q)?
+        o.import_indexes(from, path, left, mut q)?
         o.import_tasks(from, mut q)?
         import_batches(from, mut q)?
     }
@@ -129,36 +137,125 @@ priv fn set_settings(all: std.json.Value) -> std.json.Value {
     object_of(move out)
 }
 
-priv fn Options.import_indexes(o: Options, dir: str, mut q: Queue) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Error } {
-    let number: u32 = 0
-    for name in names_of("$dir/indexes") {
-        if name == RULES_INDEX { continue }
-        let from: str = "$dir/indexes/$name"
-        let about_it: std.json.Value = json_in("$from/metadata.json")?
-        let x = Entry { uid: text_of(about_it, "uid") ?? name.clone(), dir: number, created: time_of(about_it, "createdAt") ?? now(), updated: now() }
-        let settings: std.json.Value = set_settings(json_in("$from/settings.json")?)
-        let store = sic.index.Store.open("${o.dir}/indexes/$number") catch { e => fail about(x.uid, e) }
-        defer sic.index.Store.close(move store)
-        let embedders: str = index_embedders(settings, "{}", o.models()) catch { e => fail Error.new(e.code, e.why) }
-        let asked = Shared.new_mutex(sic.embedders.Tally.new())
-        defer Shared.release_mutex_with(move asked) { move _ => () }
-        let (set, load) = (sic.index.Batch.new(), sic.index.Batch.new())
-        set.primary = text_of(about_it, "primaryKey")
-        set.settings = .Some(index_settings(settings, embedders)?)
-        if (std.sys.Fs.stat("$from/documents.jsonl") catch { e => fail from_io(e) }).len > 0 { load.load("$from/documents.jsonl", false) }
-        let outcomes: Vec<sic.index.Outcome> = []
-        // The settings come first, for vectors only count as sent to embedders that are there.
-        for b in [set, load] {
-            let change = write_filled(store, b, settings, o.lenient, asked, o) catch { e => fail about(x.uid, e) }
-            if change.durability is .Some(e) { fail about(x.uid, e) }
-            outcomes = change.outcomes
-        }
-        for r in outcomes { if r.error is .Some(e) { fail from_index(e) } }
-        describe(mut x, store, if o.ask { 1 } else { 0 })?
-        let _ = q.append(change_record(.Settings { uid: x.uid.clone(), settings }))?
-        let _ = q.append(change_record(.Index { entry: x }))?
-        number += 1
+/// Whether a file in a dump has the documents of an index. The rules aren't one.
+priv fn is_documents(name: str) -> bool {
+    let parts: Vec<str> = name.split("/")
+    parts.len() == 3 && parts[0] == "indexes" && parts[1] != RULES_INDEX && parts[2] == "documents.jsonl"
+}
+
+/// The documents of one index after the other, straight from the archive of a dump.
+priv linear struct Packed {
+    archive: Stream
+    /// How many bytes the current ones are, and how many of them were read.
+    size: u64 = 0
+    at: u64 = 0
+    /// Where the samples are that `unpack` took of them, and how many bytes of those were read.
+    samples: str = ""
+    sampled: u64 = 0
+}
+
+/// Goes on to the documents of another index.
+priv fn Packed.turn(mut p: Packed, x: Left, samples: str) needs { std.sys.Fs } fails { Error } {
+    p.archive.skip(p.size - p.at + padding(p.size))?
+    p.size = 0
+    p.at = 0
+    p.archive.find(x)?
+    p.size = x.size
+    p.samples = samples.clone()
+    p.sampled = 0
+}
+
+priv fn Packed.read(mut p: Packed, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let end: u64 = std.num.min(p.size, p.at + size)
+    let from: u64 = p.at
+    while p.at < end {
+        let some: Vec<u8> = p.archive.some(end - p.at)?
+        out.push_bytes(some)
+        p.at += some.len()
     }
+    p.at - from
+}
+
+priv fn Packed.sample(mut p: Packed, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(p.samples, .Read) catch { e => fail from_io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let n: u64 = std.sys.Fs.read_at(fd, p.sampled, size, mut out) catch { e => fail from_io(e) }
+    p.sampled += n
+    // They're of no use any more, and there may be other large indexes.
+    let all: u64 = std.sys.Fs.size(fd) catch { e => fail from_io(e) }
+    if p.sampled == all { std.sys.Fs.remove(p.samples) catch { e => fail from_io(e) } }
+    n
+}
+
+priv layer FromArchive(p: Shared<Mutex<Packed>>): sic.index.Files needs { std.sys.Fs } {
+    fn size(path: str) -> u64 fails { sic.index.Error } { Shared.with_mutex(p) { mut x => x.size } }
+    fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
+        Shared.with_mutex(p) { mut x => x.read(size, mut out) catch { e => fail for_index(e) } }
+    }
+    fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
+        Shared.with_mutex(p) { mut x => x.sample(size, mut out) catch { e => fail for_index(e) } }
+    }
+}
+
+priv fn for_index(e: Error) -> sic.index.Error { sic.index.Error { code: e.code.clone(), message: e.message.clone() } }
+
+priv fn Options.import_indexes(o: Options, dir: str, path: str, left: [Left], mut q: Queue) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let names: Vec<str> = names_of("$dir/indexes")
+    names.retain { x => x != RULES_INDEX }
+    let done: Vec<(u32, Entry, std.json.Value)> = []
+    let archive = Shared.new_mutex(Packed { archive: Stream.open(path)? })
+    defer Shared.release_mutex_with(move archive) { move p =>
+        let Packed { archive: s, .. } = move p
+        Stream.close(move s)
+    }
+    for i in 0..names.len() {
+        let file: str = "indexes/${names[i]}/documents.jsonl"
+        if left.any({ x => x.name == file }) { continue }
+        let (x, settings) = provide { sic.index.Disk } { o.import_index("$dir/indexes/${names[i]}", names[i], i.to_u32())? }
+        done.push((i.to_u32(), x, settings))
+    }
+    // These come in the archive's order, for it's read only once more.
+    for x in left {
+        let name: str = x.name.split("/")[1].clone()
+        let number: u32 = 0
+        while names[number] != name { number += 1 }
+        let from: str = "$dir/indexes/$name"
+        Shared.with_mutex(archive) { mut p => p.turn(x, "$from/documents.jsonl")? }
+        let (entry, settings) = provide { FromArchive(archive) } { o.import_index(from, name, number)? }
+        done.push((number, entry, settings))
+    }
+    done.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, x, settings) in done {
+        let _ = q.append(change_record(.Settings { uid: x.uid.clone(), settings: settings.clone() }))?
+        let _ = q.append(change_record(.Index { entry: x.clone() }))?
+    }
+}
+
+/// Makes the index with that number of what's in `from`, and tells its settings too.
+priv fn Options.import_index(o: Options, from: str, name: str, number: u32) -> (Entry, std.json.Value) needs { sic.index.Files, std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let about_it: std.json.Value = json_in("$from/metadata.json")?
+    let x = Entry { uid: text_of(about_it, "uid") ?? name.clone(), dir: number, created: time_of(about_it, "createdAt") ?? now(), updated: now() }
+    let settings: std.json.Value = set_settings(json_in("$from/settings.json")?)
+    let store = sic.index.Store.open("${o.dir}/indexes/$number") catch { e => fail about(x.uid, e) }
+    defer sic.index.Store.close(move store)
+    let embedders: str = index_embedders(settings, "{}", o.models()) catch { e => fail Error.new(e.code, e.why) }
+    let asked = Shared.new_mutex(sic.embedders.Tally.new())
+    defer Shared.release_mutex_with(move asked) { move _ => () }
+    let (set, load) = (sic.index.Batch.new(), sic.index.Batch.new())
+    set.primary = text_of(about_it, "primaryKey")
+    set.settings = .Some(index_settings(settings, embedders)?)
+    let documents: str = "$from/documents.jsonl"
+    if (sic.index.Files.size(documents) catch { e => fail from_index(e) }) > 0 { load.load(documents, false) }
+    let outcomes: Vec<sic.index.Outcome> = []
+    // The settings come first, for vectors only count as sent to embedders that are there.
+    for b in [set, load] {
+        let change = write_filled(store, b, settings, o.lenient, asked, o) catch { e => fail about(x.uid, e) }
+        if change.durability is .Some(e) { fail about(x.uid, e) }
+        outcomes = change.outcomes
+    }
+    for r in outcomes { if r.error is .Some(e) { fail from_index(e) } }
+    describe(mut x, store, if o.ask { 1 } else { 0 })?
+    (x, settings)
 }
 
 priv fn Options.import_tasks(o: Options, dir: str, mut q: Queue) needs { std.sys.Fs } fails { Error } {
