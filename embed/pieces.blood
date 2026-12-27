@@ -1,11 +1,11 @@
 namespace sic.embed
 
 // Cuts text into the word pieces a model knows, as the tokenizer it was trained with does. Here is
-// the WordPiece of BERT, uncased. Text is lowered and loses its accents, is split at white space and
-// around each punctuation mark and Chinese character, and every word becomes the longest piece
+// the WordPiece of BERT. Text is lowered and loses its accents, unless the model is a cased one, is split at white
+// space and around each punctuation mark and Chinese character, and every word becomes the longest piece
 // the vocabulary has for its start, then the longest that continues it, and so on.
 
-// Kinds of character, as in `CHARS`.
+// Kinds of character, as in `CHARS` and `KEPT`.
 priv const SAME: u32 = 0
 priv const HANGUL: u32 = 1
 priv const DROP: u32 = 2
@@ -25,26 +25,29 @@ priv const CONTINUE: u32 = 1
 pub struct Pieces {
     /// The numbers of the pieces.
     pub ids: Vec<u32>
-    /// WordPiece: the word being read, when it isn't plain ASCII. Unigram: the text as it's cut.
+    /// WordPiece: the word being read, when it isn't plain ASCII. The others: the text as it's cut.
     word: std.bytes.Bytes
     priv chars: u64
     /// Unigram: the likeliest way to each place in a word.
     ways: Vec<Way>
+    /// Joined pairs: the word as it's put together, and what can be joined next.
+    symbols: Vec<Symbol>
+    joins: Vec<Join>
 }
 
-pub fn Pieces.new() -> Pieces { Pieces { ids: [], word: std.bytes.Bytes.new(), chars: 0, ways: [] } }
+pub fn Pieces.new() -> Pieces { Pieces { ids: [], word: std.bytes.Bytes.new(), chars: 0, ways: [], symbols: [], joins: [] } }
 
-/// Lays out uncased WordPiece, the only kind that's supported.
+/// Lays out the WordPiece of BERT.
 fn pack_words(file: std.json.Cursor, model: std.json.Cursor) -> Packed fails { Error, std.json.Bad } {
-    if model.str_or("type", "WordPiece")? != "WordPiece" { fail bad("only WordPiece and Unigram are supported") }
     if model.str_or("continuing_subword_prefix", "##")? != "##" || model.u64_or("max_input_chars_per_word", LONGEST)? != LONGEST {
         fail bad("not the WordPiece of BERT")
     }
     let normal = file.field("normalizer")?
     let split = file.field("pre_tokenizer")?
-    if normal.str_or("type", "")? != "BertNormalizer" || !normal.bool_or("lowercase", true)? || !normal.bool_or("strip_accents", true)?
+    let lower: bool = normal.bool_or("lowercase", true)?
+    if normal.str_or("type", "")? != "BertNormalizer" || normal.bool_or("strip_accents", lower)? != lower
         || !normal.bool_or("clean_text", true)? || !normal.bool_or("handle_chinese_chars", true)? || split.str_or("type", "")? != "BertPreTokenizer" {
-        fail bad("only the uncased text of BERT is supported")
+        fail bad("only the text of BERT is supported, with capitals and accents or without both")
     }
     let name: str = model.str_or("unk_token", "[UNK]")?
     let unknown: u32 = NONE
@@ -83,7 +86,7 @@ fn pack_words(file: std.json.Cursor, model: std.json.Cursor) -> Packed fails { E
     let ascii = std.bytes.Bytes.new()
     for id in marks { ascii.push_u32_le(id) }
     for i in 0..2 { sets[i].sort_by({ a, b => std.bytes.cmp(a.0, b.0) }) }
-    Packed { size, unknown, trie: build_trie(sets), table, marks: ascii }
+    Packed { method: .WordPiece, cased: !lower, size, unknown, trie: build_trie(sets), table, marks: ascii }
 }
 
 // What an ASCII byte is.
@@ -107,7 +110,26 @@ priv fn byte_kinds() -> [u8; 256] {
 /// Replaces `ids` with the pieces of `text`. Bytes that aren't UTF-8 are left out.
 pub fn Pieces.read(mut p: Pieces, t: Tokenizer, text: [u8]) {
     p.ids.clear()
-    if t.method == .Unigram { p.read_likely(t, text) } else { p.read_words(t, text) }
+    if t.method == .WordPiece { return p.read_words(t, text) }
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if t.special_at(0, text, at) is .Some((id, n, strips)) {
+            let end: u64 = at
+            if strips { end = from + white_from(text[from..at]) }
+            p.read_part(t, text[from..end])
+            p.ids.push(id)
+            at += n
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    p.read_part(t, text[from..])
+}
+
+priv fn Pieces.read_part(mut p: Pieces, t: Tokenizer, text: [u8]) {
+    if t.method == .Unigram { p.read_likely(t, text) } else { p.read_merged(t, text) }
 }
 
 priv fn Pieces.read_words(mut p: Pieces, t: Tokenizer, text: [u8]) {
@@ -119,7 +141,7 @@ priv fn Pieces.read_words(mut p: Pieces, t: Tokenizer, text: [u8]) {
             continue
         }
         if kind == MARK {
-            if text[at] == '[' && t.special_at(text, at) is .Some((id, n, _)) {
+            if text[at] == '[' && t.special_at(0, text, at) is .Some((id, n, _)) {
                 p.ids.push(id)
                 at += n
                 continue
@@ -134,7 +156,7 @@ priv fn Pieces.read_words(mut p: Pieces, t: Tokenizer, text: [u8]) {
             let letters: u32 = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(low, 'a', 'z')) | std.simd.boolx16.bitmask(std.simd.u8x16.in_range(low, '0', '9'))
             let n: u64 = (letters ^ 0xFFFF_FFFF).trailing_zeros().to_u64()
             if n < 16 && (at + n >= text.len() || BYTES[text[at + n].to_u64()] != OTHER) {
-                let word: [u8; 16] = std.simd.u8x16.to_array(low)
+                let word: [u8; 16] = std.simd.u8x16.to_array(if t.cased { v } else { low })
                 let key: sic.text.Key = short_key(word, n)
                 if t.whole(key) is .Some(id) { p.ids.push(id) } else { t.cut(word[0..n], mut p.ids) }
                 at += n
@@ -168,7 +190,7 @@ priv fn Pieces.slow(mut p: Pieces, t: Tokenizer, text: [u8], at: u64) -> u64 {
         }
         let c: u32 = d.c
         let n: u64 = d.len
-        let v: u32 = CHARS[CHARS_AT[(c >> 7).to_u64()].to_u64() * 128 + (c & 127).to_u64()]
+        let v: u32 = if t.cased { run_of(KEPT, 3, c) } else { CHARS[CHARS_AT[(c >> 7).to_u64()].to_u64() * 128 + (c & 127).to_u64()] }
         let kind: u32 = v & 7
         // An ASCII mark is left to `read`, since it may start a special string.
         if kind == ALONE && (p.word.len() > 0 || c < 128) { break }
