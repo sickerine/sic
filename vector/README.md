@@ -121,12 +121,14 @@ Each row names the shared center its code belongs to, so it moves without
 being encoded again.
 
 Rows are decoded to signed bytes and k-means runs twice, first for the square
-root of the number of lists and then for the lists within each group. The centers of the lists are kept as a small file of two-bit lists themselves
+root of the number of lists and then for the lists within each group.
+The centers of the lists are kept as a small file of two-bit lists themselves
 (see [own.blood](own.blood)).
 
 `choose(parts, route, rows)?` takes the nearest lists of all segments together
 until they have so many rows. `budget(among, all)` says how many a question
 should read when it's about `among` of `all` documents.
+
 The index keeps user-supplied vectors, remote results, binary values
 and failed rows in ordinary parts. It separates those rows even when
 they arrive with local results in the same batch. Check `clustered`
