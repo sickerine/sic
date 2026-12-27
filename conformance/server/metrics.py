@@ -16,8 +16,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from elsewhere import Answers, Elsewhere  # noqa: E402
 from engine import Engine  # noqa: E402
 
+MASTER = "masterkeymasterkey"
 TASKS = [
     ("POST", "/indexes/v/documents", [{"id": 1}, {"id": 2}, {"id": 3}]), ("POST", "/indexes/v/documents", [{"id": 1}, {"id": 4}]), ("DELETE", "/indexes/v/documents/4", None),
     ("PATCH", "/indexes/v/settings", {"sortableAttributes": ["a"]}), ("POST", "/indexes", {"uid": "z"}), ("DELETE", "/indexes/nope", None), ("PUT", "/indexes/v/documents", [{"id": 5}]),
@@ -29,9 +31,25 @@ OTHERS = [
 UNLIKE = re.compile(r"meilisearch_(db_size|used_db|task_queue|last_update|last_finished|last_indexed_documents_duration|http_response_time_seconds_(sum|bucket)).*")
 
 
+class Model(Answers):
+    """Asks for a search and says something once it has the answer, and tells what that cost."""
+
+    def chunks(self):
+        asked = json.loads(self.asked)
+        choice = {"index": 0, "delta": {"content": "Fine."}, "finish_reason": None}
+        calls = [{"index": i, "id": f"c{i}", "type": "function", "function": {"name": "_meiliSearchInIndex", "arguments": json.dumps({"index_uid": uid, "q": "", "filter": filter})}}
+                 for i, (uid, filter) in enumerate([("v", None), ("v", ""), ("v", "nope = 1"), ("none", None)][:3 if "short" in asked["model"] else 4])]
+        done = {"index": 0, "delta": {}, "finish_reason": "stop"}
+        if asked["messages"][-1]["role"] != "tool":
+            choice, done = {"index": 0, "delta": {"tool_calls": calls}, "finish_reason": None}, {"index": 0, "delta": {}, "finish_reason": "tool_calls"}
+        cost = {"prompt_tokens": len(asked["messages"]), "completion_tokens": 5, "total_tokens": 100}
+        for choices, usage in [([choice], None), ([done], None), ([], cost)]:
+            yield {"id": "chat", "object": "chat.completion.chunk", "created": 0, "model": "any", "choices": choices, "usage": usage}
+
+
 def ask(engine, method, path, body=None):
     connection = http.client.HTTPConnection("127.0.0.1", engine.port, timeout=60)
-    connection.request(method, path, None if body is None else json.dumps(body), {"Content-Type": "application/json"} if body is not None else {})
+    connection.request(method, path, None if body is None else json.dumps(body), {"Authorization": f"Bearer {MASTER}"} | ({"Content-Type": "application/json"} if body is not None else {}))
     response = connection.getresponse()
     text = response.read().decode()
     connection.close()
@@ -41,7 +59,8 @@ def ask(engine, method, path, body=None):
 def told(program):
     out = []
     with tempfile.TemporaryDirectory() as folder:
-        engine = Engine(program, folder)
+        model = Elsewhere(Model)
+        engine = Engine(program, folder, "--master-key", MASTER, "--experimental-allowed-ip-networks", "any")
         look = lambda: out.append(ask(engine, "GET", "/metrics"))
         look()
         ask(engine, "PATCH", "/experimental-features", {"metrics": True})
@@ -58,7 +77,14 @@ def told(program):
             ask(engine, "GET", "/version")
             ask(engine, "PATCH", "/experimental-features", {"metrics": on})
         look()
+        ask(engine, "PATCH", "/experimental-features", {"chatCompletions": True})
+        for workspace in ("a", "b"):
+            ask(engine, "PATCH", f"/chats/{workspace}/settings", {"source": "openAi", "apiKey": "x", "baseUrl": model.address})
+        for workspace, name in [("a", "short"), ("a", "short"), ("a", "long"), ("b", "sh\\ort"), ("none", "x")]:
+            ask(engine, "POST", f"/chats/{workspace}/chat/completions", {"model": name, "stream": True, "messages": [{"role": "user", "content": "?"}]})
+        look()
         engine.stop()
+        model.stop()
     return out
 
 

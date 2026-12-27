@@ -96,6 +96,8 @@ s.postings(word: str) -> Postings
 s.union(words: [str]) -> Postings
 s.prefix_postings(word: str) -> Postings
 s.positions(word: str, doc: u32) -> Vec<Position>
+s.starts(word: str, visit: (Window, [u64], [u64]) -> bool) -> bool
+s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16, u16, u32) -> ()) -> bool
 
 p.is_empty() -> bool
 p.summarized() -> bool
@@ -142,8 +144,19 @@ These speed up `bitmap`, `first_bitmap(s, w, .None, false)` and `field_bitmap` o
 searchable field. The literal retains its own posting list. The writer samples the vocabulary
 to choose initial letters, then fills each set exactly as occurrences pass through the merge.
 Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
-The directory and all maps together take at most 16 bytes per row. Older segments and
-unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
+The writer budgets 16 bytes per row for initial letters and another two for common literals.
+Unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
+
+For some common short words, `starts` gives the documents where the literal occurs at
+position zero in any field. A second bitmap narrows these to possible whole-field matches.
+Check the field and word count before ranking. Return false from the callback to stop early.
+If a segment with the word lacks the maps, `starts` returns false without calling the visitor.
+
+For a short list of document numbers, `replay` reads just the searchable fields and runs the
+indexer's tokenizer. The callback receives the same five values as `counted`, in input
+document order, with tag zero for the literal and one for extensions. It emits nothing
+and returns false if it can't cover the request or the projected JSON exceeds `budget` bytes.
+In that case use the lists.
 
 A cursor moves forward. `seek` parks on the first document at or after the requested number, or
 stays on the current one if already there or beyond. `positions` replaces the output with its
@@ -204,3 +217,36 @@ Use `b.attach(name, bytes)` for an embedder's shared table. Replacing the table
 or removing it with empty bytes rebuilds the affected index in the same commit.
 `s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
 those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.
+
+## Space on disk
+
+Bytes per live document in SEG7, using the settings and files in [bench.py](../bench/bench.py).
+Movies has 31,944 rows, OpenAlex the first 100,000 rows and Hacker News one million.
+The column headings give the number of segments, first after loading and then after
+calling `merge` with a 1 GiB budget until it returned false. Movies already fit in one.
+
+| Part | Movies 1 | OpenAlex 8 | OpenAlex 1 | Hacker News 10 | Hacker News 1 |
+|---|---:|---:|---:|---:|---:|
+| Manifest | 0.022 | 0.081 | 0.073 | 0.002 | 0.001 |
+| Document models | 12.507 | 23.884 | 23.884 | 0.918 | 1.920 |
+| Keys and numbers | 2.921 | 4.953 | 5.083 | 3.803 | 3.903 |
+| Stored documents | 166.183 | 483.202 | 483.202 | 149.804 | 145.030 |
+| Record lengths | 1.610 | 1.937 | 1.937 | 1.709 | 1.702 |
+| Columns | 4.300 | 10.864 | 10.547 | 7.346 | 7.902 |
+| Prefixes and literal starts | 9.280 | 11.165 | 11.168 | 2.304 | 2.309 |
+| First-field spans | 1.125 | 1.125 | 1.125 | 0 | 0 |
+| Word counts and other fields | 3.092 | 5.052 | 5.052 | 0.437 | 0.437 |
+| Count offsets | 0.876 | 1.001 | 1.000 | 0.798 | 0.798 |
+| Posting lists and skips | 58.992 | 69.826 | 72.734 | 2.502 | 2.562 |
+| Positions | 60.423 | 85.378 | 85.496 | 0.935 | 0.886 |
+| Spellings and list lengths | 9.707 | 46.496 | 24.371 | 0.996 | 0.365 |
+| Block heads | 1.423 | 6.609 | 3.581 | 0.144 | 0.051 |
+| Directory | 0.012 | 0.054 | 0.027 | 0.002 | 0.000 |
+| Segment footer | 0.001 | 0.003 | 0.000 | 0.000 | 0.000 |
+| **Total** | **332.474** | **751.631** | **729.280** | **171.700** | **167.867** |
+
+Totals use file lengths before rounding. Count each file in the manifest once, plus the
+manifest itself. [cold.py](../bench/cold.py) gives the section boundaries in `parts`.
+The task log and HTTP uploads are outside the index. These loads have no embeddings.
+On OpenAlex, merging removes repeated spellings but increases the gaps in the lists.
+On Hacker News the idle writer also learns a new model from a larger sample.

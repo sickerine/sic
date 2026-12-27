@@ -1,0 +1,502 @@
+namespace sic.server
+
+// Chats. A question goes on to a model elsewhere, with a word about what there is to search in. The model asks for
+// searches and gets what they find as text, and what it says is passed on as it comes. Each chat has a thread of
+// its own while it's answered.
+
+/// The most chats that are answered at the same time.
+priv const TALKS: u64 = 64
+/// How often a model is asked again after its searches.
+priv const ROUNDS: u64 = 20
+/// How many values of a field a model is told.
+priv const TOLD: u64 = 10
+
+/// How long a client may leave us waiting.
+priv const PATIENCE: std.time.Duration = std.time.seconds(60)
+
+priv const LOOK_UP: str = "_meiliSearchInIndex"
+/// What a client may ask to be told, as tools that the model never hears of.
+priv const PROGRESS: str = "_meiliSearchProgress"
+priv const SOURCES: str = "_meiliSearchSources"
+priv const APPEND: str = "_meiliAppendConversationMessage"
+
+/// A chat to answer.
+pub struct Talk {
+    socket: i32 = -1
+    /// What was read after the request.
+    rx: std.bytes.Bytes
+    close: bool
+    /// Whether the client is too old for pieces.
+    plain: bool
+    token: Option<str>
+    workspace: str
+    model: str
+    url: str
+    headers: Vec<(str, str)>
+    /// Whether the model's errors look like those of Mistral.
+    mistral: bool
+    /// What's asked of the model: the messages, and what comes after them.
+    messages: Vec<str>
+    rest: str
+    progress: bool
+    sources: bool
+    append: bool
+}
+
+/// A search a model asks for, or something else if `ours` is false.
+priv struct Asked { place: u64, id: str, args: str, ours: bool }
+
+/// What comes after something a model said.
+@derive(Copy, Eq)
+priv enum After { On, Again, Over, Gone }
+
+/// Answers with the beginning of a stream, whose rest comes from another thread.
+fn Call.talk(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.tasks.Error } {
+    let form = chat_request()
+    let given = typed_body(c.r, form)?
+    let on = e.features()
+    need_feature(on.chat, "chat completions", "using the /chats chat completions route", "orgs/meilisearch/discussions/835")?
+    let n: str = given[form.at("n")].clone()
+    if n != "" && n != "1" {
+        fail sic.tasks.Error.new("unimplemented_multi_choice_chat_completions", "You tried to specify n = $n but only single choices are supported (n = 1).")
+    }
+    if given[form.at("stream")] != "true" { fail sic.tasks.Error.new("unimplemented_non_streaming_chat_completions", "Non-streamed chat completions is not implemented") }
+    let .Some(settings) = e.chat(c.names[0]) else { fail sic.tasks.Error.new("chat_not_found", "Chat `${c.names[0]}` not found") }
+    let tools = names_of_tools(given[form.at("tools")])
+    for t in tools {
+        if t == LOOK_UP { fail sic.tasks.Error.new("bad_request", "$LOOK_UP function is already defined.") }
+        if t != PROGRESS && t != SOURCES && t != APPEND { fail sic.tasks.Error.new("unimplemented_external_function_calling", "$t: External functions are not supported yet.") }
+    }
+    let source = member(settings, "source").as_str() ?? ""
+    let prompts = member(settings, "prompts")
+    given[form.at("stream_options")] = if source == "openAi" || source == "azureOpenAi" { "{\"include_usage\":true}" } else { "" }
+    given[form.at("tools")] = "[${c.search_tool(app, e, prompts)?}]"
+    let model: str = std.json.decode<str>(given[form.at("model")]) ?? ""
+    let role = if source == "mistral" || source == "vLlm" || is_old(model) { "system" } else { "developer" }
+    let messages: Vec<str> = ["{\"role\":\"$role\",\"content\":${std.json.encode<str>(member(prompts, "system").as_str() ?? "")}}"]
+    let before = given[form.at("messages")].clone()
+    if before.len() > 2 { messages.push(before[1..before.len() - 1].clone()) }
+    given[form.at("messages")] = ""
+    let (url, headers) = endpoint(settings)
+    let talk = Talk {
+        rx: std.bytes.Bytes.new(), close: c.r.head.close, plain: c.r.head.http10, token: token(c.r)?, workspace: c.names[0].clone(), model, url, headers, mistral: source == "mistral", messages
+        rest: "],${form.json(given)[1..]}", progress: tools.contains(PROGRESS), sources: tools.contains(SOURCES), append: tools.contains(APPEND)
+    }
+    if !app.sit_down() { fail sic.tasks.Error.new("too_many_search_requests", "Too many chats are being answered at the same time: $TALKS. Try again in a few seconds.") }
+    a.kind = "text/event-stream"
+    a.lines = "cache-control: no-cache\r\nx-accel-buffering: no\r\n"
+    a.say("retry: 10000\n\n")
+    a.talk = .Some(talk)
+}
+
+/// Takes one of the places for chats, if there's one left.
+priv fn App.sit_down(app: App) -> bool { app.talking.with({ mut n => if n < TALKS { n += 1; true } else { false } }) }
+
+fn App.stand_up(app: App) { app.talking.with({ mut n => n -= 1 }) }
+
+priv fn names_of_tools(json: str) -> Vec<str> {
+    let all: std.json.Value = std.json.Value.parse(json) ?? .Null
+    [member(member(t, "function"), "name").as_str() ?? "" for t in items_of(all)]
+}
+
+/// Whether a model is one of OpenAI's that know a system, not a developer.
+fn is_old(model: str) -> bool {
+    ["gpt-3.5", "gpt-4", "gpt-4.1", "gpt-4.5", "gpt-4o", "chatgpt-4o"].any({ old => model.starts_with(old) && (model.len() == old.len() || model.byte(old.len()) == '-') })
+}
+
+/// Where the model is, and the headers it wants.
+priv fn endpoint(settings: std.json.Value) -> (str, Vec<(str, str)>) needs { std.sys.Env } {
+    let source = member(settings, "source").as_str() ?? ""
+    let base = member(settings, "baseUrl").as_str() ?? (if source == "mistral" { "https://api.mistral.ai/v1/" } else { "https://api.openai.com/v1/" })
+    let key = member(settings, "apiKey").as_str() ?? (std.sys.Env.var("OPENAI_API_KEY") ?? "")
+    if source == "azureOpenAi" {
+        let deployment = member(settings, "deploymentId").as_str() ?? ""
+        let version = member(settings, "apiVersion").as_str() ?? ""
+        let query = "api-version="
+        std.enc.push_percent(mut query, version, .Form)
+        return (url_with_escapes("$base/openai/deployments/$deployment/chat/completions?$query"), [("api-key", key)])
+    }
+    let headers: Vec<(str, str)> = [("authorization", "Bearer $key"), ("openai-beta", "assistants=v2")]
+    for (name, header) in [("orgId", "openai-organization"), ("projectId", "openai-project")] {
+        if member(settings, name).as_str() is .Some(v) { if v != "" { headers.push((header.clone(), v.clone())) } }
+    }
+    (url_with_escapes("$base/chat/completions"), headers)
+}
+
+/// An address with what may not be in one written as an address can have it.
+priv fn url_with_escapes(url: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c > 0x20 && c < 0x7f && c != '"' && c != '<' && c != '>' && c != '`' && c != '{' && c != '}' { out.push_byte(c); continue }
+        out.push_byte('%')
+        out.push_hex(c.to_u64(), 2, .Upper)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The tool that searches, with what the indexes have in them that the key may see.
+priv fn Call.search_tool(c: Call, app: App, e: sic.tasks.Engine, prompts: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { sic.tasks.Error } {
+    let indexes = member(prompts, "searchDescription").as_str() ?? ""
+    let values = member(prompts, "searchFilterParam").as_str() ?? ""
+    let uids: Vec<str> = []
+    for x in items_of(member(std.json.Value.parse(e.indexes(0, std.u64.MAX, c.access)) ?? .Null, "results")) {
+        let uid = member(x, "uid").as_str() ?? ""
+        let s = app.open(e, uid)?
+        defer app.done(move s)
+        indexes.push("\n\n - $uid: ${member(member(s.tuned.settings, "chat"), "description").as_str() ?? ""}\n\n")
+        values.push("\n## Facet distributions of the $uid index\n")
+        let filter: Option<sic.filter.Filter> = match c.access.filter(uid) { .Some(f) => read_filter(f, e.features(), "invalid_search_filter")?, .None => .None }
+        let all = Chosen { filter: .Some(s.finder_of(filter)? ?? sic.filter.Finder.all(s.reader.snapshot)) }
+        let facets = s.tuned.rules.count(s.reader.snapshot, sic.filter.Faceting { most: TOLD, orders: [("*", .Count)] }, ["*"], all) catch { x =>
+            // An index may have no field to filter by.
+            if x.code == "invalid_search_facets" { Vec.new() } else { fail sic.tasks.Error.new(x.code, x.message) }
+        }
+        for f in facets { values.push("${f.field}: ${std.text.join([v.0.clone() for v in f.values], ", ")}${if f.values.len() > 0 { "." } else { "" }}\n") }
+        values.push("\n")
+        uids.push(std.json.encode<str>(uid))
+    }
+    let of = "\"type\":\"string\",\"description\":"
+    let q = std.json.encode<str>(member(prompts, "searchQParam").as_str() ?? "")
+    let which = std.json.encode<str>(member(prompts, "searchIndexUidParam").as_str() ?? "")
+    let fields = "\"index_uid\":{\"type\":\"string\",\"enum\":[${std.text.join(uids, ",")}],\"description\":$which},\"q\":{$of$q},\"filter\":{$of${std.json.encode<str>(values)}}"
+    let parameters = "{\"type\":\"object\",\"properties\":{$fields},\"required\":[\"index_uid\",\"q\",\"filter\"],\"additionalProperties\":false}"
+    "{\"type\":\"function\",\"function\":{\"name\":\"$LOOK_UP\",\"description\":${std.json.encode<str>(indexes)},\"parameters\":$parameters,\"strict\":true}}"
+}
+
+/// Answers a chat, then gives its place and its connection back.
+pub fn App.talk(app: App, e: sic.tasks.Engine, t: Talk) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
+    let fd = std.os.from_raw(t.socket)
+    std.sys.Net.set_nonblocking(fd, false) ?? ()
+    let more = std.sync.Atomic.new(false)
+    let alive = t.answer(app, e, fd, more)
+    app.stand_up()
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    // What the client sent before the end isn't kept, so it has to send it again on a new connection.
+    if !alive || t.close || std.sync.Atomic.into_inner(move more) { return std.sys.Net.close_quiet(move fd) }
+    let rx = t.rx.clone()
+    let out = std.bytes.Bytes.new()
+    let ready = rx.len() > 0
+    if app.settle(std.os.into_raw(move fd), mut rx, mut out, false, ready) is .Wait { watch } { app.queue.watch(watch) }
+}
+
+/// Talks with the model until it has said all. False if the client has left.
+priv fn Talk.answer(t: Talk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, more: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock }
+{
+    let messages = t.messages.clone()
+    let asked: Vec<Asked> = []
+    let chunk = chat_chunk()
+    for _ in 0..ROUNDS {
+        let news = std.sync.Channel.new<News>(64)
+        let body = "{\"messages\":[${std.text.join(messages, ",")}${t.rest}"
+        let after = scope {
+            let reading = fork { let _ = news.send(t.listen(body, news)) }
+            let leaving = fork { waits(fd, more, news) }
+            let after = t.round(app, e, fd, chunk, news, mut messages, mut asked)
+            // This also ends the request to the model.
+            std.tasks.Task.cancel(move reading)
+            std.tasks.Task.cancel(move leaving)
+            after
+        }
+        std.sync.Channel.release(move news)
+        match after { .Gone => return false, .Again => {}, _ => break }
+    }
+    if !t.tell(fd, "[DONE]") { return false }
+    if t.plain { return true }
+    let end = std.bytes.Bytes.new()
+    push_piece(mut end, [], false)
+    t.send(fd, end)
+}
+
+/// What a thread that answers a chat hears from those that wait.
+priv enum News { Said { text: str }, Wrong { kind: str, code: Option<str>, message: str, param: Option<str> }, Left }
+
+/// Waits until the client has left. `more` tells whether it sent something before.
+priv fn waits(fd: std.os.Fd, more: std.sync.Atomic<bool>, news: std.sync.Channel<News>) needs { std.sys.Net } {
+    let some = std.bytes.Bytes.new()
+    while true {
+        some.clear()
+        if (std.sys.Net.recv_upto(fd, mut some, READ) ?? 0) == 0 { break }
+        more.store(true, .Relaxed)
+    }
+    let _ = news.send(.Left)
+}
+
+/// Sends bytes to the client, which has a while to take them. False if it has left.
+priv fn Talk.send(t: Talk, fd: std.os.Fd, bytes: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    try { with_timeout(PATIENCE) { (try std.sys.Net.send(fd, bytes.view_of())) is .Ok(_) } } catch { std.tasks.Timeout { .. } => false }
+}
+
+/// Sends an event. False if the client has left.
+priv fn Talk.tell(t: Talk, fd: std.os.Fd, data: str) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let (event, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    event.push_str("data: ")
+    event.push_str(data)
+    event.push_str("\n\n")
+    push_piece(mut out, event.view_of(), t.plain)
+    t.send(fd, out)
+}
+
+/// Sends an error, after which there's nothing more to ask.
+priv fn Talk.fault(t: Talk, fd: std.os.Fd, kind: str, code: Option<str>, message: str, param: Option<str> = .None) -> After needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let inner = "\"type\":${std.json.encode<str>(kind)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode<str>(message)},\"param\":${std.json.encode(param)}"
+    if t.tell(fd, "{\"event_id\":\"${new_id()}\",\"type\":\"error\",\"error\":{$inner,\"event_id\":null}}") { .Over } else { .Gone }
+}
+
+priv fn new_id() -> str needs { std.sys.Random } { (std.Uuid.v4() ?? std.Uuid.nil()).text() }
+
+/// Passes on what the model says to one request, and does the searches it asks for.
+priv fn Talk.round(t: Talk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, chunk: Record, news: std.sync.Channel<News>, mut messages: Vec<str>, mut asked: Vec<Asked>) -> After
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock }
+{
+    let finish: str = ""
+    while true {
+        match news.recv() ?? .Left {
+            .Left => return .Gone
+            .Wrong { kind, code, message, param } => return t.fault(fd, kind, code, message, param)
+            .Said { text } => {
+                if text == "[DONE]" { return if finish == "tool_calls" { .Again } else { .Over } }
+                match t.hear(app, e, fd, chunk, text, mut finish, mut messages, mut asked) { .On => {}, x => return x }
+            }
+        }
+    }
+    .Over
+}
+
+/// Asks the model and passes on the events of its answer. Gives what ended it.
+priv fn Talk.listen(t: Talk, body: str, news: std.sync.Channel<News>) -> News needs { http.Client } {
+    let asking = t.request(body) catch { _ => return news_of("transport_error", "builder error") }
+    let reply = http.Client.open(asking) catch {
+        http.ClientError.Request { kind: .InvalidUrl { .. }, .. } => return news_of("transport_error", "builder error for url (${t.url})")
+        // Meilisearch only says this of an address, not of a name that has one.
+        http.ClientError.Request { kind: .PrivateAddress { host, addr }, .. } => return news_of("transport_error", if host.trim_matches("[]") == addr { "Rejected IP" } else { "error sending request for url (${t.url})" })
+        _ => return news_of("transport_error", "error sending request for url (${t.url})")
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move reply)
+    defer http.Client.close_body_quiet(move body)
+    let kind = std.bytes.Bytes.new()
+    kind.push_str(headers.get("content-type") ?? "")
+    if status != 200 || media_type(kind.view_of()) != .Some("text/event-stream") {
+        let told = std.bytes.Bytes.new()
+        while told.len() < QUICK_BODY {
+            let piece = http.Client.read_body(mut body, READ) catch { _ => break }
+            told.push_bytes(piece.data)
+            if piece.done { break }
+        }
+        return t.refusal(told.view_of())
+    }
+    let events = Events { left: std.bytes.Bytes.new(), text: "" }
+    while true {
+        let piece = http.Client.read_body(mut body, READ) catch { _ => return news_of("transport_error", UNDECODED) }
+        for text in events.feed(piece.data) { let _ = news.send(.Said { text: text.clone() }) }
+        if piece.done { break }
+    }
+    if events.left.len() > 0 { news_of("invalid_utf8_error", events.trouble()) } else { news_of("stream_ended", "Stream ended") }
+}
+
+priv fn news_of(kind: str, message: str) -> News { .Wrong { kind: kind.clone(), code: .None, message: message.clone(), param: .None } }
+
+/// The error in an answer that isn't a stream.
+priv fn Talk.refusal(t: Talk, body: [u8]) -> News {
+    let form = record("struct MistralError", [needs_slot("message", .Text), needs_slot("type", .Text), may_slot("param", .Text), may_slot("code", .Text)])
+    if !t.mistral { form = record("struct OpenAiOutsideError", [needs_slot("error", .Record { of: form })]) }
+    let said = form.read(body) catch { _ => return news_of("reqwest_error", UNDECODED) }
+    let v: std.json.Value = std.json.Value.parse(form.json(said)) ?? .Null
+    if !t.mistral { v = member(v, "error") }
+    .Wrong { kind: told_in(v, "type") ?? "", code: told_in(v, "code"), message: told_in(v, "message") ?? "", param: told_in(v, "param") }
+}
+
+priv fn told_in(v: std.json.Value, name: str) -> Option<str> { if member(v, name).as_str() is .Some(x) { .Some(x.clone()) } else { .None } }
+
+priv const UNDECODED: str = "error decoding response body"
+
+/// The request to the model. It may take as long as the client waits.
+priv fn Talk.request(t: Talk, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.post(t.url).with_json_body(body).with_header("accept", "text/event-stream")?
+    for (name, value) in t.headers { r = r.with_header(name, value)? }
+    r.with_timeout(http.ClientTimeout { connect_ms: 30_000, headers_ms: 0, total_ms: 0, idle_ms: 0 })
+}
+
+/// Takes in what the model says: words go on to the client, and searches are done once the model has asked for all of them.
+priv fn Talk.hear(t: Talk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, chunk: Record, said: str, mut finish: str, mut messages: Vec<str>, mut asked: Vec<Asked>) -> After
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock }
+{
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(said)
+    let given = chunk.read(bytes.view_of()) catch { x => return t.fault(fd, "json_deserialize_error", .Some("internal"), x.text(bytes.view_of())) }
+    let usage: std.json.Value = std.json.Value.parse(given[chunk.at("usage")]) ?? .Null
+    if !usage.is_null() { app.tally.with({ mut all => all.pay(t.workspace, t.model, usage) }) }
+    let choices = items_of(std.json.Value.parse(given[chunk.at("choices")]) ?? .Null)
+    if choices.len() == 0 { return if finish == "tool_calls" { .Again } else { .Over } }
+    finish = member(choices[0], "finish_reason").as_str() ?? ""
+    let calls = member(member(choices[0], "delta"), "tool_calls")
+    if calls is .List { .. } {
+        for x in items_of(calls) {
+            let place = member(x, "index").as_u64() ?? 0
+            let what = member(x, "function")
+            let args = member(what, "arguments").as_str() ?? ""
+            let known = false
+            for i in 0..asked.len() { if asked[i].place == place { asked[i].args.push(args); known = true } }
+            if !known { asked.push(Asked { place, id: member(x, "id").as_str() ?? "", args, ours: member(what, "name").as_str() == .Some(LOOK_UP) }) }
+        }
+        return .On
+    }
+    if asked.len() == 0 { return if t.tell(fd, chunk.json(given)) { .On } else { .Gone } }
+    let all = std.mem.take(mut asked)
+    all.retain { x => x.ours }
+    all.sort_by { a, b => a.place.cmp(b.place) }
+    messages.push(calls_message(all))
+    let rest = ""
+    for x in choices[1..] { rest.push(",${x.encode()}") }
+    for x in all { if !t.do_search(app, e, fd, chunk, given, rest, x, mut messages) { return .Gone } }
+    .On
+}
+
+/// What a model asked for, as a message of the conversation.
+priv fn calls_message(all: [Asked]) -> str {
+    let calls = ["{\"id\":${std.json.encode<str>(x.id)},\"type\":\"function\",\"function\":{\"name\":\"$LOOK_UP\",\"arguments\":${std.json.encode<str>(x.args)}}}" for x in all]
+    "{\"role\":\"assistant\",\"tool_calls\":[${std.text.join(calls, ",")}]}"
+}
+
+/// Tells the client something as if the model called a tool of the client's. The rest is as in the piece `given`.
+priv fn Talk.call(t: Talk, fd: std.os.Fd, chunk: Record, given: [str], rest: str, name: str, args: str) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let call = "{\"index\":0,\"id\":\"${new_id()}\",\"type\":\"function\",\"function\":{\"name\":\"$name\",\"arguments\":${std.json.encode<str>(args)}}}"
+    let delta = "{\"content\":null,\"function_call\":null,\"tool_calls\":[$call],\"role\":\"assistant\",\"refusal\":null}"
+    let members = given.to_vec()
+    members[chunk.at("choices")] = "[{\"index\":0,\"delta\":$delta,\"finish_reason\":null,\"logprobs\":null}$rest]"
+    t.tell(fd, chunk.json(members))
+}
+
+/// Does a search for the model, and tells the client about it as far as it wants to know. False if the client has left.
+priv fn Talk.do_search(t: Talk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, chunk: Record, given: [str], rest: str, x: Asked, mut messages: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock }
+{
+    let id = std.json.encode<str>(x.id)
+    if t.progress && !t.call(fd, chunk, given, rest, PROGRESS, "{\"call_id\":$id,\"function_name\":\"$LOOK_UP\",\"function_arguments\":${std.json.encode<str>(x.args)}}") { return false }
+    if t.append && !t.call(fd, chunk, given, rest, APPEND, calls_message([x.clone()])) { return false }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(x.args)
+    let sources: Option<str> = .None
+    let wrong: Option<sic.tasks.Error> = .None
+    let text: str = match try record("struct SearchInIndexParameters", [needs_slot("index_uid", .Uid), may_slot("q", .Text), may_slot("filter", .Any)]).read(bytes.view_of()) {
+        .Err(slip) => slip.text(bytes.view_of()),
+        .Ok(p) => match try t.search(app, e, p) {
+            .Ok(found) => { sources = .Some(found.0); found.1 }
+            .Err(x) => { wrong = .Some(x.clone()); "the search tool call failed with ${x.message}" }
+        },
+    }
+    if t.sources && sources is .Some(hits) { if !t.call(fd, chunk, given, rest, SOURCES, "{\"call_id\":$id,\"sources\":$hits}") { return false } }
+    let message = "{\"role\":\"tool\",\"content\":${std.json.encode<str>(text)},\"tool_call_id\":$id}"
+    if t.append && !t.call(fd, chunk, given, rest, APPEND, message) { return false }
+    messages.push(message)
+    if wrong is .Some(x) { return t.fault(fd, "response_error", .Some("${x.status()}"), x.message) != .Gone }
+    true
+}
+
+/// Searches as the settings of the index have it for chats. Gives the hits, and their text for the model.
+priv fn Talk.search(t: Talk, app: App, e: sic.tasks.Engine, given: [str]) -> (str, str)
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Clock } fails { sic.tasks.Error }
+{
+    let uid: str = std.json.decode<str>(given[0]) ?? ""
+    let access = e.authorize(t.token, "search", .Some(uid.clone()))?
+    let wanted: Option<std.json.Value> = if given[2] == "" { .None } else { .Some(std.json.Value.parse(given[2]) ?? .Null) }
+    let on = e.features()
+    let filters = app.filters_of(e, access, on, on.foreign_keys, [(uid.clone(), joined_filters(wanted, access.filter(uid)))], "invalid_search_filter") catch { x => fail x.error }
+    let s = app.open(e, uid)?
+    let how = member(member(s.tuned.settings, "chat"), "searchParameters").encode()
+    let empty = s.reader.snapshot.primary() is .None
+    app.done(move s)
+    if empty { fail sic.tasks.Error.new("internal", "internal: missing primary-key in the main database.") }
+    let doc = std.json.Doc.parse(if how == "null" { "{}" } else { how }) ?? std.json.Doc.new()
+    let w = Wish.read(doc.root(), uid)?
+    if w.sort is .Some(all) { for x in all { if sort_complaint(x) is .Some(m) { fail sic.tasks.Error.new("invalid_search_sort", m) } } }
+    w.q = if given[1] == "" { .None } else { .Some(std.json.decode<str>(given[1]) ?? "") }
+    let b = w.alone()
+    b.patient = true
+    b.told_model = true
+    let hits = std.bytes.Bytes.new()
+    let found = try b.find(app, e, [w], filters, Party {}, mut hits)
+    match found {
+        .Ok(f) => {
+            app.tally.with({ mut all => all.searches += 1 })
+            (std.text.from_utf8_lossy(hits.view_of()), std.text.join(f.texts, "\n"))
+        }
+        // What's wrong with the question is for the model to know. The client only hears of the rest.
+        .Err(x) => if ["invalid_search_filter", "invalid_search_sort", "invalid_search_distinct", "invalid_search_attributes_to_search_on"].any({ c => c == x.error.code }) { ("[]", x.error.message.clone()) } else { fail x.error.clone() },
+    }
+}
+
+/// The text a model gets for a document.
+fn Subject.text_for_model(s: Subject, p: sic.embedders.Prompt, number: u32, now: i64) -> str fails { sic.tasks.Error } {
+    let json = s.reader.snapshot.document(number) catch { x => fail sic.tasks.Error.new(x.code, x.message) }
+    let doc: std.json.Value = std.json.Value.parse(json ?? "") ?? .Null
+    let searchable = s.reader.snapshot.settings().searchable.view_of()
+    p.document(doc, now) { name => sic.tasks.is_searchable(searchable, name) } catch { x =>
+        fail sic.tasks.Error.new("invalid_chat_setting_document_template", sic.tasks.unrenderable(s.reader.snapshot.key(number) ?? "", x).message)
+    }
+}
+
+/// The template of an index for models.
+fn Subject.prompt_for_model(s: Subject) -> sic.embedders.Prompt fails { sic.tasks.Error } {
+    let template = member(member(s.tuned.settings, "chat"), "documentTemplate").as_str() ?? ""
+    sic.embedders.Prompt.parse(template) catch { x => fail sic.tasks.Error.new("invalid_chat_setting_document_template", x.why) }
+}
+
+/// Finds the events in a stream, and what they say.
+struct Events {
+    /// Bytes that aren't text, or not yet, and all that came after them.
+    left: std.bytes.Bytes
+    /// Lines that have no end yet, and the data of an event that has none.
+    text: str
+    data: Option<str> = .None
+}
+
+fn Events.feed(mut s: Events, bytes: [u8]) -> Vec<str> {
+    s.left.push_bytes(bytes)
+    let good: u64 = 0
+    while good < s.left.len() { good += std.bytes.utf8_step(s.left.view_of(), good) catch { _ => break } }
+    s.text.push(std.text.from_utf8_lossy(s.left.view_range(0, good)))
+    s.left.consume(good)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while true {
+        let end = at
+        while end < s.text.len() && s.text.byte(end) != '\n' && s.text.byte(end) != '\r' { end += 1 }
+        // A line may end with both, and the second may be yet to come.
+        if end == s.text.len() || s.text.byte(end) == '\r' && end + 1 == s.text.len() { break }
+        let line = s.text[at..end].clone()
+        at = end + (if s.text.byte(end) == '\r' && s.text.byte(end + 1) == '\n' { 2 } else { 1 })
+        if line == "" {
+            if s.data.take() is .Some(d) { out.push(d) }
+            continue
+        }
+        let colon = line.find(":") ?? line.len()
+        if line[0..colon] != "data" { continue }
+        let value: str = if colon < line.len() { line[colon + 1..line.len()].clone() } else { "" }
+        if value.starts_with(" ") { value = value[1..value.len()].clone() }
+        s.data = .Some(if s.data.take() is .Some(d) { "$d\n$value" } else { value })
+    }
+    s.text = s.text[at..s.text.len()].clone()
+    out
+}
+
+/// What's wrong with the bytes that aren't text.
+fn Events.trouble(s: Events) -> str {
+    let all = s.left.view_of()
+    let c = all[0]
+    let wants: u64 = if c >= 0xc2 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else if c >= 0xf0 && c < 0xf5 { 4 } else { 0 }
+    let n: u64 = 1
+    if wants > 0 {
+        while n < wants && n < all.len() && is_next(all, n) { n += 1 }
+        if n == all.len() { return "incomplete utf-8 byte sequence from index 0" }
+    }
+    "invalid utf-8 sequence of $n bytes from index 0"
+}
+
+/// Whether a byte can go on a letter that begins at the first.
+priv fn is_next(all: [u8], n: u64) -> bool {
+    let (c, x) = (all[0], all[n])
+    if n > 1 { return x >= 0x80 && x < 0xc0 }
+    x >= (if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 }) && x < (if c == 0xed { 0xa0 } else if c == 0xf4 { 0x90 } else { 0xc0 })
+}
