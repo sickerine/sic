@@ -31,3 +31,5 @@ The worker prepares an optional `.seg.ask` file for each new or merged segment w
 Run `blood test --release -k question` for the independent scan over changing collections. Use `python3 conformance/ask.py /path/to/sic` for HTTP, tenant filtering and recovery checks.
 
 For an isolated benchmark, run `bench/ask/build.sh "$tmp"` with a fresh scratch directory, then `"$tmp/measure" "$copy" "$tmp/files" "environmental and economic impacts"`. Use a private copy of an index directory containing a durable manifest. The benchmark alternates computing and mapping statistics six times, prints the first page and byte counts, then checks the prefix lookup against every spelling.
+
+For the Elasticsearch comparison, `bench/bm25/build.sh "$tmp"` builds `"$tmp/lucene"` with that same scorer. Use a fresh folder. The benchmark supports requiring all terms, counting every match and repeating terms to reproduce the reference query. Its `prepare` command writes fresh statistics to a separate directory. The old benchmark files have a different layout and must be regenerated.
