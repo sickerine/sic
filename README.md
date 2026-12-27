@@ -33,6 +33,7 @@ It isn't usable yet: no release, and its files may still change. [DESIGN.md](DES
 | **sic can, and one of them can't** | | | |
 | Works with Meilisearch's SDKs, settings and dumps | yes | yes | no |
 | Finds words with typos and unfinished words without being told | yes | yes | asked for in each query |
+| [Boolean search](boolean/README.md): AND, OR, NOT, brackets, wildcards, distance | yes | no | yes |
 | Ranking by BM25, for questions | yes, experimental | no | yes |
 | Finds other forms of a word (*study*, *studies*) | English, experimental | no | many languages |
 | Runs as one program without anything else | 39 MB | 356 MB (9.1×) | needs Java, which it brings along |
@@ -41,7 +42,6 @@ It isn't usable yet: no release, and its files may still change. [DESIGN.md](DES
 | Ranking by meaning, alone or mixed with words | yes | yes | yes |
 | A model for that inside the server | yes | yes | with the right subscription |
 | **sic can't yet** | | | |
-| Boolean search: AND, OR, NOT, brackets, wildcards, distance | being built | no | yes |
 | Splitting German compounds | no | yes | with a word list of your own |
 | TLS in the server | no | yes | yes |
 | Snapshots straight to S3 | no | Enterprise Edition | yes |
