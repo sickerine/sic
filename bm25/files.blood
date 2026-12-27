@@ -1,0 +1,123 @@
+namespace sic.bm25
+
+// A .seg.ask file is expendable. Three little-endian u64s (token count,
+// nonempty rows, directory size), the directory of posting offsets and bound
+// offsets, one length byte per row, two bytes per block and a checksum.
+const VERSION: u64 = 1
+
+linear struct File {
+    dir: str
+    name: str
+    docs: u64
+    mapped: Vec<std.ReadMap> = []
+    local: std.bytes.Bytes = std.bytes.Bytes.new()
+    recent: Vec<(str, Vec<str>)> = []
+}
+
+fn File.close(move f: File) {
+    let File { mapped, .. } = move f
+    mapped.drain_with { move m => let _ = try std.ReadMap.close(move m) }
+}
+
+priv fn File.bytes(f: File) -> [u8] from { f } {
+    if !f.mapped.is_empty() { return f.mapped[0].view_of() }
+    f.local.view_of()
+}
+
+fn File.table(f: File) -> Table from { f } {
+    let b = f.bytes()
+    let at = 24 + std.bytes.load_u64_le(b, 16)
+    Table {
+        tokens: std.bytes.load_u64_le(b, 0), filled: std.bytes.load_u64_le(b, 8)
+        starts: b[24..at], norms: b[at..at+f.docs], bounds: b[at+f.docs..b.len()-8]
+    }
+}
+
+priv fn valid(bytes: [u8], docs: u64) -> bool {
+    if bytes.len() < 32 + docs { return false }
+    let dir = std.bytes.load_u64_le(bytes, 16)
+    let end = bytes.len() - 8
+    dir <= end - 24 - docs && dir % 16 == 0 && std.hash.wyhash(bytes[..end], VERSION) == std.bytes.load_u64_le(bytes, end)
+}
+
+priv fn mapped(name: str, docs: u64) -> Option<std.ReadMap> needs { std.sys.Fs } {
+    let .Ok(m) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(name)) else { return .None }
+    if valid(m.view_of(), docs) { return .Some(move m) }
+    let _ = try std.ReadMap.close(move m)
+    .None
+}
+
+fn File.open(s: sic.index.Snapshot, i: u64) -> File needs { std.sys.Fs } {
+    let part = s.segment(i)
+    let docs = part.docs.to_u64()
+    let source = s.segment_name(i)
+    let name = "$source.ask"
+    if move mapped(name, docs) is .Some(m) {
+        return File { dir: s.directory(), name, docs, mapped: [move m] }
+    }
+    let local = build(part)
+    // A concurrent merge can retire the segment while we still have it mapped.
+    if (std.sys.Fs.exists(source) ?? false) && (try std.sys.Fs.write_atomic(name, local)) is .Ok(_) {
+        if !(std.sys.Fs.exists(source) ?? true) { let _ = try std.sys.Fs.remove(name) }
+        if move mapped(name, docs) is .Some(m) { return File { dir: s.directory(), name, docs, mapped: [move m] } }
+    }
+    // Search still works on a read-only filesystem, or when out of space.
+    File { dir: s.directory(), name, docs, local }
+}
+
+/// The background writer only prepares segments created by its own commit.
+pub fn prepare(s: sic.index.Snapshot, first: u64) needs { std.sys.Fs } {
+    for i in 0..s.segments() {
+        if s.new_since(i, first) { File.close(File.open(s, i)) }
+    }
+}
+
+/// Mappings and recently used families, keyed by immutable segment path.
+pub linear struct Cache { files: Vec<File> }
+
+/// No files are opened until a question is asked.
+pub fn Cache.new() -> Cache { Cache { files: [] } }
+
+/// Release all outstanding mappings.
+pub fn Cache.close(move c: Cache) {
+    let Cache { files } = move c
+    files.drain_with { move f => File.close(move f) }
+}
+
+fn Cache.prepare(mut c: Cache, s: sic.index.Snapshot) -> Vec<u64> needs { std.sys.Fs } {
+    let dir = s.directory()
+    let names: Vec<str> = ["${s.segment_name(i)}.ask" for i in 0..s.segments()]
+    let i = c.files.len()
+    while i > 0 {
+        i -= 1
+        if c.files[i].dir == dir && !names.contains(c.files[i].name) {
+            if (try c.files.swap_remove(i)) is .Ok(f) { File.close(move f) }
+        }
+    }
+    let ids: Vec<u64> = []
+    for j in 0..names.len() {
+        let at = c.files.len()
+        for k in 0..c.files.len() { if c.files[k].name == names[j] { at = k; break } }
+        if at == c.files.len() { c.files.push_linear(File.open(s, j)) }
+        ids.push(at)
+    }
+    ids
+}
+
+/// The spellings to mark, grouped by question word.
+pub fn Cache.expand(mut c: Cache, s: sic.index.Snapshot, q: Question) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let ids = c.prepare(s)
+    c.groups(s, ids, q)
+}
+
+fn Cache.groups(mut c: Cache, s: sic.index.Snapshot, ids: [u64], q: Question) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for root in q.words {
+        let words: Vec<str> = []
+        if q.forms {
+            for i in 0..ids.len() { c.files[ids[i]].expand(s.segment(i), root, mut words) }
+        } else { words.push(root.clone()) }
+        out.push(move words)
+    }
+    out
+}
