@@ -9,6 +9,7 @@ from questions import SETS
 import machine
 
 APPS = os.environ.get("ENGINES", os.path.expanduser("~/.cache/sic/work/engines/app"))
+PORTS = int(os.environ.get("PORTS", 0))  # added to all ports but those of Vespa, to run beside others who use this
 
 
 class Http:
@@ -49,19 +50,25 @@ def batches(file, size):
 class Engine:
     command, port, ready, able = None, 7900, "/", set()
     headers = {}
+    cold = True  # whether its files are taken out of the cache before it starts
 
     def __init__(self, name, folder):
         self.set, self.plan, self.folder, self.data = name, SETS[name], folder, folder + "/data"
         self.process = self.group = None
+        self.port += PORTS
 
     def run(self, command, **how):
-        """Starts a process in a group of its own, with none of its files in the cache."""
+        """Starts a process in a group of its own."""
         os.makedirs(self.data, exist_ok=True)
-        machine.evict(self.data)
+        if self.cold:
+            machine.evict(self.data)
         self.group = machine.Group(os.path.basename(self.folder))
         return subprocess.Popen(command, preexec_fn=self.group.enter, cwd=self.folder, env={**os.environ, **self.env()}, **how)
 
     def start(self):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", self.port)) == 0:
+                raise SystemExit(f"something else answers at port {self.port}")
         log = open(self.folder + "/log", "a")
         began = machine.now()
         self.process = self.run(self.command, stdout=log, stderr=log)
@@ -166,7 +173,7 @@ class Elasticsearch(Engine):
             shutil.copytree(self.home + "/config", config)
             open(config + "/jvm.options.d/heap.options", "w").write("-Xms2g\n-Xmx2g\n")
             open(config + "/elasticsearch.yml", "w").write(
-                f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: 7951\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
+                f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: {self.port + 50}\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
                 "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
                 "cluster.routing.allocation.disk.threshold_enabled: false\nhttp.max_content_length: 200mb\n")
         os.makedirs(self.data, exist_ok=True)
@@ -276,7 +283,7 @@ class Quickwit(Engine):
         self.config = self.folder + "/node.yaml"
         os.makedirs(self.data, exist_ok=True)
         open(self.config, "w").write(
-            f"version: 0.8\nlisten_address: 127.0.0.1\nrest:\n  listen_port: {self.port}\ngrpc_listen_port: 7952\ngossip_listen_port: 7953\ndata_dir: {self.data}\n"
+            f"version: 0.8\nlisten_address: 127.0.0.1\nrest:\n  listen_port: {self.port}\ngrpc_listen_port: {self.port + 50}\ngossip_listen_port: {self.port + 51}\ndata_dir: {self.data}\n"
             "searcher:\n  partial_request_cache_capacity: 0\n")
         self.command = [self.home + "/quickwit", "run", "--config", self.config]
 
@@ -338,7 +345,7 @@ class Typesense(Engine):
     def __init__(self, *a):
         super().__init__(*a)
         self.command = [f"{APPS}/typesense/typesense-server", "--data-dir", self.data, "--api-key", "k", "--api-address", "127.0.0.1",
-                        "--api-port", str(self.port), "--peering-address", "127.0.0.1", "--peering-port", "7954",
+                        "--api-port", str(self.port), "--peering-address", "127.0.0.1", "--peering-port", str(self.port + 51),
                         "--snapshot-interval-seconds", "20"]
 
     def setup(self):
@@ -450,7 +457,7 @@ class Manticore(Engine):
 
 class Vespa(Engine):
     """Its build for Linux wants the system it's made for, so it runs inside the unpacked files of its image."""
-    port, able, ready, root = 8080, ALL - {"prefix", "misspelled"}, False, f"{APPS}/vespa/root"
+    port, able, ready, root = 8080 - PORTS, ALL - {"prefix", "misspelled"}, False, f"{APPS}/vespa/root"
 
     def start(self):
         new = not os.path.exists(self.data)
