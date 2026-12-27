@@ -24,6 +24,11 @@ none of it. Searches borrow the snapshot. It remains valid across writes and eve
 store. A snapshot and its segment views must stay together with any cursors made from them.
 
 - `Store.open(dir: str) -> Store` and `store.snapshot() -> Snapshot` need `std.sys.Fs`, fail with `sic.index.Error`.
+- `Store.open_logged(dir: str, records: [std.bytes.Bytes]) -> Store` is for a caller with a log of its own, and spares
+  small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
+  the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
+  records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
+  without them. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
@@ -31,10 +36,10 @@ store. A snapshot and its segment views must stay together with any cursors made
   new model or merges a group of segments. It returns false if there is no
   suitable group or new work arrived. The callback must be quick and must not write
   to the store. Merges keep the same document numbers and leave old snapshots valid.
-  Training samples live rows across every segment after ninefold growth.
-  Once the model has sampled at least 50,000 rows from a collection of a
-  million or more, the next training waits for 81-fold growth. Each segment
-  keeps its model until a merge rewrites its records.
+  After ninefold growth, training samples live rows across every segment
+  once the new sample fits at least four times as many rows as the last one.
+  After 81-fold growth, training can use a smaller sample within the budget.
+  Each segment keeps its model until a merge rewrites its records.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
   or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
@@ -217,6 +222,17 @@ Use `b.attach(name, bytes)` for an embedder's shared table. Replacing the table
 or removing it with empty bytes rebuilds the affected index in the same commit.
 `s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
 those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.
+
+## Idle merges
+
+The writer takes consecutive segments that fit the working memory budget, up to 4 GiB.
+It counts keys, row maps, column ranks, field starts and a spelling cursor per input
+and worker. Stored records stream from their mappings. Large posting lists pass through
+three temporary streams. The input mappings have already closed their file descriptors.
+
+The largest segment in a group must cost at most four times the rest of the group
+together. A few edits can therefore merge with one another while leaving a large
+segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
 
 ## Space on disk
 
