@@ -1,14 +1,15 @@
 # Conformance
 
-Three ways to find out how close a program is to Meilisearch 1.60.1. All take the path of a server program that understands Meilisearch's command line, and start it themselves, with folders and ports of their own. [not-tested.md](not-tested.md) says what they don't check.
+Four ways to find out how close a program is to Meilisearch 1.60.1. All take the path of a server program that understands Meilisearch's command line, and start it themselves, with folders and ports of their own. [not-tested.md](not-tested.md) says what they don't check.
 
 | Command | What it does | Meilisearch itself |
 |---|---|---|
 | `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1179 of 1179, 2 minutes |
 | `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
+| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#what-each-can-do), an hour |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no new differences |
 
-They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `js.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
+They need Python 3.9, git, and `cargo` (for `run.sh`), Node and `pnpm` (for `js.py`) or Docker Desktop (for `clients.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
 
 | Variable | For |
 |---|---|
@@ -30,6 +31,13 @@ They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `j
 Nothing leaves the machine but downloads of models from Hugging Face: `js.py` replaces the services that the SDK's tests name, such as OpenAI, by [one of its own](elsewhere.py), and `compare.py` doesn't send settings with an embedder that calls one. With the models downloaded, Meilisearch passes everything without a network.
 
 How it works: [official/prepare.py](official/prepare.py) takes a checkout of Meilisearch, applies [a patch](official/meilisearch.patch) and adds [app.rs](official/app.rs) and [external.rs](official/external.rs), which send to a process what the tests used to send to a library. The folder [official/milli](official/milli) is a stand-in for Meilisearch's search library that does its work over HTTP, and milli's tests are translated to it.
+
+## Other clients
+
+    ./clients.py BINARY
+    ./clients.py BINARY php laravel
+
+Each client's tests run in a container, at the commit and with the command and settings that [clients.py](clients.py) lists, which are those of the client's own checks on GitHub. The server gets port 7700, because some tests have it send documents to itself there. Ruby's client waits only a second for an answer, so its failed tests run again, twice at most, for every server alike. It prints how many passed; what the tests said is in the folder it names. Some fail against Meilisearch too: their authors test with the Enterprise Edition. `docker volume ls -q -f name=sic-clients-` lists what it leaves in Docker besides images.
 
 ## Random comparison
 
