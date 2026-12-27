@@ -27,21 +27,42 @@ BOOSTS = [3, 10, 20, 30, 50, 100, 200, 500, 1000]
 
 
 def vectors(names):
-    """mdbr-leaf-ir in the 384 directions that its 768 numbers have, which keeps every angle."""
+    """mdbr-leaf-ir, its first 512 tokens of every text, in the 384 directions that its 768 numbers nearly all lie in. They're
+    found in the first documents. A run that was ended goes on after the last 8,192 texts it finished."""
     import torch
     from sentence_transformers import SentenceTransformer
     model = SentenceTransformer("MongoDB/mdbr-leaf-ir", revision="4262131b32c3182bd06e67e92ae69d7bd66e0c5c", device="cuda", model_kwargs={"dtype": torch.float16})
     model.max_seq_length = 512
-    turn = np.linalg.qr(model[2].linear.weight.detach().float().cpu().numpy())[0]
+
+    def encode(texts, **how):
+        """As many texts at a time as make 65,536 tokens, those of about the same length together."""
+        texts = [t[:10000] for t in texts]  # 512 tokens are far fewer letters, and a few texts have more than 100,000.
+        sizes = [len(x) for x in model.tokenizer(texts, truncation=True, max_length=512)["input_ids"]]
+        order, out, at = sorted(range(len(texts)), key=lambda i: -sizes[i]), np.zeros((len(texts), 768), "f4"), 0
+        while at < len(order):
+            some = order[at:at + 65536 // max(sizes[order[at]], 32)]
+            out[some] = model.encode([texts[i] for i in some], batch_size=len(some), normalize_embeddings=True, show_progress_bar=False, **how)
+            at += len(some)
+        torch.cuda.empty_cache()  # It keeps memory for every length.
+        return out
+
     os.makedirs(VECTORS, exist_ok=True)
+    kept = VECTORS + "/directions.npy"
     for name in names:
-        s = load(name)
+        s = sets.load(name)
         for kind, texts, how in ("documents", sets.texts(s), {}), ("questions", s["query"], {"prompt_name": "query"}):
-            full = model.encode(texts, batch_size=256, normalize_embeddings=True, show_progress_bar=False, **how).astype("f4")
-            made = full @ turn
-            lost = 1 - np.linalg.norm(made, axis=1).min()
-            np.save(f"{VECTORS}/{name}.{kind}.npy", made / np.linalg.norm(made, axis=1, keepdims=True))
-            print(name, kind, made.shape, f"largest part of a length lost {lost:.1e}", flush=True)
+            parts = [f"{VECTORS}/{name}.{kind}.{i}.npy" for i in range(0, len(texts), 8192)]
+            for i, part in enumerate(parts):
+                if not os.path.exists(part):
+                    full = encode(texts[i * 8192:(i + 1) * 8192], **how)
+                    if not os.path.exists(kept):
+                        np.save(kept, np.linalg.eigh((full.T @ full).astype("f8"))[1][:, :-385:-1].astype("f4"))
+                    np.save(part, full @ np.load(kept))
+            made = np.concatenate([np.load(p) for p in parts])
+            sizes = np.linalg.norm(made, axis=1, keepdims=True)
+            np.save(f"{VECTORS}/{name}.{kind}.npy", made / sizes)
+            [os.remove(p) for p in parts]
+            print(name, kind, made.shape, f"at most {1 - sizes.min():.1e} of a length lost", flush=True)
 
 
 class Asked:
@@ -213,9 +234,8 @@ def ask(kind, plan, name):
         out["about"] = engine.about()
     os.remove(file)
     # Questions of another set first, so that programs are warmed up but know nothing of these.
-    every = SCIENCE + OTHER
     vectors = plan == "vectors"
-    first, asked = questions(every[every.index(name) - 1], vectors)[:300], questions(name, vectors)
+    first, asked = questions("litsearch" if name == "scidocs" else "scidocs", vectors)[:300], questions(name, vectors)
     only = os.environ.get("WAYS")
     found = {}
     for way, send in engine.ways().items():
