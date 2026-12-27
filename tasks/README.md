@@ -92,7 +92,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 |---|---|
 | `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood) |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
-| `files/N` | the documents of a task that isn't done |
+| `files/N` | the documents of a task that isn't done, as gzip in pieces if they came packed and are more than 128 KiB |
 | `models` | what `huggingFace` embedders run |
 | `attempt` | what the current batch is, for the case that the server breaks down with it, and how far the log was safe, see [attempt.blood](attempt.blood). It may be lost when the machine stops, and a hash tells if it's garbled |
 | `scratch`, `log.new` | only there while something is made |
