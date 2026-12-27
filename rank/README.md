@@ -64,6 +64,10 @@ because the pairs examined while splitting words affect later proximity costs.
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
+For a bitmap search the cutoff stops ranking. Counting still covers the requested
+total and all facet members. When trailing words are optional, every matching
+path begins with a term at word zero, including joins. Their union already
+determines membership after the cutoff.
 
 Implement `Columns.allows(c, snapshot, w, mut bits)` with a prepared filter. Return false
 to skip the window. Return true with no bits to allow every live document, or supply 1,024
@@ -104,6 +108,14 @@ in another field. Only check extensions for such a document when a tie or
 a whole-field match can still put it on the page. For a frequent short prefix,
 intersect the stored sets for membership, best field and position zero. The
 field and position may come from different occurrences.
+
+For a broad pair, first try documents with both words in the best field
+and the first word near position zero. A full page with perfect proximity
+and field rank gives an upper bound on position cost. If that bound is
+higher than the initial allowance, repeat with the larger bound. Without
+that proof, consider every remaining match. When trailing words can be
+dropped, read the final prefix's extensions only for documents that match
+all the words.
 
 If a column sorts before word position, restrict the column sort to the
 matching documents. Read a page with extra rows and rank just those hits.
