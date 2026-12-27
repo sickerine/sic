@@ -75,10 +75,9 @@ Checksums detect accidental damage. They do not authenticate files.
 
 The model signature selects the record layout. SICDOCE is written today.
 Records of the models SICDOCB to SICDOCD can only be read, and
-`prepared.writes()` says so. Each record ends with an eight-byte checksum,
-unless it was written through `model.unsummed()`. Such records need a checksum
-kept by the caller and the same `unsummed()` to read them. Damage then gives an
-error or other bytes, never more than the limit for an object.
+`prepared.writes()` says so. Each record ends with a checksum, the lowest two
+bytes of a hash of the others. With older models and without one it's the whole
+hash of eight bytes.
 
 Nothing says how long the JSON is until it has been read. The coder begins with
 the lowest 16 bits of the length in its state, so the reader has to end up with
