@@ -95,3 +95,7 @@ A word's alternatives are chosen from the live dictionary of the **whole snapsho
 the first 150 or 50 in each segment, or counting a word whose last document was removed, would
 change answers after a merge. See [the index interface](index/README.md) for the limits and
 the two ways to read matches, by skipping to a document or by taking a window.
+
+## Releasing
+
+The program contains Blood's library and some of its packages, so a release ships Blood's `LICENSE`, `THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt` along with our own licence and notices.
