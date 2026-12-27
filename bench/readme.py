@@ -122,11 +122,16 @@ WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 a
 
 
 def against(searches):
-    """sic and Elasticsearch: how they compare in each kind of search, and all numbers."""
+    """sic and Elasticsearch: how they compare in each kind of search, and all numbers. A way that a kind doesn't have is left out."""
     rows = searches.items()
+
+    def cell(r, w):
+        if w not in r["sic"]:
+            return "–"
+        return than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed")
     return (table(["sic answers a typical search", *WAYS.values()],
-                  [[name, *(than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed") for w in WAYS)] for name, r in rows]),
-            folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows]) for w, text in WAYS.items() if w != "clients"),
+                  [[name, *(cell(r, w) for w in WAYS)] for name, r in rows]),
+            folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in WAYS.items() if w != "clients"),
                    table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)])))
 
 
