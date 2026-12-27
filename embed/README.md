@@ -17,6 +17,8 @@ model.embed("Represent this sentence for searching relevant passages: $question"
 
 - `prepare(files, path)` takes the bytes of `config.json`, `tokenizer.json`, `model.safetensors` or
   `pytorch_model.bin`, and, if there are any, `1_Pooling/config.json` and `2_Dense/model.safetensors`.
+  If that last layer makes vectors longer than the model's own, they come in as many numbers as the
+  model has, turned so that all angles and lengths stay.
   It runs BERT with uncased WordPiece or the tokenizer of XLM-RoBERTa, and XLM-RoBERTa itself. Other
   transformers, ModernBERT among them, and other tokenizers are refused.
 - `Encoder.embed(text, mut work, mut out)` runs one text on the calling thread. What a model wants in

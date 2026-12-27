@@ -1,6 +1,6 @@
 namespace sic.embedders
 
-// The models of `huggingFace` embedders, which run here. Each is one file in a folder of its own,
+// The models of `huggingFace` and `builtIn` embedders, which run here. Each is one file in a folder of its own,
 // made from the files on the Hub the first time it's needed. Whoever needs it maps it and lets go
 // of it again. `NAME.part` is what's being fetched: it's there for as long as somebody does, and
 // the others wait. One left over from a crash is removed when the engine starts.
@@ -17,19 +17,38 @@ priv const TRIES: i64 = 5
 priv const WAIT: i64 = 200
 
 /// A model, and what the settings say about it.
-struct Local { model: str, revision: str, pooling: str, folder: str }
+struct Local {
+    model: str
+    revision: str
+    pooling: str
+    folder: str
+    /// What the model wants in front of a text.
+    before: str
+    /// Whether the last matrix that comes with the model is used, and vectors are made 1 long. For `huggingFace`
+    /// neither is, as in Meilisearch.
+    finished: bool
+}
 
 /// Gives the model of these settings, whose file is in the folder `models`.
-fn Local.new(config: std.json.Value, models: str) -> Local {
+fn Local.new(config: std.json.Value, search: bool, models: str) -> Local {
+    if text(config, "source") == BUILT_IN {
+        return Local {
+            model: "MongoDB/mdbr-leaf-ir", revision: "4262131b32c3182bd06e67e92ae69d7bd66e0c5c", pooling: "useModel", folder: models.clone()
+            before: if search { "Represent this sentence for searching relevant passages: " } else { "" }, finished: true
+        }
+    }
     let revision: str = text(config, "revision")
-    Local { model: text(config, "model"), revision: if revision == "" { "main" } else { revision }, pooling: text(config, "pooling"), folder: models.clone() }
+    Local {
+        model: text(config, "model"), revision: if revision == "" { "main" } else { revision }, pooling: text(config, "pooling"), folder: models.clone()
+        before: "", finished: false
+    }
 }
 
 priv fn failed(why: str) -> sic.vector.Error { embedding_error("runtime error: $why") }
 
 /// The model's file, fetched and prepared if it isn't there yet.
 priv fn Local.map(l: Local) -> std.ReadMap needs { std.sys.Fs, http.Client, std.sys.Clock } fails { sic.vector.Error } {
-    let name: str = "${l.folder}/${l.model.replace("/", "--")}--${l.revision.replace("/", "--")}"
+    let name: str = "${l.folder}/${l.model.replace("/", "--")}--${l.revision.replace("/", "--")}${if l.finished { "--finished" } else { "" }}"
     let path: str = "$name.model"
     let part: str = "$name.part"
     let unwritten = failed("${l.folder} can't be written")
@@ -56,19 +75,23 @@ priv fn close(move m: std.ReadMap) { let _ = try std.ReadMap.close(move m) }
 /// Why a file couldn't be fetched. `status` is 0 if there was no answer.
 priv struct Unfetched { status: u16 = 0, why: str }
 
-priv fn Unfetched.told(e: Unfetched) -> sic.vector.Error { embedding_error("error: fetching file from HG_HUB failed:\n  - request error: ${e.why}") }
+priv fn Unfetched.told(e: Unfetched, path: str) -> sic.vector.Error {
+    let advice: str = if e.status == 0 { "\n  - Hint: if this machine can't reach $HUB, copy $path from a server that has it" } else { "" }
+    embedding_error("error: fetching file from HG_HUB failed:\n  - request error: ${e.why}$advice")
+}
 
 /// Fetches the weights into `part`, and makes the model's file from them and the small files.
 priv fn Local.make(l: Local, fd: std.os.Fd, part: str, path: str) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { sic.vector.Error } {
-    let config: Vec<u8> = l.small("config.json") catch { e => fail e.told() }
-    let tokenizer: Vec<u8> = l.small("tokenizer.json") catch { e => fail e.told() }
-    let pooling: Vec<u8> = l.small("1_Pooling/config.json") catch { e => if e.status == 404 { [] } else { fail e.told() } }
+    let config: Vec<u8> = l.small("config.json") catch { e => fail e.told(path) }
+    let tokenizer: Vec<u8> = l.small("tokenizer.json") catch { e => fail e.told(path) }
+    let pooling: Vec<u8> = l.small("1_Pooling/config.json") catch { e => if e.status == 404 { [] } else { fail e.told(path) } }
+    let dense: Vec<u8> = if l.finished { l.small("2_Dense/model.safetensors") catch { e => fail e.told(path) } } else { [] }
     let got = try l.fetch("model.safetensors") { chunk => (try std.sys.Fs.write_all(fd, chunk)).is_ok() }
     if got is .Err(Unfetched { status: 404, .. }) { got = try l.fetch("pytorch_model.bin") { chunk => (try std.sys.Fs.write_all(fd, chunk)).is_ok() } }
-    if got is .Err(e) { fail e.told() }
+    if got is .Err(e) { fail e.told(path) }
     let weights = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(part)) catch { _ => fail failed("$part can't be read") }
     defer close(move weights)
-    sic.embed.prepare(sic.embed.Files { config, tokenizer, weights: weights.view_of(), pooling }, path) catch {
+    sic.embed.prepare(sic.embed.Files { config, tokenizer, weights: weights.view_of(), pooling, dense }, path) catch {
         e => fail embedding_error("user error: model `${l.model}` appears to be unsupported\n  - inner error: ${e.why}")
     }
 }
@@ -99,7 +122,7 @@ priv fn Local.fetch(l: Local, name: str, keep: |[u8]| -> bool) needs { http.Clie
                 },
             }
             tried = 0
-            if !keep(piece) { fail Unfetched { status: 0, why: "$name can't be kept" } }
+            if !keep(piece) { fail Unfetched { status: 200, why: "$name can't be kept" } }
             have += piece.len()
             if have >= whole { return }
         }
@@ -137,13 +160,17 @@ fn Local.embed(l: Local, inputs: [std.json.Value]) -> Vec<Vec<f32>> needs { std.
     let model = sic.embed.Encoder.open(file.view_of()) catch { e => fail failed(e.why) }
     if l.pooling == "forceCls" { model.pooling = .First }
     if l.pooling == "forceMean" { model.pooling = .Mean }
-    if inputs.len() == 1 { return [encode(model, inputs[0])] }
-    std.tasks.par_map_dynamic([i for i in 0..inputs.len()], 1, { i => encode(model, inputs[i]) })
+    if inputs.len() == 1 { return [l.encode(model, inputs[0])] }
+    std.tasks.par_map_dynamic([i for i in 0..inputs.len()], 1, { i => l.encode(model, inputs[i]) })
 }
 
-priv fn encode(model: sic.embed.Encoder, input: std.json.Value) -> Vec<f32> {
+priv fn Local.encode(l: Local, model: sic.embed.Encoder, input: std.json.Value) -> Vec<f32> {
     let out: Vec<f32> = Vec.filled<f32>(model.dimensions, 0.0)
     let work = sic.embed.Work.new()
-    model.embed(std.bytes.of_str(input.as_str() ?? ""), mut work, mut out)
+    model.embed(std.bytes.of_str("${l.before}${input.as_str() ?? ""}"), mut work, mut out)
+    if l.finished {
+        let length: f32 = out.fold(0.0f32, { (a: f32, x: f32) -> f32 => a + x * x }).sqrt()
+        if length > 0.0f32 { for i in 0..out.len() { out[i] = out[i] / length } }
+    }
     out
 }

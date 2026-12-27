@@ -53,4 +53,16 @@ wait for it. To move a model to a computer without internet, copy its file.
   wants in front of questions is not added.
 - The file is as large as the weights: 0.4 GB for the model used when none is
   named, 2.3 GB for bge-m3. Twice that is needed on disk while it is made.
+- On a computer that can't reach the Hub, whatever needs the model fails with a
+  message that names the file to copy, a start with `--import-dump` included.
+  Dumps and snapshots don't have the models in them. Something half fetched is
+  never used: after a crash it's deleted and fetched again.
 - Fetching takes about 80 MB of memory for any model, since it comes in pieces.
+
+The source `builtIn` is ours and not in Meilisearch. It always runs
+mdbr-leaf-ir at one revision, the model that did best in
+[embed/quality.md](../embed/quality.md) and that is for English. Here the model
+is used in full: with its last layer, with its prefix in front of questions,
+and scaled to length 1. The 768 numbers of that layer only have 384 directions,
+so its vectors have 384 numbers with the same angles between them. Only
+`documentTemplate` and `documentTemplateMaxBytes` can be set.
