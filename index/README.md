@@ -251,6 +251,11 @@ slice of `Pending { key, old, new }` and returns a `Result<Vec<Option<str>>, Err
 Each answer is the complete JSON object for `_vectors`, or none to omit that field.
 Errors leave the whole batch unpublished.
 
+`write_with` reads the files of `batch.load` from the service `Files`, so its caller says where they
+are: `provide { Disk }`, or a layer of your own for documents that aren't in a file, such as those in an
+archive. It's read once from beginning to end. From a long one the parts that `samples(size, memory)`
+names are asked for besides, to learn the compression from. `store.write` always reads from disk.
+
 The old document includes stored vectors. The merged document includes any vectors
 the user supplied. On an embedder settings change the existing documents are passed
 through with identical old and new versions. Each `segment.attachment(name)` borrows
