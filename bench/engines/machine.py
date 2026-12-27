@@ -51,8 +51,9 @@ class Group:
         return int(re.search(r"usage_usec (\d+)", self.text("cpu.stat"))[1]) / 1e6
 
     def read(self):
-        """Bytes read from the disk so far."""
-        return sum(map(int, re.findall(r"rbytes=(\d+)", self.text("io.stat"))))
+        """Bytes read from the disk so far, and in how many reads."""
+        text = self.text("io.stat")
+        return [sum(map(int, re.findall(rf"{name}=(\d+)", text))) for name in ("rbytes", "rios")]
 
     def result(self):
         """Processor seconds, the most memory that isn't files, and the most with cached files."""
