@@ -87,8 +87,10 @@ def build(a):
         for name in ['run', 'details']:
             (folder/f'{name}-{i}').unlink()
     sizes = {name: (folder/name).stat().st_size for name in ['centers', 'lists', 'details']}
-    count = sizes['details']//100
-    assert sizes['lists'] == count*72 + 24 + 8*a.groups**2
+    with open(folder/'lists', 'rb') as f:
+        head = np.frombuffer(f.read(16), '<u4')
+        ends = np.frombuffer(f.read(8*(int(head[3])+1)), '<u8')
+    count = int(ends[-1]-ends[0])//72
     stats = dict(sets=sets, crowd=len(crowd), slots=base, vectors=count, sizes=sizes,
                  training=trained-start, packing=packed-trained, merging=merged-packed,
                  total=merged-start, workers=a.workers, bytes_per_vector=sum(sizes.values())/count)
@@ -130,7 +132,7 @@ def score(a):
         words = pair('bm25')
         base = inputs(a, name, ds, catalog, words)
         before = time.monotonic()
-        cmd = [a.exe, 'cold' if a.cold else 'query', folder, str(a.probes), '1000', 'mask', str(a.rounds), 'refine']
+        cmd = [a.exe, 'cold' if a.cold else 'query', folder, str(a.rows), '1000', 'mask', str(a.rounds), 'refine']
         times, ranks = [], []
         with subprocess.Popen(cmd, stdout=subprocess.PIPE) as p:
             for line in p.stdout:
@@ -146,11 +148,11 @@ def score(a):
         timing = np.median(times[1:] if a.rounds>1 else times,axis=0)
         ranking = np.asarray(ranks).transpose(1,0,2)
         mode = 'cold' if a.cold else 'warm'
-        np.savez(folder/f'{name}-{a.probes}-{mode}.npz', ranks=ranking, times=times)
+        np.savez(folder/f'{name}-{a.rows}-{mode}.npz', ranks=ranking, times=times)
         judged = ds['judged'][:len(ranks)]
         lexical.append(each(words[0][:len(ranks)],judged).mean(axis=0))
         results = [each(r,judged) for r in ranking]
-        print(name,mode,a.probes,'s',round(time.monotonic()-before,2),'p50 p95 ms (all, scan, refine)',
+        print(name,mode,a.rows,'s',round(time.monotonic()-before,2),'p50 p95 ms (all, scan, refine)',
               np.quantile(timing[:,:3],[.5,.95],axis=0).round().astype(float)/1e6,
               'max reads',int(times[:,:,3].max()),'nDCG@10 final, first, dense',np.array(results).mean(axis=1)[:,0].round(3),flush=True)
         try:
@@ -178,7 +180,7 @@ if __name__=='__main__':
     p.add_argument('--crowd',choices=['1m','10m'],default='1m')
     p.add_argument('--workers',type=int,default=2)
     p.add_argument('--groups',type=int,default=32)
-    p.add_argument('--probes',type=int,default=64)
+    p.add_argument('--rows',type=int,default=65536)
     p.add_argument('--cold',action='store_true')
     p.add_argument('--temp',type=Path)
     p.add_argument('--rounds',type=int,default=1)

@@ -95,9 +95,8 @@ of retrievable manual vectors and the path for small live sets.
   table means starting a new generation and rerouting from the source
   embeddings. A different table with the same shape is not interchangeable.
 - For compaction pass runs of the same table and precision to
-  `merge_lists(parts, live, write)?`. The first pass counts bytes for each
-  list. The second streams the surviving codes unchanged to the sink in
-  chunks of about one MiB. The live predicate takes the run number and global
+  `merge_lists(centers, parts, details, live, mut lists, mut second)?`.
+  Rows keep their codes. The live predicate takes the run number and global
   document number and must select only the winning version. Newly indexed
   documents can be searched as a small exact segment before compaction.
 - New tables at 256, 384 and 512 dimensions encode 64 bytes plus a
@@ -108,17 +107,35 @@ of retrievable manual vectors and the path for small live sets.
 
 With a `{"source":"builtIn"}` embedder, the index trains one table from
 up to 98,304 generated vectors in the first run. Only its two models use
-paired lists (`SCL2`). The list count
-depends on that sample, up to 4,096. A small first write may therefore
-leave few lists. With at most 128 lists every query scans all of them,
-72 MB for a million vectors. The table stays until the embedder is removed
+paired lists (`SCL3`). The list count
+depends on that sample, up to 4,096. The table stays until the embedder is removed
 or gets another `model`.
+
+### Lists of a segment's own
+
+The shared table says what the codes mean, but it may come from very few
+documents. So when a segment is written or joined with 4,096 rows or more, and
+more than 256 for each shared list that has any, it's cut into lists of its own,
+of about 128 rows. They follow from its rows alone, not from how these arrived.
+Each row names the shared center its code belongs to, so it moves without
+being encoded again.
+
+Rows are decoded to signed bytes and k-means runs twice, first for the square
+root of the number of lists. To find the nearest center of a row the first 128
+of the 384 rotated components pick four, and those are compared in full.
+The centers of the lists are kept as a small file of two-bit lists themselves
+(see [own.blood](own.blood)).
+
+`choose(parts, route, rows)?` takes the nearest lists of all segments together
+until they have so many rows. `budget(among, all)` says how many a question
+should read when it's about `among` of `all` documents.
 The index keeps user-supplied vectors, remote results, binary values
 and failed rows in ordinary parts. It separates those rows even when
 they arrive with local results in the same batch. Check `clustered`
 before opening a part with `Lists.open` or `Part.open`.
 
-For local results the server requests 128 lists and refines up to
+For local results the server reads the lists nearest to the question until it
+has seen 65,536 rows, and refines up to
 200 vector hits before the standard hybrid merge. A small filter
 selects all matching rows directly. Similarity reconstructs a query
 direction from both parts. Public vector retrieval runs the local
@@ -142,13 +159,12 @@ the readers use F_NOCACHE for the disk measurement.
 
 ### Searching a live filter
 
-Prepare the physical row lookup with `lists.positions()?` once outside
-query processing. This reads the segment and sorts eight bytes per row.
-Use `lists.select(positions, sorted_live_ids)?` to intersect a filter
-with that segment. Each selection stores four bytes per matching row
-and eight bytes per list boundary. Reuse it while the filter and segment
-are unchanged. Rebuild both structures after a merge. Neither changes
-the on-disk record.
+The second file of paired lists says where the vectors are:
+`lists.row(second, n)?` is the row of a segment's nth document. That takes one
+to four bytes per vector, three up to 16.7 million. Nothing is
+held in memory. Pass the rows of a filter's documents to `lists.select(rows)`. A selection
+stores four bytes per row and eight per list boundary. Reuse it while the filter
+and segment are unchanged.
 
 Pass `lists.filtered(route, selection, target)?` to either scan method.
 The target counts selected rows. If the selection fits, the spans cover
@@ -188,10 +204,13 @@ Neither lookup nor compaction may mix layouts in a single list file.
 For 384-dimensional unit vectors, `centers.buckets(2, true)?` makes two
 files in the same list order. Write the ordinary lists with `finish` and
 the second file with `finish_details`. Publish both in the same generation.
-Use `merge_lists` and `merge_details` with identical input order and the same
-live predicate. Each input pair needs the same centroid table. The byte
-count catches a truncated file but cannot identify a different file with
-the same number of rows.
+Each input pair of a join needs the same centroid table.
+
+The second file ends with a checksum for every 16 KiB of both files, and one of
+those. `lists.check(second)?` compares the last one and reads the directory when
+a segment is opened, no vectors. Joins compare every block before they copy, and an
+edit that keeps a vector compares the blocks it's in. Searches don't, but no
+damage makes them fail.
 
 A list row still takes 72 bytes. The first 128 rotated coordinates keep a
 sign and one magnitude bit. The remaining 256 keep only their signs.
@@ -200,14 +219,13 @@ two bfloat16 factors. That adds 100 bytes per row. The first pass reads
 only the lists. Neither file holds the original vector.
 
 Use `blend` on two descending prefixes of unique documents. Each prefix
-is scaled to [0, 1] before weighting. For each segment, pass the same
-`shortlist()` to `lists.details` with the filter positions. This also
+is scaled to [0, 1] before weighting. For each segment, pass the rows of
+the `shortlist()` to `lists.details`. This also
 locates documents found only by words. Fetch each returned range from
 the second file, then call `lists.refine_read` and `Blend.finish` on the
 combined scores. The best 200 can change places. Later ranks stay put.
 
 With one live physical row per document, the second file receives at
 most 200 100-byte reads. A record can straddle two pages, and a word-only
-hit can also fault in the upper bits from the primary lists. The shared
-filter lookup takes eight bytes of memory per vector. The server refines
+hit can also fault in the upper bits from the primary lists. The server refines
 this way but joins the two lists with `hybrid`, as Meilisearch does.
