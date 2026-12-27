@@ -8,8 +8,12 @@ pub fn main() -> u8 {
             return 0
         }
         try {
-            let options = Options.read(args)?
-            start(move options)?
+            if args.len() < 2 || args[0] != KEEPER {
+                keep(args)?
+                return 0
+            }
+            let options = Options.read(args[2..args.len()])?
+            start(move options, std.num.parse_u64(args[1]) ?? 0)?
         } catch {
             Refusal { message } => {
                 std.sys.Stdio.eprintln(message)
@@ -39,6 +43,9 @@ priv layer Alarms: std.Log needs { std.os.Libc } {
 /// How many threads of each kind there are.
 priv const THREADS: u64 = 10
 
+/// How many threads call webhooks. More than one, because one that doesn't answer keeps a thread for a while.
+priv const CALLERS: u64 = 4
+
 /// The addresses a text such as `localhost:7700` stands for.
 priv fn addresses(text: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Refusal } {
     if (try std.sys.SocketAddr.parse(text)) is .Ok(a) { return [a] }
@@ -50,8 +57,8 @@ priv fn addresses(text: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fa
     std.sys.SocketAddr.from_dns(hosts, port.to_u16()) ?? fail Refusal { message: "Error: invalid socket address" }
 }
 
-priv fn start(move options: Options)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
+priv fn start(move options: Options, keeper: u64)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
     fails { std.sys.IoError, sic.tasks.Error, Refusal }
 {
     // From here on the signals come to us, on whatever thread, so this is first.
@@ -82,24 +89,29 @@ priv fn start(move options: Options)
     defer std.sync.Channel.release(move jobs)
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
     defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
-    let own: u64 = if every is .Some(_) { 2 } else { 1 }
-    for i in 0..2 * THREADS + own + listeners.len() {
+    let duties: Vec<Duty> = [.Work, .Tell]
+    for _ in 0..THREADS { duties.push(.Quick); duties.push(.Patient) }
+    for _ in 0..CALLERS { duties.push(.Call) }
+    if every is .Some(n) { duties.push(.Save { every: n }) }
+    for l in listeners { duties.push(.Accept { listener: l.borrow().raw_fd() }) }
+    for duty in duties {
         let post = Post {
-            app: app.share(), engine: engine.share(), put: jobs.sink(), take: jobs.with_receiver({ r => r.share() }), variables: variables.clone()
-            duty: if i < THREADS { .Quick } else if i < 2 * THREADS { .Patient } else if i == 2 * THREADS { .Work }
-                else if i < 2 * THREADS + own { .Save { every: every ?? 0 } }
-                else { .Accept { listener: listeners[i - 2 * THREADS - own].borrow().raw_fd() } }
+            app: app.share(), engine: engine.share(), put: jobs.sink(), take: jobs.with_receiver({ r => r.share() }), variables: variables.clone(), duty
         }
         if start_thread(move post) is .Some(t) { threads.push_linear(move t) }
     }
+    if end_with_parent() is .Some(t) { threads.push_linear(move t) }
+    // Now it can answer. If it breaks down from here on it's started again.
+    std.sys.Process.kill(keeper, std.sys.Signal.number(.Usr1)) ?? ()
     while std.sys.Signals.wait(watcher, .None)? is .None {}
     // What was promised is on the disk, so there's nothing to wait for.
+    engine.stop()
     std.os.exit(0)
 }
 
 /// What a thread does.
 @derive(Copy, Eq)
-priv enum Duty { Quick, Patient, Work, Accept { listener: i32 }, Save { every: u64 } }
+priv enum Duty { Quick, Patient, Work, Tell, Call, Accept { listener: i32 }, Save { every: u64 } }
 
 /// What a thread starts with.
 priv linear struct Post {
@@ -122,6 +134,8 @@ priv fn App.run(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net
             .Patient => a.attend(post.engine, post.take),
             .Accept { listener } => a.accept(listener),
             .Work => post.engine.work(),
+            .Tell => a.tell(post.engine),
+            .Call => post.engine.call_webhooks(),
             .Save { every } => {
                 while true {
                     std.time.sleep(std.time.nanos(every.saturating_mul(1_000_000_000)))

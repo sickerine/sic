@@ -49,7 +49,10 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - embedders that need a server (`rest`, `ollama`, `openAi`) or a model (`huggingFace`), fragments and media, personalization, chat: the integration tests have the ones with a server;
 - search rules, foreign keys, editing documents by function, network, and other experimental features than `containsFilter`;
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs;
-- values of a field that could be sorted by before it could be filtered by: Meilisearch's `/facet-search` finds none of them until documents are added;
+- values of a field that could be sorted by, or was the `distinctAttribute`, before it could be filtered by: Meilisearch's `/facet-search` finds none of them until documents are added;
+- a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
+- `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
+- `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
 
 What it lets differ, because it's different in two runs of Meilisearch as well:
@@ -60,3 +63,11 @@ What it lets differ, because it's different in two runs of Meilisearch as well:
 - all answers where Meilisearch panics. It does that for some crops of a few words, such as `"attributesToCrop": ["*:1"]`. These are counted and shown at the end.
 
 And because it's up to a program: the sizes in statistics. The order of names in objects is only compared with `--order`.
+
+## 4. Where sic differs on purpose
+
+The tests named here count as failures in the scores.
+
+- `documents::geojson::geo_bounding_box` expects Canada in a box that ends at 148° W, though Canada begins at 141° W. Meilisearch compares map cells for `_geojson`, and also finds shapes that only share a cell with the area. sic compares the shapes. It also takes a `_geoBoundingBox` that goes more than half around the world for the part outside it. Leave these out of the random comparison with `--skip _geojson`.
+- What `documents/fetch` and `/facet-search` lose in Meilisearch (see part 3), sic returns.
+- `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` differ for the same reason: Meilisearch splits `hause` in two, and doesn't find `house`.

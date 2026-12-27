@@ -78,8 +78,12 @@ class Maker:
     def __init__(self, seed, documents=None, whole=False, skip=()):
         self.random = random.Random(seed)
         self.given, self.whole = documents, whole
-        # Meilisearch finds no values of a field that could be sorted by before it could be filtered by.
+        # Meilisearch finds no values of a field it could sort by, or tell apart, before it could filter by it.
         self.unfindable = set()
+        # And `documents/fetch` loses documents whose field to sort by is there but empty.
+        self.hollow = set()
+        # Once there are documents, a change of `disableOnNumbers` leaves some of their words behind.
+        self.begun = False
         self.topics = [topic for topic in WORDS if topic not in skip]
         self.words, self.known, self.used = [], {}, []
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
@@ -196,6 +200,8 @@ class Maker:
             "count": lambda: self.random.randint(0, 100000),
         }
         names = self.some(kinds, 2, 9)
+        if "author" in names and "author.name" in names and self.chance(0.9):
+            names.remove("author.name")
         return {name: (kinds[name], self.pick(1, 1, 1, 0.8, 0.4)) for name in names}
 
     def vector(self, name):
@@ -232,6 +238,8 @@ class Maker:
             self.used.append(document.get("id"))
             for path, values in paths(document).items():
                 self.known.setdefault(path, []).extend(values[:3])
+                if all(value is None or str(value).strip() == "" for value in values):
+                    self.hollow.add(path)
                 self.texts += [value for value in values if isinstance(value, str) and value.strip()]
 
     # Settings
@@ -303,7 +311,7 @@ class Maker:
         if name == "typoTolerance":
             return self.parts({
                 "enabled": self.chance(0.7), "disableOnWords": words(3), "disableOnAttributes": self.some(self.names, 0, 2),
-                "disableOnNumbers": self.chance(0.5),
+                **({} if self.begun else {"disableOnNumbers": self.chance(0.5)}),
                 "minWordSizeForTypos": self.parts({"oneTypo": size(0, 6), "twoTypos": size(4, 10)})})
         if name == "wordPosition":
             return self.parts({"enabled": self.chance(0.5)})
@@ -334,7 +342,8 @@ class Maker:
     def set(self, name):
         """A new value for a setting of index `a`."""
         if name == "filterableAttributes":
-            self.unfindable |= set(self.allowed("sortableAttributes")) - set(self.allowed(name))
+            before = self.allowed("sortableAttributes") + [self.current.get("distinctAttribute")]
+            self.unfindable |= set(filter(None, before)) - set(self.allowed(name))
         self.current[name] = self.setting(name)
         return self.current[name]
 
@@ -367,7 +376,7 @@ class Maker:
         if kind < 0.15 and self.place("filterableAttributes"):
             lat, lng = self.quarter(-30, 30), self.quarter(-40, 40)
             return self.pick(
-                f"_geoRadius({lat}, {lng}, {self.pick(0, 1000, 300000, 2000000)})",
+                f"_geoRadius({lat}, {lng}, {self.pick(1, 1000, 300000, 2000000)})",
                 f"_geoBoundingBox([{lat + self.pick(1, 5)}, {lng + self.pick(1, 5, 20)}], [{lat}, {lng}])",
                 f"_geoBoundingBox([{lat + 5}, {lng - 300 if lng > 0 else lng}], [{lat}, {lng + 5}])")
         if kind < 0.2 and self.place("filterableAttributes", "_geojson"):
@@ -531,7 +540,7 @@ class Maker:
         if self.able("filterableAttributes", 0.3):
             body["filter"] = self.filter()
         if self.able("sortableAttributes", 0.3):
-            body["sort"] = self.sort()
+            body["sort"] = [key for key in self.sort() if key.rpartition(":")[0] not in self.hollow]
         if self.chance(0.3):
             if isinstance(body.get("filter"), list):
                 del body["filter"]
@@ -711,7 +720,11 @@ class Maker:
         else:
             adds = [self.add(self.pick(1, 5, 20, 60, 150)) for _ in range(self.pick(1, 1, 1, 2, 3))]
         # Settings mostly come first, but have to do the same when documents are there already.
-        self.steps = [settings, *adds] if self.chance(0.7) else [*adds, settings]
+        self.steps = [settings, *adds]
+        if self.chance(0.3):
+            self.steps = [*adds, settings]
+            settings["body"].get("typoTolerance", {}).pop("disableOnNumbers", None)
+        self.begun = True
         if self.chance(0.4):
             self.steps += [{"method": "PATCH", "path": "/indexes/b/settings", "body": self.settings("b")}]
             self.other = True
