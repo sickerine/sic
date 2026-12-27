@@ -31,8 +31,10 @@ store. A snapshot and its segment views must stay together with any cursors made
   new model or merges a group of segments. It returns false if there is no
   suitable group or new work arrived. The callback must be quick and must not write
   to the store. Merges keep the same document numbers and leave old snapshots valid.
-  When a collection outgrows its model, training samples live rows across every
-  segment. Each segment keeps its own model until a merge rewrites its records.
+  Training samples live rows across every segment after ninefold growth.
+  Once the model has sampled at least 50,000 rows from a collection of a
+  million or more, the next training waits for 81-fold growth. Each segment
+  keeps its model until a merge rewrites its records.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
   or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
@@ -85,7 +87,7 @@ A live document with no selected fields returns true and writes `{}`.
 
 ```blood
 s.df(word: str) -> u64
-s.adjacent(left: str, right: str, by_attribute: bool) -> u64
+s.adjacent(left: str, right: str, by_attribute: bool, limit: u64 = std.u64.MAX) -> u64
 s.prefix(word: str) -> Vec<str>
 s.frequent_prefix(word: str) -> bool
 s.typos(word: str, prefix: bool, max: u8) -> Typos
@@ -116,7 +118,7 @@ in byte order, up to 1,000 other words except for indexed prefixes (up to four b
 least 100 words). `prefix_postings` includes the exact word and avoids allocating the list of
 spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
 live documents containing the two words in order one position apart. In attribute mode
-it only requires both words to occur in one field.
+it only requires both words to occur in one field. Counting stops at `limit`.
 
 Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
@@ -184,6 +186,12 @@ the user supplied. On an embedder settings change the existing documents are pas
 through with identical old and new versions. Each `segment.attachment(name)` borrows
 a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
 are global. Apply the same live-row checks as for column data.
+
+For exact and binary embedders, only the part holds the numbers. The stored
+document preserves the shape of each nonempty array with a boolean and keeps
+its flags, nulls, empty lists and unconfigured vectors. Reads restore the
+components from the part. HTTP reads the part directly so the document reader
+can skip that work. Merges copy the live vector rows in document order.
 
 ## Stored documents and shared tables
 

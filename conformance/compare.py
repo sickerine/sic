@@ -41,6 +41,8 @@ EMBEDDER = re.compile(r".*?(?:While embedding documents for embedder `|in `\._ve
 # Meilisearch 1.60.1 does this for some crops of a few words.
 PANIC = " panicked with message "
 SLOW = 60
+# An answer that takes this many seconds, and this many times as long as Meilisearch's, is a difference too.
+LONG_WAIT, TIMES_LONGER = 3, 50
 
 
 def hide(value, names):
@@ -149,7 +151,9 @@ class Side:
             body = json.dumps(step["body"], ensure_ascii=False).encode("utf-8", "surrogatepass")
         elif "text" in step:
             body = step["text"].encode("utf-8", "surrogatepass")
+        started = time.monotonic()
         answer = self.send(step["method"], path, body, step.get("type", "application/json"))
+        self.took = time.monotonic() - started
         task = answer["body"].get("taskUid") if isinstance(answer.get("body"), dict) and answer["status"] == 202 else None
         answer["body"] = normal(step["path"], answer.get("body"))
         if isinstance(task, int):
@@ -257,6 +261,9 @@ class Pair:
             return real, other, []
         view = with_order if self.order else lambda value: value
         found = differences(view(real), view(untie(real, other) if self.ties else other), self.tolerance)
+        fast, slow = (side.took for side in self.sides)
+        if not found and slow > max(LONG_WAIT, fast * TIMES_LONGER):
+            found = [("seconds", round(fast, 3), round(slow, 3))]
         if any("no answer" in str(answer["status"]) for answer in (real, other)):
             for side in self.sides:
                 if side.engine.process.poll() is not None:
@@ -501,7 +508,7 @@ class Search:
 
     def one(self, pair, case):
         skip = set(filter(None, self.options.skip.split(",")))
-        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip)
+        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large)
         if skip:
             paths = {cases.kebab(name) for name in skip}
             steps = [
@@ -570,10 +577,11 @@ def main():
     parser.add_argument("--cases", type=int, help="how many cases, instead of a time")
     parser.add_argument("--documents", type=Path, help="take documents from this file")
     parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
+    parser.add_argument("--large", action="store_true", help="thousands of documents, in several parts")
     parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
-    parser.add_argument("--shrink", type=float, default=30, help="seconds for making a case small")
+    parser.add_argument("--shrink", type=float, help="seconds for making a case small, 30 or with --large 300")
     parser.add_argument("--jobs", type=int, default=2, help="pairs of programs at a time")
     parser.add_argument("--tolerance", type=float, default=0, help="how far numbers with a fraction may be apart")
     parser.add_argument("--order", action="store_true", help="also compare the order of names in objects")
@@ -582,6 +590,7 @@ def main():
     if not options.real:
         sys.exit("say where Meilisearch 1.60.1 is with --real or $MEILISEARCH_BINARY")
     options.binary, options.real = program(options.binary), program(options.real)
+    options.shrink = options.shrink or (300 if options.large else 30)
     options.out = options.out or WORK / "runs" / f"{time.strftime('%m%d-%H%M%S')}-compare-{os.getpid()}"
     (WORK / "tmp").mkdir(parents=True, exist_ok=True)
 

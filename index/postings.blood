@@ -141,11 +141,15 @@ pub fn Postings.bitmap(p: Postings, s: Snapshot, w: Window) -> Vec<u64> {
 /// Visit occurrences in selected rows in any order without moving the cursor.
 /// Bits are relative to the window start. Arguments are document, tag, field and position.
 pub fn Postings.filtered(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ()) {
-    p.counted(s, w, bits) { doc, tag, field, at, _ => emit(doc, tag, field, at) }
+    p.chosen(s, w, bits, false) { doc, tag, field, at, _ => emit(doc, tag, field, at) }
 }
 
 /// Like filtered, with the field's word count after the position.
 pub fn Postings.counted(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ()) {
+    p.chosen(s, w, bits, true, emit)
+}
+
+priv fn Postings.chosen(p: Postings, s: Snapshot, w: Window, bits: [u64], counted: bool, emit: (u32, u32, u16, u16, u32) -> ()) {
     let base = w.start.to_u64()
     let lo: u64 = 0
     let hi = bits.len()
@@ -155,10 +159,33 @@ pub fn Postings.counted(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: 
     let start = base + (lo << 6) + bits[lo].trailing_zeros()
     let end = std.num.min(std.num.min(END_DOC, w.end), base + (hi << 6) - bits[hi - 1].leading_zeros())
     if end <= start { return }
+    let expand = !p.summaries.is_empty() && !p.replay(s, w.start, end, bits, emit)
     let steps = Steps {}
-    p.scan(s, start.to_u32(), end, true, base, bits) { c, segment =>
-        steps.read(c, segment) { field, at, count => emit(c.doc.to_u32(), c.tag, field, at, count) }
+    p.scan(s, start.to_u32(), end, expand, base, bits) { c, segment =>
+        steps.read(c, segment, counted) { field, at, count => emit(c.doc.to_u32(), c.tag, field, at, count) }
     }
+}
+
+// For a very short selection, read the matching records instead of opening
+// thousands of lists. The literal and unsummarized pieces still use their lists.
+priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64],
+    emit: (u32, u32, u16, u16, u32) -> ()) -> bool {
+    let n = (end - start.to_u64() + 63) >> 6
+    let selected = 0u64
+    for i in 0..n {
+        selected += bits[i].popcount()
+        if selected > 256 { return false }
+    }
+    let mask = Vec.filled<u64>(n, 0)
+    for a in p.summaries { a.bitmap(s.segment(a.piece), start, end, 0, mut mask) }
+    let hits = 0u64
+    for i in 0..n {
+        mask[i] &= bits[i]
+        hits += mask[i].popcount()
+        if hits > 16 { return false }
+    }
+    if hits == 0 { return true }
+    (try s.extensions(start, mask, p.prefix, emit)) is .Ok(true)
 }
 
 // These probes visit one spelling at a time, avoiding a merge of large unions.
@@ -208,8 +235,23 @@ priv fn Postings.matching(p: Postings, s: Snapshot, w: Window, field: Option<u16
     p.scan(s, w.start, end, !stored) { c, segment =>
         let bit = c.doc - base
         let mask = 1u64 << (bit & 63)
-        if result[bit >> 6] & mask == 0 {
-            c.occurrences(segment) { f, at, count =>
+        if result[bit >> 6] & mask == 0 && !single && field == .Some(segment.layout.field) {
+            // The first searchable field precedes every other occurrence.
+            // A later step cannot put this spelling back in it.
+            let span = segment.first_span(c.row)
+            if segment.layout.single || span != 0 {
+                if !first && segment.layout.single { result[bit >> 6] |= mask }
+                else {
+                    let step = c.first_step(segment.words())
+                    if first {
+                        if step == 0 { result[bit >> 6] |= mask }
+                    } else if step < span || (span == 255 && step < segment.first_length(c.row)) {
+                        result[bit >> 6] |= mask
+                    }
+                }
+            }
+        } else if result[bit >> 6] & mask == 0 {
+            c.occurrences(segment, single) { f, at, count =>
                 if (field is .None || field == .Some(f)) && (!first || at == 0) && (!single || count == 1) {
                     result[bit >> 6] |= mask
                 }
@@ -343,7 +385,7 @@ pub fn Postings.visit(mut p: Postings, s: Snapshot, w: Window, emit: (u32, u16, 
         while c.doc < stop {
             let doc = c.doc.to_u32()
             places.clear()
-            steps.read(c, segment) { field, at, _ => places.push(Position { field, at }) }
+            steps.read(c, segment, false) { field, at, _ => places.push(Position { field, at }) }
             ordered(mut places)
             for place in places { emit(doc, place.field, place.at) }
             c.advance(segment, b, 0)
@@ -454,9 +496,10 @@ priv fn adjacent_in_row(a: Cursor, b: Cursor, segment: Segment, by_attribute: bo
     false
 }
 
-/// Count live documents where right immediately follows left in a field.
+/// Count up to limit live documents where right immediately follows left in a field.
 /// In attribute mode only a common field is required.
-pub fn Snapshot.adjacent(s: Snapshot, left: str, right: str, by_attribute: bool) -> u64 {
+pub fn Snapshot.adjacent(s: Snapshot, left: str, right: str, by_attribute: bool, limit: u64 = std.u64.MAX) -> u64 {
+    if limit == 0 { return 0 }
     let count: u64 = 0
     let x: Vec<Position> = []
     let y: Vec<Position> = []
@@ -473,7 +516,10 @@ pub fn Snapshot.adjacent(s: Snapshot, left: str, right: str, by_attribute: bool)
         while a.doc != END_DOC && b.doc != END_DOC {
             if a.doc < b.doc { a.seek(seg, b.doc.to_u32()); continue }
             if b.doc < a.doc { b.seek(seg, a.doc.to_u32()); continue }
-            if adjacent_in_row(a, b, seg, by_attribute, mut x, mut y) { count += 1 }
+            if adjacent_in_row(a, b, seg, by_attribute, mut x, mut y) {
+                count += 1
+                if count == limit { return count }
+            }
             a.advance(seg, bytes, 0)
             b.advance(seg, bytes, 0)
         }

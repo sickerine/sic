@@ -1,0 +1,148 @@
+namespace sic.index
+
+// A page may leave the cache between searches. Sample one dictionary
+// head, rotating among the pieces and their groups. A false positive
+// costs advice calls. No result or ranking decision depends on this clock.
+fn Generation.cold(st: Generation) -> bool {
+    if !std.os.linux() || st.files.is_empty() { return false }
+    let began = std.perf.now_ns()
+    let i = (began >> 17) % st.files.len()
+    if !st.segment(i).dictionary().sample_head(began >> 9) { return false }
+    std.perf.now_ns() - began > 8000
+}
+
+priv const CHUNK: u64 = 512 << 10
+priv const READ_AHEAD: u64 = 128 << 20
+
+// Linux limits a single will-need request. A length of zero means to EOF.
+priv fn ask(fd: std.os.Fd, start: u64, end: u64) needs { std.sys.Fs } {
+    let at = start
+    while at < end {
+        let n = std.num.min(end - at, CHUNK)
+        if (try std.sys.advise_file(fd.borrow(), at, n, .WillNeed)) is .Err(_) { break }
+        at += n
+    }
+}
+
+priv fn suggest(fd: std.os.Fd, start: u64, end: u64, mut budget: u64) needs { std.sys.Fs } {
+    if end > start && end - start <= budget {
+        budget -= end - start
+        ask(fd, start, end)
+    }
+}
+
+// An old snapshot may outlive its file names. In that case the mappings
+// still work and the normal reader gets the pages on demand.
+priv fn Generation.open_piece(st: Generation, i: u64) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open(segment_path(st.dir, st.info.pieces[i].id), .Read)?
+}
+
+fn Generation.prefetch(st: Generation, terms: [str]) needs { std.sys.Fs } {
+    let n = st.files.len()
+    if n == 0 { return }
+    let models = READ_AHEAD
+    for asset in st.info.assets {
+        if asset.name is .Some(_) { continue }
+        let .Ok(fd) = try std.sys.Fs.open(asset_path(st.dir, asset.id), .Read) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        suggest(fd, 0, asset.bytes, mut models)
+    }
+    // Keep speculative reads bounded even for a corpus larger than RAM.
+    let spellings = (8u64 << 20) / n
+    for i in 0..n {
+        let .Ok(fd) = try st.open_piece(i) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        let r = st.files[i].sections
+        let size = st.info.pieces[i].bytes
+        ask(fd, size - FOOTER, size)
+        let budget = READ_AHEAD / n
+        if r.end - r.entries <= spellings { suggest(fd, r.entries, r.end, mut budget) }
+        else if r.end - r.heads <= budget { suggest(fd, r.heads, r.end, mut budget) }
+        else {
+            // The upper level is resident. Ask for the relevant groups in
+            // every segment before doing binary searches inside them.
+            let table = st.files[i].anchors.view_of()
+            if table.len() > 16 {
+                for term in terms {
+                    let a = anchor_for(table, term, false)
+                    let b = anchor_for(table, term, true)
+                    for j in a..std.num.min(b + 1, a + 2) {
+                        let start = r.heads + std.bytes.load_u64_le(table, j * 16)
+                        let end = r.heads + std.bytes.load_u64_le(table, j * 16 + 16)
+                        suggest(fd, start, end, mut budget)
+                    }
+                }
+            }
+        }
+        suggest(fd, r.counts, r.lists, mut budget)
+        suggest(fd, r.table, r.columns, mut budget)
+    }
+    for i in 0..n {
+        let .Ok(fd) = try st.open_piece(i) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        let d = st.segment(i).dictionary()
+        if d.count == 0 { continue }
+        let r = st.files[i].sections
+        let budget = READ_AHEAD / n
+        let limits = [d.heads, d.positions, d.entries]
+        for term in terms {
+            if budget == 0 { break }
+            if term.is_empty() { continue }
+            let (first, end) = d.blocks_for(term)
+            let left = d.offsets(first)
+            let right = d.offsets(end)
+            let cap = std.num.min(budget, CHUNK)
+            if r.end - r.entries > spellings && right[0] > left[0] && right[0] <= limits[0] {
+                let start = r.words + left[0]
+                suggest(fd, start, start + std.num.min(right[0] - left[0], cap), mut budget)
+            }
+            // A common neighbour can fill the entire budget before the
+            // wanted list even starts. In that case find its exact offset.
+            if right[1] > left[1] + cap || right[2] > left[2] + cap {
+                let cursor = Spelling {}
+                cursor.seek(d, term)
+                if cursor.i == d.count || !std.bytes.starts_with(cursor.word, term) { continue }
+                left[1] = cursor.list.docs
+                left[2] = cursor.list.places
+                if cursor.word.len() == term.len() {
+                    right[1] = cursor.docs
+                    right[2] = cursor.places
+                }
+            }
+            for j in 1..3 {
+                let a = left[j]
+                let b = right[j]
+                if b > a && b <= limits[j] {
+                    let start = r.words + a
+                    suggest(fd, start, start + std.num.min(b - a, cap), mut budget)
+                }
+            }
+        }
+    }
+}
+
+fn Generation.prefetch_documents(st: Generation, docs: [u32]) needs { std.sys.Fs } {
+    let rows: Vec<Place> = []
+    for doc in docs { if st.place(doc) is .Some(p) { rows.push(p) } }
+    rows.sort_unstable_by { a, b => if a.piece == b.piece { a.local.cmp(b.local) } else { a.piece.cmp(b.piece) } }
+    let at = 0u64
+    while at < rows.len() {
+        let i = rows[at].piece
+        let first = at
+        while at < rows.len() && rows[at].piece == i { at += 1 }
+        let .Ok(fd) = try st.open_piece(i) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        let base = st.files[i].sections.records
+        let records = st.segment(i).records()
+        let (start, end) = (0u64, 0u64)
+        for j in first..at {
+            let .Ok((a, b)) = try record_span(records, rows[j].local) else { continue }
+            if end == 0 || a > end + 16384 {
+                if end != 0 { ask(fd, base + start, base + end) }
+                start = a
+            }
+            end = b
+        }
+        ask(fd, base + start, base + end)
+    }
+}

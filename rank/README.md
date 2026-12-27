@@ -29,6 +29,12 @@ only “sunflower” in its title. The joined spelling now wins for that documen
 it for attributeRank. The first document now scores 289/324. This happens in Meilisearch 1.60.1
 even though its dictionary and the first document have not changed.
 
+There is also a bucket effect for a phrase followed by a frequent prefix.
+Meilisearch checks whether the phrase occurs in the bucket before looking
+up its last word next to the prefix. The lookup covers the whole bucket.
+For example, “america in town” can let “american hills far away in india”
+score the pair “in india” when searching for `americain in`.
+
 `Source.union(words, window)` supplies the live document numbers of the union, in
 ascending order. Use `snapshot.union(words).window(snapshot, window).docs` with a cursor
 reused for consecutive windows. Frequency and split decisions are made before ranking.
@@ -60,10 +66,21 @@ For a sequence of related queries over the same snapshot, `batch(source, setting
 carries the preceding query's derivations forward for unchanged words and joins. It expands
 the final word again when it becomes a completed word. Attribute precision disables reuse
 because the pairs examined while splitting words affect later proximity costs.
+With attribute precision, Meilisearch caches each directed pair in the first
+bucket that asks for it. A split lookup can populate that cache for the whole
+index. For example, search for `red fox fox ` with wordPosition then proximity.
+If the two titles are `red fox fox blue` and `other red fox`, both satisfy the
+single words. The last strategy skips the later join and the second title
+gets 4/7 for proximity. Adding `red deer` leaves a candidate to try the
+join on, so the same second title gets 7/7.
 
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
+For a bitmap search the cutoff stops ranking. Counting still covers the requested
+total and all facet members. When trailing words are optional, every matching
+path begins with a term at word zero, including joins. Their union already
+determines membership after the cutoff.
 
 Implement `Columns.allows(c, snapshot, w, mut bits)` with a prepared filter. Return false
 to skip the window. Return true with no bits to allow every live document, or supply 1,024
@@ -76,11 +93,21 @@ the matching global document numbers in order, before pagination and the maxTota
 The matching set reflects threshold and distinct exclusions made by ranking. With those
 options the scorer reads the candidates again after ranking to recover this set.
 
-For highlighting and cropping, `terms(source, settings, q)` returns positive query
+For highlighting and cropping, `terms(source, settings, q, lacking)` returns positive query
 terms and overlapping two- and three-word joins. Positions include the last word.
 A missing word inside a phrase marks a stop word. The formatter tries phrases
 first and then gives complete words priority over prefixes. Dropping terms while
 ranking does not remove them from the formatter's input.
+
+Meilisearch marks words with typos only for terms whose typos the search looked for. With
+the strategy `last` that ends at the first word that no document has together with all words
+before it, so `lacking(source, settings, q, answer)` reads from the hits how many words the
+best document lacks. It costs nothing on the first page, and one more search on a later page
+whose hits all lack words. Which of a term's words a beginning belongs to, and so how much of it
+is marked, depends on the order in which Meilisearch came across them. The words with a
+beginning that 100 words share aren't marked at all, unless that beginning is a word itself.
+In `conformance/format/searches.py` 7 of 578,000 hits are still marked differently, mostly because of
+joins that skip a word that documents have, but not together with the words before it.
 
 The index reader can keep one posting cursor per spelling class when words
 and typos come first. With `all`, no word can be dropped, so the first rule
@@ -105,11 +132,24 @@ a whole-field match can still put it on the page. For a frequent short prefix,
 intersect the stored sets for membership, best field and position zero. The
 field and position may come from different occurrences.
 
-If a column sorts before word position, read a page of column values with
-extra rows and rank just those documents. This settles the page only when
-the last winner has the best possible costs before sort and beats the final
-column value strictly, or the column scan returned every allowed document.
-Otherwise the normal scan includes all ties.
+For a broad pair, first try documents with both words in the best field
+and the first word near position zero. A full page with perfect proximity
+and field rank gives an upper bound on position cost. If that bound is
+higher than the initial allowance, repeat with the larger bound. Without
+that proof, consider every remaining match. If position is also perfect
+and only exactness remains, a later document needs the last word literally
+to win. It may still need an extension for proximity in another field.
+
+When trailing words can be dropped, read the final prefix's extensions
+only for documents that match all the words. On a single path, if the
+earlier pairs already exceed the page's proximity cost, the final pair
+cannot improve it.
+
+If a column sorts before word position, restrict the column sort to the
+matching documents. When field rank alone can win before sort, try the
+highest priority field first and count matches in all fields. Read extra
+rows in column order to resolve ties. If the last winner could still lose
+to a later row on an earlier rule or a column tie, scan all matches.
 
 `Settings.languages(query)` resolves the languages for query text and synonym
 replacements. An explicit list, including an empty one, wins. Otherwise each

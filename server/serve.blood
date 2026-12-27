@@ -52,6 +52,8 @@ pub struct Request {
     pub way: Option<(u64, [Span; 2])>
     pub query: [u8]
     pub body: [u8]
+    /// Whether the thread has time to wait for other servers.
+    pub patient: bool
 }
 
 pub fn App.new(move options: Options) -> App needs { std.os.KqueueSys, std.os.EpollSys } fails { std.sys.IoError } {
@@ -94,7 +96,7 @@ priv enum Next { Wait { watch: Watch }, Elsewhere, Close }
 pub fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
     let rx = std.bytes.Bytes.with_capacity(READ)
     let out = std.bytes.Bytes.with_capacity(READ)
-    let desk = Desk.new()
+    let desk = Desk.new(false)
     let watch: Option<Watch> = .None
     while true {
         let tag = app.queue.next(watch)
@@ -148,18 +150,17 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
             .Whole { head } => {
                 let end = head.size + head.length
                 if head.chunked || head.packed || head.length > QUICK_BODY || app.takes_long(head, bytes) {
-                    rx.consume(at)
-                    if !send(fd, mut out) { return .Close }
-                    let job = Job { socket, rx: std.mem.replace(mut rx, move std.bytes.Bytes.new()) }
-                    let _ = patient.send(move job)
-                    return .Elsewhere
+                    return hand_over(fd, socket, at, patient, mut rx, mut out)
                 }
                 if end > bytes.len() {
                     if head.waits { out.push_str(CONTINUE) }
                     break
                 }
-                let r = request_of(app, head, bytes[0..head.size], bytes[head.size..end])
+                let r = request_of(app, head, bytes[0..head.size], bytes[head.size..end], false)
                 desk.answer(app, e, r, app.begin(e, r), mut out)
+                if desk.answer.elsewhere {
+                    return hand_over(fd, socket, at, patient, mut rx, mut out)
+                }
                 if desk.answer.follower.take() is .Some(f) {
                     app.follow(move f, socket, mut out)
                     return .Elsewhere
@@ -172,6 +173,14 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
     rx.consume(at)
     if out.len() > 0 && !send(fd, mut out) { return .Close }
     app.settle(socket, mut rx, mut out, close, false)
+}
+
+/// Leaves a connection to a patient thread, from the request that begins at `at`.
+priv fn hand_over(fd: std.os.Fd, socket: i32, at: u64, patient: std.sync.Sink<Job>, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Next needs { std.sys.Net } {
+    rx.consume(at)
+    if !send(fd, mut out) { return .Close }
+    let _ = patient.send(move Job { socket, rx: std.mem.replace(mut rx, move std.bytes.Bytes.new()) })
+    .Elsewhere
 }
 
 /// Sets aside what a connection still has to read or write, if anything.
@@ -208,7 +217,7 @@ priv const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
 
 /// A patient thread's work. It doesn't return.
 pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
-    let desk = Desk.new()
+    let desk = Desk.new(true)
     let out = std.bytes.Bytes.new()
     while true {
         let job = jobs.recv() ?? return
@@ -228,16 +237,17 @@ pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>) n
 
 /// What a thread keeps from one request to the next.
 pub struct Desk {
+    priv patient: bool
     priv today: Today
     priv answer: Answer
     priv packer: Packer
 }
 
-pub fn Desk.new() -> Desk { Desk { today: Today {}, answer: Answer.new(), packer: Packer.new() } }
+pub fn Desk.new(patient: bool) -> Desk { Desk { patient, today: Today {}, answer: Answer.new(), packer: Packer.new() } }
 
-priv fn request_of(app: App, head: Head, lines: [u8], body: [u8]) -> Request from { lines, body } {
+priv fn request_of(app: App, head: Head, lines: [u8], body: [u8], patient: bool) -> Request from { lines, body } {
     let path = lines[head.path.from..head.path.to]
-    Request { head, lines, path, way: find_place(app.places, path), query: lines[head.query.from..head.query.to], body }
+    Request { head, lines, path, way: find_place(app.places, path), query: lines[head.query.from..head.query.to], body, patient }
 }
 
 /// Adds the answer to `out`, and to the counts. `start` is when the request began, if that's measured.
@@ -252,6 +262,8 @@ priv fn Desk.write(mut d: Desk, app: App, r: Request, start: Option<u64>, mut ou
 priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, r: Request, start: Option<u64>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock } {
     d.answer.clear()
     app.answer(e, r, mut d.answer)
+    // The thread that takes it over begins anew.
+    if d.answer.elsewhere { return }
     d.write(app, r, start, mut out)
 }
 
@@ -265,7 +277,7 @@ priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, m
     lines.push_bytes(rx.view_range(0, head.size))
     let body = std.bytes.Bytes.new()
     out.clear()
-    let asked = request_of(app, head, lines.view_of(), [])
+    let asked = request_of(app, head, lines.view_of(), [], true)
     let start = app.begin(e, asked)
     let page: Page = match app.door(head.method, lines.view_range(head.path.from, head.path.to)) { .Some(door) => door.page, .None => .Home }
     let documents = page == .DocumentsPut || page == .DocumentsUpdate
@@ -279,7 +291,7 @@ priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, m
             d.write(app, asked, start, mut out)
         } else {
             while source.read(fd, mut body)? {}
-            d.answer(app, e, request_of(app, head, lines.view_of(), body.view_of()), start, mut out)
+            d.answer(app, e, request_of(app, head, lines.view_of(), body.view_of(), true), start, mut out)
         }
     } catch {
         x => {

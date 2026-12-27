@@ -1,8 +1,8 @@
 namespace sic.index
 
 // Every 32nd spelling is stored whole in the heads. Between heads each entry
-// gives the common prefix with its predecessor and the remaining bytes. One
-// directory entry per head and a sentinel give four offsets, each a u64.
+// gives the common prefix with its predecessor and the remaining bytes.
+// Each head and its three starting offsets are together (see heads.blood).
 // Each spelling also carries the lengths of its document and position lists.
 // A single occurrence needs only the two varint lengths, packed into one byte.
 const HEAD_WORDS: u64 = 32
@@ -13,6 +13,7 @@ struct Lexicon {
     spilled: u64 = 0
     heads: std.bytes.Bytes = std.bytes.Bytes.new()
     directory: std.bytes.Bytes = std.bytes.Bytes.new()
+    summaries: Vec<u32> = []
     previous: std.bytes.Bytes = std.bytes.Bytes.new()
     words: u64 = 0
 }
@@ -29,6 +30,7 @@ fn Lexicon.add(mut l: Lexicon, word: [u8], docs: u64, places: u64,
     if l.words % HEAD_WORDS == 0 {
         l.head(docs, places)
         l.heads.push_bytes(word)
+        l.summaries.push(7 << 26)
     } else {
         let n = std.num.min(word.len(), l.previous.len())
         let i: u64 = 0
@@ -39,6 +41,8 @@ fn Lexicon.add(mut l: Lexicon, word: [u8], docs: u64, places: u64,
         if tail >= 15 { l.entries.push_byte(tail.to_u8()) }
         l.entries.push_bytes(word[i..])
     }
+    let last = l.summaries.len() - 1
+    l.summaries[last] = include_word(l.summaries[last], word)
     l.previous.clear()
     l.previous.push_bytes(word)
     l.words += 1
@@ -74,9 +78,7 @@ fn Lexicon.finish_spilled(mut l: Lexicon, lengths: u64, docs: u64, positions: u6
     mut out: std.bytes.Bytes) {
     l.head(positions - docs, entries - positions)
     let heads = entries + l.spilled + l.entries.len()
-    out.push_bytes(l.heads)
-    let directory = heads + l.heads.len()
-    out.push_bytes(l.directory)
+    let directory = heads + l.write_heads(wide_heads(docs, positions, entries, heads), mut out)
     out.push_u64_le(lengths)
     out.push_u64_le(docs)
     out.push_u64_le(positions)
@@ -95,39 +97,41 @@ struct Dictionary {
     heads: u64
     directory: u64
     count: u64
+    anchors: [u8]
+    wide: bool
 }
 
 @inline
-fn dictionary(b: [u8]) -> Dictionary {
+fn dictionary(b: [u8], anchors: [u8] = []) -> Dictionary {
     let at = b.len() - WORD_FOOTER
+    let docs = std.bytes.load_u64_le(b, at + 8)
+    let positions = std.bytes.load_u64_le(b, at + 16)
+    let entries = std.bytes.load_u64_le(b, at + 24)
+    let heads = std.bytes.load_u64_le(b, at + 32)
+    let directory = std.bytes.load_u64_le(b, at + 40)
     Dictionary {
-        bytes: b, lengths: std.bytes.load_u64_le(b, at), docs: std.bytes.load_u64_le(b, at + 8)
-        positions: std.bytes.load_u64_le(b, at + 16), entries: std.bytes.load_u64_le(b, at + 24)
-        heads: std.bytes.load_u64_le(b, at + 32), directory: std.bytes.load_u64_le(b, at + 40)
+        bytes: b, lengths: std.bytes.load_u64_le(b, at), docs, positions, entries, heads, directory
+        anchors: if anchors.is_empty() && directory <= at { b[directory..at] } else { anchors }
+        wide: wide_heads(docs, positions, entries, heads)
         count: std.bytes.load_u64_le(b, at + 48)
     }
 }
 
 fn check_words(bytes: [u8], rows: u32) fails { Error } {
-    if bytes.len() < WORD_FOOTER + 40 { fail damaged("word section") }
+    if bytes.len() < WORD_FOOTER + 24 { fail damaged("word section") }
     let d = dictionary(bytes)
     let end = bytes.len() - WORD_FOOTER
     if d.lengths > d.docs || d.docs > d.positions || d.positions > d.entries ||
-       d.entries > d.heads || d.heads > d.directory || d.directory > end - 32 ||
+       d.entries > d.heads || d.heads > d.directory || d.directory > end - 16 ||
        d.count > d.entries - d.positions || d.docs - d.lengths < 8 ||
-       (d.count + HEAD_WORDS - 1) / HEAD_WORDS + 1 != (end - d.directory) / 32 ||
-       (end - d.directory) % 32 != 0 || std.bytes.load_u64_le(bytes, d.lengths) != rows.to_u64() ||
-       std.bytes.load_u64_le(bytes, end - 32) != d.directory - d.heads ||
-       std.bytes.load_u64_le(bytes, end - 24) != d.heads - d.entries ||
-       std.bytes.load_u64_le(bytes, end - 16) != d.positions - d.docs ||
-       std.bytes.load_u64_le(bytes, end - 8) != d.entries - d.positions {
+       std.bytes.load_u64_le(bytes, d.lengths) != rows.to_u64() || !d.valid_anchors() {
         fail damaged("word offsets")
     }
     check_prefixes(d, rows)?
 }
 
 @inline
-fn Segment.dictionary(s: Segment) -> Dictionary { dictionary(s.words()) }
+fn Segment.dictionary(s: Segment) -> Dictionary { dictionary(s.words(), s.anchors) }
 
 @derive(Copy)
 struct List {
@@ -135,6 +139,7 @@ struct List {
     places: u64
     df: u64
     single: bool
+    width: u8 = 0
 }
 
 struct Spelling {
@@ -144,12 +149,6 @@ struct Spelling {
     at: u64 = 0
     docs: u64 = 0
     places: u64 = 0
-}
-
-@inline
-fn Dictionary.head(d: Dictionary, block: u64) -> [u8] {
-    let at = d.directory + block * 32
-    d.bytes[d.heads + std.bytes.load_u64_le(d.bytes, at)..d.heads + std.bytes.load_u64_le(d.bytes, at + 32)]
 }
 
 @inline(always)
@@ -172,14 +171,15 @@ priv fn Spelling.read_list(mut r: Spelling, bytes: [u8]) {
         r.docs += read_var(bytes, mut r.at)
         r.places += read_var(bytes, mut r.at)
     }
+    if r.list.df > POSTING_BLOCK { r.list.width = skip_width(r.docs - r.list.docs, r.places - r.list.places) }
 }
 
 priv fn Spelling.locate(mut r: Spelling, d: Dictionary, block: u64) {
     r.i = block * HEAD_WORDS
-    let at = d.directory + block * 32
-    r.at = d.entries + std.bytes.load_u64_le(d.bytes, at + 8)
-    r.docs = d.docs + std.bytes.load_u64_le(d.bytes, at + 16)
-    r.places = d.positions + std.bytes.load_u64_le(d.bytes, at + 24)
+    let offsets = d.offsets(block)
+    r.at = offsets[0]
+    r.docs = offsets[1]
+    r.places = offsets[2]
 }
 
 priv fn Spelling.restart(mut r: Spelling, d: Dictionary, block: u64) {
@@ -238,14 +238,12 @@ priv fn Spelling.read_tail(mut r: Spelling, b: [u8]) {
     r.word.push_bytes(b[r.at - tail..r.at])
 }
 
-// Find the last head <= word, or the first head if word precedes all of them.
-priv fn Dictionary.floor(d: Dictionary, word: [u8]) -> u64 {
-    let (lo, hi) = (0u64, (d.count + HEAD_WORDS - 1) / HEAD_WORDS)
-    while lo + 1 < hi {
-        let mid = (lo + hi) >> 1
-        if std.bytes.cmp(d.head(mid), word) == .Greater { hi = mid } else { lo = mid }
-    }
-    lo
+// The directory gives the spelling, list and position ranges for the same
+// blocks. Reading their union saves a round trip through the spellings.
+fn Dictionary.blocks_for(d: Dictionary, word: [u8]) -> (u64, u64) {
+    let first = d.floor(word)
+    let last = if word.len() > std.text.scalar_len(word[0]) { d.floor(word, true) } else { first }
+    (first, last + 1)
 }
 
 fn Spelling.seek(mut r: Spelling, d: Dictionary, word: [u8]) {
@@ -292,9 +290,9 @@ fn Segment.sample_word(s: Segment, i: u64, n: u64) -> std.bytes.Bytes requires i
 }
 
 @inline(always)
-fn Spelling.reject(mut r: Spelling, d: Dictionary, skip: u64, until: u8, mut scratch: std.bytes.Bytes) {
+fn Spelling.reject(mut r: Spelling, d: Dictionary, skip: u64, until: u8, test_word: SpellingTest, mut scratch: std.bytes.Bytes) {
     if skip == 0 || r.i + 1 >= d.count {
-        r.next(d)
+        r.candidate(d, test_word)
         return
     }
     let block = r.i / HEAD_WORDS
@@ -305,10 +303,21 @@ fn Spelling.reject(mut r: Spelling, d: Dictionary, skip: u64, until: u8, mut scr
     if (block + 1) * HEAD_WORDS < d.count && before_letter(d.head(block + 1), r.word.view_of()[..skip], until) {
         scratch.clear()
         scratch.push_bytes(r.word.view_of()[..skip])
-        r.after(d, scratch, until)
+        r.after(d, scratch, until, test_word)
     } else {
-        r.leave(d, skip, until)
+        r.leave(d, skip, until, test_word)
     }
+}
+
+priv fn Spelling.candidate(mut r: Spelling, d: Dictionary, test_word: SpellingTest) {
+    if (r.i + 1) % HEAD_WORDS != 0 { r.next(d); return }
+    let block = (r.i + 1) / HEAD_WORDS
+    while block * HEAD_WORDS < d.count {
+        if test_word.edits == 1 && d.head(block)[0] > test_word.first { break }
+        if test_word.allows(d, block) { r.restart(d, block); return }
+        block += 1
+    }
+    r.i = d.count
 }
 
 @inline(always)
@@ -318,7 +327,7 @@ priv fn before_letter(word: [u8], prefix: [u8], until: u8) -> bool {
 
 // The end of a rejected prefix is usually nearby. Only enter the last
 // block whose head matches, and only rebuild the first spelling beyond it.
-priv fn Spelling.after(mut r: Spelling, d: Dictionary, prefix: [u8], until: u8) {
+priv fn Spelling.after(mut r: Spelling, d: Dictionary, prefix: [u8], until: u8, test_word: SpellingTest) {
     let block = r.i / HEAD_WORDS
     let blocks = (d.count + HEAD_WORDS - 1) / HEAD_WORDS
     let lo = block
@@ -333,13 +342,18 @@ priv fn Spelling.after(mut r: Spelling, d: Dictionary, prefix: [u8], until: u8) 
         if before_letter(d.head(mid), prefix, until) { lo = mid } else { hi = mid }
     }
     if lo != block {
+        if !test_word.allows(d, lo) {
+            r.i = (lo + 1) * HEAD_WORDS - 1
+            r.candidate(d, test_word)
+            return
+        }
         r.locate(d, lo)
         r.read_list(d.bytes)
     }
-    r.leave(d, prefix.len(), until)
+    r.leave(d, prefix.len(), until, test_word)
 }
 
-priv fn Spelling.leave(mut r: Spelling, d: Dictionary, skip: u64, until: u8) {
+priv fn Spelling.leave(mut r: Spelling, d: Dictionary, skip: u64, until: u8, test_word: SpellingTest) {
     let end = std.num.min(d.count, (r.i / HEAD_WORDS + 1) * HEAD_WORDS)
     while r.i + 1 < end {
         r.i += 1
@@ -352,7 +366,7 @@ priv fn Spelling.leave(mut r: Spelling, d: Dictionary, skip: u64, until: u8) {
         }
         r.read_list(d.bytes)
     }
-    r.next(d)
+    r.candidate(d, test_word)
 }
 
 // Unaligned range boundaries only require re-encoding the spelling table.
@@ -372,31 +386,4 @@ fn Lexicon.append(mut l: Lexicon, other: Lexicon, docs: u64, places: u64) {
         l.add(r.word, docs + r.list.docs, places + r.list.places, r.list.df, r.docs - r.list.docs,
             r.places - r.list.places, r.list.single)
     }
-}
-
-@inline
-fn Segment.counts(s: Segment, local: u32) -> [u8] {
-    let d = s.dictionary()
-    let .Ok((lo, hi)) = try sic.documents.span(d.bytes[d.lengths..d.docs], local) else { return [] }
-    d.bytes[lo..hi]
-}
-
-@inline
-fn take_count(bytes: [u8], mut at: u64) -> (u16, u32, u32) {
-    let code = read_var(bytes, mut at)
-    let count = ((code >> 4) + 1).to_u32()
-    let field = (code >> 1) & 7
-    if field == 7 { field += read_var(bytes, mut at) }
-    let span = if code & 1 == 0 { count } else { (read_var(bytes, mut at) + 1).to_u32() }
-    (field.to_u16(), count, span)
-}
-
-fn Segment.word_count(s: Segment, local: u32, field: u16) -> u32 {
-    let bytes = s.counts(local)
-    let at: u64 = 0
-    while at < bytes.len() {
-        let (f, count, _) = take_count(bytes, mut at)
-        if f == field { return count }
-    }
-    0
 }

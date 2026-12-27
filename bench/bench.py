@@ -39,7 +39,11 @@ class Client:
     def __init__(self, port):
         self.port, self.connection = port, None
 
-    def ask(self, method, path, body=None, kind="application/json"):
+    def ask(self, *request):
+        return json.loads(self.send(*request))
+
+    def send(self, method, path, body=None, kind="application/json"):
+        """The reply's bytes, for timing the server without Python's reading of the JSON."""
         for attempt in (0, 1):
             try:
                 if not self.connection:
@@ -55,7 +59,7 @@ class Client:
                     raise
         if answer.status >= 400:
             raise SystemExit(f"{method} {path}: {answer.status} {data[:500]!r}")
-        return json.loads(data)
+        return data
 
     def wait(self, task):
         while (state := self.ask("GET", f"/tasks/{task}"))["status"] in ("enqueued", "processing"):
@@ -203,7 +207,7 @@ def main():
                     break
                 body = json.dumps(body)
                 began = time.perf_counter()
-                client.ask("POST", "/indexes/docs/search", body)
+                client.send("POST", "/indexes/docs/search", body)
                 took.append(((time.perf_counter() - began) * 1000, body))
         except SystemExit as refusal:
             print(f"{kind}: left out, {refusal}")
