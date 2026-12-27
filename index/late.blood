@@ -7,19 +7,25 @@ namespace sic.index
 //
 //   record   u64 generation, u32 length of the manifest, the manifest as JSON, then per segment
 //            and per file that belongs to one, u64 id, u32 length, its bytes
+//
+// A large commit has its files synced, and its record is only the manifest. So the log alone decides what a batch leaves
+// behind: what it wrote counts with its end in the log, and never was if that isn't there. The manifest on disk is only
+// written for a state that counts, which the owner tells with `Store.accept`.
 
 /// Up to how many bytes of segments and manifest a commit is small.
 priv const SMALL: u64 = 256 << 10
 
-/// Opens an index as `Store.open` does, but leaves small commits to the owner's log. `records` are those of
+/// Opens an index as `Store.open` does, but leaves commits to the owner's log. `records` are those of
 /// `Store.records` that the log has, oldest first. It may have some that a later durable commit made needless. The names
-/// of the directories next to this one have to be safe already. `lost` is what `is_lost` said about the store before.
-pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false) -> Store needs { std.sys.Fs } fails { Error } {
+/// of the directories next to this one have to be safe already. `lost` is what `is_lost` said about the store before, and
+/// `after` its `marks`, if it was open in this process and had something that doesn't count.
+pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false, after: Option<(u64, u64)> = .None) -> Store needs { std.sys.Fs } fails { Error } {
     let saved = try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.Fs.exists("$dir/manifest")?
     } catch { e => fail io(e) }
-    let info = if saved { Manifest.read(dir)? } else { Manifest.new() }
+    let old = if saved { Manifest.read(dir)? } else { Manifest.new() }
+    let info = old.clone()
     clear_staged(dir)
     let behind = false
     if records.len() > 0 {
@@ -33,13 +39,20 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
     let lost = lost || try { std.sys.Fs.exists(lost_mark(dir))? } catch { e => fail io(e) }
     if behind { for bytes in records { put_back(dir, info, bytes, lost, mut unsynced)? } }
     if lost { let _ = try std.sys.Fs.remove(lost_mark(dir)) }
+    let large = behind && (info.pieces.any({ p => p.id >= old.next && !unsynced.contains(p.id) }) || info.assets.any({ a => a.id >= old.next && !unsynced.contains(a.id) }))
+    // Files of a batch that doesn't count are in the way of the next ones, and readers may know them by their numbers.
+    if !(lost && behind) { info.collect(dir, false, .Some(old)) }
+    info.next = std.num.max(info.next, free_number(dir))
+    if after is .Some((generation, next)) {
+        info.generation = std.num.max(info.generation, generation + 1)
+        info.next = std.num.max(info.next, next)
+    }
     let state = Generation.open(dir, info.clone())?
-    if saved && !behind { info.collect(dir, false) }
     let checked = state.checked()
     let idle: Vec<Generation> = []
     idle.push_linear(move state)
     Store {
-        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced })
+        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced, large })
         writer: Shared.new_mutex(0u64), stops: Shared.new_atomic<u64>(0), logged: true
     }
 }
@@ -89,7 +102,20 @@ pub fn Store.records(s: Store) -> Vec<std.bytes.Bytes> {
     Shared.with_mutex(s.pool) { mut p => std.mem.replace(mut p.records, []) }
 }
 
-/// Makes everything safe without the log.
+/// Tells that the owner's log has the last batch, with the records of all its commits.
+pub fn Store.accept(s: Store) { Shared.with_mutex(s.pool) { mut p => p.uncounted = false } }
+
+/// Whether there's a commit that `accept` wasn't called for. If its batch fails, the store has to be closed and opened again
+/// from what the log has.
+pub fn Store.is_uncounted(s: Store) -> bool { Shared.with_mutex(s.pool) { mut p => p.uncounted } }
+
+/// Whether `settle` would free the disk of files that a large commit has replaced.
+pub fn Store.is_large(s: Store) -> bool { Shared.with_mutex(s.pool) { mut p => p.large && !p.uncounted } }
+
+/// The last generation and the next file number, for `open_logged`.
+pub fn Store.marks(s: Store) -> (u64, u64) { Shared.with_mutex(s.pool) { mut p => (p.info.generation, p.info.next) } }
+
+/// Makes everything safe without the log. That's only for a state that counts.
 pub fn Store.settle(s: Store) needs { std.sys.Fs } fails { Error } {
     let done: Result<Option<Error>, Error> = Shared.with_mutex(s.writer) { mut _ => try s.catch_up() }
     if done? is .Some(e) { fail e }
@@ -97,6 +123,7 @@ pub fn Store.settle(s: Store) needs { std.sys.Fs } fails { Error } {
 
 priv fn Store.catch_up(s: Store) -> Option<Error> needs { std.sys.Fs } fails { Error } {
     if !(Shared.with_mutex(s.pool) { mut p => p.behind }) { return .None }
+    if s.is_uncounted() { fail Error { code: "io_error", message: "The last change of the index isn't in the log yet." } }
     let st = s.acquire()?
     s.persist(move st)?
 }
@@ -109,15 +136,49 @@ fn Generation.is_late(mut st: Generation, bytes: u64) -> bool {
 }
 
 /// Makes a new generation the current one. An error that's returned instead of failing means that
-/// it is, but may not survive a crash.
-fn Store.save(s: Store, move st: Generation) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+/// it is, but may not survive a crash. What a `batch` changed counts once the owner's log has it, if there's one.
+fn Store.save(s: Store, move st: Generation, batch: bool = false) -> Option<Error> needs { std.sys.Fs } fails { Error } {
     st.release_models()
     let record = s.record(st)
     if record is .Some(_) {
-        s.publish(move st, move record)
+        s.publish(move st, move record, batch)
+        return .None
+    }
+    if batch && s.logged {
+        s.hand_over(move st)?
         return .None
     }
     s.persist(move st)?
+}
+
+// Makes the files of a large commit safe, and leaves it to the log to name them.
+priv fn Store.hand_over(s: Store, move st: Generation) needs { std.sys.Fs } fails { Error } {
+    if (try s.sync_new(st)) is .Err(e) {
+        s.discard(move st)
+        fail e
+    }
+    let record = std.bytes.Bytes.new()
+    push_manifest(mut record, st.info.generation, std.json.encode(st.info))
+    st.unsynced.clear()
+    s.publish(move st, .Some(move record), true)
+    Shared.with_mutex(s.pool) { mut p =>
+        p.named = true
+        p.large = true
+    }
+}
+
+priv fn Store.sync_new(s: Store, st: Generation) needs { std.sys.Fs } fails { Error } {
+    for id in st.unsynced { if st.info.path(s.dir, id) is .Some(path) { sync_part(path)? } }
+    let named = Shared.with_mutex(s.pool) { mut p => p.named }
+    let dirs: Vec<str> = [s.dir.clone()]
+    if !named { dirs.push(std.path.parent(s.dir) ?? ".") }
+    for dir in dirs { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io(e) } }
+}
+
+priv fn push_manifest(mut out: std.bytes.Bytes, generation: u64, manifest: str) {
+    out.push_u64_le(generation)
+    out.push_u32_le(manifest.len().to_u32())
+    out.push_str(manifest)
 }
 
 // The record of a small commit.
@@ -138,9 +199,7 @@ priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
     }
     if size > SMALL { return .None }
     let out = std.bytes.Bytes.with_capacity(size + 64)
-    out.push_u64_le(st.info.generation)
-    out.push_u32_le(manifest.len().to_u32())
-    out.push_str(manifest)
+    push_manifest(mut out, st.info.generation, manifest)
     for i in 0..st.info.pieces.len() {
         if st.info.pieces[i].id < next { continue }
         out.push_u64_le(st.info.pieces[i].id)
@@ -208,7 +267,7 @@ priv fn sync_part(path: str) needs { std.sys.Fs } fails { Error } {
 }
 
 // With a record the generation is only in memory and in the segments that it names.
-priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes.Bytes>) {
+priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes.Bytes>, batch: bool = false) {
     let late = record is .Some(_)
     let next = Pool { info: state.info.clone(), idle: [], checked: state.checked() }
     if late { next.unsynced.append_cloned(state.unsynced) }
@@ -218,6 +277,8 @@ priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.
     Shared.with_mutex(s.pool) { mut p =>
         next.named = p.named
         next.saved = p.saved || !late
+        next.large = p.large && late
+        next.uncounted = batch
         next.lost = p.lost
         next.records = std.mem.replace(mut p.records, [])
         if std.mem.replace(mut record, .None) is .Some(bytes) {
@@ -228,5 +289,6 @@ priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.
     }
     let Pool { idle, old, .. } = move next
     idle.drain_with { move g => keep(s.pool, move g) }
-    old.drain_with { move g => keep(s.pool, move g) }
+    // No reader wanted these since the last commit.
+    drain(move old)
 }

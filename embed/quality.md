@@ -53,13 +53,13 @@ Four of the sets, each in an index of its own without a crowd (5,183, 3,633, 25,
 
 | | words | `english` 0.5 | `english` 1 | exact | `multilingual` 0.5 | `multilingual` 1 | exact |
 |---|---|---|---|---|---|---|---|
-| scifact | 37.7 | 69.4 | 70.2 | 70.6 | 70.2 | 69.8 | 70.0 |
-| nfcorpus | 25.7 | 36.3 | 36.5 | 36.6 | 34.0 | 33.1 | 33.2 |
-| scidocs | 4.7 | 19.0 | 19.5 | 19.8 | 18.8 | 19.3 | 19.4 |
-| litsearch | 1.1 | 42.3 | 48.7 | 50.3 | 39.1 | 46.1 | 46.4 |
-| mean | 17.3 | 41.8 | 43.7 | 44.3 | 40.5 | 42.1 | 42.3 |
+| scifact | 37.7 | 70.0 | 70.9 | 70.7 | 70.2 | 69.8 | 70.1 |
+| nfcorpus | 25.7 | 36.0 | 36.3 | 36.6 | 34.0 | 33.1 | 33.2 |
+| scidocs | 4.7 | 18.9 | 19.4 | 19.7 | 18.6 | 19.1 | 19.3 |
+| litsearch | 1.1 | 42.7 | 49.4 | 50.1 | 39.1 | 45.5 | 46.2 |
+| mean | 17.3 | 41.9 | 44.0 | 44.3 | 40.5 | 41.9 | 42.2 |
 
-Without a server, the same 172 bytes against full vectors, by meaning alone:
+Without a server and in single precision, the same 172 bytes against full vectors, by meaning alone:
 
 | | full | 72 bytes | 172 bytes | difference |
 |---|---|---|---|---|
@@ -67,7 +67,22 @@ Without a server, the same 172 bytes against full vectors, by meaning alone:
 | `multilingual`, the four sets | 42.2 | 40.6 | 42.0 | −0.2 ±0.2 |
 | `multilingual`, Wikipedia in Arabic, Chinese, German, Japanese, Russian and Swahili | 59.5 | 56.0 | 59.1 | −0.4 ±0.5 |
 
-The first row was computed twice, with the vectors turned in two ways before they were made small. The tokenizer that comes with mdbr-leaf-ir stops at 128 tokens, and the model was made for 512. The built-in one reads 512. With 128 scifact falls from 70.2 to 65.1 and litsearch from 48.7 to 44.6.
+The first row was computed twice, with the vectors turned in two ways before they were made small. The tokenizer that comes with mdbr-leaf-ir stops at 128 tokens, and the model was made for 512. The built-in one reads 512. In single precision, 128 instead of 512 took scifact from 70.2 to 65.1 and litsearch from 48.7 to 44.6.
+
+## Numbers of 8 bits
+
+The built-in models multiply [numbers of 8 bits](README.md#numbers-of-8-bits), questions and documents alike. This is what that does to nDCG@10, by meaning alone with full vectors, each set without a crowd. Everything else on this page but the table of the server was computed in single precision.
+
+| | questions | `english` | in 8 bits | difference | `multilingual` | in 8 bits | difference |
+|---|---|---|---|---|---|---|---|
+| scifact | 300 | 70.56 | 70.66 | +0.10 ±0.67 | 69.95 | 70.11 | +0.16 ±0.41 |
+| nfcorpus | 323 | 36.53 | 36.55 | +0.02 ±0.31 | 33.16 | 33.19 | +0.03 ±0.41 |
+| scidocs | 1,000 | 19.77 | 19.72 | −0.05 ±0.19 | 19.43 | 19.33 | −0.10 ±0.12 |
+| litsearch | 597 | 50.27 | 50.08 | −0.19 ±0.53 | 46.38 | 46.25 | −0.13 ±0.39 |
+| trec-covid | 50 | 81.97 | 81.30 | −0.67 ±0.88 | 53.43 | 53.97 | +0.54 ±0.91 |
+| mean | | 51.82 | 51.66 | −0.16 | 44.47 | 44.57 | +0.10 |
+
+No difference is larger than its margin. The largest is trec-covid's with `english`, 0.67 lower: with 50 questions that can be chance, and a small real loss can't be ruled out.
 
 ## Smaller vectors
 
