@@ -32,6 +32,32 @@ test "a finished batch stays visible when idle work yields and when it finishes"
     }
 }
 
+test "batches can be asked for all the time while tasks are done" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let other = Mutex.new(move e.share())
+        defer Engine.close(move Mutex.into_inner(move other))
+        let over = std.sync.Atomic.new(false)
+        scope {
+            let asked = fork { while !over.load(.Acquire) { let _ = other.with({ x => x.batches(Query {}, Access {})? }) } }
+            let done = try send_and_do(e, 40, seed)
+            over.store(true, .Release)
+            std.tasks.Task.join(move asked)?
+            done?
+        }
+        assert results(e.batches(Query { limit: .Some(100) }, Access {})?).len() == 40
+    }
+}
+
+/// Sends documents one at a time and does the task of each at once.
+priv fn send_and_do(e: Engine, count: u64, seed: u64) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    for i in 0..count {
+        send(e, "films", i, "word$seed")?
+        let _ = e.step()?
+    }
+}
+
 /// The documents of an index as JSON by their ids, without fields that were replaced.
 priv struct Shelfful {
     docs: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
@@ -189,7 +215,7 @@ priv fn send_some(options: Options, rng_seed: u64, mut told: Vec<str>) needs { s
 priv fn idle(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let quiet = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move quiet)
-    e.rest(quiet) { _ => true }
+    for large in [false, true] { e.rest(quiet, { _ => true }, large) }
 }
 
 test "an index that's opened wakes a worker that sleeps, and no other" {
@@ -1401,6 +1427,54 @@ test "segments aren't merged without room, and there's a minute until it's asked
         }
         idle(e)
         assert segments(e, UIDS[0])? == 1 && segments(e, UIDS[1])? == 1
+    }
+}
+
+/// Sends `uploads` with a pause of `gap` after each, and merges in the pauses at a speed of `pace` bytes a second.
+/// Returns the bytes of merges that were finished and of those that the next upload cut off, and the most segments there were.
+priv fn send_steadily(e: Engine, uploads: u64, docs: u64, gap: u64, pace: u64) -> (u64, u64, u64) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let (kept, lost, most) = (0u64, 0u64, 0u64)
+    for i in 0..uploads {
+        let file = write_lines(e, [object_of([("id", text("${i * docs + k}")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
+        let _ = e.enqueue(.Add { index: "a", file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        assert e.step()?
+        e.thin_out() { bytes => kept += bytes; true }?
+        let left: u64 = gap
+        for large in [false, true] {
+            left = left.saturating_sub(e.patience(large))
+            if left == 0 { break }
+            let bell = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move bell)
+            e.rest(bell, { bytes =>
+                let takes: u64 = bytes * 1_000_000_000 / pace
+                if takes < left { kept += bytes } else {
+                    lost += left * pace / 1_000_000_000
+                    takes = left
+                    bell.notify_all()
+                }
+                left -= takes
+                std.sys.Clock.sleep(std.time.nanos(takes))
+                true
+            }, large)
+        }
+        most = std.num.max(most, segments(e, "a")?)
+    }
+    (kept, lost, most)
+}
+
+test "merges in the pauses between uploads aren't begun in vain again and again" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for gap in [150u64, 500, 5000] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            // Merging the whole index takes longer than a pause before half of the uploads are there.
+            let (uploads, docs) = (300 + r.below(300), 1 + r.below(9))
+            let (kept, lost, most) = send_steadily(e, uploads, docs, gap * 1_000_000, uploads * docs * 10_000 / gap)?
+            assert lost * 4 < kept && most <= 34
+            idle(e)
+            assert segments(e, "a")? <= 5 && e.patience(false) == 0 && e.patience() == 0
+        }
     }
 }
 
