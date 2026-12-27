@@ -123,27 +123,35 @@ def document(r, side, bad=0.0):
     return d
 
 
+# Words that settings keep in one way or another: capitals, accents, repeats, other scripts, several words in one.
+ODD = ["Red", "red", "RED", "réd", "re\u0301d", "Été", "ete", "straße", "STRASSE", "ﬁn", "naïve", "ｆｕｌｌ", "a b", "J. R. R.", "l'eau", "don't", "日本", "語", "한국", "мир", "Мир", "ё", "ї", "", " ", "-", "_", "a_b", "C++", "½", "İ", "ß", "2", "10", "ʼ", "מים", "الماء", "ไทย", "x\u200by", "#", "ά", "ς"]
+
+
+def odd(r):
+    return r.choices(ODD, k=r.choice([1, 2, 5, 9]))
+
+
 def setting(r):
     some = {
         "searchableAttributes": lambda: r.choice([["*"], ["title"], ["title", "text"], [], None]),
         "displayedAttributes": lambda: r.choice([["*"], ["id", "title"], None]),
-        "filterableAttributes": lambda: r.choice([["n"], ["n", "tags"], [], None, [{"attributePatterns": ["t*"], "features": {"facetSearch": True, "filter": {"equality": True, "comparison": False}}}]]),
-        "sortableAttributes": lambda: r.choice([["n"], ["title", "n", "n"], None]),
+        "filterableAttributes": lambda: r.choice([["n"], ["n", "tags"], ["tags", "n", "B", "b", "tags"], [], None, [{"attributePatterns": ["t*"], "features": {"facetSearch": True, "filter": {"equality": True, "comparison": False}}}]]),
+        "sortableAttributes": lambda: r.choice([["n"], ["title", "n", "n"], ["n", "id", "B", "b", "n", "é"], None]),
         "rankingRules": lambda: r.choice([["words", "typo"], ["n:asc", "words"], None]),
-        "stopWords": lambda: r.choice([["red", "blue"], [], None]),
-        "synonyms": lambda: r.choice([{"cat": ["dog"]}, {"b": ["x"], "a": ["y", "z"]}, None]),
+        "stopWords": lambda: r.choice([["red", "blue"], [], None, odd(r), odd(r)]),
+        "synonyms": lambda: r.choice([{"cat": ["dog"]}, {"b": ["x"], "a": ["y", "z"]}, None, {w: odd(r) for w in odd(r)}, {w: odd(r) for w in odd(r)}]),
         "distinctAttribute": lambda: r.choice(["n", None]),
-        "typoTolerance": lambda: r.choice([{"enabled": False}, {"minWordSizeForTypos": {"oneTypo": 3}}, {"minWordSizeForTypos": {"oneTypo": 12}}, {"disableOnWords": ["cat"]}, None]),
+        "typoTolerance": lambda: r.choice([{"enabled": False}, {"minWordSizeForTypos": {"oneTypo": 3}}, {"minWordSizeForTypos": {"oneTypo": 12}}, {"disableOnWords": ["cat"]}, None, {"disableOnWords": odd(r)}, {"disableOnWords": odd(r)}, {"disableOnAttributes": ["title", "n", "title", "id"]}, {"disableOnAttributes": ["b", "B", "a.c", "a"], "disableOnNumbers": True}]),
         "faceting": lambda: r.choice([{"maxValuesPerFacet": 3}, {"sortFacetValuesBy": {"n": "count"}}, None]),
         "pagination": lambda: r.choice([{"maxTotalHits": 7}, None]),
         "proximityPrecision": lambda: r.choice(["byAttribute", "byWord", None]),
         "searchCutoffMs": lambda: r.choice([150, None]),
-        "separatorTokens": lambda: r.choice([["|", "&"], None]),
-        "nonSeparatorTokens": lambda: r.choice([["#"], None]),
-        "dictionary": lambda: r.choice([["J. R. R."], None]),
+        "separatorTokens": lambda: r.choice([["|", "&"], None, odd(r), odd(r)]),
+        "nonSeparatorTokens": lambda: r.choice([["#"], None, odd(r), odd(r)]),
+        "dictionary": lambda: r.choice([["J. R. R."], None, odd(r), odd(r)]),
         "facetSearch": lambda: r.choice([True, False, None]),
         "prefixSearch": lambda: r.choice(["disabled", "indexingTime", None]),
-        "localizedAttributes": lambda: r.choice([[{"attributePatterns": ["t*"], "locales": ["eng"]}], None]),
+        "localizedAttributes": lambda: r.choice([[{"attributePatterns": ["t*"], "locales": ["eng"]}], [{"attributePatterns": ["t*", "a", "t*"], "locales": ["fra", "eng", "fr", "fra"]}, {"attributePatterns": ["a"], "locales": []}], None]),
     }
     if VECTORS and r.random() < 0.4:
         own = {"source": "userProvided", "dimensions": 2}
