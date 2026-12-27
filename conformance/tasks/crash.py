@@ -81,7 +81,8 @@ def start_killed(sic, folder, r, longest, *more):
     for _ in range(r.randrange(5)):
         p = subprocess.Popen([sic, "--db-path", "data", "--http-addr", "127.0.0.1:0", "--no-analytics", "--master-key", "masterkeymasterkey", *more], cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         time.sleep(r.random() * longest)
-        with contextlib.suppress(ProcessLookupError):
+        # A Mac says there is no permission when only dead processes are left in the group.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(p.pid, signal.SIGKILL)
             kills += 1
             p.wait()
