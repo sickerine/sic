@@ -146,23 +146,44 @@ def cached_by_kind(folder):
 
 
 def evict(folder, group=None):
-    """Drops the files in a folder from the cache, also where a process of the group has them mapped. Returns bytes left."""
-    left, paths = 0, files(folder)
+    """Drops the files in a folder from the cache, also where a process of the group has them mapped. Returns bytes left.
+
+    Call it without a group before a server starts too: what's in the cache by then belongs to another group, which can't give it up."""
+    paths = files(folder)
     numbers = {str(os.stat(p).st_ino) for p in paths if os.path.exists(p)}
     for again in range(3):
         for pid in group.processes() if group else []:
             unmap(pid, numbers)
-        left = 0
-        for p in paths:
-            try:
-                f = os.open(p, os.O_RDONLY)
-            except OSError:
-                continue
-            if not again:
-                os.fdatasync(f)
-            os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
-            left += cached(f)
-            os.close(f)
+        left = drop(paths, not again)
         if not left:
-            break
+            return 0
+    if group:
+        # Pages that are mapped twice stay with their process, but not if their whole group has to give up memory.
+        for pid in group.processes():
+            try:
+                with open(f"/proc/{pid}/clear_refs", "w") as f:
+                    f.write("1")
+            except OSError:
+                pass
+        try:
+            group.write("memory.reclaim", 1 << 28)
+        except OSError:
+            pass  # says that there was less than that
+        left = drop(paths)
+    return left
+
+
+def drop(paths, sync=False):
+    """Drops what no process has mapped, and returns the bytes left."""
+    left = 0
+    for p in paths:
+        try:
+            f = os.open(p, os.O_RDONLY)
+        except OSError:
+            continue
+        if sync:
+            os.fdatasync(f)
+        os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
+        left += cached(f)
+        os.close(f)
     return left
