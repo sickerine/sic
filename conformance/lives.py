@@ -536,9 +536,13 @@ class Side(both.Server):
         return {"task": self.view(task)}, max(files, key=lambda file: file.stat().st_mtime) if files else None
 
     def load(self, path, file):
-        """Goes on from a file that was made before."""
+        """Goes on from a file that was made before. Tells whether that worked."""
         self.stop()
-        self.fresh(self.program, "--import-dump" if path == "/dumps" else "--import-snapshot", str(file))
+        try:
+            self.fresh(self.program, "--import-dump" if path == "/dumps" else "--import-snapshot", str(file))
+        except SystemExit:
+            return False
+        return True
 
 
 class Pair:
@@ -628,7 +632,14 @@ class Pair:
         if not first or not second:
             return {"file": bool(first), **real}, {"file": bool(second), **ours}
         files = {"real": (first, first), "ours": (second, second)}.get(step.get("body"), (first, second))
-        list(self.pool.map(lambda side, file: side.load(step["path"], file), self.sides, files))
+        started = list(self.pool.map(lambda side, file: side.load(step["path"], file), self.sides, files))
+        if not all(started):
+            # Both go on with nothing.
+            for side, up in zip(self.sides, started):
+                if up:
+                    side.stop()
+                side.fresh(side.program)
+            return tuple({**made, "starts": up} for made, up in zip((real, ours), started))
         real, ours = ({**made, **rest} for made, rest in zip((real, ours), self.both(Side.rest)))
         self.trimmed = self.trimmed or step["path"] == "/dumps"
         return real, ours
