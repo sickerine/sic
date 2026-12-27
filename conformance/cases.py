@@ -344,7 +344,11 @@ class Maker:
         if name == "filterableAttributes":
             before = self.allowed("sortableAttributes") + [self.current.get("distinctAttribute")]
             self.unfindable |= set(filter(None, before)) - set(self.allowed(name))
-        self.current[name] = self.setting(name)
+        value = self.setting(name)
+        if name == "stopWords":
+            # Synonyms that were there before keep working for a word that becomes a stop word.
+            value = [word for word in value if word not in json.dumps(self.current.get("synonyms"), ensure_ascii=False)]
+        self.current[name] = value
         return self.current[name]
 
     def settings(self, index="a"):
