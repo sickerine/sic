@@ -4,8 +4,8 @@
     race.py questions RAW PUBLISHED      make WORK/boolean.json from what questions.py wrote, and from a JSON list of searches as they stand
                                          in articles, with the codes of other databases
     race.py check                        compare the counts of both sides
-    race.py warm|cold|once|many SIDE...  times of `elastic`, `sic`, `until` (Elasticsearch counting up to 10,000) and `before` (an older
-                                         sic, BEFORE in the environment), one after the other. `once` asks each question a single time on
+    race.py warm|cold|once|many SIDE...  times of `elastic`, `sic`, `alone` (sic on one core), `until` (Elasticsearch counting up to
+                                         10,000) and `before` (an older sic, BEFORE in the environment), one after the other. `once` asks each question a single time on
                                          a fresh server whose files aren't in memory. Ask for it three times: each goes first once
     race.py again STEP SIDE              measure a side once more, keep nothing, and end with 1 if it's more than 15% from what is kept
     race.py tables SIC NAME              write the numbers to ../boolean.json and print them as tables. SIC is its commit, and
@@ -204,12 +204,21 @@ class Ours(race.Ours):
         return answer["estimatedTotalHits"]
 
 
+class Alone(Ours):
+    """sic with a single core, where it can't share a search over several."""
+    label = "sic, one core"
+
+    def __init__(self):
+        super().__init__()
+        self.command = ["taskset", "-c", str(min(os.sched_getaffinity(0))), *self.command]
+
+
 class Before(Ours):
     """An older sic, over files of its own."""
     kind, label, program = "before", "sic before", os.environ.get("BEFORE")
 
 
-SIDES = {"elastic": Elastic, "until": Until, "sic": Ours, "before": Before}
+SIDES = {"elastic": Elastic, "until": Until, "sic": Ours, "alone": Alone, "before": Before}
 
 
 def kept():
@@ -267,8 +276,14 @@ def warm(side, some, others):
     while machine.now() < until and asked:
         for q in asked:
             ask(None, q)
+    before = side.group.cpu()
     rounds = [[ask(None, q) for q in asked] for _ in range(5)]
-    return [statistics.median(t) for t in zip(*rounds)], len(some) - len(asked), {}
+    return [statistics.median(t) for t in zip(*rounds)], len(some) - len(asked), spent(side.group.cpu() - before, sum(rounds, []))
+
+
+def spent(cpu, times):
+    """Milliseconds for a question on average: of all processors together, and by the clock."""
+    return {"cpu": cpu * 1000 / len(times), "wall": statistics.fmean(times)} if times else {}
 
 
 def evict(side):
@@ -281,20 +296,21 @@ def evict(side):
 def cold(side, some, others, always=True):
     """Java is slow until it has compiled what it runs often, so both sides get other questions first."""
     side.start()
-    ask, times, reads, refused = side.asker(), [], [], 0
+    ask, times, reads, refused, cpu = side.asker(), [], [], 0, 0
     possible(ask, others)
     evict(side)
     for q in some[-50:] if always else some:
         if always:
             evict(side)
-        before = side.read()
+        before, began = side.read(), side.group.cpu()
         try:
             times.append(ask(None, q))
         except Refused:
             refused += 1
             continue
+        cpu += side.group.cpu() - began
         reads.append([b - a for a, b in zip(before, side.read())])
-    return times, refused, {"read": statistics.fmean(r[0] for r in reads), "reads": statistics.fmean(r[1] for r in reads)} if reads else {}
+    return times, refused, {"read": statistics.fmean(r[0] for r in reads), "reads": statistics.fmean(r[1] for r in reads), **spent(cpu, times)} if reads else {}
 
 
 def once(side, some, others):
@@ -316,14 +332,17 @@ def many(side, some, others):
     """Answers that a server refuses because it has too much to do don't count."""
     side.start()
     asked, results = possible(side.asker(), some), multiprocessing.Queue()
+    before = side.group.cpu()
     clients = [multiprocessing.Process(target=client, args=(side, asked, i, results)) for i in range(16)] if asked else []
     [c.start() for c in clients]
     found = [results.get(timeout=120) for _ in clients]
     [c.join() for c in clients]
+    cpu = side.group.cpu() - before
     busy = [x for _, r, _ in found for x in r]
     if busy:
         print("too busy:", busy[0][:400])
-    return [t for times, _, _ in found for t in times], len(some) - len(asked), {"a_second": sum(len(t) / s for t, _, s in found), "busy": len(busy)}
+    times = [t for times, _, _ in found for t in times]
+    return times, len(some) - len(asked), {"a_second": sum(len(t) / s for t, _, s in found), "busy": len(busy), **spent(cpu, times)}
 
 
 def near(a, b, times):
@@ -354,7 +373,7 @@ def summed(rounds):
 
 
 def told(kind, name, out):
-    print(f"{kind:20} {name:32} {out['p50']:9.2f} {out['p95']:9.2f} {out['worst']:9.2f} ms", *(f"{k} {out[k]:.0f}" for k in ("read", "reads", "a_second", "busy") if k in out), f"refused {out['refused']}" * (out["refused"] > 0), flush=True)
+    print(f"{kind:20} {name:32} {out['p50']:9.2f} {out['p95']:9.2f} {out['worst']:9.2f} ms", *(f"{k} {out[k]:.0f}" for k in ("read", "reads", "a_second", "busy") if k in out), *(f"{k} {out[k]:.2f}" for k in ("cpu", "wall") if k in out), f"refused {out['refused']}" * (out["refused"] > 0), flush=True)
 
 
 def turn(sides, step, kind, some, others):
@@ -391,7 +410,7 @@ def tables(commit, state):
     """`state` is the NAME of the Elasticsearch that goes by that name alone; others keep theirs too."""
     all = kept()
     names = {side: "elasticsearch" if side == "elastic, " + state else side.replace("elastic", "elasticsearch") for side in all if side != "check"}
-    searches, memory, worst, dates = {}, {}, {}, {}
+    searches, memory, worst, dates, cpu = {}, {}, {}, {}, {}
     for side, name in names.items():
         for step, kinds in all[side].items():
             how = "clients" if step == "many" else step
@@ -401,6 +420,8 @@ def tables(commit, state):
                     dates.setdefault(name, set()).update(r["date"] for r in x["rounds"])
                     searches.setdefault(text, {}).setdefault(name, {})[how] = [round(x["a_second"]), None] if step == "many" else [round(x["p50"], 2), round(x["p95"], 2)]
                     worst.setdefault(text, {}).setdefault(name, {})[how] = round(x["worst"], 1)
+                    if "cpu" in x:
+                        cpu.setdefault(text, {}).setdefault(name, {})[how] = [round(x["cpu"], 2), round(x["wall"], 2)]
                     # Megabytes besides cached files.
                     most = memory.setdefault("16 clients" if step == "many" else "one client", {})
                     most[name] = max(most.get(name, 0), round(x["used"]["peak"] / 1e6))
@@ -408,13 +429,16 @@ def tables(commit, state):
     folders = {"sic": f"{WORK}/sic/data", "elasticsearch": f"{WORK}/elastic/data"}
     disk = {name: round(sum(machine.sizes(machine.files(os.path.realpath(folder))).values()) / 1e9, 2) for name, folder in folders.items()}
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../boolean.json"), "w") as f:
-        json.dump({"sic": commit, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
+        json.dump({"sic": commit, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "cpu": cpu, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
     print("memory", memory, "disk", disk)
     for how in ("once", "warm", "cold", "clients"):
         print(f"\n{how}\n\n| | " + " | ".join(names.values()) + " |\n|---|" + "---:|" * len(names))
         for kind, x in searches.items():
             cells = [x.get(name, {}).get(how) for name in names.values()]
             print(f"| {kind} | " + " | ".join("" if c is None else f"{c[0]:,}" if how == "clients" else " / ".join(map(three, [*c, worst[kind][name][how]])) for name, c in zip(names.values(), cells)) + " |")
+    print("\nprocessor time / time by the clock, milliseconds on average\n\n| | " + " | ".join(f"{name}, {how}" for name in names.values() for how in ("warm", "cold", "clients")) + " |")
+    for kind, x in cpu.items():
+        print(f"| {kind} | " + " | ".join(" / ".join(map(three, x.get(name, {}).get(how, []))) for name in names.values() for how in ("warm", "cold", "clients")) + " |")
 
 
 def three(x):
