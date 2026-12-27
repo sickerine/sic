@@ -78,7 +78,19 @@ The reply then says how it was read:
 | Cochrane Library | `AND` | `AND` | three words between |
 | EBSCO | `AND` | a phrase | three words between |
 
-READNUMBERS
+Of 1,208 searches that reviews published, 1,052 are read and 144 refused, mostly because a bracket, a quote, an operator or a line is missing in print. 12 have none of the signs. We compared 100 of those read, drawn at random after the reader was written, with the rules of their databases. 90 were read as they were meant, and eight of the faults are fixed since.
+
+| | Read | Looked at | As meant |
+|---|---:|---:|---:|
+| Ovid | 304 | 32 | 29 |
+| PubMed | 248 | 21 | 18 |
+| Embase | 160 | 16 | 16 |
+| Web of Science | 125 | 13 | 12 |
+| Scopus | 94 | 8 | 8 |
+| EBSCO | 79 | 8 | 6 |
+| Cochrane Library | 40 | 2 | 1 |
+
+They're from open-access articles in PubMed Central, from [CLEF TAR](https://github.com/CLEF-TAR/tar), and from the collections of [Scells et al.](https://github.com/ielab/SIGIR2017-SysRev-Collection) and [Wang et al.](https://github.com/ielab/sysrev-seed-collection). The other two only have numbered lines.
 
 ## Why it reads searches this way
 
@@ -103,6 +115,6 @@ It's different from OpenAlex in these ways:
 
 ## How it's checked
 
-`read.blood` makes a tree of terms from the text, `words.blood` a [`Clause`](../bm25/clause.blood) for the words of an index, and `bm25` finds it. `plain.blood` answers the same clause by going through the stored text of every record, one word after another. The tests make up nested searches of up to a few hundred terms over records that are added, changed and deleted, and both have to find the same records with the same scores in the same order. `conformance/boolean.py` checks it over HTTP together with everything else a search can have.
+`read.blood` makes a tree of terms from the text, after `signs.blood` and `paste.blood` have put a search from another database into our language, `words.blood` a [`Clause`](../bm25/clause.blood) for the words of an index, and `bm25` finds it. `plain.blood` answers the same clause by going through the stored text of every record, one word after another. The tests make up nested searches of up to a few hundred terms over records that are added, changed and deleted, and both have to find the same records with the same scores in the same order. `conformance/boolean.py` checks it over HTTP together with everything else a search can have.
 
 The [comparison with Elasticsearch](../bench/boolean.md) uses searches that reviewers published. Both count the same for all 1,612 questions on 10.3 million records.
