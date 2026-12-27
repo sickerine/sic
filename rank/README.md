@@ -195,6 +195,18 @@ in the words bucket until the typo rule. If each winner has the minimum
 edit cost, the spelling class of every term is fixed. For more expensive
 winners, the regular evaluator keeps the tie together for exactness.
 
+With joins, splits or quotes several paths can win, and reading each
+document for each rule took seconds. How many words a document lacks and
+how many typos it has only depends on its own words, so `levels.blood`
+finds both as sets, a window at a time: each document takes the first
+path of those that lack the fewest words, and the edits of its cheapest
+one. What's left is one group after the other in which all documents tie.
+Most have a single path, and then a scan keeps the page. The others go
+through one more rule at a time. Its costs split the group, and only
+the paths that win for some document count for the rules after that.
+For proximity the last six bits of the positions give the least a document
+can cost, so those that can't get on the page aren't scored.
+
 When the cheapest spellings leave the page short after dropping words,
 keep all paths that won the words rule. A frequency tie needs these
 paths from the start because they can omit different words. Exclude
