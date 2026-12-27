@@ -1,7 +1,8 @@
 namespace sic.server
 
 // Documents on their way in: JSON, JSON lines or CSV, checked while they arrive and written to a file
-// with one JSON object a line. No more than a document and a piece of the body is in memory.
+// with one JSON object a line. No more than a document and a piece of the body is in memory. When the
+// client has nothing more to send for now, all of it stops with `Stalled` and can be called again.
 
 @derive(Copy, Eq)
 enum Shape { Json, Lines, Table }
@@ -12,33 +13,26 @@ priv const KINDS: str = "`application/json`, `application/x-ndjson`, `text/csv`"
 
 /// Bytes of documents that are kept before they're written.
 priv const PIECE: u64 = 1 << 20
+/// Bytes of a slow body that are kept before they're looked at.
+priv const SLOW_PIECE: u64 = 1 << 16
 
-/// Answers an addition or update of documents, whose body is still arriving.
-fn Call.add_documents(c: Call, e: sic.tasks.Engine, mut source: Source, fd: std.os.Fd, mut a: Answer) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { sic.tasks.Error } {
+/// Begins to take in documents, unless something about the request is wrong already.
+fn Call.begin_documents(c: Call, e: sic.tasks.Engine) -> Intake needs { std.sys.Fs } fails { sic.tasks.Error } {
     let p = params_like(c.r, addition_params())?
-    let uid = c.index()?
+    let _ = c.index()?
     let delimiter = text_in(p.root(), "csvDelimiter")
     let shape = shape_of(c.r, delimiter is .Some(_))?
-    let path = e.new_file()
-    let count = write_documents(mut source, fd, shape, match delimiter { .Some(d) => d.byte(0), .None => ',' }, path) catch {
-        x => {
-            let _ = try std.sys.Fs.remove(path)
-            // The size of the whole body is judged before what's in it.
-            let rest = std.bytes.Bytes.new()
-            while source.read(fd, mut rest)? { rest.clear() }
-            fail x
-        }
-    }
+    Intake.new(shape, match delimiter { .Some(d) => d.byte(0), .None => ',' }, e.new_file())?
+}
+
+/// Makes a task of documents that have all arrived.
+fn Call.add_documents(c: Call, e: sic.tasks.Engine, in: Intake, mut a: Answer) needs { std.sys.Fs, std.sys.Clock } fails { sic.tasks.Error } {
+    let p = params_like(c.r, addition_params())?
     let skip = std.text.ascii_lower_str(text_in(p.root(), "skipCreation") ?? "") == "true"
     let work = sic.tasks.Work.Add {
-        index: uid, file: path.clone(), count, primary: text_in(p.root(), "primaryKey"), partial: c.page == .DocumentsUpdate, create: !skip, new_index: c.access.creates
+        index: c.index()?, file: in.path.clone(), count: in.count, primary: text_in(p.root(), "primaryKey"), partial: c.page == .DocumentsUpdate, create: !skip, new_index: c.access.creates
     }
-    try { c.enqueue(e, work, mut a, text_in(p.root(), "customMetadata"))? } catch {
-        x => {
-            let _ = try std.sys.Fs.remove(path)
-            fail x
-        }
-    }
+    c.enqueue(e, work, mut a, text_in(p.root(), "customMetadata"))?
 }
 
 priv fn shape_of(r: Request, cut: bool) -> Shape fails { sic.tasks.Error } {
@@ -52,40 +46,49 @@ priv fn shape_of(r: Request, cut: bool) -> Shape fails { sic.tasks.Error } {
     if kind == "application/json" { .Json } else { .Lines }
 }
 
-/// The body while it's being read.
-priv linear struct Intake {
-    shape: Shape
+/// Documents that are being read, up to where they have been.
+struct Intake {
+    priv shape: Shape
+    priv delimiter: u8
     /// What has arrived and isn't written yet, from `at` on.
-    buf: std.bytes.Bytes
-    at: u64 = 0
+    priv buf: std.bytes.Bytes
+    priv at: u64 = 0
     /// Whether all has arrived.
-    over: bool = false
+    priv over: bool = false
+    /// How much there has to be before it's looked at again, if that's being waited for: of a body that comes fast, and of one that doesn't.
+    priv wanted: Option<(u64, u64)> = .None
+    /// Whether something has arrived, whether the list has begun and has a document, and whether all documents have been read.
+    priv begun: bool = false
+    priv listed: bool = false
+    priv any: bool = false
+    priv done: bool = false
+    priv table: Table = Table {}
     /// Lines and columns before the buffer.
-    before: Origin
-    file: std.os.Fd
-    out: std.bytes.Bytes
-    written: u64 = 0
-    count: u64 = 0
+    priv before: Origin
+    pub path: str
+    priv out: std.bytes.Bytes
+    priv written: u64 = 0
+    pub count: u64 = 0
 }
 
-/// Writes the documents of a body to a file and counts them.
-fn write_documents(mut source: Source, fd: std.os.Fd, shape: Shape, delimiter: u8, path: str) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
-    let file = std.sys.Fs.open(path, .Truncate) catch { x => fail broken(x) }
-    let in = Intake { shape, buf: std.bytes.Bytes.new(), before: Origin {}, file: move file, out: std.bytes.Bytes.new() }
-    let done = try in.read_all(mut source, fd, delimiter)
-    let Intake { file, count, .. } = move in
-    std.sys.Fs.close_quiet(move file)
-    done?
-    count
+/// Starts with an empty file.
+fn Intake.new(shape: Shape, delimiter: u8, path: str) -> Intake needs { std.sys.Fs } fails { sic.tasks.Error } {
+    std.sys.Fs.close_quiet(std.sys.Fs.open(path, .Truncate) catch { x => fail broken(x) })
+    Intake { shape, delimiter, buf: std.bytes.Bytes.new(), before: Origin {}, path: path.clone(), out: std.bytes.Bytes.new() }
 }
 
-priv fn Intake.read_all(mut in: Intake, mut source: Source, fd: std.os.Fd, delimiter: u8) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
-    in.more(mut source, fd)?
-    if in.buf.len() == 0 { fail sic.tasks.Error.new("missing_payload", "A ${in.shape.name()} payload is missing.") }
-    match in.shape {
-        .Json => in.read_list(mut source, fd)?,
-        .Lines => in.read_lines(mut source, fd)?,
-        .Table => in.read_table(mut source, fd, delimiter)?,
+/// Writes the documents of a body to the file and counts them, as far as they have arrived.
+fn Intake.read_all(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
+    if in.wanted is .Some(_) || !in.begun { in.more(mut source, fd)? }
+    if !in.begun && in.buf.len() == 0 { fail sic.tasks.Error.new("missing_payload", "A ${in.shape.name()} payload is missing.") }
+    in.begun = true
+    if !in.done {
+        match in.shape {
+            .Json => in.read_list(mut source, fd)?,
+            .Lines => in.read_lines(mut source, fd)?,
+            .Table => in.read_table(mut source, fd)?,
+        }
+        in.done = true
     }
     // A list may end before the body does, and only at its end is it known to have arrived whole.
     while !in.over {
@@ -95,15 +98,34 @@ priv fn Intake.read_all(mut in: Intake, mut source: Source, fd: std.os.Fd, delim
     in.write()?
 }
 
+/// Writes what's ready and keeps no more memory than what's left takes.
+fn Intake.rest(mut in: Intake) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    in.write()?
+    in.out = std.bytes.Bytes.new()
+    let left = std.bytes.Bytes.with_capacity(in.buf.len())
+    left.push_bytes(in.buf.view_of())
+    in.buf = move left
+}
+
 priv fn broken(x: std.sys.IoError) -> sic.tasks.Error { sic.tasks.Error.new("internal", x.kind.message()) }
 
 /// Reads at least as much again as is there, so that a long document isn't looked at too often.
-priv fn Intake.more(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.sys.Net } fails { sic.tasks.Error } {
-    in.before = in.before.after(in.buf.view_range(0, in.at))
-    in.buf.consume(in.at)
-    in.at = 0
-    let want = if in.shape == .Lines { std.num.max(PIECE - 1, in.buf.len() * 2) } else { in.buf.len() * 2 }
-    while !in.over && (in.buf.len() <= want) { in.over = !source.read(fd, mut in.buf)? }
+priv fn Intake.more(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
+    if in.wanted is .None {
+        in.before = in.before.after(in.buf.view_range(0, in.at))
+        in.buf.consume(in.at)
+        in.at = 0
+        let twice = in.buf.len() * 2
+        in.wanted = .Some(if in.shape == .Lines { (std.num.max(PIECE - 1, twice), std.num.max(SLOW_PIECE, twice)) } else { (twice, twice) })
+    }
+    let (fast, slow) = in.wanted ?? (0, 0)
+    while !in.over && in.buf.len() <= fast {
+        in.over = !(source.read(fd, mut in.buf) catch {
+            Stalled { .. } => { if in.buf.len() > slow { break }; fail Stalled {} }
+            _ => ?
+        })
+    }
+    in.wanted = .None
 }
 
 /// Adds a document to the file as one line.
@@ -115,8 +137,11 @@ priv fn Intake.add(mut in: Intake, from: u64, to: u64) needs { std.sys.Fs } fail
 }
 
 priv fn Intake.write(mut in: Intake) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    if in.out.len() == 0 { return }
+    let file = std.sys.Fs.open(in.path, .WriteOnly) catch { x => fail broken(x) }
+    defer std.sys.Fs.close_quiet(move file)
     let done: u64 = 0
-    while done < in.out.len() { done += (std.sys.Fs.write_at(in.file, in.written + done, in.out.view_range(done, in.out.len())) catch { x => fail broken(x) }) }
+    while done < in.out.len() { done += (std.sys.Fs.write_at(file, in.written + done, in.out.view_range(done, in.out.len())) catch { x => fail broken(x) }) }
     in.written += done
     in.out.clear()
 }
@@ -197,19 +222,21 @@ priv fn check_names(text: [u8]) fails { Slip } {
 }
 
 /// Reads a list of documents, or a single one.
-priv fn Intake.read_list(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
-    while in.next() is .None && !in.over { in.more(mut source, fd)? }
-    let first = in.next()
-    if first != .Some('[') { return in.read_one(mut source, fd)? }
-    in.at = in.space() + 1
-    let any = false
+priv fn Intake.read_list(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
+    if !in.listed {
+        while in.next() is .None && !in.over { in.more(mut source, fd)? }
+        let first = in.next()
+        if first != .Some('[') { return in.read_one(mut source, fd)? }
+        in.at = in.space() + 1
+        in.listed = true
+    }
     while true {
         let s = Scan.new(in.buf.view_of(), true)
         s.at = in.at
         let c = s.peek()
         let ready = !s.ended()
         if ready && c == ']' { return }
-        if ready && any {
+        if ready && in.any {
             if c != ',' { fail in.malformed(s.wrong_next("expected `,` or `]`")) }
             s.at += 1
             let after = s.peek()
@@ -223,7 +250,7 @@ priv fn Intake.read_list(mut in: Intake, mut source: Source, fd: std.os.Fd) need
         if end is .Some(to) {
             in.add(from, to)?
             in.at = to
-            any = true
+            in.any = true
         } else {
             in.more(mut source, fd)?
         }
@@ -245,7 +272,7 @@ priv fn Intake.next(in: Intake) -> Option<u8> {
 }
 
 /// Reads a body that has to be one document.
-priv fn Intake.read_one(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
+priv fn Intake.read_one(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
     while !in.over { in.more(mut source, fd)? }
     let from = in.space()
     let end = in.value(from, false)? ?? from
@@ -294,7 +321,7 @@ priv fn check_ranges(text: [u8]) -> Vec<Option<Checked>> needs { std.tasks.Tasks
 // Keep receiving while the previous piece is checked. No bytes of a
 // speculative piece enter the task file until every range has succeeded.
 priv fn Intake.piece(mut in: Intake, mut source: Source, fd: std.os.Fd) -> bool
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.os.Libc } fails { sic.tasks.Error } {
     let end = if in.over { in.buf.len() } else { (std.bytes.rfind_byte(in.buf, '\n') ?? return false) + 1 }
     if end < PIECE / 4 { return false }
     let more = std.bytes.Bytes.new()
@@ -302,7 +329,9 @@ priv fn Intake.piece(mut in: Intake, mut source: Source, fd: std.os.Fd) -> bool
         let text = in.buf.view_range(0, end)
         let work = fork { check_ranges(text) }
         let result = try {
-            while !in.over && more.len() < PIECE { in.over = !source.read(fd, mut more)? }
+            while !in.over && more.len() < PIECE {
+                in.over = !(source.read(fd, mut more) catch { Stalled { .. } => break, _ => ? })
+            }
         }
         let checked = std.tasks.Task.join_ok(move work)
         result?
@@ -326,7 +355,7 @@ priv fn Intake.piece(mut in: Intake, mut source: Source, fd: std.os.Fd) -> bool
 }
 
 /// Reads documents one after another, which don't even have to be on lines of their own.
-priv fn Intake.read_lines(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
+priv fn Intake.read_lines(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
     while true {
         if in.at == 0 && in.buf.len() >= PIECE / 4 && in.piece(mut source, fd)? { continue }
         let from = in.space()
@@ -347,56 +376,64 @@ priv fn Intake.read_lines(mut in: Intake, mut source: Source, fd: std.os.Fd) nee
 @derive(Copy, Eq)
 priv enum Reading { Text, Flag, Number }
 
-/// Where in a table a record starts, with what's been read of it.
-priv struct Row {
-    fields: Vec<Vec<u8>>
+/// A table up to where a record starts, with what's been read of that one.
+priv struct Table {
+    fields: Vec<Vec<u8>> = []
     /// Counts from the start of the body.
     number: u64 = 0
     line: u64 = 1
     byte: u64 = 0
+    /// The columns: the place among the names, and how to read it. Columns with one name share a place.
+    names: Vec<str> = []
+    columns: Vec<(u64, Reading)> = []
 }
 
 /// Reads a table with names in its first row.
-priv fn Intake.read_table(mut in: Intake, mut source: Source, fd: std.os.Fd, delimiter: u8) needs { std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
-    while !in.over && in.buf.len() < 3 { in.more(mut source, fd)? }
-    let row = Row { fields: [] }
-    if in.buf.len() >= 3 && std.bytes.eq(in.buf.view_range(0, 3), [0xef, 0xbb, 0xbf]) { in.at = 3; row.byte = 3 }
-    // The columns: the place among the names, and how to read it. Columns with one name share a place.
-    let names: Vec<str> = []
-    let columns: Vec<(u64, Reading)> = []
-    let line: u64 = 1
+priv fn Intake.read_table(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
+    let t = std.mem.replace(mut in.table, Table {})
+    in.read_rows(mut source, fd, mut t) catch {
+        Stalled { .. } => { in.table = move t; fail Stalled {} }
+        _ => ?
+    }
+}
+
+priv fn Intake.read_rows(mut in: Intake, mut source: Source, fd: std.os.Fd, mut t: Table) needs { std.sys.Fs, std.sys.Net, std.os.Libc } fails { sic.tasks.Error, Stalled } {
+    if t.byte == 0 {
+        while !in.over && in.buf.len() < 3 { in.more(mut source, fd)? }
+        if in.buf.len() >= 3 && std.bytes.eq(in.buf.view_range(0, 3), [0xef, 0xbb, 0xbf]) { in.at = 3; t.byte = 3 }
+    }
     while true {
         let start = in.at
-        let end = split_row(in.buf.view_of(), start, delimiter, in.over, mut row.fields)
+        let end = split_row(in.buf.view_of(), start, in.delimiter, in.over, mut t.fields)
         if end is .None {
             if in.over { return }
             in.more(mut source, fd)?
             continue
         }
         let to = end ?? start
-        if columns.len() > 0 && row.fields.len() != columns.len() {
-            fail bad_table("CSV error: record ${row.number} (line: $line, byte: ${row.byte}): found record with ${row.fields.len()} fields, but the previous record has ${columns.len()} fields")
+        if t.columns.len() > 0 && t.fields.len() != t.columns.len() {
+            fail bad_table("CSV error: record ${t.number} (line: ${t.line}, byte: ${t.byte}): found record with ${t.fields.len()} fields, but the previous record has ${t.columns.len()} fields")
         }
         let texts: Vec<str> = []
-        for i in 0..row.fields.len() {
-            texts.push(std.text.from_utf8_slice(row.fields[i]) ?? {
-                fail bad_table("CSV parse error: record ${row.number} (line $line, field: $i, byte: ${row.byte}): invalid utf-8: invalid UTF-8 in field $i near byte index ${good_until(row.fields[i])}")
+        for i in 0..t.fields.len() {
+            texts.push(std.text.from_utf8_slice(t.fields[i]) ?? {
+                fail bad_table("CSV parse error: record ${t.number} (line ${t.line}, field: $i, byte: ${t.byte}): invalid utf-8: invalid UTF-8 in field $i near byte index ${good_until(t.fields[i])}")
             })
         }
-        if columns.len() == 0 {
-            for t in texts {
-                let (name, reading) = column_of(t)
+        if t.columns.len() == 0 {
+            for x in texts {
+                let (name, reading) = column_of(x)
                 let i: u64 = 0
-                while i < names.len() && names[i] != name { i += 1 }
-                if i == names.len() { names.push(name) }
-                columns.push((i, reading))
+                while i < t.names.len() && t.names[i] != name { i += 1 }
+                if i == t.names.len() { t.names.push(name) }
+                t.columns.push((i, reading))
             }
         } else {
-            in.add_row(names, columns, texts, row.number)?
+            in.add_row(t.names, t.columns, texts, t.number)?
         }
-        line += std.bytes.count_byte(in.buf.view_range(start, to), '\n')
-        row.byte += to - start
-        row.number += 1
+        t.line += std.bytes.count_byte(in.buf.view_range(start, to), '\n')
+        t.byte += to - start
+        t.number += 1
         in.at = to
     }
 }
