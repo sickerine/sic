@@ -235,6 +235,11 @@ wanted, then four times as many, and so on, before whole windows. As soon
 as the page is full of neighbours, the filters for a full page apply to
 the rows that are left.
 
+A phrase on its own does the same. Its first word alone decides field and
+position, and every match counts up to the cap. After that, once the page
+is full of first words that are in the best field and at the start of any,
+only rows with such a first word are read.
+
 When only a whole field can improve the last hit, check the field
 lengths of the rarest literal. Every literal must occur in that field.
 Once the last hit has perfect proximity and field rank, a later hit
