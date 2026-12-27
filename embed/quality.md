@@ -53,13 +53,13 @@ Four of the sets, each in an index of its own without a crowd (5,183, 3,633, 25,
 
 | | words | `english` 0.5 | `english` 1 | exact | `multilingual` 0.5 | `multilingual` 1 | exact |
 |---|---|---|---|---|---|---|---|
-| scifact | 37.7 | 69.4 | 70.2 | 70.6 | 70.2 | 69.8 | 70.0 |
-| nfcorpus | 25.7 | 36.3 | 36.5 | 36.6 | 34.0 | 33.1 | 33.2 |
-| scidocs | 4.7 | 19.0 | 19.5 | 19.8 | 18.8 | 19.3 | 19.4 |
-| litsearch | 1.1 | 42.3 | 48.7 | 50.3 | 39.1 | 46.1 | 46.4 |
-| mean | 17.3 | 41.8 | 43.7 | 44.3 | 40.5 | 42.1 | 42.3 |
+| scifact | 37.7 | 70.0 | 70.9 | 70.7 | 70.2 | 69.8 | 70.1 |
+| nfcorpus | 25.7 | 36.0 | 36.3 | 36.6 | 34.0 | 33.1 | 33.2 |
+| scidocs | 4.7 | 18.9 | 19.4 | 19.7 | 18.6 | 19.1 | 19.3 |
+| litsearch | 1.1 | 42.7 | 49.4 | 50.1 | 39.1 | 45.5 | 46.2 |
+| mean | 17.3 | 41.9 | 44.0 | 44.3 | 40.5 | 41.9 | 42.2 |
 
-Without a server, the same 172 bytes against full vectors, by meaning alone:
+Without a server and in single precision, the same 172 bytes against full vectors, by meaning alone:
 
 | | full | 72 bytes | 172 bytes | difference |
 |---|---|---|---|---|
@@ -67,7 +67,7 @@ Without a server, the same 172 bytes against full vectors, by meaning alone:
 | `multilingual`, the four sets | 42.2 | 40.6 | 42.0 | −0.2 ±0.2 |
 | `multilingual`, Wikipedia in Arabic, Chinese, German, Japanese, Russian and Swahili | 59.5 | 56.0 | 59.1 | −0.4 ±0.5 |
 
-The first row was computed twice, with the vectors turned in two ways before they were made small. The tokenizer that comes with mdbr-leaf-ir stops at 128 tokens, and the model was made for 512. The built-in one reads 512. With 128 scifact falls from 70.2 to 65.1 and litsearch from 48.7 to 44.6.
+The first row was computed twice, with the vectors turned in two ways before they were made small. The tokenizer that comes with mdbr-leaf-ir stops at 128 tokens, and the model was made for 512. The built-in one reads 512. In single precision, 128 instead of 512 took scifact from 70.2 to 65.1 and litsearch from 48.7 to 44.6.
 
 ## Numbers of 8 bits
 
