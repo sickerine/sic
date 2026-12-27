@@ -34,6 +34,15 @@ place = words.place()                                    // for the field's next
 - `facet_search_key(value, languages, mut out)` appends the one that facet search looks in (`normalize_facet_string`). Cutting it to its longest length is up to the caller.
 - `plain_form(word, mut out)` appends a word of the settings (stop words, synonyms) as Meilisearch keeps it.
 
+## Languages without spaces
+
+Thai, Khmer, Chinese, Japanese and Korean are cut with the words in [`dictionaries`](../dictionaries/README.md), by the ways of charabia's own libraries: the longest word that fits for Thai and Khmer, the likeliest words for Chinese (jieba), and the cheapest way through a sentence for Japanese and Korean (MeCab, with lindera's changes). `Words` keeps what it looked up lately, up to 4 MB each for Japanese and for Korean, and nothing as long as none comes.
+
 ## State
 
-Everything is split as charabia does except where it needs a dictionary: Thai, Khmer, Chinese, Japanese, Korean, and German when a field is said to be German. `conformance/text/compare.py` checks it.
+Everything is split as charabia does, except:
+
+- German compounds stay whole in fields that are said to be German; `dictionaries` says why.
+- When spaces don't separate words (`nonSeparatorTokens`), charabia leaves them out in Japanese and Korean and then has the places of all later words wrong by as much. The words here are the same and the places are right.
+
+`conformance/text/compare.py` checks it against charabia itself, on random text, text made of a dictionary's words, and files. `cut_tests.blood` checks the search for the cheapest way against a plain one.
