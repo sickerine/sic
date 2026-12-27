@@ -143,37 +143,56 @@ priv fn is_documents(name: str) -> bool {
     parts.len() == 3 && parts[0] == "indexes" && parts[1] != RULES_INDEX && parts[2] == "documents.jsonl"
 }
 
-/// The documents of one index after the other, straight from the archive of a dump.
-priv linear struct Packed {
-    archive: Stream
-    /// How many bytes the current ones are, and how many of them were read.
-    size: u64 = 0
+/// Pieces of documents that wait for an index to load them, and how long one is at most.
+priv const AHEAD: u64 = 16
+priv const PIECE_BYTES: u64 = 1 << 20
+
+/// Unpacks the documents that `unpack` has left, one index after the other, while others are loaded.
+priv fn deliver(path: str, left: [Left], pieces: std.sync.Channel<std.Result<Vec<u8>, Error>>) needs { std.sys.Fs } {
+    let result = try {
+        let s = Stream.open(path)?
+        defer Stream.close(move s)
+        for x in left {
+            s.find(x)?
+            let at: u64 = 0
+            while at < x.size {
+                let piece: Vec<u8> = s.some(std.num.min(x.size - at, PIECE_BYTES))?
+                at += piece.len()
+                // Nobody wants them any more if the import has failed.
+                if pieces.send(.Ok(move piece)) is .Err(_) { return }
+            }
+            s.skip(padding(x.size))?
+        }
+    }
+    if move result is .Err(e) { let _ = pieces.send(.Err(move e)) }
+}
+
+/// The documents of the index that is loaded, as `deliver` brings them.
+priv struct Packed {
+    /// How many bytes they are, and how many of them were read.
+    size: u64
     at: u64 = 0
+    piece: Vec<u8> = []
+    from: u64 = 0
     /// Where the samples are that `unpack` took of them, and how many bytes of those were read.
-    samples: str = ""
+    samples: str
     sampled: u64 = 0
 }
 
-/// Goes on to the documents of another index.
-priv fn Packed.turn(mut p: Packed, x: Left, samples: str) needs { std.sys.Fs } fails { Error } {
-    p.archive.skip(p.size - p.at + padding(p.size))?
-    p.size = 0
-    p.at = 0
-    p.archive.find(x)?
-    p.size = x.size
-    p.samples = samples.clone()
-    p.sampled = 0
-}
-
-priv fn Packed.read(mut p: Packed, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn Packed.read(mut p: Packed, pieces: std.sync.Channel<std.Result<Vec<u8>, Error>>, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } {
     let end: u64 = std.num.min(p.size, p.at + size)
-    let from: u64 = p.at
+    let start: u64 = p.at
     while p.at < end {
-        let some: Vec<u8> = p.archive.some(end - p.at)?
-        out.push_bytes(some)
-        p.at += some.len()
+        if p.from == p.piece.len() {
+            p.piece = (pieces.recv() catch { _ => fail cut_short() })?
+            p.from = 0
+        }
+        let n: u64 = std.num.min(end - p.at, p.piece.len() - p.from)
+        out.push_bytes(p.piece[p.from..p.from + n])
+        p.from += n
+        p.at += n
     }
-    p.at - from
+    p.at - start
 }
 
 priv fn Packed.sample(mut p: Packed, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
@@ -187,10 +206,10 @@ priv fn Packed.sample(mut p: Packed, size: u64, mut out: std.bytes.Bytes) -> u64
     n
 }
 
-priv layer FromArchive(p: Shared<Mutex<Packed>>): sic.index.Files needs { std.sys.Fs } {
+priv layer FromArchive(p: Shared<Mutex<Packed>>, pieces: std.sync.Channel<std.Result<Vec<u8>, Error>>): sic.index.Files needs { std.sys.Fs } {
     fn size(path: str) -> u64 fails { sic.index.Error } { Shared.with_mutex(p) { mut x => x.size } }
     fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
-        Shared.with_mutex(p) { mut x => x.read(size, mut out) catch { e => fail for_index(e) } }
+        Shared.with_mutex(p) { mut x => x.read(pieces, size, mut out) catch { e => fail for_index(e) } }
     }
     fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
         Shared.with_mutex(p) { mut x => x.sample(size, mut out) catch { e => fail for_index(e) } }
@@ -203,11 +222,6 @@ priv fn Options.import_indexes(o: Options, dir: str, path: str, left: [Left], mu
     let names: Vec<str> = names_of("$dir/indexes")
     names.retain { x => x != RULES_INDEX }
     let done: Vec<(u32, Entry, std.json.Value)> = []
-    let archive = Shared.new_mutex(Packed { archive: Stream.open(path)? })
-    defer Shared.release_mutex_with(move archive) { move p =>
-        let Packed { archive: s, .. } = move p
-        Stream.close(move s)
-    }
     for i in 0..names.len() {
         let file: str = "indexes/${names[i]}/documents.jsonl"
         if left.any({ x => x.name == file }) { continue }
@@ -215,14 +229,25 @@ priv fn Options.import_indexes(o: Options, dir: str, path: str, left: [Left], mu
         done.push((i.to_u32(), x, settings))
     }
     // These come in the archive's order, for it's read only once more.
-    for x in left {
-        let name: str = x.name.split("/")[1].clone()
-        let number: u32 = 0
-        while names[number] != name { number += 1 }
-        let from: str = "$dir/indexes/$name"
-        Shared.with_mutex(archive) { mut p => p.turn(x, "$from/documents.jsonl")? }
-        let (entry, settings) = provide { FromArchive(archive) } { o.import_index(from, name, number)? }
-        done.push((number, entry, settings))
+    let pieces = std.sync.Channel.new<std.Result<Vec<u8>, Error>>(AHEAD)
+    defer std.sync.Channel.release(move pieces)
+    scope {
+        let delivery = fork { deliver(path, left, pieces) }
+        let result = try {
+            for x in left {
+                let name: str = x.name.split("/")[1].clone()
+                let number: u32 = 0
+                while names[number] != name { number += 1 }
+                let from: str = "$dir/indexes/$name"
+                let packed = Shared.new_mutex(Packed { size: x.size, samples: "$from/documents.jsonl" })
+                defer Shared.release_mutex_with(move packed) { move _ => () }
+                let (entry, settings) = provide { FromArchive(packed, pieces) } { o.import_index(from, name, number)? }
+                done.push((number, entry, settings))
+            }
+        }
+        std.sync.Channel.close(pieces)
+        std.tasks.Task.join_ok(move delivery)
+        result?
     }
     done.sort_by { a, b => a.0.cmp(b.0) }
     for (_, x, settings) in done {
