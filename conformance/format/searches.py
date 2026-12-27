@@ -7,7 +7,7 @@ Both are started on free ports with their databases in FOLDER, which has to be n
 hits that both found are compared.
 """
 
-import argparse, collections, json, random, sys
+import argparse, json, random, sys, urllib.error
 
 from compare import Server, differences
 
@@ -46,6 +46,8 @@ def main():
     documents = [{"id": i, "n": r.randrange(6), "t": text(), "u": [text() for _ in range(r.randint(0, 2))]} for i in range(a.documents)]
     settings = {"synonyms": {w: [" ".join(r.sample(words, r.randint(1, 2)))] for w in r.sample(words, 5)}, "stopWords": r.sample(words, 2),
                 "filterableAttributes": ["n"], "sortableAttributes": ["n"], "searchableAttributes": ["t", "u"],
+                "nonSeparatorTokens": r.choice([[], [], ["-"]]), "proximityPrecision": r.choice(["byWord", "byWord", "byAttribute"]),
+                "localizedAttributes": r.choice([None, None, [{"attributePatterns": [r.choice(["*", "t"])], "locales": r.choice([[], ["jpn"], ["cmn"], ["jpn", "cmn"]])}]]),
                 "rankingRules": r.sample(["words", "sort", "typo", "proximity"], 4) + ["attribute", "exactness"],
                 "typoTolerance": {"minWordSizeForTypos": r.choice([{"oneTypo": 5, "twoTypos": 9}, {"oneTypo": 3, "twoTypos": 5}])}}
     servers = []
@@ -59,6 +61,11 @@ def main():
         asked = right = 0
         for _ in range(a.queries):
             q = " ".join(change(r, r.choice(words)) for _ in range(r.randint(1, 4)))
+            if r.random() < 0.3:
+                # What follows each other in a document, so that all words match, and their joins too.
+                there = r.choice(documents)["t"].split(" ")
+                i = r.randrange(len(there))
+                q = " ".join(r.choice([w, w, change(r, w or "a")]) for w in there[i:i + r.randint(2, 4)])
             if r.random() < 0.1:
                 q = f'"{q}"'
             if r.random() < 0.2:
@@ -75,7 +82,20 @@ def main():
                 wish |= {"offset": r.choice([1, 3, 20]), "limit": r.choice([1, 5, 50])}
             if r.random() < 0.3:
                 wish["showRankingScore"] = True
-            theirs, ours = ({h["id"]: h for h in s.ask("POST", "/indexes/a/search", wish)["hits"]} for s in servers)
+            if r.random() < 0.2:
+                wish["attributesToSearchOn"] = [r.choice("tu")]
+            if r.random() < 0.1:
+                wish["locales"] = r.choice([[], ["jpn"], ["cmn"]])
+            found = []
+            try:
+                for s in servers:
+                    found.append({h["id"]: h for h in s.ask("POST", "/indexes/a/search", wish)["hits"]})
+            except urllib.error.HTTPError as e:
+                # Meilisearch fails when it crops a text that ends with a phrase longer than the part to show.
+                if e.code != 500 or found:
+                    raise
+                continue
+            theirs, ours = found
             wrong = False
             for k in theirs.keys() & ours.keys():
                 asked += 1
