@@ -315,9 +315,10 @@ class Pair:
     def run(self, steps):
         """Yields the place and differences of each step that has any."""
         self.empty(steps)
-        # Which of equally frequent facet values Meilisearch gives depends on how documents came in.
-        writes = [step for step in steps if step["method"] != "GET" and "/documents" in step["path"] and not is_question(step)]
-        self.ties = len(writes) > 1 and '": "count"' in json.dumps([step for step in steps if step not in writes])
+        # Which of equally frequent facet values Meilisearch gives depends on how documents came in, and on settings after them.
+        writes = [step for step in steps if step["method"] != "GET" and not is_question(step)]
+        documents = [step for step in writes if "/documents" in step["path"]]
+        self.ties = bool(documents) and writes[-1] is not documents[0] and '": "count"' in json.dumps([step for step in steps if step not in documents])
         for place, step in enumerate(steps):
             try:
                 real, other, found = self.ask(step)

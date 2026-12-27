@@ -369,8 +369,10 @@ class Maker:
             self.unfindable |= set(filter(None, before)) - {name for name in self.allowed(name) if not self.unsearchable(name)}
         value = self.setting(name)
         if name == "stopWords":
-            # Synonyms that were there before keep working for a word that becomes a stop word.
-            value = [word for word in value if word not in json.dumps(self.current.get("synonyms"), ensure_ascii=False)]
+            # Synonyms that were there before keep working for a word that becomes a stop word, and don't start to when it no longer is one.
+            synonyms = json.dumps(self.current.get("synonyms"), ensure_ascii=False)
+            value = [word for word in value if word not in synonyms]
+            value += [word for word in self.current.get(name) or [] if word in synonyms]
         self.current[name] = value
         return self.current[name]
 

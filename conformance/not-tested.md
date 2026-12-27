@@ -62,14 +62,14 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - a `maxValuesPerFacet` of 0 with thousands of documents: Meilisearch then shows some values anyway;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
-- words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round;
+- words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round. Then they stay off when the word stops being a stop word, until the synonyms are set again;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
 
 What it lets differ, because Meilisearch itself isn't consistent there:
 
 - times and durations, `requestUid`, `showPerformanceDetails`, and the version's commit;
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
-- which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
+- which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times or settings changed after them. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
 - which embedder is named, when several have missing or bad vectors, and which document, when several have none: Meilisearch goes through them in random order;
 - whether `facets: ["*"]` lists `_geo.lat` and `_geo.lng` without values: Meilisearch does once a document had them, even if `skipCreation` kept it out;
 - the place shown for a sort by distance, when several documents are equally far away. The distance has to agree;
