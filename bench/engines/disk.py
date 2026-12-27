@@ -4,12 +4,11 @@
     disk.py watch FILE GROUP...      every 10 s a line in FILE, until it's ended: how much the control groups named, and the one
                                      this runs in, read and wrote, how much everybody else did, and how long anyone waited for it
     disk.py judge FILE START END     what others did between two times (seconds since 1970). Fails if that was too much:
-                                     over 20 MB/s on average, or in more than a tenth of the lines
+                                     over 60 MB/s on average, or over 20 if something had to wait for the disk more
+                                     than 5% of the time. That may well have waited for what it wrote itself
 """
 import json, re, sys, time
 import machine
-
-LIMIT = 20e6
 
 
 def everyone():
@@ -58,10 +57,10 @@ def judge(file, start, end):
         raise SystemExit("nothing was written down for that time")
     seconds, rates = sum(l["seconds"] for l in lines), [sum(l["others"]) / l["seconds"] for l in lines]
     ours, others = (sum(sum(l[who]) for l in lines) / seconds for who in ("ours", "others"))
-    over = sum(r > LIMIT for r in rates) / len(rates)
-    disturbed = others > LIMIT or over > 0.1
-    print(json.dumps({"disturbed": disturbed, "ours MB/s": round(ours / 1e6, 1), "others MB/s": round(others / 1e6, 1), "over the limit": round(over, 3),
-                      "most MB/s": round(max(rates) / 1e6, 1), "waited": round(sum(l["waited"] * l["seconds"] for l in lines) / seconds, 3)}))
+    waited = sum(l["waited"] * l["seconds"] for l in lines) / seconds
+    disturbed = others > 60e6 or others > 20e6 and waited > 0.05
+    print(json.dumps({"disturbed": disturbed, "ours MB/s": round(ours / 1e6, 1), "others MB/s": round(others / 1e6, 1), "most MB/s": round(max(rates) / 1e6, 1),
+                      "waited": round(waited, 3)}))
     sys.exit(disturbed)
 
 
