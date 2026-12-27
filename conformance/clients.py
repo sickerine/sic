@@ -7,7 +7,7 @@ Without a client it runs all of them, one after the other. Each has a server of 
 where some expect it, and runs in a container the way its authors run it, at a fixed commit. This
 needs Docker Desktop, whose containers reach a server that listens on this machine only. Sources
 come from GitHub, and what they need from the package servers of each language, into
-$SIC_CONFORMANCE_DIR (~/.cache/sic-conformance) and Docker volumes named sic-clients-*.
+the folder that js.py uses and Docker volumes named sic-clients-*.
 """
 
 import argparse
@@ -203,7 +203,7 @@ def run(binary, client, folder):
             mount = ["-v", f"{folder}/nginx.conf:/etc/nginx/nginx.conf:ro"] if client == "dotnet" else []
             docker("run", "-d", "--rm", "--name", f"{name}-beside", *network, *mount, beside, **quiet)
         given = [part for key, value in settings.items() for part in ("-e", f"{key}={value}")]
-        mounts = ["-v", f"{checkout}:/home/package", "-v", f"sic-clients-{client}:/cache", "-w", "/home/package"]
+        mounts = ["-v", f"{checkout}:/client", "-v", f"sic-clients-{client}:/cache", "-w", "/client"]
         whole = ["docker", "run", "--rm", "--name", f"{name}-run", *network, *mounts, *given, image, "sh", "-c", command]
         return subprocess.run(whole, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace").stdout
     finally:
