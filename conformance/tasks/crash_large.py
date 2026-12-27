@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Kills sic at random moments while it works on a large index, and looks at everything after each start.
 
-    crash_large.py SIC FILE... [--kills N] [--seed N] [--folder FOLDER] [-- OPTIONS OF SIC]
+    crash_large.py SIC FILE... [--kills N] [--seed N] [--folder FOLDER] [--syncs] [-- OPTIONS OF SIC]
 
 The files have a document with a unique `id` per line, and become a task each. The first few documents are
 a task of their own, so that the index outgrows the model learned from them and learns another one.
 A first run without kills measures how long the tasks take, and then learning and joining segments, which
 sic does once the queue is empty. Half of the kills come while the files are sent and loaded, each in a
-folder of its own. The others come while it learns, joins, or changes documents on the side, each in a
+folder of its own, and every other one of them while the first segment is written. The others come while it learns, joins, or changes documents on the side, each in a
 copy of the folder as it was right after the last task. After each start every task that was answered has
 to be there, every document of every task that was seen as finished is fetched and compared, searches have
 to find some of them, and once there's nothing more to do no file may be there that the index doesn't name.
@@ -20,6 +20,7 @@ import hashlib
 import http.client
 import json
 import math
+import os
 import random
 import shutil
 import signal
@@ -32,7 +33,6 @@ from pathlib import Path
 from both import Server
 
 AT_ONCE = 10_000
-FIRST = 10_000
 
 
 def digest(document):
@@ -45,8 +45,11 @@ class Load:
     def __init__(self, files):
         self.bodies, self.digests, self.titles = [], [], []
         for path in files:
-            lines = Path(path).read_bytes().splitlines(keepends=True)
-            self.bodies += [b"".join(lines[:FIRST]), b"".join(lines[FIRST:])] if not self.bodies else [b"".join(lines)]
+            self.bodies.append(Path(path).read_bytes())
+        # Few enough for another model, which takes 81 times as many documents.
+        lines = self.bodies[0].splitlines(keepends=True)
+        few = sum(b.count(b"\n") for b in self.bodies) // 100
+        self.bodies[:1] = [b"".join(lines[:few]), b"".join(lines[few:])]
         for body in self.bodies:
             documents = [json.loads(line) for line in body.splitlines()]
             self.digests.append({d["id"]: digest(d) for d in documents})
@@ -72,13 +75,26 @@ class Run:
     def tasks(self):
         return {t["uid"]: t for t in self.server.ask("GET", "/tasks?limit=1000")[1]["results"]}
 
+    def syncs(self):
+        """How many segments are being synced at this moment."""
+        count = 0
+        for pid in self.pids():
+            for p in Path(f"/proc/{pid}/task").glob("*/syscall"):
+                with contextlib.suppress(OSError):
+                    call = p.read_text().split()
+                    # The numbers of fsync and fdatasync on x86-64.
+                    count += call[0] in ("74", "75") and os.readlink(f"/proc/{pid}/fd/{int(call[1], 16)}").endswith(".seg")
+        return count
+
     def see(self):
-        """Remembers the tasks that are finished. From now on they have to stay so."""
-        for uid, t in self.tasks().items():
+        """Remembers the tasks that are finished, which have to stay so, and returns those at hand."""
+        tasks = self.tasks()
+        for uid, t in tasks.items():
             if t["status"] == "succeeded":
                 self.finished.add(uid)
             elif t["status"] == "failed":
                 self.wrong.append(f"task {uid} failed: {json.dumps(t['error'])}")
+        return [uid for uid, t in tasks.items() if t["status"] == "processing"]
 
     def send(self, server=None, start=0):
         """Sends what isn't there yet, and returns how many tasks were answered."""
@@ -182,9 +198,18 @@ def cpu_time(pid):
         return 0
 
 
+def halves(folder):
+    """The files that are half written."""
+    return sorted(p.name.split(".blood-tmp-")[0].lstrip(".") for p in (folder / "data/indexes").glob("*/.*") if ".blood-tmp-" in p.name)
+
+
 def unfinished(folder):
     """What was being written when it was killed."""
-    return sorted(p.name.split(".blood-tmp-")[0].lstrip(".") + " half written" for p in (folder / "data/indexes").glob("*/.*") if ".blood-tmp-" in p.name)
+    said = [f"{name} half written" for name in halves(folder)]
+    for index in (folder / "data/indexes").iterdir() if (folder / "data/indexes").exists() else []:
+        named = {p["id"] for p in json.loads((index / "manifest").read_bytes()[:-8])["pieces"]} if (index / "manifest").exists() else set()
+        said += sorted(p.name + " not in the manifest" for p in index.glob("*.seg") if not p.name.startswith(".") and int(p.stem) not in named)
+    return said
 
 
 def report(n, when, run, took, note):
@@ -201,6 +226,7 @@ def main():
     p.add_argument("--kills", type=int, default=20)
     p.add_argument("--seed", type=int, default=random.randrange(1 << 30))
     p.add_argument("--folder")
+    p.add_argument("--syncs", action="store_true", help="kill it only while it loads, and every other time while it syncs several segments at once")
     o = p.parse_args(sys.argv[1 : sys.argv.index("--")] if more else sys.argv[1:])
     o.more = more
     r, load, root, bad = random.Random(o.seed), Load(o.files), Path(tempfile.mkdtemp(dir=o.folder)), 0
@@ -231,18 +257,29 @@ def main():
     finished = run.finished
     shutil.rmtree(root / "calm")
 
-    early = o.kills // 2
+    early = o.kills if o.syncs else o.kills // 2
     for n in range(1, early + 1):
         run = Run(o, load, root / "early")
         sending = run.send_aside()
-        # Counted from a task that is done, as no two runs take equally long.
-        done = r.randrange(len(load.bodies))
-        while len(run.finished) < done:
-            run.see()
-            time.sleep(0.002)
-        time.sleep(r.random() * loading / len(load.bodies) / 2)
-        run.see()
-        doing = [t["uid"] for t in run.tasks().values() if t["status"] == "processing"]
+        doing, syncs = [], 0
+        if n % 2 and not o.syncs:
+            # The first segment, for which the index has no manifest yet.
+            while not halves(run.folder) and len(run.finished) < 2:
+                doing = run.see()
+        else:
+            # Counted from a task that is done, as no two runs take equally long.
+            done = r.randrange(len(load.bodies))
+            while len(run.finished) < done:
+                run.see()
+                time.sleep(0.002)
+            if n % 2:
+                while syncs < 2 and len(run.finished) <= len(load.bodies):
+                    doing, syncs = run.see(), run.syncs()
+                time.sleep(r.random() * 0.005)
+                syncs = run.syncs()
+            else:
+                time.sleep(r.random() * loading / len(load.bodies) / 2)
+                doing = run.see()
         run.kill()
         sending.join()
         there, cut, took = run.sent, unfinished(run.folder), run.start()
@@ -260,7 +297,7 @@ def main():
         run.look(r)
         run.count()
         run.left_over()
-        note = f", killed in task {doing} with {seen} finished and {there} answered, {waiting} were waiting {cut}"
+        note = f", killed in task {doing} with {seen} finished and {there} answered, {waiting} were waiting, {syncs} segments being synced {cut}"
         bad += report(n, "loading", run, took, note)
         run.kill()
         if run.wrong:
@@ -272,10 +309,10 @@ def main():
         shutil.copytree(root / "loaded", root / "late")
         run = Run(o, load, root / "late", finished)
         run.wake()
-        kind = ["learning", "joining", "changing"][n % 3]
+        kind = ["learning", "joining", "learning", "changing"][n % 4]
         changed = None
         if kind == "changing":
-            changed = 1 + r.randrange(len(load.bodies))
+            changed = 2 + r.randrange(len(load.bodies) - 1)
             time.sleep(r.random() * joined)
             some = [{"id": i, "changed": n} for i in r.sample(list(load.digests[changed - 1]), 10_000)]
             run.server.ask("PUT", "/indexes/a/documents", some)

@@ -82,7 +82,9 @@ join on, so the same second title gets 7/7.
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
-For a bitmap search the cutoff stops ranking. Counting still covers the requested
+If time runs out during a ranking pass, its partial order is discarded and the
+page falls back to internal number order with a skipped score. In both the
+bitmap and document searches, counting still covers the requested
 total and all facet members. When trailing words are optional, every matching
 path begins with a term at word zero, including joins. Their union already
 determines membership after the cutoff.
@@ -135,6 +137,12 @@ words. A small page with hundreds of unedited matches on one unjoined
 path can use this approach even if the tie fits in the pool. In that
 case all its document numbers are known and already filtered, so seek
 straight to their positions.
+
+When proximity or attribute comes before typo, an edited spelling can
+improve a document that also has a literal match. Keep every spelling
+in the words bucket until the typo rule. If each winner has the minimum
+edit cost, the spelling class of every term is fixed. For more expensive
+winners, the regular evaluator keeps the tie together for exactness.
 
 When the cheapest spellings leave the page short after dropping words,
 keep all paths that won the words rule. A frequency tie needs these

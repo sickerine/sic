@@ -1,0 +1,102 @@
+namespace sic.server
+
+/// What comes of a body that's sent in these pieces: the documents, or the mistake.
+priv fn taken_in(shape: Shape, head: Head, line: str, body: [u8], ends: [u64], path: str) -> str
+    needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, sic.tasks.Error, std.os.Errno }
+{
+    let (client, fd) = std.os.unix_pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move client)
+    defer std.sys.Net.close_quiet(move fd)
+    let source = Source.new(move std.bytes.Bytes.from_vec([b for b in std.bytes.of_str(line)]), head, 8 << 20, true, "$path.packed")
+    let in = Intake.new(shape, ',', path)?
+    let tx = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    for end in ends {
+        tx.clear()
+        tx.push_bytes(body[0..end])
+        // A long piece takes several turns, for only some of it fits between the sockets.
+        while sent < end {
+            sent += std.sys.Net.send_from(client, tx, sent) catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
+            source.resume()
+            let over = try { in.read_all(mut source, fd)?; true } catch {
+                Stalled { .. } => false
+                sic.tasks.Error { message, .. } => return message
+            }
+            if over { return "${in.count}\n${std.text.from_utf8_lossy(std.sys.Fs.read(path)?)}" }
+            in.rest()?
+        }
+    }
+    "It never ended."
+}
+
+priv fn posted(headers: str) -> (str, Head) fails { std.NotFound } {
+    let line = "POST / HTTP/1.1\r\nhost: a\r\n$headers\r\n\r\n"
+    let .Whole { head } = parse_head(std.bytes.of_str(line)) else { fail std.NotFound {} }
+    (line, head)
+}
+
+test "documents are the same however slowly they arrive"(seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for round in 0..12 {
+        let shape: Shape = match rng.below(3) { 0 => .Json, 1 => .Lines, _ => .Table }
+        let rows: Vec<str> = []
+        for i in 0..rng.below(40) {
+            let word = "word\\n é \\\"x\\\" ${rng.below(1000)}".repeat(rng.below(if rng.below(200) == 0 { 60_000 } else if rng.below(20) == 0 { 3000 } else { 6 }))
+            rows.push(match shape { .Table => "$i,\"${word.replace("\\n", "\n").replace("\\\"", "\"\"")}\",${rng.below(2) == 0}", _ => "{ \"id\": $i, \"text\" : \"$word\", \"list\":[1, {\"a\":null}] }" })
+        }
+        let text: str = match shape { .Json => "[${std.text.join(rows, " ,\n")}]", .Lines => std.text.join(rows, "\n"), .Table => "id:number,text,yes:boolean\n${std.text.join(rows, "\n")}\n" }
+        let body: Vec<u8> = [b for b in std.bytes.of_str(text)]
+        // Half of them have a mistake.
+        if rng.below(2) == 0 && body.len() > 0 { body[rng.below(body.len())] = "x\"{],".byte(rng.below(5)) }
+        let plain = body.clone()
+        let packing = ["", "gzip", "deflate", "br", "zstd"][rng.below(5)]
+        body = match packing {
+            "gzip" => std.compress.gzip.compress(body)
+            "deflate" => std.compress.deflate.deflate_zlib(body)
+            "br" => { let out: Vec<u8> = []; let _ = store(body, mut out); move out }
+            "zstd" => std.compress.zstd.compress(body)
+            _ => body
+        }
+        // Some lose their end, some have more after it, and some a wrong byte, which may go unnoticed.
+        let harm = if packing == "" || body.len() == 0 { 9 } else { rng.below(12) }
+        match harm {
+            0 => body.truncate(1 + rng.below(body.len() - 1)),
+            1 => body.push(rng.below(256).to_u8()),
+            2 => if packing == "deflate" || packing == "br" { body.append_copy(body.clone()) } else { harm = 9 },
+            3 => { body[rng.below(body.len())] = rng.below(256).to_u8() }
+            _ => {}
+        }
+        let hurt = harm < 4
+        let chunked = rng.below(2) == 0
+        if chunked {
+            let cut = std.bytes.Bytes.new()
+            let at: u64 = 0
+            while at < body.len() {
+                let n = std.num.min(body.len() - at, 1 + rng.below(5000))
+                cut.push_hex(n, 4, .Lower)
+                cut.push_str("\r\n")
+                cut.push_bytes(body[at..at + n])
+                cut.push_str("\r\n")
+                at += n
+            }
+            cut.push_str("0\r\n\r\n")
+            body = std.bytes.Bytes.into_vec(move cut)
+        }
+        if body.len() == 0 || plain.len() == 0 { continue }
+        let how = if packing == "" { "" } else { "content-encoding: $packing\r\n" }
+        let (line, head) = posted("$how${if chunked { "transfer-encoding: chunked" } else { "content-length: ${body.len()}" }}")?
+        let (plain_line, plain_head) = posted("content-length: ${plain.len()}")?
+        let ends: Vec<u64> = []
+        for _ in 0..rng.below(12) { ends.push(1 + rng.below(body.len())) }
+        ends.push(body.len())
+        ends.sort()
+        ends.dedup()
+        let (whole, pieces) = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } {
+            (taken_in(shape, head, line, body, [body.len()], "whole")?, taken_in(shape, head, line, body, ends, "pieces")?)
+        }
+        // With two mistakes, it depends on what comes first. The server goes on after one in the documents and then finds the other.
+        assert pieces == whole || hurt && pieces.starts_with("The ") && whole.starts_with("The ")
+        if harm < 3 { assert pieces.starts_with("The ") }
+        if !hurt { assert pieces == provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(shape, plain_head, plain_line, plain, [plain.len()], "plain")? } }
+    }
+}

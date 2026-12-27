@@ -1,6 +1,7 @@
 namespace sic.rank
 
 struct Page {
+    interrupted: bool = false
     replay: bool = false
     removed: Set<u32> = Set.new<u32>()
     rejected: Vec<Vec<Cut>> = []
@@ -93,7 +94,7 @@ fn reduce(move selected: Vec<Winner>) -> Graph {
 
 fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: Query, p: Plan, order: [str], graph: Graph, docs: [Document], rows: [Place], mut details: Vec<Detail>) {
     let depth = details.len()
-    if page.full(q) { return }
+    if page.full(q) || page.interrupted { return }
     let skipped = depth < order.len && page.expired(settings, mut details)
     if depth == order.len || skipped {
         let reject = skipped && score(details) < (q.threshold ?? 0.0)
@@ -119,7 +120,9 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
         page.pairs.visible = Set.new<u64>()
         for row in rows { docs[row.row].mark(mut page.pairs.visible) }
     }
+    let steps = 0u64
     for row in rows {
+        if page.interrupt(s, settings, mut steps) { return }
         if page.edge != .Some(docs[row.row].id) && page.duplicate(s, q, docs[row.row].id) { continue }
         if rule == "words" && !p.primed.is_empty() && page.pairs.probed != std.u64.MAX { words.observe(docs[row.row], p) }
         let win = evaluate(s, settings, q, p, graph, docs[row.row], rule, literal, page.pairs)
@@ -139,7 +142,7 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
         ranked.sort_by { a, b => a.win.cost.cmp(b.win.cost) }
     }
     let start: u64 = 0
-    while start < ranked.len() && !page.full(q) && !page.stopped {
+    while start < ranked.len() && !page.full(q) && !page.stopped && !page.interrupted {
         if rule.starts_with("_geoPoint(") && page.edge != .Some(docs[ranked[start].row].id) && page.duplicate(s, q, docs[ranked[start].row].id) {
             start += 1
             continue
@@ -199,6 +202,31 @@ fn Settings.over(settings: Settings, start: u64) -> bool {
 fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) -> Answer {
     let start = settings.begin()
     let parsed = parse(Source.splitter(s), q, settings)
+    if !parsed.negatives.is_empty() && Source.disk(s) is .Some(disk) && parsed.spared(disk, q) is .Some(only) {
+        parsed.negatives.clear()
+        let kept: Only<S> = Only { all: s, disk, only }
+        return run_words(kept, settings, q, parsed, capacity, start)
+    }
+    run_words(s, settings, q, parsed, capacity, start)
+}
+
+// A negative word tests membership in its literal posting. Keep the
+// original query positions and apply this restriction on every pass,
+// including column sorts and facets. Phrases need their positions.
+fn Parsed.spared(parsed: Parsed, disk: sic.index.Snapshot, q: Query) -> Option<sic.filter.Finder> {
+    if q.fields.is_some() { return .None }
+    let words: Vec<str> = []
+    for part in parsed.negatives {
+        if part.words.len() != 1 || part.words[0].is_empty() { return .None }
+        words.push(part.words[0].clone())
+    }
+    let cursor = disk.union(words)
+    let windows: Vec<Vec<u64>> = []
+    for i in 0..disk.windows() { windows.push(cursor.bitmap(disk, sic.index.Window.new(i))) }
+    .Some(sic.filter.Finder.all(disk).without(sic.filter.Finder.among(disk, windows)))
+}
+
+fn run_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Answer {
     if ready(s, settings, q, parsed, capacity, start) is .Some(answer) { return answer }
     if passing(s, settings, q, parsed, capacity, start) is .Some(answer) { return answer }
     from_plan(s, settings, q, capacity, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
@@ -207,9 +235,20 @@ fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) 
 /// The answer if there's a way to it that doesn't read the words of everything that matches.
 fn ready<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Option<Answer> {
     if listed(s, settings, q, parsed, start, false) is .Some((answer, _)) { return .Some(answer) }
-    if (q.distinct.is_some() || fast_order(settings, q, parsed).is_empty()) && by_column(s, settings, q, parsed, capacity, start, false) is .Some((answer, _)) { return .Some(answer) }
+    if by_column(s, settings, q, parsed, capacity, start, false) is .Some((answer, _)) { return .Some(answer) }
     if unlike(s, settings, q, parsed, capacity, start, false) is .Some((answer, _)) { return .Some(answer) }
     quick(s, settings, q, parsed, capacity, start)
+}
+
+/// Whether as many as `least` documents have each word.
+fn often<S: ?Discard + Source>(s: S, parsed: Parsed, least: u64) -> bool {
+    let .Some(disk) = Source.disk(s) else { return false }
+    for part in parsed.parts {
+        let word = part.words[0]
+        if word.len() > sic.text.MAX_WORD { return false }
+        if (if part.prefix { disk.prefix_postings(word).df() } else { disk.df(word) }) < least { return false }
+    }
+    true
 }
 
 /// The answer with a threshold, if enough of the first documents reach it. Those before the last hit that don't are left out of the total.
@@ -231,6 +270,12 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         for h in answer.hits {
             if page.visited == want { break }
             if h.score < threshold { low += 1 } else { page.put(h.clone()) }
+        }
+        // With no column sort, the first differing rule orders the
+        // scores. Once one falls short, the rest fall short too.
+        if low != 0 && !rules(settings, plain, parsed.parts.is_empty()).any({ rule => rule.contains(":") }) {
+            page.answer.total = page.visited
+            return .Some(page.answer)
         }
         if page.visited == want || answer.hits.len() < limit {
             page.answer.total = std.num.min(answer.total - low, settings.maximum)
@@ -293,6 +338,16 @@ fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity:
 pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
     let start = settings.begin()
     let parsed = parse(Source.splitter(s), q, settings)
+    if !parsed.negatives.is_empty() && Source.disk(s) is .Some(disk) && parsed.spared(disk, q) is .Some(only) {
+        parsed.negatives.clear()
+        let kept: Only<S> = Only { all: s, disk, only }
+        return matching_kept(kept, settings, q, parsed, start, emit)
+    }
+    matching_kept(s, settings, q, parsed, start, emit)
+}
+
+fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64,
+    emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
     if listed(s, settings, q, parsed, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if by_column(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if unlike(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
@@ -300,13 +355,20 @@ pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: 
 }
 
 fn matching_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64, emit: (sic.index.Window, [u32]) -> ()) -> Answer {
-    let order = fast_order(settings, q, parsed)
+    let order = fast_order(settings, q, parsed, true)
     if !order.is_empty() && Source.disk(s) is .Some(disk) {
         let p = prepared(s, settings, parsed, Plan {}, true)
+        if parsed.uses_synonyms(settings) && !p.simple_synonyms(settings, q) {
+            return from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).collect(s, settings, q, true, emit)
+        }
         let job = bucket_plan(s, disk, settings, q, move p, order, 4096, start)
         // The bitmap pass emits all windows before it can decline ranking.
         // A fallback only has to find the page.
         if job.buckets(s, disk, settings, q, true, emit) is .Some(answer) { return answer }
+        return from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
+    }
+    if Source.disk(s) is .Some(disk) && reordered(s, disk, settings, q, parsed, 4096, start) is .Some((search, together)) {
+        if search.buckets(s, disk, settings, q, true, emit, false, together) is .Some(answer) { return answer }
         return from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
     }
     let job = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start)
@@ -349,7 +411,7 @@ fn Search.execute<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
 
 fn Search.fallback<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query) -> Answer {
     if job.plan.count == 1 && job.plan.quoted != 0 && job.plan.negative.is_empty() &&
-        job.order.len() <= 8 && !settings.by_attribute && basic(settings, q) && !settings.over(job.start) {
+        job.order.len() <= MOST_RULES && !settings.by_attribute && basic(settings, q) && !settings.over(job.start) {
         let geo = false
         for rule in job.order { if rule.starts_with("_geoPoint(") { geo = true } }
         if !geo && Source.disk(s) is .Some(disk) {
@@ -377,24 +439,57 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
     page.replay = q.distinct.is_some() || (facets && q.threshold.is_some())
     let details: Vec<Detail> = []
     let pool = Pool {}
+    let unranked: Vec<u32> = []
     let ids: Vec<u32> = []
+    // On expiry a positive threshold rejects all unranked hits. An
+    // overflowing distinct search replays membership in document order.
+    // Otherwise we still owe the capped count and every facet member.
+    let stop_after = if settings.cutoff_ms.is_none() || job.order.is_empty() { std.u64.MAX }
+        else if (q.threshold ?? 0.0) > 0.0 { 0u64 }
+        else if q.distinct.is_some() { capacity + 1 }
+        else if facets { std.u64.MAX }
+        else { settings.maximum }
+    let steps = 0u64
     for w in 0..Source.windows(s) {
+        if pool.count >= stop_after && settings.over(job.start) { page.interrupted = true; break }
         ids.clear()
         let block = job.block(s, w)
         for id in block.ids {
+            if pool.count >= stop_after && page.interrupt(s, settings, mut steps) { break }
             let doc = block.read(s, job.plan, settings, q, id)
             if !job.inside(s, settings, q, doc, []) { continue }
             if facets && !page.replay { ids.push(id) }
+            if settings.cutoff_ms.is_some() && q.distinct.is_none() && unranked.len() < page.offset + page.limit {
+                unranked.push(id)
+            }
             pool.add(move doc, capacity)
         }
+        if page.interrupted { break }
         if facets && !page.replay { emit(sic.index.Window.new(w), ids) }
     }
     page.answer.total = pool.count
-    if pool.count <= capacity {
+    if !page.interrupted && pool.count <= capacity {
         page.refine(s, settings, q, job.plan, job.order, job.initial, pool.docs, pool.rows, mut details)
-    } else {
+    } else if !page.interrupted {
         let cuts: Vec<Cut> = []
         job.large(s, settings, q, job.initial, mut page, mut cuts, mut details)
+    }
+    // A clock check inside an unfinished pass must never expose its
+    // partial order. Finish any remaining membership in document order.
+    if page.interrupted {
+        page = Page.new(s, q, settings.maximum)
+        page.start = job.start
+        page.answer.total = std.num.min(pool.count, settings.maximum)
+        if (q.threshold ?? 0.0) > 0.0 {
+            if facets { for w in 0..Source.windows(s) { emit(sic.index.Window.new(w), []) } }
+            return Answer { degraded: true }
+        }
+        if q.distinct.is_none() { return page.skipped(unranked) }
+        // Distinct representatives depend on the order. Select them
+        // in internal number order, then replay their facet membership.
+        page.replay = true
+        page.interrupted = true
+        job.large(s, settings, q, job.initial, mut page, mut [], mut [])
     }
     if page.replay {
         // What counts is every hit, and every document without a value of one. After the last ranked bucket, an exhaustive search resolves remaining
@@ -465,9 +560,25 @@ fn Page.skipped(page: Page, ids: [u32]) -> Answer {
 
 fn skipped_rule() -> Detail { Detail { rule: "skipped", rank: 0, maximum: 1 } }
 
-// Time is checked between rules. A skipped remainder contributes rank zero.
+// A single window can have 65,536 rows and need several passes.
+// Check small batches as well as rule and window boundaries.
+fn Settings.due<S: ?Discard + Source>(settings: Settings, s: S, start: u64, mut steps: u64) -> bool {
+    if settings.cutoff_ms.is_none() { return false }
+    steps += 1
+    steps % 16 == 0 && Source.elapsed(s, start) / 1000000 >= (settings.cutoff_ms ?? 0)
+}
+
+fn Page.interrupt<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, mut steps: u64) -> bool {
+    if settings.due(s, page.start, mut steps) {
+        page.interrupted = true
+        page.answer.degraded = true
+    }
+    page.interrupted
+}
+
+// A skipped remainder contributes rank zero.
 fn Page.expired(mut page: Page, settings: Settings, mut details: Vec<Detail>) -> bool {
-    if !settings.over(page.start) { return false }
+    if !page.interrupted && !settings.over(page.start) { return false }
     page.answer.degraded = true
     details.push(skipped_rule())
     true
