@@ -44,7 +44,7 @@ def document(r, i, blank, placed):
 
 def question(r, most, own, near):
     """With `near` mostly several words by distance, on small pages."""
-    q = {"q": r.choice(["red", "green blue", "green blue", "blue re", "re", "smal", "slow warm old", "old r", "gren blue"] if near else ["", "", "red", "green blue", "re", "smal", "slow warm old"])}
+    q = {"q": r.choice(["red", "green blue", "green blue", "blue re", "re", "smal", "slow warm old", "old r", "gren blue"] if near else ["", "", "red", "green blue", "re", "smal", "slow warm old", "s", "r", "slow w"])}
     if r.random() < (.4 if near else .3 if own else .8):
         q["distinct"] = r.choice(["few", "some", "many", "all", "c", "n"])
     if r.random() < .4:
@@ -89,7 +89,7 @@ def main():
     for n in range(rounds):
         r = random.Random(seed * 1000 + n)
         most, own = r.choice([1000, 1000, 40, 100000]), r.choice([None, "few", "some", "many", "all"])
-        rules = r.choice([RULES, RULES, ["n:desc"] + RULES, ["c:asc", "n:asc"], RULES[:2] + ["some:asc"] + RULES[2:], r.sample(RULES, 6), r.choice([["words"], RULES[:2], ["typo"]])])
+        rules = r.choice([RULES, RULES, ["n:desc"] + RULES, RULES + ["n:desc"], RULES + ["some:asc"], ["c:asc", "n:asc"], RULES[:2] + ["some:asc"] + RULES[2:], r.sample(RULES, 6), r.choice([["words"], RULES[:2], ["typo"]])])
         settings = {"rankingRules": rules, "filterableAttributes": ["few", "some", "many", "all", "c", "n"], "sortableAttributes": ["n", "c", "some", "_geo"], "searchableAttributes": r.choice([["t"], ["t", "u"], ["u", "t"], ["*"]]),
                     "distinctAttribute": own, "proximityPrecision": r.choice(["byWord", "byWord", "byAttribute"]), "pagination": {"maxTotalHits": most}, "faceting": {"maxValuesPerFacet": 5000}}
         blank, parts, placed = r.choice([0, 1]), r.choice([1, 3, 6, 12]), [.8, .8, .05, .05][n % 4]
