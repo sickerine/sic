@@ -167,3 +167,7 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 - nDCG@10 goes from 0 to 100 and is the mean over four public sets of questions with judged papers. The words are ranked by Meilisearch's rules, which want most words of a question to be there. [embed/quality.md](embed/quality.md) has every set, other languages and larger collections.
 - In other languages than English use `multilingual`: `english` finds next to nothing in many of them.
 - The lists that let a search skip most vectors are laid out from the first documents an index gets. If those are few, every search reads all vectors, 72 MB for a million. What's found stays the same.
+
+## Licence
+
+sic is under the [MIT licence](LICENSE). The word lists, the tables of characters and some other parts come from others and keep their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
