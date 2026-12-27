@@ -343,6 +343,7 @@ class Maker:
         """A new value for a setting of index `a`."""
         if name == "filterableAttributes":
             before = self.allowed("sortableAttributes") + [self.current.get("distinctAttribute")]
+            before += [rule.rpartition(":")[0] for rule in self.current.get("rankingRules") or []]
             self.unfindable |= set(filter(None, before)) - set(self.allowed(name))
         value = self.setting(name)
         if name == "stopWords":
