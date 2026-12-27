@@ -7,6 +7,7 @@
     load.py many ENGINE SET     1 to 4,096 connections, each asking the next question when its answer is there
     load.py open ENGINE SET     10,000 connections that have asked once and then say nothing
     load.py mixed ENGINE SET    16 clients while 1,000 records a second are added, to a copy
+    load.py table NAME          writes load.json here from all results, medians where there are several; NAME is sic's commit
 
 ENGINE is one of engines/engines.py that runs as a server, SET `movies`, `hackernews` or `papers`. The first two have to be loaded
 with engines/run.py into the same WORK. `papers` are the 10.3 million of engines/race.py, in WORK/papers/sic and WORK/papers/elastic.
@@ -129,6 +130,7 @@ def idle(engine, set, a):
     out = {}
     if set == "movies":
         empty = type(engine)(set, f"{WORK}/run/empty-{a.engine}")
+        os.makedirs(empty.folder, exist_ok=True)
         try:
             empty.start()
             time.sleep(60)
@@ -400,13 +402,17 @@ def open_(engine, set, a):
             return False
     before = memory(engine)
     for count in (1000, 5000, 10000):
-        new, failed = connect(engine.port, count - len(socks))
-        # A connection counts once it has had an answer.
-        good = [s for i, s in enumerate(new) if answered(s, asks[i % len(asks)])]
-        socks += good
+        # A connection counts once it has had an answer. It asks at once, because Meilisearch closes those that don't within seconds.
+        missing, failed = count - len(socks), 0
+        for i in range(missing):
+            new = connect(engine.port, 1)[0]
+            if new and answered(new[0], asks[i % len(asks)]):
+                socks += new
+            else:
+                failed += 1
         time.sleep(10)
         now = memory(engine)
-        out["steps"].append({"wanted": count, "open": len(socks), "failed": failed + len(new) - len(good), **{k: now[k] - before[k] for k in ("private", "kernel", "sockets")}})
+        out["steps"].append({"wanted": count, "open": len(socks), "failed": failed, **{k: now[k] - before[k] for k in ("private", "kernel", "sockets")}})
         print(json.dumps(out["steps"][-1]), flush=True)
     out["rest"] = rest(engine, 60)
     left = sum(answered(s, asks[i % len(asks)]) for i, s in enumerate(socks))
@@ -481,6 +487,51 @@ def mixed(engine, set, a):
     return out
 
 
+# ---- the results
+
+def middle(runs, *keys):
+    """The median over all runs that have it."""
+    found = []
+    for r in runs:
+        for k in keys:
+            r = r.get(k) if r else None
+        if r is not None:
+            found.append(statistics.median(r) if isinstance(r, list) else r)
+    return round(statistics.median(found), 3) if found else None
+
+
+def table(name):
+    runs = {}
+    for path in glob.glob(WORK + "/load/*.json"):
+        step, engine, set = os.path.basename(path)[:-5].split("-")
+        runs.setdefault(step, {}).setdefault(set, {})[engine] = json.load(open(path))
+    out = {"sic": name, "idle": {}, "start": {}, "rested": {}, "open": {}, "many": {}, "mixed": {}}
+    for set, engines in runs.get("idle", {}).items():
+        for state in ("empty", "loaded"):
+            rows = {e: {**{k: middle(rs, state, "memory", k) for k in ("private", "kernel", "files")}, **{k: middle(rs, state, k) for k in ("cpu_ms_a_minute", "wakeups_a_second")}}
+                    for e, rs in engines.items() if middle(rs, state, "seconds")}
+            if rows:
+                out["idle"][set if state == "loaded" else "empty"] = rows
+    for set, engines in runs.get("start", {}).items():
+        out["start"][set] = {e: {k: middle(rs, k) for k in ("installed", "in memory", "nothing in memory", "left")} for e, rs in engines.items()}
+    for set, engines in runs.get("rested", {}).items():
+        out["rested"][set] = {e: {k: [middle(rs, k, "first"), middle(rs, k, "median")] for k in ("before", "after", "again")} for e, rs in engines.items()}
+    for set, engines in runs.get("open", {}).items():
+        out["open"][set] = {e: {**{k: rs[-1]["steps"][-1][k] for k in ("open", "private", "kernel")}, "answered later": rs[-1]["still answered after a minute"]} for e, rs in engines.items()}
+    for set, engines in runs.get("many", {}).items():
+        for way in ROWS:
+            for e, rs in engines.items():
+                for row in (row for r in rs for row in r.get(way, [])):
+                    out["many"].setdefault(set, {}).setdefault(way, {}).setdefault(e, {}).setdefault(str(row["clients"]), []).append({**row, "refused": sum(row["refused"].values())})
+            for by in out["many"].get(set, {}).get(way, {}).values():
+                for count in sorted(by, key=int):
+                    by[count] = {k: middle(by[count], k) for k in ("a_second", "p50", "p95", "p99", "max", "refused", "broken", "not connected", "cut short", "cores", "private", "askers_busy")}
+    for set, engines in runs.get("mixed", {}).items():
+        out["mixed"][set] = {e: {how: {k: middle(rs, how, k) for k in ("a_second", "p50", "p95", "p99")} for how in ("alone", "adding")}
+                             | {"searchable": middle(rs, "searchable")} for e, rs in engines.items()}
+    json.dump(out, open(HERE + "/load.json", "w"), indent=1)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     steps = {"idle": idle, "rested": rested, "start": start, "many": many, "open": open_, "mixed": mixed}
@@ -489,6 +540,8 @@ def main():
     p.add_argument("--rounds", type=int, default=5), p.add_argument("--ways", default="typos,exact"), p.add_argument("--askers", type=int, default=4)
     p.add_argument("--seconds", type=float, default=10, help="how long each number of clients is measured")
     p.add_argument("--warm", type=float, default=8), p.add_argument("--levels", type=lambda t: list(map(int, t.split(","))), help="numbers of clients, if not the usual ones")
+    if sys.argv[1:2] == ["table"]:
+        return table(sys.argv[2])
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(65536, resource.getrlimit(resource.RLIMIT_NOFILE)[1]),) * 2)
