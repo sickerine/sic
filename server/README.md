@@ -16,7 +16,6 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 | --- | --- |
 | `--upgrade-db` | does nothing: sic opens the data of its older versions as it is |
 | `--experimental-reduce-indexing-memory-usage` | does nothing: use `--max-indexing-memory` |
-| `--experimental-embedding-cache-entries` | does nothing: there's no such cache |
 | `--no-analytics` | does nothing: sic never sends any |
 | `MEILI_EXPERIMENTAL_DSR_FUEL_…` | does nothing: the limits are Meilisearch's usual ones |
 | `--ssl-resumption`, `--ssl-tickets` | do nothing without TLS, as in Meilisearch |
