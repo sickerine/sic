@@ -166,6 +166,11 @@ path can use this approach even if the tie fits in the pool. In that
 case all its document numbers are known and already filtered, so seek
 straight to their positions.
 
+With fewer than 4,096 candidates in a window, store their document
+numbers in order and keep a list of positions for each one. Counting
+the set bits before a document gives its row in this table. Denser
+windows use the document offset directly.
+
 When proximity or attribute comes before typo, an edited spelling can
 improve a document that also has a literal match. Keep every spelling
 in the words bucket until the typo rule. If each winner has the minimum
