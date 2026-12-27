@@ -312,7 +312,7 @@ def main():
         kind = ["learning", "joining", "learning", "changing"][n % 4]
         changed = None
         if kind == "changing":
-            changed = 1 + r.randrange(len(load.bodies))
+            changed = 2 + r.randrange(len(load.bodies) - 1)
             time.sleep(r.random() * joined)
             some = [{"id": i, "changed": n} for i in r.sample(list(load.digests[changed - 1]), 10_000)]
             run.server.ask("PUT", "/indexes/a/documents", some)
