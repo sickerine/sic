@@ -1,0 +1,104 @@
+namespace sic.server
+
+// A trap ends the whole process, so the server is the child of a small one that starts it again.
+// The parent never touches the data. They tell each other little: the child says with a signal that it
+// can answer, and its standard input ends when the parent is gone.
+
+/// The first argument of the child. The second is the number of the parent's process.
+const KEEPER: str = "--kept-by"
+
+/// A child that ends sooner than this ended at once, and after so many of those in a row it's no use.
+priv const SOON: u64 = 5_000_000_000
+priv const TRIES: u64 = 5
+
+/// The exit code of a program that trapped.
+priv const TRAPPED: u8 = 101
+
+/// What the thread that waits for signals and the one that waits for the child both know.
+priv struct Bond {
+    child: std.sync.Atomic<u32>
+    ready: std.sync.Atomic<bool>
+    stopping: std.sync.Atomic<bool>
+}
+
+/// Whether a server that ended is started again: only if it broke down, after it could answer, and not over and over.
+fn starts_again(exit: std.sys.Exit, ready: bool, stopping: bool, quick: u64) -> bool {
+    let broken = match exit { .Code { code } => code == TRAPPED, .Signal { .. } => true, .Unknown => false }
+    broken && ready && !stopping && quick < TRIES
+}
+
+/// Runs the server with these arguments until it ends for good. Passes on the signals that end one.
+fn keep(args: [str]) needs { std.sys.Process, std.sys.Signals, std.sys.Threads, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args = [KEEPER, "${std.sys.Process.pid()}"]
+    for a in args { command.args.push(a.clone()) }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Usr1])?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let bond = std.sync.Shared.new(Bond { child: std.sync.Atomic.new(0u32), ready: std.sync.Atomic.new(false), stopping: std.sync.Atomic.new(false) })
+    defer std.sync.Shared.release(move bond)
+    let made = std.sys.Thread.spawn((bond.share(), command), std.sys.Thread.Options {}, { move x => {
+        let (bond, command) = move x
+        let code: u8 = match std.sync.Shared.with(bond, { b => try b.restart(command) }) {
+            .Ok(n) => n,
+            .Err(e) => {
+                std.os.write_stderr("error: ${e.kind.message()}\n")
+                1
+            }
+        }
+        std.sync.Shared.release(move bond)
+        std.os.exit(code)
+    } })
+    let restarts = match move made {
+        .Ok(t) => move t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let (bond, _) = move arg
+            std.sync.Shared.release(move bond)
+            fail error
+        }
+    }
+    defer std.sys.Thread.join(move restarts)
+    while true {
+        let .Some(s) = std.sys.Signals.wait(watcher, .None)? else { continue }
+        std.sync.Shared.with(bond) { b => b.hear(s) }
+    }
+}
+
+/// Starts the server, again and again while that makes sense, and gives the exit code of the last.
+priv fn Bond.restart(b: Bond, command: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let quick: u64 = 0
+    while true {
+        let began = std.sys.Clock.now()
+        b.ready.store(false, .SeqCst)
+        let child = std.sys.spawn_io(command, options)?
+        b.child.store(child.pid(), .SeqCst)
+        // A signal may have come while there was no child to pass it to.
+        if b.stopping.load(.SeqCst) { std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.number(.Term)) ?? () }
+        let exit = std.sys.IoChild.wait(move child)?
+        b.child.store(0, .SeqCst)
+        quick = if std.sys.Clock.now() - began < SOON { quick + 1 } else { 0 }
+        if !starts_again(exit, b.ready.load(.SeqCst), b.stopping.load(.SeqCst), quick) {
+            return match exit { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 }
+        }
+        std.os.write_stderr("error: the server broke down and is started again\n")
+    }
+    0
+}
+
+/// Takes a signal: the child's word that it can answer, or one to end, which the child gets too.
+priv fn Bond.hear(b: Bond, s: std.sys.Signal) needs { std.sys.Process } {
+    if s == .Usr1 { return b.ready.store(true, .SeqCst) }
+    b.stopping.store(true, .SeqCst)
+    let child = b.child.load(.SeqCst)
+    if child != 0 { std.sys.Process.kill(child.to_u64(), std.sys.Signal.number(s)) ?? () }
+}
+
+/// Ends the process when the parent is gone, which is when the pipe that is our standard input ends.
+fn end_with_parent() -> Option<std.sys.Thread<()>> needs { std.sys.Threads, std.sys.Stdio, std.os.Libc } {
+    let made = std.sys.Thread.spawn((), std.sys.Thread.Options {}, { move _ => {
+        let _ = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
+        std.os.exit(0)
+    } })
+    match move made { .Ok(t) => .Some(move t), .Err(_) => .None }
+}

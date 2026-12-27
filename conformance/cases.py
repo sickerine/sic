@@ -78,6 +78,10 @@ class Maker:
     def __init__(self, seed, documents=None, whole=False, skip=()):
         self.random = random.Random(seed)
         self.given, self.whole = documents, whole
+        # Meilisearch finds no values of a field that could be sorted by before it could be filtered by.
+        self.unfindable = set()
+        # And `documents/fetch` loses documents whose field to sort by is there but empty.
+        self.hollow = set()
         self.topics = [topic for topic in WORDS if topic not in skip]
         self.words, self.known, self.used = [], {}, []
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
@@ -230,6 +234,8 @@ class Maker:
             self.used.append(document.get("id"))
             for path, values in paths(document).items():
                 self.known.setdefault(path, []).extend(values[:3])
+                if all(value is None or str(value).strip() == "" for value in values):
+                    self.hollow.add(path)
                 self.texts += [value for value in values if isinstance(value, str) and value.strip()]
 
     # Settings
@@ -262,7 +268,9 @@ class Maker:
         words = lambda most: [self.word() for _ in range(self.random.randint(0, most))]
         size = self.random.randint
         if name in ("displayedAttributes", "searchableAttributes"):
-            return self.pick(["*"], [self.pattern() for _ in range(size(1, 4))], self.some(self.names, 1, 5), self.some(self.names, 1))
+            some = self.pick(["*"], [self.pattern() for _ in range(size(1, 4))], self.some(self.names, 1, 5), self.some(self.names, 1))
+            # Meilisearch shows the vectors that a search asks for only if they aren't displayed.
+            return some + ["_vectors"] if name == "displayedAttributes" and self.chance(0.3) else some
         if name == "filterableAttributes":
             rules = self.some(self.names, len(self.names) // 2) + (["_geo", "_geojson"] if self.geo else [])
             for _ in range(self.pick(0, 0, 1, 2)):
@@ -329,6 +337,8 @@ class Maker:
 
     def set(self, name):
         """A new value for a setting of index `a`."""
+        if name == "filterableAttributes":
+            self.unfindable |= set(self.allowed("sortableAttributes")) - set(self.allowed(name))
         self.current[name] = self.setting(name)
         return self.current[name]
 
@@ -361,7 +371,7 @@ class Maker:
         if kind < 0.15 and self.place("filterableAttributes"):
             lat, lng = self.quarter(-30, 30), self.quarter(-40, 40)
             return self.pick(
-                f"_geoRadius({lat}, {lng}, {self.pick(0, 1000, 300000, 2000000)})",
+                f"_geoRadius({lat}, {lng}, {self.pick(1, 1000, 300000, 2000000)})",
                 f"_geoBoundingBox([{lat + self.pick(1, 5)}, {lng + self.pick(1, 5, 20)}], [{lat}, {lng}])",
                 f"_geoBoundingBox([{lat + 5}, {lng - 300 if lng > 0 else lng}], [{lat}, {lng + 5}])")
         if kind < 0.2 and self.place("filterableAttributes", "_geojson"):
@@ -493,6 +503,8 @@ class Maker:
 
     def facet_search(self):
         path = self.path("filterableAttributes")
+        if any((path + ".").startswith(name + ".") for name in self.unfindable):
+            path = "nope"
         body = {"facetName": path}
         if self.chance(0.75):
             value = self.random.choice(self.known.get(path) or [self.word()])
@@ -523,7 +535,7 @@ class Maker:
         if self.able("filterableAttributes", 0.3):
             body["filter"] = self.filter()
         if self.able("sortableAttributes", 0.3):
-            body["sort"] = self.sort()
+            body["sort"] = [key for key in self.sort() if key.rpartition(":")[0] not in self.hollow]
         if self.chance(0.3):
             if isinstance(body.get("filter"), list):
                 del body["filter"]

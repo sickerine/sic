@@ -23,6 +23,8 @@ priv struct Writer {
     limit: u64 = 0
     hole: u64 = END_DOC
     fill: bool = false
+    // Without embedders, only documents that have vectors are completed.
+    sparse: bool = false
     abort: bool = false
     validators: Vec<sic.vector.Writer> = []
 }
@@ -74,10 +76,10 @@ priv fn Writer.remember(mut w: Writer, a: Assignment, move key: str, move json: 
 }
 
 priv fn Generation.retire(mut st: Generation, p: Place, fields: Fields) -> str fails { Error } {
-    let before = st.segment(p.piece).record(p.local, st.model()?)?
+    let before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)?
     let doc = std.json.Doc.new()
     parse_object(mut doc, before)?
-    fields.count(mut st.info, doc.root(), false)?
+    fields.retire(mut st.info, doc.root())?
     st.info.pieces[p.piece].remove(p.local)
     before
 }
@@ -118,6 +120,8 @@ priv fn Writer.put(mut w: Writer, mut st: Generation, doc: std.json.DocNode, par
     w.accept(mut st, a, move key, .Object { doc, ordered, partial }, first_piece)?
 }
 
+priv fn Writer.awaits(w: Writer, json: str) -> bool { w.fill || (w.sparse && json.contains("\"_vectors\"")) }
+
 priv fn Assignment.first(a: Assignment, first_piece: u64) -> bool {
     match a.disk { .Some(p) => p.piece < first_piece, .None => a.pending is .None }
 }
@@ -130,22 +134,28 @@ priv enum Incoming {
 priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key: str, move value: Incoming,
     first_piece: u64) -> bool fails { Error } {
     let before: str = ""
+    let tracked = false
+    let updates = match value { .Object { partial, .. } => partial, .Ready { .. } => false }
     if !a.live {
         st.info.docs += 1
     } else if a.disk is .Some(p) {
         before = st.retire(p, w.fields)?
+        tracked = w.awaits(before)
     }
     let text = match move value {
         .Ready { json } => move json,
         .Object { doc, ordered, partial } => {
             if partial && a.live && a.pending is .Some(i) { before = w.pending.rows[i].json.clone() }
-            w.fields.object(st.info, doc, ordered, if partial { before } else { "" }, w.fill && a.disk is .Some(_))?
+            w.fields.object(st.info, doc, ordered, if partial { before } else { "" }, tracked)?
         },
     }
     w.remember(a, move key, move text)
-    if w.fill && a.live && a.disk is .Some(_) {
+    if a.pending is .Some(i) { if !updates { w.pending.rows[i].partial = false } }
+    if tracked {
         w.pending.size += before.len()
-        w.pending.rows[w.pending.rows.len() - 1].previous = .Some(move before)
+        let last = w.pending.rows.len() - 1
+        w.pending.rows[last].previous = .Some(move before)
+        w.pending.rows[last].partial = updates
     }
     a.first(first_piece)
 }
@@ -193,12 +203,12 @@ priv fn Writer.materialize(mut w: Writer, store: Store, mut m: Manifest, mut row
         while start < rows.len() && chunk.len() < 1024 && bytes < 4 * 1024 * 1024 {
             let i = start
             start += 1
-            if rows[i].json.is_empty() { continue }
+            if rows[i].json.is_empty() || (rows[i].previous is .None && !w.awaits(rows[i].json)) { continue }
             let old = std.mem.replace(mut rows[i].previous, Option<str>.None)
             let next = std.mem.replace(mut rows[i].json, "")
             bytes += next.len()
             if old is .Some(before) { bytes += before.len() }
-            chunk.push(Pending { key: rows[i].key.clone(), old, new: next })
+            chunk.push(Pending { key: rows[i].key.clone(), old, new: next, partial: rows[i].partial })
             ids.push(i)
         }
         if chunk.is_empty() { continue }
@@ -217,7 +227,7 @@ priv fn Writer.flush(mut w: Writer, mut st: Generation, store: Store, complete: 
     if last { rows.retain { row => !row.json.is_empty() } }
     if rows.len() == 0 { return }
     rows.sort_unstable_by { a, b => a.number.cmp(b.number) }
-    if w.fill {
+    if w.fill || (w.sparse && st.info.names.contains("_vectors")) {
         w.abort = true
         w.materialize(store, mut st.info, mut rows, complete)?
     }
@@ -228,19 +238,19 @@ priv fn Writer.flush(mut w: Writer, mut st: Generation, store: Store, complete: 
     let piece = Piece.encode(st.info.next, rows, st, mut parts, mut bytes)?
     w.abort = false
     for i in 0..rows.len() { if rows[i].json.is_empty() { piece.remove(i.to_u32()) } }
-    st.install(store.dir, move piece, bytes)?
+    let path = segment_path(store.dir, piece.id)
+    write_part(path, bytes)?
+    st.install(path, move piece)?
 }
 
-fn Generation.install(mut st: Generation, dir: str, move piece: Piece, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+fn Generation.install(mut st: Generation, path: str, move piece: Piece) needs { std.sys.Fs } fails { Error } {
     st.info.next += 1
-    let path = segment_path(dir, piece.id)
-    write_part(path, bytes)?
     let map = map_file(path)?
     st.files.push_linear(move map)
     st.info.pieces.push(move piece)
 }
 
-priv fn next_line(src: [u8], mut at: u64) -> Option<[u8]> from { src } {
+fn next_line(src: [u8], mut at: u64) -> Option<[u8]> from { src } {
     while at < src.len() {
         let end = src.find_byte(at, src.len(), '\n')
         let line = src[at..end]
@@ -370,7 +380,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     w.flush(mut st, store, complete)?
     let fd = std.sys.Fs.open(path, .Read) catch { e => fail io(e) }
     defer std.sys.Fs.close_quiet(move fd)
-    if st.prepared is .None { w.source = std.sys.Fs.size(fd) catch { e => fail io(e) } }
+    if st.info.latest_model() == 0 { w.source = std.sys.Fs.size(fd) catch { e => fail io(e) } }
     let input = Input {}
     while st.info.primary is .None && input.read(fd, w.budget)? {
         let at: u64 = 0
@@ -381,8 +391,10 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
         }
     }
     let saved = st.info.clone()
-    let prepared = st.prepared
     let hole = w.hole
+    if create && !partial && !w.fill && st.info.latest_model() == 0 && w.source > w.budget {
+        st.train_file(store, fd, w.budget, w.source, w.stops)?
+    }
     match try w.lines(mut st, store, fd, mut input, partial, create, complete) {
         .Ok(n) => counted(n),
         .Err(e) => {
@@ -393,7 +405,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
             while st.assets.len() > saved.assets.len() {
                 if (try st.assets.pop_linear()) is .Ok(asset) { unmap(move asset) }
             }
-            st.prepared = prepared
+            st.prepared.truncate(saved.assets.len())
             for id in saved.next..st.info.next {
                 let _ = try std.sys.Fs.remove(segment_path(store.dir, id))
                 let _ = try std.sys.Fs.remove(asset_path(store.dir, id))
@@ -452,11 +464,13 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
         }
     }
     let filling = w.fill
+    w.sparse = false
     let reindex = b.tables().len() != 0
     for table in b.tables() { st.attach(store.dir, .Some(table.name.clone()), table.bytes)? }
     w.fill = false
     if b.settings is .Some(settings) && settings != st.info.settings {
-        w.fill = filling && st.info.settings.embedders != settings.embedders
+        // What a template makes of a document by default follows the searchable fields.
+        w.fill = filling && (st.info.settings.embedders != settings.embedders || settings.embedders != "{}" && st.info.settings.searchable != settings.searchable)
         st.info.settings = settings.clone()
         reindex = true
     }
@@ -465,6 +479,7 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
         fields_before = st.info.names.len()
     }
     w.fill = filling && st.info.settings.embedders != "{}"
+    w.sparse = filling && !w.fill
     if !w.fill { w.validators = st.info.settings.vector_writers()? }
     w.origin = st.info.pieces.len()
     for p in st.info.pieces { w.limit = std.num.max(w.limit, p.last.to_u64() + 1) }
@@ -521,6 +536,7 @@ priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool,
 }
 
 fn Store.save(s: Store, move st: Generation) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    st.release_models()
     let previous = Shared.with_mutex(s.pool) { mut p => p.info.next }
     let result = try st.info.save(s.dir, st.info.next != previous)
     if result is .Err(e) {
@@ -568,7 +584,7 @@ priv fn Writer.rebuild(mut w: Writer, mut st: Generation, store: Store,
         for local in 0..s.docs {
             if !s.alive(local) { continue }
             if local % 256 == 0 { store.check(w.stops)? }
-            let json = s.record(local, st.model()?)?
+            let json = s.record(local, st.model_for(i)?)?
             let key = s.key(local)
             w.pending.size += json.len() + key.len() + 160
             let previous: Option<str> = if w.fill { .Some(json.clone()) } else { Option<str>.None }

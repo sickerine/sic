@@ -309,8 +309,8 @@ fn Queue.abandon(mut q: Queue) {
 }
 
 /// Writes how a batch ended, together with everything it changed, as one record. That's returned
-/// with its place, for `publish`, because nobody may see it before it's safe.
-fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64) -> (std.bytes.Bytes, u64) needs { std.sys.Fs } fails { Error } {
+/// with its place, for `publish`, because nobody may see it before it's safe. `stats` are those the queue doesn't know.
+fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64, stats: std.json.Value) -> (std.bytes.Bytes, u64) needs { std.sys.Fs } fails { Error } {
     let .Some(d) = q.doing.clone() else { fail internal("There's no batch to finish.") }
     let batch: BatchRow = q.batches[q.batches.len() - 1]
     let rows: Vec<Row> = []
@@ -326,10 +326,11 @@ fn Queue.finish(mut q: Queue, endings: [Ending], effects: Effects, finished: i64
         details.push(e.details.clone())
         batch.statuses = batch.statuses | (1u8 << e.status.number().to_u8())
     }
-    let trace: std.json.Value = object_of([("processing tasks", text(format_trace(finished - d.started)))])
+    let known: Vec<(str, std.json.Value)> = [trace(finished - d.started)]
+    known.append_move(move members(stats))
     let amended: Vec<Ending> = q.amended(effects)?
     let b = std.bytes.Bytes.new()
-    q.push_batch(mut b, batch, std.json.encode(effects), q.shown(rows, details, d.strategy, true, trace))
+    q.push_batch(mut b, batch, std.json.encode(effects), q.shown(rows, details, d.strategy, true, object_of(move known)))
     b.push_u32_le((endings.len() + amended.len()).to_u32())
     for e in endings { push_entry(mut b, e, 0) }
     for e in amended { push_entry(mut b, e, AMENDED) }
@@ -342,7 +343,6 @@ fn Queue.publish(mut q: Queue, record: [u8], at: u64) -> Effects {
     q.doing = .None
     q.batches.truncate(q.batches.len() - 1)
     let (effects, over) = q.take_batch(record, at)
-    if effects.forgotten.len() > 0 { q.prune() }
     over.sort()
     let i: u64 = 0
     q.open.retain { u =>
@@ -365,12 +365,16 @@ fn Queue.reopen(mut q: Queue) {
     }
 }
 
-/// Drops the batches that have no tasks left.
-fn Queue.prune(mut q: Queue) {
-    let used: Map<u32, bool> = Map.new()
+/// Drops tasks, and the batches that have no tasks left. A dump can have batches that never had any; those stay.
+priv fn Queue.forget(mut q: Queue, runs: [u32]) {
+    let emptied: Map<u32, bool> = Map.new()
     let last: u32 = NONE
-    for r in q.rows { if r.batch != last { used.insert(r.batch, true); last = r.batch } }
-    q.batches.retain { b => used.contains(b.uid) }
+    for r in q.rows { if r.batch != last && in_runs(runs, r.uid) { emptied.insert(r.batch, true); last = r.batch } }
+    q.rows.retain { r => !in_runs(runs, r.uid) }
+    last = NONE
+    for r in q.rows { if r.batch != last { let _ = emptied.remove(r.batch); last = r.batch } }
+    q.batches.retain { b => !emptied.contains(b.uid) }
+    for u in q.swaps.keys() { if in_runs(runs, u) { let _ = q.swaps.remove(u) } }
 }
 
 /// Earlier swaps, with the names their indexes have after the swaps in `effects`.
@@ -461,10 +465,7 @@ fn Queue.take_batch(mut q: Queue, record: [u8], at: u64) -> (Effects, Vec<u32>) 
     }
     q.batches.push(row)
     for s in effects.swaps { q.rename(s, effects.before) }
-    if effects.forgotten.len() > 0 {
-        q.rows.retain { r => !in_runs(effects.forgotten, r.uid) }
-        for u in q.swaps.keys() { if in_runs(effects.forgotten, u) { let _ = q.swaps.remove(u) } }
-    }
+    if effects.forgotten.len() > 0 { q.forget(effects.forgotten) }
     (effects, over)
 }
 
@@ -599,11 +600,14 @@ priv fn push_times(mut out: str, started: i64, finished: i64) {
     if started == 0 || finished == 0 || finished < started { out.push("null") } else { out.push("\"${format_duration(finished - started)}\"") }
 }
 
+/// The statistic of how long a batch has taken.
+fn trace(ns: i64) -> (str, std.json.Value) { ("progressTrace", object_of([("processing tasks", text(format_trace(ns)))])) }
+
 /// Everything the API tells about a batch.
-fn Queue.show_batch(q: Queue, b: BatchRow, progress: str) -> str needs { std.sys.Fs } fails { Error } {
-    let shown: str = if b.finished != 0 { q.log.read(b.at, b.size.to_u64())?.to_str() ?? "" } else { q.shown_now()? }
+fn Queue.show_batch(q: Queue, b: BatchRow, present: Present) -> str needs { std.sys.Fs } fails { Error } {
+    let shown: str = if b.finished != 0 { q.log.read(b.at, b.size.to_u64())?.to_str() ?? "" } else { q.shown_now(present.stats)? }
     let shape: std.json.Value = std.json.Value.parse(shown) ?? std.json.Value.Null
-    let out: str = "{\"uid\":${b.uid},\"progress\":${if b.finished == 0 { progress } else { "null" }}"
+    let out: str = "{\"uid\":${b.uid},\"progress\":${if b.finished == 0 { present.progress } else { "null" }}"
     for key in ["details", "stats"] { out.push(",\"$key\":${(value_of(shape, key) ?? std.json.Value.Null).encode()}") }
     out.push(",\"duration\":")
     push_times(mut out, b.started, b.finished)
@@ -614,7 +618,7 @@ fn Queue.show_batch(q: Queue, b: BatchRow, progress: str) -> str needs { std.sys
 }
 
 /// What the API tells about the batch that's being processed.
-priv fn Queue.shown_now(q: Queue) -> str needs { std.sys.Fs } fails { Error } {
+priv fn Queue.shown_now(q: Queue, stats: std.json.Value) -> str needs { std.sys.Fs } fails { Error } {
     let .Some(d) = q.doing else { return "{}" }
     let rows: Vec<Row> = []
     let details: Vec<Option<std.json.Value>> = []
@@ -623,11 +627,11 @@ priv fn Queue.shown_now(q: Queue) -> str needs { std.sys.Fs } fails { Error } {
         rows.push(q.rows[i])
         details.push(q.load(q.rows[i])?.0.details())
     }
-    q.shown(rows, details, d.strategy, false, std.json.Value.Null)
+    q.shown(rows, details, d.strategy, false, stats)
 }
 
 /// Details, statistics and strategy of a batch as JSON. What's unknown isn't told once it's over.
-fn Queue.shown(q: Queue, rows: [Row], details: [Option<std.json.Value>], strategy: str, over: bool, trace: std.json.Value) -> str {
+fn Queue.shown(q: Queue, rows: [Row], details: [Option<std.json.Value>], strategy: str, over: bool, more: std.json.Value) -> str {
     let kinds: Vec<u64> = Vec.filled<u64>(KINDS.len(), 0)
     let statuses: Vec<u64> = Vec.filled<u64>(STATUSES.len(), 0)
     let indexes: std.OrderedMap<str, u64> = std.OrderedMap.new()
@@ -644,7 +648,7 @@ fn Queue.shown(q: Queue, rows: [Row], details: [Option<std.json.Value>], strateg
     indexes.for_each { n, c => names.push((n.clone(), number(c))) }
     names.sort_by { a, b => a.0.cmp(b.0) }
     stats.push("indexUids", object_of(move names))
-    if !trace.is_null() { stats.push("progressTrace", trace.clone()) }
+    for (name, v) in move members(more) { stats.push(name, v) }
     let sum: std.json.Value = sum_details(details)
     if over {
         let known: Vec<(str, std.json.Value)> = members(sum)

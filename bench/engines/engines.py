@@ -329,7 +329,7 @@ class Typesense(Engine):
         super().__init__(*a)
         self.command = [f"{APPS}/typesense/typesense-server", "--data-dir", self.data, "--api-key", "k", "--api-address", "127.0.0.1",
                         "--api-port", str(self.port), "--peering-address", "127.0.0.1", "--peering-port", "7954",
-                        "--snapshot-interval-seconds", "60"]
+                        "--snapshot-interval-seconds", "20"]
 
     def setup(self):
         fields = [{"name": "text", "type": "string[]"}, {"name": "source", "type": "string", "index": False, "optional": True}]
@@ -347,9 +347,9 @@ class Typesense(Engine):
         self.spread(file, 16 << 20, send, 4)
 
     def settle(self):
-        # The log of writes holds every document once more until the next snapshot, which comes every minute.
+        # The log of writes holds every document once more until the next snapshot, which comes every 20 seconds.
         done = lambda: {f for f in machine.files(self.data + "/state/snapshot") if f.endswith("_meta")}
-        before, until = done(), time.time() + 100
+        before, until = done(), time.time() + 60
         while time.time() < until and done() == before:
             time.sleep(0.2)
         self.http.ask("POST", "/operations/db/compact")
