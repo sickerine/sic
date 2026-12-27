@@ -1,0 +1,145 @@
+namespace sic.filter
+
+// How many documents filters found, for when the same ones come again. A segment never changes but for what's removed from it, so
+// a count holds for a segment with so many removed. After a write only what's new has to be counted.
+
+/// Counts that are kept, of all indexes.
+pub struct Counted { inner: Mutex<Shelves> }
+
+priv struct Shelves { all: Vec<Shelf> = [] }
+
+/// The counts of one segment.
+priv struct Shelf {
+    dir: str
+    /// The snapshot that was last counted.
+    generation: u64
+    segment: u64
+    removed: u32
+    counts: Map<Vec<u8>, u64>
+    bytes: u64 = 0
+}
+
+/// How much is kept: some thousand filters. After that it starts again from nothing.
+priv const MOST: u64 = 4 << 20
+/// What an entry takes besides its key.
+priv const ENTRY: u64 = 64
+
+pub fn Counted.new() -> Counted { Counted { inner: Mutex.new(Shelves {}) } }
+
+pub fn Counted.close(move c: Counted) {
+    let Counted { inner } = move c
+    let _ = Mutex.into_inner(move inner)
+}
+
+/// How many documents a filter finds, but `upto` at most. Fails as [[Filter.prepare]] does.
+pub fn Counted.count(c: Counted, f: Filter, s: sic.index.Snapshot, rules: Rules, upto: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { sic.index.Error } {
+    let a = f.check(s, rules)?
+    let .Some(key) = a.key() else { return count_upto(s, a.ready(s).settled(s, upto), upto) }
+    let states: Vec<(u64, u32)> = [s.state_of(i) for i in 0..s.segments()]
+    let known = c.look(s, states, key)
+    let count = 0u64
+    let missing = false
+    for x in known { if x is .Some(n) { count += n } else { missing = true } }
+    if !missing || count >= upto { return std.num.min(count, upto) }
+    let rest = Finder { nodes: [if known[i].is_some() { Node.Nothing } else { a.at(s.segment(i)) } for i in 0..s.segments()], few: .None }
+    s.prefetch_columns(rest.fields())
+    let (more, all) = rest.count_each(s, upto - count)
+    for n in more { count += n }
+    if all { c.remember(s, states, key, known, more) }
+    std.num.min(count, upto)
+}
+
+priv fn Counted.look(c: Counted, s: sic.index.Snapshot, states: [(u64, u32)], key: Vec<u8>) -> Vec<Option<u64>> {
+    let dir = s.directory()
+    c.inner.with { mut kept =>
+        let known: Vec<Option<u64>> = []
+        for (segment, removed) in states {
+            let found: Option<u64> = .None
+            for p in kept.all {
+                if p.segment != segment || p.dir != dir { continue }
+                if p.removed == removed { found = p.counts.lookup(key) }
+                break
+            }
+            known.push(found)
+        }
+        known
+    }
+}
+
+priv fn Counted.remember(c: Counted, s: sic.index.Snapshot, states: [(u64, u32)], key: Vec<u8>, known: [Option<u64>], more: [u64]) {
+    let (dir, generation) = (s.directory(), s.generation())
+    c.inner.with { mut kept =>
+        // Whoever still reads an older snapshot leaves the counts of the newer one alone.
+        if kept.all.any({ p => p.dir == dir && p.generation > generation }) { return }
+        let bytes = 0u64
+        for p in kept.all { bytes += p.bytes }
+        if bytes > MOST { kept.all = [] }
+        kept.all.retain { p => p.dir != dir || states.any({ x => x.0 == p.segment && x.1 == p.removed }) }
+        for i in 0..states.len {
+            if known[i].is_some() { continue }
+            let (segment, removed) = states[i]
+            let at = 0u64
+            while at < kept.all.len() && (kept.all[at].segment != segment || kept.all[at].dir != dir) { at += 1 }
+            if at == kept.all.len() { kept.all.push(Shelf { dir: dir.clone(), generation, segment, removed, counts: Map.new() }) }
+            kept.all[at].generation = generation
+            kept.all[at].counts.insert(key.clone(), more[i])
+            kept.all[at].bytes += key.len() + ENTRY
+        }
+    }
+}
+
+/// The filter as bytes that no other one has. None for those that ask more than the columns.
+fn Ask.key(a: Ask) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    if a.write(mut out) { .Some(out.view_of().to_vec()) } else { .None }
+}
+
+priv fn Ask.write(a: Ask, mut out: std.bytes.Bytes) -> bool {
+    match a {
+        .Nothing => out.push_byte(0)
+        .All => out.push_byte(1)
+        .Not(inner) => { out.push_byte(2); return inner.view().write(mut out) }
+        .And(parts) => { out.push_byte(3); return write_all(parts, mut out) }
+        .Or(parts) => { out.push_byte(4); return write_all(parts, mut out) }
+        .Field { field, what } => { out.push_byte(5); out.push_u16_le(field); what.write(mut out) }
+        .Circle { lat, lng, center, radius } => {
+            out.push_byte(6); out.push_u16_le(lat); out.push_u16_le(lng)
+            for x in [center.lat, center.lng, radius] { out.push_u64_le(x.to_bits()) }
+        }
+        .Shapes(_) | .Vectors(_) => return false
+    }
+    true
+}
+
+priv fn write_all(parts: [Ask], mut out: std.bytes.Bytes) -> bool {
+    out.push_u32_le(parts.len.to_u32())
+    for p in parts { if !p.write(mut out) { return false } }
+    true
+}
+
+priv fn What.write(w: What, mut out: std.bytes.Bytes) {
+    match w {
+        .State(state) => out.push_byte(match state { .Exists => 0, .Null => 1, .Empty => 2 })
+        .Values { keys, numbers } => {
+            out.push_byte(3)
+            out.push_u32_le(keys.len().to_u32())
+            for k in keys { write_text(k, mut out) }
+            out.push_u32_le(numbers.len().to_u32())
+            for x in numbers { out.push_u64_le(x.to_bits()) }
+        }
+        .Between { first, last, numbers } => {
+            out.push_byte(4)
+            first.write(mut out)
+            out.push_byte(if last.is_some() { 1 } else { 0 })
+            if last is .Some(e) { e.write(mut out) }
+            out.push_byte(if numbers.is_some() { 1 } else { 0 })
+            if numbers is .Some((lo, hi)) { for l in [lo, hi] { out.push_u64_le(l.x.to_bits()); out.push_byte(if l.beyond { 1 } else { 0 }) } }
+        }
+        .Containing(part) => { out.push_byte(5); write_text(part, mut out) }
+        .Starting(start) => { out.push_byte(6); write_text(start, mut out) }
+    }
+}
+
+priv fn Edge.write(e: Edge, mut out: std.bytes.Bytes) { write_text(e.key, mut out); out.push_byte(if e.beyond { 1 } else { 0 }) }
+
+priv fn write_text(x: std.bytes.Bytes, mut out: std.bytes.Bytes) { out.push_u32_le(x.len().to_u32()); out.push_bytes(x) }
