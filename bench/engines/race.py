@@ -11,7 +11,8 @@ the records as they are and splits them itself, for load time and size. sic answ
 there yet: scores as Lucene has them come from the program that bench/bm25/build.sh makes, without HTTP.
 
 WORK, SIC and LUCENE in the environment are the folder to work in and the two programs. MEMORY (bytes), HEAP (such as 4g),
-CLIENTS, BULK (megabytes) and AHEAD (see `lucene`) change how it's run. Linux, as root, see machine.py. Results go to WORK/results.json.
+CLIENTS, BULK (megabytes), SETTINGS (JSON, for the index of Elasticsearch) and AHEAD (see `lucene`) change how it's run.
+Linux, as root, see machine.py. Results go to WORK/results.json.
 """
 import json, math, multiprocessing, os, random, statistics, subprocess, sys, threading, time
 import machine
@@ -102,7 +103,7 @@ class Elastic(Elasticsearch):
         self.names(text)
         self.http.ask("PUT", "/docs", {
             "settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1", "codec": "best_compression",
-                         "translog.durability": "async", "translog.flush_threshold_size": "2gb",
+                         "translog.durability": "async", "translog.flush_threshold_size": "2gb", **json.loads(os.environ.get("SETTINGS", "{}")),
                          "analysis": {"tokenizer": {"lines": {"type": "char_group", "tokenize_on_chars": ["\n"], "max_token_length": 8191}},
                                       "analyzer": {"lines": {"type": "custom", "tokenizer": "lines"}}}},
             "mappings": {"dynamic": False, "_source": source, "properties": text}})
@@ -324,7 +325,7 @@ def load(side, files):
     threading.Thread(target=watch, daemon=True).start()
     began = machine.now()
     side.load(files)
-    out = {"files": len(files), "heap": HEAP, "clients": CLIENTS, "bulk": BULK, "sent": machine.now() - began}
+    out = {"files": len(files), "heap": HEAP, "clients": CLIENTS, "bulk": BULK, "settings": os.environ.get("SETTINGS"), "sent": machine.now() - began}
     side.refresh()
     out["searchable"] = machine.now() - began
     side.quiet()
@@ -333,12 +334,14 @@ def load(side, files):
     if side.kind != "sic":
         out["segments"] = len(side.http.ask("GET", "/_cat/segments/docs?format=json"))
         side.settle()
-        out |= {"merged": machine.now() - began, "merged_disk": sum(machine.sizes(side.files()).values()),
+        out["merged"] = machine.now() - began
+        side.rest()
+        out |= {"merged_disk": sum(machine.sizes(side.files()).values()),
                 "usage": side.http.ask("POST", "/docs/_disk_usage?run_expensive_tasks=true")["docs"]}
     over.set()
     out |= {"disk_peak": peak[0], **{k + "_used": v for k, v in side.stop().items()}}
     side.prepare()
-    keep(side.kind, {f"load {len(files)} files, {CLIENTS} clients, {BULK >> 20} MB, heap {HEAP}": out})
+    keep(side.kind, {f"load {len(files)} files, {CLIENTS} clients, {BULK >> 20} MB, heap {HEAP} {os.environ.get('SETTINGS', '')}".strip(): out})
     print(json.dumps({k: v for k, v in out.items() if k != "usage"}))
 
 
