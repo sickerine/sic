@@ -84,9 +84,9 @@ def main():
     for n in range(rounds):
         r = random.Random(seed * 1000 + n)
         most, own = r.choice([1000, 1000, 40, 100000]), r.choice([None, "few", "some", "many", "all"])
-        rules = r.choice([RULES, RULES, ["n:desc"] + RULES, ["c:asc", "n:asc"], RULES[:2] + ["some:asc"] + RULES[2:], r.sample(RULES, 6)])
+        rules = r.choice([RULES, RULES, ["n:desc"] + RULES, ["c:asc", "n:asc"], RULES[:2] + ["some:asc"] + RULES[2:], r.sample(RULES, 6), r.choice([["words"], RULES[:2], ["typo"]])])
         settings = {"rankingRules": rules, "filterableAttributes": ["few", "some", "many", "all", "c", "n"], "sortableAttributes": ["n", "c", "some", "_geo"], "searchableAttributes": r.choice([["t"], ["t", "u"], ["u", "t"], ["*"]]),
-                    "distinctAttribute": own, "pagination": {"maxTotalHits": most}, "faceting": {"maxValuesPerFacet": 5000}}
+                    "distinctAttribute": own, "proximityPrecision": r.choice(["byWord", "byWord", "byAttribute"]), "pagination": {"maxTotalHits": most}, "faceting": {"maxValuesPerFacet": 5000}}
         blank, parts = r.choice([0, 1]), r.choice([1, 3, 6])
         batches = [[document(r, i, blank) for i in range(count * p // parts, count * (p + 1) // parts)] for p in range(parts)]
         batches.append([document(r, r.randrange(count), blank) for _ in range(300)])
