@@ -1,0 +1,127 @@
+namespace sic.tasks
+
+// Documents that wait on disk for their task, one JSON object a line. Many that came packed stay packed: after a mark come
+// pieces, each with two u32, how long it is and how long once unpacked, and a gzip stream. A piece can hold parts of lines.
+
+/// Text can't begin like this.
+priv const MARK: [u8; 8] = [0, 'p', 'a', 'c', 'k', 'e', 'd', '\n']
+priv const PIECE_HEAD: u64 = 8
+/// The most bytes of documents in a piece.
+priv const STORED_PIECE: u64 = 1 << 20
+
+/// Packs documents, one JSON object a line, for the file of [[Engine.new_file]]. The first ones begin it, and others can follow.
+pub fn pack_documents(lines: [u8], first: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if first { for b in MARK { out.push(b) } }
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let at: u64 = 0
+    while at < lines.len() {
+        let end: u64 = std.num.min(lines.len(), at + STORED_PIECE)
+        let head: u64 = out.len()
+        for _ in 0..PIECE_HEAD { out.push(0) }
+        let n: u64 = std.compress.gzip.compress_level_with_scratch_into(lines[at..end], 1, mut scratch, mut out)
+        for i in 0..4u32 {
+            out[head + i.to_u64()] = (n >> (i * 8) & 255).to_u8()
+            out[head + 4 + i.to_u64()] = ((end - at) >> (i * 8) & 255).to_u8()
+        }
+        at = end
+    }
+    out
+}
+
+fn is_packed(bytes: [u8]) -> bool { bytes.len() >= MARK.len() && bytes[..MARK.len()] == MARK }
+
+/// A file of documents that's read from the front to the back.
+struct Stored {
+    path: str = ""
+    packed: bool = false
+    /// Where the current piece starts in the file and in the documents, and how long it is in both.
+    at: u64 = 0
+    start: u64 = 0
+    size: u64 = 0
+    len: u64 = 0
+    /// The current piece, once something of it was asked for.
+    piece: Vec<u8> = []
+}
+
+/// Goes to the first piece.
+priv fn Stored.begin(mut s: Stored, path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let mark = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, MARK.len(), mut mark) catch { e => fail from_io(e) }
+    s = Stored { path: path.clone(), packed: is_packed(mark), at: MARK.len() }
+    if s.packed { let _ = s.measure(fd)? }
+}
+
+/// Reads how long the piece is that starts here. False at the end.
+priv fn Stored.measure(mut s: Stored, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { Error } {
+    let head = std.bytes.Bytes.new()
+    let n: u64 = std.sys.Fs.read_at(fd, s.at, PIECE_HEAD, mut head) catch { e => fail from_io(e) }
+    s.piece = []
+    s.size = 0
+    s.len = 0
+    if n == 0 { return false }
+    if n < PIECE_HEAD { fail damaged_documents() }
+    s.size = PIECE_HEAD + std.bytes.load_u32_le(head, 0).to_u64()
+    s.len = std.bytes.load_u32_le(head, 4).to_u64()
+    if s.len == 0 || s.len > STORED_PIECE { fail damaged_documents() }
+    true
+}
+
+priv fn Stored.advance(mut s: Stored, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { Error } {
+    s.at += s.size
+    s.start += s.len
+    s.measure(fd)?
+}
+
+/// Adds up to `size` bytes of the documents in a file from `at` on, and none only at the end. It's quick if that's not before the last ones.
+fn Stored.read(mut s: Stored, path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail from_io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    if s.path != path || at < s.start { s.begin(path, fd)? }
+    if !s.packed { return std.sys.Fs.read_at(fd, at, size, mut out) catch { e => fail from_io(e) } }
+    let done: u64 = 0
+    while done < size {
+        while at + done >= s.start + s.len { if s.len == 0 || !s.advance(fd)? { return done } }
+        if s.piece.is_empty() {
+            let packed: Vec<u8> = std.sys.Fs.read_exact_at(fd, s.at + PIECE_HEAD, s.size - PIECE_HEAD) catch { e => fail from_io(e) }
+            s.piece = std.compress.gzip.decompress(packed, s.len) catch { _ => fail damaged_documents() }
+            if s.piece.len() != s.len { fail damaged_documents() }
+        }
+        let from: u64 = at + done - s.start
+        let n: u64 = std.num.min(size - done, s.len - from)
+        out.push_bytes(s.piece[from..from + n])
+        done += n
+    }
+    done
+}
+
+priv fn damaged_documents() -> Error { internal("The documents of a task are damaged.") }
+
+/// How many bytes the documents in a file are, unpacked.
+fn stored_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail from_io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let s = Stored {}
+    s.begin(path, fd)?
+    if !s.packed { return std.sys.Fs.size(fd) catch { e => fail from_io(e) } }
+    while s.len > 0 && s.advance(fd)? {}
+    s.start
+}
+
+/// All documents in such a file.
+pub fn stored_documents(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let (s, out) = (Stored {}, std.bytes.Bytes.new())
+    let _ = s.read(path, 0, stored_size(path)?, mut out)?
+    out
+}
+
+/// The files of tasks, for an index to load.
+layer StoredFiles(read: Shared<Mutex<Stored>>, sampled: Shared<Mutex<Stored>>): sic.index.Files needs { std.sys.Fs } {
+    fn size(path: str) -> u64 fails { sic.index.Error } { stored_size(path) catch { e => fail for_index(e) } }
+    fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
+        Shared.with_mutex(read) { mut s => s.read(path, at, size, mut out) catch { e => fail for_index(e) } }
+    }
+    fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
+        Shared.with_mutex(sampled) { mut s => s.read(path, at, size, mut out) catch { e => fail for_index(e) } }
+    }
+}
