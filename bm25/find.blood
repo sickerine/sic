@@ -9,19 +9,19 @@ pub struct Found {
 }
 
 /// Finds the records that a clause and the filter match: how many there are, and the `k` best of them. Without any to list, or
-/// for an order that isn't by relevance, no statistics are read or made.
-pub fn Cache.find(c: Cache, s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, k: u64) -> Found needs { std.sys.Fs } {
+/// for an order that isn't by relevance, no statistics are read or made. With other `searches` running, use only this thread.
+pub fn Cache.find(c: Cache, s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, k: u64, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
     let cold = s.prefetch_rows() { => clause.words() }
     if k == 0 {
         let q = Prepared.new(s, clause, false)
-        return Prepared.run(move q, s, finder, cold, [], 0)
+        return Prepared.run(move q, s, finder, cold, [], 0, false, searches).found
     }
     let held = c.pin(s)
     defer Slots.close(move held)
     let set = held.acquire(s)
     defer held.put(move set)
     let q = Prepared.new(s, clause, true)
-    Prepared.run(move q, s, finder, cold, [f.table() for f in set.files], k)
+    Prepared.run(move q, s, finder, cold, [f.table() for f in set.files], k, false, searches).found
 }
 
 /// The words that a clause looks up.
@@ -153,28 +153,11 @@ fn Asker.ask(mut a: Asker, s: sic.index.Snapshot, finder: Option<sic.filter.Find
 priv const STEP: u32 = 65536
 
 /// Finds what a clause and the filter find, for asking about it in other ways.
-pub fn matches(s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>) -> sic.filter.Finder needs { std.sys.Fs } {
+pub fn matches(s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)) -> sic.filter.Finder needs { std.sys.Fs, std.tasks.Tasks } {
     let cold = s.prefetch_rows() { => clause.words() }
-    let Prepared { trees, work, .. } = Prepared.new(s, clause, false)
-    if cold { scout(trees, mut work, s, finder) }
-    let a = Asker {}
-    let parts: Vec<Vec<u64>> = []
-    for i in 0..trees.len() {
-        let part = s.segment(i)
-        let t: view Tree = trees[i]
-        if t.nodes[t.top] is .Nothing { parts.push([]); continue }
-        a.begin(s, finder, t)
-        let bits = Vec.filled<u64>((part.docs.to_u64() + 63) / 64, 0)
-        let n = 0u64
-        while a.next(t, mut work[i], part, n) is .Some(m) {
-            n = m
-            a.ask(s, finder, i, t, mut work[i], Place { part, from: (n << 16).to_u32() })
-            for j in 0..std.num.min(1024, bits.len() - 1024 * n) { bits[1024 * n + j] = a.bits[j] }
-            n += 1
-        }
-        parts.push(move bits)
-    }
-    sic.filter.Finder.marked(move parts)
+    let q = Prepared.new(s, clause, false)
+    let bits = Prepared.run(move q, s, finder, cold, [], 0, true, searches).marked
+    sic.filter.Finder.marked(move bits)
 }
 
 /// Asks for the places of words in all rows that can't do without them, so that the search waits for the disk once and not for
@@ -198,10 +181,105 @@ priv fn scout(trees: [Tree], mut work: Vec<Work>, s: sic.index.Snapshot, finder:
     }
 }
 
-priv fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, cold: bool, tables: [Table], k: u64) -> Found needs { std.sys.Fs } {
+/// All workers read the same tree, filter and weights. Each has its own cursors and best hits.
+priv struct Scan {
+    snapshot: view sic.index.Snapshot
+    finder: view Option<sic.filter.Finder>
+    trees: [Tree]
+    tables: [Table]
+    scale: view Option<Scale>
+    weights: [f32]
+    k: u64
+    mark: bool
+}
+
+priv struct Share {
+    rank: Ranker
+    ask: Asker = Asker {}
+    total: u64 = 0
+    marked: Vec<(u64, u64, Vec<u64>)> = []
+}
+
+priv struct Outcome {
+    found: Found = Found {}
+    marked: Vec<Vec<u64>> = []
+}
+
+/// Four full stretches of postings pay for getting another worker started.
+priv const PER_WORKER: u64 = 4 * 65536
+
+/// How many stretches can be searched at once, given the number of postings to visit.
+priv fn Scan.workers(p: Scan, work: [Work], searches: std.sync.Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    if searches.load(.Relaxed) > 1 || std.tasks.Tasks.width() < 2 { return 1 }
+    let (cost, stretches) = (0u64, 0u64)
+    for i in 0..p.trees.len {
+        let t: view Tree = p.trees[i]
+        if t.nodes[t.top] is .Nothing { continue }
+        stretches += (p.snapshot.segment(i).docs.to_u64() + 65535) >> 16
+        // With a rare first word, allow one block of each other list per candidate.
+        let limit = t.sizes[t.top] * BLOCK
+        for set in work[i].sets { cost += std.num.min(limit, set.len()) }
+    }
+    std.num.max(1, std.num.min(stretches, std.num.min(std.tasks.Tasks.width(), cost / PER_WORKER)))
+}
+
+priv fn Share.begin(mut h: Share, p: Scan, i: u64, w: Work) {
+    h.ask.begin(p.snapshot, p.finder, p.trees[i])
+    if p.scale is .Some(scale) { h.rank.begin(p.trees[i], w, p.tables[i], scale, p.weights) }
+}
+
+priv fn Share.take(mut h: Share, p: Scan, i: u64, n: u64, mut w: Work) {
+    let x = Place { part: p.snapshot.segment(i), from: (n << 16).to_u32() }
+    h.ask.ask(p.snapshot, p.finder, i, p.trees[i], mut w, x)
+    if h.ask.count == 0 { return }
+    h.total += h.ask.count
+    if p.mark { h.marked.push((i, n, h.ask.bits.clone())) }
+    if p.scale is .Some(scale) { h.rank.offer(p.trees[i], mut w, x, p.tables[i], scale, h.ask.bits, h.ask.count) }
+}
+
+priv fn Scan.alone(p: Scan, mut work: Vec<Work>) -> Share {
+    let h = Share { rank: Ranker { best: Best { k: p.k } } }
+    for i in 0..p.trees.len {
+        let t: view Tree = p.trees[i]
+        if t.nodes[t.top] is .Nothing { continue }
+        h.begin(p, i, work[i])
+        let n = 0u64
+        while h.ask.next(t, mut work[i], p.snapshot.segment(i), n) is .Some(m) {
+            h.take(p, i, m, mut work[i])
+            n = m + 1
+        }
+    }
+    h
+}
+
+/// Tickets count stretches across all segments. Each worker moves forward, so it
+/// can keep the cursors of its current segment until a ticket takes it past the end.
+priv fn Scan.help(p: Scan, work: [Work], searches: std.sync.Atomic<u64>, next: std.sync.Atomic<u64>, main: bool) -> Share {
+    let h = Share { rank: Ranker { best: Best { k: p.k } } }
+    let (i, base, end) = (0u64, 0u64, 0u64)
+    let w = Work {}
+    // When another search arrives the caller finishes on its own.
+    while main || searches.load(.Relaxed) <= 1 {
+        let ticket = next.fetch_add(1, .Relaxed)
+        if ticket >= end {
+            while ticket >= end {
+                if i == p.trees.len { return h }
+                base = end
+                if !(p.trees[i].nodes[p.trees[i].top] is .Nothing) { end += (p.snapshot.segment(i).docs.to_u64() + 65535) >> 16 }
+                i += 1
+            }
+            w = work[i - 1].clone()
+            h.begin(p, i - 1, w)
+        }
+        let n = ticket - base
+        if h.ask.next(p.trees[i - 1], mut w, p.snapshot.segment(i - 1), n) == .Some(n) { h.take(p, i - 1, n, mut w) }
+    }
+    h
+}
+
+priv fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, cold: bool, tables: [Table], k: u64, mark: bool, searches: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
     let Prepared { clause, trees, work, census } = move q
     if cold { scout(trees, mut work, s, finder) }
-    let found = Found {}
     let (tokens, filled) = (0u64, 0u64)
     for i in 0..tables.len {
         let (n, rows) = tables[i].live(s.segment(i))
@@ -211,25 +289,31 @@ priv fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic
     let weights: Vec<f32> = []
     let word = 0u64
     if k > 0 { weigh(clause, census.df, filled, mut word, mut weights) }
-    let scale = Scale.new(tokens, filled, weights.len())
-    let (r, a) = (Ranker { best: Best { k } }, Asker {})
-    for i in 0..trees.len() {
-        let part = s.segment(i)
-        let t: view Tree = trees[i]
-        if t.nodes[t.top] is .Nothing { continue }
-        a.begin(s, finder, t)
-        if k > 0 { r.begin(t, work[i], tables[i], scale, weights) }
-        let n = 0u64
-        while a.next(t, mut work[i], part, n) is .Some(m) {
-            n = m + 1
-            let x = Place { part, from: (m << 16).to_u32() }
-            a.ask(s, finder, i, t, mut work[i], x)
-            found.total += a.count
-            if a.count > 0 && k > 0 { r.offer(t, mut work[i], x, tables[i], scale, a.bits, a.count) }
+    let scale: Option<Scale> = if k > 0 { .Some(Scale.new(tokens, filled, weights.len())) } else { .None }
+    let p = Scan { snapshot: s, finder, trees, tables, scale, weights, k, mark }
+    let workers = p.workers(work, searches)
+    let next = std.sync.Atomic.new(0u64)
+    let pieces: Vec<Share> = if workers == 1 { [p.alone(mut work)] } else {
+        std.tasks.run_workers<Share>(workers) { i => p.help(work, searches, next, i == 0) }
+    }
+    let out = Outcome {}
+    if mark {
+        for i in 0..trees.len() {
+            if trees[i].nodes[trees[i].top] is .Nothing { out.marked.push([]) }
+            else { out.marked.push(Vec.filled<u64>((s.segment(i).docs.to_u64() + 63) / 64, 0)) }
         }
     }
-    found.hits = r.best.ranked()
-    found
+    let best = Best { k }
+    for h in pieces {
+        out.found.total += h.total
+        for (i, n, bits) in h.marked {
+            for j in 0..std.num.min(1024, out.marked[i].len() - 1024 * n) { out.marked[i][1024 * n + j] = bits[j] }
+        }
+        if workers == 1 { out.found.hits = h.rank.best.ranked() }
+        else { for hit in h.rank.best.heap { best.offer(hit) } }
+    }
+    if workers > 1 { out.found.hits = best.ranked() }
+    out
 }
 
 /// Sets how often a leaf is in each of the rows.
