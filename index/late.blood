@@ -1,0 +1,176 @@
+namespace sic.index
+
+// Making a commit safe takes four syncs, which for a few documents is most of the work. A store whose owner has a
+// log of its own leaves them out if a commit is small: the new segments are written without a sync and the manifest
+// not at all. The owner gets both as one record for its log, and gives all records since the last durable commit back
+// when it opens the store again. Until then the old manifest and all files it names stay.
+//
+//   record   u64 generation, u32 length of the manifest, the manifest as JSON, then per segment
+//            u64 id, u32 length, its bytes
+
+/// Up to how many bytes of segments and manifest a commit is small.
+priv const SMALL: u64 = 256 << 10
+
+/// Opens an index as `Store.open` does, but leaves small commits to the owner's log. `records` are those of
+/// `Store.records` that the log has, oldest first. It may have some that a later durable commit made needless.
+pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes]) -> Store needs { std.sys.Fs } fails { Error } {
+    let saved = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.exists("$dir/manifest")?
+    } catch { e => fail io(e) }
+    let info = if saved { Manifest.read(dir)? } else { Manifest.new() }
+    let behind = false
+    if records.len() > 0 {
+        let r = std.bytes.Reader.new(records[records.len() - 1])
+        if (r.u64_le() ?? 0) > info.generation {
+            info = manifest_of(mut r)?
+            behind = true
+        }
+    }
+    let unsynced: Vec<u64> = []
+    if behind { for bytes in records { put_back(dir, info, bytes, mut unsynced)? } }
+    let state = Generation.open(dir, info.clone())?
+    if saved && !behind { info.collect(dir, false) }
+    let idle: Vec<Generation> = []
+    idle.push_linear(move state)
+    Store {
+        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, behind: behind || !saved, named: saved, unsynced })
+        writer: Shared.new_mutex(0u64), stops: Shared.new_atomic<u64>(0), logged: true
+    }
+}
+
+priv fn manifest_of(mut r: std.bytes.Reader) -> Manifest fails { Error } {
+    let n = (r.u32_le() ?? 0).to_u64()
+    let .Some(json) = r.take(n) else { fail damaged("commit record") }
+    try { std.json.decode_bytes<Manifest>(json)? } catch { _ => fail damaged("commit record") }
+}
+
+// Writes the segments of a record that are still part of the index, unless they made it to the disk.
+priv fn put_back(dir: str, info: Manifest, record: [u8], mut unsynced: Vec<u64>) needs { std.sys.Fs } fails { Error } {
+    let r = std.bytes.Reader.new(record)
+    let _ = r.skip(8)
+    let n = (r.u32_le() ?? 0).to_u64()
+    let _ = r.skip(n)
+    while r.remaining() > 0 {
+        let id = r.u64_le() ?? 0
+        let size = (r.u32_le() ?? 0).to_u64()
+        let .Some(bytes) = r.take(size) else { fail damaged("commit record") }
+        if !info.pieces.any({ p => p.id == id }) { continue }
+        let path = segment_path(dir, id)
+        let there = match try std.sys.Fs.read(path) { .Ok(old) => std.bytes.eq(old, bytes), .Err(_) => false }
+        if !there { write_part(path, bytes, false)? }
+        if !unsynced.contains(id) { unsynced.push(id) }
+    }
+}
+
+/// Takes the records of the commits since the last call. If there are none after a commit, everything is safe
+/// without the log, and it needs no record from before either.
+pub fn Store.records(s: Store) -> Vec<std.bytes.Bytes> {
+    Shared.with_mutex(s.pool) { mut p => std.mem.replace(mut p.records, []) }
+}
+
+/// Makes everything safe without the log.
+pub fn Store.settle(s: Store) needs { std.sys.Fs } fails { Error } {
+    let done: Result<Option<Error>, Error> = Shared.with_mutex(s.writer) { mut _ => try s.catch_up() }
+    if done? is .Some(e) { fail e }
+}
+
+priv fn Store.catch_up(s: Store) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    if !(Shared.with_mutex(s.pool) { mut p => p.behind }) { return .None }
+    let st = s.acquire()?
+    s.persist(move st)?
+}
+
+// Whether the next segment, of this size, may go without a sync, which is noted.
+fn Generation.is_late(mut st: Generation, bytes: u64) -> bool {
+    let late = st.late && bytes <= SMALL
+    if late { st.unsynced.push(st.info.next) }
+    late
+}
+
+/// Makes a new generation the current one. An error that's returned instead of failing means that
+/// it is, but may not survive a crash.
+fn Store.save(s: Store, move st: Generation) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    st.release_models()
+    let record = s.record(st)
+    if record is .Some(_) {
+        s.publish(move st, move record)
+        return .None
+    }
+    s.persist(move st)?
+}
+
+// The record of a small commit.
+priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
+    if !st.late { return .None }
+    let next = Shared.with_mutex(s.pool) { mut p => p.info.next }
+    if st.info.assets.any({ a => a.id >= next }) { return .None }
+    let manifest = std.json.encode(st.info)
+    let size = manifest.len()
+    for p in st.info.pieces {
+        if p.id < next { continue }
+        if !st.unsynced.contains(p.id) { return .None }
+        size += p.bytes
+    }
+    if size > SMALL { return .None }
+    let out = std.bytes.Bytes.with_capacity(size + 64)
+    out.push_u64_le(st.info.generation)
+    out.push_u32_le(manifest.len().to_u32())
+    out.push_str(manifest)
+    for i in 0..st.info.pieces.len() {
+        if st.info.pieces[i].id < next { continue }
+        out.push_u64_le(st.info.pieces[i].id)
+        out.push_u32_le(st.info.pieces[i].bytes.to_u32())
+        out.push_bytes(st.files[i].file.view_of())
+    }
+    .Some(move out)
+}
+
+priv fn Store.persist(s: Store, move st: Generation) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    let (next, unsynced, named) = Shared.with_mutex(s.pool) { mut p => (p.info.next, p.unsynced.clone(), p.named) }
+    unsynced.append_cloned(st.unsynced)
+    let result = try s.write_out(st, unsynced, st.info.next != next || unsynced.len() > 0)
+    if result is .Err(e) {
+        Generation.close(move st)
+        fail e.clone()
+    }
+    let committed = st.info.clone()
+    s.publish(move st, .None)
+    if result is .Ok(.Some(e)) { return .Some(e.clone()) }
+    // The name of a new index is safe once its parent is.
+    if !named { if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(s.dir) ?? "."))) is .Err(e) { return .Some(io(e)) } }
+    committed.collect(s.dir)
+    .None
+}
+
+priv fn Store.write_out(s: Store, st: Generation, unsynced: Vec<u64>, new_files: bool) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    for p in st.info.pieces { if unsynced.contains(p.id) { sync_part(segment_path(s.dir, p.id))? } }
+    st.info.save(s.dir, new_files)?
+}
+
+priv fn sync_part(path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadWrite) catch { e => fail io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail io(e) }
+}
+
+// With a record the generation is only in memory and in the segments that it names.
+priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes.Bytes>) {
+    let late = record is .Some(_)
+    let next = Pool { info: state.info.clone(), idle: [] }
+    if late { next.unsynced.append_cloned(state.unsynced) }
+    state.unsynced.clear()
+    next.behind = late
+    next.idle.push_linear(move state)
+    Shared.with_mutex(s.pool) { mut p =>
+        next.named = p.named || !late
+        next.records = std.mem.replace(mut p.records, [])
+        if std.mem.replace(mut record, .None) is .Some(bytes) {
+            next.records.push(move bytes)
+            for id in p.unsynced { if next.info.pieces.any({ x => x.id == id }) { next.unsynced.push(id) } }
+        } else { next.records.clear() }
+        std.mem.swap(mut p, mut next)
+    }
+    let Pool { idle, .. } = move next
+    drain(move idle)
+}
