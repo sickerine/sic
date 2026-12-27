@@ -62,7 +62,11 @@ def main():
         out = subprocess.run([program, 'encoder', made + '/model'], input=b'\n'.join(map(escape, asked)) + b'\n',
                              stdout=subprocess.PIPE, check=True).stdout
     theirs = unit(np.stack(theirs))
-    ours = unit(np.frombuffer(out, '<f4').reshape(theirs.shape))
+    ours = unit(np.frombuffer(out, '<f4').reshape(len(asked), -1))
+    if ours.shape != theirs.shape:
+        # These come turned, so only the angles between them can be compared.
+        ours, theirs = (x.astype('f8') @ x.T for x in (ours, theirs))
+        return print(os.path.basename(folder), len(asked), 'texts, largest difference of a cosine %.2e' % np.abs(ours - theirs).max())
     print(os.path.basename(folder), len(asked), 'texts, largest difference %.2e, smallest cosine %.8f'
           % (np.abs(ours - theirs).max(), (ours.astype('f8') * theirs).sum(1).min()))
 
