@@ -11,7 +11,7 @@
 
 ENGINE is one of engines/engines.py that runs as a server, SET `movies`, `hackernews` or `papers`. The first two have to be loaded
 with engines/run.py into the same WORK. `papers` are the 10.3 million of engines/race.py, in WORK/papers/sic and WORK/papers/elastic.
-Results are added to WORK/load/STEP-ENGINE-SET.json. ASKERS in the environment are the processors for the clients, such as 12-15;
+Results are added to WORK/load/STEP-ENGINE-SET.json, those of Elasticsearch with another HEAP than 2g beside them. ASKERS in the environment are the processors for the clients, such as 12-15;
 the server gets those of `taskset`. Linux, as root, see engines/machine.py.
 """
 import argparse, gc, glob, heapq, json, multiprocessing, os, re, resource, select, shutil, signal, socket, statistics, subprocess, sys, threading, time
@@ -21,7 +21,7 @@ sys.path[:0] = [HERE, HERE + "/engines"]
 WORK = os.environ.setdefault("WORK", os.path.expanduser("~/.cache/sic/work/engines"))
 DATA = os.environ.get("DATA", os.path.expanduser("~/.cache/sic/data"))
 import bench, flat, machine, questions, race, same
-from engines import APPS, ENGINES, Http
+from engines import APPS, ENGINES, HEAP, Http
 
 LEVELS = {"typos": [1, 4, 16, 64, 256, 1024, 4096], "exact": [1, 16, 256, 1024]}
 ROWS = {way: same.ROWS[way] for way in ("typos", "exact")}
@@ -551,7 +551,7 @@ def main():
     finally:
         engine.stop()
     os.makedirs(WORK + "/load", exist_ok=True)
-    path = f"{WORK}/load/{a.step}-{a.engine}-{a.set}.json"
+    path = f"{WORK}/load/{a.step}-{a.engine}{f' {HEAP}' if a.engine == 'elasticsearch' and HEAP != '2g' else ''}-{a.set}.json"
     runs = json.load(open(path)) if os.path.exists(path) else []
     json.dump(runs + [out], open(path, "w"), indent=1)
 

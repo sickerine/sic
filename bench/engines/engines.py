@@ -11,6 +11,8 @@ import machine
 APPS = os.environ.get("ENGINES", os.path.expanduser("~/.cache/sic/work/engines/app"))
 PORTS = int(os.environ.get("PORTS", 0))  # added to all ports but those of Vespa, to run beside others who use this
 
+HEAP = os.environ.get("HEAP", "2g")  # Elasticsearch's
+
 
 class Http:
     def __init__(self, port, headers={}):
@@ -171,11 +173,11 @@ class Elasticsearch(Engine):
         config = self.folder + "/config"
         if not os.path.exists(config):
             shutil.copytree(self.home + "/config", config)
-            open(config + "/jvm.options.d/heap.options", "w").write("-Xms2g\n-Xmx2g\n")
             open(config + "/elasticsearch.yml", "w").write(
                 f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: {self.port + 50}\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
                 "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
                 "cluster.routing.allocation.disk.threshold_enabled: false\nhttp.max_content_length: 200mb\n")
+        open(config + "/jvm.options.d/heap.options", "w").write(f"-Xms{HEAP}\n-Xmx{HEAP}\n")
         os.makedirs(self.data, exist_ok=True)
         subprocess.run(["chown", "-R", "engines:engines", self.folder], check=True)
 
