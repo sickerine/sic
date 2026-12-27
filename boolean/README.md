@@ -1,0 +1,63 @@
+# Boolean search
+
+`boolean` is a member of a search, in place of `q`. It says exactly which records to find, as people write searches in databases of literature:
+
+```json
+{
+  "boolean": "(\"heart failure\" OR cardiomyopath*) AND (exercise NEAR/3 train*) NOT title:protocol",
+  "filter": "publication_year >= 2015",
+  "limit": 10
+}
+```
+
+It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and on `/ask`, together with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. It can't be used together with a `q`, `hybrid`, `vector`, `media`, `personalize` or `rankingScoreThreshold`. Meilisearch has nothing like it.
+
+- **The number of records is exact.** `estimatedTotalHits` and `totalHits` aren't cut at `maxTotalHits`. That still limits which hits can be listed, so `totalPages` counts only the pages that can be reached. `"limit": 0` only counts.
+- **Nothing is left out.** `*` stands for all words there are, there are no typos, and no time limit changes the hits or their order.
+- **The best records come first**, by [BM25](../bm25/README.md) over everything in the search that isn't in a `NOT`. `_rankingScore` is that score, which can be above 1. Hits with the same score are in the order the records came. With `sort`, that alone decides, then the index's ranking rules.
+- **Words are found as they are written**, whatever their capitals and accents. On `/ask`, `"wordForms": true` lets words find their other English forms, but not those in quotes or with a `*`.
+
+## The language
+
+| | |
+|---|---|
+| `heart AND lung`, `heart lung` | Records with both. Next to each other means `AND`. |
+| `heart OR lung`, `heart \| lung` | Records with either. |
+| `heart NOT lung`, `heart AND NOT lung`, `NOT lung` | Records without `lung`. |
+| `(heart OR lung) AND care` | Brackets go first, then `NOT`, `AND` and `OR`. So `a OR b c` is `a OR (b AND c)`. |
+| `"heart failure"` | These words next to each other. |
+| `cardio*` | Words that begin with `cardio`. A `*` needs three letters before it. |
+| `wom?n`, `behavio*r` | `?` is one letter, `*` any letters or none. |
+| `"heart fail*"` | Both work in phrases too. |
+| `heart NEAR/3 lung` | At most three words between the two, in any order. `W/3` is the same, `PRE/3` wants them in this order, and `ADJ3` allows two words between, as in Ovid. `NEAR` alone is `NEAR/15`. |
+| `(heart OR "left ventricle") NEAR/3 fail*` | Each side is a word, a phrase or a group with `OR`. |
+| `title:heart`, `title:(heart OR lung)` | Only in this attribute, or those below it, as in `authors:`. It has to be one that can be searched. |
+
+Words in different attributes, or in different values of one, are never a phrase or near each other. Stop words of the index are left out of a search, but keep their place in a phrase. A sign that isn't part of a word parts two of them: `heart/lung` is `heart AND lung`. In quotes, with a `*` or beside `NEAR` such words belong together, so `"covid-19"` and `e-cigarette*` are phrases. An apostrophe, a dot or an underscore doesn't part a word: `alzheimer's` is found as such.
+
+A search with a mistake is refused with status 400 and the code `invalid_search_boolean`. The message says at which character: ``Index `papers`: Invalid `boolean`: The bracket at character 7 is never closed.`` Brackets can be nested 100 deep. An empty text finds every record.
+
+## Why it reads searches this way
+
+Databases disagree about details. Where they do, this follows [OpenAlex](https://openalex.org), by its [guide to searching](https://help.openalex.org) and by what its API answered on 27 December 2026.
+
+| Question | As in OpenAlex | Others |
+|---|---|---|
+| Are `and`, `or` and `not` operators? | Only in capitals. `heart and lung` searches for the word "and" too. | Many take them in any case. |
+| What goes first without brackets? | `NOT`, then `AND`, then `OR`. | PubMed goes from left to right, Scopus does `OR` first. |
+| What does a space mean? | `AND` | A phrase in Ovid. |
+| Is `covid-19` a phrase? | No, two words with `AND`, unless it's in quotes. | |
+| Is `-lung` the same as `NOT lung`? | No, it's the word `lung`. | It is in Google Scholar. |
+| Do words find their other forms? | OpenAlex has a search with and one without. This is the one without. | |
+
+It's different from OpenAlex in these ways:
+
+- **What can't be read is an error.** OpenAlex closes a bracket that was left open and ignores an operator at the end. In a search of a hundred terms, that finds the wrong records without a word.
+- **`NEAR/3` works inside a search.** OpenAlex writes `"heart lung"~3`, which only takes words. Here `~`, `[tiab]`, `.ti,ab.` and `TITLE-ABS-KEY(…)` are refused with a hint, rather than searched for as words.
+- **A `?` at the end of a word** is only a wildcard if the word is the whole search. Otherwise it's taken for the end of a question.
+
+## How it's checked
+
+`read.blood` makes a tree of terms from the text, `words.blood` a [`Clause`](../bm25/clause.blood) for the words of an index, and `bm25` finds it. `plain.blood` answers the same clause by going through the stored text of every record, one word after another. The tests make up nested searches of up to a few hundred terms over records that are added, changed and deleted, and both have to find the same records with the same scores in the same order. `conformance/boolean.py` checks it over HTTP together with everything else a search can have.
+
+The [comparison with Elasticsearch](../bench/boolean/) uses searches that reviewers published.
