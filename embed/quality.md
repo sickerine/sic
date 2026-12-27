@@ -1,6 +1,6 @@
 # Which model, and how small its vectors can be
 
-Measured to choose how to search all of OpenAlex by meaning. The choice: [mdbr-leaf-ir](https://huggingface.co/MongoDB/mdbr-leaf-ir) for documents in English, 384 numbers, kept in 64 bytes for finding and 96 more for a second look at the best 200, together with words. Other languages need another model.
+Measured to choose how to search all of OpenAlex by meaning. The choice: [mdbr-leaf-ir](https://huggingface.co/MongoDB/mdbr-leaf-ir) for documents in English, 384 numbers, kept in 64 bytes for finding and 96 more for a second look at the best 200, together with words. Other languages need another model: [bekko-embedding-v1-a8m](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m). Both are built in, see the [README](../README.md).
 
 ## How it was measured
 
@@ -46,6 +46,28 @@ The table above adds up two long lists. A search with `hybrid` does what Meilise
 - Adding up long lists wouldn't help either with these words: with Meilisearch's ranking instead of BM25 it reaches 42.7, no more than the vectors alone.
 - For whole sentences `matchingStrategy: frequency` finds more than the default `last`: by words alone 36.2 instead of 25.2 on scifact, 5.2 instead of 3.0 on scidocs, 15.1 instead of 11.3 on average.
 - The row for ratio 0.3 was worked out from the server's lists. Asked with other work on the computer, the server gave 24.9 on trec-covid: searches stopped by `searchCutoffMs` have lower scores by words, so vectors come in. With the cutoff at 50 ms it's 57.7. For all other rows the server and the lists agree within 0.1.
+
+## The built-in models in the server
+
+Four of the sets, each in an index of its own without a crowd (5,183, 3,633, 25,657 and 64,183 papers), asked of the server over HTTP with vectors in 72 and 100 bytes. "Exact" is what full vectors find without a server. These are smaller collections than above, so the numbers are higher.
+
+| | words | `english` 0.5 | `english` 1 | exact | `multilingual` 0.5 | `multilingual` 1 | exact |
+|---|---|---|---|---|---|---|---|
+| scifact | 37.7 | 69.4 | 70.2 | 70.6 | 70.2 | 69.8 | 70.0 |
+| nfcorpus | 25.7 | 36.3 | 36.5 | 36.6 | 34.0 | 33.1 | 33.2 |
+| scidocs | 4.7 | 19.0 | 19.5 | 19.8 | 18.8 | 19.3 | 19.4 |
+| litsearch | 1.1 | 42.3 | 48.7 | 50.3 | 39.1 | 46.1 | 46.4 |
+| mean | 17.3 | 41.8 | 43.7 | 44.3 | 40.5 | 42.1 | 42.3 |
+
+Without a server, the same 172 bytes against full vectors, by meaning alone:
+
+| | full | 72 bytes | 172 bytes | difference |
+|---|---|---|---|---|
+| `english`, the four sets | 44.3 | 41.6 to 42.0 | 43.9 to 44.2 | −0.1 ±0.3 to −0.5 ±0.3 |
+| `multilingual`, the four sets | 42.2 | 40.6 | 42.0 | −0.2 ±0.2 |
+| `multilingual`, Wikipedia in Arabic, Chinese, German, Japanese, Russian and Swahili | 59.5 | 56.0 | 59.1 | −0.4 ±0.5 |
+
+The first row was computed twice, with the vectors turned in two ways before they were made small. The tokenizer that comes with mdbr-leaf-ir stops at 128 tokens, and the model was made for 512. The built-in one reads 512. With 128 scifact falls from 70.2 to 65.1 and litsearch from 48.7 to 44.6.
 
 ## Smaller vectors
 

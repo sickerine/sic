@@ -106,11 +106,13 @@ of retrievable manual vectors and the path for small live sets.
   + 4 bytes. The mean projection adds four bytes per leaf. No original
   vectors are retained in this mode.
 
-With the experimental `{"source":"builtIn"}` embedder, the index trains
-one table from up to 98,304 generated vectors in the first run. Only
-this pinned local model uses paired lists (`SCL2`). The list count
+With a `{"source":"builtIn"}` embedder, the index trains one table from
+up to 98,304 generated vectors in the first run. Only its two models use
+paired lists (`SCL2`). The list count
 depends on that sample, up to 4,096. A small first write may therefore
-leave few lists. With at most 128 lists every query scans all of them.
+leave few lists. With at most 128 lists every query scans all of them,
+72 MB for a million vectors. The table stays until the embedder is removed
+or gets another `model`.
 The index keeps user-supplied vectors, remote results, binary values
 and failed rows in ordinary parts. It separates those rows even when
 they arrive with local results in the same batch. Check `clustered`
@@ -207,5 +209,5 @@ combined scores. The best 200 can change places. Later ranks stay put.
 With one live physical row per document, the second file receives at
 most 200 100-byte reads. A record can straddle two pages, and a word-only
 hit can also fault in the upper bits from the primary lists. The shared
-filter lookup takes eight bytes of memory per vector. This path is
-opt-in at the package boundary. The Meilisearch route still uses `hybrid`.
+filter lookup takes eight bytes of memory per vector. The server refines
+this way but joins the two lists with `hybrid`, as Meilisearch does.

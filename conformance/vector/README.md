@@ -46,6 +46,15 @@ plus two inputs, one-at-a-time requests, reserved characters, authorization
 and custom headers, 429 and 503 recovery, repeated 429s and terminal 401.
 No credentials or remote inference service are required.
 
+`local.py` puts the built-in model through updates, a dump and a snapshot over
+HTTP. `broken.py` kills the server at random moments of uploads and merges, or
+lets its disk run full, and checks that every document is as it was sent last
+and has the vector that the model makes of it. Both start with the path of the
+server and can take the prepared file of the model.
+
+[embed/built_in.py](../embed/built_in.py) measures what the built-in models
+cost and find, over HTTP.
+
 ## Measurements
 
 These are independent random queries and synthetic vectors, with each
