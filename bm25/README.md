@@ -14,7 +14,9 @@ Start sic with `--experimental-ask` to enable `POST /indexes/{uid}/ask`. Without
 }
 ```
 
-A hit must contain at least one question word in the searchable fields. The index's tokenizer and stop words apply. With **`wordForms`** (a boolean, default `true`), English questions leave out common function words and group inflections by the [English Snowball algorithm](https://snowballstem.org/algorithms/english/stemmer.html). A document containing both “plant” and “plants” counts once toward the family's document frequency. Both occurrences count toward its term frequency. Set `wordForms` to `false` to search the exact normalized words, including common words. Use `locales` to specify the language. Without a specified language English rules apply. Other languages use exact words.
+By default a word hit must contain at least one question word in the searchable fields. The index's tokenizer and stop words apply. With **`wordForms`** (a boolean, default `true`), English questions leave out common function words and group inflections by the [English Snowball algorithm](https://snowballstem.org/algorithms/english/stemmer.html). A document containing both “plant” and “plants” counts once toward the family's document frequency. Both occurrences count toward its term frequency. Set `wordForms` to `false` to search the exact normalized words, including common words. Use `locales` to specify the language. Without a specified language English rules apply. Other languages use exact words.
+
+Set `matchingStrategy` to `"all"` to require every remaining word. With `wordForms` enabled, any spelling of each family qualifies. This restricts the word results without changing their BM25 scores. Both `"last"` (the default) and `"frequency"` accept any question word. In a hybrid question this setting applies to the word list only.
 
 Use `offset`, `limit`, `filter`, `attributesToRetrieve`, `attributesToHighlight`, `highlightPreTag`, `highlightPostTag`, `showMatchesPosition`, `attributesToCrop`, `cropLength`, `cropMarker` and `showRankingScore` as on `/search`. Unsupported fields return 400. A question with no searchable words has no hits. The response has the usual `hits` and `estimatedTotalHits`, capped at the index's `maxTotalHits`. A higher `_rankingScore` means a better match within this question. Raw BM25 scores can exceed one.
 
@@ -25,6 +27,8 @@ Intermediate ratios use reciprocal rank fusion. For ratio *r*, a word hit contri
 ## How it works
 
 The scorer uses BM25 with k1 = 1.2 and b = 0.75. Each question recomputes document frequencies and average length across all live rows with searchable text. Filters restrict eligible hits. The scorer adds term contributions in fixed-point integers and converts the sum to a score once. Changing the page size can change the order of those additions without changing the score. Each block of 128 postings stores its shortest length code and its greatest term frequency. These give a safe upper bound under the current average, even after documents are added or removed.
+
+The scorer counts the union of a family's spellings before it computes rarity. It merges frequencies in windows of 65,536 records. If the combined lists fit in that space it handles the whole segment at once. It keeps at most one window of merged rows per question word, regardless of how many records match. A single spelling stays in the segment and needs no merged rows.
 
 The worker prepares an optional `.seg.ask` file for each new or merged segment when the option is enabled. A first question builds any missing files and replaces invalid ones. If writing fails, the scorer can still use memory. These files can be discarded when the server is stopped. They are excluded from snapshots and dumps. To find other spellings, the scorer walks a range of the segment dictionary and checks each candidate's stem. It remembers at most 256 recent families per segment.
 

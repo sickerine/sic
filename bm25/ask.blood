@@ -38,14 +38,15 @@ pub struct Answer {
 }
 
 /// Finds the best k live documents, even when segments overlap after updates.
-pub fn Cache.ask(mut c: Cache, s: sic.index.Snapshot, q: Question, finder: Option<sic.filter.Finder>, k: u64, maximum: u64) -> Answer needs { std.sys.Fs } {
+pub fn Cache.ask(mut c: Cache, s: sic.index.Snapshot, q: Question, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, mode: Mode = .Any) -> Answer needs { std.sys.Fs } {
     if q.words.is_empty() || maximum == 0 { return Answer {} }
     let ids = c.prepare(s)
     let groups = c.groups(s, ids, q)
-    c.answer(s, ids, groups, finder, std.num.min(k, maximum), maximum)
+    c.answer(s, ids, groups, finder, std.num.min(k, maximum), maximum, mode)
 }
 
-fn Cache.answer(c: Cache, s: sic.index.Snapshot, ids: [u64], groups: [Vec<str>], finder: Option<sic.filter.Finder>, k: u64, maximum: u64, mode: Mode = .Any) -> Answer {
+fn Cache.answer(c: Cache, s: sic.index.Snapshot, ids: [u64], groups: [Vec<str>], finder: Option<sic.filter.Finder>, k: u64, maximum: u64, strategy: Mode = .Any) -> Answer {
+    let mode = if groups.len() == 1 { Mode.Any } else { strategy }
     let (tokens, filled) = (0u64, 0u64)
     for i in 0..ids.len() {
         let (n, rows) = c.files[ids[i]].table().live(s.segment(i))
@@ -55,19 +56,19 @@ fn Cache.answer(c: Cache, s: sic.index.Snapshot, ids: [u64], groups: [Vec<str>],
     let a = Answer {}
     if filled == 0 { return a }
     let scale = Scale.new(tokens, filled, groups.len())
-    let postings: Vec<Vec<Posting>> = []
+    let lists: Vec<Posting> = [Posting {} for _ in groups]
     let df = Vec.filled<u64>(groups.len(), 0)
+    let bits: Vec<u64> = []
     for i in 0..ids.len() {
-        let lists: Vec<Posting> = []
+        let part = s.segment(i)
         for j in 0..groups.len() {
-            let (list, count) = Posting.new(s.segment(i), groups[j], scale, c.files[ids[i]].table())
-            df[j] += count
-            lists.push(move list)
+            lists[j].open(part, groups[j])
+            df[j] += lists[j].frequency(part, mut bits)
         }
-        postings.push(move lists)
     }
     let weights: Vec<f32> = []
     for n in df {
+        if mode is .All && n == 0 { return Answer {} }
         let weight = if n == 0 { 0.0f32 } else { term_weight(n.to_u32(), filled.to_u32()) }
         weights.push(weight)
         a.ceiling += weight
@@ -79,30 +80,41 @@ fn Cache.answer(c: Cache, s: sic.index.Snapshot, ids: [u64], groups: [Vec<str>],
     best.begin(k)
     let room = sic.filter.Room.new()
     let within: Vec<u8> = []
+    let scratch: Vec<(u32, u32)> = []
     for i in 0..ids.len() {
         let part = s.segment(i)
-        let x = Index { docs: part.docs, part, table: c.files[ids[i]].table(), scale, lists: postings[i] }
-        within.clear()
-        if finder is .Some(f) { f.rows(s, i, mut room, mut within) }
+        let table = c.files[ids[i]].table()
         let dead = part.removed()
-        if dead.len() > 0 {
-            if within.is_empty() { within = Vec.filled<u8>(dead.len() * 8, 255) }
-            for j in 0..dead.len() {
-                if dead[j] == 0 { continue }
-                for b in 0..8 {
-                    let mask = ((dead[j] >> (8*b)) & 255).to_u8()
-                    within[8*j+b] &= 255 - mask
-                }
-            }
+        let windows = finder.is_some() || !dead.is_empty()
+        for j in 0..groups.len() {
+            lists[j].open(part, groups[j])
+            if lists[j].needs_windows() { windows = true }
         }
-        if a.total < maximum {
-            let left = maximum - a.total
-            a.total += if mode is .All { x.count_all(within, left) } else { x.count(within, left) }
-        }
+        if mode is .All && lists.any({ p => p.members.is_empty() }) { continue }
         local.begin(k)
         // A tie can displace an earlier segment's hit if the global number is smaller.
         local.floor = best.floor / SLACK
-        local.search(x, 0, weights, mode, within)
+        let from = 0u32
+        while from < part.docs {
+            let n = if windows { std.num.min(WINDOW, part.docs - from) } else { part.docs }
+            let end = from + n
+            within.clear()
+            if finder is .Some(f) { f.rows(s, i, from, n, mut room, mut within) }
+            if !dead.is_empty() {
+                if within.is_empty() { for _ in 0..sic.index.run_size(n) { within.push(255) } }
+                for j in 0..(n.to_u64()+63)/64 {
+                    let word = dead[(from.to_u64() >> 6) + j]
+                    if word == 0 { continue }
+                    for b in 0..8 { within[8*j+b] &= 255 - ((word >> (8*b)) & 255).to_u8() }
+                }
+            }
+            for j in 0..lists.len() { lists[j].window(part, from, end, scale, table, mut scratch) }
+            let x = Index { from, docs: end, part, table, scale, lists }
+            let left = maximum - a.total
+            if mode is .Any && left > 0 { a.total += x.count(within, left, mut bits) }
+            a.total += local.search(x, 0, weights, mode, within, left)
+            from = end
+        }
         for hit in local.heap {
             let h = Hit { score: hit.score, segment: 0, doc: part.global(hit.doc) }
             if best.heap.len() < k || worse(best.heap[0], h) { best.keep(h) }
@@ -113,49 +125,31 @@ fn Cache.answer(c: Cache, s: sic.index.Snapshot, ids: [u64], groups: [Vec<str>],
 }
 
 /// Stop as soon as the reported count has reached the pagination cap.
-fn Index.count(x: Index, within: [u8], limit: u64) -> u64 {
+fn Index.count(x: Index, within: [u8], limit: u64, mut seen: Vec<u64>) -> u64 {
     if within.is_empty() && x.lists.len() == 1 { return std.num.min(limit, x.lists[0].len()) }
-    let seen = Vec.filled<u64>((x.docs.to_u64() + 63) / 64, 0)
-    let (rows, more) = ([0u32; 128], [0u32; 128])
-    for r in x.lists {
-        if r.rows is .Some(list) && list.mark_contiguous(x.part, mut seen) { continue }
-        for b in 0..(r.len() + BLOCK - 1) / BLOCK {
-            for j in 0..r.read(x.part, b, mut rows, mut more) {
-                let row = rows[j].to_u64()
-                seen[row >> 6] |= 1u64 << (row & 63)
+    let total = 0u64
+    let from = x.from
+    while from < x.docs {
+        let end = from + std.num.min(COUNT_SPAN, x.docs - from)
+        reset_bits(mut seen, end - from)
+        for r in x.lists {
+            if r.rows is .Some(list) { mark(x.part, list, from, end, mut seen) }
+            else {
+                for pair in r.combined {
+                    if pair.0 < from { continue }
+                    if pair.0 >= end { break }
+                    let row = (pair.0 - from).to_u64()
+                    seen[row >> 6] |= 1u64 << (row & 63)
+                }
             }
         }
-    }
-    let total = 0u64
-    for i in 0..seen.len() {
-        let bits = seen[i]
-        if !within.is_empty() { bits &= std.bytes.load_u64_le(within, i * 8) }
-        total += bits.popcount()
+        for i in 0..seen.len() {
+            let bits = seen[i]
+            if !within.is_empty() { bits &= std.bytes.load_u64_le(within, i * 8) }
+            total += bits.popcount()
+        }
         if total >= limit { return limit }
+        from = end
     }
     total
-}
-
-/// Looks up the documents of the rarest word in the lists of the others.
-fn Index.count_all(x: Index, within: [u8], limit: u64) -> u64 {
-    let order: Vec<u64> = [i for i in 0..x.lists.len()]
-    if order.is_empty() { return 0 }
-    for i in order { if x.lists[i].len() == 0 { return 0 } }
-    order.sort_by { a, b => x.df(a).cmp(x.df(b)) }
-    let cursors: Vec<Cursor> = [Cursor.new() for _ in order]
-    let docs: [u32; 128] = [0; 128]
-    let scores: [i64; 128] = [0; 128]
-    for i in 0..order.len() {
-        cursors[i].open(x, order[i], 1.0f32)
-    }
-    let found = 0u64
-    for b in 0..cursors[0].blocks {
-        cursors[0].enter(x, b)
-        cursors[0].load(x)
-        let n = cursors[0].gather(x, 0, END - 1, 1.0f32, 0.0f32, mut docs, mut scores)
-        for i in 1..order.len() { n = cursors[i].refine(x, n, 1.0f32, 0.0f32, true, mut docs, mut scores) }
-        if within.len() == 0 { found += n } else { for i in 0..n { if has(within, docs[i]) { found += 1 } } }
-        if found >= limit { return limit }
-    }
-    found
 }
