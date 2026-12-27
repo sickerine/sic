@@ -114,6 +114,8 @@ They need a Meilisearch 1.60.1. Every one takes `--seed` and prints what differs
 - `conformance/tasks/both.py MEILISEARCH SIC`: random tasks, with everything that comes of them. `--vectors`, `--dumps` and `--kill` add those.
 - `conformance/tasks/keys.py MEILISEARCH SIC`: what keys and tenant tokens may do.
 - `conformance/tasks/crash.py SIC`: kills during long tasks, exports, dumps, snapshots and starts from them.
+- `conformance/tasks/crash_large.py SIC FILE...`: kills while a large index loads, learns, joins and changes.
+- `conformance/tasks/moving.py MEILISEARCH SIC FILE...`: moves a large Meilisearch over with a dump and compares everything.
 - `conformance/tasks/scripts.py MEILISEARCH SIC`: functions that edit documents.
 
 `bench/tasks.py SERVER...` measures tasks a second, how long one document takes, and starts.
