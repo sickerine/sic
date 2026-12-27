@@ -35,7 +35,7 @@ It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and
 | `title:heart`, `title:(heart OR lung)` | Only in this attribute, or those below it, as in `authors:`. It has to be one that can be searched. |
 | `title,abstract:(heart OR lung)` | In either of them. |
 
-Words in different attributes, or in different values of one, are never a phrase or near each other. Stop words of the index are left out of a search, but keep their place in a phrase. A sign that isn't part of a word parts two of them: `heart/lung` is `heart AND lung`. In quotes, with a `*` or beside `NEAR` such words belong together, so `"covid-19"` and `e-cigarette*` are phrases. An apostrophe, a dot or an underscore doesn't part a word: `alzheimer's` is found as such.
+Words in different attributes are never a phrase or near each other. For `NEAR`, a full stop, a semicolon, a comma before a space or the next value of an attribute counts as seven words, so `NEAR/7` and above can reach over them. Stop words of the index are left out of a search, but keep their place in a phrase. A sign that isn't part of a word parts two of them: `heart/lung` is `heart AND lung`. In quotes, with a `*` or beside `NEAR` such words belong together, so `"covid-19"` and `e-cigarette*` are phrases. An apostrophe, a dot or an underscore doesn't part a word: `alzheimer's` is found as such.
 
 A search with a mistake is refused with status 400 and the code `invalid_search_boolean`. The message says at which character: ``Index `papers`: Invalid `boolean`: The bracket at character 7 is never closed.`` Brackets can be nested 100 deep. An empty text finds every record.
 
