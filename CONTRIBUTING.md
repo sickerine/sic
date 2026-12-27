@@ -6,9 +6,10 @@ Please open an issue before you write a larger change, so that nobody does the s
 
 ## Build and run
 
-[Install Blood](https://github.com/anomalyco/blood#get-started). It fetches the version named in [workspace.blood](workspace.blood) by itself. Then, in this folder:
+[Install Blood](https://github.com/anomalyco/blood#get-started). Then, in this folder:
 
 ```sh
+BLOOD_TOOLCHAIN_AUTO=1 blood pkg fetch    # once: the version of Blood that sic is built with, and libraries
 blood build --release sic.server.main -o ./sic-server
 ./sic-server --db-path data --http-addr 127.0.0.1:7700
 ```
