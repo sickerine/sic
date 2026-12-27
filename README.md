@@ -1,8 +1,22 @@
 # sic
 
-A search engine written from scratch in [Blood](https://github.com/anomalyco/blood). The aim is a drop-in replacement for Meilisearch: the same API, the same answers, a fraction of the time and the disk space.
+An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-It isn't usable yet: no release, and its files may still change. [DESIGN.md](DESIGN.md) says how it works and where it's going, and [AGENTS.md](AGENTS.md) how to work on it.
+**Don't use it for real work yet.** There is no release, and the format of its files may still change.
+
+<!-- short -->
+| 100,000 papers | Meilisearch 1.60.1 | sic | sic is |
+|---|---:|---:|---:|
+| a typical search for 2 to 4 words | 5.44 ms | 2.00 ms | 2.7× faster |
+| ready to search | 29.9 s | 5.86 s | 5.1× faster |
+| on disk | 1,609 MB | 66.5 MB | 24× smaller |
+<!-- end -->
+
+It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead in ordinary searches, and some unusual searches take much longer than in Meilisearch.
+
+**On this page:** [Where it stands](#where-it-stands) · [What each can do](#what-each-can-do) · [How fast it is](#how-fast-it-is) · [Search by meaning](#search-by-meaning-without-a-service) · [Licence](#licence)
+
+**More:** [How it works](DESIGN.md) · [Build it, test it, report a problem](CONTRIBUTING.md)
 
 ## Where it stands
 
@@ -32,28 +46,28 @@ It isn't usable yet: no release, and its files may still change. [DESIGN.md](DES
 
 ## What each can do
 
-| | sic | Meilisearch 1.60.1 | Elasticsearch 9.5 |
-|---|---|---|---|
-| **sic can, and one of them can't** | | | |
-| Works with Meilisearch's SDKs, settings and dumps | yes | yes | no |
-| Finds words with typos and unfinished words without being told | yes | yes | asked for in each query |
-| [Boolean search](boolean/README.md): AND, OR, NOT, brackets, wildcards, distance | yes | no | yes |
-| Ranking by BM25, for questions | yes, experimental | no | yes |
-| Finds other forms of a word (*study*, *studies*) | English, experimental | no | many languages |
-| Runs as one program without anything else | 39 MB | 356 MB (9.1×) | needs Java, which it brings along |
-| **All three can** | | | |
-| Facets, filters, sorting, places on a map, several indexes at once | yes | yes | yes |
-| Ranking by meaning, alone or mixed with words | yes | yes | yes |
-| A model for that inside the server | yes | yes | with the right subscription |
-| **sic can't yet** | | | |
-| Splitting German compounds | no | yes | with a word list of your own |
-| TLS in the server | no | yes | yes |
-| Snapshots straight to S3 | no | Enterprise Edition | yes |
-| A page to try searches in | no | yes | Kibana, a program of its own |
-| Counts and groups of any kind | facets, smallest and largest | facets, smallest and largest | yes |
-| One index over several machines | no | Enterprise Edition | yes |
+| | sic | Meilisearch | Elasticsearch |
+|---|:---:|:---:|:---:|
+| Works with Meilisearch's SDKs, settings and dumps | ✅ | ✅ | ❌ |
+| Finds misspelled and unfinished words by default | ✅ | ✅ | ❌ |
+| Facets, filters and sorting | ✅ | ✅ | ✅ |
+| Places on a map | ✅ | ✅ | ✅ |
+| Several indexes in one search | ✅ | ✅ | ✅ |
+| Ranking by meaning, alone or mixed with words | ✅ | ✅ | ✅ |
+| A model for that inside the server | ✅ | ✅ | ✅ ¹ |
+| [Boolean search](boolean/README.md) with brackets, wildcards and distance | ✅ | ❌ | ✅ |
+| Runs as one program without anything else | ✅ | ✅ | ❌ |
+| Ranking by BM25, for questions | ✅ ² | ❌ | ✅ |
+| Finds other forms of an English word (*study*, *studies*) | ✅ ² | ❌ | ✅ |
+| The same in other languages | ❌ | ❌ | ✅ |
+| Counts and groups of any kind, beyond facets | ❌ | ❌ | ✅ |
+| Splits German compounds | ❌ | ✅ | ✅ ³ |
+| TLS in the server | ❌ | ✅ | ✅ |
+| A page to try searches in | ❌ | ✅ | ✅ ⁴ |
+| Snapshots straight to S3 | ❌ | ✅ ⁵ | ✅ |
+| One index over several machines | ❌ | ✅ ⁵ | ✅ |
 
-The word lists in [dictionaries](dictionaries/README.md) come from PyThaiNLP, ICU, jieba, UniDic and mecab-ko-dic, each under its own licence.
+Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ With a word list of your own. ⁴ Kibana, a program of its own. ⁵ Only in the Enterprise Edition.
 
 ## How fast it is
 
