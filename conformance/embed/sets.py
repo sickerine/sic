@@ -1,5 +1,8 @@
-"""Public judged sets of scientific papers: scifact, nfcorpus, scidocs, litsearch, trec-covid, and
-CURE in English, Spanish and French (cure-en, cure-es, cure-fr; for research only, CC BY-NC).
+"""Public judged sets. Scientific papers in English: scifact, nfcorpus, scidocs, litsearch, trec-covid.
+In other languages: neuclir-zh and neuclir-en (abstracts in Chinese, asked in Chinese or English), CURE asked
+in English, Spanish and French (cure-en, cure-es, cure-fr; for research only, CC BY-NC), and miracl-ar to
+miracl-zh, passages of Wikipedia in 18 languages: 200 questions, all passages judged for them, and others up
+to 50,000.
 
 `load(name)` gives lists that belong together: `title`, `text` and `ids` of the documents; `query`, `qid`,
 `judged` (document number to grade) and `skip` (the document a question is itself, never counted as found)
@@ -24,8 +27,50 @@ def download(name):
             file = f'{language}-{kind}/all-00000-of-00001.parquet'
             return pandas.read_parquet(hf_hub_download('mteb/CUREv1', file, repo_type='dataset')).to_dict('records')
         return part('corpus', 'en'), part('queries', name[5:]), part('qrels', name[5:])
+    if name.startswith('neuclir-'):
+        return neuclir({'zh': 'zho', 'en': 'eng'}[name[8:]])
+    if name.startswith('miracl-'):
+        return miracl(name[7:])
     return [load_dataset('mteb/' + name, part)[split]
             for part, split in (('corpus', 'corpus'), ('queries', 'queries'), ('default', 'test'))]
+
+
+def neuclir(language):
+    import gzip
+    import json
+    from huggingface_hub import hf_hub_download
+
+    def lines(file):
+        with open(hf_hub_download('neuclir/tech', 'data/' + file, repo_type='dataset')) as rows:
+            return [row.rstrip('\n') for row in rows]
+    with gzip.open(hf_hub_download('neuclir/csl', 'data/csl.jsonl.gz', repo_type='dataset')) as rows:
+        corpus = [{'_id': d['doc_id'], 'title': d['title'], 'text': d['abstract']} for d in map(json.loads, rows)]
+    queries = [dict(zip(('_id', 'text'), row.split('\t'))) for row in lines(language + '.tsv')]
+    grades = [row.split() for row in lines('qrels.gains.txt')]
+    return corpus, queries, [{'query-id': q, 'corpus-id': d, 'score': int(grade)} for q, _, d, grade in grades]
+
+
+def miracl(language):
+    import random
+    import pandas
+    from huggingface_hub import hf_hub_download
+
+    def part(kind):
+        file = f'{language}-{kind}/dev-00000-of-00001.parquet'
+        rows = pandas.read_parquet(hf_hub_download('mteb/MIRACLRetrievalHardNegatives', file, repo_type='dataset'))
+        return rows.rename(columns={'id': '_id'}).to_dict('records')
+    corpus, queries, grades = part('corpus'), part('queries'), part('qrels')
+    pick = random.Random(3)
+    answered = {row['query-id'] for row in grades if row['score'] > 0}
+    queries = [row for row in queries if row['_id'] in answered]
+    pick.shuffle(queries)
+    asked = {row['_id'] for row in queries[:200]}
+    grades = [row for row in grades if row['query-id'] in asked]
+    judged = {row['corpus-id'] for row in grades}
+    others = [row['_id'] for row in corpus if row['_id'] not in judged]
+    pick.shuffle(others)
+    kept = judged | set(others[:50000 - len(judged)])
+    return [row for row in corpus if row['_id'] in kept], queries, grades
 
 
 def build(name):
