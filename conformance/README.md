@@ -52,6 +52,12 @@ It holds that many uploads open that send a little at a time, and answers that a
 
 It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same, and their number about the same.
 
+## Folders that aren't its own
+
+    server/folders.py MEILISEARCH BINARY
+
+It starts sic on Meilisearch's data, on a folder of something else, on data that has lost its log and on data that another server is using, plainly and with every kind of import, and compares each file before and after. It also imports files that break off, and starts again after `kill -9`.
+
 ## An hour of use
 
     server/endurance.py BINARY --minutes 60 --records 50000
