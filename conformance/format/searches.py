@@ -1,7 +1,7 @@
 """Compares what two servers mark, crop and place in the hits of the same searches, with typos and
 beginnings of words, where it depends on the words that a search takes for matches.
 
-usage: searches.py MEILISEARCH SIC FOLDER [--seed N] [--documents N] [--queries N] [--show N]
+usage: searches.py MEILISEARCH SIC FOLDER [--seed N] [--documents N] [--words N] [--queries N] [--show N]
 
 Both are started on free ports with their databases in FOLDER, which has to be new or empty. Only
 hits that both found are compared.
@@ -12,7 +12,7 @@ import argparse, collections, json, random, sys
 from compare import Server, differences
 
 LETTERS = "aabcdeeilmnoorrsttu"
-OTHERS = ["こ", "の", "度", "クーポン", "で", "無料", "スパゲッティー", "カンー", "ラッーメン", "ガラス", "頂きました", "化妆", "包", "中国", "人民", "한국어", "의", "형태", "ภาษา", "ไทย", "jump。", "Ærø", "straße", "ﬁt"]
+OTHERS = ["こ", "の", "度", "クーポン", "で", "無料", "スパゲッティー", "カンー", "ガラス", "頂きました", "化妆", "包", "中国", "人民", "한국어", "의", "형태", "ภาษา", "ไทย", "jump。", "Ærø", "straße", "ﬁt"]
 BETWEEN = [" "] * 14 + [", ", ". ", "-", "'", "。", "\n"]
 
 
@@ -30,11 +30,12 @@ def main():
         a.add_argument(x)
     a.add_argument("--seed", type=int, default=1)
     a.add_argument("--documents", type=int, default=200)
+    a.add_argument("--words", type=int, default=40, help="how many different words; from about 1500 on many beginnings are common")
     a.add_argument("--queries", type=int, default=2000)
     a.add_argument("--show", type=int, default=3)
     a = a.parse_args()
     r = random.Random(a.seed)
-    words = ["".join(r.choice(LETTERS) for _ in range(r.randint(2, 10))) for _ in range(40)]
+    words = ["".join(r.choice(LETTERS) for _ in range(r.randint(2, 10))) for _ in range(a.words)]
     # Words that are close to one another.
     words += [change(r, w) for w in words for _ in range(3)]
     words += [r.choice(words) + r.choice(words) for _ in range(20)] + OTHERS * r.choice([1, 1, 8])
@@ -42,8 +43,10 @@ def main():
     def text():
         return "".join(r.choice(words) + r.choice(BETWEEN) for _ in range(r.choice([2, 6, 20])))
 
-    documents = [{"id": i, "t": text(), "u": [text() for _ in range(r.randint(0, 2))]} for i in range(a.documents)]
+    documents = [{"id": i, "n": r.randrange(6), "t": text(), "u": [text() for _ in range(r.randint(0, 2))]} for i in range(a.documents)]
     settings = {"synonyms": {w: [" ".join(r.sample(words, r.randint(1, 2)))] for w in r.sample(words, 5)}, "stopWords": r.sample(words, 2),
+                "filterableAttributes": ["n"], "sortableAttributes": ["n"], "searchableAttributes": ["t", "u"],
+                "rankingRules": r.sample(["words", "sort", "typo", "proximity"], 4) + ["attribute", "exactness"],
                 "typoTolerance": {"minWordSizeForTypos": r.choice([{"oneTypo": 5, "twoTypos": 9}, {"oneTypo": 3, "twoTypos": 5}])}}
     servers = []
     try:
@@ -55,7 +58,7 @@ def main():
             s.do("POST", "/indexes/a/documents", documents)
         asked = right = 0
         for _ in range(a.queries):
-            q = " ".join(change(r, r.choice(words)) for _ in range(r.randint(1, 3)))
+            q = " ".join(change(r, r.choice(words)) for _ in range(r.randint(1, 4)))
             if r.random() < 0.1:
                 q = f'"{q}"'
             if r.random() < 0.2:
@@ -64,6 +67,14 @@ def main():
                     "matchingStrategy": r.choice(["last", "all", "frequency"])}
             if r.random() < 0.3:
                 wish |= {"attributesToCrop": ["t"], "cropLength": r.choice([1, 3, 10])}
+            if r.random() < 0.3:
+                wish["filter"] = f"n = {r.randrange(6)}"
+            if r.random() < 0.3:
+                wish["sort"] = [r.choice(["n:asc", "n:desc"])]
+            if r.random() < 0.3:
+                wish |= {"offset": r.choice([1, 3, 20]), "limit": r.choice([1, 5, 50])}
+            if r.random() < 0.3:
+                wish["showRankingScore"] = True
             theirs, ours = ({h["id"]: h for h in s.ask("POST", "/indexes/a/search", wish)["hits"]} for s in servers)
             wrong = False
             for k in theirs.keys() & ours.keys():

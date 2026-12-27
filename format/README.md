@@ -17,4 +17,6 @@ f.document(splitter, doc, { name => languages of the field }, mut out)
 
 Things that look odd are Meilisearch's: numbers become strings in `_formatted`, of several values of a field only the last with matches has places, and if every match is a phrase longer than the window the whole text can be shown.
 
-`conformance/format/compare.py` compares it with a real Meilisearch on random documents, settings and searches without typos. `conformance/format/searches.py` compares what the whole server marks, with typos and in languages without spaces.
+One of its faults isn't copied: the `length` of a match on Japanese with a long vowel after ッ, as in ラッーメン, is that of the whole word here, and three bytes less there.
+
+`conformance/format/compare.py` compares it with a real Meilisearch on random documents, settings and searches without typos. `conformance/format/searches.py` compares what the whole server marks, with typos, filters, sorting and later pages, and in languages without spaces.
