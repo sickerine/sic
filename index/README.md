@@ -118,15 +118,15 @@ they do one step for all words in all segments before the next step. `sic.rank.a
 three a search needs.
 
 Ranking can't reach the disk, but only it knows which rows are read last. It says so with these, which look at eight places
-and, if two of them took long, leave a note for another thread:
+and, if one of them took long, leave a note for another thread:
 
 ```blood
 s.expect_lists(words: [Postings], some: [u64], docs: [u32], positions: bool, counts: bool) -> bool
 s.expect_records(docs: [u32]) -> bool
-p.expect(s, w: Window, bits: [u64]) -> bool       // The word counts of the rows with this word.
+p.expect(s, n: u64, bits: [u64]) -> u64           // The word counts of rows with this word, and from which window on to call it again.
 Store.hinting(store, sink: Sink<Upcoming>) -> Store  // Where the notes go. Without it nothing is said.
-store.follow(note, doubt: mut bool)               // Requests it all. After a note about nothing that was missing, only if
-                                                  // some of eight other places are.
+store.follow(note, useless: mut u64)              // Requests it all. After eight in a row about nothing that was missing,
+                                                  // only if some of eight other places are.
 ```
 
 A note that's late, dropped or about an older generation changes nothing but the time.
