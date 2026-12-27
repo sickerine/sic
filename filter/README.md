@@ -56,6 +56,14 @@ each segment. Ranking uses it for searches with words.
 `rules.count(snapshot, faceting, patterns, found)` counts the values of the documents found, and `find_values` looks for values
 by their beginning, with typos. Both ask the windows from several threads.
 
+- Values are counted by place. Names are read last, only for the values that are answered, and in the order of the column, so that
+  no group of values is read twice.
+- Values that are just as frequent come in the order in which Meilisearch's tree gives them. How many documents a group of its tree has
+  is counted in one pass over the places, and only for the groups that can matter.
+- `find_values` walks the sorted texts of each column, long ones in parts at once. Once the beginning of a text is too far from the
+  query, it goes on with the next letter that could still fit, or after a whole block of characters, such as all Chinese ones.
+- By count it leaves out values too rare to be listed before it puts together what the columns have.
+
 ## Comparing with Meilisearch
 
 The scripts in [`conformance/filter`](../conformance/filter) send random documents and questions to both servers over HTTP.
