@@ -54,6 +54,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
 - searches right after a change of settings that changes the words, when 100 words or more begin the same way: Meilisearch keeps the documents and positions it noted for that beginning. With no searchable field left it still counts 1,000 hits, and shows none. `--large` switches `prefixSearch` off and on again after such a change, which puts it right;
+- documents with both `"deep": {"key": …}` and `"deep.key"`: Meilisearch counts the words of `deep.key` in the order of the document, until settings or a part of the document change. Then both start at the first position. sic goes by which form its index saw first;
 - a `maxValuesPerFacet` of 0 with thousands of documents: Meilisearch then shows some values anyway;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
