@@ -87,17 +87,22 @@ def orders(c):
     c.write("PATCH", path + "/settings", {"searchableAttributes": ["text"], "filterableAttributes": ["year", "kind"], "sortableAttributes": ["year", "id"],
                                          "pagination": {"maxTotalHits": 300}, "distinctAttribute": "kind", "embedders": {"v": {"source": "userProvided", "dimensions": 2}}})
     c.write("POST", path + "/documents", [dict(d, _vectors={"v": [1, d["id"] % 19]}) for d in records])
-    for words in [["plants"], ["drought", "soil"], ["planted", "roots", "droughts"], ["leaf", "soils"], ["zebra"], []]:
+    for words in [["plants"], ["drought", "soil"], ["planted", "roots", "droughts"], ["leaf", "soils"], ["water", "leaf", "root", "zebra"], ["zebra"], []]:
         for strategy in "last", "all":
-            for forms in True, False:
+            for forms, share in (True, None), (False, None), (True, 0.67), (False, 0.5), (True, 0), (True, 1):
                 for least in None, 2004:
                     groups = [next((v for v in FORMS.values() if forms and w in v), [w]) for w in words]
-                    some = [d for d in records if words and (all if strategy == "all" else any)(set(g) & set(d["text"].split()) for g in groups) and (not least or d["year"] >= least)]
-                    question = {"q": " ".join(words), "wordForms": forms, "matchingStrategy": strategy, "limit": 300, "attributesToRetrieve": ["id"], **({"filter": f"year >= {least}"} if least else {})}
+                    need = len(groups) if strategy == "all" else max(1, int(len(groups) * (share or 0) + 1e-6))
+                    some = [d for d in records if words and sum(bool(set(g) & set(d["text"].split())) for g in groups) >= need and (not least or d["year"] >= least)]
+                    question = {"q": " ".join(words), "wordForms": forms, "matchingStrategy": strategy, "limit": 300, "attributesToRetrieve": ["id"], **({} if share is None else {"matchingShare": share}), **({"filter": f"year >= {least}"} if least else {})}
                     about = question, len(some)
                     plain = c.call("POST", path + "/ask", {**question, "showRankingScore": True})
                     counted = c.call("POST", path + "/ask", {**question, "showRankingScore": True, "facets": ["year", "kind"]})
                     assert counted["hits"] == plain["hits"] and counted["estimatedTotalHits"] == plain["estimatedTotalHits"] == min(300, len(some)), about
+                    if share is not None and strategy == "last" and len(some) <= 300:
+                        every = c.call("POST", path + "/ask", {k: v for k, v in question.items() if k != "matchingShare"} | {"showRankingScore": True})
+                        scores = {h["id"]: h["_rankingScore"] for h in every["hits"]}
+                        assert all(scores.get(h["id"], h["_rankingScore"]) == h["_rankingScore"] for h in plain["hits"]), about
                     truth = {f: {str(v): n for v in sorted({d[f] for d in records}) if (n := sum(d[f] == v for d in some))} for f in ("year", "kind")}
                     assert counted["facetDistribution"] == truth, (about, counted["facetDistribution"], truth)
                     truth = [d["id"] for d in sorted(some, key=lambda d: (-d["year"], d["id"]))]
@@ -117,7 +122,7 @@ def orders(c):
         assert a["facetDistribution"]["kind"] == truth, (ratio, a["facetDistribution"], truth)
     for code, wrong in [("invalid_search_sort", {"sort": ["year:asc"], "vector": [1, 0], "hybrid": {"embedder": "v", "semanticRatio": 0.5}}),
                         ("invalid_search_distinct", {"distinct": "kind"}), ("invalid_search_attributes_to_search_on", {"attributesToSearchOn": ["text"]}),
-                        ("invalid_search_sort", {"sort": ["kind:asc"]}), ("invalid_search_facets", {"facets": ["text"]})]:
+                        ("invalid_search_sort", {"sort": ["kind:asc"]}), ("invalid_search_facets", {"facets": ["text"]}), ("invalid_search_matching_share", {"matchingShare": 1.5})]:
         assert c.call("POST", path + "/ask", {"q": "plants", **wrong}, 400)["code"] == code, wrong
 
 
