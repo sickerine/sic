@@ -24,6 +24,7 @@ for d, words in enumerate(rows):
     for w, n in collections.Counter(words).items():
         lists[w][d] = n
 filled = sum(1 for r in rows if r)
+number = {r["id"]: d for d, r in enumerate(records)}
 average = sum(map(len, rows)) / filled
 
 
@@ -73,7 +74,7 @@ for asked, words in questions:
     ok = a["count"] == len(best) and len(scores) == min(10, len(best))
     ok = ok and all(abs(s - b[1]) <= 1e-5 * b[1] for s, b in zip(scores, best))
     if ok and len(best) > 10:
-        there = {d for d, _ in a["hits"]}
+        there = {number[key] for key, _ in a["hits"]}
         ok = all(d in there for d, s in best[:10] if s > best[9][1] * 1.00001)
         ties += {d for d, _ in best[:10]} != there
     if not ok:
