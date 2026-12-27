@@ -96,7 +96,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | `models` | what `huggingFace` embedders run |
 | `attempt` | what the current batch is, for the case that the server breaks down with it, and how far the log was safe, see [attempt.blood](attempt.blood). It may be lost when the machine stops, and a hash tells if it's garbled |
 | `scratch`, `log.new` | only there while something is made |
-| `importing` | there while a start makes all this from a dump or a snapshot, so that the next one clears it away if that was cut short |
+| `importing` | there while a start makes all this from a dump or a snapshot, so that the next one begins anew if that was cut short, or refuses to start if it isn't told to import |
 
 Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 128 KiB, and once
 when its batch ends, with what the index committed if that's at most 256 KiB. After a start, whatever the disk lacks is

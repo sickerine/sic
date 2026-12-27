@@ -161,14 +161,24 @@ with tempfile.TemporaryDirectory(prefix="folders-") as at:
     check("the keeper starts it again after kill -9", third.runs() and third.ask("GET", "/indexes/films/stats")["numberOfDocuments"] == len(DOCUMENTS), third.text()[-300:])
     third.end()
 
-    # An import that's killed can be started again.
+    # An import that's killed can be started again, and a start without it says so.
     data = at / "tried"
-    for wait in [0.002, 0.005, 0.01, 0.02, 0.04]:
-        s = Server(SIC, data, f"--import-dump={at}/good.dump")
-        time.sleep(wait)
+    for kind, wait in [(kind, wait) for kind in ["dump", "snapshot"] for wait in [None, 0.002, 0.005, 0.01, 0.02, 0.04]]:
+        s = Server(SIC, data, f"--import-{kind}={at}/good.{kind}")
+        if wait is None:
+            until = time.monotonic() + 10
+            while not (data / "importing").exists() and time.monotonic() < until:
+                pass
+        else:
+            time.sleep(wait)
         s.end(signal.SIGKILL)
-        s = Server(SIC, data, f"--import-dump={at}/good.dump", "--ignore-dump-if-db-exists")
-        check(f"an import killed after {wait} s is done by the next start", s.runs() and s.ask("GET", "/indexes/films/stats")["numberOfDocuments"] == len(DOCUMENTS), s.text()[-300:])
+        when = f"killed after {wait} s" if wait else "killed once it had begun"
+        half = (data / "importing").exists() and not (data / "log").exists()
+        if half:
+            untouched(f"half an import of a {kind}, {when}, started plainly", data, "was cut short")
+            untouched(f"half an import of a {kind}, {when}, started with a missing one", data, "was cut short", f"--import-{kind}={at}/missing.{kind}", f"--ignore-missing-{kind}")
+        s = Server(SIC, data, f"--import-{kind}={at}/good.{kind}", f"--ignore-{kind}-if-db-exists")
+        check(f"an import of a {kind}, {when}, is done by the next start{' after half of it' if half else ''}", s.runs() and s.ask("GET", "/indexes/films/stats")["numberOfDocuments"] == len(DOCUMENTS), s.text()[-300:])
         s.end()
         shutil.rmtree(data)
 
