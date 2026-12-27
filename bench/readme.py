@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Measures sic and Meilisearch in turns and writes the comparison into the README.
+
+    readme.py measure SIC MEILISEARCH DATA NAME [--rounds N]   writes meilisearch.json; NAME is sic's commit
+    readme.py write                                            puts the tables from meilisearch.json into README.md
+
+DATA is the folder that bench.py takes. A round loads and searches each set in a new database.
+"""
+import argparse, datetime, json, os, re, statistics, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+KEPT, README = os.path.join(HERE, "meilisearch.json"), os.path.join(HERE, "..", "README.md")
+SETS = {"openalex": (["--files", "1"], "papers"), "hackernews": ([], "Hacker News"), "movies": ([], "movies")}
+KINDS = {"word": "one word", "words": "2 to 4 words", "words_all": "2 to 4 words, all needed", "typing": "while typing", "misspelled": "a misspelled word",
+         "title": "a whole title", "phrase": "a phrase", "common": "with a very common word", "filter": "with a filter",
+         "sort": "sorted", "facets": "with facet counts", "browse": "no words: filter, sort, facets"}
+LOADS = {"load_seconds": ("everything can be searched, s", 1), "load_cpu_seconds": ("processor time, s", 1),
+         "load_memory_bytes": ("most memory, MB", 1e6), "disk_bytes": ("on disk, MB", 1e6)}
+
+
+def measure(a):
+    runs = {}
+    for _ in range(a.rounds):
+        for name, (more, _) in SETS.items():
+            for engine, server in (("meilisearch", a.meilisearch), ("sic", a.sic)):
+                with tempfile.NamedTemporaryFile(suffix=".json") as out:
+                    subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), server, name, a.data, *more, "--out", out.name],
+                                   check=True, stdout=subprocess.DEVNULL)
+                    runs.setdefault(name, {}).setdefault(engine, []).append(json.load(open(out.name)))
+
+    def middle(of):
+        return round(statistics.median(of), 3)
+    kept = {"sic": a.name, "date": datetime.date.today().isoformat(), "rounds": a.rounds, "sets": {}}
+    for name, engines in runs.items():
+        kept["sets"][name] = {"documents": engines["sic"][0]["documents"], "input_bytes": engines["sic"][0]["input_bytes"], **{
+            engine: {**{k: middle([r[k] for r in rs]) for k in LOADS},
+                     **{kind: [middle([r["searches"][kind][p] for r in rs]) for p in ("p50", "p95")] for kind in KINDS}}
+            for engine, rs in engines.items()}}
+    json.dump(kept, open(KEPT, "w"), indent=1)
+
+
+def write():
+    kept = json.load(open(KEPT))
+    sets = {name: kept["sets"][name] for name in SETS}
+
+    def number(x):
+        return f"{x:,.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 else f"{x:.2f}"
+
+    def table(first, rows):
+        heads = [f"{SETS[name][1]}: {engine}" for name in sets for engine in ("Meilisearch", "sic")]
+        return "\n".join(["| " + " | ".join([first, *heads]) + " |", "|---|" + "---:|" * len(heads), *("| " + " | ".join(r) + " |" for r in rows)])
+
+    engines = [(s, e) for s in sets.values() for e in ("meilisearch", "sic")]
+    searches = table("ms, middle / 95th of 100", [[text, *(" / ".join(map(number, s[e][kind])) for s, e in engines)] for kind, text in KINDS.items()])
+    loads = table("load", [[text, *(number(s[e][k] / by) for s, e in engines)] for k, (text, by) in LOADS.items()])
+    pairs = [(s["sic"][k][i], s["meilisearch"][k][i]) for s in sets.values() for k in KINDS for i in (0, 1)]
+    won = [sum(x < y for x, y in pairs[i::2]) for i in (0, 1)]
+    size = "; ".join(f"{SETS[n][1]} {s['documents']:,} records, {number(s['input_bytes'] / 1e6)} MB of JSON" for n, s in sets.items())
+    text = f"""sic {kept['sic']} and Meilisearch 1.60.1, {kept['date']}: {size}. Four cores and 8 GB of memory, one client over HTTP, 200 questions of each kind, medians of {kept['rounds']} rounds in turns. sic has the faster middle in {won[0]} of {len(pairs) // 2} and the faster 95th in {won[1]}.
+
+{searches}
+
+{loads}"""
+    readme = open(README).read()
+    new, n = re.subn(r"(<!-- meilisearch -->\n).*?(<!-- end -->)", lambda m: m[1] + text + "\n" + m[2], readme, flags=re.S)
+    if n != 1:
+        raise SystemExit("README.md has no place for the tables")
+    open(README, "w").write(new)
+
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+sub = p.add_subparsers(dest="do", required=True)
+m = sub.add_parser("measure")
+for x in ("sic", "meilisearch", "data", "name"):
+    m.add_argument(x)
+m.add_argument("--rounds", type=int, default=5)
+sub.add_parser("write")
+a = p.parse_args()
+measure(a) if a.do == "measure" else write()
