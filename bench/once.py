@@ -5,7 +5,10 @@
 
 Use the stopped sic store and questions.json from engines/race.py. Each binary
 starts fresh on a private copy. The OS file cache is left alone. Ask for 20
-titles with the usual rules, alternating the servers in a shuffled run.
+titles with the usual rules, alternating the servers in a shuffled run. Do it
+a second time with --extra '{"attributesToHighlight": ["title"]}': marking has
+its own questions for the index. Only the first server asked reads from disk,
+so with several servers compare the sums rather than single questions.
 Older timings that repeated each question could reuse the spelling lists of
 its completed words. Keep those results separate from this run.
 """
@@ -42,6 +45,7 @@ def main():
     p.add_argument("store", type=Path)
     p.add_argument("questions", type=Path)
     p.add_argument("servers", nargs="+")
+    p.add_argument("--extra", type=json.loads, default={}, metavar="JSON", help="more fields for each search")
     a = p.parse_args()
     queries = [" ".join(q["words"]) for q in json.loads(a.questions.read_text())]
     if not queries or len(queries) != len(set(queries)):
@@ -54,7 +58,7 @@ def main():
         clients = [launch(stack, a.store.resolve(), server) for server in a.servers]
         turns = itertools.cycle(itertools.permutations(range(len(clients))))
         for i in indexes:
-            body = json.dumps({"q": queries[i], "limit": 20, "attributesToRetrieve": ["title"]})
+            body = json.dumps({"q": queries[i], "limit": 20, "attributesToRetrieve": ["title"], **a.extra})
             answers = []
             for j in next(turns):
                 before = clock()
