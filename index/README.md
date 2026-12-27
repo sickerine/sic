@@ -313,7 +313,8 @@ from a bounded sample. Smaller writes use the codec without a learned model.
 The immutable model file belongs to the generation and all its segments.
 
 A segment has a checksum of each 16 KB of it. A join compares all it copies and fails with
-the segment's number and the damaged place, so damage never gets into a new segment. Opening
+the segment's number and the damaged place, so damage never gets into a new segment. The
+damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
 one compares its end, the checksums themselves and the starts of its directories, not the rest:
 that would mean reading the whole index. Searches don't compare anything, so a damaged segment
 can still give wrong answers or end the server. Segments written before SIC.S9.2 have no
