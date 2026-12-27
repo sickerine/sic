@@ -1,0 +1,132 @@
+namespace sic.index
+
+// A row lists its nonempty fields, with word count and (if different)
+// position span. In a multi-field index a byte per row gives the span of
+// the first searchable field. Zero means absent, 255 leaves the full entry
+// in the row. A bit per row marks a separate word count at the row's start.
+@derive(Copy)
+struct FieldLayout {
+    field: u16 = 0
+    single: bool = false
+    spans: u64 = 0
+    lengths: u64 = 0
+    lists: u64 = 0
+    words: u64 = 0
+}
+
+fn span_bytes(n: u64) -> u64 { n + ((n + 7) >> 3) }
+
+fn Dictionary.layout(d: Dictionary, words: u64, rows: u32, start: u64) -> FieldLayout {
+    let layout = FieldLayout { lengths: words + d.lengths, lists: words + d.docs, words }
+    if start != 0 {
+        layout.field = std.bytes.load_u16_le(d.bytes, 0)
+        layout.single = std.bytes.load_u16_le(d.bytes, 2) == 2
+        if !layout.single { layout.spans = words + start - span_bytes(rows.to_u64()) }
+    }
+    layout
+}
+
+fn write_count(mut out: std.bytes.Bytes, field: u16, count: u32, span: u32) {
+    let f = field.to_u64()
+    let code = ((count.to_u64() - 1) << 4) | (std.num.min(f, 7) << 1) | if span == count { 0 } else { 1 }
+    push_var(mut out, code)
+    if f >= 7 { push_var(mut out, f - 7) }
+    if span != count { push_var(mut out, span.to_u64() - 1) }
+}
+
+@inline
+fn take_count(bytes: [u8], mut at: u64) -> (u16, u32, u32) {
+    let code = read_var(bytes, mut at)
+    let count = ((code >> 4) + 1).to_u32()
+    let field = (code >> 1) & 7
+    if field == 7 { field += read_var(bytes, mut at) }
+    let span = if code & 1 == 0 { count } else { (read_var(bytes, mut at) + 1).to_u32() }
+    (field.to_u16(), count, span)
+}
+
+// Both the normal writer and a spilling merge start with the full rows.
+// Only split out the first field once its position in the schema is known.
+fn WordWriter.finish_counts(mut w: WordWriter, mut out: std.bytes.Bytes) -> u64 {
+    let start = out.len()
+    w.prefixes.finish(mut out)
+    let spans = out.len()
+    let rows = w.lengths.len()
+    if w.prefixes.planes == 3 { out.resize(spans + span_bytes(rows), 0) }
+    let prefix = out.len() - start
+    if w.prefixes.planes == 3 {
+        let at = 0u64
+        for i in 0..rows {
+            let end = at + w.lengths[i].to_u64()
+            if at == end { continue }
+            let before = out.len()
+            let next = at
+            let (field, count, span) = take_count(w.counts, mut next)
+            if field == w.prefixes.field {
+                out.set(spans + i, std.num.min(255u32, span).to_u8())
+                if span < 255 {
+                    at = next
+                    if count != span {
+                        let bit = spans + rows + (i >> 3)
+                        out.set(bit, out.byte(bit) | (1u8 << (i & 7).to_u8()))
+                        push_var(mut out, count.to_u64())
+                    }
+                }
+            }
+            out.push_bytes(w.counts.view_of()[at..end])
+            w.lengths[i] = (out.len() - before).to_u32()
+            at = end
+        }
+    } else { out.push_bytes(w.counts) }
+    let lengths = out.len()
+    sic.documents.write_lengths(w.lengths, mut out, prefix)
+    lengths
+}
+
+@inline
+fn Segment.first_span(s: Segment, local: u32) -> u32 {
+    if s.layout.spans == 0 { 0u32 } else { s.file[s.layout.spans + local.to_u64()].to_u32() }
+}
+
+@inline
+fn Segment.has_count(s: Segment, local: u32) -> bool {
+    let byte = s.file[s.layout.spans + s.docs.to_u64() + (local.to_u64() >> 3)]
+    (byte & (1u8 << (local & 7).to_u8())) != 0
+}
+
+@inline
+fn Segment.count_range(s: Segment, local: u32) -> (u64, u64) {
+    let .Ok((lo, hi)) = try sic.documents.span(s.file[s.layout.lengths..s.layout.lists], local) else { return (0, 0) }
+    (s.layout.words + lo, s.layout.words + hi)
+}
+
+fn Segment.first_length(s: Segment, local: u32) -> u32 {
+    let (at, _) = s.count_range(local)
+    let (_, _, span) = take_count(s.file, mut at)
+    span
+}
+
+fn WordWriter.copy_counts(mut w: WordWriter, s: Segment, local: u32) {
+    let (at, end) = s.count_range(local)
+    let span = s.first_span(local)
+    if span == 0 || span == 255 { w.row(s.file[at..end]); return }
+    let count = if s.has_count(local) { read_var(s.file, mut at).to_u32() } else { span }
+    let start = w.counts.len()
+    write_count(mut w.counts, s.layout.field, count, span)
+    w.counts.push_bytes(s.file[at..end])
+    w.lengths.push((w.counts.len() - start).to_u32())
+}
+
+fn Segment.word_count(s: Segment, local: u32, field: u16) -> u32 {
+    let span = s.first_span(local)
+    if span < 255 && field == s.layout.field && s.layout.spans != 0 && !s.has_count(local) { return span }
+    let (at, end) = s.count_range(local)
+    if span != 0 && span < 255 && s.has_count(local) {
+        let n = read_var(s.file, mut at)
+        if field == s.layout.field { return n.to_u32() }
+    }
+    while at < end {
+        let (f, count, _) = take_count(s.file, mut at)
+        if f == field { return count }
+    }
+    0
+}
