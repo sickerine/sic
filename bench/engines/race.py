@@ -6,9 +6,10 @@
     race.py check                                compare the answers of `elastic` and sic
     race.py warm|cold|many elastic|plain|sic     search times, one question at a time or, with `many`, 16
 
-`elastic` gets each record with sic's own words for it as `text`, so that both sides find and score the same. `plain` gets
-the records as they are and splits them itself, for load time and size. sic answers over HTTP, except for what it can't do
-there yet: scores as Lucene has them come from the program that bench/bm25/build.sh makes, without HTTP.
+`elastic` gets each record with sic's own words for it as `text`, so that both sides find and score the same, and is merged to
+one segment. `plain` gets the records as they are, splits them itself and stays the way it's left, for load time and size.
+sic answers over HTTP, except for what it can't do there yet: scores as Lucene has them come from the program that
+bench/bm25/build.sh makes, without HTTP.
 
 WORK, SIC and LUCENE in the environment are the folder to work in and the two programs. MEMORY (bytes), HEAP (such as 4g),
 CLIENTS, BULK (megabytes), SETTINGS (JSON, for the index of Elasticsearch) and AHEAD (see `lucene`) change how it's run.
@@ -154,11 +155,10 @@ class Elastic(Elasticsearch):
         self.refresh()
 
     def settle(self):
-        """Leaving `text` out of the stored record makes Elasticsearch keep the whole of it a second time, for copies of the index
-        to catch up from. A merge drops that once a minute has gone by since everything was written."""
-        if self.kind == "elastic":
-            time.sleep(70)
-            self.quiet()
+        """Merges it to one segment. Leaving `text` out of the stored record makes Elasticsearch keep the whole of it a second time,
+        for copies of the index to catch up from. A merge drops that once a minute has gone by since everything was written."""
+        time.sleep(70)
+        self.quiet()
         super().settle()
 
     def words(self, q):
@@ -214,6 +214,9 @@ class Plain(Elastic):
         copied = lambda: {"type": "text", "index": False, "norms": False, "copy_to": "text"}
         return {"text": {"type": "text"}, "title": copied(), "abstract": copied(),
                 "authorships": {"properties": {"author": {"properties": {"display_name": {"copy_to": "text"}}}}}}, {}
+
+    def settle(self):
+        """Stays the way Elasticsearch leaves it by itself."""
 
     def lines(self, file):
         return opened(file).stdout
