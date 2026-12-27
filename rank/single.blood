@@ -119,7 +119,7 @@ fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Se
         if !Source.allows(s, window, mut bits) { continue }
         if !cursor.is_empty() && Source.disk(s) is .Some(disk) {
             if bits.is_empty() { bits = Vec.filled<u64>(1024, std.u64.MAX) }
-            x.rows(s, disk, settings, weights, window, bits, cursor[0], literal, mut rows) { row, id => x.finish(s, job.order, mut top, row, id) }
+            x.rows(s, disk, settings, weights, window, bits, cursor[0], literal, job.plan.terms[0].start == 0, mut rows) { row, id => x.finish(s, job.order, mut top, row, id) }
         } else {
             let previous = window.start
             let row = Minimum {}
@@ -139,14 +139,26 @@ fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Se
     top
 }
 
-// Calls `use` for each of a window's chosen documents that has the word.
+// Calls `use` for each of a window's chosen documents that has the word, which the query starts with or not.
 fn Single.rows<S: ?Discard + Source>(x: Single, s: S, disk: sic.index.Snapshot, settings: Settings, weights: [u32], window: sic.index.Window, bits: [u64],
-    cursor: sic.index.Postings, literal: bool, mut rows: Vec<Minimum>, use: (Minimum, u32) -> ()) {
+    cursor: sic.index.Postings, literal: bool, first: bool, mut rows: Vec<Minimum>, use: (Minimum, u32) -> ()) {
     let seen = Vec.filled<u64>(1024, 0)
-    cursor.counted(disk, window, bits) { id, tag, field, at, count =>
-        let row = (id - window.start).to_u64()
-        seen[row >> 6] |= 1u64 << (row & 63)
-        x.observe(s, settings, weights, mut rows[row], id, literal && tag == 0, field, at, .Some(count))
+    // For one field, subsequent occurrences of the same spelling
+    // can neither improve position nor change a field-length test.
+    if settings.fields.len() == 1 && first {
+        let field = settings.fields[0]
+        cursor.first_in(disk, window, field) { id, tag, at =>
+            if !permitted(bits, id - window.start) { return }
+            let row = (id - window.start).to_u64()
+            seen[row >> 6] |= 1u64 << (row & 63)
+            x.observe(s, settings, weights, mut rows[row], id, literal && tag == 0, field, at)
+        }
+    } else {
+        cursor.counted(disk, window, bits) { id, tag, field, at, count =>
+            let row = (id - window.start).to_u64()
+            seen[row >> 6] |= 1u64 << (row & 63)
+            x.observe(s, settings, weights, mut rows[row], id, literal && tag == 0, field, at, .Some(count))
+        }
     }
     for i in 0..seen.len() {
         let mask = seen[i]
@@ -163,7 +175,7 @@ fn Single.rows<S: ?Discard + Source>(x: Single, s: S, disk: sic.index.Snapshot, 
 fn Single.equals<S: ?Discard + Source>(x: Single, s: S, disk: sic.index.Snapshot, settings: Settings, w: sic.index.Window, bits: [u64], cursor: sic.index.Postings,
     literal: bool, mut rows: Vec<Minimum>, costs: [u64; 8]) -> Vec<u64> {
     let same = Vec.filled<u64>(1024, 0)
-    x.rows(s, disk, settings, settings.by_field(), w, bits, cursor, literal, mut rows) { row, id =>
+    x.rows(s, disk, settings, settings.by_field(), w, bits, cursor, literal, true, mut rows) { row, id =>
         if row.field == std.u32.MAX || x.candidate(row, id).costs != costs { return }
         same[((id - w.start) >> 6).to_u64()] |= 1u64 << (id & 63)
     }
@@ -413,6 +425,68 @@ fn Single.replay<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
     top
 }
 
+// A literal at position zero in the sole field attains every optimum
+// except possibly exactness. Count the first page of starts and all
+// later whole fields, which alone can outrank the earlier starts.
+fn Single.first<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings,
+    literal: sic.index.Postings) -> Top {
+    let top = Top {}
+    let field: Option<u16> = .Some(settings.fields[0])
+    for n in 0..disk.windows() {
+        if settings.over(job.start) { return Top {} }
+        let w = sic.index.Window.new(n)
+        let allow: Vec<u64> = []
+        if !Source.allows(s, w, mut allow) { continue }
+        if top.count < settings.maximum {
+            let hits = literal.bitmap(disk, w)
+            for j in 0..1024 { top.count += if allow.is_empty() { hits[j].popcount() } else { (hits[j] & allow[j]).popcount() } }
+        }
+        let whole = literal.first_bitmap(disk, w, field, true)
+        let starts = if top.best.len() < x.k { literal.first_bitmap(disk, w, field, false) } else { [] }
+        for j in 0..1024 {
+            let bits = if top.best.len() < x.k { starts[j] } else { whole[j] }
+            if !allow.is_empty() { bits &= allow[j] }
+            if bits != 0 { x.collect(job, s, mut top, w.start + (j * 64).to_u32(), bits, bits, bits, whole[j]) }
+        }
+        if top.count >= settings.maximum && top.best.len() == x.k && top.best[x.k - 1].costs[x.exact] == 0 { break }
+    }
+    if top.count < settings.maximum { return Top {} }
+    top
+}
+
+// With no literal starts and no extensions, position one is the
+// earliest possible match. Only use this sample if it fills the page.
+fn Single.second<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings,
+    word: str, literal: sic.index.Postings, total: u64) -> Top {
+    if job.plan.terms[0].prefix {
+        let extensions = disk.prefix_postings(word)
+        extensions.select(1)
+        if !extensions.is_empty() { return Top {} }
+    }
+    let top = Top { count: total }
+    let allow: Vec<u64> = []
+    if !Source.allows(s, sic.index.Window.new(0), mut allow) { return Top {} }
+    let w = sic.index.Window { start: 0, end: 2048 }
+    let seen = Vec.filled<u64>(32, 0)
+    if allow.is_empty() { allow = Vec.filled<u64>(32, std.u64.MAX) }
+    literal.filtered(disk, w, allow) { id, _, _, pos =>
+        if pos == 1 { seen[id.to_u64() >> 6] |= 1u64 << (id & 63) }
+    }
+    for i in 0..seen.len() {
+        let mask = seen[i]
+        while mask != 0 {
+            let c = x.literal
+            c.doc = (i * 64 + mask.trailing_zeros()).to_u32()
+            c.costs[x.exact] = 2
+            if x.position < 8 { c.costs[x.position] = 1 }
+            top.best.push(c)
+            if top.best.len() == x.k { return top }
+            mask &= mask - 1
+        }
+    }
+    Top {}
+}
+
 // A later start can beat a page of literal starts in the best field
 // only by filling a field. Check every such exception, even after the
 // sample has filled, and let replay settle prefix and field ties.
@@ -444,6 +518,12 @@ fn Single.early<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.in
             if all { sampled = ids.len() }
         }
         true
+    }
+    if settings.fields.len() == 1 && settings.weight(0) == 0 && x.k != 0 && !settings.over(job.start) {
+        if !complete && literal.df() >= 4096 { return x.first(job, s, disk, settings, literal) }
+        if complete && total >= settings.maximum && ids.is_empty() && job.plan.terms[0].start == 0 {
+            return x.second(job, s, disk, settings, word, literal, total)
+        }
     }
     if !complete || total < settings.maximum || ids.len() < x.k || ids.len() > 512 || settings.over(job.start) { return Top {} }
     let top = x.replay(job, s, disk, settings, word, ids)
