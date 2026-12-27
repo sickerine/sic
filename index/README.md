@@ -65,6 +65,7 @@ s.fields() -> [str]
 s.field(name: str) -> Option<u16>
 s.len() -> u64
 s.number(key: str) -> Option<u32>
+s.numbers(keys: [str]) -> Vec<Option<u32>>  // In request order, including duplicates and misses.
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
 Selection.new(names: [str]) -> Selection

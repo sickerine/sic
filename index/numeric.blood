@@ -124,13 +124,18 @@ priv fn shortcuts(mut order: [u64]) -> u64 {
     links
 }
 
+priv fn prefix_of(key: [u8]) -> u64 {
+    let prefix = key.len()
+    while prefix > 0 && key[prefix - 1] >= '0' && key[prefix - 1] <= '9' { prefix -= 1 }
+    prefix
+}
+
 fn write_numbers(rows: [Row], mut out: std.bytes.Bytes) -> bool {
     // Ten decimal digits and a local row fit together in the sort word.
     let n = rows.len()
     if n == 0 || n > 1u64 << 30 { return false }
     let key: [u8] = rows[0].key
-    let prefix = key.len()
-    while prefix > 0 && key[prefix - 1] >= '0' && key[prefix - 1] <= '9' { prefix -= 1 }
+    let prefix = prefix_of(key)
     if prefix > 510 { return false }
     let width = 64 - (n - 1).leading_zeros()
     let order: Vec<u64> = []
@@ -239,6 +244,12 @@ priv fn select_high(bytes: [u8], p: Numbers, i: u64, size: u64, other: u64, ones
             }
         }
     }
+    advance_high(bytes, p, pos, left, ones) - i
+}
+
+@inline
+priv fn advance_high(bytes: [u8], p: Numbers, pos: u64, skip: u64, ones: bool) -> u64 {
+    let left = skip
     let flip = if ones { 0u64 } else { std.u64.MAX }
     let word = pos >> 6
     let x = (std.bytes.load_u64_le(bytes, p.bits + word * 8) ^ flip) & (std.u64.MAX << (pos & 63))
@@ -248,7 +259,7 @@ priv fn select_high(bytes: [u8], p: Numbers, i: u64, size: u64, other: u64, ones
         x = std.bytes.load_u64_le(bytes, p.bits + word * 8) ^ flip
     }
     for _ in 0..left { x &= x - 1 }
-    word * 64 + x.trailing_zeros() - i
+    word * 64 + x.trailing_zeros()
 }
 
 @inline
@@ -276,6 +287,53 @@ priv fn inverse(bytes: [u8], p: Numbers, position: u64) -> Option<u32> {
     .None
 }
 
+// Each sort word carries the input position in its low 30 bits, so even
+// duplicate keys get their own answer. Mixed keys use the string order.
+const MANY_KEYS: u64 = 100
+
+fn Generation.lookup_many(g: Generation, keys: [str], reservations: u64 = std.u64.MAX) -> Vec<Option<Place>> {
+    if keys.len() < MANY_KEYS || keys.len() > 1u64 << 30 {
+        return [g.lookup(key, reservations) for key in keys]
+    }
+    let found = Vec.filled<Option<Place>>(keys.len(), .None)
+    let piece = g.info.pieces.len()
+    if piece == 0 { return move found }
+    let first: [u8] = keys[0]
+    let prefix = first[0..prefix_of(first)]
+    let order = Vec.with_capacity<u64>(keys.len())
+    for i in 0..keys.len() {
+        let .Some(x) = suffix(keys[i], prefix) else { break }
+        order.push((x << 30) | i)
+    }
+    let numbered = order.len() == keys.len()
+    if numbered { order.sort_unstable() }
+    else {
+        order.clear()
+        for i in 0..keys.len() { order.push(i) }
+        order.sort_by { i, j => std.bytes.cmp(keys[i], keys[j]) }
+    }
+    let left = keys.len()
+    while piece > 0 && left != 0 {
+        piece -= 1
+        let s = g.segment(piece)
+        let numbers = s.numeric_keys()
+        if numbered && numbers is .Some(bytes) && !bytes[HEADER..HEADER + prefix_len(bytes)].eq(prefix) { continue }
+        let cursor = Bucket {}
+        for entry in order {
+            let i = entry & 0x3fff_ffff
+            if found[i] is .Some(_) { continue }
+            let row = if numbered && numbers is .Some(bytes) {
+                numeric_value(bytes, s.docs, entry >> 30, mut cursor)
+            } else { s.lookup(keys[i], true) }
+            if row is .Some(local) && (piece >= reservations || s.alive(local)) {
+                found[i] = .Some(Place { piece, local })
+                left -= 1
+            }
+        }
+    }
+    move found
+}
+
 fn numeric_key(bytes: [u8], count: u32, row: u32) -> str {
     let prefix = prefix_len(bytes)
     let n = count.to_u64()
@@ -298,17 +356,36 @@ fn numeric_key(bytes: [u8], count: u32, row: u32) -> str {
 fn numeric_lookup(bytes: [u8], count: u32, key: [u8]) -> Option<u32> {
     let prefix = prefix_len(bytes)
     let .Some(x) = suffix(key, bytes[HEADER..HEADER + prefix]) else { return .None }
+    let cursor = Bucket {}
+    numeric_value(bytes, count, x, mut cursor)
+}
+
+// The bit following the last delimiter. Sorted lookups within a sample can
+// continue there. A single lookup always starts at the sample.
+priv struct Bucket {
+    last: u64 = std.u64.MAX
+    pos: u64 = 0
+}
+
+@inline
+priv fn numeric_value(bytes: [u8], count: u32, x: u64, mut cursor: Bucket) -> Option<u32> {
     let first = std.bytes.load_u64_le(bytes, 0)
     let span = std.bytes.load_u64_le(bytes, 8)
     if x < first || x - first > span { return .None }
     let delta = x - first
     if bytes[27].to_u64() == CONSECUTIVE { return .Some(delta.to_u32()) }
     let n = count.to_u64()
-    let p = header(bytes, n, prefix)
+    let p = header(bytes, n, prefix_len(bytes))
     let high = delta >> p.low
     let buckets = (span >> p.low) + 1
-    let lo = select_high(bytes, p, high, buckets, n, false)
-    let pos = lo + high + 1
+    if high != cursor.last {
+        cursor.pos = if high >> 6 == cursor.last >> 6 {
+            advance_high(bytes, p, cursor.pos, high - cursor.last - 1, false) + 1
+        } else { select_high(bytes, p, high, buckets, n, false) + high + 1 }
+        cursor.last = high
+    }
+    let pos = cursor.pos
+    let lo = pos - high - 1
     // An unaligned load sees at least 57 bits after the bucket delimiter.
     let run = (~(std.bytes.load_u64_le(bytes, p.bits + (pos >> 3)) >> (pos & 7))).trailing_zeros()
     let hi = if high + 1 == buckets { n } else if run < 57 { lo + run }
