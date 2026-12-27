@@ -189,10 +189,13 @@ priv fn push_octal(mut h: [u8; 512], at: u64, digits: u64, n: u64) {
     for i in 0..digits { h[at + i] = '0' + ((n >> ((digits - 1 - i) * 3)) & 7).to_u8() }
 }
 
+/// How many bytes there are from the end of a file to the next header.
+fn padding(size: u64) -> u64 { (BLOCK - size % BLOCK) % BLOCK }
+
 /// Zeros after `size` bytes, up to the next header.
 priv fn Archive.fill(mut a: Archive, size: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let zeros: [u8; 512] = [0; 512]
-    a.push(zeros[0..(BLOCK - size % BLOCK) % BLOCK])?
+    a.push(zeros[0..padding(size)])?
 }
 
 priv fn Archive.push(mut a: Archive, bytes: [u8]) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -220,59 +223,119 @@ priv fn Archive.pack(mut a: Archive) needs { std.sys.Fs, std.tasks.Tasks } fails
     a.waiting.clear()
 }
 
-/// Unpacks an archive into a directory, which is made if it isn't there.
-fn unpack(path: str, dir: str) needs { std.sys.Fs } fails { Error } {
-    let fd = std.sys.Fs.open(path, .Read) catch { e => fail from_io(e) }
-    defer std.sys.Fs.close_quiet(move fd)
+/// A file in an archive whose place is known, but that isn't unpacked.
+struct Left {
+    name: str
+    size: u64
+    /// How many come before it.
+    at: u64
+}
+
+/// Puts the files of an archive into a directory. Those that `leave` names stay in the archive. Of them only the parts
+/// are written, one after the other, that `sic.index.samples` tells for that much memory.
+fn unpack(path: str, dir: str, memory: u64, leave: str -> bool) -> Vec<Left> needs { std.sys.Fs } fails { Error } {
+    let s = Stream.open(path)?
+    defer Stream.close(move s)
     std.sys.Fs.make_dir_all(dir) catch { e => fail from_io(e) }
-    let s = Stream { gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }), bytes: [] }
-    let long: Option<str> = .None
-    while s.want(fd, BLOCK)? {
-        let h: Vec<u8> = s.take(BLOCK)
-        if h[0] == 0 { return }
-        let size: u64 = number_in(h, 124, 12)
-        let rest: u64 = (BLOCK - size % BLOCK) % BLOCK
-        let kind: u8 = h[156]
-        if kind == 'L' || kind == 'x' {
-            if size > 1 << 20 || !s.want(fd, size + rest)? { fail cut_short() }
-            let bytes: Vec<u8> = s.take(size + rest)
-            let name: Option<str> = if kind == 'L' { .Some(text_in(bytes, 0, size)) } else { path_in(bytes, size) }
-            if name is .Some(n) { long = .Some(n) }
+    let left: Vec<Left> = []
+    while s.next()? is .Some(m) {
+        let to: str = "$dir/${m.name}"
+        if m.kind == '5' { std.sys.Fs.make_dir_all(to) catch { e => fail from_io(e) } }
+        if m.kind != '0' && m.kind != 0 {
+            s.pour(m.size, .None, [])?
             continue
         }
-        let name: str = long ?? name_in(h)
-        long = .None
-        let to: str = "$dir/${safe_name(name)?}"
-        if kind == '5' {
-            std.sys.Fs.make_dir_all(to) catch { e => fail from_io(e) }
-            s.pour(fd, size + rest, .None)?
-        } else {
-            let regular: bool = kind == '0' || kind == 0
-            if regular { std.sys.Fs.make_dir_all(std.path.parent(to) ?? dir) catch { e => fail from_io(e) } }
-            s.pour(fd, size, if regular { .Some(to) } else { .None })?
-            s.pour(fd, rest, .None)?
-        }
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? dir) catch { e => fail from_io(e) }
+        if leave(m.name) {
+            s.pour(m.size, .Some(to), sic.index.samples(m.size, memory))?
+            left.retain { x => x.name != m.name }
+            left.push(Left { name: m.name.clone(), size: m.size, at: s.members - 1 })
+        } else { s.pour(m.size, .Some(to), [(0, m.size)])? }
     }
+    left
 }
+
+priv struct Member { name: str, kind: u8, size: u64 }
 
 priv fn cut_short() -> Error { internal("The archive ends too early.") }
 
 priv fn damaged() -> Error { internal("The file is damaged, or isn't an archive that gzip made.") }
 
-/// What comes out of a compressed file.
-priv struct Stream {
-    gzip: std.compress.gzip.Decoder
-    at: u64 = 0
+/// An archive that is read once, from the beginning to the end.
+linear struct Stream {
+    priv fd: std.os.Fd
+    priv gzip: std.compress.gzip.Decoder
+    priv at: u64 = 0
     /// Bytes that nobody took so far, from `from` on.
-    bytes: Vec<u8>
-    from: u64 = 0
-    over: bool = false
+    priv bytes: Vec<u8> = []
+    priv from: u64 = 0
+    priv over: bool = false
+    priv members: u64 = 0
 }
 
 priv const PORTION: u64 = 1 << 18
 
+fn Stream.open(path: str) -> Stream needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail from_io(e) }
+    Stream { fd: move fd, gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }) }
+}
+
+fn Stream.close(move s: Stream) needs { std.sys.Fs } {
+    let Stream { fd, .. } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The next file or directory. What's in it has to be read or skipped before the one after it.
+priv fn Stream.next(mut s: Stream) -> Option<Member> needs { std.sys.Fs } fails { Error } {
+    let long: Option<str> = .None
+    while s.want(BLOCK)? {
+        let h: Vec<u8> = s.take(BLOCK)
+        if h[0] == 0 { return .None }
+        let size: u64 = number_in(h, 124, 12)
+        let kind: u8 = h[156]
+        if kind != 'L' && kind != 'x' {
+            s.members += 1
+            return .Some(Member { name: safe_name(long ?? name_in(h))?, kind, size })
+        }
+        let whole: u64 = size + padding(size)
+        if size > 1 << 20 || !s.want(whole)? { fail cut_short() }
+        let bytes: Vec<u8> = s.take(whole)
+        let name: Option<str> = if kind == 'L' { .Some(text_in(bytes, 0, size)) } else { path_in(bytes, size) }
+        if name is .Some(n) { long = .Some(n) }
+    }
+    .None
+}
+
+/// Goes on to a file that `unpack` has left.
+fn Stream.find(mut s: Stream, x: Left) needs { std.sys.Fs } fails { Error } {
+    loop {
+        let m: Member = s.next()? ?? fail cut_short()
+        if s.members > x.at {
+            if m.name != x.name || m.size != x.size { fail damaged() }
+            return
+        }
+        s.skip(m.size + padding(m.size))?
+    }
+}
+
+/// Some of the next bytes, up to so many.
+fn Stream.some(mut s: Stream, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if !s.want(1)? { fail cut_short() }
+    s.take(std.num.min(most, s.bytes.len() - s.from))
+}
+
+fn Stream.skip(mut s: Stream, n: u64) needs { std.sys.Fs } fails { Error } {
+    let left: u64 = n
+    while left > 0 {
+        if !s.want(1)? { fail cut_short() }
+        let some: u64 = std.num.min(left, s.bytes.len() - s.from)
+        s.from += some
+        left -= some
+    }
+}
+
 /// Tries to have so many bytes.
-priv fn Stream.want(mut s: Stream, fd: std.os.Fd, n: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn Stream.want(mut s: Stream, n: u64) -> bool needs { std.sys.Fs } fails { Error } {
     while s.bytes.len() - s.from < n {
         if s.over { return false }
         if s.from > 0 {
@@ -280,7 +343,7 @@ priv fn Stream.want(mut s: Stream, fd: std.os.Fd, n: u64) -> bool needs { std.sy
             s.from = 0
         }
         let b = std.bytes.Bytes.with_capacity(PORTION)
-        let got: u64 = std.sys.Fs.read_at(fd, s.at, PORTION, mut b) catch { e => fail from_io(e) }
+        let got: u64 = std.sys.Fs.read_at(s.fd, s.at, PORTION, mut b) catch { e => fail from_io(e) }
         s.at += got
         if got == 0 {
             s.over = true
@@ -297,29 +360,28 @@ priv fn Stream.take(mut s: Stream, n: u64) -> Vec<u8> {
     s.bytes[s.from - n..s.from].to_vec()
 }
 
-/// Puts the next bytes into a file, or nowhere.
-priv fn Stream.pour(mut s: Stream, from: std.os.Fd, size: u64, path: Option<str>) needs { std.sys.Fs } fails { Error } {
+/// Goes over the next file, and puts parts of it into a file on disk.
+priv fn Stream.pour(mut s: Stream, size: u64, path: Option<str>, parts: [(u64, u64)]) needs { std.sys.Fs } fails { Error } {
     if path is .Some(p) {
         let to = std.sys.Fs.open(p, .ReadWriteCreate) catch { e => fail from_io(e) }
         defer std.sys.Fs.close_quiet(move to)
         std.sys.Fs.truncate(to, 0) catch { e => fail from_io(e) }
-        let at: u64 = 0
+        let (at, written, part): (u64, u64, u64) = (0, 0, 0)
         while at < size {
-            if !s.want(from, 1)? { fail cut_short() }
-            let n: u64 = std.num.min(size - at, s.bytes.len() - s.from)
-            write_all_at(to, at, s.bytes[s.from..s.from + n])?
-            s.from += n
-            at += n
+            let bytes: Vec<u8> = s.some(size - at)?
+            let end: u64 = at + bytes.len()
+            while part < parts.len() && parts[part].0 < end {
+                let (from, len): (u64, u64) = parts[part]
+                let some: [u8] = bytes[std.num.max(from, at) - at..std.num.min(from + len, end) - at]
+                write_all_at(to, written, some)?
+                written += some.len()
+                if from + len > end { break }
+                part += 1
+            }
+            at = end
         }
-        return
-    }
-    let left: u64 = size
-    while left > 0 {
-        if !s.want(from, 1)? { fail cut_short() }
-        let n: u64 = std.num.min(left, s.bytes.len() - s.from)
-        s.from += n
-        left -= n
-    }
+    } else { s.skip(size)? }
+    s.skip(padding(size))?
 }
 
 priv fn number_in(h: [u8], at: u64, len: u64) -> u64 {

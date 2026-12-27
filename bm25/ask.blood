@@ -1,0 +1,161 @@
+namespace sic.bm25
+
+/// Normalized words, distinct by stem when English word forms were requested.
+pub struct Question {
+    words: Vec<str> = []
+    forms: bool = false
+}
+
+/// Use the same splitting, dictionary and stop words as the index.
+pub fn Question.new(text: str, splitter: sic.text.Splitter, languages: sic.text.Languages, forms: bool) -> Question {
+    let english = languages == sic.text.Languages.none() || sic.text.Languages.of(["eng"]) == .Some(languages)
+    let q = Question { forms: english && forms }
+    for token in splitter.tokens(text, languages) {
+        if token.kind != .Word || token.word.is_empty() { continue }
+        if q.forms && common(token.word) { continue }
+        let root = if q.forms { stem(token.word) } else { token.word.clone() }
+        if !q.words.contains(root) { q.words.push(root) }
+    }
+    q
+}
+
+priv fn common(word: str) -> bool {
+    match word {
+        "a" | "an" | "the" | "and" | "or" | "of" | "at" | "in" | "on" | "to" | "for" | "from" | "with" | "by"
+        | "is" | "are" | "am" | "be" | "been" | "was" | "were" | "can" | "could" | "should" | "would" | "will"
+        | "have" | "has" | "had" | "do" | "did" | "does" | "it" | "this" | "that" | "these" | "those"
+        | "what" | "which" | "who" | "whom" | "whose" | "where" | "when" | "why" | "how" | "i" | "you" | "we" | "my" => true,
+        _ => false
+    }
+}
+
+/// The best matches, and the number found up to the index's limit.
+pub struct Answer {
+    pub hits: Vec<Hit> = []
+    pub total: u64 = 0
+    /// Sum of the query weights, an upper bound on the score of any document.
+    pub ceiling: f32 = 0.0
+}
+
+/// Finds the best k live documents, even when segments overlap after updates.
+pub fn Cache.ask(mut c: Cache, s: sic.index.Snapshot, q: Question, finder: Option<sic.filter.Finder>, k: u64, maximum: u64) -> Answer needs { std.sys.Fs } {
+    if q.words.is_empty() || maximum == 0 { return Answer {} }
+    let ids = c.prepare(s)
+    let groups = c.groups(s, ids, q)
+    c.answer(s, ids, groups, finder, std.num.min(k, maximum), maximum)
+}
+
+fn Cache.answer(c: Cache, s: sic.index.Snapshot, ids: [u64], groups: [Vec<str>], finder: Option<sic.filter.Finder>, k: u64, maximum: u64, mode: Mode = .Any) -> Answer {
+    let (tokens, filled) = (0u64, 0u64)
+    for i in 0..ids.len() {
+        let (n, rows) = c.files[ids[i]].table().live(s.segment(i))
+        tokens += n
+        filled += rows
+    }
+    let a = Answer {}
+    if filled == 0 { return a }
+    let scale = Scale.new(tokens, filled, groups.len())
+    let postings: Vec<Vec<Posting>> = []
+    let df = Vec.filled<u64>(groups.len(), 0)
+    for i in 0..ids.len() {
+        let lists: Vec<Posting> = []
+        for j in 0..groups.len() {
+            let (list, count) = Posting.new(s.segment(i), groups[j], scale, c.files[ids[i]].table())
+            df[j] += count
+            lists.push(move list)
+        }
+        postings.push(move lists)
+    }
+    let weights: Vec<f32> = []
+    for n in df {
+        let weight = if n == 0 { 0.0f32 } else { term_weight(n.to_u32(), filled.to_u32()) }
+        weights.push(weight)
+        a.ceiling += weight
+        if mode is .Any && finder.is_none() && n >= maximum { a.total = maximum }
+    }
+    if a.ceiling == 0.0f32 { return a }
+    let local = Searcher.new()
+    let best = Searcher.new()
+    best.begin(k)
+    let room = sic.filter.Room.new()
+    let within: Vec<u8> = []
+    for i in 0..ids.len() {
+        let part = s.segment(i)
+        let x = Index { docs: part.docs, part, table: c.files[ids[i]].table(), scale, lists: postings[i] }
+        within.clear()
+        if finder is .Some(f) { f.rows(s, i, mut room, mut within) }
+        let dead = part.removed()
+        if dead.len() > 0 {
+            if within.is_empty() { within = Vec.filled<u8>(dead.len() * 8, 255) }
+            for j in 0..dead.len() {
+                if dead[j] == 0 { continue }
+                for b in 0..8 {
+                    let mask = ((dead[j] >> (8*b)) & 255).to_u8()
+                    within[8*j+b] &= 255 - mask
+                }
+            }
+        }
+        if a.total < maximum {
+            let left = maximum - a.total
+            a.total += if mode is .All { x.count_all(within, left) } else { x.count(within, left) }
+        }
+        local.begin(k)
+        // A tie can displace an earlier segment's hit if the global number is smaller.
+        local.floor = best.floor / SLACK
+        local.search(x, 0, weights, mode, within)
+        for hit in local.heap {
+            let h = Hit { score: hit.score, segment: 0, doc: part.global(hit.doc) }
+            if best.heap.len() < k || worse(best.heap[0], h) { best.keep(h) }
+        }
+    }
+    a.hits = best.ranked()
+    a
+}
+
+/// Stop as soon as the reported count has reached the pagination cap.
+fn Index.count(x: Index, within: [u8], limit: u64) -> u64 {
+    if within.is_empty() && x.lists.len() == 1 { return std.num.min(limit, x.lists[0].len()) }
+    let seen = Vec.filled<u64>((x.docs.to_u64() + 63) / 64, 0)
+    let (rows, more) = ([0u32; 128], [0u32; 128])
+    for r in x.lists {
+        if r.rows is .Some(list) && list.mark_contiguous(x.part, mut seen) { continue }
+        for b in 0..(r.len() + BLOCK - 1) / BLOCK {
+            for j in 0..r.read(x.part, b, mut rows, mut more) {
+                let row = rows[j].to_u64()
+                seen[row >> 6] |= 1u64 << (row & 63)
+            }
+        }
+    }
+    let total = 0u64
+    for i in 0..seen.len() {
+        let bits = seen[i]
+        if !within.is_empty() { bits &= std.bytes.load_u64_le(within, i * 8) }
+        total += bits.popcount()
+        if total >= limit { return limit }
+    }
+    total
+}
+
+/// Looks up the documents of the rarest word in the lists of the others.
+fn Index.count_all(x: Index, within: [u8], limit: u64) -> u64 {
+    let order: Vec<u64> = [i for i in 0..x.lists.len()]
+    if order.is_empty() { return 0 }
+    for i in order { if x.lists[i].len() == 0 { return 0 } }
+    order.sort_by { a, b => x.df(a).cmp(x.df(b)) }
+    let cursors: Vec<Cursor> = [Cursor.new() for _ in order]
+    let docs: [u32; 128] = [0; 128]
+    let scores: [i64; 128] = [0; 128]
+    for i in 0..order.len() {
+        cursors[i].open(x, order[i], 1.0f32)
+    }
+    let found = 0u64
+    for b in 0..cursors[0].blocks {
+        cursors[0].enter(x, b)
+        cursors[0].load(x)
+        let n = cursors[0].gather(x, 0, END - 1, 1.0f32, 0.0f32, mut docs, mut scores)
+        for i in 1..order.len() { n = cursors[i].refine(x, n, 1.0f32, 0.0f32, true, mut docs, mut scores) }
+        if within.len() == 0 { found += n } else { for i in 0..n { if has(within, docs[i]) { found += 1 } } }
+        if found >= limit { return limit }
+    }
+    found
+}
