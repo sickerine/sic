@@ -119,11 +119,19 @@ five bit planes add the edit counts for 64 documents at a time. Competing paths
 stay together because the next rule needs all their winners. Only buckets
 through the end of the page need positions, except for verifying splits.
 For a broad union the reader scans the lists once and decodes positions
-only where the selection bitmap has a bit set. If the tie is too large
-for the pool, a full page made from the cheapest spelling of each
-remaining word can have a single surviving path. The scorer keeps the
-best hits from each window while preserving the typo maximum from all
-paths that won on words. Other ties go back to the regular bucket evaluator.
+only where the selection bitmap has a bit set. When a tie overflows the
+pool, try filling the page with the cheapest spelling of each remaining
+word on a single path. The scorer keeps only the best hits from each
+window while preserving the typo maximum from all paths that won on
+words. A small page with hundreds of unedited matches on one unjoined
+path can use this approach even if the tie fits in the pool.
+
+When the cheapest spellings leave the page short after dropping words,
+keep all paths that won the words rule. A frequency tie needs these
+paths from the start because they can omit different words. Exclude
+documents already ranked and read positions only for the tie in each
+window. The regular bucket evaluator then resumes at typo with the
+original word positions, without recounting frequencies.
 
 For one prefix, enough literal matches at position zero in the highest
 priority field can settle a page. An extension can promote a literal match
