@@ -44,7 +44,7 @@ A segment is gone through in stretches of 65,536 rows, with a bit for each. What
 
 The score is the sum of the leaves' points, as for a question. A phrase weighs as much as its words together and counts as often as it's there. What's under a `Not` adds nothing. Bounds of blocks and stretches rule out records that can't come among the best, which never changes the order or the number. Without records to list, no `.seg.ask` file is read or made.
 
-There's no limit on the spellings of a beginning. A question holds the lists of its words open, 8 KB for each step of the way through the clause, and the rows of short lists, up to a million entries per word, beginning or group of spellings and segment.
+There's no limit on the spellings of a beginning. A question holds the lists of its words open, 8 KB for each step of the way through the clause, the rows of short lists, up to a million entries per word, beginning or group of spellings and segment, and for one of those with many long lists half a megabyte of counts per segment.
 
 ## Memory and the first question
 
