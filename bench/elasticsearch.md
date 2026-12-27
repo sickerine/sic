@@ -101,6 +101,17 @@ Here sic got each word in quotes. Milliseconds in the middle and the 95th of 100
 
 Elasticsearch keeps the records of a filter in memory once it has been used a few times. That's why it answers filters so much more often with 16 clients, where questions come back.
 
+### Counting a filter again, or a new one
+
+Since 5f951b95 sic keeps how many records a filter found in each segment, but not which. So a filter asked before and a new one are different work for both engines, and "filter: how many" above is only the first. For the second every filter was sent once, the same ones in the same order to both, for 5 s with one client and then with 16. Elasticsearch had one segment, its best case, and sic its 6.
+
+| | one client, ms: sic 8839ace | sic 5f951b95 | Elasticsearch | 16 clients, a second: sic 8839ace | sic 5f951b95 | Elasticsearch |
+|---|---:|---:|---:|---:|---:|---:|
+| asked before | 2.0 / 2.4 | 0.25 / 0.28 | 3.3 / 13.9 | 2,231 | 45,368 | 25,928 |
+| new | – | 1.6 / 2.7 | 5.9 / 13.5 | – | 2,972 | 2,495 |
+
+These are the middle ones of three rounds in turns, for new filters only two of sic with one client and four with 16. Elasticsearch did worse in these rounds than in the race above, so for filters asked before its numbers are those of the race: this time it had 6.1 / 16.3 ms and 18,093 a second. For new filters with 16 clients the rounds of the two overlap, 2,186 to 2,952 a second for Elasticsearch and 2,751 to 3,159 for sic, so that lead is small and not certain. With nothing in memory every filter in the table above was new.
+
 With 2 GB of memory instead of 8, and half the heap for Elasticsearch, little changed in these for sic a97d925 or Elasticsearch. 8839ace wasn't measured that way.
 
 ## Loads
