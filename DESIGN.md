@@ -67,6 +67,10 @@ What matches at all has to be exactly the same too, including the limits Meilise
 - Readers use a snapshot: they never wait for a writer and never see half a batch.
 - Bulk loading uses all cores and a fixed amount of memory.
 
+## When something breaks
+
+A bug that traps, such as an index out of bounds, ends the whole process and with it every open request, where Meilisearch fails only the one; that goes away when Blood can contain traps ([#3113](https://github.com/anomalyco/blood/issues/3113)). Until then `server` runs as the child of a small process that holds no data and starts it again, unless it never got as far as answering or keeps breaking down at once.
+
 ## How we know it's right
 
 - **Meilisearch's own integration tests**, run against our binary over HTTP. Their pass rate is the score of the project.
