@@ -29,7 +29,7 @@ masks = sorted(f for f in os.listdir(a.folder) if f.startswith(("random", "topic
 
 machine.evict(home)
 group = machine.Group("qdrant-" + a.plan)
-began = time.perf_counter()
+began = machine.now()
 process = subprocess.Popen([program, "--disable-telemetry"], cwd=home, preexec_fn=group.enter, stdout=open(home + "/log", "a"), stderr=subprocess.STDOUT, env={
     **os.environ, "QDRANT__SERVICE__HTTP_PORT": "7908", "QDRANT__SERVICE__GRPC_PORT": "7958", "QDRANT__SERVICE__HOST": "127.0.0.1", "QDRANT__CLUSTER__ENABLED": "false"})
 client = QdrantClient(host="127.0.0.1", port=7908, grpc_port=7958, prefer_grpc=True, timeout=600, check_compatibility=False)
@@ -37,13 +37,13 @@ try:
     while True:
         try:
             client.get_collections()
-            if a.step == "load" or client.get_collection("docs").status == m.CollectionStatus.GREEN:
+            if a.step == "load" or client.get_collection("docs").status in (m.CollectionStatus.GREEN, m.CollectionStatus.GREY):
                 break
         except Exception:
             if process.poll() is not None:
                 raise
         time.sleep(0.02)
-    ready = time.perf_counter() - began
+    ready = machine.now() - began
     if a.step == "load":
         small = a.plan == "small"
         client.create_collection("docs", vectors_config=m.VectorParams(size=a.dimensions, distance=m.Distance.COSINE, on_disk=small),
@@ -52,18 +52,20 @@ try:
         for name in masks:
             client.create_payload_index("docs", name, m.PayloadSchemaType.BOOL)
         flags = {name: np.fromfile(f"{a.folder}/{name}", "u1") for name in masks}
-        began = time.perf_counter()
+        began = machine.now()
         for start in range(0, len(data), 1000):
             ids = range(start, min(len(data), start + 1000))
             client.upsert("docs", m.Batch(ids=list(ids), vectors=data[start:start + 1000].tolist(), payloads=[{n: True for n in masks if flags[n][i]} for i in ids]), wait=False)
-        result["received"] = time.perf_counter() - began
-        while client.get_collection("docs").status != m.CollectionStatus.GREEN or client.get_collection("docs").points_count < len(data):
+        result["received"] = machine.now() - began
+        calm = 0
+        while calm < 6:
             time.sleep(0.5)
-        time.sleep(3)
-        while client.get_collection("docs").status != m.CollectionStatus.GREEN:
-            time.sleep(0.5)
-        info = client.get_collection("docs")
-        result |= {"settled": time.perf_counter() - began, "indexed": info.indexed_vectors_count, "segments": info.segments_count}
+            info = client.get_collection("docs")
+            # Grey means that it has something left to merge but starts only with the next change.
+            if info.status == m.CollectionStatus.GREY:
+                client.update_collection("docs", optimizers_config=m.OptimizersConfigDiff())
+            calm = calm + 1 if info.status == m.CollectionStatus.GREEN and info.points_count == len(data) else 0
+        result |= {"settled": machine.now() - began, "indexed": info.indexed_vectors_count, "segments": info.segments_count}
         sizes = {}
         for f, s in machine.sizes(machine.files(home + "/storage")).items():
             kind = "/".join(f.split("/segments/")[-1].split("/")[1:3]) if "/segments/" in f else f.split("/")[-2]
@@ -72,6 +74,13 @@ try:
         result["load"] = group.result()
     else:
         out = result[a.step] = {"start": ready}
+        floor = []
+        for _ in range(200):
+            began = machine.now()
+            client.collection_exists("docs")
+            floor.append((machine.now() - began) * 1000)
+        # The shortest an answer can take with this client.
+        out["floor"] = float(np.median(floor))
         with np.load(a.folder + "/truth.npz") as f:
             truth = {k: f[k] for k in f}
         for name in ["all"] + (masks if a.step == "warm" else ["random10", "topic10"]):
@@ -85,9 +94,9 @@ try:
                 for v in vectors if a.step == "warm" else vectors[:15]:
                     if a.step == "cold":
                         machine.evict(home, group)
-                    before, began = group.read(), time.perf_counter()
+                    before, began = group.read(), machine.now()
                     found.append(ask(v))
-                    times.append((time.perf_counter() - began) * 1000), reads.append(group.read()[0] - before[0])
+                    times.append((machine.now() - began) * 1000), reads.append(group.read()[0] - before[0])
                 right = sum(len(set(x) & set(map(int, y))) for x, y in zip(found, truth[name])) / (10 * len(found))
                 out[f"{name} {ef}"] = {"recall": right, "p50": float(np.median(times)), "p95": float(np.percentile(times, 95)), "read": float(np.median(reads))}
                 print(name, ef, out[f"{name} {ef}"], flush=True)
