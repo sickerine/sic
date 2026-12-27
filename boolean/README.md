@@ -96,6 +96,8 @@ Of 1,208 searches that reviews published, 1,052 are read and 144 refused, mostly
 
 They're from open-access articles in PubMed Central, from [CLEF TAR](https://github.com/CLEF-TAR/tar), and from the collections of [Scells et al.](https://github.com/ielab/SIGIR2017-SysRev-Collection) and [Wang et al.](https://github.com/ielab/sysrev-seed-collection). The other two only have numbered lines.
 
+Of the 31 searches of the ACM Digital Library in [SR4CS](https://doi.org/10.5281/zenodo.17163932) that name their fields, 25 are read. Four have a bracket too many, and two have square brackets without a field.
+
 ## Why it reads searches this way
 
 Databases disagree about details. Where they do, this follows [OpenAlex](https://openalex.org), by its [guide to searching](https://help.openalex.org) and by what its API answered on 27 December 2026.
