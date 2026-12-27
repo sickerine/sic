@@ -43,6 +43,11 @@ SETS = {
 }
 
 
+def clock():
+    """Seconds by the processor's own clock. The usual ones can be set to run faster for a while, to catch up."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+
+
 class Client:
     def __init__(self, port):
         self.port, self.connection = port, None
@@ -80,7 +85,7 @@ def start(server, folder):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    began = time.perf_counter()
+    began = clock()
     process = subprocess.Popen([server, "--db-path", folder + "/data", "--http-addr", f"127.0.0.1:{port}", "--no-analytics",
                                 "--http-payload-size-limit", "100GiB"], cwd=folder, stdout=subprocess.DEVNULL,
                                stderr=open(folder + "/log", "w"))
@@ -88,7 +93,7 @@ def start(server, folder):
     while True:
         try:
             client.ask("GET", "/health")
-            return process, client, time.perf_counter() - began
+            return process, client, clock() - began
         except OSError:
             if process.poll() is not None:
                 raise SystemExit(open(folder + "/log").read())
@@ -113,12 +118,12 @@ def used(process):
 
 def settle(process):
     """Waits until a server has done nothing for three seconds, and returns the moment it finished working."""
-    quiet, before = time.perf_counter(), used(process)
-    while time.perf_counter() - quiet < 3:
+    quiet, before = clock(), used(process)
+    while clock() - quiet < 3:
         time.sleep(0.1)
         now = used(process)
         if now - before > 0.02:
-            quiet, before = time.perf_counter(), now
+            quiet, before = clock(), now
     return quiet
 
 
@@ -221,14 +226,14 @@ def main():
         process, client, _ = start(os.path.abspath(a.server), folder)
         client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
         client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(plan["settings"]))["taskUid"])
-        began = time.perf_counter()
+        began = clock()
         for file in files:
             with open(file, "rb") as body:
                 last = client.ask("POST", "/indexes/docs/documents" + ("/delete-batch" if file.endswith(".delete.json") else ""), body,
                                   "application/json" if file.endswith(".json") else "application/x-ndjson")
-        result["received_seconds"] = round(time.perf_counter() - began, 3)
+        result["received_seconds"] = round(clock() - began, 3)
         client.wait(last["taskUid"])
-        result["load_seconds"] = round(time.perf_counter() - began, 3)
+        result["load_seconds"] = round(clock() - began, 3)
         result["settled_seconds"] = round(max(settle(process) - began, result["load_seconds"]), 3)
         result["load_cpu_seconds"], result["load_memory_bytes"] = stop(process)
     process, client, result["start_seconds"] = start(os.path.abspath(a.server), folder)
@@ -244,9 +249,9 @@ def main():
                     print(f"{kind}: stopped after {len(took)} of {len(bodies)} questions")
                     break
                 body = json.dumps(body)
-                began = time.perf_counter()
+                began = clock()
                 client.send("POST", "/indexes/docs/search", body)
-                took.append(((time.perf_counter() - began) * 1000, body))
+                took.append(((clock() - began) * 1000, body))
         except SystemExit as refusal:
             print(f"{kind}: left out, {refusal}")
             continue
