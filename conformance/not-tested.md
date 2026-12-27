@@ -61,6 +61,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - documents with both `"deep": {"key": …}` and `"deep.key"`: Meilisearch counts the words of `deep.key` in the order of the document, until settings or a part of the document change. Then both start at the first position. sic goes by which form its index saw first;
 - a `maxValuesPerFacet` of 0 with thousands of documents: Meilisearch then shows some values anyway;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
+- `disableOnAttributes` with `proximity` before other rules, in a search with words that can be joined: Meilisearch counts a document that only has the joined word, in such a field, but doesn't show it. With `overview` switched off, `fool re-e` counts two documents and leaves out the one with `fool ree` there. With `words` or `typo` first it shows both;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
 - words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round. Then they stay off when the word stops being a stop word, until the synonyms are set again;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times). With `--large` it's the usual 1.5 seconds, and an answer that sic had to cut short counts as a difference, unless Meilisearch needed as long.
