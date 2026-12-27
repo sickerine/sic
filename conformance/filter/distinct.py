@@ -34,6 +34,8 @@ def document(r, i, blank, placed):
         elif r.random() < blank:
             # After several writes Meilisearch no longer sorts blank texts where it does after one, so they aren't sorted by.
             d[name] = r.choice([None, []] if name == "some" else ["", " ", None, []])
+    if r.random() < .02:
+        d["some"] = r.choice([0, 0.0, -0.0, [-0.0, "key 7"]])
     if r.random() < .8:
         d["all"] = [value(r, 2000) for _ in range(r.randint(1, 3))]
     if r.random() < placed:
