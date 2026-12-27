@@ -98,6 +98,7 @@ p.summarized() -> bool
 p.df() -> u64
 p.select(tag: u32)
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
+p.adjacent_bitmap(s: Snapshot, w: Window, right: Postings, bits: [u64] = []) -> Vec<u64>
 p.field_bitmap(s: Snapshot, w: Window, field: u16) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
 p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
@@ -126,6 +127,9 @@ as an upper bound. `bitmap` returns all matching documents in a window, low bit 
 relative to its start. Pass bits in the same layout to `filtered` to read only selected
 occurrences. The callback gets document, tag, field and position in any order of traversal.
 `counted` also passes the number of words in that field.
+`adjacent_bitmap` finds the documents where at least one match of the left list is
+immediately followed by a match of the right list in the same field. An empty slice
+includes all rows. Otherwise the mask is relative to the window start, as in `filtered`.
 `field_bitmap` restricts matches to one field. `first_bitmap` checks for position zero in
 one field or any field (`.None`). With `single`, the same field must contain only one word.
 These calls ignore the cursor position and leave it unchanged.
