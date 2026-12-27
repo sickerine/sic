@@ -7,6 +7,28 @@ Nothing depends on this package, so it has no interface other than HTTP.
     blood build --release sic.server.main -o sic
     ./sic --db-path data --http-addr 127.0.0.1:7700
 
+## Starting
+
+The options, their variables and the configuration file are Meilisearch's, and so are the rules for the master key, the
+messages and the exit codes. `--help` lists what each option does. These are different:
+
+| Option | In sic |
+| --- | --- |
+| `--upgrade-db` | does nothing: sic opens the data of its older versions as it is |
+| `--experimental-reduce-indexing-memory-usage` | does nothing: use `--max-indexing-memory` |
+| `--experimental-embedding-cache-entries` | does nothing: there's no such cache |
+| `--no-analytics` | does nothing: sic never sends any |
+| `MEILI_EXPERIMENTAL_DSR_FUEL_…` | does nothing: the limits are Meilisearch's usual ones |
+| `--ssl-resumption`, `--ssl-tickets` | do nothing without TLS, as in Meilisearch |
+| the other `--ssl-…`, `--s3-…`, `--experimental-s3-…` | aren't there yet, and sic refuses to start with them |
+
+What does nothing is named at the start if it was given, except `--no-analytics`. [options.blood](options.blood) has
+them all, [config.blood](config.blood) reads the file, and [greeting.blood](greeting.blood) has the text at the start.
+
+The log goes to the standard error output, a line for each request and each batch of tasks, in Meilisearch's words
+([logs.blood](logs.blood)). Threads that answer only put their lines in memory, and one thread writes them 20 times a
+second. `--log-level OFF` turns it off.
+
 ## The way of a request
 
 1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
