@@ -417,7 +417,8 @@ test "rank filters whole word and typo buckets before loading positions" (seed: 
             let fast = search(s, settings, q)
             let small = run(s, settings, q, 15)
             let ids: Vec<u32> = []
-            let (facets, _) = matching(s, settings, q) { _, rows => for id in rows { ids.push(id) } }
+            let (facets, found) = matching(s, settings, q) { _, rows => for id in rows { ids.push(id) } }
+            if found is .Some(f) { f.each(snapshot) { _, rows => for id in rows { ids.push(id) } } }
             let expected: Vec<u32> = []
             let _ = matching(columns, settings, q) { _, rows => for id in rows { expected.push(id) } }
             assert ids == expected
@@ -508,6 +509,35 @@ test "rank takes languages from the searched fields unless the query gives its o
         q.locales = .Some(["eng"])
         assert terms(s, settings, q, .Some(0))[0].phrases[0][0] == .Some("rav")
         assert search(s, settings, q).total == 0
+    }
+}
+
+test "rank counts a prefix spelling only in fields that allow typos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let base = sic.index.Batch.new()
+        base.settings = .Some(sic.index.Settings { searchable: ["title", "by"], exact: ["by"] })
+        base.put(r#"{"id":0,"title":"asking linux","by":"asker"}"#)
+        for i in 0..98 { base.put("{\"id\":${i + 1},\"title\":\"ask$i\"}") }
+        let _ = store.write(base, 1_000_000)?
+        for step in 0..3 {
+            if step != 0 {
+                let change = sic.index.Batch.new()
+                if step == 1 { change.put(r#"{"id":99,"title":"asker"}"#) }
+                else { change.delete("99") }
+                let _ = store.write(change, 1_000_000)?
+            }
+            let snapshot = store.snapshot()?
+            defer sic.index.Snapshot.close(move snapshot)
+            let settings = Settings.of(snapshot)
+            settings.rules = ["words", "typo", "proximity"]
+            let tokenizer = settings.splitter()
+            let source: Reader<Plain> = Reader { snapshot, tokenizer, columns: Plain {} }
+            let answer = search(source, settings, Query { q: "linux ask" })
+            assert answer.hits.len() == 1
+            assert answer.hits[0].details[2].rank == if step == 1 { 1 } else { 3 }
+        }
     }
 }
 
@@ -944,6 +974,30 @@ test "rank settles a sorted prefix across pieces with ties and deleted rows" (se
     }
 }
 
+test "rank only reads joins needed after a required phrase" {
+    let settings = Settings { fields: [0], rules: ["wordPosition", "proximity"], by_attribute: true }
+    let s = Memory.new([
+        Record { title: "red fox fox blue", body: "" },
+        Record { title: "other red fox", body: "" }
+    ], settings)
+    let joined = Memory.new([
+        Record { title: "red redfox", body: "" },
+        Record { title: "red red red fox", body: "" }
+    ], settings)
+    for capacity in [1u64, 4096u64] {
+        // The single words cover both documents, whichever end has
+        // the phrase. A join cannot prime pairs for the second bucket.
+        for text in ["\"red\" fox fox", "red fox \"red\""] {
+            let a = run(s, settings, Query { q: text.clone() }, capacity)
+            assert a.hits[1].doc == 1 && a.hits[1].details[2].rank == 1
+        }
+        // Only the last two words need joining. The preceding red
+        // pair still belongs to the first bucket.
+        let b = run(joined, settings, Query { q: "\"red\" red red fox" }, capacity)
+        assert b.hits[1].doc == 0 && b.hits[1].details[2].rank == 4
+    }
+}
+
 test "rank only reuses attribute pairs that the words rule actually looked up" {
     let settings = Settings { fields: [0], rules: ["wordPosition", "proximity"], by_attribute: true }
     let rows: Vec<Record> = [Record { title: "red fox fox blue", body: "" }, Record { title: "other red fox", body: "" }]
@@ -1321,6 +1375,21 @@ test "rank counts the documents of each slot once across splits joins and synony
     }
 }
 
+test "a shared time budget belongs to one index in one request" (seed: u64) {
+    let settings = Settings { cutoff_ms: .Some(1000) }
+    let s = Memory.new([Record { title: "red", body: "tea" }], settings)
+    let r = std.rand.seeded(seed)
+    for i in 0..4 {
+        let started = r.below(1000000) + 1
+        for word in ["red", "tea"] {
+            let q = Query { q: word.clone(), started: .Some(started) }
+            assert with_previous(s, settings, q, 16, Plan {}).start == started
+        }
+    }
+    settings.cutoff_ms = .None
+    assert with_previous(s, settings, Query { started: .Some(123) }, 16, Plan {}).start == 0
+}
+
 test "rank stops a large sort when the clock runs out inside a window" {
     // Simulate expiry on the first in-window check.
     let settings = Settings { rules: ["price:asc", "words"], cutoff_ms: .Some(60_000) }
@@ -1335,6 +1404,25 @@ test "rank stops a large sort when the clock runs out inside a window" {
         assert a.degraded && a.total == 512 && a.hits.len() == 4
         assert a.hits[0].doc == 0 && a.hits[0].details[0].rule == "skipped"
     }
+}
+
+test "rank keeps distinct representatives and thresholds when the deadline interrupts membership" {
+    let settings = Settings { rules: ["price:asc", "words"], cutoff_ms: .Some(60_000) }
+    let rows: Vec<Record> = []
+    for i in 0..64 { rows.push(Record { title: "red", body: "", group: "${i % 3}", price: (64 - i).to_f64() }) }
+    let s = Memory.new(rows, settings)
+    s.elapsed_ns = .Some(60_000_000_000)
+    let q = Query { q: "red ", distinct: .Some("group"), page: .Some(1), per_page: .Some(2) }
+    let selected: Vec<u32> = []
+    let job = with_previous(s, settings, q, 4, Plan {})
+    let page = job.collect(s, settings, q, true) { w, ids => for id in ids { selected.push(id) } }
+    assert page.degraded && page.total == 3 && page.hits.len() == 2
+    assert page.hits[0].doc == 0 && page.hits[1].doc == 1 && page.hits[1].score == 0.0
+    assert selected == [0u32, 1u32, 2u32]
+    q.threshold = .Some(0.2)
+    let windows = 0u64
+    let rejected = job.collect(s, settings, q, true) { w, ids => windows += 1; assert ids.len == 0 }
+    assert rejected.degraded && rejected.total == 0 && rejected.hits.is_empty() && windows == 1
 }
 
 test "rank counts the same facet members after the deadline on a large tie" {
@@ -1358,7 +1446,7 @@ test "rank counts the same facet members after the deadline on a large tie" {
     }
 }
 
-test "rank compares reordered rules with a full scan when typo does not separate the matches" (seed: u64) {
+test "rank compares reordered rules with a full scan before and after typo narrows the spellings" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = sic.index.Store.open("db")?
         defer sic.index.Store.close(move store)
@@ -1386,7 +1474,12 @@ test "rank compares reordered rules with a full scan when typo does not separate
         keys.sort_unstable()
         settings.rules = ["words"]
         for key in keys { settings.rules.push(names[key.1].clone()) }
-        for text in ["red m", "ma", "red man"] {
+        // A hit with both "man" and "map" may use the other spelling
+        // to improve proximity and position before it wins on typos.
+        let shuffled = settings.rules.clone()
+        for (text, edits) in [("red m", false), ("ma", false), ("red man", false), ("red map", true), ("man ", true), ("map ", true)] {
+            settings.one = if edits { 1 } else { 5 }
+            settings.rules = if edits { ["proximity", "attribute", "typo", "price:asc", "exactness"] } else { shuffled.clone() }
             let q = Query { q: text.clone(), sort: ["other:desc"], strategy: ["last", "all", "frequency"][seed % 3].clone(),
                 limit: 5, offset: seed % 4 }
             let parsed = parse(s.tokenizer, q, settings)
@@ -1494,5 +1587,77 @@ test "rank checks for a later field start before stopping on second words" {
                 assert answer.hits[0].doc == if !first { 0u32 } else if text == "red" { 4200u32 } else { 4201u32 }
             }
         }
+    }
+}
+
+test "joined digits skip exact-only numbers but keep alphabetic extensions" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        let records: Vec<Record> = []
+        for title in ["100", "1000", "100a", "1 00"] {
+            let id = records.len()
+            records.push(Record { title: title.clone(), body: "" })
+            batch.put("{\"title\":\"$title\",\"id\":$id}")
+        }
+        let _ = store.write(batch, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.numbers = false
+        let memory = Memory.new(records, settings)
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        for text in ["1 00", "1 00 ", "100", "100 "] {
+            let q = Query { q: text.clone() }
+            let result = search(s, settings, q)
+            assert std.json.encode(result) == std.json.encode(search(memory, settings, q))
+            if text == "1 00" {
+                assert result.total == 2 && result.hits[0].doc == 3 && result.hits[1].doc == 2
+            } else if text == "1 00 " {
+                assert result.total == 1 && result.hits[0].doc == 3
+            } else { assert result.hits[0].doc == 0 }
+        }
+    }
+}
+
+test "only the joins tried by the words rule can share attribute pairs" {
+    let settings = Settings { fields: [0, 1], by_attribute: true }
+    let repeated = Memory.new([
+        Record { title: "xy", body: "x y" },
+        Record { title: "x y", body: "to" }
+    ], settings)
+    let sorted = Memory.new([
+        Record { title: "wter", body: "", price: 1.0 },
+        Record { title: "waer son", body: "card", price: 2.0 },
+        Record { title: "son water card", body: "", price: 3.0 }
+    ], settings)
+    let last = Memory.new([
+        Record { title: "in ome", body: "" },
+        Record { title: "ome in", body: "" }
+    ], settings)
+    let first = Memory.new([
+        Record { title: "", body: "t" },
+        Record { title: "to crow", body: "" },
+        Record { title: "crow", body: "to ov" }
+    ], settings)
+    for capacity in [1u64, 4096u64] {
+        settings.rules = ["words", "typo", "proximity"]
+        let a = run(repeated, settings, Query { q: "x y x y t" }, capacity)
+        assert a.hits[1].doc == 0 && a.hits[1].details[2].rank == 9
+        // A join at the start can reach a later pair even if neither
+        // single word of that join matches the document.
+        let b = run(first, settings, Query { q: "t'o crow to o" }, capacity)
+        assert b.hits[1].doc == 1 && b.hits[1].details[2].rank == 7
+        // The two joins ending at the last word have different starts.
+        settings.rules = ["exactness", "proximity"]
+        let c = run(last, settings, Query { q: "ome in o-me" }, capacity)
+        assert c.hits[1].doc == 0 && c.hits[1].details[3].rank == 6
+        // The first group sees water at both ends, with a gap in
+        // between. It cannot reach the final join across that gap.
+        settings.rules = ["price:asc", "proximity"]
+        let e = run(sorted, settings, Query { q: "water card son water" }, capacity)
+        assert e.hits[2].doc == 2 && e.hits[2].details[2].rank == 9
     }
 }

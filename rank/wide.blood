@@ -11,14 +11,16 @@ fn Plan.extension(p: Plan) -> u64 {
 // Read a window of survivors by document number. On a union, advancing
 // the heap to each hit can cost more than one scan of all its lists.
 fn Pool.load(mut pool: Pool, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64],
-    terminal: u64, ends: [u64], settings: Settings, q: Query) {
+    terminal: u64, ends: [u64], settings: Settings, q: Query, since: u64) -> bool {
     let start = pool.docs.len()
-    let rows = Vec.filled<u32>(65536, 0)
+    // One row number per 64 documents. Within a word the number
+    // of earlier set bits gives the index in document order.
+    let rows = Vec.filled<u32>(bits.len, 0)
     for i in 0..bits.len {
         let mask = bits[i]
+        rows[i] = pool.docs.len().to_u32()
         while mask != 0 {
             let at = i * 64 + mask.trailing_zeros()
-            rows[at] = pool.docs.len().to_u32()
             pool.rows.push(Place { row: pool.docs.len() })
             pool.docs.push(Document { id: w.start + at.to_u32(), positions: Vec.filled<Vec<sic.index.Position>>(p.words.len(), []) })
             mask &= mask - 1
@@ -26,30 +28,37 @@ fn Pool.load(mut pool: Pool, p: Plan, disk: sic.index.Snapshot, w: sic.index.Win
     }
     for i in 0..p.cursors.len() {
         let wanted = if i == terminal { ends } else { bits }
-        p.cursors[i].filtered(disk, w, wanted) { id, _, field, at =>
-            let row = rows[(id - w.start).to_u64()].to_u64()
+        if settings.over(since) { return false }
+        let done = p.cursors[i].filtered_until(disk, w, wanted, { => settings.over(since) }) { id, _, field, at =>
+            let bit = (id - w.start).to_u64()
+            let row = rows[bit >> 6].to_u64() + (bits[bit >> 6] & ((1u64 << (bit & 63)) - 1)).popcount()
             pool.docs[row].positions[i].push(sic.index.Position { field, at })
         }
+        if !done { return false }
     }
-    for i in start..pool.docs.len() { pool.docs[i].match_terms(p, settings, q) }
+    for i in start..pool.docs.len() {
+        if i % 64 == 0 && settings.over(since) { return false }
+        pool.docs[i].match_terms(p, settings, q)
+    }
+    true
 }
 
-// For the last strategy an unjoined path of the requested length is
-// unique. If every word takes its cheapest spelling, later rules can
-// rank the survivors independently. More expensive spellings still
-// contributed to the total and to the maximum on entry to the typo rule.
-fn Plan.cheapest(p: Plan, count: u64, unique: Option<Path>) -> Plan {
+// Once a single path wins, copy just its terms. A leading typo rule
+// has already selected the cheapest spelling class. Otherwise all
+// spellings still compete for proximity, field and position.
+fn Plan.spellings(p: Plan, count: u64, unique: Option<Path>, all: bool) -> Plan {
     let result = Plan { count }
     for i in 0..p.terms.len() {
         let t: view Term = p.terms[i]
         if unique is .Some(path) {
             if path.terms[t.first].to_u64() != i + 1 { continue }
         } else if t.size != 1 || t.first >= count { continue }
-        let term = Term { size: t.size, first: t.first, start: t.start, end: t.end, quoted: false }
+        let term = Term { size: t.size, first: t.first, start: t.start, end: t.end, maximum: t.maximum, quoted: false }
         let cost: u8 = 2
         for f in t.forms { cost = std.num.min(cost, f.edits) }
+        if unique is .Some(path) && path.modes[t.first] >= 2 { cost = path.modes[t.first] - 2 }
         for f in t.forms {
-            if f.edits != cost { continue }
+            if !all && f.edits != cost { continue }
             if f.words.len() != 1 && unique.is_none() { return Plan {} }
             let slots: Vec<u64> = []
             for slot in f.words {
@@ -58,32 +67,66 @@ fn Plan.cheapest(p: Plan, count: u64, unique: Option<Path>) -> Plan {
                 result.words.push(p.words[slot].clone())
                 result.cursors.push(p.cursors[slot].clone())
             }
-            term.forms.push(Form { words: slots, exact: f.exact, phrase: f.phrase, edits: cost, indexed_prefix: f.indexed_prefix })
+            term.forms.push(Form { words: slots, exact: f.exact, phrase: f.phrase, edits: f.edits, indexed_prefix: f.indexed_prefix })
         }
         result.terms.push(term)
     }
     result
 }
 
-// On two common terms a scan of the best field often fills the page.
-// With a rare term the ordinary intersection is already small.
-priv fn Plan.common_pair(p: Plan, rows: u64, fields: u64, k: u64) -> bool {
-    let left = p.cursors[0].df()
-    if left / 128 / fields < k || left < rows / 4 { return false }
+// Trying the best field and position first pays for a common opening
+// word. The page still has to prove that the two costs are zero.
+fn try_starts(settings: Settings, rows: u64, k: u64) -> bool {
+    k != 0 && settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0 && rows / 8192 >= k
+}
+
+// Estimate how many rows meet both terms before checking fields.
+// The estimate only decides whether to try a smaller set first.
+priv fn Plan.overlap(p: Plan, rows: u64) -> (u64, u64) {
+    if rows == 0 { return (0, 0) }
     let right = 0u64
-    for f in p.terms[1].forms {
-        right += p.cursors[f.words[0]].df()
-        if right >= rows / 4 && right / 128 / fields >= k { return true }
-    }
-    false
+    for f in p.terms[1].forms { right += p.cursors[f.words[0]].df() }
+    let left = std.num.min(rows, p.cursors[0].df())
+    (std.num.min(left, right), std.num.min(rows, right).saturating_mul(left) / rows)
 }
 
 // What the winning paths have no say in.
 fn only_sorts(rules: [str]) -> bool { rules.all({ r => r.contains(":") }) }
 
-fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, dropped: u64, edits: u64, typos: u64, selected: [u32], k: u64, known: [u32], unique: Option<Path> = .None) -> Top {
+// A document meeting two different edit paths also meets a cheaper
+// one, so it has already been selected. The remaining groups are
+// disjoint. Exactness looks at all literal words of the surviving paths
+// together, so a tie across groups before that rule needs the full walk.
+fn Search.edited<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query,
+    edits: u64, maximum: u64, selected: [u32], k: u64, paths: [Path]) -> Top {
     let top = Top {}
-    let p = job.plan.cheapest(job.plan.count - dropped, unique)
+    let end = job.order.len()
+    for i in 0..end {
+        if job.order[i].contains(":") || job.order[i] == "exactness" || job.order[i] == "exactWords" { end = i; break }
+    }
+    for path in paths {
+        let group = job.wide(s, disk, settings, q, 0, edits, maximum, selected, k, [], .Some(path))
+        if group.best.is_empty() { return Top {} }
+        if top.best.is_empty() { top = move group; continue }
+        let best: Vec<Candidate> = []
+        let (a, b) = (0u64, 0u64)
+        while best.len() < k && (a < top.best.len() || b < group.best.len()) {
+            if a == top.best.len() { best.push(group.best[b]); b += 1; continue }
+            if b == group.best.len() { best.push(top.best[a]); a += 1; continue }
+            let x = top.best[a]
+            let y = group.best[b]
+            if x.costs[0..end] == y.costs[0..end] { return Top {} }
+            if x.costs.cmp(y.costs) == .Less { best.push(x); a += 1 }
+            else { best.push(y); b += 1 }
+        }
+        top.best = move best
+    }
+    top
+}
+
+fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, dropped: u64, edits: u64, typos: u64, selected: [u32], k: u64, known: [u32], unique: Option<Path> = .None, all: bool = false) -> Top {
+    let top = Top {}
+    let p = job.plan.spellings(job.plan.count - dropped, unique, all)
     if p.count == 0 { return top }
     let minimum: u64 = 0
     let path = Path {}
@@ -94,58 +137,90 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
         if p.terms[i].forms.is_empty() { return top }
         path.terms[p.terms[i].first] = (i + 1).to_u8()
         let cost = p.terms[i].forms[0].edits
-        path.modes[p.terms[i].first] = 2 + cost
+        if !all { path.modes[p.terms[i].first] = 2 + cost }
         minimum += cost.to_u64()
     }
-    if minimum != edits && unique.is_none() { return top }
+    if !all && minimum != edits && unique.is_none() { return top }
     let graph = Graph { paths: [path] }
     let base = Candidate { doc: 0 }
     // All has no dropping step and omits words from the score details.
     let typo: u64 = if q.strategy == "all" { 0 } else { 1 }
     if typo != 0 {
-        base.maxima[0] = job.initial.words
-        base.costs[0] = dropped
+        base.maxima[0] = job.initial.words.to_u32()
+        base.costs[0] = dropped.to_u32()
     }
     let leading = job.order[typo] == "typo"
     if leading {
-        base.maxima[typo] = typos
-        base.costs[typo] = minimum + p.count - p.terms.len()
+        base.maxima[typo] = typos.to_u32()
+        base.costs[typo] = (minimum + p.count - p.terms.len()).to_u32()
     }
     let sort: u64 = MOST_RULES
     let begin = if leading { typo + 1 } else { typo }
+    let initial = all && q.strategy == "all"
     for i in begin..job.order.len() {
-        if job.order[i] == "typo" { base.maxima[i] = typos; continue }
+        if job.order[i] == "typo" && !all { base.maxima[i] = typos.to_u32(); continue }
         if job.order[i] == "exactWords" && !only_sorts(job.order.slice(i + 1, job.order.len())) && p.terms.any({ t => t.forms.len() > 1 }) { return top }
         if job.order[i].contains(":") { sort = std.num.min(sort, i) }
-        base.maxima[i] = graph.maximum(p, settings, job.order[i])
+        base.maxima[i] = (if initial { job.initial.maximum(job.plan, settings, job.order[i]) } else { graph.maximum(p, settings, job.order[i]) }).to_u32()
+        if !job.order[i].contains(":") { initial = false }
     }
     // A page with perfect proximity and field rank can only lose
     // to other matches in the best field. For a common pair, check
     // both field bitmaps before loading any positions.
-    if !joined && !split && leading && known.is_empty() && p.count == 2 && edits == 0 && job.order.len() >= typo + 4 && job.order[typo + 3] == "wordPosition" &&
+    if q.fields.is_none() && !joined && !split && leading && known.is_empty() && p.count == 2 && edits == 0 && job.order.len() >= typo + 4 && job.order[typo + 3] == "wordPosition" &&
         job.order[typo + 1] == "proximity" && job.order[typo + 2] == "attributeRank" &&
         !settings.fields.is_empty() && settings.weight(0) == 0 && (settings.fields.len() == 1 || settings.weight(1) != 0) &&
-        p.terms[0].start == 0 && (settings.fields.len() == 1 || p.cursors[p.cursors.len() - 1].summarized() ||
-            p.common_pair(disk.len(), settings.fields.len(), k)) {
-        let initial: u64 = if settings.fields.len() == 1 { 2 } else if p.cursors[p.cursors.len() - 1].summarized() { 1 }
-            else { base.maxima[typo + 3] - 1 }
-        let (first, through) = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, initial)
-        if first.best.len() == k && first.best[k - 1].costs[typo + 1] == 0 && first.best[k - 1].costs[typo + 2] == 0 {
-            let limit = first.best[k - 1].costs[typo + 3]
-            if limit <= through { return first }
-            // Even if the first pass missed the page, its last hit is
-            // an upper bound. No worse field or position can displace it.
-            return job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, limit).0
+        p.terms[0].start == 0 {
+        let (less, estimate) = p.overlap(disk.len())
+        let single = settings.fields.len() == 1
+        let summary = p.cursors[p.cursors.len() - 1].summarized()
+        // A scan restricted to the best field pays only when neither
+        // posting list is selective enough to start from its intersection.
+        if single || summary || less >= disk.len() / 4 && less / 128 / settings.fields.len() >= k {
+            // A failed position trial costs a second scan. Try the
+            // narrowest bound only if the estimated intersection can
+            // fill many pages. A stored prefix makes the second scan
+            // cheaper, even if fewer rows survive the intersection.
+            let bound: u64 = if single { 2 }
+                else if p.terms[0].forms.len() == 1 && try_starts(settings, estimate, k) { 0 }
+                else if summary { 1 }
+                else { base.maxima[typo + 3].to_u64() - 1 }
+            while !settings.over(job.start) {
+                let (first, through) = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, bound)
+                if first.best.len() == k && first.best[k - 1].costs[typo + 1] == 0 && first.best[k - 1].costs[typo + 2] == 0 {
+                    let limit = first.best[k - 1].costs[typo + 3].to_u64()
+                    if limit <= through { return first }
+                    // The last hit gives an upper bound even when the first
+                    // pass missed the page. Include all ties at that cost.
+                    return job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, limit).0
+                }
+                // Only the first two bounds can be tested in the posting
+                // scan. Higher costs require reading every position.
+                if bound != 0 { break }
+                bound = 1
+            }
         }
     }
-    job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, known).0
+    let result = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, known).0
+    // Only the cheapest edit class has a fixed spelling restriction
+    // for every term. A more expensive winner needs the whole tie to
+    // determine which spellings the rules after typo can still use.
+    if all {
+        for i in begin..job.order.len() {
+            if job.order[i] == "typo" && !only_sorts(job.order.slice(i + 1, job.order.len())) &&
+                result.best.any({ c => c.costs[i] != minimum + p.count - p.terms.len() }) { return Top {} }
+        }
+    }
+    result
 }
 
 // Link the occurrences in one window by row. A wide tie only needs one
 // document at a time, and the same buffers can score the next row.
 priv struct Occurrence {
     word: u32
-    position: sic.index.Position
+    // For a broad class this is the combined offset within the document.
+    // Otherwise the field number and its offset occupy 16 bits each.
+    at: u32
     next: u64
 }
 
@@ -154,32 +229,54 @@ priv struct Places {
     positions: Vec<Occurrence> = []
 }
 
-priv fn Places.add(mut x: Places, row: u64, word: u64, field: u16, at: u16) {
-    x.positions.push(Occurrence { word: word.to_u32(), position: sic.index.Position { field, at }, next: x.heads[row] })
+priv fn Places.add(mut x: Places, row: u64, word: u64, at: u32) {
+    x.positions.push(Occurrence { word: word.to_u32(), at, next: x.heads[row] })
     x.heads[row] = x.positions.len()
 }
 
 priv fn Plan.visit(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], emit: (mut Document) -> ()) {
     let x = Places {}
-    for i in 0..p.cursors.len() {
-        p.cursors[i].filtered(disk, w, bits) { id, _, field, at =>
-            x.add((id - w.start).to_u64(), i, field, at)
-        }
-    }
-    x.each(p, w, emit)
+    x.read(p, disk, w, bits)
+    x.each(p, disk, w, [], false, emit)
 }
 
-priv fn Places.each(x: Places, p: Plan, w: sic.index.Window, emit: (mut Document) -> ()) {
+priv fn Places.read(mut x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], combined: bool = false) {
+    for i in 0..p.cursors.len() {
+        if combined {
+            p.cursors[i].combined(disk, w, bits) { id, at => x.add((id - w.start).to_u64(), i, at) }
+        } else {
+            p.cursors[i].filtered(disk, w, bits) { id, _, field, at =>
+                x.add((id - w.start).to_u64(), i, (field.to_u32() << 16) | at.to_u32())
+            }
+        }
+    }
+}
+
+priv fn Places.each(x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], combined: bool, emit: (mut Document) -> ()) {
     let d = Document { id: 0, positions: Vec.filled<Vec<sic.index.Position>>(p.words.len(), []) }
+    let values: Vec<u32> = []
+    let words: Vec<u32> = []
     for row in 0..x.heads.len() {
         let next = x.heads[row]
-        if next == 0 { continue }
+        if next == 0 || (!bits.is_empty() && bits[row >> 6] & (1u64 << (row & 63)) == 0) { continue }
         d.id = w.start + row.to_u32()
         for list in mut d.positions { list.clear() }
         while next != 0 {
             let place = x.positions[next - 1]
-            d.positions[place.word.to_u64()].push(place.position)
+            if combined {
+                values.push(place.at)
+                words.push(place.word)
+            } else {
+                d.positions[place.word.to_u64()].push(sic.index.Position { field: (place.at >> 16).to_u16(), at: (place.at & 65535).to_u16() })
+            }
             next = place.next
+        }
+        if combined {
+            disk.resolve(d.id, values) { index, field, at =>
+                d.positions[words[index.to_u64()].to_u64()].push(sic.index.Position { field, at })
+            }
+            values.clear()
+            words.clear()
         }
         emit(mut d)
     }
@@ -246,6 +343,51 @@ priv fn Term.candidates(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index
     union
 }
 
+// Compute the best possible proximity class from the same occurrence
+// lists the scorer will need. Slots were appended in term order. Each
+// pair may have a different witness, even for a repeated middle word.
+// Collisions on the low six bits are checked by the full scorer.
+priv fn Places.adjacent(x: Places, p: Plan, bits: [u64]) -> Vec<u64> {
+    let start: [u64; 10] = [0; 10]
+    for i in 0..p.count { start[i] = p.terms[i].forms[0].words[0] }
+    let keep = Vec.filled<u64>(1024, 0)
+    for j in 0..bits.len {
+        let mask = bits[j]
+        while mask != 0 {
+            let bit = mask.trailing_zeros()
+            let next = x.heads[j * 64 + bit]
+            let near = true
+            let last = 0u64
+            for n in 0..p.count {
+                let i = p.count - 1 - n
+                let matched = n == 0 || p.terms[i].end != p.terms[i + 1].start
+                let here = 0u64
+                while next != 0 {
+                    let hit = x.positions[next - 1]
+                    if hit.word.to_u64() < start[i] { break }
+                    let at = hit.at.to_u64()
+                    here |= 1u64 << (at & 63)
+                    if last & (1u64 << ((at + 1) & 63)) != 0 { matched = true }
+                    next = hit.next
+                }
+                if !matched { near = false; break }
+                last = here
+            }
+            if near { keep[j] |= 1u64 << bit }
+            mask &= mask - 1
+        }
+    }
+    keep
+}
+
+// Only a whole field can beat a literal prefix with every other
+// cost at its minimum. Ties go to earlier documents.
+priv fn Candidate.needs_whole(c: Candidate, start: u64, exact: u64, end: u64) -> bool {
+    if exact == MOST_RULES || c.costs[exact] != 1 { return false }
+    for i in start..end { if i != exact && c.costs[i] != 0 { return false } }
+    true
+}
+
 // Return the page and the greatest position cost covered in every window.
 fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query,
     p: Plan, graph: Graph, base: Candidate, sort: u64, start: u64, selected: [u32], k: u64, limit: u64, known: [u32] = []) -> (Top, u64) {
@@ -254,11 +396,24 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let pairs = Pairs { used: Set.new<u64>() }
     let split = p.terms.any({ t => t.forms.any({ f => f.words.len() > 1 }) })
     let simple = !split && p.count == p.terms.len()
+    let whole = MOST_RULES
+    if sort == MOST_RULES && simple && !literal.words.is_empty() && settings.position {
+        for i in start..job.order.len() { if job.order[i] == "exactness" { whole = i } }
+    }
+    let need_whole = false
     let check_pair = simple && p.count == 2 && start < job.order.len() && job.order[start] == "proximity" &&
         p.terms[0].end == p.terms[1].start && !settings.by_attribute
-    let early_pairs = simple && p.count > 2 && start < job.order.len() && job.order[start] == "proximity" &&
-        !settings.by_attribute && p.cursors[p.cursors.len() - 1].summarized()
-    let best_field = check_pair && start + 1 < job.order.len() && job.order[start + 1] == "attributeRank" &&
+    let consecutive = simple && start < job.order.len() && job.order[start] == "proximity" && !settings.by_attribute &&
+        (p.count > 2 || check_pair && settings.fields.len() > 1)
+    let rarest = std.u64.MAX
+    if consecutive {
+        for t in p.terms {
+            let df = 0u64
+            for f in t.forms { df += p.cursors[f.words[0]].df() }
+            rarest = std.num.min(rarest, df)
+        }
+    }
+    let best_field = q.fields.is_none() && check_pair && start + 1 < job.order.len() && job.order[start + 1] == "attributeRank" &&
         settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0
     let sorted = best_field && sort == start + 2 && p.cursors[p.cursors.len() - 1].summarized()
     let exact_last = first && job.order.len() == start + 5 && job.order[start + 3] == "exactness" &&
@@ -310,15 +465,30 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 bits[at >> 6] &= ~(1u64 << (at & 63))
             }
         }
+        // The first literal has to occur in that field, even if the
+        // position that makes it a prefix belongs to a different one.
+        if need_whole {
+            let possible = Vec.filled<u64>(bits.len(), 0)
+            p.cursors[literal.words[0]].counted(disk, w, bits) { id, _, _, _, count =>
+                if literal.fills(count) {
+                    let row = (id - w.start).to_u64()
+                    possible[row >> 6] |= 1u64 << (row & 63)
+                }
+            }
+            bits = move possible
+            if !bits.any({ x => x != 0 }) { continue }
+        }
         // A later document with just an extension can at best tie a
         // perfect prefix hit. Only a literal could beat the page, even
         // if its best proximity witness comes from an extension.
         let bound = limit
+        let need_position = false
         if first && top.best.len() == k {
             let last = top.best[k - 1].costs
             if last[start] == 0 && last[start + 1] == 0 {
-                bound = std.num.min(limit, last[start + 2])
+                bound = std.num.min(limit, last[start + 2].to_u64())
                 if exact_last && bound == 0 {
+                    need_position = last[start + 2] == 0 && last[start + 3] <= 1
                     let exact = p.cursors[literal.words[1]].bitmap(disk, w)
                     for j in 0..1024 { bits[j] &= exact[j] }
                 }
@@ -333,7 +503,31 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         }
         for t in p.terms {
             if steps || !known.is_empty() && !ranked { break }
-            if first && t.first == 0 && limit < base.maxima[start + 2] - 1 {
+            // To tie a literal prefix, the second word has to occur at
+            // its own query position. This can be a different field from
+            // either word's best field or their adjacent occurrences.
+            if need_position && t.first == 1 {
+                let positions = Vec.filled<u64>(bits.len(), 0)
+                p.cursors[literal.words[1]].filtered(disk, w, bits) { id, _, _, at =>
+                    if bucket(at.to_u64()) == literal.positions[1] {
+                        let row = (id - w.start).to_u64()
+                        positions[row >> 6] |= 1u64 << (row & 63)
+                    }
+                }
+                for j in 0..bits.len() { bits[j] &= positions[j] }
+                if !bits.any({ x => x != 0 }) { break }
+            }
+            // The first word must be in the best field and close
+            // enough to the start of some field. These need not be
+            // the same occurrence. A penalty of one allows position
+            // one and no later position.
+            if first && t.first == 0 && (bound == 0 || bound == 1 && limit == 1) && t.forms.len() == 1 && settings.fields.len() > 1 {
+                let starts = p.cursors[t.forms[0].words[0]].starts_in(disk, w, settings.fields[0], bound.to_u16())
+                for j in 0..bits.len() { bits[j] &= starts[j] }
+                if !bits.any({ x => x != 0 }) { break }
+                continue
+            }
+            if first && t.first == 0 && limit < base.maxima[start + 2].to_u64() - 1 {
                 let early = Vec.filled<u64>(1024, 0)
                 let best = Vec.filled<u64>(1024, 0)
                 let weights = settings.by_field()
@@ -350,8 +544,9 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             // Both words must occur in the best field. A stored
             // prefix set can answer without reading any positions.
             let field = ranked || first && settings.fields.len() > 1
-            let union = t.candidates(p, disk, w, if field { .Some(settings.fields[0]) } else { .None })
+            let union = t.candidates(p, disk, w, if field { .Some(settings.fields[0]) } else { .None }, if first && field { bits.view_of() } else { bits[..0] })
             for j in 0..1024 { bits[j] &= union[j] }
+            if !bits.any({ x => x != 0 }) { break }
         }
         if !bits.any({ x => x != 0 }) { continue }
         // A pair can fill the page with perfect proximity and field
@@ -379,50 +574,64 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             }
             if !bits.any({ x => x != 0 }) { continue }
         }
-        // Joining fields preserves each within-field gap. A new match
-        // across a boundary can only keep an extra row for exact ranking.
-        if early_pairs && top.best.len() == k {
-            let worst = top.best[k - 1].costs[start]
-            let count = p.terms[p.count - 1].forms[0].words[0]
-            let keep = Vec.filled<u64>(1024, 0)
-            let x = Places {}
-            for i in 0..count {
-                p.cursors[i].combined(disk, w, bits) { id, at =>
-                    let row = (id - w.start).to_u64()
-                    if at >= sic.text.MAX_POSITIONS { keep[row >> 6] |= 1u64 << (row & 63) }
-                    else { x.add(row, i, 0, at.to_u16()) }
-                }
+        let count = 0u64
+        if consecutive { for mask in bits { count += mask.popcount() } }
+        let need = if top.best.len() < k { k - top.best.len() } else { 1 }
+        // Read each spelling once. Only spend the extra pass over the
+        // saved offsets if even a small fraction could fill the page.
+        let narrow = count > 512 && std.num.min(count, rarest) >= 32 * need
+        let rows = Places {}
+        rows.read(p, disk, w, bits, narrow)
+        let remaining: Vec<u64> = []
+        if narrow {
+            let possible = rows.adjacent(p, bits)
+            let found = 0u64
+            for mask in possible { found += mask.popcount() }
+            if first || found + top.best.len() >= k {
+                remaining = move bits
+                bits = move possible
             }
-            x.each(p, w) { mut d =>
-                let cost = 0u64
-                for i in 1..p.count - 1 {
-                    if p.terms[i - 1].end != p.terms[i].start { continue }
-                    cost += d.near(p, graph.paths[0], i - 1, i, pairs)
-                    if cost > worst { return }
-                }
-                let at = (d.id - w.start).to_u64()
-                keep[at >> 6] |= 1u64 << (at & 63)
-            }
-            bits = move keep
-            if !bits.any({ x => x != 0 }) { continue }
         }
-        p.visit(disk, w, bits) { mut d =>
-            if expired || settings.due(s, job.start, mut work) { expired = true; return }
-            if check_pair && top.best.len() == k && top.best[k - 1].costs[start] == 0 && !d.together(p) { return }
-            d.match_terms(p, settings, q)
-            if split && !d.supports(graph.paths[0], p) { return }
-            let c = base
-            c.doc = d.id
-            let tied = top.best.len() == k
-            let beaten = false
-            for i in start..job.order.len() {
-                if i == sort { tied = false }
-                let cost = evaluate(s, settings, q, p, graph, d, job.order[i], literal, pairs).cost
-                if tied && cost > top.best[k - 1].costs[i] { beaten = true; break }
-                if tied && cost < top.best[k - 1].costs[i] { tied = false }
-                c.costs[i] = cost
+        while true {
+            rows.each(p, disk, w, bits, narrow) { mut d =>
+                if expired || settings.due(s, job.start, mut work) { expired = true; return }
+                if need_whole && d.id > top.best[k - 1].doc {
+                    let possible = false
+                    for pos in d.positions[literal.words[0]] {
+                        if literal.fills(Source.word_count(s, d.id, pos.field)) { possible = true; break }
+                    }
+                    if !possible { return }
+                }
+                if check_pair && top.best.len() == k && top.best[k - 1].costs[start] == 0 && !d.together(p) { return }
+                d.match_terms(p, settings, q)
+                if (split || q.fields.is_some()) && !d.supports(graph.paths[0], p) { return }
+                let c = base
+                c.doc = d.id
+                let tied = top.best.len() == k
+                let beaten = false
+                for i in start..job.order.len() {
+                    if i == sort { tied = false }
+                    let cost = evaluate(s, settings, q, p, graph, d, job.order[i], literal, pairs).cost
+                    if tied && cost > top.best[k - 1].costs[i].to_u64() { beaten = true; break }
+                    if tied && cost < top.best[k - 1].costs[i].to_u64() { tied = false }
+                    c.costs[i] = cost.to_u32()
+                }
+                // A false positive belongs in the second pass in document
+                // order. Keeping it here would break ties on document id.
+                if !remaining.is_empty() {
+                    if c.costs[start] != 0 || beaten { return }
+                    let at = (c.doc - w.start).to_u64()
+                    remaining[at >> 6] &= ~(1u64 << (at & 63))
+                }
+                if !beaten {
+                    offer(s, job.order, sort, mut top.best, k, c)
+                    if whole != MOST_RULES && top.best.len() == k {
+                        need_whole = top.best[k - 1].needs_whole(start, whole, job.order.len())
+                    }
+                }
             }
-            if !beaten { offer(s, job.order, sort, mut top.best, k, c) }
+            if remaining.is_empty() || first || expired || (top.best.len() == k && top.best[k - 1].costs[start] == 0) { break }
+            bits = std.mem.replace(mut remaining, [])
         }
         if sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == floor { break }
     }

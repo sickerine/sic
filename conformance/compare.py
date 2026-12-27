@@ -50,6 +50,8 @@ PANIC = " panicked with message "
 SLOW, SLOW_TASK = 60, 1800
 # An answer that takes this many seconds, and this many times as long as Meilisearch's, is a difference too.
 LONG_WAIT, TIMES_LONGER = 3, 50
+# With --large searches have Meilisearch's usual time, 1.5 seconds. Once it needs about that itself, its answer isn't the full one.
+ALMOST_CUT_OFF = 1.4
 
 
 def hide(value, names):
@@ -263,7 +265,7 @@ class Pair:
     """Meilisearch and the other program, side by side."""
 
     def __init__(self, options, folder):
-        self.order, self.panics, self.made, self.ties = options.order, 0, [], False
+        self.order, self.panics, self.made, self.ties, self.large = options.order, 0, [], False, options.large
         # Meilisearch reads the last digit of some scores wrong when they come from another server.
         self.tolerance = max(options.tolerance, 1e-14 if options.network else 0)
         self.pool = ThreadPoolExecutor(2)
@@ -298,6 +300,8 @@ class Pair:
         view = with_order if self.order else lambda value: value
         found = differences(view(real), view(untie(real, other) if self.ties else other), self.tolerance)
         fast, slow = (side.took for side in self.sides)
+        if self.large and is_question(step) and fast > ALMOST_CUT_OFF:
+            found = []
         if not found and slow > max(LONG_WAIT, fast * TIMES_LONGER):
             found = [("seconds", round(fast, 3), round(slow, 3))]
         if any("no answer" in str(answer["status"]) for answer in (real, other)) and not self.alive():
@@ -315,9 +319,10 @@ class Pair:
     def run(self, steps):
         """Yields the place and differences of each step that has any."""
         self.empty(steps)
-        # Which of equally frequent facet values Meilisearch gives depends on how documents came in.
-        writes = [step for step in steps if step["method"] != "GET" and "/documents" in step["path"] and not is_question(step)]
-        self.ties = len(writes) > 1 and '": "count"' in json.dumps([step for step in steps if step not in writes])
+        # Which of equally frequent facet values Meilisearch gives depends on how documents came in, and on settings after them.
+        writes = [step for step in steps if step["method"] != "GET" and not is_question(step)]
+        documents = [step for step in writes if "/documents" in step["path"]]
+        self.ties = bool(documents) and writes[-1] is not documents[0] and '": "count"' in json.dumps([step for step in steps if step not in documents])
         for place, step in enumerate(steps):
             try:
                 real, other, found = self.ask(step)
@@ -562,7 +567,8 @@ class Search:
 
     def one(self, pair, case):
         skip = set(filter(None, self.options.skip.split(",")))
-        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large, bool(self.options.network))
+        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large, bool(self.options.network),
+                           self.options.often.split(","))
         if skip and not self.big:
             paths = {cases.kebab(name) for name in skip}
             steps = [
@@ -645,6 +651,7 @@ def main():
                         help="two servers that search each other, both of them the program, or only the one that's asked, or only the other")
     parser.add_argument("--case", type=int, help="only the case of this number")
     parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
+    parser.add_argument("--often", default="", help="parameters that most searches should have, such as rankingScoreThreshold,page,facets")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
     parser.add_argument("--shrink", type=float, help="seconds for making a case small, 30 or with --large 300")

@@ -8,7 +8,7 @@ priv const USAGE: str = """
     """
 
 @derive(std.Json)
-priv struct Question {
+priv struct Request {
     text: str
     /// Whether one of the words is enough.
     any: bool = false
@@ -24,7 +24,7 @@ pub fn main() -> u8 {
         let a = std.os.args()
         try {
             if a.len() == 1 && a[0] == "words" { add_words()?; return 0 }
-            if a.len() == 3 && a[0] == "prepare" { prepare(a[1], a[2])?; return 0 }
+            if a.len() == 3 && a[0] == "prepare" { write_tables(a[1], a[2])?; return 0 }
             if a.len() == 4 && a[0] == "answer" { answer(a[1], a[2], a[3])?; return 0 }
             std.sys.Stdio.eprintln(USAGE)
             2
@@ -117,30 +117,14 @@ priv fn add_words() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Ba
     std.sys.Stdio.write_out(out)?
 }
 
-priv fn prepare(dir: str, side: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, sic.index.Error } {
+priv fn write_tables(dir: str, side: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, sic.index.Error } {
     let store = sic.index.Store.open(dir)?
     defer sic.index.Store.close(move store)
     let s = store.snapshot()?
     defer sic.index.Snapshot.close(move s)
     std.sys.Fs.make_dir_all(side)?
-    let (tokens, filled, blocks) = (0u64, 0u64, 0u64)
-    let parts: Vec<std.bytes.Bytes> = []
-    for i in 0..s.segments() {
-        let part = s.segment(i)
-        if part.removed().len() > 0 || part.global(part.docs - 1) - part.global(0) != part.docs - 1 {
-            fail sic.index.Error { code: "internal", message: "Segment $i has gaps." }
-        }
-        let b = std.bytes.Bytes.new()
-        measure(part, mut b, mut tokens, mut filled)
-        parts.push(move b)
-    }
-    let scale = Scale.new(tokens, filled)
-    for i in 0..parts.len() {
-        blocks += bound(s.segment(i), scale, mut parts[i])
-        std.sys.Fs.write_atomic("$side/$i", parts[i])?
-    }
-    std.sys.Fs.write_atomic("$side/words", std.bytes.of_str("$tokens $filled"))?
-    std.sys.Stdio.eprintln("${s.len()} records in ${s.segments()} segments, $filled with words, $tokens words, $blocks blocks")
+    for i in 0..s.segments() { std.sys.Fs.write_atomic("$side/$i", build(s.segment(i)))? }
+    std.sys.Stdio.eprintln("${s.len()} records in ${s.segments()} segments")
 }
 
 priv fn answer(dir: str, side: str, filters: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, sic.index.Error } {
@@ -149,48 +133,37 @@ priv fn answer(dir: str, side: str, filters: str) needs { std.sys.Fs, std.sys.St
     defer sic.index.Store.close(move store)
     let s = store.snapshot()?
     defer sic.index.Snapshot.close(move s)
-    let maps: Vec<std.ReadMap> = []
-    defer maps.drain_with { move m => { let _ = try std.ReadMap.close(move m) } }
-    let sides: Vec<str> = ["$side/$i" for i in 0..s.segments()]
-    for name in sides { maps.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(name))?) }
-    let known = std.text.from_utf8_lossy(std.sys.Fs.read("$side/words")?).split(" ")
-    let (tokens, filled) = (std.num.parse_u64(known[0]) ?? 0, std.num.parse_u64(known[1]) ?? 0)
-    let scale = Scale.new(tokens, filled)
+    let c = Cache.new()
+    defer Cache.close(move c)
+    let ids: Vec<u64> = []
+    for i in 0..s.segments() {
+        let name = "$side/$i"
+        let docs = s.segment(i).docs.to_u64()
+        let .Some(m) = mapped(name, docs) else { fail sic.index.Error { code: "internal", message: "Missing or invalid $name" } }
+        c.files.push_linear(File { dir: side.clone(), name, docs, mapped: [move m] })
+        ids.push(i)
+    }
     let (l, t) = (Lines { data: std.bytes.Bytes.new(), at: 0 }, Text.new())
-    let (searcher, counter, room) = (Searcher.new(), Counter {}, sic.filter.Room.new())
     let body = std.bytes.Bytes.new()
     std.sys.Stdio.write_out("ready\n")?
     while l.next()? is .Some(line) {
-        let q = std.json.decode<Question>(std.text.from_utf8_lossy(line))?
+        let q = std.json.decode<Request>(std.text.from_utf8_lossy(line))?
         let start = std.perf.now_ns()
         t.out.clear()
         t.place = 0
         t.add(std.bytes.of_str(q.text))
-        let all: Vec<Vec<u8>> = [std.bytes.of_str(w) for w in std.text.from_utf8_lossy(t.out).lines()]
-        let distinct: Vec<Vec<u8>> = []
-        for w in all { if !distinct.any({ d => d == w }) { distinct.push(w.clone()) } }
-        // First of all: whether the store is cold is told by its first page.
-        let cold = s.prefetch_rows({ => [std.text.from_utf8_lossy(w) for w in distinct] }, sides)
+        // Keep repeated terms, as the independent Lucene reference does.
+        let groups: Vec<Vec<str>> = [[w.clone()] for w in std.text.from_utf8_lossy(t.out).lines()]
+        let cold = s.prefetch({ => [g[0].clone() for g in groups] })
         let mode = if q.any { Mode.Any } else { Mode.All }
         let finder: Option<sic.filter.Finder> = .None
         if q.filter is .Some(f) {
             if sic.filter.Filter.read(std.json.encode<str>(f), sic.filter.Features {})? is .Some(f) { finder = .Some(f.prepare(s, rules)?) }
         }
-        let lists: Vec<Vec<Option<sic.index.Rows>>> = [[s.segment(i).rows(w) for w in distinct] for i in 0..s.segments()]
-        let words = Words.new(all)
-        for i in 0..lists.len() { words.count(index(s.segment(i), maps[i].view_of(), scale, distinct, lists[i])) }
-        words.weigh(filled.to_u32())
-        searcher.begin(10)
-        let total = 0u64
-        for i in 0..lists.len() {
-            let x = index(s.segment(i), maps[i].view_of(), scale, distinct, lists[i])
-            let within: Vec<u8> = []
-            if finder is .Some(f) { f.rows(s, i, mut room, mut within) }
-            searcher.search(x, i.to_u32(), words, mode, within)
-            if q.count { total += counter.count(x, mode, within) }
-        }
-        let hits = searcher.ranked()
-        let docs: Vec<u32> = [s.segment(h.segment.to_u64()).global(h.doc) for h in hits]
+        let result = c.answer(s, ids, groups, finder, 10, if q.count { s.len() } else { 0 }, mode)
+        let hits = result.hits
+        let total = result.total
+        let docs: Vec<u32> = [h.doc for h in hits]
         if cold { s.prefetch_documents(docs) }
         body.clear()
         body.push_str("{\"hits\":[")

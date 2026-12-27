@@ -1,0 +1,221 @@
+namespace sic.rank
+
+// A single word has only one path. The field and position may come
+// from different occurrences. Only exactWords changes which spellings
+// are eligible for a later rule, and only for its literal class.
+fn Sorter.classes<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot,
+    settings: Settings, q: Query, parsed: Parsed, mut t: Tier, begin: u64, exact: bool, position: u64 = GAP) -> bool {
+    if t.count == 0 || x.page.full(q) { return true }
+    if settings.over(job.start) { return false }
+    let p: view Plan = job.plan
+    let forms: Vec<u64> = []
+    let by_edit = p.count == 1 && job.order.slice(0, x.run.first).contains("typo")
+    let literal = GAP
+    for f in p.terms[0].forms {
+        if (by_edit && f.edits.to_u64() != t.edits) || (exact && !accepts(1, f)) { continue }
+        forms.push(f.words[0])
+        if f.exact { literal = f.words[0] }
+    }
+    for step in begin..x.run.first {
+        let rule = job.order[step].clone()
+        if rule == "wordPosition" {
+            let groups = t.by_position(p, disk, [0], [forms], settings, job.start)
+            if groups.is_empty() { return false }
+            for cost in 0..groups.len() {
+                if x.page.full(q) { return true }
+                if !x.classes(job, s, disk, settings, q, parsed, mut groups[cost], step + 1, exact, cost) { return false }
+            }
+            return true
+        }
+        let field = rule == "attributeRank"
+        let whole = rule == "exactness"
+        let words = rule == "exactWords"
+        if whole {
+            if literal == GAP || !settings.position || (position != GAP && position != 0) { continue }
+            let groups = t.exactness(disk, p.cursors[literal], settings, job.start)
+            if groups.is_empty() { return false }
+            for some in mut groups {
+                if x.page.full(q) { return true }
+                if !x.classes(job, s, disk, settings, q, parsed, mut some, step + 1, exact, position) { return false }
+            }
+            return true
+        }
+        if !field && !(words && literal != GAP && forms.len() > 1) { continue }
+        let weights: Vec<u64> = if field { settings.weightings() } else { [] }
+        let size = if field { weights.len() } else { 2u64 }
+        for i in 0..size.saturating_sub(1) {
+            let some = Tier { dropped: t.dropped, edits: t.edits, windows: [] }
+            for n in 0..t.windows.len() {
+                if t.windows[n].is_empty() { continue }
+                if settings.over(job.start) { return false }
+                let w = sic.index.Window.new(n)
+                let bits = Vec.filled<u64>(1024, 0)
+                if field {
+                    for slot in forms {
+                        for k in 0..settings.fields.len() {
+                            if settings.weight(k) != weights[i] { continue }
+                            let has = p.cursors[slot].field_bitmap(disk, w, settings.fields[k], t.windows[n])
+                            for j in 0..1024 { bits[j] |= has[j] }
+                        }
+                    }
+                } else { bits = p.cursors[literal].bitmap(disk, w) }
+                for j in 0..1024 {
+                    let part = bits[j] & t.windows[n][j]
+                    if part == 0 { continue }
+                    t.windows[n][j] &= ~part
+                    t.count -= part.popcount()
+                    some.put(disk, n, j, part)
+                }
+            }
+            if !x.classes(job, s, disk, settings, q, parsed, mut some, step + 1, words || exact, position) { return false }
+            if x.page.full(q) || t.count == 0 { return true }
+        }
+    }
+    x.sorted(job, s, disk, settings, q, parsed, mut t.windows, t.dropped == 0)
+}
+
+fn positions_first(order: [str]) -> bool {
+    order.len > 0 && (order[0] == "wordPosition" || (order[0] == "words" && order.len > 1 && order[1] == "wordPosition"))
+}
+
+// With one path through the words, each term may take its best
+// position independently. Later rules need only the cheapest ties.
+fn Sorter.positions<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot,
+    settings: Settings, q: Query, parsed: Parsed, mut t: Tier) -> bool {
+    let paths: Vec<Path> = [path for path in x.page.wins if path.dropped == t.dropped]
+    if paths.len() != 1 || (q.strategy == "all" && job.reachable(q).len() != 1) { return false }
+    let terms: Vec<u64> = [k.to_u64() - 1 for k in paths[0].terms if k != 0]
+    let forms: Vec<Vec<u64>> = []
+    for k in terms {
+        let term: view Term = job.plan.terms[k]
+        if term.size != 1 || term.forms.any({ f => f.phrase }) { return false }
+        forms.push([f.words[0] for f in term.forms])
+    }
+    // A trailing drop can leave just the first word. Its spelling
+    // must not depend on where an edit rule occurs later in the order.
+    if terms.len() == 1 && terms[0] == 0 && job.plan.terms[0].start == 0 &&
+        job.plan.terms[0].forms.all({ f => f.edits == 0 }) {
+        return x.classes(job, s, disk, settings, q, parsed, mut t, 0, false)
+    }
+    let groups = t.by_position(job.plan, disk, terms, forms, settings, job.start)
+    if groups.is_empty() { return false }
+    for group in mut groups {
+        if x.page.full(q) { return true }
+        if group.count == 0 { continue }
+        if settings.over(job.start) { return false }
+        if group.count <= job.capacity {
+            if !x.read(job, s, disk, settings, q, members_of(group.windows), t.dropped == 0, .None) { return false }
+            continue
+        }
+        if terms.any({ k => job.plan.terms[k].forms.len() != 1 }) { return false }
+        if !x.best_class(job, s, disk, settings, q, parsed, group, paths[0]) { return false }
+    }
+    true
+}
+
+// With just one spelling per term, the remaining text rules cannot
+// change another document's path. Find their best tie in bounded batches.
+priv fn Sorter.best_class<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot,
+    settings: Settings, q: Query, parsed: Parsed, group: Tier, path: Path) -> bool {
+    let graph = Graph { paths: [path] }
+    let literal = graph.literal(job.plan)
+    let best: [u64; 16] = [GAP; 16]
+    let kept = Tier { windows: [], dropped: group.dropped, edits: 0 }
+    let steps = 0u64
+    for n in 0..group.windows.len() {
+        if group.windows[n].is_empty() { continue }
+        if settings.over(job.start) { return false }
+        let pool = Pool {}
+        if !pool.load(job.plan, disk, sic.index.Window.new(n), group.windows[n], GAP, [], settings, q, job.start) { return false }
+        for d in pool.docs {
+            if settings.due(s, job.start, mut steps) { return false }
+            let costs: [u64; 16] = [0; 16]
+            for i in 0..x.run.first {
+                let rule = job.order[i].clone()
+                if rule == "words" || rule == "wordPosition" { continue }
+                costs[i] = evaluate(s, settings, q, job.plan, graph, d, rule, literal, x.page.pairs).cost
+            }
+            let order = costs.cmp(best)
+            if order == .Greater { continue }
+            if order == .Less {
+                best = costs
+                kept = Tier { windows: [], dropped: group.dropped, edits: 0 }
+            }
+            let id = d.id.to_u64()
+            kept.put(disk, id >> 16, (id >> 6) & 1023, 1u64 << (id & 63))
+        }
+    }
+    if !x.sorted(job, s, disk, settings, q, parsed, mut kept.windows, group.dropped == 0) { return false }
+    kept.count == group.count || x.page.full(q)
+}
+
+// Only the first query word is closest at the first occurrence.
+// A later word can improve as far as its own position in the query.
+priv fn Tier.by_position(t: Tier, p: Plan, disk: sic.index.Snapshot, terms: [u64], forms: [Vec<u64>], settings: Settings, start: u64) -> Vec<Tier> {
+    let groups: Vec<Tier> = []
+    for i in 0..10 * terms.len + 1 { groups.push(Tier { dropped: t.dropped, edits: t.edits, windows: [] }) }
+    let costs = Vec.filled<u8>(65536, 11)
+    let totals = Vec.filled<u8>(65536, 0)
+    for n in 0..t.windows.len() {
+        if t.windows[n].is_empty() { continue }
+        let w = sic.index.Window.new(n)
+        for k in 0..terms.len {
+            if settings.over(start) { return [] }
+            let term: view Term = p.terms[terms[k]]
+            for slot in forms[k] {
+                let cursor: view sic.index.Postings = p.cursors[slot]
+                if settings.fields.len() == 1 && term.start == 0 {
+                    cursor.first_in(disk, w, settings.fields[0], t.windows[n]) { id, _, at =>
+                        let row = (id - w.start).to_u64()
+                        costs[row] = std.num.min(costs[row], position_cost(term, at.to_u64()).to_u8())
+                    }
+                } else {
+                    cursor.filtered(disk, w, t.windows[n]) { id, _, _, at =>
+                        let row = (id - w.start).to_u64()
+                        costs[row] = std.num.min(costs[row], position_cost(term, at.to_u64()).to_u8())
+                    }
+                }
+            }
+            for j in 0..1024 {
+                let bits = t.windows[n][j]
+                while bits != 0 {
+                    let bit = bits.trailing_zeros()
+                    let row = 64 * j + bit
+                    if costs[row] == 11 { return [] }
+                    totals[row] += costs[row]
+                    if k + 1 == terms.len {
+                        groups[totals[row].to_u64()].put(disk, n, j, 1u64 << bit)
+                        totals[row] = 0
+                    }
+                    costs[row] = 11
+                    bits &= bits - 1
+                }
+            }
+        }
+    }
+    groups
+}
+
+// First and whole are independent tests. A literal may be first in
+// one field and the only indexed word in another. Read it once.
+priv fn Tier.exactness(t: Tier, disk: sic.index.Snapshot, literal: sic.index.Postings, settings: Settings, start: u64) -> Vec<Tier> {
+    let groups: Vec<Tier> = []
+    for i in 0..3 { groups.push(Tier { dropped: t.dropped, edits: t.edits, windows: [] }) }
+    for n in 0..t.windows.len() {
+        if t.windows[n].is_empty() { continue }
+        if settings.over(start) { return [] }
+        let w = sic.index.Window.new(n)
+        let starts = Vec.filled<u64>(1024, 0)
+        let small = Vec.filled<u64>(1024, 0)
+        literal.counted(disk, w, t.windows[n]) { doc, _, _, at, count =>
+            let row = (doc - w.start).to_u64()
+            if at == 0 { starts[row >> 6] |= 1u64 << (row & 63) }
+            if count == 1 { small[row >> 6] |= 1u64 << (row & 63) }
+        }
+        for j in 0..1024 {
+            let parts = [starts[j] & small[j], starts[j] & ~small[j], t.windows[n][j] & ~starts[j]]
+            for i in 0..3 { if parts[i] != 0 { groups[i].put(disk, n, j, parts[i]) } }
+        }
+    }
+    groups
+}

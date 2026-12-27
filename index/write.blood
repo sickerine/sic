@@ -12,7 +12,8 @@ priv struct Run {
 
 priv fn Run.new() -> Run { Run { rows: [], keys: Map.new(), numbers: Map.new(), size: 0 } }
 
-priv struct Writer {
+priv linear struct Writer {
+    files: Vec<std.os.Fd> = Vec.new_linear()
     fields: Fields
     pending: Run
     change: Change
@@ -33,6 +34,36 @@ fn Store.check(s: Store, stops: u64) fails { Error } {
     if stops != s.stopped() { fail Error { code: "aborted", message: "Indexing stopped." } }
 }
 
+// Stop at the first missing number or removed row. In segments written
+// by this batch even a missing delete holds its number until commit.
+priv fn Segment.occupied(s: Segment, local: u32, reserved: bool) -> u64 {
+    let end = s.docs
+    if !s.dense() {
+        let doc = s.global(local)
+        // The difference between global and local row numbers never falls.
+        let lo = local + 1
+        if lo < end && s.global(lo) - doc > 1 { return 1 }
+        while lo < end {
+            let mid = lo + (end - lo) / 2
+            if s.global(mid) - doc == mid - local { lo = mid + 1 } else { end = mid }
+        }
+    }
+    let start = local.to_u64()
+    let limit = end.to_u64()
+    let removed = s.removed()
+    if !reserved && !removed.is_empty() {
+        let at = start & ~63u64
+        let mask = std.u64.MAX << (start & 63)
+        while at < limit {
+            let dead = removed[at >> 6] & mask
+            if dead != 0 { return std.num.min(limit, at + dead.trailing_zeros()) - start }
+            at += 64
+            mask = std.u64.MAX
+        }
+    }
+    limit - start
+}
+
 // A key gets its place the first time the batch mentions it, even for a
 // missing delete. Empty rows are reservations. They spill with the run so a
 // file of skipped creates does not need an unbounded set of keys in memory.
@@ -43,18 +74,31 @@ priv struct Assignment {
     live: bool
 }
 
-priv fn Writer.assign(w: Writer, mut st: Generation, key: str, checked: u64 = 0) -> Assignment fails { Error } {
+// Earlier mentions of the same key may have replaced the row since the
+// lookup. They are either pending or in a piece flushed after the lookup.
+@derive(Copy)
+priv struct Hint {
+    checked: u64 = 0
+    found: Option<Place> = .None
+}
+
+priv fn Writer.assign(w: Writer, mut st: Generation, key: str, hint: Hint) -> Assignment fails { Error } {
     if w.pending.keys.get_cloned(key) is .Some(i) {
         let row = w.pending.rows[i]
         return Assignment { number: row.number, pending: .Some(i), disk: .None, live: !row.json.is_empty() }
     }
-    if st.lookup(key, w.origin, checked) is .Some(p) {
+    let disk = st.lookup(key, w.origin, hint.checked)
+    if disk is .None { disk = hint.found }
+    if disk is .Some(p) {
         let segment = st.segment(p.piece)
         return Assignment { number: segment.global(p.local), pending: .None, disk: .Some(p), live: segment.alive(p.local) }
     }
     let n = st.info.free
-    while n < w.limit && (w.pending.numbers.contains(n.to_u32()) || st.place(n.to_u32(), w.origin) is .Some(_)) {
-        n += 1
+    while n < w.limit {
+        if w.pending.numbers.contains(n.to_u32()) { n += 1; continue }
+        let .Some(p) = st.place(n.to_u32(), w.origin) else { break }
+        // For isolated occupied numbers another lookup costs less than finding a run.
+        n += if n == st.info.free { 1 } else { st.segment(p.piece).occupied(p.local, p.piece >= w.origin) }
     }
     if n >= END_DOC { fail Error { code: "internal", message: "Maximum number of documents reached." } }
     st.info.free = n + 1
@@ -103,10 +147,10 @@ priv fn Manifest.key(m: Manifest, doc: std.json.DocNode) -> str fails { Error } 
 
 // A file starts a fresh run. Only the first mention of each key in that file counts.
 priv fn Writer.put(mut w: Writer, mut st: Generation, doc: std.json.DocNode, partial: bool,
-    create: bool, first_piece: u64) -> bool fails { Error } {
+    create: bool, first_piece: u64, hint: Hint = Hint {}) -> bool fails { Error } {
     let key = st.info.key(doc)?
     let ordered = w.fields.discover(mut st.info, doc)?
-    let a = w.assign(mut st, key)?
+    let a = w.assign(mut st, key, hint)?
     if !a.live && !create {
         let first = a.first(first_piece)
         if first { w.remember(a, move key, "") }
@@ -160,8 +204,8 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
     a.first(first_piece)
 }
 
-priv fn Writer.delete(mut w: Writer, mut st: Generation, key: str) -> u64 fails { Error } {
-    let a = w.assign(mut st, key)?
+priv fn Writer.delete(mut w: Writer, mut st: Generation, key: str, hint: Hint) -> u64 fails { Error } {
+    let a = w.assign(mut st, key, hint)?
     if a.live {
         if a.disk is .Some(p) { let _ = st.retire(p, w.fields)? }
         st.info.docs -= 1
@@ -239,8 +283,38 @@ priv fn Writer.flush(mut w: Writer, mut st: Generation, store: Store, complete: 
     w.abort = false
     for i in 0..rows.len() { if rows[i].json.is_empty() { piece.remove(i.to_u32()) } }
     let path = segment_path(store.dir, piece.id)
-    write_part(path, bytes, !st.is_late(bytes.len()))?
+    if st.is_late(bytes.len()) {
+        write_part(path, bytes, false)?
+    } else {
+        w.files.push_linear(name_part(path, stage_part(path, bytes)?)?)
+        if w.files.len() >= 8 { w.sync_files()? }
+    }
     st.install(path, move piece)?
+}
+
+// Keep the descriptors that wrote the data so errors during writeback
+// reach us. Join every sync before closing any descriptor, even on error.
+priv fn sync_group(files: [std.os.Fd]) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let fd = files[0]
+    if files.len() == 1 { return sync_file(fd)? }
+    scope {
+        let first = fork { sync_file(fd)? }
+        let second = try sync_group(files[1..files.len()])
+        std.tasks.Task.join(move first)?
+        second?
+    }
+}
+
+priv fn sync_file(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail io(e) }
+}
+
+priv fn Writer.sync_files(mut w: Writer) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if w.files.is_empty() { return }
+    sync_group(w.files)?
+    while (try w.files.pop_linear()) is .Ok(fd) {
+        std.sys.Fs.close(move fd) catch { e => fail io(e) }
+    }
 }
 
 fn Generation.install(mut st: Generation, path: str, move piece: Piece) needs { std.sys.Fs } fails { Error } {
@@ -260,76 +334,109 @@ fn next_line(src: [u8], mut at: u64) -> Option<[u8]> from { src } {
     .None
 }
 
+/// Where the files that a batch loads are read.
+pub service Files {
+    /// How many bytes a file has.
+    fn size(path: str) -> u64 fails { Error }
+    /// Adds up to `size` bytes from `at` on, and none only at the end. Each call goes on where the last one ended.
+    fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error }
+    /// Adds one of the parts that `samples` names. They're asked for once, in order, before or after the first `read`.
+    fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error }
+}
+
+/// Files as they are on disk.
+pub layer Disk: Files needs { std.sys.Fs } {
+    fn size(path: str) -> u64 fails { Error } { (std.sys.Fs.stat(path) catch { e => fail io(e) }).len }
+    fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } { read_file(path, at, size, mut out)? }
+    fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } { read_file(path, at, size, mut out)? }
+}
+
+priv fn read_file(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_at(fd, at, size, mut out) catch { e => fail io(e) }
+}
+
 // Keep one window resident, extending it only for an oversized line.
 priv struct Input {
+    path: str
     at: u64 = 0
     done: bool = false
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    // The beginning of a line whose end wasn't in the window.
+    rest: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn Input.read(mut input: Input, fd: std.os.Fd, budget: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn Input.read(mut input: Input, budget: u64) -> bool needs { Files } fails { Error } {
     if input.done { return false }
     input.bytes.clear()
+    std.mem.swap(mut input.bytes, mut input.rest)
     let size = std.num.clamp(budget / 2, 65536, 16 * 1024 * 1024)
+    let more = size - input.bytes.len()
     loop {
         let start = input.bytes.len()
-        let n = std.sys.Fs.read_at(fd, input.at, size, mut input.bytes) catch { e => fail io(e) }
+        let n = Files.read(input.path, input.at, more, mut input.bytes)?
         input.at += n
         if n == 0 {
             input.done = true
             return input.bytes.len() != 0
         }
         if std.bytes.rfind_byte(input.bytes.view_of()[start..start + n], '\n') is .Some(last) {
-            input.at -= n - last - 1
+            input.rest.push_bytes(input.bytes.view_of()[start + last + 1..start + n])
             input.bytes.truncate(start + last + 1)
             return true
         }
+        more = size
     }
 }
 
-priv struct Parsed {
-    key: str
-    json: str
-    checked: u64
+priv struct Prepared {
+    keys: Vec<str>
+    lines: Vec<(u64, str)>
+    places: Vec<Option<Place>>
 }
 
 // Return unfamiliar fields and invalid input to the writer. It discovers
 // names and reports the first error in file order, even across a spill.
-priv fn prepare(fields: Fields, st: Generation, origin: u64, mut doc: std.json.Doc, line: [u8])
-    -> Option<Parsed> fails { Error } {
+priv fn prepare(fields: Fields, st: Generation, mut doc: std.json.Doc, line: [u8], replace: bool)
+    -> (str, str) fails { Error } {
     input_object(mut doc, line)?
-    let ordered = fields.order(doc.root()) ?? return .None
     let key = st.info.key(doc.root())?
-    let json = fields.object(st.info, doc.root(), ordered, "")?
-    let checked = if st.lookup(key, origin) is .None { st.info.pieces.len() } else { 0u64 }
-    .Some(Parsed { key, json, checked })
+    if replace && fields.order(doc.root()) is .Some(ordered) {
+        return (move key, fields.object(st.info, doc.root(), ordered, "")?)
+    }
+    (move key, "")
 }
 
-priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64)
-    -> Vec<(u64, Option<Parsed>)> {
+priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, replace: bool)
+    -> Prepared {
     let doc = std.json.Doc.new()
-    let result: Vec<(u64, Option<Parsed>)> = []
+    let keys: Vec<str> = []
+    let lines: Vec<(u64, str)> = []
     let at: u64 = 0
     loop {
         let from = at
         let .Some(line) = next_line(src, mut at) else { break }
-        let row = try prepare(fields, st, origin, mut doc, line)
-        result.push((start + from, match move row { .Ok(v) => move v, .Err(_) => .None }))
+        let (key, json) = prepare(fields, st, mut doc, line, replace) catch { _ => ("", "") }
+        keys.push(move key)
+        lines.push((start + from, move json))
     }
-    result
+    let places = st.lookup_many(keys, origin)
+    Prepared { keys, lines, places }
 }
 
-priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, fd: std.os.Fd, mut input: Input, partial: bool, create: bool,
+priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input: Input, partial: bool, create: bool,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>)
-    -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    -> u64 needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let first_piece = st.info.pieces.len()
     let doc = std.json.Doc.new()
     let count: u64 = 0
     let workers = std.tasks.Tasks.width()
-    let bulk = workers > 1 && create && !partial && !w.fill && w.validators.is_empty()
+    let replace = create && !partial && !w.fill && w.validators.is_empty()
     loop {
         let at: u64 = 0
         let src = input.bytes.view_of()
+        let bulk = (workers > 1 && replace) || !st.info.pieces.is_empty()
         while !bulk || count < 16 || at + 262144 > src.len() {
             let .Some(line) = next_line(src, mut at) else { break }
             store.check(w.stops)?
@@ -338,51 +445,54 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, fd: std.os
             if w.pending.size >= w.budget { w.flush(mut st, store, complete)? }
         }
         let ranges: Vec<(u64, u64)> = []
-        let step = std.num.max(65536u64, src.len() / (workers * 2))
+        let step = std.num.max(65536u64, src.len() / workers)
         while at < src.len() {
             let cut = std.num.min(src.len(), at + step)
             let end = std.num.min(src.len(), src.find_byte(cut, src.len(), '\n') + 1)
             ranges.push((at, end))
             at = end
         }
+        let checked = st.info.pieces.len()
         let blocks = std.tasks.par_map_dynamic(ranges, 1, { r =>
-            prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0)
+            prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, replace)
         })
         for block in move blocks {
             store.check(w.stops)?
-            for item in move block {
-                let (from, row) = move item
-                if move row is .Some(ready) {
-                    let Parsed { key, json, checked } = move ready
-                    let a = w.assign(mut st, key, checked)?
+            let Prepared { keys, lines, places } = move block
+            let i = 0u64
+            for item in move lines {
+                let (from, json) = move item
+                let hint = Hint { checked, found: places[i] }
+                if !json.is_empty() {
+                    let key = std.mem.replace(mut keys[i], "")
+                    let a = w.assign(mut st, key, hint)?
                     if w.accept(mut st, a, move key, .Ready { json }, first_piece)? { count += 1 }
                 } else {
                     let pos = from
                     let line = next_line(src, mut pos) ?? fail damaged("line")
                     input_object(mut doc, line)?
-                    if w.put(mut st, doc.root(), partial, create, first_piece)? { count += 1 }
+                    if w.put(mut st, doc.root(), partial, create, first_piece, if keys[i].is_empty() { Hint {} } else { hint })? { count += 1 }
                 }
+                i += 1
                 if w.pending.size >= w.budget { w.flush(mut st, store, complete)? }
             }
         }
-        if !input.read(fd, w.budget)? { break }
+        if !input.read(w.budget)? { break }
     }
     count
 }
 
 priv fn rejected(e: Error) -> Outcome { Outcome { documents: 0, error: .Some(e.clone()) } }
 priv fn counted(n: u64) -> Outcome { Outcome { documents: n, error: .None } }
-priv fn fatal(e: Error) -> bool { e.code == "io_error" || e.code == "internal" || e.code == "aborted" }
+priv fn fatal(e: Error) -> bool { e.code == "io_error" || e.code == "no_space_left_on_device" || e.code == "internal" || e.code == "aborted" }
 
 priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, partial: bool, create: bool,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>)
-    -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    -> Outcome needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     w.flush(mut st, store, complete)?
-    let fd = std.sys.Fs.open(path, .Read) catch { e => fail io(e) }
-    defer std.sys.Fs.close_quiet(move fd)
-    if st.info.latest_model() == 0 { w.source = std.sys.Fs.size(fd) catch { e => fail io(e) } }
-    let input = Input {}
-    while st.info.primary is .None && input.read(fd, w.budget)? {
+    if st.info.latest_model() == 0 { w.source = Files.size(path)? }
+    let input = Input { path: path.clone() }
+    while st.info.primary is .None && input.read(w.budget)? {
         let at: u64 = 0
         if next_line(input.bytes, mut at) is .Some(first) {
             let doc = std.json.Doc.new()
@@ -392,10 +502,10 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     }
     let saved = st.info.clone()
     let hole = w.hole
-    if create && !partial && !w.fill && st.info.latest_model() == 0 && w.source > w.budget {
-        st.train_file(store, fd, w.budget, w.source, w.stops)?
+    if create && !partial && !w.fill && st.info.latest_model() == 0 {
+        st.train_file(store, path, w.budget, w.source, w.stops)?
     }
-    match try w.lines(mut st, store, fd, mut input, partial, create, complete) {
+    match try w.lines(mut st, store, mut input, partial, create, complete) {
         .Ok(n) => counted(n),
         .Err(e) => {
             if w.abort || fatal(e) { fail e }
@@ -417,14 +527,14 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     }
 }
 
-priv fn Writer.single(mut w: Writer, mut st: Generation, json: str, partial: bool) -> Outcome fails { Error } {
+priv fn Writer.single(mut w: Writer, mut st: Generation, json: str, partial: bool, hint: Hint) -> Outcome fails { Error } {
     let doc = std.json.Doc.new()
     if (try input_object(mut doc, json)) is .Err(e) { return rejected(e) }
     if (try w.infer(mut st, doc.root())) is .Err(e) { return rejected(e) }
     let names = st.info.names.len()
     let free = st.info.free
     let result = try {
-        let _ = w.put(mut st, doc.root(), partial, true, st.info.pieces.len())?
+        let _ = w.put(mut st, doc.root(), partial, true, st.info.pieces.len(), hint)?
         counted(1)
     } catch { e => {
         if w.abort || fatal(e) { fail e }
@@ -449,8 +559,26 @@ priv fn Generation.evict(mut st: Generation) {
     }
 }
 
+// Stop before a clear, which discards all earlier places. Files look up
+// their own windows. Leave invalid input to the ordered pass.
+priv fn Generation.hints(st: Generation, origin: u64, ops: [Operation]) -> Vec<Option<Place>> {
+    let keys: Vec<str> = []
+    let doc = std.json.Doc.new()
+    for op in ops {
+        match op {
+            .Delete { key } => keys.push(key.clone()),
+            .Put { json, .. } => {
+                let key = try { input_object(mut doc, json)?; st.info.key(doc.root())? } catch { _ => "" }
+                keys.push(move key)
+            },
+            _ => break,
+        }
+    }
+    st.lookup_many(keys, origin)
+}
+
 priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
-    complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let primary_before = st.info.primary.clone()
     let fields_before = st.info.names.len()
     let conflict: Option<Error> = .None
@@ -486,16 +614,28 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
     w.origin = st.info.pieces.len()
     for p in st.info.pieces { w.limit = std.num.max(w.limit, p.last.to_u64() + 1) }
     let accepted = b.keeps_primary || b.operations.is_empty()
-    for op in b.operations {
+    let places: Vec<Option<Place>> = []
+    let start = 0u64
+    let checked = 0u64
+    let window = std.num.min(w.budget / 128, 16384u64)
+    for i in 0..b.operations.len() {
+        let op = b.operations[i]
+        if i >= start + places.len() && window >= MANY_KEYS && b.operations.len() - i >= MANY_KEYS &&
+            !st.info.pieces.is_empty() && st.info.primary is .Some(_) {
+            start = i
+            checked = st.info.pieces.len()
+            places = st.hints(w.origin, b.operations[i..std.num.min(i + window, b.operations.len())])
+        }
+        let hint = if i < start + places.len() { Hint { checked, found: places[i - start] } } else { Hint {} }
         let outcome = match (op, conflict) {
-            (.Delete { key }, _) => counted(w.delete(mut st, key)?),
+            (.Delete { key }, _) => counted(w.delete(mut st, key, hint)?),
             (.Clear, _) => {
                 let count: u64 = removed ?? w.clear(mut st)
                 removed = .None
                 counted(count)
             }
             (_, .Some(e)) => rejected(e),
-            (.Put { json, partial }, _) => w.single(mut st, json, partial)?,
+            (.Put { json, partial }, _) => w.single(mut st, json, partial, hint)?,
             (.File { path, partial, create }, _) => w.file(mut st, store, path, partial, create, complete)?,
         }
         if outcome.error is .None { accepted = true }
@@ -503,6 +643,7 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
         if w.pending.size >= w.budget { w.flush(mut st, store, complete)? }
     }
     w.flush(mut st, store, complete, true)?
+    w.sync_files()?
     st.info.free = std.num.min(st.info.free, w.hole)
     if !accepted {
         st.info.primary = primary_before
@@ -523,40 +664,46 @@ fn working_memory(memory: u64) -> u64 {
     std.num.max(memory - reserve, std.num.min(memory, 16u64 << 20))
 }
 
+// How much a run may take before it's written.
+fn run_budget(memory: u64) -> u64 { std.num.clamp(working_memory(memory) / 8, 1, 128 * 1024 * 1024) }
+
 priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool,
-    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let stops = s.stopped()
     let st = s.acquire()?
-    st.late = s.logged
+    st.late = s.can_wait()
     let w = Writer {
         fill
         fields: Fields.new(st.info.names), pending: Run.new()
         change: Change { generation: 0, documents: 0, outcomes: [] }
-        budget: std.num.clamp(working_memory(memory) / 8, 1, 128 * 1024 * 1024), stops
+        budget: run_budget(memory), stops
     }
-    if (try w.apply(mut st, s, batch, complete)) is .Err(e) {
-        Generation.close(move st)
+    let result = try w.apply(mut st, s, batch, complete)
+    let Writer { change, files, .. } = move w
+    Vec.drain_with(move files) { move fd => std.sys.Fs.close_quiet(move fd) }
+    if result is .Err(e) {
+        s.discard(move st)
         fail e
     }
-    w.change.durability = s.save(move st)?
-    w.change
+    change.durability = s.save(move st)?
+    change
 }
 
 /// Commits the accepted operations together. Memory is the working budget in bytes.
 pub fn Store.write(s: Store, batch: Batch, memory: u64) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    s.transaction(batch, memory, false) { _ => .Ok([]) }?
+    provide { Disk } { s.transaction(batch, memory, false) { _ => .Ok([]) }? }
 }
 
 /// Complete blocks of merged documents before indexing when embedders are configured.
 /// Return one JSON object of vectors per input, or None to remove the field.
-/// An error leaves the current generation unchanged.
+/// An error leaves the current generation unchanged. What the batch loads is read from `Files`.
 pub fn Store.write_with(s: Store, batch: Batch, memory: u64, complete: [Pending] -> Result<Vec<Option<str>>, Error>)
-    -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     s.transaction(batch, memory, true, complete)?
 }
 
 priv fn Store.transaction(s: Store, batch: Batch, memory: u64, fill: bool,
-    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let result = Shared.with_mutex(s.writer) { mut unused =>
         let _ = unused
         try s.commit(batch, memory, fill, complete)

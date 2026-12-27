@@ -28,7 +28,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
-  without them. See [late.blood](late.blood).
+  without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
+  close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
@@ -46,7 +47,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   `b.delete(key: str)` and `b.clear()` remove one or all. With `create` false, missing keys are counted but skipped.
 - `change.durability` is normally empty. If the directory sync fails twice after the
   manifest rename, the write is already visible. Report this warning while using
-  the returned outcomes. A crash may lose the change until the next successful sync.
+  the returned outcomes. A crash may lose the change until `store.settle()` or the next write succeeds.
 - `change.outcomes` has one result per operation. Each file counts distinct keys. A rejected
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
   cancellation of the current write, which fails with `aborted` before publication.
@@ -65,6 +66,7 @@ s.fields() -> [str]
 s.field(name: str) -> Option<u16>
 s.len() -> u64
 s.number(key: str) -> Option<u32>
+s.numbers(keys: [str]) -> Vec<Option<u32>>  // In request order, including duplicates and misses.
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
 Selection.new(names: [str]) -> Selection
@@ -108,14 +110,18 @@ p.is_empty() -> bool
 p.summarized() -> bool
 p.df() -> u64
 p.select(tag: u32)
+p.many() -> bool
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
+p.bitmap_until(s: Snapshot, w: Window, stop: () -> bool) -> Vec<u64>
 p.may_start(s: Snapshot, w: Window, field: u16) -> bool
 p.possible_whole(s: Snapshot, w: Window) -> Vec<u64>
 p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
+p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0) -> Vec<u64>
 p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
 p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
+p.filtered_until(s: Snapshot, w: Window, bits: [u64], stop: () -> bool, emit: (u32, u32, u16, u16) -> ()) -> bool
 p.combined(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32) -> ())
 p.counted(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
@@ -154,11 +160,20 @@ of each matching spelling in that field. With a selection of rows it can
 also visit later occurrences.
 These calls ignore the cursor position and leave it unchanged.
 
+`many` signals a large number of lists. For those, ranking can read up
+to 16 consecutive windows at once, spending at most 128 KiB per bitmap
+to avoid reopening every list in every window. `bitmap_until` and
+`filtered_until` poll the caller between groups of lists. If interrupted,
+the former returns an empty vector and the latter returns false, in which
+case the caller discards the occurrences already received.
+
 `possible_starts` keeps candidates for a match in the requested field and
 at position zero in any field. Two different occurrences can supply these,
-even when one is a prefix extension. `possible_whole` keeps blocks that may
-contain a match in a one-word field. Both return supersets. Pass the result
-to `counted` to check the fields and positions of the surviving rows.
+even when one is a prefix extension. `starts_in` checks both conditions
+exactly, optionally accepting positions up to and including `max`.
+`possible_whole` keeps blocks that may contain a match in a one-word
+field. Pass candidate sets to `counted` to check the fields and positions
+of the surviving rows.
 
 For lists of at least 128 documents, SEG8 uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
@@ -176,6 +191,8 @@ searchable field. The literal retains its own posting list. The writer samples t
 to choose initial letters, then fills each set exactly as occurrences pass through the merge.
 Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
 The writer budgets 16 bytes per row for initial letters and another two for common literals.
+The sets don't hold positions. The first read that needs them opens the extensions once, and the
+snapshot keeps them until it closes, so reading more windows or fewer rows doesn't open them again.
 Unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
 
 For some common short words, `starts` gives the documents where the literal occurs at
@@ -231,6 +248,11 @@ slice of `Pending { key, old, new }` and returns a `Result<Vec<Option<str>>, Err
 Each answer is the complete JSON object for `_vectors`, or none to omit that field.
 Errors leave the whole batch unpublished.
 
+`write_with` reads the files of `batch.load` from the service `Files`, so its caller says where they
+are: `provide { Disk }`, or a layer of your own for documents that aren't in a file, such as those in an
+archive. It's read once from beginning to end. From a long one the parts that `samples(size, memory)`
+names are asked for besides, to learn the compression from. `store.write` always reads from disk.
+
 The old document includes stored vectors. The merged document includes any vectors
 the user supplied. On an embedder settings change the existing documents are passed
 through with identical old and new versions. Each `segment.attachment(name)` borrows
@@ -261,6 +283,13 @@ The writer takes consecutive segments that fit the working memory budget, up to 
 It counts keys, row maps, column ranks, field starts and a spelling cursor per input
 and worker. Stored records stream from their mappings. Large posting lists pass through
 three temporary streams. The input mappings have already closed their file descriptors.
+
+Use `store.merge_with_room(memory, bell) { bytes => ... }?` to check disk space
+before writing. Returning false postpones the job. The estimate covers the larger
+of the output with a new manifest and the unfinished segment with its temporary
+streams. Training uses the size of the new model. Both include a 10% allowance.
+Compression and other writers can still change what fits. A failed write or
+merge releases its unpublished files before returning `no_space_left_on_device`.
 
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large

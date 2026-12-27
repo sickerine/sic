@@ -12,13 +12,15 @@ namespace sic.index
 priv const SMALL: u64 = 256 << 10
 
 /// Opens an index as `Store.open` does, but leaves small commits to the owner's log. `records` are those of
-/// `Store.records` that the log has, oldest first. It may have some that a later durable commit made needless.
-pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes]) -> Store needs { std.sys.Fs } fails { Error } {
+/// `Store.records` that the log has, oldest first. It may have some that a later durable commit made needless. The names
+/// of the directories next to this one have to be safe already. `lost` is what `is_lost` said about the store before.
+pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false) -> Store needs { std.sys.Fs } fails { Error } {
     let saved = try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.Fs.exists("$dir/manifest")?
     } catch { e => fail io(e) }
     let info = if saved { Manifest.read(dir)? } else { Manifest.new() }
+    clear_staged(dir)
     let behind = false
     if records.len() > 0 {
         let r = std.bytes.Reader.new(records[records.len() - 1])
@@ -28,13 +30,15 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes]) -> Store needs { 
         }
     }
     let unsynced: Vec<u64> = []
-    if behind { for bytes in records { put_back(dir, info, bytes, mut unsynced)? } }
+    let lost = lost || try { std.sys.Fs.exists(lost_mark(dir))? } catch { e => fail io(e) }
+    if behind { for bytes in records { put_back(dir, info, bytes, lost, mut unsynced)? } }
+    if lost { let _ = try std.sys.Fs.remove(lost_mark(dir)) }
     let state = Generation.open(dir, info.clone())?
     if saved && !behind { info.collect(dir, false) }
     let idle: Vec<Generation> = []
     idle.push_linear(move state)
     Store {
-        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, behind: behind || !saved, named: saved, unsynced })
+        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced })
         writer: Shared.new_mutex(0u64), stops: Shared.new_atomic<u64>(0), logged: true
     }
 }
@@ -45,8 +49,24 @@ priv fn manifest_of(mut r: std.bytes.Reader) -> Manifest fails { Error } {
     try { std.json.decode_bytes<Manifest>(json)? } catch { _ => fail damaged("commit record") }
 }
 
-// Writes the segments of a record that are still part of the index, unless they made it to the disk.
-priv fn put_back(dir: str, info: Manifest, record: [u8], mut unsynced: Vec<u64>) needs { std.sys.Fs } fails { Error } {
+// Tells the next one that opens the index, which may be another process, that a sync failed: the files of small commits
+// and the name of the directory may be lost, although they can be read.
+priv fn lost_mark(dir: str) -> str { "$dir/lost" }
+
+priv fn Store.mark_lost(s: Store) needs { std.sys.Fs } {
+    // Nothing that syncs, for that would fail too. It's for the case that this process is killed.
+    if (try std.sys.Fs.open(lost_mark(s.dir), .ReadWriteCreate)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Whether the store has to be closed and opened again before it can make anything safe, because the disk failed.
+pub fn Store.is_lost(s: Store) -> bool { Shared.with_mutex(s.pool) { mut p => p.lost } }
+
+// Whether a small commit may be left to the log. It has only the new segments, so the others have to be safe.
+fn Store.can_wait(s: Store) -> bool { s.logged && Shared.with_mutex(s.pool) { mut p => p.named || !p.saved } }
+
+// Writes the segments of a record that are still part of the index, unless they made it to the disk. If they were `lost`
+// it writes all of them.
+priv fn put_back(dir: str, info: Manifest, record: [u8], lost: bool, mut unsynced: Vec<u64>) needs { std.sys.Fs } fails { Error } {
     let r = std.bytes.Reader.new(record)
     let _ = r.skip(8)
     let n = (r.u32_le() ?? 0).to_u64()
@@ -57,7 +77,7 @@ priv fn put_back(dir: str, info: Manifest, record: [u8], mut unsynced: Vec<u64>)
         let .Some(bytes) = r.take(size) else { fail damaged("commit record") }
         if !info.pieces.any({ p => p.id == id }) { continue }
         let path = segment_path(dir, id)
-        let there = match try std.sys.Fs.read(path) { .Ok(old) => std.bytes.eq(old, bytes), .Err(_) => false }
+        let there = !lost && match try std.sys.Fs.read(path) { .Ok(old) => std.bytes.eq(old, bytes), .Err(_) => false }
         if !there { write_part(path, bytes, false)? }
         if !unsynced.contains(id) { unsynced.push(id) }
     }
@@ -127,30 +147,47 @@ priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
 }
 
 priv fn Store.persist(s: Store, move st: Generation) -> Option<Error> needs { std.sys.Fs } fails { Error } {
-    let (next, unsynced, named) = Shared.with_mutex(s.pool) { mut p => (p.info.next, p.unsynced.clone(), p.named) }
+    let (next, unsynced, named, lost) = Shared.with_mutex(s.pool) { mut p => (p.info.next, p.unsynced.clone(), p.named, p.lost) }
+    if lost {
+        s.discard(move st)
+        fail Error { code: "io_error", message: "Some files of the index have to be written again before it can change." }
+    }
     unsynced.append_cloned(st.unsynced)
     let result = try s.write_out(st, unsynced, st.info.next != next || unsynced.len() > 0)
     if result is .Err(e) {
-        Generation.close(move st)
+        s.discard(move st)
         fail e.clone()
     }
     let committed = st.info.clone()
     s.publish(move st, .None)
+    let failed: Option<Error> = match move result { .Ok(.Some(e)) => .Some(e.clone()), _ => .None }
+    // The name of a new index is safe once its parent is.
+    if failed is .None && !named { if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(s.dir) ?? "."))) is .Err(e) { failed = .Some(io(e)) } }
+    let safe = failed is .None
+    Shared.with_mutex(s.pool) { mut p =>
+        p.named = safe
+        p.behind = !safe
+    }
+    if !safe { s.mark_lost() }
     // Parallel writers leave free pages in several heaps. Give them back
     // after a bulk write, merge or training pass, before the next one.
     if committed.pieces.any({ p => p.id >= next && p.bytes >= 8 << 20 }) ||
         committed.assets.any({ a => a.id >= next && a.bytes >= 8 << 20 }) {
         let _ = std.mem.trim_heap()
     }
-    if result is .Ok(.Some(e)) { return .Some(e.clone()) }
-    // The name of a new index is safe once its parent is.
-    if !named { if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(s.dir) ?? "."))) is .Err(e) { return .Some(io(e)) } }
-    committed.collect(s.dir)
-    .None
+    if safe { committed.collect(s.dir) }
+    failed
 }
 
 priv fn Store.write_out(s: Store, st: Generation, unsynced: Vec<u64>, new_files: bool) -> Option<Error> needs { std.sys.Fs } fails { Error } {
-    for p in st.info.pieces { if unsynced.contains(p.id) { sync_part(segment_path(s.dir, p.id))? } }
+    for p in st.info.pieces {
+        if !unsynced.contains(p.id) { continue }
+        sync_part(segment_path(s.dir, p.id)) catch { e => {
+            s.mark_lost()
+            Shared.with_mutex(s.pool) { mut p => p.lost = true }
+            fail e
+        } }
+    }
     st.info.save(s.dir, new_files)?
 }
 
@@ -169,7 +206,9 @@ priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.
     next.behind = late
     next.idle.push_linear(move state)
     Shared.with_mutex(s.pool) { mut p =>
-        next.named = p.named || !late
+        next.named = p.named
+        next.saved = p.saved || !late
+        next.lost = p.lost
         next.records = std.mem.replace(mut p.records, [])
         if std.mem.replace(mut record, .None) is .Some(bytes) {
             next.records.push(move bytes)

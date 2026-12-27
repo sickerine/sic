@@ -12,7 +12,7 @@ Meilisearch 1.60.1 itself gets 100% of what's counted. This is what isn't counte
 | `search::search_queue::` | Takes and drops permits of the queue for searches in a set order, as a library. What a client sees of it, a 503 when too many searches wait, has no test. |
 | `milli::search::query_criteria::criteria_ascdesc` | Its documents have no `id`, so nothing gets indexed and nothing is tested. |
 
-Meilisearch's authors have switched off five more (`#[ignore]`): `settings::vectors::bad_parameters` and `bad_parameters_2`, `vector::fragments::set_fragments_then_document_template`, `search::errors::search_with_personalization_invalid_api_key` and `dynamic_search_rules::search_distinct_deduplicates_pinned_documents`.
+Meilisearch's authors have switched off nine more (`#[ignore]`): `settings::vectors::bad_parameters` and `bad_parameters_2`, `vector::fragments::set_fragments_then_document_template`, `search::errors::search_with_personalization_invalid_api_key` `dynamic_search_rules::search_distinct_deduplicates_pinned_documents`, and of `search::multi::proxy`: `error_remote_404`, `error_remote_does_not_answer`, `error_remote_timeout` and `remote_search_distinct_deduplicates_pinned_documents`. Those four fail against Meilisearch too, two of them because they expect the network as an older version showed it. sic gives the same answers as Meilisearch where they stop.
 
 [js-left-out.txt](js-left-out.txt) has the tests of the JavaScript SDK that need the Enterprise Edition, which the SDK's authors test with, and those that need a key for Voyage.
 
@@ -49,7 +49,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - search rules, foreign keys, personalization and editing documents by function, which `server/rules.py`, `server/foreign.py`, `server/personal.py` and `tasks/scripts.py` compare; other experimental features than `containsFilter` and, with `--network`, `network`;
 - `documents/fetch` with `useNetwork`, sorted by distance: putting together what the servers send, Meilisearch takes the farther document first, also when the nearest are asked for, and goes by the type of `_geo` when some coordinates are strings. sic does the same for numbers, and goes by the distance for strings too;
 - networks of more than two servers, and servers that answer slowly or stop while they do;
-- several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes, 2,880 searches among up to 450 documents found exactly the nearest, and the same ones in two runs. `--large` leaves vectors out;
+- several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes this is rare: 2,880 searches among up to 450 documents found exactly the nearest, but in the 145,000 requests of two longer runs one search with a filter left out the nearest document, and found it when asked again. `--large` leaves vectors out;
 - `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
 - `rankingScoreThreshold` with such documents: `totalHits` then depends on `hitsPerPage` in Meilisearch, 11 for one per page and 26 for sixty. With one vector each it doesn't;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
@@ -57,18 +57,20 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - another number of `dimensions` for an embedder with documents: Meilisearch keeps the old vectors, and refuses searches of the new length until the first new vector comes. sic drops those that don't fit;
 - a change of `disableOnNumbers` once there are documents: Meilisearch then finds some of them by words in fields that aren't searchable any more;
 - searches right after a change of settings that changes the words, when 100 words or more begin the same way: Meilisearch keeps the documents and positions it noted for that beginning. With no searchable field left it still counts 1,000 hits, and shows none. `--large` switches `prefixSearch` off and on again after such a change, which puts it right;
+- the last word of a search as a beginning, when more than 1,000 words start with it and fewer than 100 of those may have typos, because of `disableOnNumbers` or `disableOnAttributes`: Meilisearch then finds the first 1,000 words only. Of 2,500 numbers from 10000 up, `1` finds 1,000, but all of them if the setting came after the documents, or without it. sic finds them all. Beginnings of more than four bytes always stop at 1,000 words, in sic too;
 - documents with both `"deep": {"key": …}` and `"deep.key"`: Meilisearch counts the words of `deep.key` in the order of the document, until settings or a part of the document change. Then both start at the first position. sic goes by which form its index saw first;
 - a `maxValuesPerFacet` of 0 with thousands of documents: Meilisearch then shows some values anyway;
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
-- words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round;
-- CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times).
+- words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round. Then they stay off when the word stops being a stop word, until the synonyms are set again;
+- CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times). With `--large` it's the usual 1.5 seconds, and an answer that sic had to cut short counts as a difference, unless Meilisearch needed as long.
 
 What it lets differ, because Meilisearch itself isn't consistent there:
 
 - times and durations, `requestUid`, `showPerformanceDetails`, and the version's commit;
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
-- which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
+- the order of equally good hits when documents are deleted and added without waiting for each task. A new document takes the lowest place that was free when its batch began, in both, but which tasks share a batch depends on timing. `compare.py` waits for every task, and then the order has to be the same. With a million documents, of which three rounds replaced a tenth and deleted a twentieth, it was;
+- which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times or settings changed after them. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
 - which embedder is named, when several have missing or bad vectors, and which document, when several have none: Meilisearch goes through them in random order;
 - whether `facets: ["*"]` lists `_geo.lat` and `_geo.lng` without values: Meilisearch does once a document had them, even if `skipCreation` kept it out;
 - the place shown for a sort by distance, when several documents are equally far away. The distance has to agree;
@@ -80,10 +82,11 @@ And because it's up to a program: the sizes in statistics. The order of names in
 
 The tests named here count as failures in the scores.
 
-- `documents::geojson::geo_bounding_box` expects Canada in a box that ends at 148° W, though Canada begins at 141° W. Meilisearch compares map cells for `_geojson`, and also finds shapes that only share a cell with the area. sic compares the shapes. It also takes a `_geoBoundingBox` that goes more than half around the world for the part outside it. Leave these out of the random comparison with `--skip _geojson`.
+- `documents::geojson::geo_bounding_box` expects Canada in a box that ends at 148° W, though Canada begins at 141° W. Meilisearch compares map cells for `_geojson`, and also finds shapes that only share a cell with the area. It misses some points inside a `_geoPolygon` that have exactly the latitude of one of its corners: `[-2.5, 4.75]` in `_geoPolygon([0.5, 5], [4.75, -5], [7, 5])`, though it finds it with a corner at 4.8. sic compares the shapes. It also takes a `_geoBoundingBox` that goes more than half around the world for the part outside it. Leave these out of the random comparison with `--skip _geojson`.
 - What `documents/fetch` and `/facet-search` lose in Meilisearch (see part 3), sic returns.
 - In a federated search with `distinct`, when an index has no facets in `facetsByIndex`, Meilisearch leaves values out of the others' `facetDistribution`, even those of documents it shows. sic counts them.
-- `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` differ for the same reason: Meilisearch splits `hause` in two, and doesn't find `house`.
+- Facets of a federated search on a page that ends at `maxTotalHits` or beyond it, when a query has its own `distinct`: the numbers can differ, since Meilisearch stops there and leaves the rest unchecked for the threshold and for values that were there before.
+- `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` and fields with German in `localizedAttributes` differ for the same reason, in what's found, in order and in scores: Meilisearch splits `hause` in two, and doesn't find `house`.
 - `retrieveVectors` with `_vectors` among the `displayedAttributes`: Meilisearch shows the vectors until a document brings its own, and never again after that. sic shows them again when no document has its own any more.
 - `tasks::webhook::` (three tests) read the body of a webhook only if it comes as `transfer-encoding: chunked`. sic sends it with a `content-length`, which every other receiver takes. Address, headers, compression and lines are the same.
 - `vector::openai::tokenize_long_text`: when OpenAI refuses a text, Meilisearch counts its tokens and sends the first 8,191 as numbers. sic doesn't have OpenAI's vocabulary. It sends the first 32,764 bytes, then the first 16,382, then 8,191, until one is taken. English has about 4 bytes to a token, so the cut is close there, and in other languages more of the text goes.
@@ -102,11 +105,11 @@ In what the server itself does:
 
 - Chat completions: a token whose filter doesn't fit the index makes Meilisearch drop the connection, and sic answers with a 400 that says why. An unusable `baseUrl` ends Meilisearch's stream without a word, and sic's with an error event. A message written as a list instead of an object is refused in other words, and a redirected request has no `Referer`. sic answers at most 64 chats at once, then 503, and drops a client that takes nothing for a minute.
 - Searches in other instances: one that sends its answer too slowly ends in `remote_timeout`, not `bad_response`, and a hit from it whose `indexUid` is `null` isn't shown.
-- Bodies: sic also takes `Content-Encoding: zstd`, which Meilisearch ignores. It refuses a deflate or Brotli body that's cut off, where Meilisearch goes on with what it could read.
+- Bodies: sic also takes `Content-Encoding: zstd`, which Meilisearch ignores, and gzip in several parts, which it refuses. It refuses a deflate or Brotli body that's cut off, where Meilisearch goes on with what it could read. Of deflate it takes one that stops right after a flush, or before the end of its checksum, for nothing is missing then; of Brotli it can't tell.
 - `/tasks/stream` sends each change once.
-- Meilisearch closes a connection with 408 if the head of the first request isn't there after 5 seconds. sic keeps it.
 - Starting: sic refuses to start with the options for snapshots in S3 (`--s3-…`) or for TLS (`--ssl-…`), which it doesn't have yet. A mistake in the configuration file is told with the name of the option instead of its line. An unknown word in `--experimental-config-embedder-failure-modes` is refused like any wrong value, where Meilisearch panics.
 - `/mcp`: the tools are described in other words and without `inlineRule`, and the last digits of a number may differ.
+- `writeChannelCongestion` in the statistics of a batch is there when documents were written, always without waits. Meilisearch also has it for a change of settings that makes it index again.
 - `/version` doesn't know its commit, `internalDatabaseSizes` has one part, and the steps in `showPerformanceDetails` and in batches have names of their own.
 
 Copied on purpose, though it looks like a fault: words that start like the last word of a search aren't marked if 100 or more words of the index share that beginning, which has up to four bytes, unless the beginning is a word itself. Typing `st` in a large index then marks nothing.
