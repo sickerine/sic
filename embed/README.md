@@ -30,6 +30,8 @@ model.embed("Represent this sentence for searching relevant passages: $question"
 - `Tokenizer.pack(json)` lays out a tokenizer, and `Tokenizer.open(bytes)` uses it from there.
   `Pieces.read(tokenizer, text)` gives the numbers of the word pieces alone.
 
+[quality.md](quality.md) compares models and sizes of vectors on scientific papers.
+
 ## Checks
 
 The programs in [conformance/embed](../conformance/embed) compare with the originals. They need
