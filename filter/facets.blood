@@ -93,6 +93,8 @@ pub enum Known {
     All
     /// These, in order and no more than [[few_of]].
     Few { docs: Vec<u32> }
+    /// So many, or at least so many if that's not all.
+    Many { count: u64, all: bool }
 }
 
 impl Documents for Finder {
@@ -102,6 +104,7 @@ impl Documents for Finder {
     }
     fn known(d: Finder, s: sic.index.Snapshot) -> Known {
         if d.few is .Some(docs) { return .Few(docs.clone()) }
+        if d.many is .Some((count, all)) { return .Many { count, all } }
         for n in d.nodes { if !(n is .All) { return .Nothing } }
         .All
     }
@@ -392,9 +395,12 @@ fn ones(bits: [u64]) -> u64 {
 
 fn tally_all<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted], parts: [Part], found: C) -> Tallies needs { std.tasks.Tasks } {
     // More threads than this would spend their time on adding up.
-    let room = 1u64
-    for p in parts { room += (if p.first > 0 { p.first } else { p.values }).to_u64() }
-    let n = std.num.min(std.num.min(std.tasks.Tasks.width(), s.windows()), s.len() * std.num.max(1, wanted.len()) / room + 1)
+    let (entries, room) = (s.len(), 1u64)
+    for p in parts {
+        room += (if p.first > 0 { p.first } else { p.values }).to_u64()
+        if open(s.segment(p.segment), wanted[p.wanted].field) is .Some(c) { entries += c.entries }
+    }
+    let n = std.num.min(std.num.min(std.tasks.Tasks.width(), s.windows()), entries / room + 1)
     let threads: Vec<u64> = [i for i in 0..n]
     let done = std.tasks.par_map(threads) { i => tally(s, wanted, parts, s.windows() * i / n, s.windows() * (i + 1) / n, found) }
     let sum = Tallies { found: 0, counts: [p.counts(s, wanted) for p in parts] }
@@ -534,6 +540,94 @@ fn gather(columns: [Open], counts: [Counts], numbers: bool, most: u64) -> Values
     v
 }
 
+/// The values that may be among the `most` most frequent, with their counts, and maybe others. Of very many texts it only reads
+/// the keys of some, as it can tell the others by their places.
+fn gather_frequent(columns: [Open], counts: [Counts], numbers: bool, most: u64) -> Values {
+    if numbers { return gather(columns, counts, true, std.u64.MAX) }
+    let some = frequent_places(columns, counts, most) ?? { return gather(columns, counts, false, std.u64.MAX) }
+    let texts: Vec<(std.bytes.Bytes, u64, Vec<(u32, u32)>)> = []
+    // Those found from another column.
+    let met: std.Set<u64> = std.Set.new()
+    for (i, from, to) in some {
+        if met.contains((i << 32) | from.to_u64()) { continue }
+        let key = columns[i].column.walk(from).key
+        let (n, at) = (0u64, Vec.new<(u32, u32)>())
+        for j in 0..columns.len() {
+            let c = columns[j].column
+            let (from, to) = if j == i { (from, to) } else { c.text_places(key) }
+            let w = sic.index.Walk.none()
+            if from < to && j > i { met.insert((j << 32) | from.to_u64()) }
+            for p in from..to { let k = counts[j].at(c, p, mut w); if k > 0 { n += k.to_u64(); at.push((j.to_u32(), p)) } }
+        }
+        texts.push((move key, n, move at))
+    }
+    texts.sort_unstable_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let v = Values { list: [], at: [] }
+    for x in texts {
+        let from = v.at.len().to_u32()
+        for place in x.2 { v.at.push(place) }
+        v.list.push(Found { count: x.1, rank: 0, from, to: v.at.len().to_u32() })
+    }
+    v
+}
+
+/// The texts of each column, by their first place and the one after the last, without which none of the `most` most frequent is
+/// missed. Nothing if there's nothing to gain.
+fn frequent_places(columns: [Open], counts: [Counts], most: u64) -> Option<Vec<(u64, u32, u32)>> {
+    let texts = 0u64
+    for c in columns { texts += (c.column.values - c.column.numbers).to_u64() }
+    if columns.len() < 2 || most == 0 || most > texts / 64 { return .None }
+    // As frequent as the last of them is in one column it is in all.
+    let (least, total) = (0u64, 0.0f64)
+    let shares: Vec<f64> = []
+    for i in 0..columns.len() {
+        let .Each(n) = counts[i] else { return .None }
+        let (all, sum) = (Vec.new<u64>(), 0u64)
+        each_text(columns[i].column, n) { _, _, count => sum += count; all.push(count) }
+        least = std.num.max(least, least_of(all, most))
+        // With this split the fewest are to look up if the second is half as frequent as the first, the third a third, and so on.
+        shares.push(sum.to_f64().sqrt())
+        total += shares[i]
+    }
+    // A text with fewer than its part of `least` in every column has fewer than `least` in all.
+    let some: Vec<(u64, u32, u32)> = []
+    for i in 0..columns.len() {
+        let .Each(n) = counts[i] else { return .None }
+        let part = std.num.max(1, (if total == 0.0 { 0.0 } else { least.to_f64() * shares[i] / total }).to_u64())
+        each_text(columns[i].column, n) { from, to, count => if count >= part { some.push((i, from, to)) } }
+        // Looking one up takes as long as reading some sixteen.
+        if some.len() * columns.len() * 16 > texts { return .None }
+    }
+    .Some(move some)
+}
+
+/// Goes through the texts of a column that are in any document: the places of the spellings, and in how many.
+fn each_text(c: sic.index.Column, counts: [u32], visit: (u32, u32, u64) -> ()) {
+    let p = c.numbers
+    while p < c.values {
+        let q = c.last(p)
+        let n = 0u64
+        for i in p..q { n += counts[i.to_u64()].to_u64() }
+        if n > 0 { visit(p, q, n) }
+        p = q
+    }
+}
+
+/// What a count must be to be one of the `most` greatest.
+fn least_of(counts: [u64], most: u64) -> u64 {
+    if counts.len() <= most { return 1 }
+    if most == 0 { return std.u64.MAX }
+    // Nearly all are small, and those needn't be sorted.
+    let small = Vec.filled<u64>(4096, 0)
+    for n in counts { small[std.num.min(n, 4095)] += 1 }
+    let (n, seen) = (4095u64, small[4095])
+    while seen < most { n -= 1; seen += small[n] }
+    if n < 4095 { return n }
+    let great = [n for n in counts if n >= 4095]
+    great.sort_u64()
+    great[great.len() - most]
+}
+
 /// The values of one field that were found.
 fn facet<C: Documents + std.Shareable>(s: sic.index.Snapshot, w: Wanted, columns: [Open], counts: [Counts], total: u64, most: u64, found: C) -> Facet {
     let out = Facet { field: w.name.clone(), values: [], range: .None }
@@ -544,9 +638,11 @@ fn facet<C: Documents + std.Shareable>(s: sic.index.Snapshot, w: Wanted, columns
         let numbers = (k == 0) == (w.order != .Sampled)
         // Meilisearch stops when it has as many as asked for, which it may have gone past with the texts.
         let left = if few || w.order == .Sampled { most - std.num.min(most, out.values.len()) } else if out.values.len() < most { most } else { std.u64.MAX }
-        let v = gather(columns, counts, numbers, if w.order == .Alpha && !(few && numbers) { left } else { std.u64.MAX })
+        let counted = w.order != .Alpha && !(whole_sample && !numbers)
+        let tree = (numbers || w.tree) && has_tree(columns, numbers)
+        let v = if counted && !tree { gather_frequent(columns, counts, numbers, left) } else { gather(columns, counts, numbers, if w.order == .Alpha && !(few && numbers) { left } else { std.u64.MAX }) }
         if numbers { out.range = range(columns, counts) }
-        if w.order != .Alpha && !(whole_sample && !numbers) { by_count(s, columns, numbers, numbers || w.tree, mut v, left, found) }
+        if counted { by_count(s, columns, numbers, tree, mut v, left, found) }
         let named = names(s, columns, numbers, v, found)
         // Here they go by how they're written.
         if few && numbers { named.sort_unstable_by { a, b => a.0.cmp(b.0) }; named.truncate(left) }
@@ -679,13 +775,7 @@ fn each_row<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open]
 /// more documents than they do, then those with a group just as frequent but not the one above it, and so on, and otherwise the
 /// greatest first. That's exact for documents that came at once. After later batches its groups can have other sizes.
 fn by_count<C: Documents + std.Shareable>(s: sic.index.Snapshot, columns: [Open], numbers: bool, tree: bool, mut v: Values, most: u64, found: C) {
-    let least = 1u64
-    if v.list.len() > most {
-        if most == 0 { v.list.clear(); return }
-        let all: Vec<u64> = [f.count for f in v.list]
-        all.sort_u64()
-        least = all[all.len() - most]
-    }
+    let least = least_of([f.count for f in v.list], most)
     let tree = if tree { Tree.of(s, columns, numbers) } else { Tree { levels: 0, ranks: [] } }
     if tree.levels > 0 { for f in mut v.list { let (c, p) = v.at[f.from.to_u64()]; f.rank = tree.ranks[c.to_u64()][p.to_u64()] } }
     let some: Vec<Tied> = []
@@ -708,11 +798,14 @@ struct Tree {
     ranks: Vec<Vec<u32>>
 }
 
-/// Without levels if there are too many values to number them.
-fn Tree.of(s: sic.index.Snapshot, columns: [Open], numbers: bool) -> Tree {
+/// Whether there are neither too few values nor too many to number them.
+fn has_tree(columns: [Open], numbers: bool) -> bool {
     let n = 0u64
     for c in columns { n += (if numbers { c.column.numbers } else { c.column.values - c.column.numbers }).to_u64() }
-    if n > (if columns.len() == 1 { 1u64 << 20 } else { 1u64 << 16 }) || n < 20 { return Tree { levels: 0, ranks: [] } }
+    n >= 20 && n <= (if columns.len() == 1 { 1u64 << 20 } else { 1u64 << 16 })
+}
+
+fn Tree.of(s: sic.index.Snapshot, columns: [Open], numbers: bool) -> Tree {
     let all = gather(columns, living(s, columns), numbers, std.u64.MAX)
     let ranks: Vec<Vec<u32>> = [Vec.filled<u32>(c.column.values.to_u64(), 0) for c in columns]
     for i in 0..all.list.len() {
