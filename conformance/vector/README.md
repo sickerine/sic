@@ -159,6 +159,6 @@ Use `--sets scifact --rounds 4` for a warm run on its 300 questions,
 or `--sets scifact --cold` on Linux to request eviction of both vector
 files between questions. The centroid table and positions stay resident.
 These times include routing, vector retrieval, joining the supplied
-word ranking and rescoring the first fifty. They exclude model inference,
+word ranking (30% words, 70% vectors) and rescoring the first 200. They exclude model inference,
 keyword retrieval, initialization and writing results. Use one output
 folder per simultaneous run. The driver replaces files in that folder.

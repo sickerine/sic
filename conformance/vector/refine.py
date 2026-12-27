@@ -1,4 +1,4 @@
-"""Build paired list files and score a fifty-document second pass with the embed fixtures."""
+"""Build paired list files and score a 200-document second pass with the embed fixtures."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -121,6 +121,7 @@ def score(a):
     folder = a.output
     catalog = json.loads((folder/'catalog.json').read_text())
     groups = []
+    lexical = []
     for name in a.sets:
         ds = load(name)
         def pair(method):
@@ -141,18 +142,19 @@ def score(a):
                     ranks.append(np.where(ids>=base,ids-base,ids+len(ds['title'])))
         assert p.returncode == 0 and len(ranks) == (a.limit or len(ds['query']))
         times = np.array(times).reshape(a.rounds,len(ranks),4)
-        assert times[:,:,3].max() <= 50
+        assert times[:,:,3].max() <= 200
         timing = np.median(times[1:] if a.rounds>1 else times,axis=0)
         ranking = np.asarray(ranks).transpose(1,0,2)
         mode = 'cold' if a.cold else 'warm'
         np.savez(folder/f'{name}-{a.probes}-{mode}.npz', ranks=ranking, times=times)
         judged = ds['judged'][:len(ranks)]
+        lexical.append(each(words[0][:len(ranks)],judged).mean(axis=0))
         results = [each(r,judged) for r in ranking]
         print(name,mode,a.probes,'s',round(time.monotonic()-before,2),'p50 p95 ms (all, scan, refine)',
               np.quantile(timing[:,:3],[.5,.95],axis=0).round().astype(float)/1e6,
               'max reads',int(times[:,:,3].max()),'nDCG@10 final, first, dense',np.array(results).mean(axis=1)[:,0].round(3),flush=True)
         try:
-            exact = each(fuse(words,pair('leaf-ir'))[:len(ranks)],judged)
+            exact = each(fuse(words,pair('leaf-ir'),weight=0.3)[:len(ranks)],judged)
         except FileNotFoundError:
             continue
         groups.append([*results,exact])
@@ -161,6 +163,7 @@ def score(a):
         values=np.array([np.mean(g,axis=1) for g in groups])
         diffs=[g[0][:,0]-g[-1][:,0] for g in groups]
         margin=1.96*np.sqrt(sum(d.var(ddof=1)/len(d) for d in diffs))/len(diffs)
+        print('words alone',np.mean(lexical,axis=0).round(3))
         print('macro nDCG@10 and recall@100 final, first, dense, exact hybrid',values.mean(axis=0).round(3),
               'paired difference',round(np.mean([v.mean() for v in diffs]),3),'margin',round(margin,3))
 

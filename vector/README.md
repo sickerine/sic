@@ -193,10 +193,10 @@ is scaled to [0, 1] before weighting. For each segment, pass the same
 `shortlist()` to `lists.details` with the filter positions. This also
 locates documents found only by words. Fetch each returned range from
 the second file, then call `lists.refine_read` and `Blend.finish` on the
-combined scores. The best fifty can change places. Later ranks stay put.
+combined scores. The best 200 can change places. Later ranks stay put.
 
 With one live physical row per document, the second file receives at
-most fifty 100-byte reads. A record can straddle two pages, and a word-only
+most 200 100-byte reads. A record can straddle two pages, and a word-only
 hit can also fault in the upper bits from the primary lists. The shared
 filter lookup takes eight bytes of memory per vector. This path is
 opt-in at the package boundary. The Meilisearch route still uses `hybrid`.
