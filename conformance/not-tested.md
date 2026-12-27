@@ -75,6 +75,8 @@ The tests named here count as failures in the scores.
 - In a federated search with `distinct`, when an index has no facets in `facetsByIndex`, Meilisearch leaves values out of the others' `facetDistribution`, even those of documents it shows. sic counts them.
 - `search::locales::german_search` expects `kulturalität` to find `Interkulturalität`. The list of words Meilisearch splits German compounds with is under the LGPL, so sic doesn't have it. Searches with `locales: ["de"]` differ for the same reason: Meilisearch splits `hause` in two, and doesn't find `house`.
 
+Copied on purpose, though it looks like a fault: words that start like the last word of a search aren't marked if 100 or more words of the index share that beginning, which has up to four bytes, unless the beginning is a word itself. Typing `st` in a large index then marks nothing.
+
 ## Tests that fail on a machine whose clock steps
 
 In WSL the time of day can step back by a second or two every half minute (compare `time.time()` with `time.monotonic()` for a while to see it). Whatever measures a wait with it then fails now and then, against Meilisearch as well as sic: in the Python SDK `wait_for_task` takes a step back for a wait of a day, and three to five tests of a run end in `MeilisearchTimeoutError`, others each time.
