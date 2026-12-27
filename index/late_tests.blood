@@ -41,6 +41,7 @@ test "an index and the records of its small commits survive every power cut and 
                     let what = rng.below(10)
                     if what == 0 {
                         store.settle()?
+                        assert !store.is_large()
                         // That the records are needless may be forgotten.
                         if rng.below(2) == 0 { log.clear(); synced = 0 }
                         continue
@@ -60,18 +61,27 @@ test "an index and the records of its small commits survive every power cut and 
                         assert change.durability is .None && change.documents == model.len()
                     }
                     let new = store.records()
-                    if new.is_empty() && what >= 4 { log.clear(); synced = 0 }
+                    assert what < 4 || new.len() == 1
                     small += new.len()
                     log.append_move(move new)
-                    if what >= 4 { synced = log.len() }
+                    if what >= 4 {
+                        synced = log.len()
+                        store.accept()
+                    }
                     assert is_like(store, model)?
                 }
-                // A commit whose record never got into the log never was.
+                // A commit whose record never got into the log never was, however large it is, and whether the process goes on or not.
                 if rng.below(2) == 0 {
                     let b = Batch.new()
-                    b.put(r#"{"id":"lost","text":"red"}"#)
+                    b.put("{\"id\":\"lost\",\"text\":\"red ${"x${rng.next()} ".repeat(if rng.below(2) == 0 { 30_000 } else { 1 })}\"}")
                     let _ = store.write(b, ROOM)?
-                    if store.records().is_empty() { model.insert("lost", r#"{"id":"lost","text":"red"}"#) }
+                    if rng.below(2) == 0 {
+                        let (generation, next) = store.marks()
+                        reopen(mut store, log)?
+                        // Readers know files and generations by their numbers.
+                        assert store.marks().0 > generation && store.marks().1 >= next
+                        assert is_like(store, model)?
+                    }
                 }
             }
             if rng.below(2) == 0 {
@@ -88,16 +98,32 @@ test "an index and the records of its small commits survive every power cut and 
     }
 }
 
-test "a small commit syncs nothing" {
+test "a small commit syncs nothing, also if it builds the index again for new settings" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
-        let store = Store.open_logged("/data/db", [])?
-        defer Store.close(move store)
-        let b = Batch.new()
-        b.put(r#"{"id":1}"#)
-        let _ = store.write(b, ROOM)?
+        std.sys.Fs.make_dir_all("/data/db")?
+        for dir in ["/", "/data"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+        let log: Vec<std.bytes.Bytes> = []
+        {
+            let store = Store.open_logged("/data/db", [])?
+            defer Store.close(move store)
+            for settings in [Settings {}, Settings { searchable: ["text"] }] {
+                let b = Batch.new()
+                if log.is_empty() { b.put(r#"{"id":1,"text":"red"}"#) } else { b.settings = .Some(settings.clone()) }
+                let _ = store.write(b, ROOM)?
+                log.append_move(store.records())
+                store.accept()
+            }
+        }
         std.sim.Disk.crash(1)
-        assert store.records().len() == 1
-        assert !(std.sys.Fs.exists("/data/db/manifest")?)
+        assert std.sys.Fs.list("/data/db")?.is_empty()
+        let store = Store.open_logged("/data/db", log)?
+        defer Store.close(move store)
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        model.insert("1", r#"{"id":1,"text":"red"}"#)
+        assert log.len() == 2 && is_like(store, model)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.state.info.settings.searchable == ["text"]
     }
 }
 
@@ -129,11 +155,9 @@ test "what's safe without the log is safe, also after a sync that failed and los
                 b.put(if vectors { generated_row(i, rng.below(9), false, text) } else { json })
                 if (try store.write(b, ROOM)) is .Ok(c) {
                     model.insert("$i", json)
-                    let safe = c.durability is .None || (try store.settle()) is .Ok(_)
-                    assert safe || at > 0
-                    let new = store.records()
-                    if safe && new.is_empty() { log.clear() }
-                    log.append_move(move new)
+                    assert c.durability is .None
+                    log.append_move(store.records())
+                    store.accept()
                 }
             }
             if at == 0 { if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n } }
@@ -154,7 +178,50 @@ test "what's safe without the log is safe, also after a sync that failed and los
 }
 
 priv fn reopen(mut store: Store, log: [std.bytes.Bytes]) needs { std.sys.Fs } fails { Error } {
-    let again = Store.open_logged("/data/db", log, store.is_lost())?
+    let again = Store.open_logged("/data/db", log, store.is_lost(), .Some(store.marks()))?
     std.mem.swap(mut again, mut store)
     Store.close(move again)
+}
+
+/// Whether there are so many documents, and no files but those of the index as it is.
+priv fn is_tidy(store: Store, documents: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let files = std.sys.Fs.list("/data/db")?.filter({ f => f.name.ends_with(".seg") }).len()
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    s.len() == documents && s.segments() == files
+}
+
+test "a commit counts once its owner says so, and until then nothing is written that only knows the new state" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for large in [false, true] {
+            let log: Vec<std.bytes.Bytes> = []
+            let store = Store.open_logged("/data/db", log)?
+            defer Store.close(move store)
+            let long = "x".repeat(if large { 400_000 } else { 1 })
+            for i in 0..12 {
+                let b = Batch.new()
+                b.put("{\"id\":$i,\"text\":\"red $long\"}")
+                // The last one replaces all others.
+                if i == 11 { b.clear(); b.put("{\"id\":$i,\"text\":\"red\"}") }
+                let _ = store.write(b, ROOM)?
+                assert store.is_uncounted() && !store.is_large() && !store.merge(ROOM)? && (try store.settle()) is .Err(_)
+                if i < 11 {
+                    log.append_move(store.records())
+                    store.accept()
+                    assert store.is_large() == large
+                }
+            }
+            // It's taken back, and the files it left are gone. The others are still there, whether the log or the manifest names them.
+            reopen(mut store, log)?
+            assert is_tidy(store, 11)?
+            // A start knows which files it could free as well.
+            assert store.is_large() == large
+            store.settle()?
+            assert store.merge(ROOM)?
+            log.append_move(store.records())
+            store.settle()?
+            assert is_tidy(store, 11)?
+            std.sys.Fs.remove_tree("/data/db")?
+        }
+    }
 }

@@ -8,9 +8,21 @@ namespace sic.tasks
 //            length in front as u32
 //
 // What a crash left at the end without being whole is cut off when the file is opened, and so are the zeros
-// that the file has behind the last record while it's in use.
+// that the file has behind the last record while it's in use. Only what was never synced may be cut, so syncs
+// are followed by a record that says so:
+//
+//   SAFE     u64 up to where the file was safe
+//
+// If there's one behind a record that isn't whole, and it says that this one was safe, the file is damaged.
+//
+// What the disk refuses to make safe, and somebody was told so, is written over with as many bytes of nothing:
+//
+//   VOID     zeros until the end
 
 const HEAD: u64 = 12
+
+const SAFE: u8 = 6
+const VOID: u8 = 7
 
 /// The file, open for appending.
 linear struct Log {
@@ -22,8 +34,12 @@ linear struct Log {
     /// Where frames start that weren't synced yet, and the frames, if they're to be kept until then.
     priv unsynced: Vec<(u64, std.bytes.Bytes)> = []
     priv keeps: bool = false
+    /// What the last `SAFE` record says.
+    priv vouched: u64 = 0
     /// Up to where the records are from another process, which may have been killed before it synced them.
     priv found: u64 = 0
+    /// Up to where the log is known to be safe.
+    safe: u64 = 0
     /// The last sync failed.
     failed: bool = false
 }
@@ -85,14 +101,61 @@ fn Log.rewind(mut l: Log, at: u64) {
     l.end = at
 }
 
+/// Where records are that weren't synced yet, with the byte that tells which. Only for a log that `keep`s them.
+fn Log.pending(l: Log) -> Vec<(u64, u8)> { [(x.0 + HEAD, x.1.view_of()[HEAD]) for x in l.unsynced] }
+
+/// Writes over records that start at these places and weren't synced yet, so that no start finds them. The places of the
+/// others stay as they are. What can't be written now is written by the next `write_again`.
+fn Log.void(mut l: Log, places: Vec<u64>) {
+    for x in mut l.unsynced {
+        if !places.contains(x.0 + HEAD) { continue }
+        let nothing: Vec<u8> = Vec.filled<u8>(x.1.len() - HEAD, 0)
+        nothing[0] = VOID
+        let frame = std.bytes.Bytes.with_capacity(x.1.len())
+        push_frame(mut frame, nothing)
+        x.1 = frame
+    }
+}
+
 /// Keeps what's written until it's synced.
 fn Log.keep(mut l: Log) { l.keeps = true }
 
 /// Notes that everything up to `end` is safe.
 fn Log.synced(mut l: Log, end: u64) {
     l.unsynced.retain { x => x.0 >= end }
+    l.safe = end
     l.found = 0
     l.failed = false
+}
+
+/// How much may be safe without a record that says so while others are waiting for the disk.
+priv const UNSAID: u64 = 64 << 10
+
+/// Writes down that everything up to `end` is safe. If that fails or gets lost, the next one says it.
+fn Log.vouch(mut l: Log, end: u64) needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(SAFE)
+    b.push_u64_le(end)
+    let _ = try l.append(b)
+    l.vouched = end
+}
+
+/// Whether a record that starts at `at` and isn't whole was safe once.
+fn Log.is_damaged(l: Log, at: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let rest: std.bytes.Bytes = l.read(at, l.filled - at)?
+    let bytes: [u8] = rest
+    let i: u64 = 0
+    // How long the damaged record is can't be known, so the next one may start anywhere. This looks for its length.
+    loop {
+        i = std.bytes.find(bytes, i, bytes.len(), [9, 0, 0, 0])
+        if i == bytes.len() { return false }
+        let next: u64 = i
+        if next_record(bytes, mut next) is .Some((from, _)) {
+            let end: u64 = std.bytes.load_u64_le(bytes, from + 1)
+            if bytes[from] == SAFE && end > at && end <= at + i { return true }
+        }
+        i += 1
+    }
 }
 
 /// Writes everything again that wasn't synced. When a sync fails, the system may drop what it couldn't write and call the
@@ -105,7 +168,7 @@ fn Log.write_again(mut l: Log) needs { std.sys.Fs } fails { Error } {
             push_frame(mut frame, record)
             write_all_at(l.fd, at - HEAD, frame)?
         }?
-        if end != l.found { fail internal("The disk has lost some of the log. Start the server again to go on with the rest.") }
+        if end != l.found { fail lost() }
     }
     for (at, frame) in l.unsynced { write_all_at(l.fd, at, frame)? }
     write_all_at(l.fd, l.end, Vec.filled<u8>(l.filled - l.end, 0))?
@@ -129,6 +192,12 @@ fn Log.go_on_from(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
     l.end = at
 }
 
+/// Keeps the last record, which starts at `at`, as if it had been written just now. Its loss alone is no loss.
+fn Log.know(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
+    l.unsynced.push((at, l.read(at, l.end - at)?))
+    l.found = at
+}
+
 /// Drops everything from a point on.
 fn Log.cut(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.truncate(l.fd, at) catch { e => fail from_io(e) }
@@ -150,6 +219,17 @@ fn Log.read(l: Log, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } f
     }
     out
 }
+
+/// A record that starts at `at`, as it was written.
+fn Log.whole(l: Log, at: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let head: std.bytes.Bytes = l.read(at - HEAD, HEAD)?
+    if head.len() < HEAD { fail lost() }
+    let record: std.bytes.Bytes = l.read(at, std.num.min(std.bytes.load_u32_le(head, 0).to_u64(), l.end - at))?
+    if std.bytes.load_u64_le(head, 4) != std.hash.wyhash(record, HEAD) { fail lost() }
+    record
+}
+
+priv fn lost() -> Error { internal("The disk has lost some of the log. Start the server again to go on with the rest.") }
 
 priv fn write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
     let done: u64 = 0
@@ -240,8 +320,12 @@ fn Flusher.reach(mut f: Flusher, n: u64, queue: Shared<Mutex<Queue>>) needs { st
     if f.safe >= n { return }
     if (try f.sync(queue)) is .Ok(_) { return }
     if (try f.sync(queue)) is .Err(x) {
-        // If this process is killed now, the next one finds bytes that its own sync writes, or fails on.
-        f.lost = Shared.with_mutex(queue) { mut q => (try q.log.write_again()) is .Err(_) }
+        // Whoever waits for a task is told that it failed, so it must not be done, now or after a start. If this process is
+        // killed now, the next one finds bytes that its own sync writes, or fails on.
+        f.lost = Shared.with_mutex(queue) { mut q =>
+            q.refuse_unsafe()
+            (try q.log.write_again()) is .Err(_)
+        }
         fail x
     }
 }
@@ -259,7 +343,11 @@ priv fn Flusher.sync(mut f: Flusher, queue: Shared<Mutex<Queue>>) needs { std.sy
     std.sys.Fs.sync(f.fd, HOW) catch { e => fail from_io(e) }
     f.lost = false
     f.safe = all
-    Shared.with_mutex(queue) { mut q => q.log.synced(end) }
+    Shared.with_mutex(queue) { mut q =>
+        q.log.synced(end)
+        // If there's more by now, the next sync says so for all of it, unless that's much already.
+        if q.log.end == end || end >= q.log.vouched + UNSAID { q.log.vouch(end) }
+    }
 }
 
 /// Makes the name of a file in its directory safe.

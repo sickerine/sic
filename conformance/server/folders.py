@@ -28,7 +28,7 @@ class Server:
         self.port = free_port()
         self.said = tempfile.TemporaryFile()
         env = {"PATH": os.environ["PATH"], "MEILI_NO_ANALYTICS": "true"}
-        self.process = subprocess.Popen([program, f"--db-path={data}", f"--http-addr=127.0.0.1:{self.port}", *args], cwd=data.parent, env=env, stdout=self.said, stderr=self.said)
+        self.process = subprocess.Popen([program, f"--db-path={data}", f"--http-addr=127.0.0.1:{self.port}", *args], cwd=data.parent, env=env, stdout=self.said, stderr=self.said, start_new_session=True)
 
     def ask(self, method, path, body=None):
         r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json"}, method=method)
@@ -50,7 +50,17 @@ class Server:
             time.sleep(0.05)
 
     def end(self, how=signal.SIGTERM):
-        self.process.send_signal(how)
+        if how == signal.SIGKILL:
+            # The server is a child of the one that was started. Both go at the same moment, or it would go on without it.
+            try:
+                while True:
+                    os.killpg(self.process.pid, how)
+                    self.process.poll()
+                    time.sleep(0.002)
+            except (ProcessLookupError, PermissionError):
+                pass
+        else:
+            self.process.send_signal(how)
         self.process.wait()
 
     def text(self):
@@ -84,7 +94,7 @@ def check(name, good, why=""):
 
 def untouched(name, original, says, *args):
     """A start that has to be refused and leave everything as it was."""
-    data = original.parent / "tried"
+    data = original.parent / "copy"
     shutil.copytree(original, data)
     before = state(data)
     s = Server(SIC, data, *args)
@@ -124,10 +134,12 @@ with tempfile.TemporaryDirectory(prefix="folders-") as at:
     (bad_log / "log").write_bytes(b"\xff" * 40 + (ours / "log").read_bytes()[40:])
     (old_no_log / "log").unlink()
     (old_no_log / "VERSION").unlink(missing_ok=True)
-    for name, folder, says in [("Meilisearch's data", theirs, "is Meilisearch's"), ("a folder of something else", letters, "isn't sic's"), ("our data without its log", no_log, "missing or damaged"),
-                               ("our data with an empty log", blank_log, "missing or damaged"), ("our data with a damaged log", bad_log, "missing or damaged"), ("our data without its log and VERSION", old_no_log, "isn't sic's")]:
+    for name, folder, says in [("Meilisearch's data", theirs, "is Meilisearch's"), ("a folder of something else", letters, "isn't sic's"), ("our data without its log", no_log, "is missing, but"),
+                               ("our data with an empty log", blank_log, "ends at byte 0, but"), ("our data with a damaged log", bad_log, "is damaged at byte 0"), ("our data without its log and VERSION", old_no_log, "isn't sic's")]:
         for way, args in ways.items():
-            untouched(f"{name}, started {way}", folder, says, *args)
+            # With a log, whatever is in it, an import only goes on to read it if it's told to leave a database that exists.
+            taken = folder in [blank_log, bad_log] and "from a" in way and "with leave" not in way
+            untouched(f"{name}, started {way}", folder, "database already exists" if taken else says, *args)
 
     # An import that fails in a folder of ours leaves what was there.
     for kind in ["dump", "snapshot"]:
@@ -160,6 +172,27 @@ with tempfile.TemporaryDirectory(prefix="folders-") as at:
     time.sleep(0.5)
     check("the keeper starts it again after kill -9", third.runs() and third.ask("GET", "/indexes/films/stats")["numberOfDocuments"] == len(DOCUMENTS), third.text()[-300:])
     third.end()
+
+    # An import that's killed can be started again, and a start without it says so.
+    data = at / "tried"
+    for kind, wait in [(kind, wait) for kind in ["dump", "snapshot"] for wait in [None, 0.002, 0.005, 0.01, 0.02, 0.04]]:
+        s = Server(SIC, data, f"--import-{kind}={at}/good.{kind}")
+        if wait is None:
+            until = time.monotonic() + 10
+            while not (data / "importing").exists() and time.monotonic() < until:
+                pass
+        else:
+            time.sleep(wait)
+        s.end(signal.SIGKILL)
+        when = f"killed after {wait} s" if wait else "killed once it had begun"
+        half = (data / "importing").exists() and not (data / "log").exists()
+        if half:
+            untouched(f"half an import of a {kind}, {when}, started plainly", data, "was cut short")
+            untouched(f"half an import of a {kind}, {when}, started with a missing one", data, "was cut short", f"--import-{kind}={at}/missing.{kind}", f"--ignore-missing-{kind}")
+        s = Server(SIC, data, f"--import-{kind}={at}/good.{kind}", f"--ignore-{kind}-if-db-exists")
+        check(f"an import of a {kind}, {when}, is done by the next start{' after half of it' if half else ''}", s.runs() and s.ask("GET", "/indexes/films/stats")["numberOfDocuments"] == len(DOCUMENTS), s.text()[-300:])
+        s.end()
+        shutil.rmtree(data)
 
 print(f"{failed} failed" if failed else "all fine")
 sys.exit(failed > 0)
