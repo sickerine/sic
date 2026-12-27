@@ -7,6 +7,8 @@ namespace sic.tasks
 struct Result {
     endings: Vec<Ending> = []
     effects: Effects = Effects {}
+    /// What the batch tells about itself besides what the queue knows.
+    stats: Vec<(str, std.json.Value)> = []
 }
 
 fn Result.done(mut r: Result, uid: u32, move details: Option<std.json.Value>) { r.endings.push(Ending { uid, status: .Succeeded, details }) }
@@ -91,6 +93,8 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
     let .Some(g) = e.next_group()? else { return false }
     let started: i64 = now()
     let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(g.uids, started, g.reason) }
+    let tally = sic.embedders.Tally.new()
+    Shared.with_mutex(e.asked) { mut t => t = tally }
     let r = Result {}
     match try e.carry_out(g, mut r) {
         .Ok(_) => (),
@@ -105,8 +109,9 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
         },
     }
     let gone: Vec<u32> = e.dropped(r.effects)
+    r.stats.append_move(move e.asked_so_far())
     // The clock may have been set back.
-    e.ledger.finish(r.endings, r.effects, std.num.max(now(), started))?
+    e.ledger.finish(r.endings, r.effects, std.num.max(now(), started), object_of(r.stats.clone()))?
     for j in g.jobs { if j.file() is .Some(f) { let _ = try std.sys.Fs.remove(e.file_path(f)) } }
     if g.step == .Cancel { e.sweep_files(r.endings) }
     for d in gone {
@@ -368,22 +373,26 @@ priv fn Engine.opened(e: Engine, g: Group, mut r: Result) -> (Entry, std.json.Va
 }
 
 /// Writes to an index that will have these settings and completes the vectors of its documents.
-fn write_filled(store: sic.index.Store, batch: sic.index.Batch, settings: std.json.Value, lenient: bool, memory: u64) -> sic.index.Change needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.index.Error } {
+fn write_filled(store: sic.index.Store, batch: sic.index.Batch, settings: std.json.Value, lenient: bool, asked: Shared<Mutex<sic.embedders.Tally>>, memory: u64) -> sic.index.Change needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.index.Error } {
     let s = store.snapshot()?
     let (before, fields): (sic.index.Settings, Vec<(str, u64)>) = (s.settings().to_owned(), s.distribution())
     sic.index.Snapshot.close(move s)
     let f = Filler.new(before, batch.settings ?? before, settings, lenient, fields) catch { x => fail sic.index.Error { code: x.code, message: x.why } }
-    store.write_with(batch, memory) { chunk => try f.fill(chunk) }?
+    store.write_with(batch, memory) { chunk => try f.fill(chunk, asked) }?
 }
 
 /// Writes to an index and notes what's in it now.
 priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch, entry: Entry, settings: std.json.Value, mut r: Result) -> sic.index.Change needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.Log } fails { Error } {
     e.go_on()?
-    let change = write_filled(store, batch, settings, e.features().ignore_embedder_failure, e.options.memory) catch { x => fail about(entry.uid, x) }
+    let change = write_filled(store, batch, settings, e.features().ignore_embedder_failure, e.asked, e.options.memory) catch { x => fail about(entry.uid, x) }
     if change.durability is .Some(x) { std.Log.error("Index `${entry.uid}`: a change may be lost if the machine stops: ${x.message}") }
     let new: Entry = entry.clone()
     new.updated = now()
     describe(mut new, store)?
+    if new.bytes != entry.bytes {
+        let (sign, by): (str, u64) = if new.bytes > entry.bytes { ("+", new.bytes - entry.bytes) } else { ("-", entry.bytes - new.bytes) }
+        r.stats.push(("internalDatabaseSizes", object_of([("segments", text("${format_size(new.bytes)} ($sign${format_size(by)})"))])))
+    }
     r.effects.changes.push(.Index { entry: new })
     change
 }
@@ -544,7 +553,7 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
             known = known || (count > 0 && match o.error { .Some(x) => !x.code.starts_with("index_primary_key"), .None => true })
             let details = with_count(g.jobs[i], "indexedDocuments", o.documents)
             // A file without documents can't be wrong, whatever key it was sent with.
-            if o.error is .Some(x) && count > 0 { r.failed(g.uids[i], details, Error.new(x.code, x.message)) } else {
+            if o.error is .Some(x) && count > 0 { r.failed(g.uids[i], details, refusal(entry, x)) } else {
                 some = true
                 r.done(g.uids[i], details)
             }
@@ -554,8 +563,15 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
         }
         at += steps[i]
     }
+    // Meilisearch hands its changes from many threads to one, which may make them wait. Here nothing waits for anything.
+    if some && g.jobs.any({ j => j.kind() == .Addition }) { r.stats.insert(0, ("writeChannelCongestion", object_of([("attempts", number(g.jobs.len())), ("blocking_attempts", number(0)), ("blocking_ratio", std.json.Value.from_f64(0.0))]))) ?? () }
     // If all of them failed, nothing was written.
     if !some { let _ = r.effects.changes.pop() ?? Change.ClearRules }
+}
+
+/// Why documents were refused. What Meilisearch only finds while it's writing to an index, it tells with the name of the index.
+priv fn refusal(entry: Entry, x: sic.index.Error) -> Error {
+    if x.code == "invalid_document_geo_field" || x.code == "max_fields_limit_exceeded" && entry.fields.len() > 0 { about(entry.uid, x) } else { Error.new(x.code, x.message) }
 }
 
 priv fn distinct(keys: [str]) -> Vec<str> {
