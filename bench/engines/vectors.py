@@ -37,7 +37,7 @@ try:
     while True:
         try:
             client.get_collections()
-            if a.step == "load" or client.get_collection("docs").status == m.CollectionStatus.GREEN:
+            if a.step == "load" or client.get_collection("docs").status in (m.CollectionStatus.GREEN, m.CollectionStatus.GREY):
                 break
         except Exception:
             if process.poll() is not None:
@@ -57,12 +57,14 @@ try:
             ids = range(start, min(len(data), start + 1000))
             client.upsert("docs", m.Batch(ids=list(ids), vectors=data[start:start + 1000].tolist(), payloads=[{n: True for n in masks if flags[n][i]} for i in ids]), wait=False)
         result["received"] = time.perf_counter() - began
-        while client.get_collection("docs").status != m.CollectionStatus.GREEN or client.get_collection("docs").points_count < len(data):
+        calm = 0
+        while calm < 6:
             time.sleep(0.5)
-        time.sleep(3)
-        while client.get_collection("docs").status != m.CollectionStatus.GREEN:
-            time.sleep(0.5)
-        info = client.get_collection("docs")
+            info = client.get_collection("docs")
+            # Grey means that it has something left to merge but starts only with the next change.
+            if info.status == m.CollectionStatus.GREY:
+                client.update_collection("docs", optimizers_config=m.OptimizersConfigDiff())
+            calm = calm + 1 if info.status == m.CollectionStatus.GREEN and info.points_count == len(data) else 0
         result |= {"settled": time.perf_counter() - began, "indexed": info.indexed_vectors_count, "segments": info.segments_count}
         sizes = {}
         for f, s in machine.sizes(machine.files(home + "/storage")).items():
@@ -72,6 +74,13 @@ try:
         result["load"] = group.result()
     else:
         out = result[a.step] = {"start": ready}
+        floor = []
+        for _ in range(200):
+            began = time.perf_counter()
+            client.collection_exists("docs")
+            floor.append((time.perf_counter() - began) * 1000)
+        # The shortest an answer can take with this client.
+        out["floor"] = float(np.median(floor))
         with np.load(a.folder + "/truth.npz") as f:
             truth = {k: f[k] for k in f}
         for name in ["all"] + (masks if a.step == "warm" else ["random10", "topic10"]):
