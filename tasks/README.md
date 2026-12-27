@@ -18,8 +18,9 @@ defer sic.tasks.Engine.close(move e)
 - `Engine.open(o: Options) -> Engine`: opens or creates the directory, after importing `o.dump` or
   `o.snapshot` if given. Needs `Fs`, `Clock`, `Random`, `Tasks`.
 - `e.share() -> Engine` for another thread, `Engine.close(move e)` once per handle.
-- `e.work()` does the tasks and returns after `e.stop()`. Call it once, on a thread of its own with its
-  own handle. It needs `Net` and `std.Log` as well.
+- `e.work(room: (u64) -> bool)` does the tasks and returns after `e.stop()`. Call it once, on a thread of its own with its
+  own handle. It needs `Net` and `std.Log` as well. `room` tells whether the disk has room for so many bytes, for which there's
+  `e.has_room(bytes)`.
 - `e.stop()` gives up the current batch, which is done again after the next start.
 
 No call waits for a task, and none but `work` and `Engine.open` needs `Tasks`. Reads take a lock only long
