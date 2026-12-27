@@ -184,4 +184,5 @@ def main():
     print(f"seed {o.seed}: {asked} answers, {different} differ")
 
 
-main()
+if __name__ == "__main__":
+    main()
