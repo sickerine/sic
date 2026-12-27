@@ -510,6 +510,8 @@ def main():
             return merge(side)
         asked = json.load(open(WORK + "/questions.json"))[:200]
         out = {"warm": warm, "cold": cold, "many": many}[step](side, asked)
+        if sum("failed" in v for v in out.values() if isinstance(v, dict)) > len(ROWS) / 2:
+            raise SystemExit("most questions failed")
         keep(side.kind, {f"{step}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": {**out, "used": side.stop()}})
     finally:
         side.stop()
