@@ -11,7 +11,7 @@ the records as they are and splits them itself, for load time and size. sic answ
 there yet: scores as Lucene has them come from the program that bench/bm25/build.sh makes, without HTTP.
 
 WORK, SIC and LUCENE in the environment are the folder to work in and the two programs. MEMORY (bytes), HEAP (such as 4g),
-CLIENTS and BULK (megabytes) change how it's run. Linux, as root, see machine.py. Results go to WORK/results.json.
+CLIENTS, BULK (megabytes) and AHEAD (see `lucene`) change how it's run. Linux, as root, see machine.py. Results go to WORK/results.json.
 """
 import json, math, multiprocessing, os, random, statistics, subprocess, sys, threading, time
 import machine
@@ -276,7 +276,7 @@ class Ours(Sic):
 
     def program_asker(self):
         """Starts the program, which answers one question at a time and says how long it took."""
-        p = subprocess.Popen([LUCENE, "answer", self.store(), self.data + "/side", json.dumps(FILTERABLE)], stdin=subprocess.PIPE,
+        p = subprocess.Popen([LUCENE, "answer", self.store(), self.data + "/side", json.dumps(FILTERABLE), os.environ.get("AHEAD", "rows")], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True, preexec_fn=self.group.enter)
         p.stdout.readline()
 
