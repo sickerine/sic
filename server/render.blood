@@ -1,0 +1,168 @@
+namespace sic.server
+
+// Shows what embedders and chats make of a document or a search: a template, and the text or the JSON that comes out.
+
+/// A template for whole documents, or a fragment.
+priv struct Mould {
+    template: std.json.Value
+    fragment: bool
+}
+
+/// Which members each kind of template has to have, and which it can't have, in the order in which they're looked at.
+priv const MOULDS: [(str, str, str); 6] = [
+    ("documentTemplate", "-fragment -inline +index_uid +embedder", "")
+    ("chatDocumentTemplate", "+index_uid -embedder -fragment -inline", "")
+    ("indexingFragment", "+index_uid +embedder +fragment -inline -document_template_max_bytes", "accessing fragments")
+    ("searchFragment", "+index_uid +embedder +fragment -inline -document_template_max_bytes", "accessing fragments")
+    ("inlineDocumentTemplate", "-index_uid -embedder -fragment +inline", "")
+    ("inlineFragment", "-index_uid -embedder -fragment +inline -document_template_max_bytes", "rendering an inline fragment")
+]
+priv const INPUTS: [(str, str); 3] = [
+    ("indexDocument", "+indexUid +id -inline"), ("inlineDocument", "-index_uid -id +inline"), ("inlineSearch", "-index_uid -id +inline")
+]
+
+fn Call.render(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) needs { std.sys.Fs, std.sys.Clock } fails { sic.tasks.Error } {
+    // The key was tried for the settings only.
+    let _ = e.authorize(token(c.r)?, "documents.get", .None)?
+    let b = body_like(c.r, render_form())?
+    let template = value_in(b.root(), "template") ?? .Null
+    let mould = c.mould(app, e, template) catch { x => fail about("error while fetching template", x) }
+    let out = std.json.object()
+    out.push("template", mould.template)
+    let input = value_in(b.root(), "input") ?? .Null
+    out.push("rendered", if input.is_null() { .Null } else { c.cast(app, e, mould, input)? })
+    a.say(std.json.ObjectBuilder.finish(move out).encode())
+}
+
+priv fn about(what: str, x: sic.tasks.Error) -> sic.tasks.Error { sic.tasks.Error.new(x.code, "$what: ${x.message}") }
+
+/// Checks that members are there or aren't, as `rules` has it.
+priv fn check_members(v: std.json.Value, kind: str, rules: str, code: str) fails { sic.tasks.Error } {
+    for rule in rules.split(" ") {
+        let shown = rule[1..rule.len()]
+        let name = match shown { "index_uid" => "indexUid", "document_template_max_bytes" => "documentTemplateMaxBytes", _ => shown }
+        if member(v, name).is_null() == rule.starts_with("+") {
+            fail sic.tasks.Error.new(code, "parameter `$shown` ${if rule.starts_with("+") { "missing" } else { "disallowed" }} for kind `$kind`")
+        }
+    }
+}
+
+/// Finds the template.
+priv fn Call.mould(c: Call, app: App, e: sic.tasks.Engine, wanted: std.json.Value) -> Mould needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let kind = member(wanted, "kind").as_str() ?? ""
+    let on = e.features()
+    for m in MOULDS {
+        if m.0 != kind { continue }
+        if m.2 != "" { need_feature(on.multimodal, "multimodal", m.2, "orgs/meilisearch/discussions/846")? }
+        if kind == "chatDocumentTemplate" { need_feature(on.chat, "chat completions", "accessing chat settings", "orgs/meilisearch/discussions/835")? }
+        check_members(wanted, kind, m.1, "invalid_render_template")?
+    }
+    let inline = member(wanted, "inline")
+    if kind == "inlineFragment" {
+        sic.embedders.check_fragment(inline) catch { x => fail sic.tasks.Error.new("template_parsing_error", x.why) }
+        return Mould { template: inline, fragment: true }
+    }
+    if kind == "inlineDocumentTemplate" {
+        let .Some(text) = inline.as_str() else { fail sic.tasks.Error.new("invalid_render_template", "inline document templates must be strings") }
+        let _ = sic.embedders.Prompt.parse(text) catch { x => fail sic.tasks.Error.new("template_parsing_error", x.why) }
+        return Mould { template: inline, fragment: false }
+    }
+    let uid = member(wanted, "indexUid").as_str() ?? ""
+    let s = c.subject(app, e, uid) catch { x => fail sic.tasks.Error.new("index_not_found", "cannot open index `$uid`: ${x.message}") }
+    defer app.done(move s)
+    if kind == "chatDocumentTemplate" {
+        let chat = member(s.tuned.settings, "chat")
+        return Mould { template: member(chat, "documentTemplate"), fragment: false }
+    }
+    let (name, fragment) = (member(wanted, "embedder").as_str() ?? "", member(wanted, "fragment").as_str() ?? "")
+    let missing = "cannot find indexing fragment `$fragment` for embedder `$name` in index `$uid`"
+    let .Some(config) = member(s.tuned.settings, "embedders").get_view(name) else {
+        fail sic.tasks.Error.new("invalid_render_template", if kind == "searchFragment" { missing } else { "cannot find embedder `$name` in index `$uid`" })
+    }
+    let used = sic.embedders.for_use(config, false)
+    let split: bool = match member(used, "indexingFragments") { .Object { keys, .. } => keys.len() > 0, _ => false }
+    if kind == "documentTemplate" {
+        if split || member(used, "source").as_str() == .Some("userProvided") {
+            fail sic.tasks.Error.new("invalid_render_template", "embedder `$name` in index `$uid` does not use a document template.")
+        }
+        return Mould { template: member(used, "documentTemplate"), fragment: false }
+    }
+    if !split { fail sic.tasks.Error.new("invalid_render_template", "embedder `$name` in index `$uid` does not use fragments.") }
+    let all = if kind == "searchFragment" { member(sic.embedders.for_use(config, true), "searchFragments") } else { member(used, "indexingFragments") }
+    let .Some(found) = all.get_view(fragment) else {
+        fail sic.tasks.Error.new("invalid_render_template", if kind == "searchFragment" { "cannot find search fragment `$fragment` for embedder `$name` in index `$uid`" } else { missing })
+    }
+    Mould { template: member(found, "value"), fragment: true }
+}
+
+/// Opens an index if the key is good for it.
+priv fn Call.subject(c: Call, app: App, e: sic.tasks.Engine, uid: str) -> Subject needs { std.sys.Fs } fails { sic.tasks.Error } {
+    if !c.access.allows(uid) { fail wrong_key() }
+    app.open(e, uid)?
+}
+
+/// Fills a template with a document or a search.
+priv fn Call.cast(c: Call, app: App, e: sic.tasks.Engine, m: Mould, input: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let kind = member(input, "kind").as_str() ?? ""
+    // The index is opened before anything about the input is checked.
+    if member(input, "indexUid").as_str() is .Some(uid) {
+        let s = c.subject(app, e, uid) catch { x => fail about("Cannot open index `$uid`", x) }
+        defer app.done(move s)
+        let doc = c.document_in(s, input) catch { x => fail about("error while fetching input", x) }
+        let searchable = s.reader.snapshot.settings().searchable.view_of()
+        return m.fill(doc, searchable)?
+    }
+    let given = c.given(e, kind, input) catch { x => fail about("error while fetching input", x) }
+    if kind == "inlineDocument" { return m.fill(given, ["*"])? }
+    if !m.fragment { fail rendering("cannot render a document template with a search query") }
+    let context = std.json.object()
+    for name in ["q", "media"] { if given.get_view(name) is .Some(v) { context.push(name, v.clone()) } }
+    sic.embedders.render_fragment(m.template, std.json.ObjectBuilder.finish(move context)) catch { x => fail rendering(x.why) }
+}
+
+priv fn rendering(why: str) -> sic.tasks.Error { sic.tasks.Error.new("template_rendering_error", "error while rendering template: $why") }
+
+/// The document of an index that an input names.
+priv fn Call.document_in(c: Call, s: Subject, input: std.json.Value) -> std.json.Value fails { sic.tasks.Error } {
+    let kind = member(input, "kind").as_str() ?? ""
+    for i in INPUTS { if i.0 == kind { check_members(input, kind, i.1, "invalid_render_input")? } }
+    let id = member(input, "id").as_str() ?? ""
+    let snapshot: view sic.index.Snapshot = s.reader.snapshot
+    let missing = sic.tasks.Error.new("render_document_not_found", "document `$id` not found in `${s.uid}`")
+    let number = snapshot.number(id) ?? fail missing.clone()
+    let text = snapshot.document(number) catch { x => fail sic.tasks.Error.new(x.code, x.message) }
+    std.json.Value.parse(text ?? "") ?? fail missing
+}
+
+/// The document or the search that an input brings along.
+priv fn Call.given(c: Call, e: sic.tasks.Engine, kind: str, input: std.json.Value) -> std.json.Value fails { sic.tasks.Error } {
+    let search = kind == "inlineSearch"
+    if search { need_feature(e.features().multimodal, "multimodal", "rendering search", "orgs/meilisearch/discussions/846")? }
+    for i in INPUTS { if i.0 == kind { check_members(input, kind, i.1, "invalid_render_input")? } }
+    let v = member(input, "inline")
+    let .Object { .. } = v else {
+        let text = std.bytes.Bytes.new()
+        text.push_str(v.encode())
+        let slip = Scan.new(text.view_of(), false)
+        try { slip.value()? } catch { _ => {} }
+        let what: str = slip.what(0, slip.at)
+        if v.is_array() { slip.at = 0 }
+        let note = if search { "search query must be a JSON map containing `q` and/or `media`" } else { "document must be a JSON map" }
+        fail sic.tasks.Error.new("invalid_render_input", "parsing inline ${if search { "search" } else { "document" }}: ${slip.wrong("invalid type: $what, expected a map").text(text.view_of())}\n  - Note: the inline $note")
+    }
+    if search { if v.get_view("q") is .Some(q) { if !q.is_str() { fail sic.tasks.Error.new("invalid_render_input", "`q` is not a string") } } }
+    v
+}
+
+/// Fills a template with a document, of whose fields some are searchable.
+priv fn Mould.fill(m: Mould, doc: std.json.Value, searchable: [str]) -> std.json.Value fails { sic.tasks.Error } {
+    if m.fragment {
+        let context = std.json.object()
+        context.push("doc", sic.embedders.visible(doc))
+        return sic.embedders.render_fragment(m.template, std.json.ObjectBuilder.finish(move context)) catch { x => fail rendering(x.why) }
+    }
+    let text = try {
+        sic.embedders.Prompt.parse(m.template.as_str() ?? "")?.document(doc) { name => sic.tasks.is_searchable(searchable, name) }?
+    } catch { x => fail rendering(x.why) }
+    .Str { value: text }
+}
