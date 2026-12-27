@@ -176,6 +176,8 @@ searchable field. The literal retains its own posting list. The writer samples t
 to choose initial letters, then fills each set exactly as occurrences pass through the merge.
 Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
 The writer budgets 16 bytes per row for initial letters and another two for common literals.
+The sets don't hold positions. The first read that needs them opens the extensions once, and the
+snapshot keeps them until it closes, so reading more windows or fewer rows doesn't open them again.
 Unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
 
 For some common short words, `starts` gives the documents where the literal occurs at

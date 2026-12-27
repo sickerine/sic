@@ -289,6 +289,10 @@ def plain(answer):
     text = body.decode("utf-8", "replace")
     for pattern, by in PLAIN:
         text = re.sub(pattern, by, text)
+    # Webhooks are in the order of their random ids.
+    hooks = re.findall(r'\{"uuid":"UUID".*?\}\}', text)
+    if len(hooks) > 1:
+        text = text.replace(",".join(hooks), ",".join(sorted(hooks)))
     return status, {h: headers.get(h) for h in HEADERS}, text
 
 

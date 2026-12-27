@@ -34,6 +34,8 @@ def document(r, i, blank, placed):
         elif r.random() < blank:
             # After several writes Meilisearch no longer sorts blank texts where it does after one, so they aren't sorted by.
             d[name] = r.choice([None, []] if name == "some" else ["", " ", None, []])
+    if r.random() < .02:
+        d["some"] = r.choice([0, 0.0, -0.0, [-0.0, "key 7"]])
     if r.random() < .8:
         d["all"] = [value(r, 2000) for _ in range(r.randint(1, 3))]
     if r.random() < placed:
@@ -45,6 +47,8 @@ def document(r, i, blank, placed):
 def question(r, most, own, near):
     """With `near` mostly several words by distance, on small pages."""
     q = {"q": r.choice(["red", "green blue", "green blue", "blue re", "re", "smal", "slow warm old", "old r", "gren blue"] if near else ["", "", "red", "green blue", "re", "smal", "slow warm old", "s", "r", "slow w"])}
+    if q["q"] and r.random() < .15:
+        q["q"] += r.choice([" -small", " -red", " -old new", " -\"blue large\""])
     if r.random() < (.4 if near else .3 if own else .8):
         q["distinct"] = r.choice(["few", "some", "many", "all", "c", "n"])
     if r.random() < .4:
@@ -92,6 +96,8 @@ def main():
         rules = r.choice([RULES, RULES, ["n:desc"] + RULES, RULES + ["n:desc"], RULES + ["some:asc"], ["c:asc", "n:asc"], RULES[:2] + ["some:asc"] + RULES[2:], r.sample(RULES, 6), r.choice([["words"], RULES[:2], ["typo"]])])
         settings = {"rankingRules": rules, "filterableAttributes": ["few", "some", "many", "all", "c", "n"], "sortableAttributes": ["n", "c", "some", "_geo"], "searchableAttributes": r.choice([["t"], ["t", "u"], ["u", "t"], ["*"]]),
                     "distinctAttribute": own, "proximityPrecision": r.choice(["byWord", "byWord", "byAttribute"]), "pagination": {"maxTotalHits": most}, "faceting": {"maxValuesPerFacet": 5000}}
+        if r.random() < .4:
+            settings["synonyms"] = {w: r.sample(WORDS + ["warmold", "cold", "slow warm", "red old new"], r.choice([1, 1, 2, 3])) for w in r.sample(["red", "green", "blue", "slow", "smal", "re", "slow warm", "greenblue", "cold"], r.choice([1, 3, 6]))}
         blank, parts, placed = r.choice([0, 1]), r.choice([1, 3, 6, 12]), [.8, .8, .05, .05][n % 4]
         batches = [[document(r, i, blank, placed) for i in range(count * p // parts, count * (p + 1) // parts)] for p in range(parts)]
         batches.append([document(r, r.randrange(count), blank, placed) for _ in range(300)])
@@ -129,7 +135,7 @@ def main():
                 kind = (("words" if q["q"] else "none"), "sort" in q, "page" in q, "own" if "distinct" not in q else "asked", tuple(differ))
                 kinds[kind] = kinds.get(kind, 0) + 1
                 if kinds[kind] <= 2:
-                    print("round", n, settings["proximityPrecision"], "rules", rules, "own", own, "most", most, "parts", parts, json.dumps(q), *(f"\n  {k}: ours {first(a[k], b[k])} theirs {first(b[k], a[k])}" for k in differ), flush=True)
+                    print("round", n, settings["proximityPrecision"], "rules", rules, "synonyms", settings.get("synonyms"), "own", own, "most", most, "parts", parts, json.dumps(q), *(f"\n  {k}: ours {first(a[k], b[k])} theirs {first(b[k], a[k])}" for k in differ), flush=True)
                     if "hits" in differ:
                         newest = {d["id"]: d for b_ in batches for d in b_}
                         i = next((i for i, (x, y) in enumerate(zip(a["hits"], b["hits"])) if x != y), 0)
