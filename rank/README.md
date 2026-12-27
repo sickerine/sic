@@ -116,11 +116,10 @@ intersect the stored sets for membership, best field and position zero. The
 field and position may come from different occurrences.
 
 If a column sorts before word position, restrict the column sort to the
-matching documents. Read a page with extra rows and rank just those hits.
-This settles the page only when the last winner has the best possible costs
-before sort and beats the final column value strictly, or the column scan
-returned every matching document.
-Otherwise the normal scan includes all ties.
+matching documents. When field rank alone can win before sort, try the
+highest priority field first and count matches in all fields. Read extra
+rows in column order to resolve ties. If the last winner could still lose
+to a later row on an earlier rule or a column tie, scan all matches.
 
 `Settings.languages(query)` resolves the languages for query text and synonym
 replacements. An explicit list, including an empty one, wins. Otherwise each
