@@ -75,9 +75,9 @@ def paths(value, at="", found=None):
 class Maker:
     """Makes one case."""
 
-    def __init__(self, seed, documents=None, whole=False, skip=()):
+    def __init__(self, seed, documents=None, whole=False, skip=(), large=False):
         self.random = random.Random(seed)
-        self.given, self.whole = documents, whole
+        self.given, self.whole, self.large = documents, whole, large
         # Meilisearch finds no values of a field it could sort by, or tell apart, before it could filter by it.
         self.unfindable = set()
         # And `documents/fetch` loses documents whose field to sort by is there but empty.
@@ -230,8 +230,8 @@ class Maker:
 
     def new_id(self):
         if self.ids == "words":
-            return self.pick("a", "b-", "C_", "x1") + str(self.random.randint(0, 40))
-        return self.random.randint(0, self.pick(20, 60, 10**6))
+            return self.pick("a", "b-", "C_", "x1") + str(self.random.randint(0, 10**4 if self.large else 40))
+        return self.random.randint(0, self.pick(10**4, 10**6) if self.large else self.pick(20, 60, 10**6))
 
     def learn(self, documents):
         for document in documents:
@@ -355,7 +355,9 @@ class Maker:
         often = {"filterableAttributes": 0.95, "sortableAttributes": 0.9, "searchableAttributes": 0.6, "rankingRules": 0.5,
                  "embedders": 0.25, "distinctAttribute": 0.12, "displayedAttributes": 0.15, "pagination": 0.12}
         make = self.set if index == "a" else self.setting
-        return {name: make(name) for name in ROUTES if self.chance(often.get(name, 0.2)) and (index == "a" or name != "embedders")}
+        # Among thousands of vectors Meilisearch's search for the nearest misses some.
+        without = index != "a" or self.large or self.given
+        return {name: make(name) for name in ROUTES if self.chance(often.get(name, 0.2)) and not (without and name == "embedders")}
 
     # Filters and sorting
 
@@ -374,6 +376,10 @@ class Maker:
         return quote + value.replace("\\", "\\\\").replace(quote, "\\" + quote) + quote
 
     def condition(self):
+        if self.dimensions and self.chance(0.06):
+            path = self.pick("", ".default", ".other", ".nope", ".default.userProvided", ".default.regenerate", ".default.fragments.x",
+                             ".default.documentTemplate", ".default.nope")
+            return f"_vectors{path} {self.pick('EXISTS', 'EXISTS', 'NOT EXISTS', '= 1')}"
         path = self.path("filterableAttributes")
         name = path if path.replace("_", "").replace(".", "").isalnum() and self.chance(0.9) else json.dumps(path, ensure_ascii=False)
         kind = self.random.random()
@@ -653,7 +659,7 @@ class Maker:
         kind = self.random.randrange(12)
         size = self.random.randint
         if kind < 2:
-            return self.add(size(1, 10))
+            return self.add(size(1, 5000 if self.large and self.chance(0.5) else 10))
         if kind < 4:
             # Parts of documents, which keep the rest of what they had.
             documents = [self.parts(self.document(self.new_id()), 0.4) for _ in range(size(1, 8))]
@@ -664,11 +670,14 @@ class Maker:
         if kind == 4:
             return self.pick(
                 {"method": "DELETE", "path": f"/indexes/a/documents/{self.known_id()}"},
-                {"method": "POST", "path": "/indexes/a/documents/delete-batch", "body": [self.known_id() for _ in range(size(0, 9))]})
+                {"method": "POST", "path": "/indexes/a/documents/delete-batch",
+                 "body": [self.known_id() for _ in range(size(0, 2000 if self.large else 9))]})
         if kind == 5:
             return {"method": "POST", "path": "/indexes/a/documents/delete", "body": {"filter": self.filter()}}
         if kind < 9:
             name = self.random.choice(list(ROUTES))
+            if self.large and name == "embedders":
+                return self.change()
             path = f"/indexes/a/settings/{kebab(name)}"
             if self.chance(0.25):
                 self.current.pop(name, None)
@@ -699,7 +708,7 @@ class Maker:
         self.ids = self.pick("numbers", "numbers", "words")
         self.fields = {}
         if self.given:
-            count = len(self.given) if self.whole else self.random.randint(5, 400)
+            count = len(self.given) if self.whole else self.random.randint(4500, 15000) if self.large else self.random.randint(5, 400)
             documents = self.given if self.whole else self.random.sample(self.given, min(count, len(self.given)))
             self.geo = False
             self.learn(documents if len(documents) < 1000 else self.random.sample(documents, 1000))
@@ -717,10 +726,11 @@ class Maker:
                            "cast": ["cast.name", "cast.age"], "mixed": ["mixed.deep.er"]}.get(name, [])
         settings = {"method": "PATCH", "path": "/indexes/a/settings", "body": self.settings()}
         if self.given:
-            settings["body"].pop("embedders", None)
-            self.dimensions = {}
+            size = 4000 if self.large else self.pick(len(documents), len(documents) // 3 + 1)
             adds = [{"method": "POST", "path": "/indexes/a/documents", "query": {"primaryKey": "id"} if "id" in documents[0] else {},
-                     "body": documents}]
+                     "body": documents[at : at + size]} for at in range(0, len(documents), size)]
+        elif self.large:
+            adds = [self.add(self.random.randint(1500, 5000)) for _ in range(self.pick(2, 3, 4))]
         else:
             adds = [self.add(self.pick(1, 5, 20, 60, 150)) for _ in range(self.pick(1, 1, 1, 2, 3))]
         # Settings mostly come first, but have to do the same when documents are there already.
@@ -745,6 +755,6 @@ def kebab(name):
     return "".join("-" + letter.lower() if letter.isupper() else letter for letter in name)
 
 
-def make(seed, documents=None, whole=False, skip=()):
+def make(seed, documents=None, whole=False, skip=(), large=False):
     """`skip` has names of WORDS to do without."""
-    return Maker(seed, documents, whole, skip).make()
+    return Maker(seed, documents, whole, skip, large).make()

@@ -501,7 +501,7 @@ class Search:
 
     def one(self, pair, case):
         skip = set(filter(None, self.options.skip.split(",")))
-        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip)
+        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large)
         if skip:
             paths = {cases.kebab(name) for name in skip}
             steps = [
@@ -570,10 +570,11 @@ def main():
     parser.add_argument("--cases", type=int, help="how many cases, instead of a time")
     parser.add_argument("--documents", type=Path, help="take documents from this file")
     parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
+    parser.add_argument("--large", action="store_true", help="thousands of documents, in several parts")
     parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
-    parser.add_argument("--shrink", type=float, default=30, help="seconds for making a case small")
+    parser.add_argument("--shrink", type=float, help="seconds for making a case small, 30 or with --large 300")
     parser.add_argument("--jobs", type=int, default=2, help="pairs of programs at a time")
     parser.add_argument("--tolerance", type=float, default=0, help="how far numbers with a fraction may be apart")
     parser.add_argument("--order", action="store_true", help="also compare the order of names in objects")
@@ -582,6 +583,7 @@ def main():
     if not options.real:
         sys.exit("say where Meilisearch 1.60.1 is with --real or $MEILISEARCH_BINARY")
     options.binary, options.real = program(options.binary), program(options.real)
+    options.shrink = options.shrink or (300 if options.large else 30)
     options.out = options.out or WORK / "runs" / f"{time.strftime('%m%d-%H%M%S')}-compare-{os.getpid()}"
     (WORK / "tmp").mkdir(parents=True, exist_ok=True)
 
