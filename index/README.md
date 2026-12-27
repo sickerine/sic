@@ -142,6 +142,13 @@ Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the c
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
 derivations survive, in byte order across all live words in the snapshot.
 
+`typo_postings` reuses completed words while a user types the next word. The
+current generation keeps up to 32 lookups in 32 KiB, including unused vector
+capacity. Entries hold list offsets and edit costs. Each reader starts its own
+cursors. New entries displace the oldest until they fit, and a lookup too large
+for an empty cache skips it. Publishing a write or merge discards the cache.
+Older snapshots and unfinished prefixes always use their own dictionaries.
+
 `typo_postings` tags lists by edit cost. Clone a cursor and use `select` to keep one
 tag. `is_empty` tests for no live lists and `df` gives the sum of their physical lengths
 as an upper bound. `bitmap` returns all matching documents in a window, low bit first
