@@ -138,6 +138,12 @@ path can use this approach even if the tie fits in the pool. In that
 case all its document numbers are known and already filtered, so seek
 straight to their positions.
 
+When proximity or attribute comes before typo, an edited spelling can
+improve a document that also has a literal match. Keep every spelling
+in the words bucket until the typo rule. If each winner has the minimum
+edit cost, the spelling class of every term is fixed. For more expensive
+winners, the regular evaluator keeps the tie together for exactness.
+
 When the cheapest spellings leave the page short after dropping words,
 keep all paths that won the words rule. A frequency tie needs these
 paths from the start because they can omit different words. Exclude
