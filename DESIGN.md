@@ -32,6 +32,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 | `vector` | Vector storage, quantization, nearest neighbours and hybrid ranking. |
 | `embedders` | Embedder settings, templates, fragments and calls to embedding services. |
 | `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
+| `rhai` | Reads and runs scripts in Rhai, the language in which a function edits documents. |
 | `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
 | `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
 | `bm25` | The first engine, which ranks like Lucene. Its scanner, encoder, columns and store are the starting point for `index`; what's still useful moves there. It stays for an Elasticsearch-style API later on. |
@@ -48,10 +49,11 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 An index is a few immutable files, plus a manifest that says which of them count. A write makes a small segment; merging keeps their number low. What a segment has:
 
-- **Dictionary**: the words in order, front-coded in blocks, with a small top level that stays in memory. One structure serves exact lookups, prefixes and typos (walking it with an automaton).
-- **Postings**: per word, the documents that have it, with what's needed to skip, and then per document the fields and positions. Common prefixes and pairs of very common words may get lists of their own where measurements show they're worth their space.
+- **Dictionary**: each block of 32 spellings starts with a whole word. The others keep only the suffix that changed. The block directory locates both the spellings and their postings. Exact lookup compares suffixes in place. Prefix and typo searches walk the same dictionary.
+- **Postings**: each block of up to 128 documents stores packed gaps or a bitmap, whichever takes less room. A skip gives the last row and the offsets of the block and its positions. A count or an intersection can leave positions unread. Positions count from the start of the document, with fields laid end to end. Field lengths include holes left by punctuation, stop words and arrays, so the index keeps the word count separately when it differs. Common prefixes and pairs of very common words may get lists of their own where measurements show they're worth their space.
 - **Columns**: per filterable or sortable field, the distinct values in order and which documents have them.
 - **Documents**: compressed, and readable one at a time.
+- **Keys**: a segment of consecutive decimal keys needs only the first number, the count and any shared prefix. Otherwise the index stores sorted numbers in Elias–Fano form and a permutation relating the sorted order to the rows. Sparse links let a lookup follow that permutation backwards. Keys with leading zeros, mixed prefixes or longer numbers keep their exact text. Small segments use the shorter representation.
 
 ## Ranking
 
@@ -65,6 +67,10 @@ What matches at all has to be exactly the same too, including the limits Meilise
 - A write is durable once its task says `succeeded`.
 - Readers use a snapshot: they never wait for a writer and never see half a batch.
 - Bulk loading uses all cores and a fixed amount of memory.
+
+## When something breaks
+
+A bug that traps, such as an index out of bounds, ends the whole process and with it every open request, where Meilisearch fails only the one; that goes away when Blood can contain traps ([#3113](https://github.com/anomalyco/blood/issues/3113)). Until then `server` runs as the child of a small process that holds no data and starts it again, unless it never got as far as answering or keeps breaking down at once.
 
 ## How we know it's right
 

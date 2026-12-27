@@ -1,0 +1,201 @@
+namespace sic.index
+
+// Workers use segment row numbers from the start. Only nested field names
+// discovered during extraction can depend on an earlier worker's results.
+struct EncodedColumn {
+    field: u16
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct Parts {
+    records: Vec<Records> = []
+    columns: Vec<EncodedColumn> = []
+    words: WordWriter = WordWriter.new()
+    shapes: sic.geo.Writer = sic.geo.Writer.new()
+    vectors: Vec<sic.vector.Writer> = []
+}
+
+priv struct Block {
+    names: Vec<str>
+    counts: Vec<u64>
+    records: Records
+    fields: Vec<u16>
+    columns: Vec<ColumnWriter>
+    words: SortedWords
+    shapes: sic.geo.Writer
+    vectors: Vec<sic.vector.Writer>
+}
+
+priv fn read_block(rows: [Row], start: u64, end: u64, info: Manifest, model: sic.documents.Model)
+    -> Block fails { Error } {
+    let m = Manifest.new()
+    m.settings = info.settings.clone()
+    m.names = info.names.clone()
+    m.counts = Vec.filled<u64>(m.names.len(), 0)
+    let fields = Fields.new(m.names)
+    let x = Extract.new(m.settings)?
+    let records = Records {}
+    let doc = std.json.Doc.new()
+    for i in start..end {
+        let row = rows[i]
+        if row.json.is_empty() {
+            x.inverted.end_row()
+        } else {
+            parse_object(mut doc, row.json)?
+            x.row(mut fields, mut m, i.to_u32(), row.number, row.key, doc.root())?
+        }
+        records.add(model, row.json)?
+    }
+    for i in 0..x.columns.len() { x.columns[i].end() }
+    let words = x.inverted.sort()
+    let Manifest { names, counts, .. } = move m
+    let Extract { numbers, columns, vectors, shapes, .. } = move x
+    Block { names, counts, records, fields: numbers, columns, words, vectors, shapes }
+}
+
+priv fn blocks(rows: [Row], mut st: Generation, mut fields: Fields) -> Vec<Block> needs { std.tasks.Tasks } fails { Error } {
+    let width = if st.info.settings.embedders == "{}" && !st.info.settings.geojson() { std.tasks.Tasks.width() } else { 1u64 }
+    let n = std.num.min(width, std.num.max(1u64, rows.len() / 128))
+    let known = st.info.names.len()
+    let done = {
+        let model = st.model()?
+        let info = st.info
+        std.tasks.run_workers(n) { i =>
+            try read_block(rows, rows.len() * i / n, rows.len() * (i + 1) / n, info, model)
+        }
+    }
+    let result: Vec<Block> = []
+    for answer in move done {
+        let b = match move answer { .Ok(block) => move block, .Err(e) => fail e }
+        let retry = false
+        for j in known..b.names.len() {
+            if fields.id(mut st.info, b.names[j])?.to_u64() != j { retry = true }
+        }
+        if retry {
+            let i = result.len()
+            b = read_block(rows, rows.len() * i / n, rows.len() * (i + 1) / n, st.info, st.model()?)?
+        }
+        for j in 0..b.counts.len() { st.info.counts[j] += b.counts[j] }
+        result.push(move b)
+    }
+    result
+}
+
+priv fn columns(blocks: [Block], docs: u32) -> Vec<EncodedColumn> needs { std.tasks.Tasks } {
+    let widest: u64 = 0
+    for i in 1..blocks.len() {
+        if blocks[i].columns.len() > blocks[widest].columns.len() { widest = i }
+    }
+    let jobs: Vec<u64> = []
+    for i in 0..blocks[widest].columns.len() {
+        for b in blocks {
+            if i < b.columns.len() && (!b.columns[i].docs.is_empty() || !b.columns[i].bare.is_empty()) { jobs.push(i); break }
+        }
+    }
+    std.tasks.par_map_dynamic(jobs, 1, { i =>
+        let out = EncodedColumn { field: blocks[widest].fields[i] }
+        let combined = ColumnWriter.new()
+        for b in blocks {
+            if i < b.columns.len() { combined.append(b.columns[i]) }
+        }
+        combined.finish(docs, mut out.bytes)
+        out
+    })
+}
+
+fn extract(rows: [Row], mut st: Generation, mut fields: Fields) -> Parts needs { std.tasks.Tasks } fails { Error } {
+    let all = blocks(rows, mut st, mut fields)?
+    let parts = Parts {}
+    parts.columns = columns(all, rows.len().to_u32())
+    parts.words = merge_words(all, st.info)
+    for b in move all {
+        let Block { records, vectors, shapes, .. } = move b
+        if !shapes.is_empty() { parts.shapes = move shapes }
+        parts.records.push(move records)
+        parts.vectors.append_move(move vectors)
+    }
+    parts
+}
+
+// Each range starts at the same spelling in every block. Equal spellings
+// leave the heap in block order, so a list never needs a second sort.
+priv fn lower(words: SortedWords, key: [u8]) -> u64 {
+    let (a, b) = (0u64, words.len())
+    while a < b {
+        let i = (a + b) / 2
+        if std.bytes.cmp(words.word(i), key) is .Less { a = i + 1 } else { b = i }
+    }
+    a
+}
+
+priv fn earlier_word(blocks: [Block], at: [u64], a: u64, b: u64) -> bool {
+    match std.bytes.cmp(blocks[a].words.word(at[a]), blocks[b].words.word(at[b])) {
+        .Less => true, .Equal => a < b, .Greater => false,
+    }
+}
+
+fn sift(mut heap: Vec<u64>, root: u64, earlier: (u64, u64) -> bool) {
+    let i = root
+    let v = heap[i]
+    while i * 2 + 1 < heap.len() {
+        let j = i * 2 + 1
+        if j + 1 < heap.len() && earlier(heap[j + 1], heap[j]) { j += 1 }
+        if earlier(v, heap[j]) { break }
+        heap[i] = heap[j]
+        i = j
+    }
+    heap[i] = v
+}
+
+priv fn word_range(blocks: [Block], sample: SortedWords, part: u64, n: u64, plan: PrefixPlan) -> WordWriter {
+    let heap: Vec<u64> = []
+    let at: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for i in 0..blocks.len() {
+        let words = blocks[i].words
+        let a = if part == 0 { 0u64 } else { lower(words, sample.word(sample.len() * part / n)) }
+        let b = if part + 1 == n { words.len() } else { lower(words, sample.word(sample.len() * (part + 1) / n)) }
+        at.push(a)
+        ends.push(b)
+        if a < b { heap.push(i) }
+    }
+    let h = heap.len() / 2
+    while h > 0 { h -= 1; sift(mut heap, h) { a, b => earlier_word(blocks, at, a, b) } }
+    let out = WordWriter.new()
+    while !heap.is_empty() {
+        let i = heap[0]
+        let word = blocks[i].words.word(at[i])
+        let uses = blocks[i].words.uses(at[i])
+        at[i] += 1
+        if at[i] == ends[i] {
+            heap[0] = heap[heap.len() - 1]
+            heap.truncate(heap.len() - 1)
+        }
+        if !heap.is_empty() {
+            sift(mut heap, 0) { a, b => earlier_word(blocks, at, a, b) }
+            let j = heap[0]
+            if std.bytes.eq(word, blocks[j].words.word(at[j])) { out.add(word, uses, plan, false); continue }
+        }
+        out.add(word, uses, plan)
+    }
+    out
+}
+
+priv fn merge_words(blocks: [Block], m: Manifest) -> WordWriter needs { std.tasks.Tasks } {
+    let out = WordWriter.new()
+    let largest: u64 = 0
+    for i in 0..blocks.len() {
+        if blocks[i].words.len() > blocks[largest].words.len() { largest = i }
+        for row in 0..blocks[i].records.lengths.len() { out.row(blocks[i].words.counts(row.to_u32())) }
+    }
+    let sample = blocks[largest].words
+    let plan = out.plan(m.settings, m.names, sample.len()) { i => first_letter(sample.word(i)) }
+    let n = std.num.min(blocks.len() * 2, sample.len() / 256)
+    if n < 2 {
+        out.append(word_range(blocks, sample, 0, 1, plan))
+    } else {
+        let parts = std.tasks.run_workers(n) { i => word_range(blocks, sample, i, n, plan) }
+        for part in parts { out.append(part) }
+    }
+    out
+}

@@ -1,0 +1,139 @@
+namespace sic.rank
+
+// Read a window of survivors by document number. On a union, advancing
+// the heap to each hit can cost more than one scan of all its lists.
+fn Pool.load(mut pool: Pool, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], settings: Settings, q: Query) {
+    let start = pool.docs.len()
+    let rows = Vec.filled<u32>(65536, 0)
+    for i in 0..bits.len {
+        let mask = bits[i]
+        while mask != 0 {
+            let at = i * 64 + mask.trailing_zeros()
+            rows[at] = pool.docs.len().to_u32()
+            pool.rows.push(Place { row: pool.docs.len() })
+            pool.docs.push(Document { id: w.start + at.to_u32(), positions: Vec.filled<Vec<sic.index.Position>>(p.words.len(), []) })
+            mask &= mask - 1
+        }
+    }
+    for i in 0..p.cursors.len() {
+        p.cursors[i].filtered(disk, w, bits) { id, _, field, at =>
+            let row = rows[(id - w.start).to_u64()].to_u64()
+            pool.docs[row].positions[i].push(sic.index.Position { field, at })
+        }
+    }
+    for i in start..pool.docs.len() { pool.docs[i].match_terms(p, settings, q) }
+}
+
+// For the last strategy an unjoined path of the requested length is
+// unique. If every word takes its cheapest spelling, later rules can
+// rank the survivors independently. More expensive spellings still
+// contributed to the total and to the maximum on entry to the typo rule.
+fn Plan.cheapest(p: Plan, count: u64) -> Plan {
+    let result = Plan { count }
+    for t in p.terms {
+        if t.size != 1 || t.first >= count { continue }
+        let term = Term { size: 1, first: t.first, start: t.start, end: t.end, quoted: false }
+        let cost: u8 = 2
+        for f in t.forms { cost = std.num.min(cost, f.edits) }
+        for f in t.forms {
+            if f.edits != cost { continue }
+            if f.phrase { return Plan {} }
+            let slot = f.words[0]
+            term.forms.push(Form { words: [result.words.len()], exact: f.exact, edits: cost, forward_only: f.forward_only })
+            result.words.push(p.words[slot].clone())
+            result.cursors.push(p.cursors[slot].clone())
+        }
+        result.terms.push(term)
+    }
+    result
+}
+
+fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, dropped: u64, edits: u64, typos: u64, selected: [u32], k: u64) -> Top {
+    let top = Top {}
+    let p = job.plan.cheapest(job.plan.count - dropped)
+    if p.count == 0 { return top }
+    let minimum: u64 = 0
+    let path = Path {}
+    for i in 0..p.count {
+        if p.terms[i].forms.is_empty() { return top }
+        path.terms[i] = (i + 1).to_u8()
+        let cost = p.terms[i].forms[0].edits
+        path.modes[i] = 2 + cost
+        minimum += cost.to_u64()
+    }
+    if minimum != edits { return top }
+    let graph = Graph { paths: [path] }
+    let literal = graph.literal(p)
+    let pairs = Pairs { used: Set.new<u64>() }
+    let base = Candidate { doc: 0 }
+    // All has no dropping step and omits words from the score details.
+    let typo: u64 = if q.strategy == "all" { 0 } else { 1 }
+    if typo != 0 {
+        base.maxima[0] = job.initial.words
+        base.costs[0] = dropped
+    }
+    base.maxima[typo] = typos
+    base.costs[typo] = edits
+    let sort: u64 = 8
+    for i in typo + 1..job.order.len() {
+        if job.order[i] == "exactWords" && i + 1 != job.order.len() { return top }
+        if job.order[i].contains(":") { sort = std.num.min(sort, i) }
+        base.maxima[i] = graph.maximum(p, settings, job.order[i])
+    }
+    // A page of adjacent matches in the best field outranks every
+    // document missing even one of the two terms in that field. The
+    // proximity and position witnesses can still come from other fields.
+    if p.count == 2 && edits == 0 && job.order.len() >= typo + 3 && job.order[typo + 1] == "proximity" && job.order[typo + 2] == "attributeRank" &&
+        settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0 {
+        let first = job.contenders(s, disk, settings, q, p, graph, literal, pairs, base, sort, selected, k, true)
+        if first.best.len() == k && first.best[k - 1].costs[typo + 1] == 0 && first.best[k - 1].costs[typo + 2] == 0 { return first }
+    }
+    job.contenders(s, disk, settings, q, p, graph, literal, pairs, base, sort, selected, k, false)
+}
+
+fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query,
+    p: Plan, graph: Graph, literal: Literal, pairs: Pairs, base: Candidate, sort: u64, selected: [u32], k: u64, first: bool) -> Top {
+    let start: u64 = if q.strategy == "all" { 1 } else { 2 }
+    let top = Top {}
+    for n in 0..disk.windows() {
+        if settings.over(job.start) { break }
+        let w = sic.index.Window.new(n)
+        let bits: Vec<u64> = []
+        if !Source.allows(s, w, mut bits) { continue }
+        if bits.is_empty() { bits = Vec.filled<u64>(1024, std.u64.MAX) }
+        for id in selected {
+            if id < w.start || id.to_u64() >= w.end { continue }
+            let at = (id - w.start).to_u64()
+            bits[at >> 6] &= ~(1u64 << (at & 63))
+        }
+        for t in p.terms {
+            let head = t.forms[0].words[0]
+            let union = if first && t.first == 0 { p.cursors[head].field_bitmap(disk, w, settings.fields[0]) }
+                        else { p.cursors[head].bitmap(disk, w) }
+            for i in 1..t.forms.len() {
+                let more = p.cursors[t.forms[i].words[0]].bitmap(disk, w)
+                for j in 0..1024 { union[j] |= more[j] }
+            }
+            for j in 0..1024 { bits[j] &= union[j] }
+        }
+        let pool = Pool {}
+        pool.load(p, disk, w, bits, settings, q)
+        for d in pool.docs {
+            top.count += 1
+            let c = base
+            c.doc = d.id
+            let tied = top.best.len() == k
+            let beaten = false
+            for i in start..job.order.len() {
+                if i == sort { tied = false }
+                let cost = evaluate(s, settings, q, p, graph, d, job.order[i], literal, pairs).cost
+                if tied && cost > top.best[k - 1].costs[i] { beaten = true; break }
+                if tied && cost < top.best[k - 1].costs[i] { tied = false }
+                c.costs[i] = cost
+            }
+            if !beaten { offer(s, job.order, sort, mut top.best, k, c) }
+        }
+        if sort == 8 && top.best.len() == k && top.best[k - 1].costs == base.costs { break }
+    }
+    top
+}

@@ -27,6 +27,12 @@ store. A snapshot and its segment views must stay together with any cursors made
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
+- Call `store.merge(memory) { => pending() }?` between writes. Each call publishes a
+  new model or merges a group of segments. It returns false if there is no
+  suitable group or new work arrived. The callback must be quick and must not write
+  to the store. Merges keep the same document numbers and leave old snapshots valid.
+  When a collection outgrows its model, training samples live rows across every
+  segment. Each segment keeps its own model until a merge rewrites its records.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
   or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
@@ -54,6 +60,8 @@ s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
+Selection.new(names: [str]) -> Selection
+s.selected(doc: u32, mut pick: Selection, mut out: std.bytes.Bytes) -> bool fails { Error }
 s.attachment(name: str) -> Option<[u8]>
 s.segments() -> u64
 s.segment(i: u64) -> Segment
@@ -67,6 +75,9 @@ s.bytes() -> u64
 Field numbers index `s.fields()` in discovery order. Nested names use dots. Search priority follows
 `s.settings().searchable` in order, with `["*"]` for discovery order. Word counts exclude stop words
 and include repeats. Top-level fields follow discovery order. Nested objects retain their input order.
+Reuse a `Selection` across the page to fetch only the requested top-level names, including
+the primary key only when named. A missing document clears the output and returns false.
+A live document with no selected fields returns true and writes `{}`.
 `Window.new(i)` covers the ith group of 65,536 numbers. Iterate `0..s.windows()` for a full scan.
 `s.documents(w)` returns live numbers in ascending order. Holes and empty windows are possible.
 
@@ -76,6 +87,7 @@ and include repeats. Top-level fields follow discovery order. Nested objects ret
 s.df(word: str) -> u64
 s.adjacent(left: str, right: str, by_attribute: bool) -> u64
 s.prefix(word: str) -> Vec<str>
+s.frequent_prefix(word: str) -> bool
 s.typos(word: str, prefix: bool, max: u8) -> Typos
 s.typo_postings(word: str, prefix: bool, max: u8) -> Postings
 s.postings(word: str) -> Postings
@@ -84,9 +96,13 @@ s.prefix_postings(word: str) -> Postings
 s.positions(word: str, doc: u32) -> Vec<Position>
 
 p.is_empty() -> bool
+p.summarized() -> bool
 p.df() -> u64
 p.select(tag: u32)
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
+p.field_bitmap(s: Snapshot, w: Window, field: u16) -> Vec<u64>
+p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
+p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
@@ -108,7 +124,22 @@ derivations survive, in byte order across all live words in the snapshot.
 `typo_postings` tags lists by edit cost. Clone a cursor and use `select` to keep one
 tag. `is_empty` tests for no live lists and `df` gives the sum of their physical lengths
 as an upper bound. `bitmap` returns all matching documents in a window, low bit first
-relative to its start. It ignores the cursor position and leaves it unchanged.
+relative to its start. Pass bits in the same layout to `filtered` to read only selected
+occurrences. The callback gets document, tag, field and position in any order of traversal.
+`field_bitmap` restricts matches to one field. `first_bitmap` checks for position zero in
+one field or any field (`.None`). With `single`, the same field must contain only one word.
+All four calls ignore the cursor position and leave it unchanged.
+
+`frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
+the literal, across the snapshot. A prefix qualifies at 100 spellings and at most four UTF-8 bytes.
+
+`summarized` tells the caller when a broad prefix has stored sets for the extensions.
+These speed up `bitmap`, `first_bitmap(s, w, .None, false)` and `field_bitmap` on the first
+searchable field. The literal retains its own posting list. The writer samples the vocabulary
+to choose initial letters, then fills each set exactly as occurrences pass through the merge.
+Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
+The directory and all maps together take at most 16 bytes per row. Older segments and
+unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
 
 A cursor moves forward. `seek` parks on the first document at or after the requested number, or
 stays on the current one if already there or beyond. `positions` replaces the output with its

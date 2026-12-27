@@ -17,7 +17,12 @@ pub struct App {
     pub queue: Queue
     pub places: Vec<Place>
     pub forms: Forms
+    priv followers: std.sync.Channel<Follower>
     priv parked: Mutex<Map<u64, Parked>>
+    /// Settings of indexes that no search is using right now, the last used last.
+    tuned: Mutex<Vec<Tuned>>
+    /// The dynamic search rules, read.
+    steering: Mutex<Steering>
 }
 
 /// A connection waiting for the rest of a request, or for room to write.
@@ -46,10 +51,15 @@ pub struct Request {
 
 pub fn App.new(move options: Options) -> App needs { std.os.KqueueSys, std.os.EpollSys } fails { std.sys.IoError } {
     let queue = Queue.open()?
-    App { options: move options, queue: move queue, places: all_places(), forms: Forms.new(), parked: Mutex.new(Map.new()) }
+    App { options: move options, queue: move queue, places: all_places(), forms: Forms.new(), followers: std.sync.Channel.unbounded(), parked: Mutex.new(Map.new()), tuned: Mutex.new([]), steering: Mutex.new(Steering {}) }
 }
 
-pub fn App.close(move app: App) { let _ = Mutex.into_inner(move app.parked) }
+pub fn App.close(move app: App) {
+    let _ = std.sync.Channel.into_vec(move app.followers)
+    let _ = Mutex.into_inner(move app.parked)
+    let _ = Mutex.into_inner(move app.tuned)
+    let _ = Mutex.into_inner(move app.steering)
+}
 
 /// Accepts connections until the listener fails.
 pub fn App.accept(app: App, socket: i32) needs { std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
@@ -70,7 +80,7 @@ pub fn App.accept(app: App, socket: i32) needs { std.sys.Net, std.sys.Clock, std
 priv enum Next { Wait { watch: Watch }, Elsewhere, Close }
 
 /// A quick thread's work. It doesn't return.
-pub fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
+pub fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
     let rx = std.bytes.Bytes.with_capacity(READ)
     let out = std.bytes.Bytes.with_capacity(READ)
     let desk = Desk.new()
@@ -90,7 +100,7 @@ pub fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) nee
 
 /// Reads what a socket has and answers the requests that are whole.
 priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient: std.sync.Sink<Job>, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, mut desk: Desk) -> Next
-    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock }
 {
     let socket = (tag & 0xffff_ffff).to_i32()
     let close = false
@@ -108,7 +118,11 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
         if out.len() > 0 || close { return app.settle(socket, mut rx, mut out, close, ready) }
     } else if !ready {
         // One read is enough: if there's more, the socket is ready again at once.
-        let n = std.sys.Net.recv_upto(fd, mut rx, READ) ?? 0
+        let n = try { std.sys.Net.recv_upto(fd, mut rx, READ)? } catch {
+            // Woken for nothing.
+            std.sys.IoError { kind: .WouldBlock, .. } => return app.settle(socket, mut rx, mut out, false, false)
+            std.sys.IoError { .. } => 0
+        }
         if n == 0 { return .Close }
     }
     let at: u64 = 0
@@ -134,6 +148,10 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
                     break
                 }
                 desk.answer(app, e, head, bytes[0..head.size], bytes[head.size..end], mut out)
+                if desk.answer.follower.take() is .Some(f) {
+                    app.follow(move f, socket, mut out)
+                    return .Elsewhere
+                }
                 close = head.close
                 at += end
             }
@@ -177,7 +195,7 @@ priv fn send(fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Ne
 priv const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
 
 /// A patient thread's work. It doesn't return.
-pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
+pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
     let desk = Desk.new()
     let out = std.bytes.Bytes.new()
     while true {
@@ -216,7 +234,7 @@ priv fn Desk.write(mut d: Desk, r: Request, mut out: std.bytes.Bytes) needs { st
 }
 
 /// Answers a request that's all there.
-priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, head: Head, lines: [u8], body: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock } {
+priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, head: Head, lines: [u8], body: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock } {
     let r = request_of(head, lines, body)
     d.answer.clear()
     app.answer(e, r, mut d.answer)
@@ -226,17 +244,18 @@ priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, head: Head, line
 /// Reads and answers one request, then gives what has arrived of the next, or nothing if the
 /// connection has to end.
 priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, move rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<std.bytes.Bytes>
-    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock }
 {
     let .Whole { head } = parse_head(rx.view_of()) else { return .None }
     let lines = std.bytes.Bytes.new()
     lines.push_bytes(rx.view_range(0, head.size))
     let body = std.bytes.Bytes.new()
-    let source = Source.new(move rx, head, app.options.payload)
     out.clear()
     let page: Page = match app.door(head.method, lines.view_range(head.path.from, head.path.to)) { .Some(door) => door.page, .None => .Home }
+    let documents = page == .DocumentsPut || page == .DocumentsUpdate
+    let source = Source.new(move rx, head, app.options.payload, documents)
     try {
-        if page == .DocumentsPut || page == .DocumentsUpdate {
+        if documents {
             d.answer.clear()
             let r = request_of(head, lines.view_of(), [])
             let entry = app.enter(e, r)

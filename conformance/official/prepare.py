@@ -51,6 +51,12 @@ def translate(text):
     return re.sub(exact, r"\1", text)
 
 
+def limit(text):
+    """Gives each test a time limit. Some wait for a call to a server of theirs, forever if need be."""
+    test = r"^(#\[actix_\w+::test\]\n(?:#\[[^\n]*\]\n)*async fn \w+\(\) )\{\n(.*?)^\}\n"
+    return re.sub(test, r"\1{ crate::common::external::in_time(async {\n\2}).await }\n", text, flags=re.M | re.S)
+
+
 def copy(source, target, name=None):
     text = translate(source.read_text())
     for left_out in LEFT_OUT.get(name, []):
@@ -66,6 +72,9 @@ def main():
     subprocess.run(["git", "-C", checkout, "apply", HERE / "meilisearch.patch"], check=True)
     for name in ["app.rs", "external.rs"]:
         shutil.copy(HERE / name, crates / "meilisearch/tests/common" / name)
+    for path in (crates / "meilisearch/tests").rglob("*.rs"):
+        if path.is_file():
+            path.write_text(limit(path.read_text()))
 
     milli, ours = crates / "milli", crates / "milli-over-http"
     shutil.copytree(HERE / "milli", ours)

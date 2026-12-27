@@ -12,6 +12,8 @@ const SETTINGS: [str; 23] = [
 
 priv const TEMPLATE: str = r#""{% for field in fields %}{% if field.is_searchable and field.value != nil %}{{ field.name }}: {{ field.value }}\n{% endif %}{% endfor %}""#
 
+fn default_template() -> str { std.json.decode<str>(TEMPLATE) ?? "" }
+
 /// What a setting is when it isn't set.
 priv fn default_text(name: str) -> str {
     match name {
@@ -42,6 +44,7 @@ priv fn parts_of(name: str) -> Vec<str> {
         "faceting" => ["maxValuesPerFacet", "sortFacetValuesBy"],
         "pagination" => ["maxTotalHits"],
         "chat" => ["description", "documentTemplate", "documentTemplateMaxBytes", "searchParameters"],
+        "searchParameters" => ["hybrid", "limit", "sort", "distinct", "matchingStrategy", "attributesToSearchOn", "rankingScoreThreshold"],
         _ => [],
     }
 }
@@ -69,12 +72,46 @@ priv fn tidy(name: str, v: std.json.Value) -> std.json.Value {
         all.dedup()
         return texts(all)
     }
-    if name == "synonyms" || name == "embedders" || name == "sortFacetValuesBy" { return in_order(v) }
+    if name == "embedders" { return in_order(object_of([(m.0.clone(), sic.embedders.listed(m.1)) for m in members(v)])) }
+    if name == "synonyms" || name == "sortFacetValuesBy" { return in_order(v) }
+    if name == "hybrid" || name == "filterableAttributes" { return completed(v) }
     let parts: Vec<str> = parts_of(name)
     if parts.len() == 0 { return v.clone() }
     let out: Vec<(str, std.json.Value)> = []
     for p in parts { if v.get_view(p) is .Some(x) { out.push((p.clone(), tidy(p, x))) } }
     object_of(move out)
+}
+
+/// What Meilisearch adds to a rule of filterable fields, and to how the chat searches by meaning.
+priv fn completed(v: std.json.Value) -> std.json.Value {
+    if v is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(completed(items[i])) }
+        return list(move out)
+    }
+    if v.get_view("embedder") is .Some(embedder) {
+        return object_of([("semanticRatio".clone(), v.get("semanticRatio") ?? std.json.Value.from_f64(0.5)), ("embedder".clone(), embedder.to_owned())])
+    }
+    let .Some(patterns) = v.get_view("attributePatterns") else { return v.clone() }
+    let features: std.json.Value = v.get("features") ?? .Null
+    let filter: std.json.Value = features.get("filter") ?? .Null
+    let whole: std.json.Value = object_of([
+        ("facetSearch".clone(), features.get("facetSearch") ?? flag(false))
+        ("filter".clone(), object_of([("equality".clone(), filter.get("equality") ?? flag(true)), ("comparison".clone(), filter.get("comparison") ?? flag(false))]))
+    ])
+    object_of([("attributePatterns".clone(), patterns.to_owned()), ("features".clone(), whole)])
+}
+
+/// Rules of languages the way the API shows them: with three letters for each language.
+priv fn long_locales(rules: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..rules.len() {
+        let .Some(rule) = rules.at_view(i) else { continue }
+        let codes: Vec<str> = []
+        if rule.get_view("locales") is .Some(all) { for c in texts_of(all) { codes.push(sic.text.three_letters(c)) } }
+        out.push(object_of([("attributePatterns".clone(), rule.get("attributePatterns") ?? .Null), ("locales".clone(), texts(codes))]))
+    }
+    list(move out)
 }
 
 /// An object with its members in order of their names.
@@ -106,13 +143,13 @@ fn merged_settings(first: std.json.Value, second: std.json.Value) -> std.json.Va
     tidy_settings(out)
 }
 
-/// The settings after a change. Embedders are left to the caller, who knows what they need.
-fn changed_settings(now: std.json.Value, change: std.json.Value) -> std.json.Value fails { Error } {
+/// The settings after a change.
+fn changed_settings(now: std.json.Value, change: std.json.Value, features: Features = Features {}) -> std.json.Value fails { Error } {
     let out: Vec<(str, std.json.Value)> = []
     for name in SETTINGS {
         let old: Option<std.json.Value> = value_of(now, name)
         let new: Option<std.json.Value> = match change.get_view(name) {
-            .Some(v) => if name == "embedders" { old } else { changed(name, old, v) },
+            .Some(v) => if name == "embedders" { changed_embedders(old, v, features)? } else { changed(name, old, v) },
             .None => old,
         }
         if new is .Some(v) { out.push((name.clone(), v.clone())) }
@@ -126,6 +163,13 @@ fn changed_settings(now: std.json.Value, change: std.json.Value) -> std.json.Val
 priv fn changed(name: str, old: Option<std.json.Value>, change: std.json.Value) -> Option<std.json.Value> {
     if change.is_null() { return .None }
     if (name == "displayedAttributes" || name == "searchableAttributes") && texts_of(change).contains("*") { return .None }
+    if name == "displayedAttributes" || name == "searchableAttributes" {
+        // A task shows such a list as it was sent, but only the first of two equal names counts.
+        let once: Vec<str> = []
+        for x in texts_of(change) { if !once.contains(x) { once.push(x.clone()) } }
+        return .Some(texts(once))
+    }
+    if name == "stopWords" || name == "disableOnWords" { return .Some(tidy(name, texts([kept_word(name, w) for w in texts_of(change)]))) }
     if !is_nested(name) { return .Some(tidy(name, change)) }
     let out: Vec<(str, std.json.Value)> = []
     for p in parts_of(name) {
@@ -134,6 +178,18 @@ priv fn changed(name: str, old: Option<std.json.Value>, change: std.json.Value) 
         if after is .Some(v) { out.push((p.clone(), v.clone())) }
     }
     if out.len() == 0 { .None } else { .Some(object_of(move out)) }
+}
+
+/// A word the way the index of Meilisearch keeps it, which is what the settings then show.
+priv fn kept_word(name: str, w: str) -> str {
+    if name == "stopWords" {
+        let out = std.bytes.Bytes.new()
+        sic.text.plain_form(w, mut out)
+        return std.text.from_utf8_lossy(out)
+    }
+    let out: str = ""
+    for t in sic.text.Splitter.new(sic.text.Settings {}).tokens(w, sic.text.Languages.none()) { out.push(t.word) }
+    out
 }
 
 priv fn check_typos(settings: std.json.Value) fails { Error } {
@@ -163,7 +219,8 @@ priv fn filled(name: str, base: std.json.Value, v: std.json.Value) -> std.json.V
     if name == "sortFacetValuesBy" {
         return if v.get_view("*") is .Some(_) { v.clone() } else { in_order(with_member(v, "*", text("alpha"))) }
     }
-    if !is_nested(name) { return v.clone() }
+    if name == "localizedAttributes" { return long_locales(v) }
+    if !is_nested(name) || name == "searchParameters" { return v.clone() }
     let out: Vec<(str, std.json.Value)> = []
     for m in members(base) { out.push((m.0.clone(), match v.get_view(m.0) { .Some(x) => filled(m.0, m.1, x), .None => m.1.clone() })) }
     object_of(move out)
@@ -171,11 +228,11 @@ priv fn filled(name: str, base: std.json.Value, v: std.json.Value) -> std.json.V
 
 /// Checks what Meilisearch checks before it makes a task of a change.
 pub fn check_settings(change: std.json.Value) fails { Error } {
-    let .Some(rules) = change.get_view("rankingRules") else { return }
-    let all: Vec<str> = texts_of(rules)
+    let all: Vec<str> = match change.get_view("rankingRules") { .Some(rules) => texts_of(rules), .None => [] }
     if all.contains("attribute") && (all.contains("attributeRank") || all.contains("wordPosition")) {
         fail Error.new("invalid_settings_ranking_rules", "Mixed usage of the attribute, attributeRank, and wordPosition ranking rules. You must either use the attribute ranking rule alone or the attributeRank and wordPosition ranking rules.")
     }
+    for (name, patch) in move members(in_order(value_of(change, "embedders") ?? .Null)) { sic.embedders.check(name, patch) catch { x => fail Error.new(x.code, x.why) } }
 }
 
 /// Settings with the API keys of their embedders hidden.
@@ -188,11 +245,11 @@ fn without_secrets(settings: std.json.Value) -> std.json.Value {
 
 priv fn names_in(settings: std.json.Value, key: str) -> Vec<str> { match settings.get_view(key) { .Some(v) => texts_of(v), .None => [] } }
 
-/// The part of the settings that decides what an index holds.
-fn index_settings(settings: std.json.Value) -> sic.index.Settings fails { Error } {
+/// The part of the settings that decides what an index holds, with its embedders as the index keeps them.
+fn index_settings(settings: std.json.Value, embedders: str) -> sic.index.Settings fails { Error } {
     let out = sic.index.Settings {
         searchable: if settings.get_view("searchableAttributes") is .Some(v) { texts_of(v) } else { ["*"] }, sortable: names_in(settings, "sortableAttributes")
-        distinct: text_of(settings, "distinctAttribute"), stop_words: names_in(settings, "stopWords"), separators: names_in(settings, "separatorTokens")
+        embedders: embedders.clone(), distinct: text_of(settings, "distinctAttribute"), stop_words: names_in(settings, "stopWords"), separators: names_in(settings, "separatorTokens")
         non_separators: names_in(settings, "nonSeparatorTokens"), dictionary: names_in(settings, "dictionary")
         exact: match settings.get_view("typoTolerance") {
             .Some(t) => match t.get_view("disableOnAttributes") { .Some(v) => texts_of(v), .None => [] },
@@ -200,6 +257,12 @@ fn index_settings(settings: std.json.Value) -> sic.index.Settings fails { Error 
         }
     }
     filter_rules(settings)?.apply(mut out)
+    for rule in names_in(settings, "rankingRules") {
+        let end: u64 = if rule.ends_with(":asc") { 4 } else if rule.ends_with(":desc") { 5 } else { continue }
+        let name: str = rule[0..rule.len() - end].clone()
+        if !out.sortable.contains(name) && !out.filterable.contains(name) && !out.ranked.contains(name) { out.ranked.push(name) }
+    }
+    out.ranked.sort()
     if settings.get_view("localizedAttributes") is .Some(rules) {
         for i in 0..rules.len() {
             let .Some(rule) = rules.at_view(i) else { continue }

@@ -1,0 +1,326 @@
+namespace sic.index
+
+// Never rewrite a large segment just for a small edit. Records pass straight
+// through the writer. Keys, row numbers and column ranks stay in memory.
+priv fn Generation.group(st: Generation, memory: u64) -> Option<(u64, u64)> {
+    let m = st.info
+    if m.settings.embedders != "{}" || m.settings.geojson() { return .None }
+    let limit = std.num.min(working_memory(memory), 4u64 << 30)
+    for start in 0..m.pieces.len() {
+        let size = 0u64
+        let largest = 0u64
+        let end = start
+        let stop = start
+        while end < m.pieces.len() && end - start < 32 {
+            let p = m.pieces[end]
+            let s = st.segment(end)
+            let other = p.bytes - s.record_size() - s.words().len()
+            let cost = 4 * other + p.docs.to_u64() * 256 + s.words().len() / 4
+            if cost > limit - size { break }
+            size += cost
+            largest = std.num.max(largest, cost)
+            end += 1
+            if largest <= (size - largest) * 4 { stop = end }
+        }
+        if stop > start { return .Some((start, stop)) }
+    }
+    .None
+}
+
+/// Learns a new model or merges one group of segments while the caller is idle.
+/// Returns false when there is no work or a pending task interrupted it.
+pub fn Store.merge(s: Store, memory: u64, pending: || -> bool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let result = Shared.with_mutex(s.writer) { mut unused =>
+        let _ = unused
+        try s.merge_one(memory, pending)
+    }
+    result?
+}
+
+priv fn Store.merge_one(s: Store, memory: u64, pending: || -> bool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let stops = s.stopped()
+    if pending() { return false }
+    let st = s.acquire()?
+    let sample = st.info.sample(memory)
+    let result = if sample > 0 { try st.relearn(s.dir, sample, pending) }
+        else if st.group(memory) is .Some((start, end)) { try st.combine(s, start, end, memory, pending) }
+        else {
+            Snapshot.close(Snapshot { pool: s.pool.share(), state: move st })
+            return false
+        }
+    match move result {
+        .Err(e) => { Generation.close(move st); fail e },
+        .Ok(done) => if !done || pending() || stops != s.stopped() {
+            Generation.close(move st)
+            return false
+        },
+    }
+    st.info.generation += 1
+    if s.save(move st)? is .Some(e) { fail e }
+    true
+}
+
+priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u64, memory: u64, pending: || -> bool)
+    -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let path = segment_path(store.dir, st.info.next)
+    let file = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+    let piece = match try st.stream(start, end, memory, pending, path, file) {
+        .Ok(.Some(p)) => move p,
+        .Ok(.None) => { std.sys.AtomicFile.abort(move file); return false },
+        .Err(e) => { std.sys.AtomicFile.abort(move file); fail e },
+    }
+    finish_part(path, move file)?
+    st.install(path, move piece)?
+    let i = end
+    while i > start {
+        i -= 1
+        let _ = try st.info.pieces.remove(i)
+        if (try st.files.remove(i)) is .Ok(file) { unmap(move file) }
+    }
+    true
+}
+
+priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64, pending: || -> bool, path: str, file: std.sys.AtomicFile)
+    -> Option<Piece> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let live = 0u64
+    let numbers: Vec<std.bytes.Bytes> = []
+    for i in start..end {
+        let p = st.info.pieces[i]
+        live += (p.docs - p.removed).to_u64()
+        numbers.push(std.bytes.Bytes.with_capacity(p.docs.to_u64() * 4))
+    }
+    let rows = Vec.with_capacity<Row>(live)
+    let places = Vec.with_capacity<Place>(live)
+    let writer = WordWriter.new()
+    let next = Vec.filled<u32>(end - start, 0)
+    loop {
+        let best = END_DOC
+        let second = END_DOC
+        let which = 0u64
+        for i in 0..next.len() {
+            let s = st.segment(start + i)
+            while next[i] < s.docs && !s.alive(next[i]) {
+                numbers[i].push_u32_le(std.u32.MAX)
+                next[i] += 1
+            }
+            if next[i] < s.docs {
+                let doc = s.global(next[i]).to_u64()
+                if doc < best { second = best; best = doc; which = i }
+                else if doc < second { second = doc }
+            }
+        }
+        if best == END_DOC { break }
+        // Take the whole run before the next competing document number.
+        let s = st.segment(start + which)
+        while next[which] < s.docs {
+            let local = next[which]
+            if local % 1024 == 0 && pending() { return .None }
+            let number = s.global(local)
+            if number.to_u64() >= second { break }
+            next[which] += 1
+            if !s.alive(local) { numbers[which].push_u32_le(std.u32.MAX); continue }
+            numbers[which].push_u32_le(rows.len().to_u32())
+            rows.push(Row { number, key: s.key(local), json: "" })
+            writer.row(s.counts(local))
+            places.push(Place { piece: start + which, local })
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let (piece, format) = Piece.begin(st.info.next, rows, st.info.latest_model(), mut bytes)?
+    rows = []
+    let documents = bytes.len()
+    file.write_all(bytes) catch { e => fail io(e) }
+    bytes.clear()
+    let .Some(size) = st.recode(places, memory, pending, file)? else { return .None }
+    places = []
+    let columns = documents + size
+    store_columns(st.combine_columns(start, numbers, piece.docs), mut bytes)
+    if pending() { return .None }
+    let words = columns + bytes.len()
+    file.write_all(bytes) catch { e => fail io(e) }
+    bytes = std.bytes.Bytes.new()
+    let .Some(written) = st.combine_words(start, numbers, mut writer, memory, pending, path, file)? else { return .None }
+    let vectors = words + written
+    write_footer(mut bytes, documents, columns, words, vectors, format)
+    file.write_all(bytes) catch { e => fail io(e) }
+    piece.bytes = vectors + bytes.len()
+    .Some(move piece)
+}
+
+priv fn Generation.combine_columns(st: Generation, start: u64, numbers: [std.bytes.Bytes], docs: u32)
+    -> Vec<EncodedColumn> needs { std.tasks.Tasks } {
+    let fields: Vec<u16> = []
+    for f in 0..st.info.names.len() {
+        for i in 0..numbers.len() {
+            if st.segment(start + i).column_bytes(f.to_u16()) is .Some(_) { fields.push(f.to_u16()); break }
+        }
+    }
+    std.tasks.par_map_dynamic(fields, 1, { field =>
+        let parts: Vec<Part> = []
+        for i in 0..numbers.len() {
+            if st.segment(start + i).column_bytes(field) is .Some(bytes) {
+                parts.push(Part { column: Column.open(bytes), numbers: numbers[i].view_of() })
+            }
+        }
+        let col = EncodedColumn { field }
+        merge_columns(parts, docs, mut col.bytes)
+        col
+    })
+}
+
+priv fn Generation.combine_words(st: Generation, start: u64, numbers: [std.bytes.Bytes], mut out: WordWriter,
+    memory: u64, pending: || -> bool, path: str, file: std.sys.AtomicFile)
+    -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let largest = start
+    let bytes = 0u64
+    let ordered = true
+    for i in start..start + numbers.len() {
+        bytes += st.segment(i).words().len()
+        if st.segment(i).words().len() > st.segment(largest).words().len() { largest = i }
+        if i > start && st.info.pieces[i].first <= st.info.pieces[i - 1].last { ordered = false }
+    }
+    let spill = bytes > working_memory(memory) / 10
+    let width = std.tasks.Tasks.width()
+    let n = if spill { std.num.min(4096u64, width * 2 + bytes / (1 << 20)) }
+        else { std.num.min(width * 2, 1 + bytes / 131072) }
+    let cuts: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
+    for i in 1..n {
+        let key = st.segment(largest).sample_word(i, n)
+        if std.bytes.cmp(key, cuts[cuts.len() - 1]) is .Greater { cuts.push(move key) }
+    }
+    let d = st.segment(largest).dictionary()
+    let plan = out.plan(st.info.settings, st.info.names, (d.count + HEAD_WORDS - 1) / HEAD_WORDS) { i =>
+        first_letter(d.head(i))
+    }
+    let buf = std.bytes.Bytes.new()
+    if !spill {
+        let done = std.tasks.run_workers(cuts.len()) { i =>
+            st.combine_range(start, numbers, cuts, i, plan, ordered)
+        }
+        for range in done { out.append(range) }
+        if pending() { return .None }
+        out.finish(mut buf)
+        file.write_all(buf) catch { e => fail io(e) }
+        return .Some(buf.len())
+    }
+
+    // Prefixes precede the lists they describe. Spool the three streams
+    // separately and concatenate them after the last range is complete.
+    let docs = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+    defer std.sys.AtomicFile.abort(move docs)
+    let positions = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+    defer std.sys.AtomicFile.abort(move positions)
+    let entries = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+    defer std.sys.AtomicFile.abort(move entries)
+    let rows = 0u64
+    let places = 0u64
+    let first = 0u64
+    let released = 0u64
+    while first < cuts.len() {
+        if pending() { return .None }
+        let count = std.num.min(cuts.len() - first, width)
+        let done = std.tasks.run_workers(count) { i =>
+            st.combine_range(start, numbers, cuts, first + i, plan, ordered)
+        }
+        for range in done {
+            out.prefixes.append(range.prefixes)
+            out.lexicon.append(range.lexicon, rows, places)
+            docs.write_all(range.docs) catch { e => fail io(e) }
+            positions.write_all(range.positions) catch { e => fail io(e) }
+            rows += range.docs.len()
+            places += range.positions.len()
+        }
+        out.lexicon.flush(entries)?
+        first += count
+        if rows + places - released >= 64 << 20 || first == cuts.len() {
+            for i in start..start + numbers.len() { let _ = try st.files[i].advise(.DontNeed) }
+            released = rows + places
+        }
+    }
+    out.prefixes.finish(mut buf)
+    let prefix = buf.len()
+    buf.push_bytes(out.counts)
+    let lengths = buf.len()
+    sic.documents.write_lengths(out.lengths, mut buf, prefix)
+    let lists = buf.len()
+    file.write_all(buf) catch { e => fail io(e) }
+    if !append_file(file, docs, pending)? || !append_file(file, positions, pending)? ||
+        !append_file(file, entries, pending)? { return .None }
+    buf.clear()
+    out.lexicon.finish_spilled(lengths, lists, lists + rows, lists + rows + places, mut buf)
+    file.write_all(buf) catch { e => fail io(e) }
+    .Some(lists + rows + places + out.lexicon.spilled + buf.len())
+}
+
+priv fn append_file(file: std.sys.AtomicFile, source: std.sys.AtomicFile, pending: || -> bool)
+    -> bool needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open_os(source.temp_path(), .Read) catch { e => fail io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = 0u64
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if pending() { return false }
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, 1 << 20, mut buf) catch { e => fail io(e) }
+        if n == 0 { return true }
+        file.write_all(buf) catch { e => fail io(e) }
+        at += n
+    }
+}
+
+priv fn comes_first(v: [VocabularyReader], a: u64, b: u64) -> bool {
+    match std.bytes.cmp(v[a].word(), v[b].word()) {
+        .Less => true, .Equal => a < b, .Greater => false,
+    }
+}
+
+priv fn Generation.combine_range(st: Generation, start: u64, numbers: [std.bytes.Bytes], cuts: [std.bytes.Bytes],
+    part: u64, plan: PrefixPlan, disjoint: bool)
+    -> WordWriter {
+    let lower = cuts[part].view_of()
+    let upper: [u8] = if part + 1 == cuts.len() { [] } else { cuts[part + 1].view_of() }
+    let v: Vec<VocabularyReader> = []
+    let heap: Vec<u64> = []
+    for i in 0..numbers.len() {
+        let reader = VocabularyReader.new()
+        let s = st.segment(start + i)
+        reader.seek(s, lower)
+        if reader.next(s) { heap.push(i) }
+        v.push(move reader)
+    }
+    let h = heap.len() / 2
+    while h > 0 { h -= 1; sift(mut heap, h) { a, b => comes_first(v, a, b) } }
+    let word = std.bytes.Bytes.new()
+    let uses: Vec<u64> = []
+    let out = WordWriter.new()
+    while !heap.is_empty() {
+        word.clear()
+        word.push_bytes(v[heap[0]].word())
+        if !upper.is_empty() && !(std.bytes.cmp(word, upper) is .Less) { break }
+        uses.clear()
+        let ordered = true
+        while !heap.is_empty() && std.bytes.eq(v[heap[0]].word(), word) {
+            let i = heap[0]
+            let s = st.segment(start + i)
+            v[i].visit(s) { local, pos =>
+                let row = load32(numbers[i], local.to_u64() * 4)
+                if disjoint && uses.len() >= 4096 && uses[uses.len() - 1] >> 32 != row {
+                    out.add(word, uses, plan, false)
+                    uses.clear()
+                }
+                if !uses.is_empty() && uses[uses.len() - 1] >> 32 > row { ordered = false }
+                uses.push((row << 32) | pos.to_u64())
+            }
+            if !v[i].next(s) {
+                heap[0] = heap[heap.len() - 1]
+                heap.truncate(heap.len() - 1)
+            }
+            if !heap.is_empty() { sift(mut heap, 0) { a, b => comes_first(v, a, b) } }
+        }
+        if !ordered { uses.sort_by { a, b => (a >> 32).cmp(b >> 32) } }
+        out.add(word, uses, plan)
+    }
+    out
+}

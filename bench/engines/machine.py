@@ -1,66 +1,79 @@
-"""What a process used, and files out of the cache, on a Mac without being root."""
-import ctypes, os, subprocess, threading, time
+"""Gives a process its own control group on Linux, to limit its memory and see what it used, and takes files out of the cache.
 
+Needs root and control groups of version 2. Which cores it gets is up to `taskset` around everything.
+"""
+import ctypes, os, re, threading, time
+
+MEMORY = int(os.environ.get("MEMORY", 8 << 30))
+PARENT = os.environ.get("CGROUP", "/sys/fs/cgroup")  # a group that isn't managed by anyone else, or the top one
 libc = ctypes.CDLL(None, use_errno=True)
-libc.mmap.restype = ctypes.c_void_p
-libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong]
-libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-libc.mach_timebase_info.argtypes = [ctypes.c_void_p]
-_base = (ctypes.c_uint32 * 2)()
-libc.mach_timebase_info(_base)
-NAMES = ("user system idle_wakeups interrupts pageins wired resident footprint start exit child_user child_system child_idle "
-         "child_interrupts child_pageins child_elapsed read written q0 q1 q2 q3 q4 q5 q6 billed serviced logical_writes "
-         "peak_footprint instructions cycles energy1 energy2 interval_peak runnable").split()
+libc.syscall.restype = ctypes.c_long
 
 
-def usage(pid):
-    """rusage_info_v4 of a process: cpu seconds, bytes read from disk, memory now and at its peak."""
-    raw = (ctypes.c_uint64 * (2 + len(NAMES)))()
-    if libc.proc_pid_rusage(pid, 4, raw):
-        return None
-    u = dict(zip(NAMES, raw[2:]))
-    u["cpu"] = (u["user"] + u["system"]) * _base[0] / _base[1] / 1e9
-    return u
+class Group:
+    """Holds a process and everything it starts: at most MEMORY, cached files included, and nothing swapped out."""
 
-
-def family(pid):
-    """A process and everything it started."""
-    pairs = [tuple(map(int, l.split())) for l in subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True).splitlines()]
-    found = [pid]
-    for p in found:
-        found += [c for c, parent in pairs if parent == p]
-    return found
-
-
-class Watch:
-    """Follows a family of processes: `cpu` seconds, `peak` memory that isn't files, `resident` with files at most."""
-
-    def __init__(self, pid):
-        self.pid, self.each, self.resident, self.over = pid, {}, 0, False
-        self.look()
+    def __init__(self, name):
+        self.path = f"{PARENT}/engines-{name}"
+        with open(PARENT + "/cgroup.subtree_control", "w") as f:
+            f.write("+memory +io")
+        os.makedirs(self.path, exist_ok=True)
+        self.write("memory.max", MEMORY), self.write("memory.swap.max", 0)
+        self.peak, self.over = 0, False
         threading.Thread(target=self.follow, daemon=True).start()
 
-    def look(self):
-        now = 0
-        for p in family(self.pid) if not self.each or time.time() % 2 < 0.2 else list(self.each):
-            if u := usage(p):
-                self.each[p] = u
-                now += u["resident"]
-        self.resident = max(self.resident, now)
+    def write(self, file, value):
+        with open(f"{self.path}/{file}", "w") as f:
+            f.write(str(value))
+
+    def text(self, file):
+        with open(f"{self.path}/{file}") as f:
+            return f.read()
+
+    def enter(self):
+        """For `preexec_fn`: the process starts inside the group."""
+        self.write("cgroup.procs", 0)
 
     def follow(self):
         while not self.over:
-            self.look()
-            time.sleep(0.1)
+            try:
+                self.look()
+            except OSError:
+                return
+            time.sleep(0.05)
+
+    def look(self):
+        """Memory that isn't files is only counted at this moment, so it's looked at many times a second."""
+        s = dict(l.split() for l in self.text("memory.stat").splitlines())
+        self.peak = max(self.peak, int(s["anon"]) + int(s["shmem"]))
+
+    def cpu(self):
+        return int(re.search(r"usage_usec (\d+)", self.text("cpu.stat"))[1]) / 1e6
 
     def read(self):
-        return sum(u["read"] for p in self.each if (u := usage(p)))
+        """Bytes read from the disk so far, and in how many reads."""
+        text = self.text("io.stat")
+        return [sum(map(int, re.findall(rf"{name}=(\d+)", text))) for name in ("rbytes", "rios")]
 
     def result(self):
+        """Processor seconds, the most memory that isn't files, and the most with cached files."""
         self.look()
-        return {"cpu": sum(u["cpu"] for u in self.each.values()), "peak": sum(u["peak_footprint"] for u in self.each.values()),
-                "resident": self.resident}
+        return {"cpu": self.cpu(), "peak": self.peak, "resident": int(self.text("memory.peak"))}
+
+    def processes(self):
+        return list(map(int, self.text("cgroup.procs").split()))
+
+    def close(self):
+        """Ends what still runs in the group and removes it."""
+        self.over = True
+        self.write("cgroup.kill", 1)
+        while self.processes():
+            time.sleep(0.01)
+        for _ in range(200):
+            try:
+                return os.rmdir(self.path)
+            except OSError:
+                time.sleep(0.01)
 
 
 def files(folder):
@@ -81,16 +94,48 @@ def sizes(paths):
     return found
 
 
-def evict(paths):
-    """Drops the files from the cache, also where a process has them mapped."""
-    for p in paths:
-        try:
-            size, f = os.path.getsize(p), os.open(p, os.O_RDONLY)
-        except (FileNotFoundError, PermissionError):
-            continue
-        if size:
-            at = libc.mmap(None, size, 1, 1, f, 0)
-            if at != ctypes.c_void_p(-1).value:
-                libc.msync(at, size, 0x10 | 2)
-                libc.munmap(at, size)
-        os.close(f)
+class Part(ctypes.Structure):
+    _fields_ = [("start", ctypes.c_size_t), ("size", ctypes.c_size_t)]
+
+
+def unmap(pid, numbers):
+    """Takes the pages of files, given by their inode numbers, away from a process that has them mapped. It keeps the mapping."""
+    try:
+        lines = open(f"/proc/{pid}/maps").read().splitlines()
+        handle = os.pidfd_open(pid)
+    except OSError:
+        return
+    for line in lines:
+        at = line.split(maxsplit=5)
+        if len(at) == 6 and at[4] in numbers:
+            start, end = (int(x, 16) for x in at[0].split("-"))
+            while start < end:
+                part = Part(start, min(end - start, 1 << 30))
+                libc.syscall(440, handle, ctypes.byref(part), ctypes.c_size_t(1), 21, 0)  # process_madvise, MADV_PAGEOUT
+                start += part.size
+    os.close(handle)
+
+
+def evict(folder, group=None):
+    """Drops the files in a folder from the cache, also where a process of the group has them mapped. Returns bytes left."""
+    left, paths = 0, files(folder)
+    numbers = {str(os.stat(p).st_ino) for p in paths if os.path.exists(p)}
+    for again in range(3):
+        for pid in group.processes() if group else []:
+            unmap(pid, numbers)
+        left = 0
+        for p in paths:
+            try:
+                f = os.open(p, os.O_RDONLY)
+            except OSError:
+                continue
+            if not again:
+                os.fdatasync(f)
+            os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
+            whole, seen = (ctypes.c_uint64 * 2)(0, 0), (ctypes.c_uint64 * 5)()
+            libc.syscall(451, f, whole, seen, 0)  # cachestat
+            left += seen[0] * 4096
+            os.close(f)
+        if not left:
+            break
+    return left

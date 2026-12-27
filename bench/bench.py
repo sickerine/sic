@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Measures a server that speaks Meilisearch's API: load time, memory, disk and search times.
 
-    bench.py SERVER SET DATA [--keep DIR] [--files N] [--searches N] [--out FILE]
+    bench.py SERVER SET DATA [--keep DIR] [--files N] [--searches N] [--seed N] [--out FILE]
 
 SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the folder with its files.
 The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
 """
-import argparse, glob, http.client, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
+import argparse, collections, glob, http.client, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
 
 SETS = {
     "movies": {
@@ -112,9 +112,9 @@ def titles(files, field):
     return found
 
 
-def questions(plan, files, count):
-    """Kinds of searches, each with as many questions as asked for."""
-    chance = random.Random(1)
+def questions(plan, files, count, seed=1):
+    """Kinds of searches, each with as many questions as asked for. Another seed gives other questions."""
+    chance = random.Random(seed)
     texts = [re.findall(r"\w+", t) for t in titles(files, plan["text"])]
     texts = [t for t in texts if len(t) > 2]
 
@@ -135,6 +135,13 @@ def questions(plan, files, count):
         out[-1] = out[-1][:chance.randint(1, max(1, len(out[-1]) - 1))]
         return " ".join(out)
 
+    counts = collections.Counter(w.lower() for t in texts for w in t)
+    most = [w for w, _ in counts.most_common(20)]
+
+    def common():
+        return " ".join([*words(chance.randint(0, 1)), chance.choice(most)])
+
+    # New kinds go last: the ones before keep their questions.
     kinds = {
         "empty": lambda: {"q": ""},
         "word": lambda: {"q": words(1)[0]},
@@ -147,14 +154,21 @@ def questions(plan, files, count):
         "sort": lambda: {"q": typed(), "sort": [plan["sort"]]},
         "facets": lambda: {"q": typed(), "facets": plan["facets"]},
         "browse": lambda: {"q": "", "filter": chance.choice(plan["filters"]), "sort": [plan["sort"]], "facets": plan["facets"]},
+        "common": lambda: {"q": common()},
+        "common_sort": lambda: {"q": common(), "sort": [plan["sort"]]},
+        "common_facets": lambda: {"q": common(), "facets": plan["facets"]},
     }
-    return {name: [make() for _ in range(count)] for name, make in kinds.items()}
+    asked = {name: [make() for _ in range(count)] for name, make in kinds.items()}
+    for name in ("common", "common_sort", "words", "title"):
+        asked[name + "_all"] = [{**q, "matchingStrategy": "all"} for q in asked[name]]
+    return asked
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("server"), p.add_argument("set", choices=SETS), p.add_argument("data")
     p.add_argument("--keep"), p.add_argument("--searches", type=int, default=200), p.add_argument("--out")
+    p.add_argument("--seed", type=int, default=1)
     p.add_argument("--files", type=int, help="load only the first of the files")
     a = p.parse_args()
     plan = SETS[a.set]
@@ -180,34 +194,34 @@ def main():
     result["documents"] = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
     result["disk_bytes"] = disk(folder)
     result["searches"] = {}
-    for kind, bodies in questions(plan, files, a.searches).items():
+    for kind, bodies in questions(plan, files, a.searches, a.seed).items():
         took = []
         try:
             for body in bodies:
-                if sum(took) > 20_000:
+                if sum(t for t, _ in took) > 20_000:
                     print(f"{kind}: stopped after {len(took)} of {len(bodies)} questions")
                     break
                 body = json.dumps(body)
                 began = time.perf_counter()
                 client.ask("POST", "/indexes/docs/search", body)
-                took.append((time.perf_counter() - began) * 1000)
+                took.append(((time.perf_counter() - began) * 1000, body))
         except SystemExit as refusal:
             print(f"{kind}: left out, {refusal}")
             continue
         if not took:
             continue
-        first, took = took[0], sorted(took)
+        slowest, first, took = max(took)[1], took[0][0], sorted(t for t, _ in took)
         result["searches"][kind] = {"first": round(first, 3), "p50": round(took[len(took) // 2], 3),
-                                    "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3)}
+                                    "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3), "slowest": slowest}
     result["search_cpu_seconds"], result["search_memory_bytes"] = stop(process)
     if not a.keep:
         shutil.rmtree(folder)
     for name, value in result.items():
         if name != "searches":
             print(f"{name:20} {value / 1e6:.1f} MB" if name.endswith("bytes") else f"{name:20} {value}")
-    print(f"{'milliseconds':20} {'first':>9} {'p50':>9} {'p95':>9} {'max':>9}")
+    print(f"{'milliseconds':20} {'first':>9} {'p50':>9} {'p95':>9} {'max':>9}  slowest")
     for kind, t in result["searches"].items():
-        print(f"{kind:20} {t['first']:9.2f} {t['p50']:9.2f} {t['p95']:9.2f} {t['max']:9.2f}")
+        print(f"{kind:20} {t['first']:9.2f} {t['p50']:9.2f} {t['p95']:9.2f} {t['max']:9.2f}  {t['slowest']}")
     if a.out:
         json.dump(result, open(a.out, "w"), indent=1)
 

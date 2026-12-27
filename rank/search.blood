@@ -118,6 +118,10 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
     let max = graph.maximum(p, settings, rule)
     let literal = if rule == "exactness" { graph.literal(p) } else { Literal {} }
     let ranked: Vec<Place> = []
+    if rule == "proximity" && !settings.by_attribute && q.fields.is_some() {
+        page.pairs.visible = Set.new<u64>()
+        for row in rows { docs[row.row].mark(mut page.pairs.visible) }
+    }
     for row in rows {
         if page.duplicate(s, q, docs[row.row].id) {
             page.answer.total -= 1
@@ -128,9 +132,9 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
         else if q.distinct.is_some() { page.unranked.push(docs[row.row].id) }
     }
     if rule == "proximity" && settings.by_attribute {
-        let backward = Vec.filled<u64>(graph.paths.len(), 0)
-        for r in ranked { backward[r.win.index] |= r.win.backward }
-        page.pairs.remember(p, graph, backward)
+        let seen = Probes.new(graph.paths.len())
+        for r in ranked { seen.add(r.win, docs[r.row]) }
+        page.pairs.remember(p, graph, seen)
     }
     // Stable sorting retains increasing internal numbers on every tie.
     if sort {
@@ -197,12 +201,21 @@ fn Settings.over(settings: Settings, start: u64) -> bool {
 fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) -> Answer {
     let start = settings.begin()
     let parsed = parse(Source.splitter(s), q, settings)
+    if listed(s, settings, q, parsed, start) is .Some(answer) { return answer }
     if quick(s, settings, q, parsed, capacity, start) is .Some(answer) { return answer }
     from_plan(s, settings, q, capacity, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
 }
 
-fn planning<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) -> Search {
-    with_previous(s, settings, q, capacity, Plan {})
+/// The answer to a question without words that is at most about sorting, which the columns can do by themselves.
+/// Places have to be told apart by their distances here.
+fn listed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64) -> Option<Answer> {
+    if !parsed.parts.is_empty() || !parsed.negatives.is_empty() || !basic(settings, q) || settings.over(start) { return .None }
+    let order = rules(settings, q, true)
+    for rule in order { if !rule.contains(":") || rule.starts_with("_geoPoint(") { return .None } }
+    let page = Page.new(q, settings.maximum)
+    let .Some((docs, total)) = Source.sorted(s, order, page.offset, page.limit, settings.maximum) else { return .None }
+    let details: Vec<Detail> = [Detail { rule: rule.clone(), rank: 1, maximum: 1 } for rule in order]
+    .Some(Answer { hits: [Hit { doc, score: 1.0, details: details.clone() } for doc in docs], total })
 }
 
 fn with_previous<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64, previous: Plan) -> Search {
@@ -221,12 +234,40 @@ fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity:
 /// Emit the matching internal numbers of each window for facets. Threshold
 /// and distinct exclusions follow the same buckets as the returned page.
 pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: (sic.index.Window, [u32]) -> ()) -> Answer {
-    let job = planning(s, settings, q, 4096)
+    let start = settings.begin()
+    let parsed = parse(Source.splitter(s), q, settings)
+    let order = fast_order(settings, q, parsed)
+    if !order.is_empty() && Source.disk(s) is .Some(disk) {
+        let p = prepared(s, settings, parsed, Plan {}, true)
+        let job = bucket_plan(s, disk, settings, q, move p, order, 4096, start)
+        // The bitmap pass emits all windows before it can decline ranking.
+        // A fallback only has to find the page.
+        if job.buckets(s, disk, settings, q, true, emit) is .Some(answer) { return answer }
+        return from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q)
+    }
+    let job = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start)
     if job.independent(settings, q) {
         for w in 0..Source.windows(s) { emit(sic.index.Window.new(w), job.ids(s, w)) }
         return job.execute(s, settings, q)
     }
     job.collect(s, settings, q, true, emit)
+}
+
+/// Emits the documents of each window that have none of the words the question excludes, whatever its
+/// other words find. False if it excludes none, and then nothing is emitted.
+pub fn spared<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: (sic.index.Window, [u32]) -> ()) -> bool {
+    let parsed = parse(Source.splitter(s), q, settings)
+    if parsed.negatives.is_empty() { return false }
+    parsed.parts.clear()
+    let job = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), settings.begin())
+    let ids: Vec<u32> = []
+    for w in 0..Source.windows(s) {
+        ids.clear()
+        let block = job.block(s, w)
+        for id in block.ids { if !block.read(s, job.plan, settings, q, id).excluded(job.plan, settings, q) { ids.push(id) } }
+        emit(sic.index.Window.new(w), ids)
+    }
+    true
 }
 
 fn Search.execute<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query) -> Answer {
@@ -243,6 +284,15 @@ fn Search.execute<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
 }
 
 fn Search.fallback<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query) -> Answer {
+    if job.plan.count == 1 && job.plan.quoted != 0 && job.plan.negative.is_empty() &&
+        job.order.len() <= 8 && !settings.by_attribute && basic(settings, q) && !settings.over(job.start) {
+        let geo = false
+        for rule in job.order { if rule.starts_with("_geoPoint(") { geo = true } }
+        if !geo && Source.disk(s) is .Some(disk) {
+            let answer = job.phrase(s, settings, q, disk)
+            if !settings.over(job.start) { return answer }
+        }
+    }
     if job.independent(settings, q) && !settings.over(job.start) {
         let answer = job.direct(s, settings, q, Page.new(q, settings.maximum))
         if !settings.over(job.start) { return answer }
@@ -313,7 +363,8 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
         }
         if distinct_tail { page.answer.total = total }
     }
-    page.answer.total = std.num.min(page.answer.total, settings.maximum)
+    // With distinct values whoever asked still leaves out blank ones that come again.
+    if q.distinct.is_none() { page.answer.total = std.num.min(page.answer.total, settings.maximum) }
     page.answer
 }
 

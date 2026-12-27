@@ -14,7 +14,7 @@ priv const KINDS: str = "`application/json`, `application/x-ndjson`, `text/csv`"
 priv const PIECE: u64 = 1 << 20
 
 /// Answers an addition or update of documents, whose body is still arriving.
-fn Call.add_documents(c: Call, e: sic.tasks.Engine, mut source: Source, fd: std.os.Fd, mut a: Answer) needs { std.sys.Fs, std.sys.Clock, std.sys.Net } fails { sic.tasks.Error } {
+fn Call.add_documents(c: Call, e: sic.tasks.Engine, mut source: Source, fd: std.os.Fd, mut a: Answer) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { sic.tasks.Error } {
     let p = params_like(c.r, addition_params())?
     let uid = c.index()?
     let delimiter = text_in(p.root(), "csvDelimiter")
@@ -69,7 +69,7 @@ priv linear struct Intake {
 }
 
 /// Writes the documents of a body to a file and counts them.
-fn write_documents(mut source: Source, fd: std.os.Fd, shape: Shape, delimiter: u8, path: str) -> u64 needs { std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
+fn write_documents(mut source: Source, fd: std.os.Fd, shape: Shape, delimiter: u8, path: str) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
     let file = std.sys.Fs.open(path, .Truncate) catch { x => fail broken(x) }
     let in = Intake { shape, buf: std.bytes.Bytes.new(), before: Origin {}, file: move file, out: std.bytes.Bytes.new() }
     let done = try in.read_all(mut source, fd, delimiter)
@@ -79,13 +79,18 @@ fn write_documents(mut source: Source, fd: std.os.Fd, shape: Shape, delimiter: u
     count
 }
 
-priv fn Intake.read_all(mut in: Intake, mut source: Source, fd: std.os.Fd, delimiter: u8) needs { std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
+priv fn Intake.read_all(mut in: Intake, mut source: Source, fd: std.os.Fd, delimiter: u8) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
     in.more(mut source, fd)?
     if in.buf.len() == 0 { fail sic.tasks.Error.new("missing_payload", "A ${in.shape.name()} payload is missing.") }
     match in.shape {
         .Json => in.read_list(mut source, fd)?,
         .Lines => in.read_lines(mut source, fd)?,
         .Table => in.read_table(mut source, fd, delimiter)?,
+    }
+    // A list may end before the body does, and only at its end is it known to have arrived whole.
+    while !in.over {
+        in.buf.clear()
+        in.over = !source.read(fd, mut in.buf)?
     }
     in.write()?
 }
@@ -97,7 +102,7 @@ priv fn Intake.more(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { s
     in.before = in.before.after(in.buf.view_range(0, in.at))
     in.buf.consume(in.at)
     in.at = 0
-    let want = in.buf.len() * 2
+    let want = if in.shape == .Lines { std.num.max(PIECE - 1, in.buf.len() * 2) } else { in.buf.len() * 2 }
     while !in.over && (in.buf.len() <= want) { in.over = !source.read(fd, mut in.buf)? }
 }
 
@@ -252,9 +257,78 @@ priv fn Intake.read_one(mut in: Intake, mut source: Source, fd: std.os.Fd) needs
     in.add(from, end)?
 }
 
+priv struct Checked {
+    bytes: std.bytes.Bytes
+    count: u64 = 0
+}
+
+// A newline can be inside a multi-line object. Only accept a range
+// consisting entirely of complete objects. Leave errors to Intake.value.
+priv fn check_range(text: [u8]) -> Option<Checked> {
+    if !std.bytes.is_valid_utf8(text) { return .None }
+    let part = Checked { bytes: std.bytes.Bytes.with_capacity(text.len()) }
+    let s = Scan.new(text, true)
+    while s.peek() == '{' {
+        let from = s.at
+        if (try s.value()) is .Err(_) || s.halves { return .None }
+        push_tidy(mut part.bytes, text[from..s.at])
+        part.bytes.push_byte('\n')
+        part.count += 1
+    }
+    if s.ended() { .Some(move part) } else { .None }
+}
+
+priv fn check_ranges(text: [u8]) -> Vec<Option<Checked>> needs { std.tasks.Tasks } {
+    let ranges: Vec<(u64, u64)> = []
+    let step = std.num.max(32768u64, text.len() / (std.tasks.Tasks.width() * 2))
+    let at = 0u64
+    while at < text.len() {
+        let cut = std.num.min(text.len(), at + step)
+        let end = std.num.min(text.len(), text.find_byte(cut, text.len(), '\n') + 1)
+        ranges.push((at, end))
+        at = end
+    }
+    std.tasks.par_map_dynamic(ranges, 1, { r => check_range(text[r.0..r.1]) })
+}
+
+// Keep receiving while the previous piece is checked. No bytes of a
+// speculative piece enter the task file until every range has succeeded.
+priv fn Intake.piece(mut in: Intake, mut source: Source, fd: std.os.Fd) -> bool
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
+    let end = if in.over { in.buf.len() } else { (std.bytes.rfind_byte(in.buf, '\n') ?? return false) + 1 }
+    if end < PIECE / 4 { return false }
+    let more = std.bytes.Bytes.new()
+    let parts = scope {
+        let text = in.buf.view_range(0, end)
+        let work = fork { check_ranges(text) }
+        let result = try {
+            while !in.over && more.len() < PIECE { in.over = !source.read(fd, mut more)? }
+        }
+        let checked = std.tasks.Task.join_ok(move work)
+        result?
+        move checked
+    }
+    let ok = true
+    for part in parts { if part is .None { ok = false; break } }
+    if ok {
+        for part in parts {
+            if part is .Some(p) {
+                in.out.push_bytes(p.bytes)
+                in.count += p.count
+            }
+        }
+        in.write()?
+        in.before = in.before.after(in.buf.view_range(0, end))
+        in.buf.consume(end)
+    }
+    in.buf.push_bytes(more)
+    ok
+}
+
 /// Reads documents one after another, which don't even have to be on lines of their own.
-priv fn Intake.read_lines(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
+priv fn Intake.read_lines(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net } fails { sic.tasks.Error } {
     while true {
+        if in.at == 0 && in.buf.len() >= PIECE / 4 && in.piece(mut source, fd)? { continue }
         let from = in.space()
         let end: Option<u64> = if from < in.buf.len() { in.value(from, true)? } else { .None }
         if end is .Some(to) {

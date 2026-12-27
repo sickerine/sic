@@ -2,6 +2,37 @@ namespace sic.tasks
 
 priv const UIDS: [str; 3] = ["films", "books", "songs"]
 
+test "a finished batch stays visible when idle work yields and when it finishes" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/db" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let bell = Shared.with_mutex(e.ledger.queue) { mut q => q.bell.share() }
+        defer Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+        for i in 0..3 {
+            let file = write_lines(e, [object_of([("id", text("$seed-$i"))])])?
+            let _ = e.enqueue(.Add { index: "books", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let before = e.entry("books") ?? fail index_missing("books")
+        let tasks = e.tasks(Query {}, Access {})?
+        bell.with { f => e.rest(f) }
+        let held = e.read("books")?
+        defer Reader.close(move held)
+        assert held.snapshot.segments() == 3 && held.snapshot.len() == 3
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.rest(quiet)
+        let current = e.read("books")?
+        defer Reader.close(move current)
+        let after = e.entry("books") ?? fail index_missing("books")
+        assert current.snapshot.segments() == 1 && current.snapshot.len() == 3
+        assert after.bytes == current.snapshot.bytes() && after.updated == before.updated
+        assert e.tasks(Query {}, Access {})? == tasks
+        for i in 0..3 { assert current.snapshot.number("$seed-$i") == held.snapshot.number("$seed-$i") }
+    }
+}
+
 /// The documents of an index as JSON by their ids, without fields that were replaced.
 priv struct Shelfful {
     docs: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
@@ -40,7 +71,7 @@ priv fn contents(e: Engine, uid: str) -> Vec<(str, str)> needs { std.sys.Fs } fa
 
 test "batches leave what the tasks would leave one by one" (seed: u64) {
     let rng = std.rand.seeded(seed)
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let options = Options { dir: "/data", master_key: .Some("a master key of some length") }
         let e = Engine.open(options)?
         defer Engine.close(move e)
@@ -134,5 +165,119 @@ test "batches leave what the tasks would leave one by one" (seed: u64) {
         Shared.with_mutex(e.ledger.queue) { mut q => for r in q.rows { got.push(r.status) } }
         assert got == want
         assert (try std.sys.Fs.list("/data/files")) is .Ok(files) && files.len() == 0
+    }
+}
+
+/// Sends tasks, each with one document, and does some of them. Tells what the documents of those that were
+/// acknowledged say.
+priv fn send_some(rng_seed: u64, mut told: Vec<str>) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let rng = std.rand.seeded(rng_seed)
+    let e = Engine.open(Options { dir: "/data/db" })?
+    defer Engine.close(move e)
+    for i in 0..3 + rng.below(6) {
+        let word: str = std.text.repeat("word$i ", 1 + rng.below(400))
+        // The payload comes as it does from a request: nobody has made it safe yet.
+        let file: str = e.new_file()
+        let fd = std.sys.Fs.open(file, .Truncate) catch { x => fail from_io(x) }
+        let sent = try std.sys.Fs.write_all(fd, std.bytes.of_str("{\"id\":$i,\"text\":\"$word\"}\n"))
+        std.sys.Fs.close_quiet(move fd)
+        if sent is .Err(x) { fail from_io(x) }
+        let work = Work.Add { index: "index${rng.below(3)}", file, count: 1, primary: .None, partial: false, create: true, new_index: true }
+        let _ = e.enqueue(work, .None)?
+        told.push(word)
+        if rng.below(3) == 0 { let _ = e.step()? }
+    }
+}
+
+test "what was acknowledged survives a power cut, with its documents" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (at, own): (u64, u64) = (0, rng.next())
+    // The first pass only counts how many writes and syncs there are to cut.
+    for pass in 0..2 {
+        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })?
+            let told: Vec<str> = []
+            provide { std.sys.SimFs } { let _ = try send_some(own, mut told) }
+            let state = std.sim.Disk.run(.CutState)?
+            if pass == 0 { if state is .Cut { edges, .. } { at = 1 + rng.below(edges) } }
+            let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+            provide { std.sys.SimFs } {
+                let e = Engine.open(Options { dir: "/data/db" })?
+                defer Engine.close(move e)
+                while e.step()? { }
+                for i in 0..told.len() {
+                    let task: str = e.task(i.to_u32(), Access {})?
+                    assert task.contains("\"status\":\"succeeded\"")
+                    let found: bool = false
+                    for n in 0..3 {
+                        if e.entry("index$n") is .None { continue }
+                        for (key, doc) in contents(e, "index$n")? { if key == "$i" && doc.contains("\"text\":\"${told[i]}\"") { found = true } }
+                    }
+                    assert found
+                }
+            }
+        }
+    }
+}
+
+test "only the tasks that kill the server fail, and stopping it isn't dying" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let deadly: Vec<bool> = []
+        let deaths: Vec<u64> = []
+        for _ in 0..1 + rng.below(12) {
+            let _ = e.enqueue(.Configure { index: UIDS[rng.below(3)].clone(), settings: object_of([("sortableAttributes", texts(["a"]))]), reset: false, new_index: true }, .None)?
+            deadly.push(rng.below(5) == 0)
+            deaths.push(0)
+        }
+        while e.next_group()? is .Some(g) {
+            let kills: bool = false
+            for u in g.uids { if deadly[u] { kills = true } }
+            let stopped: bool = rng.below(4) == 0
+            if !stopped && !kills || e.note(g.uids)? {
+                assert e.step()?
+                continue
+            }
+            if stopped { e.stop() } else { for u in g.uids { deaths[u] += 1 } }
+            let again = Engine.open(options)?
+            std.mem.swap(mut again, mut e)
+            Engine.close(move again)
+        }
+        Shared.with_mutex(e.ledger.queue) { mut q =>
+            for r in q.rows {
+                assert r.status == (if deadly[r.uid] { Status.Failed } else { .Succeeded })
+                assert if deadly[r.uid] { deaths[r.uid] == 2 || deaths[r.uid] == 3 } else { deaths[r.uid] <= 2 }
+            }
+        }
+    }
+}
+
+test "a ranking rule sorts by a field that's neither sortable nor filterable" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let prices: Vec<u64> = []
+        let docs: Vec<std.json.Value> = []
+        for i in 0..2 + rng.below(20) {
+            prices.push(rng.below(1000))
+            docs.push(object_of([("id", number(i)), ("price", number(prices[i]))]))
+        }
+        let _ = e.enqueue(.Add { index: "books", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+        while e.step()? { }
+        let _ = e.enqueue(.Configure { index: "books", settings: parsed("{\"rankingRules\":[\"words\",\"price:desc\"]}"), new_index: true, reset: false }, .None)?
+        while e.step()? { }
+        let r = e.read("books")?
+        defer Reader.close(move r)
+        let s: view sic.index.Snapshot = r.snapshot
+        let sort = sic.filter.Sort.prepare(s, ["price:desc"])
+        for i in 1..prices.len() {
+            let (a, b): (u32, u32) = (s.number("${i - 1}") ?? 0, s.number("$i") ?? 0)
+            assert sort.order(s, "price:desc", a, b) == prices[i].cmp(prices[i - 1])
+        }
+        assert (try sic.filter.check_search_sort(s, ["price:desc"], ["words", "sort", "price:desc"], .None)) is .Err(_)
     }
 }

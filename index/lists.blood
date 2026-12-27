@@ -1,0 +1,166 @@
+namespace sic.index
+
+// A list of more than 128 rows starts with one skip per block: last row (u32)
+// and the offsets (two u64s) into the document and position data for this list.
+// A row block is a width and packed gaps minus one, or a bitmap if smaller.
+// When a row has more than one occurrence, the block also stores the number
+// of extra positions and a unary code: one bit at the last position of each row.
+// Position gaps start fresh at each row. Each 128 steps gets a width of its own.
+const POSTING_BLOCK: u64 = 128
+const SKIP_SIZE: u64 = 20
+const REPEATS: u8 = 64
+const DENSE: u8 = 128
+
+priv struct ListBlock {
+    skips: std.bytes.Bytes = std.bytes.Bytes.new()
+    docs: std.bytes.Bytes = std.bytes.Bytes.new()
+    gaps: [u32; 128] = [0; 128]
+    ends: [u64; 128] = [0; 128]
+    steps: Vec<u32> = []
+    df: u64 = 0
+    next: u64 = 0
+    start: u64 = 0
+    offset: u64 = 0
+}
+
+struct WordWriter {
+    prefixes: Prefixes = Prefixes {}
+    lengths: Vec<u32> = []
+    counts: std.bytes.Bytes = std.bytes.Bytes.new()
+    list: ListBlock = ListBlock {}
+    docs: std.bytes.Bytes = std.bytes.Bytes.new()
+    positions: std.bytes.Bytes = std.bytes.Bytes.new()
+    lexicon: Lexicon = Lexicon {}
+}
+
+fn WordWriter.new() -> WordWriter { WordWriter {} }
+
+fn WordWriter.row(mut w: WordWriter, counts: [u8]) {
+    w.lengths.push(counts.len().to_u32())
+    w.counts.push_bytes(counts)
+}
+
+priv fn ListBlock.gap_block(mut p: ListBlock, n: u64, flags: u8) {
+    let high: u32 = 0
+    for i in 0..n { high |= p.gaps[i] }
+    let width = 32 - high.leading_zeros()
+    let size = (p.next - p.start + 7) >> 3
+    if size + 2 >= (n * width.to_u64() + 7) >> 3 {
+        store_low(p.gaps[..n], width, mut p.docs, flags)
+        return
+    }
+    p.docs.push_byte(flags | DENSE)
+    push_var(mut p.docs, size)
+    let at = p.docs.len()
+    p.docs.resize(at + size, 0)
+    let bits = p.docs.slice_mut(at, at + size)
+    let row: u64 = 0
+    for i in 0..n {
+        row += p.gaps[i].to_u64()
+        bits[row >> 3] |= 1u8 << (row & 7).to_u8()
+        row += 1
+    }
+}
+
+priv fn ListBlock.block(mut p: ListBlock, n: u64, mut positions: std.bytes.Bytes) {
+    p.skips.push_u32_le((p.next - 1).to_u32())
+    p.skips.push_u64_le(p.docs.len())
+    p.skips.push_u64_le(positions.len() - p.offset)
+    p.gap_block(n, if p.steps.len() == n { 0 } else { REPEATS })
+    if p.steps.len() > n {
+        push_var(mut p.docs, p.steps.len() - n)
+        let at = p.docs.len()
+        let end = at + ((p.steps.len() + 7) >> 3)
+        p.docs.resize(end, 0)
+        let bits = p.docs.slice_mut(at, end)
+        for i in 0..n {
+            let k = p.ends[i] - 1
+            bits[k >> 3] |= 1u8 << (k & 7).to_u8()
+        }
+    }
+    let first: u64 = 0
+    while first < p.steps.len() {
+        let end = std.num.min(first + POSTING_BLOCK, p.steps.len())
+        store_steps(p.steps[first..end], mut positions)
+        first = end
+    }
+    p.steps.clear()
+    p.start = p.next
+}
+
+// Runs can change within a word, but a row is always delivered whole.
+priv fn WordWriter.push(mut w: WordWriter, uses: [u64]) {
+    let i: u64 = 0
+    while i < uses.len() {
+        let row = uses[i] >> 32
+        let j = w.list.df % POSTING_BLOCK
+        w.list.gaps[j] = (row - w.list.next).to_u32()
+        w.list.next = row + 1
+        let previous: u32 = 0
+        while i < uses.len() && uses[i] >> 32 == row {
+            let position = (uses[i] & 0xffff_ffff).to_u32()
+            w.list.steps.push(position - previous)
+            previous = position
+            i += 1
+        }
+        w.list.ends[j] = w.list.steps.len()
+        w.list.df += 1
+        if j + 1 == POSTING_BLOCK { w.list.block(POSTING_BLOCK, mut w.positions) }
+    }
+}
+
+fn WordWriter.add(mut w: WordWriter, word: [u8], uses: [u64], plan: PrefixPlan, last: bool = true) {
+    w.prefixes.add(plan, word, uses)
+    if !last { w.push(uses); return }
+    let docs = w.docs.len()
+    let places = w.list.offset
+    if w.list.df == 0 && uses.len() == 1 {
+        push_var(mut w.docs, uses[0] >> 32)
+        push_var(mut w.positions, uses[0] & 0xffff_ffff)
+        w.lexicon.add(word, docs, places, 1, w.docs.len() - docs, w.positions.len() - places, true)
+        w.list.offset = w.positions.len()
+        return
+    }
+    w.push(uses)
+    let df = w.list.df
+    if df == 0 { return }
+    let single = df == 1 && w.list.steps.len() == 1
+    if single {
+        push_var(mut w.docs, w.list.next - 1)
+        push_var(mut w.positions, w.list.steps[0].to_u64())
+        w.list.steps.clear()
+    } else {
+        if df % POSTING_BLOCK != 0 { w.list.block(df % POSTING_BLOCK, mut w.positions) }
+        if df > POSTING_BLOCK { w.docs.push_bytes(w.list.skips) }
+        w.docs.push_bytes(w.list.docs)
+    }
+    w.lexicon.add(word, docs, places, df, w.docs.len() - docs, w.positions.len() - places, single)
+    w.list.df = 0
+    w.list.next = 0
+    w.list.start = 0
+    w.list.offset = w.positions.len()
+    w.list.skips.clear()
+    w.list.docs.clear()
+}
+
+fn WordWriter.append(mut w: WordWriter, other: WordWriter) {
+    w.prefixes.append(other.prefixes)
+    w.lexicon.append(other.lexicon, w.docs.len(), w.positions.len())
+    w.docs.push_bytes(other.docs)
+    w.positions.push_bytes(other.positions)
+    w.list.offset = w.positions.len()
+}
+
+fn WordWriter.finish(mut w: WordWriter, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    w.prefixes.finish(mut out)
+    let prefix = out.len() - start
+    out.push_bytes(w.counts)
+    let lengths = out.len()
+    sic.documents.write_lengths(w.lengths, mut out, prefix)
+    let docs = out.len()
+    out.push_bytes(w.docs)
+    let positions = out.len()
+    out.push_bytes(w.positions)
+    w.lexicon.finish(start, lengths, docs, positions, mut out)
+}

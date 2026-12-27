@@ -7,6 +7,8 @@ namespace sic.tasks
 struct Result {
     endings: Vec<Ending> = []
     effects: Effects = Effects {}
+    /// What the batch tells about itself besides what the queue knows.
+    stats: Vec<(str, std.json.Value)> = []
 }
 
 fn Result.done(mut r: Result, uid: u32, move details: Option<std.json.Value>) { r.endings.push(Ending { uid, status: .Succeeded, details }) }
@@ -16,7 +18,7 @@ fn Result.failed(mut r: Result, uid: u32, move details: Option<std.json.Value>, 
 }
 
 /// Does the tasks as they come, until `stop`.
-pub fn Engine.work(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+pub fn Engine.work(e: Engine) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     loop {
         let over: bool = Shared.with_mutex(e.busy) { mut b =>
             b.called_off = b.over
@@ -37,19 +39,64 @@ pub fn Engine.work(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Random,
                 true
             },
         }
-        if !again { let _ = bell.with { f => f.wait_timeout(3_600_000_000_000) } }
+        if !again {
+            bell.with { f =>
+                if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
+                e.rest(f)
+                let _ = f.wait_timeout(3_600_000_000_000)
+            }
+        }
         Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
     }
 }
 
+// The queue is empty and the last batch is durable. An enqueue or shutdown
+// rings the same bell that wakes the worker from its wait.
+fn Engine.rest(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.tasks.Tasks, std.Log } {
+    let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    for dir in open {
+        if bell.is_set() { return }
+        let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+        if move held is .Some(store) {
+            defer sic.index.Store.close(move store)
+            if (try e.merge(store, dir, bell)) is .Err(x) { std.Log.error("Merging segments: ${x.message}") }
+        }
+    }
+}
+
+priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, bell: std.sync.WaitFlag)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    while !bell.is_set() {
+        let merged = store.merge(e.options.memory) { => bell.is_set() } catch { x => fail Error.new(x.code, x.message) }
+        if !merged { return }
+        let snap = store.snapshot() catch { x => fail Error.new(x.code, x.message) }
+        let bytes = snap.bytes()
+        sic.index.Snapshot.close(move snap)
+        let _ = e.ledger.change { c =>
+            let changes: Vec<Change> = []
+            for item in c.indexes.values() {
+                if item.dir == dir {
+                    let entry = item.clone()
+                    entry.bytes = bytes
+                    changes.push(.Index { entry })
+                    break
+                }
+            }
+            (move changes, "")
+        }?
+    }
+}
+
 /// Does the next batch, if there is one.
-fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     e.make_room()?
     let .Some(g) = e.next_group()? else { return false }
     let started: i64 = now()
     let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(g.uids, started, g.reason) }
+    let tally = sic.embedders.Tally.new()
+    Shared.with_mutex(e.asked) { mut t => t = tally }
     let r = Result {}
-    match try e.carry_out(g, mut r) {
+    match try e.attempt(g, mut r) {
         .Ok(_) => (),
         .Err(x) => {
             if x.code == "aborted" {
@@ -62,10 +109,12 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
         },
     }
     let gone: Vec<u32> = e.dropped(r.effects)
+    r.stats.append_move(move e.asked_so_far())
     // The clock may have been set back.
-    e.ledger.finish(r.endings, r.effects, std.num.max(now(), started))?
+    e.ledger.finish(r.endings, r.effects, std.num.max(now(), started), object_of(r.stats.clone()))?
     for j in g.jobs { if j.file() is .Some(f) { let _ = try std.sys.Fs.remove(e.file_path(f)) } }
     if g.step == .Cancel { e.sweep_files(r.endings) }
+    e.notify(r.endings)?
     for d in gone {
         let path: str = Shared.with_mutex(e.shelf) { mut s =>
             s.drop(d)
@@ -125,7 +174,8 @@ priv fn Engine.make_room(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { 
 }
 
 /// The tasks to do next. The last cancelation comes first, then what's about more than one index.
-priv fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Error } {
+fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Error } {
+    let single: bool = e.one_at_a_time()
     // Whether the group is complete, or only tells the index.
     let first: Option<(Group, bool)> = Shared.with_mutex(e.ledger.queue) { mut q =>
         if q.open.len() == 0 { return .None }
@@ -142,7 +192,7 @@ priv fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails
                 g.uids.push(u)
                 let (job, _) = q.load(q.rows[i])?
                 g.jobs.push(job)
-                if !all && step != .Cancel { break }
+                if (!all || single) && step != .Cancel { break }
             }
             g.index = g.jobs[0].index() ?? ""
             g.reason = if all { same_kind(kind) } else { alone(g.uids[0], kind) }
@@ -162,7 +212,7 @@ priv fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails
     let entry: Option<Entry> = e.entry(index)
     let (all, exists): (u64, bool) = (Shared.with_mutex(e.ledger.queue) { mut q => q.open.len() }, entry is .Some(_) || (index == RULES_INDEX && e.has_rules()))
     let key: Option<str> = match entry { .Some(x) => x.primary.clone(), .None => .None }
-    let limits = Limits { tasks: if e.options.batching { std.num.max(e.options.batch_tasks, 1) } else { 1 }, bytes: e.options.batch_bytes }
+    let limits = Limits { tasks: if e.options.batching && !single { std.num.max(e.options.batch_tasks, 1) } else { 1 }, bytes: e.options.batch_bytes }
     let at: u64 = 0
     group(index, exists, key, limits, all) { =>
         let next: Option<(u32, Job)> = Shared.with_mutex(e.ledger.queue) { mut q => q.next_about(index, mut at)? }
@@ -196,8 +246,13 @@ fn Engine.entry(e: Engine, uid: str) -> Option<Entry> { Shared.with_mutex(e.ledg
 
 priv fn Engine.has_rules(e: Engine) -> bool { Shared.with_mutex(e.ledger.catalog) { mut c => c.rules.len() > 0 } }
 
-/// Does what the tasks of a group ask for.
-priv fn Engine.carry_out(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+/// Does what the tasks of a group ask for, unless the server has died of it too often.
+priv fn Engine.attempt(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    if e.note(g.uids)? { fail internal("An unexpected crash occurred when processing the task: the server stopped every time it was tried") }
+    e.carry_out(g, mut r)?
+}
+
+priv fn Engine.carry_out(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     match g.step {
         .Cancel => e.do_cancel(g, mut r)?,
         .Forget => e.do_forget(g, mut r),
@@ -213,7 +268,7 @@ priv fn Engine.carry_out(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs,
         .Edit => e.do_edit(g, mut r)?,
         .Dump => e.do_dump(g, mut r)?,
         .Snapshot => e.do_snapshot(g, mut r)?,
-        .Export => fail internal("not yet"),
+        .Export => e.do_export(g, mut r)?,
     }
 }
 
@@ -324,16 +379,38 @@ priv fn Engine.opened(e: Engine, g: Group, mut r: Result) -> (Entry, std.json.Va
     (entry, settings, move store)
 }
 
+/// Writes to an index that will have these settings and completes the vectors of its documents.
+fn write_filled(store: sic.index.Store, batch: sic.index.Batch, settings: std.json.Value, lenient: bool, asked: Shared<Mutex<sic.embedders.Tally>>, memory: u64) -> sic.index.Change needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.index.Error } {
+    let s = store.snapshot()?
+    let (before, fields): (sic.index.Settings, Vec<(str, u64)>) = (s.settings().to_owned(), s.distribution())
+    sic.index.Snapshot.close(move s)
+    let f = Filler.new(before, batch.settings ?? before, settings, lenient, fields) catch { x => fail sic.index.Error { code: x.code, message: x.why } }
+    store.write_with(batch, memory) { chunk => try f.fill(chunk, asked) }?
+}
+
 /// Writes to an index and notes what's in it now.
-priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch, entry: Entry, mut r: Result) -> sic.index.Change needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch, entry: Entry, settings: std.json.Value, mut r: Result) -> sic.index.Change needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.Log } fails { Error } {
     e.go_on()?
-    let change = store.write(batch, e.options.memory) catch { x => fail about(entry.uid, x) }
+    let before: u64 = stored_pages(entry, store)?
+    let change = write_filled(store, batch, settings, e.features().ignore_embedder_failure, e.asked, e.options.memory) catch { x => fail about(entry.uid, x) }
     if change.durability is .Some(x) { std.Log.error("Index `${entry.uid}`: a change may be lost if the machine stops: ${x.message}") }
     let new: Entry = entry.clone()
     new.updated = now()
     describe(mut new, store)?
+    let after: u64 = stored_pages(entry, store)?
+    if after != before {
+        let (sign, by): (str, u64) = if after > before { ("+", after - before) } else { ("-", before - after) }
+        r.stats.push(("internalDatabaseSizes", object_of([("segments", text("${format_size(after)} ($sign${format_size(by)})"))])))
+    }
     r.effects.changes.push(.Index { entry: new })
     change
+}
+
+/// The bytes of an index's segments in whole pages, as Meilisearch counts what a batch adds.
+priv fn stored_pages(entry: Entry, store: sic.index.Store) -> u64 needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot() catch { x => fail about(entry.uid, x) }
+    defer sic.index.Snapshot.close(move s)
+    (s.stored() + 4095) / 4096 * 4096
 }
 
 fn about(uid: str, e: sic.index.Error) -> Error {
@@ -350,13 +427,17 @@ fn describe(mut entry: Entry, store: sic.index.Store) needs { std.sys.Fs } fails
     entry.bytes = s.bytes()
     entry.fields = []
     entry.counts = []
+    let (vectors, embedded) = count_vectors(s)
+    entry.vectors = vectors
+    entry.embedded = embedded
     for (name, count) in s.distribution() {
+        if name == "_vectors" { continue }
         entry.fields.push(name.clone())
         entry.counts.push(count)
     }
 }
 
-priv fn Engine.do_update(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+priv fn Engine.do_update(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     let .Do { work } = g.jobs[0] else { return }
     let (primary, name): (Option<str>, Option<str>) = match work {
         .CreateIndex { index, primary } => {
@@ -366,7 +447,7 @@ priv fn Engine.do_update(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs,
         .UpdateIndex { primary, name, .. } => (primary.clone(), name.clone()),
         _ => (.None, .None),
     }
-    let (entry, _, store) = e.opened(g, mut r)?
+    let (entry, settings, store) = e.opened(g, mut r)?
     defer sic.index.Store.close(move store)
     if name is .Some(n) {
         if n != g.index {
@@ -381,7 +462,7 @@ priv fn Engine.do_update(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs,
     if primary is .Some(p) {
         let b = sic.index.Batch.new()
         b.primary = .Some(p.clone())
-        let _ = e.commit(store, b, entry, mut r)?
+        let _ = e.commit(store, b, entry, settings, mut r)?
     }
     r.done(g.uids[0], g.jobs[0].details())
 }
@@ -398,18 +479,17 @@ priv fn Engine.do_compact(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs
 }
 
 /// Clears an index, changes its settings, or both.
-priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
-    let (entry, before, store) = e.opened(g, mut r)?
+priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+    let (entry, settings, store) = e.opened(g, mut r)?
     defer sic.index.Store.close(move store)
     let b = sic.index.Batch.new()
-    let settings: std.json.Value = before.clone()
     let count: u64 = entry.documents
     if g.step != .Configure { b.clear() }
     for i in 0..g.jobs.len() {
         let .Do { work } = g.jobs[i] else { continue }
         match work {
             .Configure { settings: change, .. } => {
-                settings = changed_settings(settings, change) catch { x => fail Error.new(x.code, "Index `${g.index}`: ${x.message}") }
+                settings = changed_settings(settings, change, e.features()) catch { x => fail Error.new(x.code, "Index `${g.index}`: ${x.message}") }
                 r.done(g.uids[i], g.jobs[i].details())
             },
             // The first one finds all documents, the others none.
@@ -421,20 +501,24 @@ priv fn Engine.do_configure(e: Engine, g: Group, mut r: Result) needs { std.sys.
         }
     }
     if g.step != .Clear {
-        let wanted: sic.index.Settings = index_settings(settings)?
-        if wanted != index_settings(before)? { b.settings = .Some(wanted) }
-        r.effects.changes.push(.Settings { uid: g.index.clone(), settings: settings.clone() })
+        let now_set: sic.index.Settings = {
+            let s = store.snapshot() catch { x => fail about(entry.uid, x) }
+            defer sic.index.Snapshot.close(move s)
+            s.settings().to_owned()
+        }
+        let embedders: str = index_embedders(settings, now_set.embedders) catch { x => fail Error.new(x.code, "Index `${g.index}`: ${x.why}") }
+        let wanted: sic.index.Settings = index_settings(settings, embedders)?
+        if wanted != now_set { b.settings = .Some(wanted) }
     }
     if g.step == .Configure && b.settings is .None {
         entry.updated = now()
         r.effects.changes.push(.Index { entry })
-        return
-    }
-    let _ = e.commit(store, b, entry, mut r)?
+    } else { let _ = e.commit(store, b, entry, settings, mut r)? }
+    if g.step != .Clear { r.effects.changes.push(.Settings { uid: g.index.clone(), settings: settings.clone() }) }
 }
 
 /// Adds, updates and deletes documents in the order of the tasks.
-priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     let (entry, settings, store) = e.opened(g, mut r)?
     defer sic.index.Store.close(move store)
     let b = sic.index.Batch.new()
@@ -473,7 +557,7 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
             },
         }
     }
-    let change = e.commit(store, b, entry, mut r)?
+    let change = e.commit(store, b, entry, settings, mut r)?
     let at: u64 = 0
     let some: bool = false
     // Nothing counts as deleted before it's known what the documents go by.
@@ -485,7 +569,7 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
             known = known || (count > 0 && match o.error { .Some(x) => !x.code.starts_with("index_primary_key"), .None => true })
             let details = with_count(g.jobs[i], "indexedDocuments", o.documents)
             // A file without documents can't be wrong, whatever key it was sent with.
-            if o.error is .Some(x) && count > 0 { r.failed(g.uids[i], details, Error.new(x.code, x.message)) } else {
+            if o.error is .Some(x) && count > 0 { r.failed(g.uids[i], details, refusal(entry, x)) } else {
                 some = true
                 r.done(g.uids[i], details)
             }
@@ -495,8 +579,15 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
         }
         at += steps[i]
     }
+    // Meilisearch hands its changes from many threads to one, which may make them wait. Here nothing waits for anything.
+    if some && g.jobs.any({ j => j.kind() == .Addition }) { r.stats.insert(0, ("writeChannelCongestion", object_of([("attempts", number(g.jobs.len())), ("blocking_attempts", number(0)), ("blocking_ratio", std.json.Value.from_f64(0.0))]))) ?? () }
     // If all of them failed, nothing was written.
     if !some { let _ = r.effects.changes.pop() ?? Change.ClearRules }
+}
+
+/// Why documents were refused. What Meilisearch only finds while it's writing to an index, it tells with the name of the index.
+priv fn refusal(entry: Entry, x: sic.index.Error) -> Error {
+    if x.code == "invalid_document_geo_field" || x.code == "max_fields_limit_exceeded" && entry.fields.len() > 0 { about(entry.uid, x) } else { Error.new(x.code, x.message) }
 }
 
 priv fn distinct(keys: [str]) -> Vec<str> {
@@ -511,7 +602,7 @@ priv fn distinct(keys: [str]) -> Vec<str> {
 }
 
 /// Deletes documents only. Each task counts those that no earlier one has deleted.
-priv fn Engine.do_delete(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+priv fn Engine.do_delete(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
     let (entry, settings, store) = e.opened(g, mut r)?
     defer sic.index.Store.close(move store)
     let b = sic.index.Batch.new()
@@ -541,10 +632,63 @@ priv fn Engine.do_delete(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs,
         }
         for doc in gone.keys() { if s.key(doc) is .Some(k) { b.delete(k) } }
     }
-    if some && gone.len() > 0 { let _ = e.commit(store, b, entry, mut r)? }
+    if some && gone.len() > 0 { let _ = e.commit(store, b, entry, settings, mut r)? }
 }
 
-priv fn Engine.do_edit(e: Engine, g: Group, mut r: Result) fails { Error } { fail internal("not yet") }
+/// Runs a function on every document that a filter finds, or on all of them.
+priv fn Engine.do_edit(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
+    let .Do { work } = g.jobs[0] else { return }
+    let .Edit { filter, context, function, .. } = work else { return }
+    let (entry, settings, store) = e.opened(g, mut r)?
+    defer sic.index.Store.close(move store)
+    let b = sic.index.Batch.new()
+    let count: u64 = 0
+    let changes: bool = false
+    let s = store.snapshot() catch { x => fail about(entry.uid, x) }
+    {
+        defer sic.index.Snapshot.close(move s)
+        let found: Option<Vec<u32>> = if filter is .Some(f) { e.chosen(s, g.index, settings, f)? } else { .None }
+        if found is .Some(some) { count = some.len() } else { count = s.len() }
+        if count > 0 {
+            let script = sic.rhai.Script.read(function, context) catch { x => fail bad_edition(entry.uid, "compiling", x.message) }
+            let embedders: Vec<(str, bool)> = embedders_of(s.settings().to_owned())
+            if found is .Some(some) {
+                for doc in some { changes = edit_document(s, script, entry, embedders, doc, mut b)? || changes }
+            } else {
+                for i in 0..s.windows() { for doc in s.documents(sic.index.Window.new(i)) { changes = edit_document(s, script, entry, embedders, doc, mut b)? || changes } }
+            }
+        }
+    }
+    let details: Option<std.json.Value> = with_count(g.jobs[0], "editedDocuments", count)
+    if details is .Some(d) { details = .Some(with_member(d, "deletedDocuments", number(count))) }
+    r.done(g.uids[0], details)
+    if changes { let _ = e.commit(store, b, entry, settings, mut r)? }
+}
+
+priv fn bad_edition(uid: str, doing: str, message: str) -> Error {
+    Error.new("edit_documents_by_function_error", "Index `$uid`: Document edition runtime error encountered while $doing the function: $message")
+}
+
+/// Runs a script on one document and notes what it changed. Tells whether that's anything.
+priv fn edit_document(s: sic.index.Snapshot, script: sic.rhai.Script, entry: Entry, embedders: [(str, bool)], doc: u32, mut b: sic.index.Batch) -> bool fails { Error } {
+    let .Some(json) = s.document(doc) catch { x => fail about(entry.uid, x) } else { return false }
+    let key: str = s.key(doc) ?? ""
+    let root: std.json.Value = std.json.decode<std.json.Value>(json) ?? fail internal("A document is damaged.")
+    if embedders.len() > 0 { root = without_vectors(root, embedders) }
+    let edited = script.edit(root) catch { x => fail bad_edition(entry.uid, "running", x.message) }
+    match edited {
+        .Same => return false,
+        .Gone => b.delete(key),
+        .Other => fail Error.new("edit_documents_by_function_error", "Index `${entry.uid}`: Document editions must keep documents as objects"),
+        .Changed { doc } => {
+            let changed = std.json.Doc.parse(doc) ?? fail internal("A document is damaged.")
+            let now_key = sic.index.document_key(changed.root(), entry.primary ?? "") catch { x => fail about(entry.uid, x) }
+            if now_key != key { fail Error.new("edit_documents_by_function_error", "Index `${entry.uid}`: Document editions cannot modify a document's primary key") }
+            b.put(doc)
+        },
+    }
+    true
+}
 
 priv fn Engine.do_rules(e: Engine, g: Group, mut r: Result) {
     let rules: std.OrderedMap<str, std.json.Value> = Shared.with_mutex(e.ledger.catalog) { mut c => c.rules.clone() }

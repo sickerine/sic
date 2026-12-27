@@ -19,6 +19,12 @@ materialized tasks and trusted dump input. `Part.retrieve` returns
 only embeddings and regenerate. Exclude the internal flags from raw document
 exports as well.
 
+The segment writer puts the document number, fragment slot, flags and
+presence byte of every exact row together before the norms and vectors.
+An existence filter can read just this eight-byte column. Streaming
+`Format.append` still emits complete rows for bounded flushes. `Part.open`
+accepts both layouts and `copy_document` emits complete rows from either.
+
 - `Format { dimensions: 384, binary: false }.begin(mut buffer)?` writes the
   header. Call `format.append(Entry { doc, fragment, regenerate }, values, mut buffer)?`
   in increasing global document order. Number the vectors of a document from
@@ -94,13 +100,11 @@ of retrievable manual vectors and the path for small live sets.
   chunks of about one MiB. The live predicate takes the run number and global
   document number and must select only the winning version. Newly indexed
   documents can be searched as a small exact segment before compaction.
-- At 256 dimensions use two bits and at 512 use one. Both encode 64 bytes
-  plus a document number and two 16-bit correction factors (8 bytes).
-  At 384 the last 128 dimensions use signs,
-  giving 80 bytes plus 8. Each list adds one 8-byte offset. Each group and
-  leaf center adds dimensions + 4 bytes. A 256- or 512-dimensional table
-  adds four bytes per leaf for the mean projection. No original vectors are retained
-  in this mode.
+- New tables at 256, 384 and 512 dimensions encode 64 bytes plus a
+  document number and two 16-bit correction factors (8 bytes). Each
+  list adds one 8-byte offset. Each group and leaf center adds dimensions
+  + 4 bytes. The mean projection adds four bytes per leaf. No original
+  vectors are retained in this mode.
 
 To opt in, pass the trained table to the index's `batch.attach(name, table)`.
 The segment writer uses one bit for a calibrated 512-dimensional table
@@ -111,11 +115,19 @@ failure state. Use `clustered(bytes)` before opening an attachment. For
 compressed data call `Lists.open` with the snapshot's table. Open everything
 else with `Part.open`. An empty shared table keeps all writes exact.
 
-For explicit disk reads, issue the ranges from `lists.spans` together.
-`lists.scan_read(route, spans, blocks, mut search) { doc => live(doc) }?`
-takes one response per range in request order. Submit subsets of the ranges
-to bound the number of outstanding reads. The release fixture uses up to
-16 concurrent range requests and enables F_NOCACHE on macOS.
+For explicit disk reads, pass the sorted ranges from `lists.spans` or
+`lists.filtered` to `lists.nearest(route, spans)?`. A range covering
+several leaves goes out with the closest one. Issue a batch together.
+As each response arrives a worker can call
+`lists.scan_read(route, spans, blocks, mut local) { doc => live(doc) }?`
+on just its own range. Keep the requested number of hits in each worker.
+Combine those disjoint results with `search.include(local.results(.None))`
+and shift scores only on the final result.
+
+The release fixture issues up to 16 ranges at once. Linux receives
+WillNeed for the whole batch before any worker waits for bytes, and
+Random on the readers to avoid fetching adjacent ranges. On macOS
+the readers use F_NOCACHE for the disk measurement.
 
 ### Searching a live filter
 
@@ -139,12 +151,18 @@ full-precision scoring.
 
 ### Residual codes
 
-At 256 and 512 dimensions a newly trained table includes the mean of each
+At 256, 384 and 512 dimensions a newly trained table includes the mean of each
 leaf projected onto its routing direction. A signed Walsh-Hadamard rotation
 spreads the remaining variation over the coordinates. For two bits the
 encoder checks every transition between magnitudes one and three, keeping
 the direction with the largest cosine to the residual. For one bit only
-the sign remains.
+the sign remains. Use two bits throughout at 256 dimensions and one at 512.
+
+At 384 dimensions the rotation operates on three blocks of 128. Reflect
+the three corresponding coordinates across the plane perpendicular to
+(1,1,1) to mix the blocks without changing lengths. Keep two bits in the
+first block and signs of magnitude two in the other two. Include all
+three blocks when choosing the threshold for the first.
 
 For unit row x, mean c, residual r = x − c and signed code z in rotated
 coordinates, store s = (r·r)/(r·z) and b = c·r − s(c·z) as rounded bfloat16

@@ -1,63 +1,286 @@
 namespace sic.index
 
-// Each live row is independently decodable with the generation's model.
+// Each live row is independently decodable with the segment's model.
 // A packed table gives record lengths, followed by its relative offset.
 
-fn store_documents(rows: [Row], model: sic.documents.Model, mut out: std.bytes.Bytes) fails { Error } {
-    let lengths = Vec.with_capacity<u32>(rows.len())
+struct Records {
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    lengths: Vec<u32> = []
+}
+
+fn Records.add(mut r: Records, model: sic.documents.Model, json: str) fails { Error } {
+    let start = r.data.len()
+    if !json.is_empty() {
+        try { model.encode_clean(json, mut r.data)? } catch { _ => fail damaged("document encoding") }
+    }
+    r.lengths.push((r.data.len() - start).to_u32())
+}
+
+fn store_documents(parts: [Records], mut out: std.bytes.Bytes) {
+    let lengths: Vec<u32> = []
     let before = out.len()
-    for row in rows {
-        let start = out.len()
-        if !row.json.is_empty() {
-            try { model.encode_clean(row.json, mut out)? } catch { _ => fail damaged("document encoding") }
-        }
-        lengths.push((out.len() - start).to_u32())
+    for part in parts {
+        out.push_bytes(part.data)
+        lengths.append_copy(part.lengths)
     }
     let table = out.len() - before
     sic.documents.write_lengths(lengths, mut out)
     out.push_u64_le(table)
 }
 
-fn stored_document(data: [u8], model: sic.documents.Model, local: u32) -> str fails { Error } {
+fn record_span(data: [u8], local: u32) -> (u64, u64) fails { Error } {
     let end = data.len() - 8
     let at = std.bytes.load_u64_le(data, end)
     if at > end { fail damaged("document table") }
     let (from, to) = try { sic.documents.span(data[at..end], local)? } catch { _ => fail damaged("document length") }
     if to > at { fail damaged("document offset") }
-    let out = std.bytes.Bytes.new()
-    try {
-        model.decode(data[from..to], mut out)?
-        out.to_str()?
-    } catch { _ => fail damaged("document record") }
+    (from, to)
 }
 
-// The first full run provides a bounded sample. A small write needs no
-// training, and new segments keep using the existing model.
-fn Generation.train(mut st: Generation, dir: str, rows: [Row], budget: u64) needs { std.sys.Fs } fails { Error } {
-    if st.prepared is .Some(_) || rows.len() < 512 { return }
-    let max = std.num.min(32u64 * 1024 * 1024, budget / 2)
+priv const SAMPLE_ROWS: u64 = 20_000
+
+priv fn sample_bytes(budget: u64) -> u64 { std.num.min(32u64 * 1024 * 1024, budget / 2) }
+
+// For an input that fits in a run, spread the sample over the rows we already have.
+fn Generation.train(mut st: Generation, dir: str, rows: [Row], budget: u64, source: u64) needs { std.sys.Fs } fails { Error } {
+    if st.info.latest_model() != 0 || rows.len() < 512 { return }
+    let max = sample_bytes(budget)
     if max < 512 * 1024 { return }
     let bytes: u64 = 0
     let sample: Vec<str> = []
-    for row in rows {
+    let n = std.num.min(rows.len(), SAMPLE_ROWS)
+    for i in 0..n {
+        let row = rows[i * rows.len() / n]
         if row.json.is_empty() || row.json.len() > max - bytes { continue }
         sample.push(row.json.clone())
         bytes += row.json.len()
-        if sample.len() == 20_000 || bytes == max { break }
+        if bytes == max { break }
     }
-    if bytes < 512 * 1024 { return }
-    let learned = try { sic.documents.learn(sample)? } catch { _ => fail damaged("model training") }
-    st.attach(dir, .None, learned)?
+    st.learn(dir, sample, bytes, rows.len(), source)?
 }
 
-fn Generation.model(st: Generation) -> sic.documents.Model from { st } fails { Error } {
-    if st.prepared is .Some(p) {
-        let bytes = st.shared_model() ?? fail damaged("missing model")
-        return try { p.model(bytes)? } catch { _ => fail damaged("model identity") }
+// Long inputs can be clustered by date or document type. Read short runs of
+// whole lines throughout the file instead of learning only from its beginning.
+fn Generation.train_file(mut st: Generation, store: Store, fd: std.os.Fd, budget: u64, source: u64, stops: u64)
+    needs { std.sys.Fs } fails { Error } {
+    if budget < 4 * 1024 * 1024 { return }
+    let windows = 64u64
+    let size = sample_bytes(budget) / windows
+    let bytes = 0u64
+    let sample: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    for i in 0..windows {
+        store.check(stops)?
+        buf.clear()
+        let start = source / windows * i + (source / windows - size) / 2
+        let n = std.sys.Fs.read_at(fd, start, size, mut buf) catch { e => fail io(e) }
+        let at = buf.view_of().find_byte(0, n, '\n') + 1
+        let limit = sample.len() + SAMPLE_ROWS / windows
+        while sample.len() < limit {
+            let .Some(line) = next_line(buf, mut at) else { break }
+            if at > n { break }
+            let .Ok(row) = try line.to_str() else { return }
+            bytes += row.len()
+            sample.push(move row)
+        }
     }
-    empty_model()?
+    if sample.len() >= 512 { st.learn(store.dir, sample, bytes, sample.len(), source)? }
+}
+
+priv fn Generation.learn(mut st: Generation, dir: str, sample: [str], bytes: u64, rows: u64, source: u64)
+    needs { std.sys.Fs } fails { Error } {
+    if bytes < 512 * 1024 { return }
+    let mean = std.num.max(1u64, bytes / sample.len())
+    let expected = std.num.max(rows, source / mean)
+    // The writer diagnoses a malformed line in input order.
+    let learned = match try sic.documents.learn_for(sample, expected) {
+        .Ok(model) => move model,
+        .Err(_) => return,
+    }
+    st.attach(dir, .None, learned)?
+    st.info.trained_for = expected
+    st.info.mean_bytes = mean
+}
+
+fn Generation.model_for(st: Generation, piece: u64) -> sic.documents.Model from { st } fails { Error } {
+    st.model(st.info.pieces[piece].model)?
+}
+
+fn Generation.model(st: Generation, id: u64 = std.u64.MAX) -> sic.documents.Model from { st } fails { Error } {
+    let wanted = if id == std.u64.MAX { st.info.latest_model() } else { id }
+    if wanted == 0 { return empty_model()? }
+    for i in 0..st.info.assets.len() {
+        if st.info.assets[i].id == wanted && st.prepared[i] is .Some(p) {
+            return try { p.model(st.assets[i].view_of())? } catch { _ => fail damaged("model identity") }
+        }
+    }
+    fail damaged("missing model")
 }
 
 fn empty_model() -> sic.documents.Model from {} fails { Error } {
     try { sic.documents.Model.open([])? } catch { _ => fail damaged("empty model") }
+}
+
+priv struct Source {
+    piece: u64
+    from: u64
+    to: u64
+}
+
+// Limit both bytes and rows in flight. In particular, a batch of large
+// records must not allocate a full buffer for every worker.
+fn Generation.recode(st: Generation, places: [Place], memory: u64, pending: || -> bool, file: std.sys.AtomicFile)
+    -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let width = std.tasks.Tasks.width()
+    let limit = std.num.min(memory / 16, 8u64 << 20)
+    let target = st.info.latest_model()
+    let batch = Vec.with_capacity<Source>(width * 512)
+    let lengths = Vec.with_capacity<u32>(places.len())
+    let bytes = 0u64
+    let released = 0u64
+    let low = st.files.len()
+    let high = 0u64
+    let start = 0u64
+    while start < places.len() {
+        if pending() { return .None }
+        batch.clear()
+        let first = places[start].piece
+        let direct = st.info.pieces[first].model == target
+        let total = 0u64
+        while start < places.len() && batch.len() < width * 512 {
+            let p = places[start]
+            let (from, to) = record_span(st.segment(p.piece).records(), p.local)?
+            if !batch.is_empty() && total + (to - from) > limit { break }
+            if p.piece != first || (!batch.is_empty() && from != batch[batch.len() - 1].to) { direct = false }
+            low = std.num.min(low, p.piece)
+            high = std.num.max(high, p.piece + 1)
+            batch.push(Source { piece: p.piece, from, to })
+            total += to - from
+            start += 1
+        }
+        let size = batch.len()
+        if direct {
+            let src = st.segment(first).records()
+            file.write_all(src[batch[0].from..batch[size - 1].to]) catch { e => fail io(e) }
+            for part in batch { lengths.push((part.to - part.from).to_u32()) }
+            bytes += total
+        } else {
+            let n = std.num.min(width, (size + 63) / 64)
+            let done = std.tasks.run_workers(n) { i =>
+                try st.recode_block(batch[i * size / n..(i + 1) * size / n])
+            }
+            for result in move done {
+                let records = match move result { .Ok(r) => move r, .Err(e) => fail e }
+                file.write_all(records.data) catch { e => fail io(e) }
+                bytes += records.data.len()
+                lengths.append_copy(records.lengths)
+            }
+        }
+        // Rows advance within each input. Drop the mapped pages already
+        // copied so a merge need not keep the whole collection resident.
+        if bytes - released >= 32 << 20 || start == places.len() {
+            for i in low..high { let _ = try st.files[i].advise(.DontNeed) }
+            released = bytes
+            low = st.files.len()
+            high = 0
+        }
+    }
+    let table = std.bytes.Bytes.new()
+    sic.documents.write_lengths(lengths, mut table)
+    table.push_u64_le(bytes)
+    file.write_all(table) catch { e => fail io(e) }
+    .Some(bytes + table.len())
+}
+
+priv fn Generation.recode_block(st: Generation, batch: [Source]) -> Records fails { Error } {
+    let target = st.info.latest_model()
+    let model = st.model(target)?
+    let records = Records {}
+    let scratch = std.bytes.Bytes.new()
+    for p in batch {
+        let start = records.data.len()
+        let bytes = st.segment(p.piece).records()[p.from..p.to]
+        if st.info.pieces[p.piece].model == target {
+            records.data.push_bytes(bytes)
+        } else {
+            let old = st.model_for(p.piece)?
+            scratch.clear()
+            try {
+                old.decode(bytes, mut scratch)?
+                model.encode_clean(scratch, mut records.data)?
+            } catch { _ => fail damaged("document transcoding") }
+        }
+        records.lengths.push((records.data.len() - start).to_u32())
+    }
+    records
+}
+
+// The first request may have been only a small part of the collection.
+// Allow one order of magnitude of growth before replacing its model.
+fn Manifest.sample(m: Manifest, memory: u64) -> u64 {
+    if m.docs < 20_000 || m.docs / 9 < m.trained_for || memory <= SAMPLE_BUFFER { return 0 }
+    let mean = if m.mean_bytes == 0 { 8192u64 } else { m.mean_bytes }
+    let n = sic.documents.sample_size(m.docs, mean, memory - SAMPLE_BUFFER)
+    if n < 512 { 0u64 } else { n }
+}
+
+priv const SAMPLE_BUFFER: u64 = 16 << 20
+
+fn Generation.relearn(mut st: Generation, dir: str, n: u64, pending: || -> bool)
+    -> bool needs { std.sys.Fs } fails { Error } {
+    let trainer = sic.documents.Trainer.new(n, st.info.docs)
+    let bytes = st.feed(mut trainer, n, false, pending)?
+    if bytes == 0 || st.feed(mut trainer, n, true, pending)? == 0 || pending() { return false }
+    let learned = try { sic.documents.Trainer.finish(move trainer)? } catch { _ => fail damaged("model training") }
+    if pending() { return false }
+    st.attach(dir, .None, learned)?
+    st.info.trained_for = st.info.docs
+    st.info.mean_bytes = bytes / n
+    true
+}
+
+// Take the middle live row of each equal interval. The two passes visit
+// exactly the same documents even with holes and overlapping segments.
+priv fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, n: u64, replay: bool,
+    pending: || -> bool) -> u64 fails { Error } {
+    let scratch = std.bytes.Bytes.new()
+    let total = 0u64
+    let seen = 0u64
+    let taken = 0u64
+    let next = st.info.docs / (2 * n)
+    for i in 0..st.info.pieces.len() {
+        let s = st.segment(i)
+        let model = st.model_for(i)?
+        let end = seen + (s.docs - st.info.pieces[i].removed).to_u64()
+        let row = 0u32
+        while next < end {
+            if taken % 64 == 0 && pending() { return 0 }
+            if st.info.pieces[i].removed == 0 {
+                row = (next - seen).to_u32()
+            } else {
+                while row < s.docs {
+                    if s.alive(row) {
+                        if seen == next { break }
+                        seen += 1
+                    }
+                    row += 1
+                }
+            }
+            if row >= s.docs { fail damaged("live document count") }
+            let (old, bytes) = s.stored(row, model)?
+            scratch.clear()
+            try {
+                old.decode(bytes, mut scratch)?
+                if replay { trainer.replay_clean(scratch)? } else { trainer.add_clean(scratch)? }
+            } catch { _ => fail damaged("model sample") }
+            total += scratch.len()
+            taken += 1
+            if taken == n { break }
+            next = (2 * taken + 1) * st.info.docs / (2 * n)
+        }
+        seen = end
+        let _ = try st.files[i].advise(.DontNeed)
+        if taken == n { return total }
+    }
+    fail damaged("live document count")
 }

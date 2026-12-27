@@ -75,9 +75,16 @@ def paths(value, at="", found=None):
 class Maker:
     """Makes one case."""
 
-    def __init__(self, seed, documents=None, whole=False):
+    def __init__(self, seed, documents=None, whole=False, skip=()):
         self.random = random.Random(seed)
         self.given, self.whole = documents, whole
+        # Meilisearch finds no values of a field it could sort by, or tell apart, before it could filter by it.
+        self.unfindable = set()
+        # And `documents/fetch` loses documents whose field to sort by is there but empty.
+        self.hollow = set()
+        # Once there are documents, a change of `disableOnNumbers` leaves some of their words behind.
+        self.begun = False
+        self.topics = [topic for topic in WORDS if topic not in skip]
         self.words, self.known, self.used = [], {}, []
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
         self.current, self.other = {}, False
@@ -193,6 +200,8 @@ class Maker:
             "count": lambda: self.random.randint(0, 100000),
         }
         names = self.some(kinds, 2, 9)
+        if "author" in names and "author.name" in names and self.chance(0.9):
+            names.remove("author.name")
         return {name: (kinds[name], self.pick(1, 1, 1, 0.8, 0.4)) for name in names}
 
     def vector(self, name):
@@ -229,6 +238,8 @@ class Maker:
             self.used.append(document.get("id"))
             for path, values in paths(document).items():
                 self.known.setdefault(path, []).extend(values[:3])
+                if all(value is None or str(value).strip() == "" for value in values):
+                    self.hollow.add(path)
                 self.texts += [value for value in values if isinstance(value, str) and value.strip()]
 
     # Settings
@@ -261,7 +272,9 @@ class Maker:
         words = lambda most: [self.word() for _ in range(self.random.randint(0, most))]
         size = self.random.randint
         if name in ("displayedAttributes", "searchableAttributes"):
-            return self.pick(["*"], [self.pattern() for _ in range(size(1, 4))], self.some(self.names, 1, 5), self.some(self.names, 1))
+            some = self.pick(["*"], [self.pattern() for _ in range(size(1, 4))], self.some(self.names, 1, 5), self.some(self.names, 1))
+            # Meilisearch shows the vectors that a search asks for only if they aren't displayed.
+            return some + ["_vectors"] if name == "displayedAttributes" and self.chance(0.3) else some
         if name == "filterableAttributes":
             rules = self.some(self.names, len(self.names) // 2) + (["_geo", "_geojson"] if self.geo else [])
             for _ in range(self.pick(0, 0, 1, 2)):
@@ -298,7 +311,7 @@ class Maker:
         if name == "typoTolerance":
             return self.parts({
                 "enabled": self.chance(0.7), "disableOnWords": words(3), "disableOnAttributes": self.some(self.names, 0, 2),
-                "disableOnNumbers": self.chance(0.5),
+                **({} if self.begun else {"disableOnNumbers": self.chance(0.5)}),
                 "minWordSizeForTypos": self.parts({"oneTypo": size(0, 6), "twoTypos": size(4, 10)})})
         if name == "wordPosition":
             return self.parts({"enabled": self.chance(0.5)})
@@ -328,6 +341,9 @@ class Maker:
 
     def set(self, name):
         """A new value for a setting of index `a`."""
+        if name == "filterableAttributes":
+            before = self.allowed("sortableAttributes") + [self.current.get("distinctAttribute")]
+            self.unfindable |= set(filter(None, before)) - set(self.allowed(name))
         self.current[name] = self.setting(name)
         return self.current[name]
 
@@ -360,7 +376,7 @@ class Maker:
         if kind < 0.15 and self.place("filterableAttributes"):
             lat, lng = self.quarter(-30, 30), self.quarter(-40, 40)
             return self.pick(
-                f"_geoRadius({lat}, {lng}, {self.pick(0, 1000, 300000, 2000000)})",
+                f"_geoRadius({lat}, {lng}, {self.pick(1, 1000, 300000, 2000000)})",
                 f"_geoBoundingBox([{lat + self.pick(1, 5)}, {lng + self.pick(1, 5, 20)}], [{lat}, {lng}])",
                 f"_geoBoundingBox([{lat + 5}, {lng - 300 if lng > 0 else lng}], [{lat}, {lng + 5}])")
         if kind < 0.2 and self.place("filterableAttributes", "_geojson"):
@@ -492,6 +508,8 @@ class Maker:
 
     def facet_search(self):
         path = self.path("filterableAttributes")
+        if any((path + ".").startswith(name + ".") for name in self.unfindable):
+            path = "nope"
         body = {"facetName": path}
         if self.chance(0.75):
             value = self.random.choice(self.known.get(path) or [self.word()])
@@ -522,7 +540,7 @@ class Maker:
         if self.able("filterableAttributes", 0.3):
             body["filter"] = self.filter()
         if self.able("sortableAttributes", 0.3):
-            body["sort"] = self.sort()
+            body["sort"] = [key for key in self.sort() if key.rpartition(":")[0] not in self.hollow]
         if self.chance(0.3):
             if isinstance(body.get("filter"), list):
                 del body["filter"]
@@ -683,7 +701,7 @@ class Maker:
             self.learn(documents if len(documents) < 1000 else self.random.sample(documents, 1000))
             self.words = [word for text in self.random.sample(self.texts, min(60, len(self.texts))) for word in text.split()][:400] or ["a"]
         else:
-            topics = ["english"] + self.some(WORDS, 0, 3)
+            topics = ["english"] + self.some(self.topics, 0, 3)
             words = [word for topic in topics for word in WORDS[topic].split()]
             self.words = self.random.sample(words, min(len(words), self.pick(6, 15, 40, 100)))
             self.words += [LONG] if self.chance(0.1) else []
@@ -702,7 +720,11 @@ class Maker:
         else:
             adds = [self.add(self.pick(1, 5, 20, 60, 150)) for _ in range(self.pick(1, 1, 1, 2, 3))]
         # Settings mostly come first, but have to do the same when documents are there already.
-        self.steps = [settings, *adds] if self.chance(0.7) else [*adds, settings]
+        self.steps = [settings, *adds]
+        if self.chance(0.3):
+            self.steps = [*adds, settings]
+            settings["body"].get("typoTolerance", {}).pop("disableOnNumbers", None)
+        self.begun = True
         if self.chance(0.4):
             self.steps += [{"method": "PATCH", "path": "/indexes/b/settings", "body": self.settings("b")}]
             self.other = True
@@ -719,5 +741,6 @@ def kebab(name):
     return "".join("-" + letter.lower() if letter.isupper() else letter for letter in name)
 
 
-def make(seed, documents=None, whole=False):
-    return Maker(seed, documents, whole).make()
+def make(seed, documents=None, whole=False, skip=()):
+    """`skip` has names of WORDS to do without."""
+    return Maker(seed, documents, whole, skip).make()

@@ -2,11 +2,12 @@ namespace sic.embedders
 
 /// A REST, OpenAI or Ollama endpoint. The caller supplies the HTTP policy and clock.
 pub struct Endpoint {
+    /// The kind of embedder, as the settings name it.
+    priv source: str
     priv url: str
     priv key: str
     priv timeout: u64
     priv ceiling: u64
-    priv threshold: f32
     priv headers: std.json.Value
     priv template: Template
     pub dimensions: u64
@@ -21,7 +22,7 @@ pub fn for_use(config: std.json.Value, search: bool) -> std.json.Value {
 
 fn rest_template(config: std.json.Value) -> Template fails { sic.vector.Error } {
     Template.new(value(config, "request"), value(config, "response"),
-        config.get_view("indexingFragments").is_some() || config.get_view("searchFragments").is_some())?
+        fragment_names(config, "indexingFragments").len() + fragment_names(config, "searchFragments").len() > 0)?
 }
 
 /// Builds the transport from validated settings. Local and user-provided sources never issue requests.
@@ -29,15 +30,12 @@ pub fn Endpoint.new(config: std.json.Value, search: bool) -> Endpoint needs { st
     let c = for_use(config, search)
     let timeout = seconds("MEILI_EXPERIMENTAL_REST_EMBEDDER_TIMEOUT_SECONDS", 30)
     let ceiling = seconds("MEILI_EXPERIMENTAL_REST_EMBEDDER_MAX_RETRY_DURATION_SECONDS", 60)
-    let threshold = if search { 2.0f32 } else {
-        (std.num.parse_f64(std.sys.Env.var("MEILI_EXPERIMENTAL_EMBEDDER_ERROR_RATE_THRESHOLD") ?? "") ?? 0.20).to_f32()
-    }
     let source = text(c, "source")
     let url = text(c, "url")
     let key = text(c, "apiKey")
     let dimensions = number(c, "dimensions")
     let headers = value(c, "headers")
-    if source == "rest" { return Endpoint { url, key, headers, timeout, ceiling, threshold, dimensions, template: rest_template(c)? } }
+    if source == "rest" { return Endpoint { source, url, key, headers, timeout, ceiling, dimensions, template: rest_template(c)? } }
     let model = text(c, "model")
     let request = std.json.object()
     request.push("model", string(model))
@@ -66,7 +64,7 @@ pub fn Endpoint.new(config: std.json.Value, search: bool) -> Endpoint needs { st
         }
     } else { fail embedding_error("No HTTP endpoint for `$source`") }
     let template = Template.new(request.finish(), response.finish(), false)?
-    Endpoint { url, key, headers, timeout, ceiling, threshold, dimensions, template }
+    Endpoint { source, url, key, headers, timeout, ceiling, dimensions, template }
 }
 
 priv fn Endpoint.request(e: Endpoint, body: std.json.Value, timeout: u64) -> http.ClientRequest fails { http.InvalidHeader } {
@@ -78,17 +76,33 @@ priv fn Endpoint.request(e: Endpoint, body: std.json.Value, timeout: u64) -> htt
     req
 }
 
-priv fn service_error(code: u16, body: [u8]) -> sic.vector.Error {
-    let message = match code {
-        401 => "user error: could not authenticate against embedding server",
-        400 => "user error: sent a bad request to embedding server\n  - Hint: check that the `request` in the embedder configuration matches the remote server's API",
-        429 => "runtime error: too many requests to embedding server",
-        0 => "runtime error: could not reach embedding server",
-        _ => "runtime error: embedding server returned status $code",
+/// What a server's refusal is called.
+priv fn Endpoint.refusal(e: Endpoint, code: u16, body: [u8]) -> sic.vector.Error {
+    let reply = "\n  - server replied with `${std.text.from_utf8_lossy(body)}`"
+    let who = match e.source { "openAi" => "OpenAI", "ollama" => "Ollama", _ => "embedding" }
+    if code == 404 && e.source == "ollama" {
+        return embedding_error("user error: model not found. Meilisearch will not automatically download models from the Ollama library, please pull the model manually$reply")
     }
-    if !body.is_empty() { message.push("\n  - server replied with `${std.text.from_utf8_lossy(body)}`") }
-    if code == 401 { message.push("\n  - Hint: Check the `apiKey` parameter in the embedder configuration") }
-    embedding_error(message)
+    embedding_error(match code {
+        401 => "user error: could not authenticate against $who server$reply\n  - Hint: Check the `apiKey` parameter in the embedder configuration${if e.source == "openAi" { ", and the `MEILI_OPENAI_API_KEY` and `OPENAI_API_KEY` environment variables" } else { "" }}",
+        400 => "user error: sent a bad request to embedding server${if who == "embedding" { "\n  - Hint: check that the `request` in the embedder configuration matches the remote server's API" } else { "" }}$reply",
+        429 => "runtime error: sent too many requests to embedding server$reply",
+        _ => if code >= 500 && code < 600 { "runtime error: received internal error HTTP $code from embedding server$reply" } else { "error: received unexpected HTTP $code from embedding server$reply" },
+    })
+}
+
+priv fn unreachable(err: http.ClientError) -> sic.vector.Error {
+    let why = match err {
+        .Request { kind, .. } => match kind {
+            .PrivateAddress { .. } => "bad uri: Rejected URI",
+            .Dns { .. } => "host not found",
+            .Timeout { .. } => "timeout: global",
+            .Connect { detail } => "io: $detail",
+            _ => err.describe(),
+        },
+        _ => err.describe(),
+    }
+    embedding_error("runtime error: could not reach embedding server:\n  - $why")
 }
 
 priv fn seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
@@ -96,78 +110,107 @@ priv fn seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     std.num.min(seconds, 86400u64) * 1000
 }
 
-// Share one rate limit decision across the workers in an indexing call.
-priv struct Rate {
-    total: std.sync.Atomic<u64>
-    limited: std.sync.Atomic<u64>
-    stop: std.sync.Atomic<bool>
-    threshold: f32
+/// What has come so far of the requests that were made for one thing.
+pub struct Tally {
+    pub total: u64 = 0
+    pub failed: u64 = 0
+    /// Why the last one failed.
+    pub error: str = ""
+    /// How many were turned away because there were too many.
+    priv limited: u64 = 0
+    /// No more requests are made.
+    priv over: bool = false
+    /// Which part of the requests may be turned away before it's over.
+    priv threshold: f32 = std.f32.INFINITY
 }
 
-priv fn Rate.new(threshold: f32) -> Rate {
-    Rate { total: std.sync.Atomic.new<u64>(0), limited: std.sync.Atomic.new<u64>(0),
-        stop: std.sync.Atomic.new<bool>(false), threshold }
+/// Counts requests that are given up once too many are turned away, as is right when there are many to come.
+pub fn Tally.new() -> Tally needs { std.sys.Env } {
+    Tally { threshold: (std.num.parse_f64(std.sys.Env.var("MEILI_EXPERIMENTAL_EMBEDDER_ERROR_RATE_THRESHOLD") ?? "") ?? 0.20).to_f32() }
 }
 
-priv fn Rate.reject(r: Rate) -> bool {
-    let errors = r.limited.fetch_add(1, .Relaxed) + 1
-    let total = r.total.load(.Relaxed).to_f32()
-    if errors.to_f32() / total < r.threshold + 1.0f32 / total.sqrt() { return false }
-    r.stop.store(true, .Relaxed)
-    true
+/// Counts a request that failed and tells whether that's enough.
+priv fn Tally.fail(mut t: Tally, error: sic.vector.Error, limited: bool) -> bool {
+    t.failed += 1
+    t.error = error.why[EMBEDDING_PREFIX.len()..error.why.len()].clone()
+    if limited { t.limited += 1 }
+    let total = t.total.to_f32()
+    if t.limited.to_f32() / total >= t.threshold + 1.0f32 / total.sqrt() { t.over = true }
+    t.over
 }
 
-priv fn Endpoint.batch(e: Endpoint, rate: Rate, inputs: [std.json.Value], deadline: Option<u64>) -> Vec<Vec<f32>>
+/// What to do about an answer that's no good.
+priv enum Remedy { Stop, Again { wait: u64 } }
+
+priv fn Endpoint.once(e: Endpoint, body: std.json.Value, count: u64, timeout: u64) -> Result<Vec<Vec<f32>>, (sic.vector.Error, Remedy, bool)> needs { http.Client } {
+    let .Ok(req) = try e.request(body, timeout) else { return .Err((embedding_error("user error: invalid header"), .Stop, false)) }
+    let reply = match try http.Client.execute(req) { .Ok(r) => r, .Err(err) => return .Err((unreachable(err), .Again { wait: 0 }, false)) }
+    let code = reply.status
+    if reply.is_ok() {
+        let .Ok(response) = try std.json.Value.parse_bytes(reply.body) else { return .Err((embedding_error("runtime error: error deserializing the response body as JSON"), .Again { wait: 0 }, false)) }
+        return match try e.template.read(response, count, e.dimensions) { .Ok(rows) => .Ok(rows), .Err(x) => .Err((x, .Stop, false)) }
+    }
+    let error = e.refusal(code, reply.body)
+    if code >= 400 && code < 500 && code != 429 { return .Err((error, .Stop, false)) }
+    let wait: u64 = if code == 429 { 100 } else { 0 }
+    if code == 429 || code >= 500 {
+        let seconds: Option<u64> = try std.num.parse_u64(reply.headers.get("retry-after") ?? "")
+        if seconds is .Some(n) { wait = std.num.min(n, 86400u64) * 1000 }
+    }
+    .Err((error, .Again { wait }, code == 429))
+}
+
+priv fn Endpoint.batch(e: Endpoint, tally: Shared<Mutex<Tally>>, inputs: [std.json.Value], deadline: Option<u64>) -> Vec<Vec<f32>>
     needs { http.Client, std.sys.Clock } fails { sic.vector.Error } {
     let body = e.template.body(inputs)?
     let rng = std.rand.seeded(std.sys.Clock.now())
     let backoff: u64 = 1
-    for attempt in 0..11 {
-        if rate.stop.load(.Relaxed) { fail service_error(429, []) }
-        let _ = rate.total.fetch_add(1, .Relaxed)
+    let attempt: u64 = 0
+    loop {
+        let last = attempt == 10
+        let given_up: bool = Shared.with_mutex(tally) { mut t =>
+            if t.over && !last { return true }
+            t.total += 1
+            false
+        }
+        if given_up { fail embedding_error("error: the embedder has given up") }
         let now = std.sys.Clock.now()
         let until = deadline ?? std.u64.MAX
-        if now >= until { fail embedding_error("runtime error: embedding deadline exceeded") }
-        let remaining = std.num.max(1u64, (until - now) / 1000000)
-        let .Ok(req) = try e.request(body, std.num.min(remaining, e.timeout)) else { fail invalid("Invalid embedding request header") }
-        let delay: u64 = 0
-        let error = service_error(0, [])
-        if (try http.Client.execute(req)) is .Ok(reply) {
-            let code = reply.status
-            if reply.is_ok() {
-                if (try std.json.Value.parse_bytes(reply.body)) is .Ok(response) {
-                    return e.template.read(response, inputs.len(), e.dimensions)?
+        let remaining = if until > now { std.num.max(1u64, (until - now) / 1000000) } else { 1u64 }
+        match e.once(body, inputs.len(), std.num.min(remaining, e.timeout)) {
+            .Ok(rows) => return rows,
+            .Err(failure) => {
+                let (error, remedy, limited) = failure
+                let enough: bool = Shared.with_mutex(tally) { mut t =>
+                    if last { t.over = true }
+                    t.fail(error, limited)
                 }
-                error = embedding_error("runtime error: could not parse server response")
-            } else {
-                error = service_error(code, reply.body)
-                if code == 429 && rate.reject() { fail error }
-                if code >= 400 && code < 500 && code != 429 { fail error }
-                if code == 429 || (code >= 500 && code < 600) {
-                    let header = reply.headers.get("retry-after") ?? ""
-                    delay = if code == 429 { 100 } else { 0 }
-                    let seconds: Option<u64> = try std.num.parse_u64(header)
-                    if seconds is .Some(n) { delay = std.num.min(n, 86400u64) * 1000 }
-                }
-            }
+                let .Again { wait } = remedy else { fail error }
+                let current = std.sys.Clock.now()
+                if last || enough || current >= until { fail error }
+                let ms = std.num.min(e.ceiling, std.num.min(wait + backoff, (until - current) / 1000000))
+                std.sys.Clock.sleep(std.time.millis(((ms.to_f64() * (0.5 + 0.5 * rng.unit()))).to_i64()))
+                backoff *= 10
+            },
         }
-        if attempt == 10 { fail error }
-        let current = std.sys.Clock.now()
-        if current >= until { fail error }
-        let ms = std.num.min(e.ceiling, std.num.min(delay + backoff, (until - current) / 1000000))
-        std.sys.Clock.sleep(std.time.millis(((ms.to_f64() * (0.5 + 0.5 * rng.unit()))).to_i64()))
-        backoff *= 10
+        attempt += 1
     }
-    fail service_error(0, [])
 }
 
 /// Returns batches in input order, retrying transient failures up to a monotonic deadline in ns.
 pub fn Endpoint.embed(e: Endpoint, inputs: [std.json.Value], deadline: Option<u64>) -> Vec<Vec<f32>>
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
+    let tally = Shared.new_mutex(Tally {})
+    defer Shared.release_mutex_with(move tally) { move _ => () }
+    e.embed_with(inputs, deadline, tally)?
+}
+
+/// Does the same and counts the requests together with others.
+pub fn Endpoint.embed_with(e: Endpoint, inputs: [std.json.Value], deadline: Option<u64>, tally: Shared<Mutex<Tally>>) -> Vec<Vec<f32>>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { sic.vector.Error } {
     let width: u64 = if e.template.multiple { 10 } else { 1 }
     if inputs.is_empty() { return [] }
-    let rate = Rate.new(e.threshold)
-    if inputs.len() <= width { return e.batch(rate, inputs, deadline)? }
+    if inputs.len() <= width { return e.batch(tally, inputs, deadline)? }
     let start: u64 = 0
     let rows: Vec<Vec<f32>> = []
     while start < inputs.len() {
@@ -177,7 +220,7 @@ pub fn Endpoint.embed(e: Endpoint, inputs: [std.json.Value], deadline: Option<u6
             start += width
         }
         let batches = std.tasks.par_map_dynamic(offsets, 1, { at =>
-            try e.batch(rate, inputs[at..std.num.min(at + width, inputs.len())], deadline)
+            try e.batch(tally, inputs[at..std.num.min(at + width, inputs.len())], deadline)
         })
         for result in move batches {
             let batch = (move result)?
@@ -189,7 +232,20 @@ pub fn Endpoint.embed(e: Endpoint, inputs: [std.json.Value], deadline: Option<u6
 
 /// Probes an endpoint only when settings do not already supply a dimension.
 pub fn Endpoint.discover(mut e: Endpoint) needs { http.Client, std.sys.Clock } fails { sic.vector.Error } {
-    if e.dimensions == 0 { e.dimensions = e.batch(Rate.new(2.0f32), [string("test")], .None)?[0].len() }
+    if e.dimensions != 0 { return }
+    if e.template.fragments() {
+        fail embedding_error("user error: cannot infer `dimensions` for an embedder using `indexingFragments`.\n  - Note: Specify `dimensions` explicitly or don't use `indexingFragments`.")
+    }
+    let tally = Shared.new_mutex(Tally {})
+    defer Shared.release_mutex_with(move tally) { move _ => () }
+    match try e.batch(tally, [string("test")], .None) {
+        .Ok(rows) => e.dimensions = rows[0].len(),
+        .Err(error) => {
+            let why = error.why
+            let start = if why.starts_with(EMBEDDING_PREFIX) { EMBEDDING_PREFIX.len() } else { 0u64 }
+            fail embedding_error("runtime error: could not determine model dimensions:\n  - test embedding failed with ${why[start..]}")
+        },
+    }
 }
 
 /// Checks both remote children on the same texts before publishing composite settings.
@@ -220,4 +276,18 @@ pub fn check_composite(config: std.json.Value) -> u64
         }
     }
     index.dimensions
+}
+
+test "a refused embedding address retries before reporting the failed probe" {
+    let cfg = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Err {
+        kind: .PrivateAddress { host: "localhost", addr: "127.0.0.1" } })
+    let t = Template.new(string("{{text}}"), string("{{embedding}}"), false)?
+    let e = Endpoint { source: "rest", url: "http://localhost:9/x", key: "", timeout: 1000, ceiling: 0,
+        headers: .Null, template: t, dimensions: 0 }
+    provide { std.sys.Clock.Live, http.Client.Stub(move cfg) } {
+        let .Err(error) = try e.discover() else { assert false; return }
+        assert http.ClientStubCtrl.request_count() == 11
+        assert error.code == "vector_embedding_error"
+        assert error.why == "Error while generating embeddings: runtime error: could not determine model dimensions:\n  - test embedding failed with runtime error: could not reach embedding server:\n  - bad uri: Rejected URI"
+    }
 }

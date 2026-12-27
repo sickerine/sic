@@ -52,14 +52,19 @@ class Engine:
 
     def __init__(self, name, folder):
         self.set, self.plan, self.folder, self.data = name, SETS[name], folder, folder + "/data"
-        self.process = None
+        self.process = self.group = None
+
+    def run(self, command, **how):
+        """Starts a process in a group of its own, with none of its files in the cache."""
+        os.makedirs(self.data, exist_ok=True)
+        machine.evict(self.data)
+        self.group = machine.Group(os.path.basename(self.folder))
+        return subprocess.Popen(command, preexec_fn=self.group.enter, cwd=self.folder, env={**os.environ, **self.env()}, **how)
 
     def start(self):
-        os.makedirs(self.data, exist_ok=True)
         log = open(self.folder + "/log", "a")
         began = time.perf_counter()
-        self.process = subprocess.Popen(self.command, cwd=self.folder, stdout=log, stderr=log, env={**os.environ, **self.env()})
-        self.watch = machine.Watch(self.process.pid)
+        self.process = self.run(self.command, stdout=log, stderr=log)
         self.http = Http(self.port, self.headers)
         while not self.up():
             if self.process.poll() is not None:
@@ -77,14 +82,25 @@ class Engine:
             return False
 
     def stop(self):
-        if not self.process:
+        if not self.group:
             return
-        used = self.watch.result()
-        self.watch.over = True
-        self.process.send_signal(signal.SIGTERM)
-        self.process.wait()
-        self.process = None
+        used = self.group.result()
+        if self.process:
+            self.process.send_signal(signal.SIGTERM)
+            self.process.wait()
+        self.group.close()
+        self.process = self.group = None
         return used
+
+    def whole(self, command, **how):
+        """Runs a program to its end. Returns what it said and what it used."""
+        process = self.run(command, stdout=subprocess.PIPE, text=True, **how)
+        said = process.communicate()[0]
+        if process.returncode:
+            raise SystemExit(said[-3000:] or "failed")
+        used = self.group.result()
+        self.stop()
+        return said, used
 
     def floor(self):
         """The shortest an answer can take: a request that does nothing."""
@@ -113,10 +129,10 @@ class Engine:
         return machine.files(self.data)
 
     def evict(self):
-        machine.evict(self.files())
+        return machine.evict(self.data, self.group)
 
     def read(self):
-        return self.watch.read()
+        return self.group.read()
 
     def documents_bytes(self, sizes):
         return None
@@ -139,7 +155,8 @@ class Elasticsearch(Engine):
 
     def __init__(self, *a):
         super().__init__(*a)
-        self.command = [self.home + "/bin/elasticsearch"]
+        # It refuses to run as root.
+        self.command = ["setpriv", "--reuid", "engines", "--regid", "engines", "--clear-groups", self.home + "/bin/elasticsearch"]
         config = self.folder + "/config"
         if not os.path.exists(config):
             shutil.copytree(self.home + "/config", config)
@@ -148,9 +165,11 @@ class Elasticsearch(Engine):
                 f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: 7951\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
                 "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
                 "cluster.routing.allocation.disk.threshold_enabled: false\nhttp.max_content_length: 200mb\n")
+        os.makedirs(self.data, exist_ok=True)
+        subprocess.run(["chown", "-R", "engines:engines", self.folder], check=True)
 
     def env(self):
-        return {"ES_PATH_CONF": self.folder + "/config", "ES_JAVA_HOME": self.home + "/jdk.app/Contents/Home"}
+        return {"ES_PATH_CONF": self.folder + "/config", "ES_JAVA_HOME": self.home + "/jdk"}
 
     def up(self):
         try:
@@ -218,18 +237,12 @@ class Tantivy(Engine):
 
     def start(self):
         began = time.perf_counter()
-        self.process = subprocess.Popen([self.program, "serve", self.data], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.watch = machine.Watch(self.process.pid)
+        self.process = self.run([self.program, "serve", self.data], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.process.stdout.readline()
         self.took = time.perf_counter() - began
 
     def bulk(self, files):
-        process = subprocess.Popen([self.program, "load", self.data, *files], stdout=subprocess.PIPE, text=True)
-        watch = machine.Watch(process.pid)
-        said = process.stdout.read()
-        used = watch.result()
-        if process.wait():
-            raise SystemExit("load failed")
+        said, used = self.whole([self.program, "load", self.data, *files])
         return {**json.loads(said), **used}
 
     def floor(self):
@@ -283,23 +296,14 @@ class Quickwit(Engine):
         self.start()
         self.setup()
         self.stop()
-        began, total = time.perf_counter(), {"cpu": 0, "peak": 0, "resident": 0}
-        log = open(self.folder + "/log", "a")
+        began = time.perf_counter()
         feed = "cat " + " ".join(files) + f" | {self.home}/quickwit tool local-ingest --index docs --config {self.config}"
-        process = subprocess.Popen(["bash", "-c", "set -o pipefail; " + feed], stdout=log, stderr=log, env={**os.environ, **self.env()})
-        watch = machine.Watch(process.pid)
-        while process.poll() is None:
-            time.sleep(0.05)
-        if process.returncode:
-            raise SystemExit(open(self.folder + "/log").read()[-3000:])
+        _, used = self.whole(["bash", "-c", "set -o pipefail; " + feed], stderr=subprocess.STDOUT)
         took = time.perf_counter() - began
-        return {"searchable": took, "settled": took, **watch.result()}
+        return {"searchable": took, "settled": took, **used}
 
     def files(self):
         return [f for f in machine.files(self.data) if f.endswith(".split")]
-
-    def evict(self):
-        machine.evict(machine.files(self.data))
 
     def ask(self, q, count=False):
         w = q["words"]
@@ -325,7 +329,7 @@ class Typesense(Engine):
         super().__init__(*a)
         self.command = [f"{APPS}/typesense/typesense-server", "--data-dir", self.data, "--api-key", "k", "--api-address", "127.0.0.1",
                         "--api-port", str(self.port), "--peering-address", "127.0.0.1", "--peering-port", "7954",
-                        "--snapshot-interval-seconds", "60"]
+                        "--snapshot-interval-seconds", "20"]
 
     def setup(self):
         fields = [{"name": "text", "type": "string[]"}, {"name": "source", "type": "string", "index": False, "optional": True}]
@@ -343,9 +347,9 @@ class Typesense(Engine):
         self.spread(file, 16 << 20, send, 4)
 
     def settle(self):
-        # The log of writes holds every document once more until the next snapshot, which comes every minute.
+        # The log of writes holds every document once more until the next snapshot, which comes every 20 seconds.
         done = lambda: {f for f in machine.files(self.data + "/state/snapshot") if f.endswith("_meta")}
-        before, until = done(), time.time() + 100
+        before, until = done(), time.time() + 60
         while time.time() < until and done() == before:
             time.sleep(0.2)
         self.http.ask("POST", "/operations/db/compact")
@@ -377,12 +381,7 @@ class Manticore(Engine):
         open(config, "w").write(
             f"searchd {{\n listen = 127.0.0.1:{self.port}:http\n log = {self.folder}/searchd.log\n pid_file = {self.folder}/pid\n data_dir = {self.data}\n"
             " binlog_path = " + self.data + "\n buddy_path =\n qcache_max_bytes = 0\n max_packet_size = 128M\n}\n")
-        self.command = [f"{APPS}/manticore/bin/searchd", "--config", config, "--nodetach"]
-
-    def env(self):
-        lib = f"{APPS}/manticore/share/manticore/modules"
-        return {"FULL_SHARE_DIR": f"{APPS}/manticore/share/manticore", "LIB_MANTICORE_COLUMNAR": lib + "/lib_manticore_columnar.so",
-                "LIB_MANTICORE_SECONDARY": lib + "/lib_manticore_secondary.so", "LIB_MANTICORE_KNN": lib + "/lib_manticore_knn.so"}
+        self.command = ["searchd", "--config", config, "--nodetach"]
 
     def up(self):
         try:
@@ -406,15 +405,13 @@ class Manticore(Engine):
         columns += [f"`{f}` string" for f in self.plan["names"]] + [f"`{f}` json" for f in self.plan["lists"]]
         self.sql(f"CREATE TABLE docs ({', '.join(columns)}) rt_mem_limit='1G' min_prefix_len='2' charset_table='non_cjk' docstore_compression='lz4hc'")
 
+    def convert(self, d):
+        d["text"] = " ".join(d["text"])
+        return {"replace": {"table": "docs", "id": int(d.pop("id").lstrip("W")), "doc": d}}
+
     def load(self, file):
         def send(http, part):
-            lines = []
-            for line in part:
-                d = json.loads(line)
-                key = int(d.pop("id").lstrip("W"))
-                d["text"] = " ".join(d["text"])
-                lines.append(json.dumps({"replace": {"table": "docs", "id": key, "doc": d}}))
-            status, data = http.raw("POST", "/bulk", "\n".join(lines) + "\n", "application/x-ndjson")
+            status, data = http.raw("POST", "/bulk", b"".join(part), "application/x-ndjson")
             if status != 200 or b'"errors":false' not in data:
                 raise SystemExit(data[:500])
         self.spread(file, 8 << 20, send, 4)
@@ -442,33 +439,43 @@ class Manticore(Engine):
 
 
 class Vespa(Engine):
-    """In Docker: there's no build for the Mac."""
-    port, able, box = 7905, ALL - {"prefix", "misspelled"}, "sic-engines-vespa"
-
-    def docker(self, *a, **k):
-        return subprocess.run(["docker", *a], check=True, capture_output=True, **k).stdout
+    """Its build for Linux wants the system it's made for, so it runs inside the unpacked files of its image."""
+    port, able, ready, root = 8080, ALL - {"prefix", "misspelled"}, False, f"{APPS}/vespa/root"
 
     def start(self):
-        known = self.box in self.docker("ps", "-a", "--format", "{{.Names}}").decode().split()
+        new = not os.path.exists(self.data)
+        if new:
+            os.makedirs(self.data)
+            subprocess.run(["cp", "-a", self.root + "/opt/vespa/var/.", self.data], check=True)
+        open(self.root + "/etc/hosts", "w").write("127.0.0.1 vespa localhost\n")
+        settings = 'PATH=/opt/vespa/bin:/opt/vespa-deps/bin:/usr/bin:/bin VESPA_CLI_HOME=/tmp/.vespa VESPA_CONFIGSERVER_JVMARGS="-Xms32M -Xmx192M" VESPA_CONFIGPROXY_JVMARGS="-Xms32M -Xmx32M"'
         began = time.perf_counter()
-        if known:
-            self.docker("start", self.box)
-        else:
-            self.docker("run", "-d", "--name", self.box, "--hostname", "vespa", "-e", "VESPA_CONFIGSERVER_JVMARGS=-Xms32M -Xmx192M", "-e",
-                        "VESPA_CONFIGPROXY_JVMARGS=-Xms32M -Xmx32M", "-p", f"127.0.0.1:{self.port}:8080", "-p", "127.0.0.1:7955:19071", "vespaengine/vespa:8.804.15")
-            admin = Http(7955)
+        self.process = self.run(["unshare", "--mount", "--uts", "--pid", "--fork", "--kill-child=TERM", "bash", "-c", f"""
+            hostname vespa; cd {self.root}; mount --bind {self.data} opt/vespa/var; mount -t proc proc proc; mount --rbind /dev dev; mount --rbind /sys sys
+            exec chroot --userspec=vespa:vespa . env -i {settings} /usr/local/bin/start-container.sh"""], stdout=open(self.folder + "/log", "a"), stderr=subprocess.STDOUT)
+        self.http = Http(self.port)
+        if new:
+            admin = Http(19071)
             while True:
                 try:
                     if admin.raw("GET", "/state/v1/health")[0] == 200:
                         break
                 except OSError:
-                    admin.connection = None
-                time.sleep(0.5)
+                    time.sleep(0.5)
             self.deploy()
-        self.process, self.http = self.box, Http(self.port)
         while not self.up():
-            time.sleep(0.2)
+            time.sleep(0.05)
+        self.ready = True
         self.took = time.perf_counter() - began
+
+    def inside(self, *command, **how):
+        """Runs one of its own programs next to it."""
+        first = open(f"/proc/{self.process.pid}/task/{self.process.pid}/children").read().split()[0]
+        done = subprocess.run(["nsenter", "-t", first, "-m", "-u", "-p", "-r", "-w", "env", "PATH=/opt/vespa/bin:/opt/vespa-deps/bin:/usr/bin:/bin", "HOME=/tmp", *command],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **{"stdin": subprocess.DEVNULL, **how})
+        if done.returncode:
+            raise SystemExit(done.stdout.decode()[-3000:])
+        return done.stdout
 
     def up(self):
         try:
@@ -481,73 +488,58 @@ class Vespa(Engine):
         self.http.raw("GET", "/state/v1/health")
 
     def deploy(self):
-        a = "{ indexing: summary | attribute  attribute: fast-search  rank: filter }"
-        fields = "field id type string { indexing: summary | attribute }\n"
-        fields += "field text type string { indexing: index  index: enable-bm25  stemming: none  normalizing: none }\n"
-        fields += "field source type string { indexing: summary }\n"
-        fields += "".join(f"field {f} type long {a}\n" for f in self.plan["numbers"]) + "".join(f"field {f} type bool {{ indexing: summary | attribute }}\n" for f in self.plan["flags"])
-        fields += "".join(f"field {f}_ type string {a.replace('summary | ', 'summary | ')}\n" for f in self.plan["names"])
-        fields += "".join(f"field {f} type array<string> {a}\n" for f in self.plan["lists"])
-        schema = f"""schema doc {{ document doc {{ {fields} }}
-            fieldset default {{ fields: text }}
-            rank-profile plain inherits default {{ first-phase {{ expression: bm25(text) }} }}
-            document-summary key {{ summary id {{}} from-disk }}
-            document-summary whole {{ summary id {{}}  summary source {{}}  from-disk }} }}"""
+        def field(name, kind, *lines):
+            return f"field {name} type {kind} {{\n" + "\n".join(lines) + "\n}\n"
+        quick = ("indexing: summary | attribute", "attribute: fast-search", "rank: filter")
+        fields = field("id", "string", "indexing: summary | attribute") + field("source", "string", "indexing: summary")
+        fields += field("text", "string", "indexing: index", "index: enable-bm25", "stemming: none", "normalizing: none")
+        fields += "".join(field(f, "long", *quick) for f in self.plan["numbers"]) + "".join(field(f, "bool", quick[0]) for f in self.plan["flags"])
+        fields += "".join(field(f + "_", "string", *quick) for f in self.plan["names"]) + "".join(field(f, "array<string>", *quick) for f in self.plan["lists"])
+        schema = f"""schema doc {{\ndocument doc {{\n{fields}}}
+            rank-profile plain {{\nfirst-phase {{\nexpression: bm25(text)\n}}\n}}
+            document-summary key {{\nsummary id {{}}\n}}
+            document-summary whole {{\nsummary id {{}}\nsummary source {{}}\n}}\n}}"""
         services = """<services version="1.0"><container id="default" version="1.0"><search/><document-api/><nodes><jvm options="-Xms512M -Xmx512M"/><node hostalias="node1"/></nodes></container>
             <content id="docs" version="1.0"><redundancy>1</redundancy><documents><document type="doc" mode="index"/></documents><nodes><node hostalias="node1" distribution-key="0"/></nodes>
             <engine><proton><tuning><searchnode><summary><store><logstore><chunk><compression><type>zstd</type><level>9</level></compression></chunk></logstore></store></summary></searchnode></tuning></proton></engine></content></services>"""
-        for path, text in {"schemas/doc.sd": schema.replace(" from-disk", ""), "services.xml": services,
-                           "hosts.xml": '<hosts><host name="vespa"><alias>node1</alias></host></hosts>'}.items():
-            self.docker("exec", "-i", self.box, "bash", "-c", f"mkdir -p /tmp/app/schemas; cat > /tmp/app/{path}", input=text.encode())
-        out = subprocess.run(["docker", "exec", self.box, "bash", "-c", "vespa deploy --wait 120 /tmp/app"], capture_output=True, text=True)
-        if out.returncode:
-            raise SystemExit(out.stdout + out.stderr)
-
-    def group(self, name):
-        return self.docker("exec", self.box, "cat", "/sys/fs/cgroup/" + name).decode()
-
-    def used(self):
-        """Since the container started: processor time and the most memory, which counts cached files too."""
-        return {"cpu": int(re.search(r"usage_usec (\d+)", self.group("cpu.stat"))[1]) / 1e6, "peak": 0, "resident": int(self.group("memory.peak"))}
+        app = self.root + "/tmp/app"
+        os.makedirs(app + "/schemas", exist_ok=True)
+        for path, text in {"schemas/doc.sd": schema, "services.xml": services, "hosts.xml": '<hosts><host name="vespa"><alias>node1</alias></host></hosts>'}.items():
+            open(f"{app}/{path}", "w").write(text)
+        self.inside("vespa", "deploy", "--wait", "120", "/tmp/app")
 
     def stop(self):
-        if not self.process:
-            return
-        self.process = None
-        used = self.used()
-        self.docker("exec", self.box, "bash", "-c", "vespa-proton-cmd --local prepareRestart2 || vespa-proton-cmd --local prepareRestart || true")
-        self.docker("stop", "-t", "60", self.box)
-        return used
+        if self.group and self.process:
+            used = self.group.result()
+            if self.ready:
+                self.inside("vespa-proton-cmd", "--local", "prepareRestart2")
+            self.process.kill()
+            self.process.wait()
+            until = time.time() + 60
+            while self.group.processes() and time.time() < until:
+                time.sleep(0.05)
+            self.process = None
+            super().stop()
+            return used
+        return super().stop()
+
+    def convert(self, d):
+        d["text"] = " ".join(d["text"])
+        for n in self.plan["names"]:
+            d[n + "_"] = d.pop(n)
+        return {"put": "id:docs:doc::" + d["id"], "fields": d}
 
     def load(self, file):
-        feed = subprocess.Popen(["docker", "exec", "-i", self.box, "vespa", "feed", "-"], stdin=subprocess.PIPE, stdout=open(self.folder + "/feed.log", "w"), stderr=subprocess.STDOUT)
-        names = self.plan["names"]
-        with open(file, "rb") as f:
-            for line in f:
-                d = json.loads(line)
-                d["text"] = " ".join(d["text"])
-                for n in names:
-                    d[n + "_"] = d.pop(n)
-                feed.stdin.write(json.dumps({"put": "id:docs:doc::" + d["id"], "fields": d}).encode() + b"\n")
-        feed.stdin.close()
-        if feed.wait():
-            raise SystemExit(open(self.folder + "/feed.log").read()[-2000:])
+        self.inside("vespa", "feed", "-", stdin=open(file, "rb"))
 
     def settle(self):
-        self.docker("exec", self.box, "vespa-proton-cmd", "--local", "triggerFlush")
+        self.inside("vespa-proton-cmd", "--local", "triggerFlush")
 
     def files(self):
-        return []
+        return machine.files(self.data + "/db/vespa/search")
 
-    def sizes(self):
-        out = self.docker("exec", self.box, "bash", "-c", "cd /opt/vespa/var/db/vespa/search && du -B1 -a . | sort -k2").decode()
-        return {l.split("\t")[1]: int(l.split("\t")[0]) for l in out.splitlines()}
-
-    def evict(self):
-        self.docker("exec", self.box, "bash", "-c", "find /opt/vespa/var/db/vespa/search -type f -exec dd if={} iflag=nocache count=0 status=none \\;")
-
-    def read(self):
-        return sum(int(x) for x in re.findall(r"rbytes=(\d+)", self.group("io.stat")))
+    def documents_bytes(self, sizes):
+        return sum(s for f, s in sizes.items() if "/summary/" in f)
 
     def ask(self, q, count=False):
         w = q["words"]
@@ -572,7 +564,7 @@ class Vespa(Engine):
 class Meilisearch(Engine):
     """Takes the original documents. Always looks for typos, and the last word is always the start of one."""
     port, able, ready, raw = 7906, ALL, "/health", True
-    program = os.path.expanduser("~/.cache/sic/bin/meilisearch-macos-apple-silicon")
+    program = f"{APPS}/meilisearch/meilisearch"
     names = {"openalex": {"year": "publication_year", "cited": "cited_by_count", "oa": "open_access.is_oa", "field": "primary_topic.field.display_name"},
              "movies": {"date": "release_date"}, "hackernews": {}}
     searchable = {"movies": ["title", "overview"], "hackernews": ["title"], "openalex": ["title", "abstract", "authorships.author.display_name"]}
@@ -615,7 +607,7 @@ class Meilisearch(Engine):
 
 
 class Sic(Meilisearch):
-    port, program = 7907, os.environ.get("SIC", "")
+    port, program = 7907, f"{APPS}/sic/sic"
 
 
 ENGINES = {c.__name__.lower(): c for c in (Elasticsearch, Tantivy, Quickwit, Typesense, Manticore, Vespa, Meilisearch, Sic)}
