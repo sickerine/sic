@@ -24,6 +24,9 @@ priv const WINDOW: u64 = 1 << 23
 priv const IN_MEMORY: u64 = 1 << 18
 /// A gzip head without a name or a time.
 priv const GZIP_HEAD: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
+/// What a flush leaves at the end of deflate, and the block that ends a stream after it.
+priv const FLUSHED: [u8; 4] = [0, 0, 0xff, 0xff]
+priv const LAST_BLOCK: [u8; 2] = [3, 0]
 
 pub struct Source {
     /// What has arrived and hasn't been looked at, from `at` on. The next request may follow.
@@ -46,6 +49,9 @@ pub struct Source {
     /// The checksum of what was unpacked of deflate, and the last four bytes that came, which have to say the same.
     priv sum: u32 = 1
     priv tail: std.bytes.Bytes
+    /// How many bytes at the end of `raw` aren't the client's, and whether unpacking may give more without the next byte.
+    priv added: u64 = 0
+    priv more: bool = false
     /// Where a Brotli body waits, which can only be unpacked whole, and how much of it is there.
     priv spool: str
     priv spooled: u64 = 0
@@ -177,8 +183,12 @@ priv fn Source.enter_deflate(mut s: Source, mut raw: std.bytes.Bytes, more: bool
     raw.push_bytes(s.tail.view_range(0, sure))
     s.tail.consume(sure)
     if !more {
-        if s.tail.len() < 4 { fail s.corrupted("corrupt deflate stream") }
+        let before = raw.len()
+        raw.push_bytes(s.tail.view_of())
+        let own = raw.len()
+        if raw.view_range(before, own) == FLUSHED { raw.push_bytes(LAST_BLOCK) }
         raw.push_bytes([0, 0, 0, 0, 0, 0, 0, 0])
+        s.added = raw.len() - own
         s.closed = true
     }
     s.loaded = true
@@ -186,34 +196,44 @@ priv fn Source.enter_deflate(mut s: Source, mut raw: std.bytes.Bytes, more: bool
 
 /// Unpacks a piece of what has arrived.
 priv fn Source.step(mut s: Source, mut plain: Vec<u8>) fails { sic.tasks.Error } {
-    let taken: u64 = 0
     if s.packing == .Zstd {
         let .Some(d) = s.unzstd.take() else { s.unpacked = true; return }
-        taken = (d.push_bounded(s.raw.view_of(), STEP, mut plain) catch { _ => fail s.corrupted("corrupt deflate stream") }).0
+        let taken = (d.push_bounded(s.raw.view_of(), STEP, mut plain) catch { _ => fail s.corrupted("corrupt deflate stream") }).0
         s.unzstd = .Some(move d)
-    } else {
-        let .Some(d) = s.unzip.take() else { s.unpacked = true; return }
-        let wrong: Option<std.compress.gzip.Error> = .None
-        try { taken = d.push_bounded(s.raw.view_of(), STEP, mut plain)?.0 } catch { x => wrong = .Some(x) }
-        if s.packing == .Deflate { s.sum = std.compress.deflate.adler32_from(s.sum, plain) }
-        if wrong is .Some(x) {
-            // Where gzip has its checksum, deflate has another, and the one it was given is wrong.
-            if x == .ChecksumMismatch && s.closed && s.sum == std.bytes.load_u32_be(s.tail.view_of(), 0) {
-                s.unpacked = true
-                return
-            }
-            fail s.unzip_error(x)
-        }
-        s.unzip = .Some(move d)
+        s.raw.consume(taken)
+        s.loaded = plain.len() > 0 || s.raw.len() > 0
+        return
     }
-    s.raw.consume(taken)
-    s.loaded = plain.len() > 0 || s.raw.len() > 0
-    if s.closed && s.given == 0 && s.sum == 1 && std.bytes.load_u32_be(s.tail.view_of(), 0) == 1 {
-        // Of nothing it's right.
+    let .Some(d) = s.unzip.take() else { s.unpacked = true; return }
+    // The end of deflate goes in byte by byte, to see which one ends it.
+    let end = s.tail.len() + s.added
+    let n = if !s.closed { s.raw.len() } else if s.more { 0 } else if s.raw.len() > end { s.raw.len() - end } else { std.num.min(1, s.raw.len()) }
+    let wrong: Option<std.compress.gzip.Error> = .None
+    try { let _ = d.push_bounded(s.raw.view_range(0, n), STEP, mut plain)? } catch { x => wrong = .Some(x) }
+    s.raw.consume(n)
+    if s.packing == .Deflate { s.sum = std.compress.deflate.adler32_from(s.sum, plain) }
+    // Where gzip has its checksum and the size, four bytes each, deflate has another or what was added, which is only right of nothing.
+    let after: u64 = if wrong == .Some(.ChecksumMismatch) { 4 } else if wrong is .None && d.is_finished() { 8 } else { 0 }
+    if s.closed && after > 0 {
+        if !s.ended_well(after) { fail s.corrupted("corrupt deflate stream") }
         s.unpacked = true
         return
     }
+    if wrong is .Some(x) { fail s.unzip_error(x) }
+    s.unzip = .Some(move d)
+    s.more = plain.len() > 0
+    s.loaded = s.more || s.raw.len() > 0
     if !s.loaded && s.closed { fail s.corrupted("corrupt deflate stream") }
+}
+
+/// Whether deflate ended where it may, some bytes ago: before its checksum, or what there is of it, or right after a flush.
+/// Everything the client packed is there then.
+priv fn Source.ended_well(s: Source, after: u64) -> bool {
+    let rest = s.raw.len() + after
+    if rest < s.added { return s.tail.view_of() == FLUSHED && rest + LAST_BLOCK.len() == s.added }
+    let rest = rest - s.added
+    let sum: [u8; 4] = [(s.sum >> 24).to_u8(), (s.sum >> 16 & 255).to_u8(), (s.sum >> 8 & 255).to_u8(), (s.sum & 255).to_u8()]
+    rest <= s.tail.len() && s.tail.view_range(s.tail.len() - rest, s.tail.len()) == sum[0..rest]
 }
 
 /// Makes sure that a body is whole, and gives what's left of it.

@@ -79,7 +79,9 @@ single words. The last strategy skips the later join and the second title
 gets 4/7 for proximity. Adding `red deer` leaves a candidate to try the
 join on, so the same second title gets 7/7.
 
-Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
+Set `Settings.cutoff_ms` for a search cutoff. A federation supplies the same
+`Query.started` time in monotonic nanoseconds for every search of one index.
+Separate searches start their own clocks. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
 `Answer.degraded` is true. The threshold still applies to that partial score.
 If time runs out during a ranking pass, its partial order is discarded and the

@@ -48,6 +48,12 @@ Each failure is made as small as possible and written to a file, which `--replay
 
 It holds that many uploads open that send a little at a time, and answers that aren't read, with searches, uploads and changes of settings in between that have to stay quick. It ends with clients that hang up and a server that's killed, which may leave no files behind.
 
+## An hour of use
+
+    server/endurance.py BINARY --minutes 60 --records 50000
+
+Eight clients search in every way while records come and go, settings change, indexes swap places, dumps and snapshots are made, and other clients vanish halfway. How much there is stays the same, so whatever keeps growing is a leak. Every minute it prints memory, open files, connections, threads, disk and the time of 100 fixed searches, and in the end it compares every document with what was sent. A second server that's left alone gets the same minute of searches at the start and at the end, to tell its age from a busy machine. It works for Meilisearch too.
+
 ## Checking the checks
 
 `faulty.py` is Meilisearch with a known fault. All three have to find it:
