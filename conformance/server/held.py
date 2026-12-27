@@ -82,7 +82,8 @@ def family(pid):
 
 
 def files():
-    return sum(len(f) for _, _, f in os.walk(f"{folder}/db"))
+    """The uploads on disk. Segments come and go on their own."""
+    return len(os.listdir(f"{folder}/db/files"))
 
 
 def upload(i, rows):
@@ -182,6 +183,9 @@ for rows, name in ((20, "short"), (20_000, "long")):
     count = ask("GET", "/indexes/held/stats")[1]["numberOfDocuments"]
     note("every document is there", count == a.held * rows, f"{count} of {a.held * rows}")
     done(ask("DELETE", "/indexes/held"))
+    time.sleep(1)
+    left = len(os.listdir(f"{folder}/db/indexes"))
+    note("a deleted index leaves no files", left == 1, f"{left} left with one index")
 
 held = []
 for i in range(a.held):
