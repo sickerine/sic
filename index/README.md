@@ -87,6 +87,7 @@ A live document with no selected fields returns true and writes `{}`.
 s.df(word: str) -> u64
 s.adjacent(left: str, right: str, by_attribute: bool) -> u64
 s.prefix(word: str) -> Vec<str>
+s.frequent_prefix(word: str) -> bool
 s.typos(word: str, prefix: bool, max: u8) -> Typos
 s.typo_postings(word: str, prefix: bool, max: u8) -> Postings
 s.postings(word: str) -> Postings
@@ -95,6 +96,7 @@ s.prefix_postings(word: str) -> Postings
 s.positions(word: str, doc: u32) -> Vec<Position>
 
 p.is_empty() -> bool
+p.summarized() -> bool
 p.df() -> u64
 p.select(tag: u32)
 p.bitmap(s: Snapshot, w: Window) -> Vec<u64>
@@ -127,6 +129,17 @@ occurrences. The callback gets document, tag, field and position in any order of
 `field_bitmap` restricts matches to one field. `first_bitmap` checks for position zero in
 one field or any field (`.None`). With `single`, the same field must contain only one word.
 All four calls ignore the cursor position and leave it unchanged.
+
+`frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
+the literal, across the snapshot. A prefix qualifies at 100 spellings and at most four UTF-8 bytes.
+
+`summarized` tells the caller when a broad prefix has stored sets for the extensions.
+These speed up `bitmap`, `first_bitmap(s, w, .None, false)` and `field_bitmap` on the first
+searchable field. The literal retains its own posting list. The writer samples the vocabulary
+to choose initial letters, then fills each set exactly as occurrences pass through the merge.
+Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
+The directory and all maps together take at most 16 bytes per row. Older segments and
+unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
 
 A cursor moves forward. `seek` parks on the first document at or after the requested number, or
 stays on the current one if already there or beyond. `positions` replaces the output with its
