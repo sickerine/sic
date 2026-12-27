@@ -310,6 +310,10 @@ can skip that work. Merges copy the live vector rows in document order.
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model.
+A model written before SIC.S9.1 is only read. New records do without one until
+there are enough of them, or until the next quiet moment, when the index learns a
+new model once. Merges then write older records with it too, and the older model
+goes when no segment has it anymore.
 The immutable model file belongs to the generation and all its segments.
 
 Segments have no checksum yet. Opening one checks its size, its format and where its
@@ -321,8 +325,7 @@ The built-in embedder trains one automatically when none has been supplied.
 A table cannot change while any lists depend on it. Each detail file belongs
 to one segment and is published in the same manifest with its checksum.
 A small commit leaves its syncs to the caller's log too, and room for a
-merge counts it. Segments with such lists start with SEV8 and NUV8, which
-older versions refuse to open; all others are as they were.
+merge counts it.
 Updates with unchanged text reuse both records. A merge drops removed
 rows in both files in the same order. For these vectors the document
 reader returns empty component lists internally. The server regenerates
