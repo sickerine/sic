@@ -381,6 +381,7 @@ test "rank filters whole word and typo buckets before loading positions" (seed: 
         let s: Reader<Memory> = Reader { snapshot, tokenizer, columns }
         for text in ["th", "the", "the re", "red ap", "the red apple", "the red a", "the the", "the a", "the red ",
             "tgere red missing", "aplpe the missing", "the red apqle ", "the sun flower", "the violet", "the zzz app",
+            "aplpe aplpe ", "apple apple ",
             "\"the red\"", "\"the red apple\"", "\"apple apple\"", "\"the\"", "\"apple read\""] {
             let q = Query { q: text.clone(), offset: seed % 4, limit: 9 }
             q.strategy = ["last", "all", "frequency"][(seed / 4) % 3].clone()
@@ -526,9 +527,14 @@ test "rank keeps the best field and column ties for a common prefix" (seed: u64)
         let b = sic.index.Batch.new()
         b.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
         let records: Vec<Record> = []
+        let word = if seed % 4 == 0 { "of" } else { "a" }
+        let titles = if word == "of" {
+            ["red of", "often", "low of", "low low low of", "blue", "red of", "blue office", "often of"]
+        } else {
+            ["a", "amber", "low apple", "low low low low low ax", "blue", "red a", "blue apple", "a red"]
+        }
         for i in 0..384 {
             let r = std.hash.mix64(seed ^ i)
-            let titles = ["a", "amber", "low apple", "low low low low low ax", "blue", "red a", "blue apple", "a red"]
             let title = titles[r % 8]
             let body = titles[(r / 8) % 8]
             records.push(Record { title: title.clone(), body: body.clone(), price: (r / 64 % 9).to_f64() })
@@ -545,7 +551,7 @@ test "rank keeps the best field and column ties for a common prefix" (seed: u64)
         if seed % 3 != 0 { columns.minimum = .Some((seed % 9).to_f64()) }
         let s: Reader<Memory> = Reader { snapshot, tokenizer, columns }
         for order in ["", "price:desc", "price:asc"] {
-            let q = Query { q: "a", offset: seed % 13, limit: 19 }
+            let q = Query { q: word.clone(), offset: seed % 13, limit: 19 }
             q.strategy = ["last", "all", "frequency"][(seed / 3) % 3].clone()
             if !order.is_empty() { q.sort = [order.clone()] }
             let fast = search(s, settings, q)
@@ -719,6 +725,40 @@ test "rank reads a broad final prefix only on paths reaching the last word" {
     }
 }
 
+test "a possible whole field cannot displace an earlier literal tie" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("starts")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let first = 64 + r.below(64)
+        let later = 192 + r.below(64)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["a", "b", "c", "d", "e", "f", "g", "h", "i"] })
+        for id in 0..1200 {
+            if id < 6 { batch.put("{\"id\":$id,\"b\":\"foo bar\"}") }
+            else if id == first { batch.put("{\"id\":$id,\"a\":\"foo bar\"}") }
+            else if id == later {
+                // The last two fields share a bit. Only the unrelated word fills a field.
+                batch.put("{\"id\":$id,\"a\":\"foo bar\",\"b\":\"w\",\"c\":\"w\",\"d\":\"w\",\"e\":\"w\",\"f\":\"w\",\"g\":\"w\",\"h\":\"foo baz\",\"i\":\"y\"}")
+            } else { batch.put("{\"id\":$id,\"a\":\"x foo\"}") }
+        }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let tokenizer = settings.splitter()
+        let s: Reader<Plain> = Reader { snapshot, tokenizer, columns: Plain {} }
+        for text in ["foo", "foo "] {
+            let q = Query { q: text.clone(), limit: 1 }
+            let fast = run(s, settings, q, 1)
+            q.threshold = .Some(0.0)
+            let full = search(s, settings, q)
+            assert full.hits[0].doc.to_u64() == first
+            assert std.json.encode(fast) == std.json.encode(full)
+        }
+    }
+}
+
 test "rank keeps a later literal even when a prefix wins proximity in another field" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = sic.index.Store.open("db")?
@@ -728,6 +768,7 @@ test "rank keeps a later literal even when a prefix wins proximity in another fi
         for i in 0..65536 {
             if i < 8 { batch.put("{\"id\":$i,\"title\":\"in town\"}") }
             else if i < 16 { batch.put("{\"id\":$i,\"title\":\"go in town\"}") }
+            else if i < 256 { batch.put("{\"id\":$i,\"title\":\"town\"}") }
             else { batch.put("{\"id\":$i}") }
         }
         batch.put("{\"id\":65536,\"title\":\"in town\",\"body\":\"t\"}")
@@ -745,6 +786,12 @@ test "rank keeps a later literal even when a prefix wins proximity in another fi
             let full = search(s, settings, q)
             assert full.hits[0].doc == (if text == "in t" { 65536 } else { 65537 })
             assert std.json.encode(fast) == std.json.encode(full)
+            // Plain compares every row equal. A later row can still
+            // win on exactness after the column tie.
+            q.sort = ["price:desc"]
+            let tied = search(s, settings, q)
+            q.threshold = .None
+            assert std.json.encode(run(s, settings, q, 1)) == std.json.encode(tied)
         }
     }
 }
@@ -764,6 +811,135 @@ test "rank probes the end of a split across the bucket for a frequent prefix" {
                 if hit.doc == 0 { assert hit.details[2].rank == (if shared { 4 } else { 1 }) }
             }
             assert std.json.encode(answer) == std.json.encode(run(s, settings, q, 1))
+        }
+    }
+}
+
+test "rank settles a sorted prefix across pieces with ties and deleted rows" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let records: Vec<Record> = []
+        let words: Vec<str> = []
+        for i in 0..24 { words.push("read$i") }
+        let body = std.text.join(words, " ")
+        for piece in 0..2 {
+            let batch = sic.index.Batch.new()
+            if piece == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] }) }
+            for j in 0..160 {
+                let i = piece * 160 + j
+                let r = std.hash.mix64(seed ^ i)
+                let title = ["other", "re", "red apple", "word red"][r % 4]
+                let prices: u64 = if seed % 2 == 0 { 128 } else { 5 }
+                records.push(Record { title: title.clone(), body: body.clone(), price: (r / 4 % prices).to_f64() })
+                batch.put("{\"id\":$i,\"title\":\"$title\",\"body\":\"$body\"}")
+            }
+            let _ = store.write(batch, 1_000_000)?
+        }
+        let change = sic.index.Batch.new()
+        for i in 0..16 { change.delete("${i * 20 + seed % 20}") }
+        let _ = store.write(change, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.maximum = 100
+        let tokenizer = settings.splitter()
+        let columns = Memory.new(records, settings)
+        let s: Reader<Memory> = Reader { snapshot, tokenizer, columns }
+        for rule in ["price:asc", "price:desc"] {
+            let q = Query { q: "re", limit: 2, sort: [rule.clone()] }
+            let fast = search(s, settings, q)
+            q.threshold = .Some(0.0)
+            assert std.json.encode(fast) == std.json.encode(search(s, settings, q))
+        }
+    }
+}
+
+test "rank only reuses attribute pairs that the words rule actually looked up" {
+    let settings = Settings { fields: [0], rules: ["wordPosition", "proximity"], by_attribute: true }
+    let rows: Vec<Record> = [Record { title: "red fox fox blue", body: "" }, Record { title: "other red fox", body: "" }]
+    for extra in 0..3 {
+        if extra == 1 { rows.push(Record { title: "red deer", body: "" }) }
+        if extra == 2 { rows.push(Record { title: "red blue", body: "" }) }
+        let s = Memory.new(rows, settings)
+        for strategy in ["last", "all", "frequency"] {
+            let q = Query { q: "red fox fox ", strategy: strategy.clone() }
+            let page = search(s, settings, q)
+            assert page.hits[1].doc == 1
+            let expected: u64 = if strategy == "last" && extra == 0 { 4 } else { 7 }
+            assert page.hits[1].details[page.hits[1].details.len() - 1].rank == expected
+            assert std.json.encode(page) == std.json.encode(run(s, settings, q, 1))
+        }
+        // An empty condition before the last word cuts off the join.
+        let q = Query { q: "red fox fox blue yellow green " }
+        let page = search(s, settings, q)
+        let rank: u64 = if extra == 2 { 7 } else { 4 }
+        assert page.hits[1].doc == 1 && page.hits[1].details[2].rank == rank
+        assert std.json.encode(page) == std.json.encode(run(s, settings, q, 1))
+    }
+}
+
+test "rank keeps frequency ties in the bitmap search after dropping earlier words" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        let records: Vec<Record> = []
+        // Tea occurs more often than red, and fox less often than
+        // either. The two paths through fox compete after one drop.
+        for i in 0..100 {
+            let title = if i < 2 { "tea red fox" } else if i < 42 { "tea" }
+                else if i < 52 { "tea fox" } else if i < 72 { "red" }
+                else { ["red fox", "a red fox", "fox red", "fox only red"][(i + seed % 4) % 4] }
+            batch.put("{\"id\":$i,\"title\":\"$title\"}")
+            records.push(Record { title: title.clone(), body: "", price: (i % 7).to_f64() })
+        }
+        let _ = store.write(batch, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let tokenizer = settings.splitter()
+        let columns = Memory.new(records, settings)
+        let s: Reader<Memory> = Reader { snapshot, tokenizer, columns }
+        for text in ["tea red ", "tea r", "red tea fox ", "tea red fox ", "red fox tea "] {
+            let q = Query { q: text.clone(), strategy: "frequency", offset: seed % 4, limit: 7 }
+            if seed % 2 == 1 { q.sort = ["price:desc"] }
+            let p = prepared(s, settings, parse(tokenizer, q, settings), Plan {}, true)
+            let job = bucket_plan(s, snapshot, settings, q, move p, rules(settings, q, false), 12, settings.begin())
+            let fast = job.buckets(s, snapshot, settings, q, false) { _, _ => () }
+            assert fast.is_some()
+            q.threshold = .Some(0.0)
+            assert std.json.encode(fast ?? Answer {}) == std.json.encode(search(s, settings, q))
+        }
+    }
+}
+
+test "rank looks up exact field names when a query restricts its search to a child field" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { exact: ["cast"] })
+        batch.put("{\"id\":1,\"cast\":[{\"name\":\"Falls\"}]}")
+        let _ = store.write(batch, 1_000_000)?
+        for i in 0..3 {
+            if i != 0 {
+                let update = sic.index.Batch.new()
+                if i == 1 { update.put("{\"id\":2,\"tags\":[\"Falls\"]}") }
+                else { update.settings = .Some(sic.index.Settings { exact: ["cast.name"] }) }
+                let _ = store.write(update, 1_000_000)?
+            }
+            let snap = store.snapshot()?
+            defer sic.index.Snapshot.close(move snap)
+            let q = Query { q: "fllls" }
+            let all = plain(snap, q)
+            if i == 0 { assert all.total == 0 }
+            else { assert all.total == 1 && all.hits[0].doc == 1 }
+            q.fields = .Some([snap.field("cast.name") ?? std.u16.MAX])
+            let child = plain(snap, q)
+            if i == 1 { assert child.total == 1 && child.hits[0].doc == 0 }
+            else { assert child.total == 0 }
         }
     }
 }

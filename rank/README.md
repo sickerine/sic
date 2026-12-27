@@ -66,6 +66,13 @@ For a sequence of related queries over the same snapshot, `batch(source, setting
 carries the preceding query's derivations forward for unchanged words and joins. It expands
 the final word again when it becomes a completed word. Attribute precision disables reuse
 because the pairs examined while splitting words affect later proximity costs.
+With attribute precision, Meilisearch caches each directed pair in the first
+bucket that asks for it. A split lookup can populate that cache for the whole
+index. For example, search for `red fox fox ` with wordPosition then proximity.
+If the two titles are `red fox fox blue` and `other red fox`, both satisfy the
+single words. The last strategy skips the later join and the second title
+gets 4/7 for proximity. Adding `red deer` leaves a candidate to try the
+join on, so the same second title gets 7/7.
 
 Set `Settings.cutoff_ms` for a search cutoff. On expiry before a rule the remaining
 documents in that bucket keep internal number order, the details end in `skipped` and
@@ -119,7 +126,11 @@ only where the selection bitmap has a bit set. If the tie is too large
 for the pool, a full page made from the cheapest spelling of each
 remaining word can have a single surviving path. The scorer keeps the
 best hits from each window while preserving the typo maximum from all
-paths that won on words. Other ties go back to the regular bucket evaluator.
+paths that won on words. For a large frequency tie, the winning paths
+can omit different words. Keep those paths, exclude documents already
+ranked and read positions only for the tie in each window. This lets
+the regular bucket evaluator resume at typo with the original word
+positions, without recounting frequencies.
 
 For one prefix, enough literal matches at position zero in the highest
 priority field can settle a page. An extension can promote a literal match

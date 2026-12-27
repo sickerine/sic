@@ -91,8 +91,10 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
     // With perfect proximity and field rank, the first word alone
     // bounds the position cost from below. Its field and position
     // can come from different occurrences. With only one field the
-    // first pass can afford another position bucket.
+    // first pass can afford another position bucket. For more fields
+    // only try the extra pass if a summary can check the right field.
     if p.count == 2 && edits == 0 && job.order.len() >= typo + 4 && job.order[typo + 3] == "wordPosition" &&
+        (settings.fields.len() == 1 || p.cursors[p.cursors.len() - 1].summarized()) &&
         job.order[typo + 1] == "proximity" && job.order[typo + 2] == "attributeRank" &&
         !settings.fields.is_empty() && settings.weight(0) == 0 && (settings.fields.len() == 1 || settings.weight(1) != 0) &&
         p.terms[0].start == 0 {
@@ -163,6 +165,9 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         p.terms[0].end == p.terms[1].start && !settings.by_attribute
     let early_pairs = p.count > 2 && start < job.order.len() && job.order[start] == "proximity" &&
         !settings.by_attribute && p.cursors[p.cursors.len() - 1].summarized()
+    let sorted = check_pair && sort == start + 2 && job.order[start + 1] == "attributeRank" &&
+        settings.fields.len() > 1 && settings.weight(0) == 0 && settings.weight(1) != 0 &&
+        p.cursors[p.cursors.len() - 1].summarized()
     let exact_last = first && job.order.len() == start + 5 && job.order[start + 3] == "exactness" &&
         job.order[start + 4] == "exactWords" && literal.words.len() == 2
     let top = Top {}
@@ -191,6 +196,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 }
             }
         }
+        let ranked = sorted && top.best.len() == k && top.best[k - 1].costs[start] == 0 &&
+            top.best[k - 1].costs[start + 1] == 0
         for t in p.terms {
             if first && t.first == 0 {
                 let early = Vec.filled<u64>(1024, 0)
@@ -208,7 +215,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             }
             // The final word must also be in the best field. Use the
             // stored prefix set before asking for any of its positions.
-            let field = first && settings.fields.len() > 1 && p.cursors[t.forms[t.forms.len() - 1].words[0]].summarized()
+            let field = ranked || first && settings.fields.len() > 1
             let union = Vec.filled<u64>(1024, 0)
             for f in t.forms {
                 let cursor: view sic.index.Postings = p.cursors[f.words[0]]
@@ -218,6 +225,21 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             for j in 0..1024 { bits[j] &= union[j] }
         }
         if !bits.any({ x => x != 0 }) { continue }
+        // With perfect proximity and field rank, even the best possible
+        // position and exactness cannot overcome a worse column value.
+        if ranked {
+            let best = base
+            for i in 0..bits.len() {
+                let mask = bits[i]
+                while mask != 0 {
+                    let bit = mask.trailing_zeros()
+                    best.doc = w.start + (i * 64 + bit).to_u32()
+                    if !before(s, job.order, sort, best, top.best[k - 1]) { bits[i] &= ~(1u64 << bit) }
+                    mask &= mask - 1
+                }
+            }
+            if !bits.any({ x => x != 0 }) { continue }
+        }
         // All earlier pair costs are final on this one path. Only
         // read a broad last prefix where the sum could still win.
         if early_pairs && top.best.len() == k {
@@ -256,4 +278,72 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         if sort == 8 && top.best.len() == k && top.best[k - 1].costs == base.costs { break }
     }
     top
+}
+
+// Prune the plan to the terms and spelling classes of this tie. The
+// query slots in each path still refer to the original positions.
+fn Search.tie(job: Search, graph: Graph, earlier: [u32]) -> Search {
+    let p = Plan { count: job.plan.count, numeric: true }
+    let ids = Vec.filled<u8>(job.plan.terms.len(), 0)
+    let slots = Vec.filled<u64>(job.plan.words.len(), GAP)
+    let paths = graph.clone()
+    for path in mut paths.paths {
+        for i in 0..p.count {
+            if path.terms[i] == 0 { continue }
+            let j = path.terms[i].to_u64() - 1
+            if ids[j] == 0 {
+                let term = job.plan.terms[j].clone()
+                for f in mut term.forms {
+                    for k in 0..f.words.len() {
+                        let word = f.words[k]
+                        if slots[word] == GAP {
+                            slots[word] = p.words.len()
+                            p.words.push(job.plan.words[word].clone())
+                            p.cursors.push(job.plan.cursors[word].clone())
+                        }
+                        f.words[k] = slots[word]
+                    }
+                }
+                p.terms.push(move term)
+                ids[j] = p.terms.len().to_u8()
+            }
+            path.terms[i] = ids[j]
+        }
+    }
+    Search { start: job.start, plan: p, initial: paths, order: job.order.clone(), anchors: [],
+        earlier: earlier.to_vec(), capacity: job.capacity }
+}
+
+// Read positions just for the union of the surviving paths. A document
+// already assigned to a better bucket cannot reappear in this one.
+fn Search.tie_block<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, w: sic.index.Window) -> Block {
+    let allowed: Vec<u64> = []
+    if !Source.allows(s, w, mut allowed) { return Block {} }
+    let p: view Plan = job.plan
+    let members = p.members(disk, w)
+    let bits = Vec.filled<u64>(1024, 0)
+    for path in job.initial.paths {
+        for j in 0..1024 {
+            let mask = if allowed.is_empty() { std.u64.MAX } else { allowed[j] }
+            for t in path.terms {
+                if t != 0 { mask &= members[t.to_u64() - 1].any[j] }
+                if mask == 0 { break }
+            }
+            bits[j] |= mask
+        }
+    }
+    for id in job.earlier {
+        if id < w.start || id.to_u64() >= w.end { continue }
+        let at = (id - w.start).to_u64()
+        bits[at >> 6] &= ~(1u64 << (at & 63))
+    }
+    if !bits.any({ x => x != 0 }) { return Block {} }
+    let block = Block { lists: Vec.filled<Posting>(p.cursors.len(), Posting {}) }
+    p.visit(disk, w, bits, p.cursors.len()) { mut d =>
+        block.ids.push(d.id)
+        for i in 0..d.positions.len() {
+            for pos in d.positions[i] { block.lists[i].append(d.id, pos.field, pos.at) }
+        }
+    }
+    block
 }

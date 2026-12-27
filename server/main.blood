@@ -68,7 +68,7 @@ priv fn start(move options: Options)
     defer Vec.drain_with(move listeners) { move l => std.sys.Net.close_quiet(move l) }
     let failed: Option<std.sys.IoError> = .None
     for a in addresses(options.address)? {
-        match try std.sys.Net.listen(a, std.sys.ListenOptions { reuse_addr: true, backlog: 1024 }) {
+        match try listen_at(a) {
             .Ok(l) => { listeners.push_linear(move l) }
             .Err(e) => { failed = .Some(e) }
         }
@@ -79,7 +79,7 @@ priv fn start(move options: Options)
     // A dump may have embedders that have to be asked for something.
     let engine = provide {
         std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(options.reach.clone())
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), http.Client.Redirects(http.RedirectConfig { allow_https_downgrade: true })
     } { sic.tasks.Engine.open(options.engine.clone())? }
     defer sic.tasks.Engine.close(move engine)
     let every = options.snapshot_every
@@ -89,7 +89,7 @@ priv fn start(move options: Options)
     defer std.sync.Channel.release(move jobs)
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
     defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
-    let duties: Vec<Duty> = [.Work, .Tell]
+    let duties: Vec<Duty> = [.Work, .Tell, .Host]
     for _ in 0..THREADS { duties.push(.Quick); duties.push(.Patient) }
     for _ in 0..CALLERS { duties.push(.Call) }
     if every is .Some(n) { duties.push(.Save { every: n }) }
@@ -108,9 +108,22 @@ priv fn start(move options: Options)
     std.os.exit(0)
 }
 
+/// Listens at an address. One that's taken is tried for a second, since a server that was just killed may still have it.
+priv fn listen_at(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let how = std.sys.ListenOptions { reuse_addr: true, backlog: 1024 }
+    for _ in 0..20 {
+        match try std.sys.Net.listen(address, how) {
+            .Ok(l) => return move l
+            .Err(e) => if e.kind != (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) { fail e }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    std.sys.Net.listen(address, how)?
+}
+
 /// What a thread does.
 @derive(Copy, Eq)
-priv enum Duty { Quick, Patient, Work, Tell, Call, Accept { listener: i32 }, Save { every: u64 } }
+priv enum Duty { Quick, Patient, Work, Tell, Host, Talk, Call, Accept { listener: i32 }, Save { every: u64 } }
 
 /// What a thread starts with.
 priv linear struct Post {
@@ -120,13 +133,14 @@ priv linear struct Post {
     take: std.sync.Receiver<Job>
     variables: std.sys.EnvMap
     duty: Duty
+    talk: Option<Talk> = .None
 }
 
 /// The state of the layers has to be the thread's own, so each thread has its own way out.
-priv fn App.run(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.KqueueSys, std.os.EpollSys, std.tasks.Tasks, std.Log } {
+priv fn App.run(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log } {
     provide {
         std.sys.Env.Fixed(post.variables.clone()), std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(a.options.reach.clone())
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), http.Client.Redirects(http.RedirectConfig { allow_https_downgrade: true })
     } {
         match post.duty {
             .Quick => a.serve(post.engine, post.put),
@@ -134,6 +148,8 @@ priv fn App.run(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net
             .Accept { listener } => a.accept(listener),
             .Work => post.engine.work(),
             .Tell => a.tell(post.engine),
+            .Host => a.host(post),
+            .Talk => if post.talk is .Some(t) { a.talk(post.engine, t) },
             .Call => post.engine.call_webhooks(),
             .Save { every } => {
                 while true {
@@ -141,6 +157,28 @@ priv fn App.run(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net
                     let _ = try post.engine.enqueue(.Snapshot, .None)
                 }
             }
+        }
+    }
+}
+
+/// Gives each chat a thread as it comes. It doesn't return.
+priv fn App.host(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log } {
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    while true {
+        let talk = a.talks.recv() ?? return
+        let n = threads.len()
+        for i in 0..n {
+            let k = n - 1 - i
+            if threads[k].is_finished() { if (try threads.swap_remove(k)) is .Ok(t) { std.sys.Thread.join(move t) } }
+        }
+        let socket = talk.socket
+        let next = Post {
+            app: post.app.share(), engine: post.engine.share(), put: post.put.share(), take: post.take.share(), variables: post.variables.clone(), duty: .Talk, talk: .Some(move talk)
+        }
+        if start_thread(move next) is .Some(t) { threads.push_linear(move t) } else {
+            a.stand_up()
+            std.sys.Net.close_quiet(std.os.from_raw(socket))
         }
     }
 }
