@@ -38,7 +38,7 @@ fn Generation.needs_trim(st: Generation, memory: u64, limit: u64) -> bool needs 
 
 // Never rewrite a large segment just for a small edit. Records pass straight
 // through the writer. Keys, row numbers and column ranks stay in memory.
-priv fn Generation.group(st: Generation, memory: u64) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
+priv fn Generation.group(st: Generation, memory: u64, broken: Vec<u64>) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
     let m = st.info
     if m.settings.geojson() { return .None }
     let limit = join_limit(memory)
@@ -49,7 +49,7 @@ priv fn Generation.group(st: Generation, memory: u64) -> Option<(u64, u64)> need
         let left = limit
         let end = start
         let stop = start
-        while end < m.pieces.len() {
+        while end < m.pieces.len() && !broken.contains(m.pieces[end].id) {
             if start != end && m.settings.embedders != "{}" && !st.same_vectors(start, end) { break }
             let cost = st.join_cost(end)
             if cost + cursors > left { break }
@@ -73,34 +73,47 @@ pub fn Store.merge(s: Store, memory: u64, bell: std.sync.WaitFlag = std.sync.Wai
 
 /// Like merge, but ask once for the estimated additional disk bytes before
 /// writing. Returning false postpones the work and leaves the index unchanged.
-pub fn Store.merge_with_room(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool) -> bool
+/// If the last process `broke_down` while it joined segments, those are left alone,
+/// and the first call fails to tell so.
+pub fn Store.merge_with_room(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, broke_down: bool = false) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    s.merge_if(memory, bell, room) { => false }?
+    s.merge_if(memory, bell, room, { => false }, broke_down)?
 }
 
-fn Store.merge_if(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, pending: || -> bool) -> bool
+fn Store.merge_if(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, pending: || -> bool, broke_down: bool = false) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let result = Shared.with_mutex(s.writer) { mut unused =>
         let _ = unused
         // A worker can discard partial output as soon as the flag rings.
         // The coordinator must observe the same flag before publishing.
-        try s.merge_one(memory, bell, room) { => bell.is_set() || pending() }
+        try s.merge_one(memory, bell, room, broke_down) { => bell.is_set() || pending() }
     }
     result?
 }
 
-priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, pending: || -> bool) -> bool
+priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, broke_down: bool, pending: || -> bool) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let stops = s.stopped()
     if pending() { return false }
+    let joining = Joining.read(s.dir, broke_down, Shared.with_mutex(s.pool) { mut p => [x.id for x in p.info.pieces] })?
     let st = s.acquire()?
     st.late = s.can_wait()
     let sample = st.info.sample(memory)
-    let result = if sample > 0 { try st.relearn(s.dir, sample, room, pending) }
-        else if st.group(memory) is .Some((start, end)) {
-            if room(st.peak(start, end, memory)) && !pending() { try st.combine(s, start, end, memory, bell, pending) }
-            else { Result<bool, Error>.Ok(false) }
+    let result = if sample > 0 && joining.broken.is_empty() {
+            joining.now = [p.id for p in st.info.pieces]
+            joining.save(s.dir)
+            try st.relearn(s.dir, sample, room, pending)
+        } else if st.group(memory, joining.broken) is .Some((start, end)) {
+            if room(st.peak(start, end, memory)) && !pending() {
+                joining.now = [st.info.pieces[i].id for i in start..end]
+                joining.save(s.dir)
+                try st.combine(s, start, end, memory, bell, pending)
+            } else { Result<bool, Error>.Ok(false) }
         } else { Result<bool, Error>.Ok(false) }
+    if !joining.now.is_empty() {
+        joining.now.clear()
+        joining.save(s.dir)
+    }
     match move result {
         .Err(e) => { s.discard(move st); fail e.clone() },
         .Ok(false) => {
