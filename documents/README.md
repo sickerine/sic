@@ -59,7 +59,7 @@ Repeated keys at any depth take the last value in the first position.
 The index supplies top-level fields in field number order. Encoding preserves
 that order and the input order of nested keys.
 
-Inputs are limited to 32 MiB per object and the nesting limit of Blood's JSON
+Inputs are limited to 100 MiB per object and the nesting limit of Blood's JSON
 parser. Unpaired surrogate escapes are errors.
 Checksums detect accidental damage. They do not authenticate files.
 
