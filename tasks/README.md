@@ -94,7 +94,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
 | `files/N` | the documents of a task that isn't done |
 | `models` | what `huggingFace` embedders run |
-| `attempt` | what the current batch is, for the case that the server breaks down with it, and how far the log was safe, see [attempt.blood](attempt.blood). It may be lost when the machine stops |
+| `attempt` | what the current batch is, for the case that the server breaks down with it, and how far the log was safe, see [attempt.blood](attempt.blood). It may be lost when the machine stops, and a hash tells if it's garbled |
 | `scratch`, `log.new` | only there while something is made |
 | `importing` | there while a start makes all this from a dump or a snapshot, so that the next one clears it away if that was cut short |
 
