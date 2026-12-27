@@ -50,9 +50,15 @@ def write():
         heads = [f"{SETS[name][1]}: {engine}" for name in sets for engine in ("Meilisearch", "sic")]
         return "\n".join(["| " + " | ".join([first, *heads]) + " |", "|---|" + "---:|" * len(heads), *("| " + " | ".join(r) + " |" for r in rows)])
 
-    engines = [(s, e) for s in sets.values() for e in ("meilisearch", "sic")]
-    searches = table("ms, middle / 95th of 100", [[text, *(" / ".join(map(number, s[e][kind])) for s, e in engines)] for kind, text in KINDS.items()])
-    loads = table("load", [[text, *(number(s[e][k] / by) for s, e in engines)] for k, (text, by) in LOADS.items()])
+    def cells(of):
+        """What each engine has in each set, a list of numbers, with the lower of every two in bold."""
+        for s in sets.values():
+            both = of(s["meilisearch"]), of(s["sic"])
+            for mine, other in (both, both[::-1]):
+                yield " / ".join(f"**{number(x)}**" if x < y else number(x) for x, y in zip(mine, other)).replace("** / **", " / ")
+
+    searches = table("ms, middle / 95th of 100", [[text, *cells(lambda e: e[kind])] for kind, text in KINDS.items()])
+    loads = table("load", [[text, *cells(lambda e: [e[k] / by])] for k, (text, by) in LOADS.items()])
     pairs = [(s["sic"][k][i], s["meilisearch"][k][i]) for s in sets.values() for k in KINDS for i in (0, 1)]
     won = [sum(x < y for x, y in pairs[i::2]) for i in (0, 1)]
     size = "; ".join(f"{SETS[n][1]} {s['documents']:,} records, {number(s['input_bytes'] / 1e6)} MB of JSON" for n, s in sets.items())
