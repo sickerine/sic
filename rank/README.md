@@ -115,10 +115,11 @@ a whole-field match can still put it on the page. For a frequent short prefix,
 intersect the stored sets for membership, best field and position zero. The
 field and position may come from different occurrences.
 
-If a column sorts before word position, read a page of column values with
-extra rows and rank just those documents. This settles the page only when
-the last winner has the best possible costs before sort and beats the final
-column value strictly, or the column scan returned every allowed document.
+If a column sorts before word position, restrict the column sort to the
+matching documents. Read a page with extra rows and rank just those hits.
+This settles the page only when the last winner has the best possible costs
+before sort and beats the final column value strictly, or the column scan
+returned every matching document.
 Otherwise the normal scan includes all ties.
 
 `Settings.languages(query)` resolves the languages for query text and synonym

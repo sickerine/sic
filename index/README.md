@@ -85,7 +85,7 @@ A live document with no selected fields returns true and writes `{}`.
 
 ```blood
 s.df(word: str) -> u64
-s.adjacent(left: str, right: str, by_attribute: bool) -> u64
+s.adjacent(left: str, right: str, by_attribute: bool, limit: u64 = std.u64.MAX) -> u64
 s.prefix(word: str) -> Vec<str>
 s.frequent_prefix(word: str) -> bool
 s.typos(word: str, prefix: bool, max: u8) -> Typos
@@ -116,7 +116,7 @@ in byte order, up to 1,000 other words except for indexed prefixes (up to four b
 least 100 words). `prefix_postings` includes the exact word and avoids allocating the list of
 spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
 live documents containing the two words in order one position apart. In attribute mode
-it only requires both words to occur in one field.
+it only requires both words to occur in one field. Counting stops at `limit`.
 
 Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
