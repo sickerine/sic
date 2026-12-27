@@ -1,4 +1,4 @@
-"""Compares federated searches with distinct values that are written in several ways, over two indexes: the hits, how many there are, and the facets.
+"""Compares federated searches with distinct values that are written in several ways, over two indexes: the hits, how many there are, the facets and what's refused.
 
     python3 conformance/filter/blends.py SIC MEILISEARCH [ROUNDS] [QUESTIONS] [SEED]
 """
@@ -41,10 +41,17 @@ def question(r):
         queries.append(q)
     f = {"distinct": r.choice(["v", "o.v"]), "limit": r.choice([1, 5, 20, 60]), "offset": r.choice([0, 0, 2, 9])}
     if r.random() < .5:
-        f["facetsByIndex"] = {u: r.choice([["v"], ["v", "o.v"]]) for u in sorted({q["indexUid"] for q in queries})}
+        f["facetsByIndex"] = {u: r.choice([["v"], ["v", "o.v"], ["o"], ["o.*"], ["*v"], ["*"], None]) for u in "ab" if r.random() < .9}
         if r.random() < .5:
             f["mergeFacets"] = {}
     return {"federation": f, "queries": queries}
+
+
+def ask(c, q):
+    try:
+        return c.ask("POST", "/multi-search", json.dumps(q))
+    except SystemExit as refused:
+        return {"refused": str(refused)}
 
 
 def main():
@@ -54,6 +61,7 @@ def main():
     for n in range(rounds):
         r = random.Random(seed * 1000 + n)
         batches = {u: "[" + ", ".join(document(r, i) for i in range(r.choice([5, 40]))) + "]" for u in "ab"}
+        orders = {u: r.choice([{}, {}, {"*": "count"}, {"o.v": "count"}]) for u in "ab"}
         asked = [question(r) for _ in range(questions)]
         said = []
         for binary in binaries:
@@ -62,9 +70,9 @@ def main():
                 try:
                     for u, batch in batches.items():
                         c.wait(c.ask("POST", "/indexes", json.dumps({"uid": u, "primaryKey": "id"}))["taskUid"])
-                        c.wait(c.ask("PATCH", f"/indexes/{u}/settings", json.dumps({"filterableAttributes": ["v", "o.v"]}))["taskUid"])
+                        c.wait(c.ask("PATCH", f"/indexes/{u}/settings", json.dumps({"filterableAttributes": ["v", "o"], "faceting": {"sortFacetValuesBy": orders[u]}}))["taskUid"])
                         c.wait(c.ask("POST", f"/indexes/{u}/documents", batch)["taskUid"])
-                    said.append([c.ask("POST", "/multi-search", json.dumps(q)) for q in asked])
+                    said.append([ask(c, q) for q in asked])
                 finally:
                     bench.stop(p)
         for q, a, b in zip(asked, *said):
