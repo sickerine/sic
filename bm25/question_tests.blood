@@ -13,7 +13,7 @@ test "question word families respect short words, exceptional roots and other la
 }
 
 // Count tokens in the original rows. Only the length codec is shared with the block search.
-priv fn plain(rows: [Vec<str>], words: [str], s: sic.index.Snapshot, allowed: bool) -> Vec<Hit> {
+priv fn plain(rows: [Vec<str>], words: [str], s: sic.index.Snapshot, allowed: bool, require_all: bool = false) -> Vec<Hit> {
     let (tokens, filled) = (0u64, 0u64)
     let df = Vec.filled<u64>(words.len(), 0)
     for row in rows {
@@ -25,6 +25,7 @@ priv fn plain(rows: [Vec<str>], words: [str], s: sic.index.Snapshot, allowed: bo
     let all: Vec<Hit> = []
     for id in 0..rows.len() {
         if rows[id].is_empty() || (allowed && id % 3 == 1) { continue }
+        if require_all && words.any({ w => !rows[id].contains(w) }) { continue }
         let length = norm_len(norm_of(rows[id].len().to_u32()).to_u32()).to_f64()
         let factor = 1.2 * (0.25 + 0.75 * length * filled.to_f64() / tokens.to_f64())
         let score = 0.0f64
@@ -87,6 +88,26 @@ test "question block skips match a scan after uploads, replacements and removals
                         assert got.hits[j].score.to_bits() == longer.hits[j].score.to_bits()
                         assert got.hits[j].doc == longer.hits[j].doc
                     }
+                    let required = plain(rows, q.words, s, allowed, true)
+                    let both = cache.ask(s, q, filter, 13, 1000, .All)
+                    assert both.total == required.len()
+                    assert both.hits.len() == std.num.min(13, required.len())
+                    let all_hits = cache.ask(s, q, filter, 1000, 1000)
+                    let restricted: Vec<Hit> = [h for h in all_hits.hits if required.any({ other => h.doc == other.doc })]
+                    for j in 0..both.hits.len() {
+                        assert (both.hits[j].score - required[j].score).abs() < 0.00001
+                        assert both.hits[j].doc == restricted[j].doc
+                        assert both.hits[j].score.to_bits() == restricted[j].score.to_bits()
+                    }
+                    let short = cache.ask(s, q, filter, 3, 3, .All)
+                    assert short.total == std.num.min(3, required.len())
+                    assert short.hits.len() == short.total
+                    for j in 0..short.hits.len() {
+                        assert short.hits[j].doc == both.hits[j].doc
+                        assert short.hits[j].score.to_bits() == both.hits[j].score.to_bits()
+                    }
+                    let only_count = cache.ask(s, q, filter, 0, 1000, .All)
+                    assert only_count.total == required.len() && only_count.hits.is_empty()
                     let capped = cache.ask(s, q, filter, 0, 3)
                     assert capped.hits.is_empty() && capped.total == std.num.min(3, expect.len())
                     assert got.total == expect.len()
@@ -99,6 +120,206 @@ test "question block skips match a scan after uploads, replacements and removals
                     }
                 }
             }
+        }
+    }
+}
+
+test "question families sum variants once and reuse the same buffers across windows" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("family")?
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        for id in 0..393 {
+            let text = if id % 3 == 0 { "plants plant plant" } else { "plant" }
+            b.put("{\"id\":$id,\"title\":\"$text\"}")
+        }
+        let _ = store.write(b, 8_000_000)?
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let part = s.segment(0)
+        assert part.docs == 393
+        let file = File.open(s, 0)
+        defer File.close(move file)
+        let scale = Scale.new(655, 393, 1)
+        let p = Posting {}
+        p.open(part, ["plant", "plants"])
+        let bits: Vec<u64> = []
+        let scratch: Vec<(u32, u32)> = []
+        assert p.frequency(part, mut bits) == 393
+        for from in [0u32, 128u32, 256u32, 384u32] {
+            let end = std.num.min(393, from + 128)
+            p.window(part, from, end, scale, file.table(), mut scratch)
+            assert p.combined.len() == (end - from).to_u64()
+            for d in from..end {
+                let (row, more) = p.combined[(d-from).to_u64()]
+                assert row == d && more == (if d % 3 == 0 { 2 } else { 0 })
+            }
+        }
+    }
+}
+
+test "question readers keep their own mappings while an upload retires a segment" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("books")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let first = sic.index.Batch.new()
+        first.put(r#"{"id":"a","title":"plants","body":"soil"}"#)
+        let _ = store.write(first, 8_000_000)?
+        let old = store.snapshot()?
+        defer sic.index.Snapshot.close(move old)
+        let q = Question { words: ["plant"], forms: true }
+        let held = cache.pin(old)
+        defer Slots.close(move held)
+        let files = held.acquire(old)
+        defer held.put(move files)
+        // The earlier reader still owns its mapping. A second one cannot
+        // wait for it to come back before it can answer.
+        assert cache.ask(old, q, .None, 10, 1000).total == 1
+        let change = sic.index.Batch.new()
+        change.settings = .Some(sic.index.Settings { searchable: ["body"] })
+        let _ = store.write(change, 8_000_000)?
+        let now = store.snapshot()?
+        defer sic.index.Snapshot.close(move now)
+        assert old.segment_name(0) != now.segment_name(0)
+        assert cache.ask(now, q, .None, 10, 1000).total == 0
+        assert files.answer(old, held.groups(old, q), .None, 10, 1000).total == 1
+    }
+}
+
+test "question uploads prepare only new segments and find new spellings" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("updates")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let q = Question { words: ["plant"], forms: true }
+        let first = sic.index.Batch.new()
+        first.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        // Enough neighbours that the dictionary walk is worth remembering.
+        for id in 0..256 { first.put("{\"id\":$id,\"title\":\"plant plant$id\"}") }
+        let _ = store.write(first, 8_000_000)?
+        let before = store.snapshot()?
+        defer sic.index.Snapshot.close(move before)
+        let original = cache.ask(before, q, .None, 10, 1000)
+        assert original.total == 256
+        // The mapping is still in use. Reopening or preparing the old file
+        // after the upload would recreate it and make the extra work visible.
+        let old = "${before.segment_name(0)}.ask"
+        std.sys.Fs.remove(old)?
+        let next = store.next_file()
+        let batch = sic.index.Batch.new()
+        batch.put(r#"{"id":256,"title":"plants"}"#)
+        let _ = store.write(batch, 8_000_000)?
+        let after = store.snapshot()?
+        defer sic.index.Snapshot.close(move after)
+        assert after.segments() == 2 && after.segment_name(0) == before.segment_name(0)
+        prepare(after, next)
+        assert std.sys.Fs.exists("${after.segment_name(1)}.ask")?
+        let updated = cache.ask(after, q, .None, 10, 1000)
+        assert updated.total == 257
+        assert updated.hits[0].doc == (after.number("256") ?? 0xFFFF_FFFF)
+        assert updated.hits[1].score != original.hits[0].score
+        assert cache.ask(after, Question { words: ["plant"] }, .None, 10, 1000).total == 256
+        assert !(std.sys.Fs.exists(old)?)
+
+        // A delayed formatter can still hold the earlier snapshot. It must
+        // not discard the mappings that the newer reader just returned.
+        let fresh = "${after.segment_name(1)}.ask"
+        std.sys.Fs.remove(fresh)?
+        let older = cache.expand(before, q)
+        assert older[0].contains("plant") && !older[0].contains("plants")
+        assert cache.ask(after, q, .None, 10, 1000).total == 257
+        assert !(std.sys.Fs.exists(fresh)?)
+    }
+}
+
+test "question filters keep later winners after the count reaches its cap" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("filter")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let rules = sic.filter.Rules.read(r#"["year"]"#)?
+        let .Some(filter) = sic.filter.Filter.read(r#""year >= 2020""#, sic.filter.Features {})? else { assert false; return }
+        for stage in 0..2 {
+            let b = sic.index.Batch.new()
+            if stage == 0 {
+                b.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["year"] })
+                for i in 0..980 {
+                    let year: u64 = if i % 7 == 0 { 2021 } else { 2010 }
+                    let title = if i % 2 == 0 { "plant seed soil" } else { "plant" }
+                    b.put("{\"id\":$i,\"year\":$year,\"title\":\"$title\"}")
+                }
+            } else {
+                b.delete("0")
+                b.put(r#"{"id":14,"year":2001,"title":"plant plant seed seed"}"#)
+                b.put(r#"{"id":980,"year":2022,"title":"plant plants plant seed seed"}"#)
+            }
+            let _ = store.write(b, 8_000_000)?
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            let f: Option<sic.filter.Finder> = .Some(filter.prepare(s, rules)?)
+            let allowed: Map<u32, bool> = Map.new()
+            for i in 0..981 {
+                if i % 7 != 0 || (stage == 1 && i == 14) { continue }
+                if s.number("$i") is .Some(d) { allowed.insert(d, true) }
+            }
+            for forms in [false, true] {
+                let q = Question { words: ["plant", "seed"], forms }
+                for mode in [Mode.Any, Mode.All] {
+                    let all = cache.ask(s, q, .None, 1000, 1000, mode)
+                    let wanted: Vec<Hit> = [h for h in all.hits if allowed.lookup(h.doc).is_some()]
+                    let answer = cache.ask(s, q, f, 4, 4, mode)
+                    assert answer.total == 4 && answer.hits.len() == 4
+                    assert cache.ask(s, q, f, 0, 1000, mode).total == wanted.len()
+                    for i in 0..4 {
+                        assert answer.hits[i].doc == wanted[i].doc
+                        assert answer.hits[i].score.to_bits() == wanted[i].score.to_bits()
+                    }
+                    if stage == 1 { assert s.number("980") == .Some(answer.hits[0].doc) }
+                }
+            }
+        }
+    }
+}
+
+test "question with a rare filter checks every window and each required word" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("rare")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["year"] })
+        let text = ""
+        for i in 0..66000 {
+            let year: u64 = if i % 11 == 0 { 2021 } else { 2010 }
+            let title = if i % 211 == 0 { "plant" } else if i > 65535 { "plant seed" } else { "plant seed soil" }
+            text.push("{\"id\":$i,\"year\":$year,\"title\":\"$title\"}\n")
+        }
+        std.sys.write_text("docs", text)?
+        b.load("docs", false)
+        let _ = store.write(b, 128_000_000)?
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let rules = sic.filter.Rules.read(r#"["year"]"#)?
+        let .Some(filter) = sic.filter.Filter.read(r#""year = 2021""#, sic.filter.Features {})? else { assert false; return }
+        let f: Option<sic.filter.Finder> = .Some(filter.prepare(s, rules)?)
+        let q = Question { words: ["plant", "seed"] }
+        let a = cache.ask(s, q, f, 7, 66000, .All)
+        let expected = 0u64
+        for i in 0..66000 { if i % 11 == 0 && i % 211 != 0 { expected += 1 } }
+        assert a.total == expected
+        let capped = cache.ask(s, q, f, 7, 7, .All)
+        assert capped.total == 7 && capped.hits.len() == 7
+        for i in 0..7 {
+            let id = 65538 + i * 11
+            assert s.number("$id") == .Some(a.hits[i].doc)
+            assert capped.hits[i].doc == a.hits[i].doc
+            assert capped.hits[i].score.to_bits() == a.hits[i].score.to_bits()
         }
     }
 }

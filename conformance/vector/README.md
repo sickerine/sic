@@ -46,6 +46,15 @@ plus two inputs, one-at-a-time requests, reserved characters, authorization
 and custom headers, 429 and 503 recovery, repeated 429s and terminal 401.
 No credentials or remote inference service are required.
 
+`local.py` puts the built-in model through updates, a dump and a snapshot over
+HTTP. `broken.py` kills the server at random moments of uploads and merges, or
+lets its disk run full, and checks that every document is as it was sent last
+and has the vector that the model makes of it. Both start with the path of the
+server and can take the prepared file of the model.
+
+[embed/built_in.py](../embed/built_in.py) measures what the built-in models
+cost and find, over HTTP.
+
 ## Measurements
 
 These are independent random queries and synthetic vectors, with each
@@ -140,3 +149,26 @@ by 100 gives build times of 194 and 1,117 seconds and resident queries of
 keep the scan resident, which the measurement machine does not have.
 No 100-million-row index was built. A
 full-width projection cannot deliver a handful of cold reads at this scale.
+
+### Two files for Leaf IR
+
+Build the release fixture with `blood build --release sic.embedders.main -o /tmp/vectors`.
+Use `refine.py build /tmp/vectors EMBED OUTPUT`, then
+`refine.py score /tmp/vectors EMBED OUTPUT --probes 64`. The input
+folder needs the embed benchmark's cached judgments in `data`, the
+384-column basis, 768-dimensional rows and queries under `emb`, and
+BM25 and exact Leaf rankings under `runs/SET+1m`. The driver projects
+and normalizes rows in bounded batches. The 10M version adds
+`--crowd 10m --groups 64 --input INPUT/leaf-ir.f16` to both commands.
+It uses the corresponding completed `leaf-ir.json`, projected crowd
+rows, `ten/SET.same.npy` duplicate exclusions and `runs/SET+10m`.
+
+All five sets share a single table with the crowd. Each search masks
+other sets, removes self-matches and uses only its own judgments.
+Use `--sets scifact --rounds 4` for a warm run on its 300 questions,
+or `--sets scifact --cold` on Linux to request eviction of both vector
+files between questions. The centroid table and positions stay resident.
+These times include routing, vector retrieval, joining the supplied
+word ranking (30% words, 70% vectors) and rescoring the first 200. They exclude model inference,
+keyword retrieval, initialization and writing results. Use one output
+folder per simultaneous run. The driver replaces files in that folder.

@@ -6,7 +6,7 @@ namespace sic.index
 // when it opens the store again. Until then the old manifest and all files it names stay.
 //
 //   record   u64 generation, u32 length of the manifest, the manifest as JSON, then per segment
-//            u64 id, u32 length, its bytes
+//            and per file that belongs to one, u64 id, u32 length, its bytes
 
 /// Up to how many bytes of segments and manifest a commit is small.
 priv const SMALL: u64 = 256 << 10
@@ -35,10 +35,11 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
     if lost { let _ = try std.sys.Fs.remove(lost_mark(dir)) }
     let state = Generation.open(dir, info.clone())?
     if saved && !behind { info.collect(dir, false) }
+    let checked = state.checked()
     let idle: Vec<Generation> = []
     idle.push_linear(move state)
     Store {
-        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced })
+        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced })
         writer: Shared.new_mutex(0u64), stops: Shared.new_atomic<u64>(0), logged: true
     }
 }
@@ -64,7 +65,7 @@ pub fn Store.is_lost(s: Store) -> bool { Shared.with_mutex(s.pool) { mut p => p.
 // Whether a small commit may be left to the log. It has only the new segments, so the others have to be safe.
 fn Store.can_wait(s: Store) -> bool { s.logged && Shared.with_mutex(s.pool) { mut p => p.named || !p.saved } }
 
-// Writes the segments of a record that are still part of the index, unless they made it to the disk. If they were `lost`
+// Writes the files of a record that are still part of the index, unless they made it to the disk. If they were `lost`
 // it writes all of them.
 priv fn put_back(dir: str, info: Manifest, record: [u8], lost: bool, mut unsynced: Vec<u64>) needs { std.sys.Fs } fails { Error } {
     let r = std.bytes.Reader.new(record)
@@ -75,8 +76,7 @@ priv fn put_back(dir: str, info: Manifest, record: [u8], lost: bool, mut unsynce
         let id = r.u64_le() ?? 0
         let size = (r.u32_le() ?? 0).to_u64()
         let .Some(bytes) = r.take(size) else { fail damaged("commit record") }
-        if !info.pieces.any({ p => p.id == id }) { continue }
-        let path = segment_path(dir, id)
+        let .Some(path) = info.path(dir, id) else { continue }
         let there = !lost && match try std.sys.Fs.read(path) { .Ok(old) => std.bytes.eq(old, bytes), .Err(_) => false }
         if !there { write_part(path, bytes, false)? }
         if !unsynced.contains(id) { unsynced.push(id) }
@@ -101,7 +101,7 @@ priv fn Store.catch_up(s: Store) -> Option<Error> needs { std.sys.Fs } fails { E
     s.persist(move st)?
 }
 
-// Whether the next segment, of this size, may go without a sync, which is noted.
+// Whether the next file, of this size, may go without a sync, which is noted.
 fn Generation.is_late(mut st: Generation, bytes: u64) -> bool {
     let late = st.late && bytes <= SMALL
     if late { st.unsynced.push(st.info.next) }
@@ -124,9 +124,13 @@ fn Store.save(s: Store, move st: Generation) -> Option<Error> needs { std.sys.Fs
 priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
     if !st.late { return .None }
     let next = Shared.with_mutex(s.pool) { mut p => p.info.next }
-    if st.info.assets.any({ a => a.id >= next }) { return .None }
     let manifest = std.json.encode(st.info)
     let size = manifest.len()
+    for a in st.info.assets {
+        if a.id < next { continue }
+        if !st.unsynced.contains(a.id) { return .None }
+        size += a.bytes
+    }
     for p in st.info.pieces {
         if p.id < next { continue }
         if !st.unsynced.contains(p.id) { return .None }
@@ -142,6 +146,12 @@ priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
         out.push_u64_le(st.info.pieces[i].id)
         out.push_u32_le(st.info.pieces[i].bytes.to_u32())
         out.push_bytes(st.files[i].file.view_of())
+    }
+    for i in 0..st.info.assets.len() {
+        if st.info.assets[i].id < next { continue }
+        out.push_u64_le(st.info.assets[i].id)
+        out.push_u32_le(st.info.assets[i].bytes.to_u32())
+        out.push_bytes(st.assets[i].view_of())
     }
     .Some(move out)
 }
@@ -180,9 +190,9 @@ priv fn Store.persist(s: Store, move st: Generation) -> Option<Error> needs { st
 }
 
 priv fn Store.write_out(s: Store, st: Generation, unsynced: Vec<u64>, new_files: bool) -> Option<Error> needs { std.sys.Fs } fails { Error } {
-    for p in st.info.pieces {
-        if !unsynced.contains(p.id) { continue }
-        sync_part(segment_path(s.dir, p.id)) catch { e => {
+    for id in unsynced {
+        let .Some(path) = st.info.path(s.dir, id) else { continue }
+        sync_part(path) catch { e => {
             s.mark_lost()
             Shared.with_mutex(s.pool) { mut p => p.lost = true }
             fail e
@@ -200,7 +210,7 @@ priv fn sync_part(path: str) needs { std.sys.Fs } fails { Error } {
 // With a record the generation is only in memory and in the segments that it names.
 priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes.Bytes>) {
     let late = record is .Some(_)
-    let next = Pool { info: state.info.clone(), idle: [] }
+    let next = Pool { info: state.info.clone(), idle: [], checked: state.checked() }
     if late { next.unsynced.append_cloned(state.unsynced) }
     state.unsynced.clear()
     next.behind = late
@@ -212,10 +222,11 @@ priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.
         next.records = std.mem.replace(mut p.records, [])
         if std.mem.replace(mut record, .None) is .Some(bytes) {
             next.records.push(move bytes)
-            for id in p.unsynced { if next.info.pieces.any({ x => x.id == id }) { next.unsynced.push(id) } }
+            for id in p.unsynced { if next.info.path("", id) is .Some(_) { next.unsynced.push(id) } }
         } else { next.records.clear() }
         std.mem.swap(mut p, mut next)
     }
-    let Pool { idle, .. } = move next
-    drain(move idle)
+    let Pool { idle, old, .. } = move next
+    idle.drain_with { move g => keep(s.pool, move g) }
+    old.drain_with { move g => keep(s.pool, move g) }
 }

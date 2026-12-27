@@ -1,0 +1,245 @@
+namespace sic.rank
+
+// A path keeping the first N query words must cover each of them.
+// Estimate one union per word, counting joins at every word they
+// cross. A split only needs its less common half in that union.
+struct Drivers {
+    limit: u64 = 0
+    slots: Vec<Vec<u64>> = []
+    costs: [u64; 10] = [0; 10]
+    // At i, one plus the cheapest word among the first i+1 words.
+    // Zero keeps the full bitmap walk.
+    least: [u64; 10] = [0; 10]
+}
+
+fn Plan.drivers(p: Plan, disk: sic.index.Snapshot, enabled: bool) -> Drivers {
+    let d = Drivers {}
+    if !enabled || p.count < 2 { return d }
+    let counts: Vec<u64> = [c.df() for c in p.cursors]
+    let broad = p.cursors.any({ c => c.many() })
+    d.slots = Vec.filled<Vec<u64>>(p.count, [])
+    for t in p.terms {
+        for f in t.forms {
+            let i = f.words[0]
+            for v in f.words { if counts[v] < counts[i] { i = v } }
+            for j in t.first..t.first + t.size {
+                d.slots[j].push(i)
+                d.costs[j] += counts[i]
+            }
+        }
+    }
+    // Charge a large union more for checking the same candidates
+    // against many lists. Bound the initial vector at 128 KiB even
+    // if the total document count spans thousands of windows.
+    d.limit = std.num.min(32768, disk.windows() * (if broad { 24 } else { 64 }))
+    let choice = 0u64
+    for i in 0..p.count {
+        if d.costs[i] < d.costs[choice] { choice = i }
+        d.least[i] = if d.costs[choice] <= d.limit { choice + 1 } else { 0 }
+    }
+    d
+}
+
+fn Plan.collect_ids(p: Plan, slots: [u64], disk: sic.index.Snapshot, w: sic.index.Window, mut ids: Vec<u32>) {
+    ids.clear()
+    if slots.len == 0 { return }
+    p.cursors[slots[0]].ids(disk, w, mut ids)
+    if slots.len == 1 { return }
+    let more: Vec<u32> = []
+    for i in 1..slots.len {
+        p.cursors[slots[i]].ids(disk, w, mut more)
+        for id in more { ids.push(id) }
+    }
+    ids.sort_unstable()
+    ids.dedup()
+}
+
+// Without an explicit list the bits address consecutive documents
+// within a window. Otherwise bit i addresses ids[i].
+fn mask_width(ids: [u32]) -> u64 {
+    if ids.is_empty() { 1024 } else { (ids.len + 63) >> 6 }
+}
+
+fn row_id(ids: [u32], base: u32, at: u64) -> u32 {
+    if ids.is_empty() { base + at.to_u32() } else { ids[at] }
+}
+
+fn sparse_filter<S: ?Discard + Source>(s: S, ids: [u32], mut masks: Vec<u64>) {
+    let window = GAP
+    let allow = false
+    let selected: Vec<u64> = []
+    masks = Vec.filled<u64>(mask_width(ids), 0)
+    for i in 0..ids.len {
+        let id = ids[i].to_u64()
+        if id >> 16 != window {
+            window = id >> 16
+            selected.clear()
+            allow = Source.allows(s, sic.index.Window.new(window), mut selected)
+        }
+        if allow && (selected.is_empty() || (selected[(id >> 6) & 1023] & (1u64 << (id & 63))) != 0) { masks[i >> 6] |= 1u64 << (i & 63) }
+    }
+}
+
+// For a short posting list, intersect document numbers first. Even
+// without a filter, a page that cannot be filled needs the edit walk.
+fn Plan.sparse_tie<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut seen: Intersections, capacity: u64, all: bool, drivers: Drivers, pick: u64) -> bool {
+    let required = if all { settings.maximum } else { k }
+    let ids: Vec<u32> = []
+    let range = sic.index.Window { start: 0, end: 1u64 << 32 }
+    p.collect_ids(drivers.slots[pick], disk, range, mut ids)
+    if !p.intersect(disk, drivers, pick, mut ids, required, { => settings.over(start) }) { return false }
+    let selection = Source.selection(s)
+    if all && !(selection is .Windows) {
+        if selection is .Filter(f) { f.keep(disk, mut ids) }
+        if ids.len() < required { return false }
+        for id in ids {
+            if settings.cutoff_ms.is_some() && seen.unranked.len() < k { seen.unranked.push(id) }
+            seen.full.add(1, id, capacity)
+        }
+        seen.windows = disk.windows()
+        return true
+    }
+    // With optional trailing words, the page proves the ranking
+    // but the first word still has to prove the capped total.
+    let next = 0u64
+    let total = if all { settings.maximum } else { 0u64 }
+    for n in 0..disk.windows() {
+        if settings.over(start) { return false }
+        let w = sic.index.Window.new(n)
+        let lo = next
+        while next < ids.len() && ids[next].to_u64() < w.end { next += 1 }
+        if total >= settings.maximum && lo == next { continue }
+        let allow: Vec<u64> = []
+        if !Source.allows(s, w, mut allow) { continue }
+        if total < settings.maximum {
+            let first = p.cursors[p.terms[0].forms[0].words[0]].bitmap(disk, w)
+            for j in 0..1024 {
+                let mask = if allow.is_empty() { first[j] } else { first[j] & allow[j] }
+                total += mask.popcount()
+                if settings.cutoff_ms.is_some() { seen.remember(mask, w, j, k) }
+            }
+        }
+        for j in lo..next {
+            let id = ids[j]
+            let at = (id - w.start).to_u64()
+            if !allow.is_empty() && (allow[at >> 6] & (1u64 << (at & 63))) == 0 { continue }
+            if all && settings.cutoff_ms.is_some() && seen.unranked.len() < k { seen.unranked.push(id) }
+            seen.full.add(1, id, capacity)
+        }
+    }
+    if total < settings.maximum || seen.full.count < required { return false }
+    seen.windows = disk.windows()
+    true
+}
+
+// Only ask the columns about documents that match the words. With
+// trailing drops a match for any term starting at word zero suffices.
+// Otherwise a path must reach the end, possibly through joined words.
+fn Plan.matching_ids(p: Plan, f: sic.filter.Finder, disk: sic.index.Snapshot, ids: [u32], members: [Membership], last: bool, mut masks: Vec<u64>) {
+    let docs: Vec<u32> = []
+    let width = mask_width(ids)
+    for j in 0..width {
+        let bits = 0u64
+        if last {
+            for i in 0..members.len {
+                if p.terms[i].first != 0 { break }
+                bits |= members[i].any[j]
+            }
+        } else { bits = p.reachable_rows(p.count, members, j) }
+        while bits != 0 {
+            docs.push(ids[64 * j + bits.trailing_zeros()])
+            bits &= bits - 1
+        }
+    }
+    if !docs.is_empty() { f.keep(disk, mut docs) }
+    masks = Vec.filled<u64>(width, 0)
+    let i = 0u64
+    for doc in docs {
+        while ids[i] < doc { i += 1 }
+        masks[i >> 6] |= 1u64 << (i & 63)
+    }
+}
+
+fn Plan.intersect(p: Plan, disk: sic.index.Snapshot, drivers: Drivers, pick: u64, mut ids: Vec<u32>, required: u64, stop: () -> bool) -> bool {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..drivers.slots.len() {
+        if i == pick { continue }
+        order.push((drivers.costs[i], i))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, i) in order {
+        if ids.len() < required || stop() { return false }
+        let yes = Vec.filled<u64>(mask_width(ids), 0)
+        for slot in drivers.slots[i] { p.cursors[slot].mark_ids(disk, ids, mut yes) }
+        let at = 0u64
+        ids.retain { _ =>
+            let j = at
+            at += 1
+            yes[j >> 6] & (1u64 << (j & 63)) != 0
+        }
+    }
+    if ids.len() < required { return false }
+    true
+}
+
+// One witness requires the global split decision. The witness
+// need not be the winner or even satisfy the other words exactly.
+priv fn Term.witness(t: Term, p: Plan, disk: sic.index.Snapshot, ids: [u32]) -> bool {
+    if ids.is_empty() { return false }
+    let steps: Vec<u32> = []
+    for f in t.forms {
+        if !f.phrase { continue }
+        let a = p.cursors[f.words[0]].clone()
+        let b = p.cursors[f.words[1]].clone()
+        let hits = Vec.filled<u64>(mask_width(ids), 0)
+        a.mark_ids(disk, ids, mut hits)
+        if !hits.any({ x => x != 0 }) { continue }
+        let more = Vec.filled<u64>(hits.len(), 0)
+        b.mark_ids(disk, ids, mut more)
+        for j in 0..hits.len() {
+            let bits = hits[j] & more[j]
+            while bits != 0 {
+                let id = ids[j * 64 + bits.trailing_zeros()]
+                let _ = a.seek(disk, id)
+                let _ = b.seek(disk, id)
+                if a.followed_by(disk, b, mut steps) { return true }
+                bits &= bits - 1
+            }
+        }
+    }
+    false
+}
+
+// Each possible split can admit a document only by way of its rarer half.
+// Keep all such halves until we know which documents can contain a path.
+fn Plan.confirm_splits<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, mut counts: Counts) -> Option<Vec<u32>> {
+    if !p.terms.any({ t => t.forms.any({ f => f.phrase }) }) { return .None }
+    p.complete(disk)
+    let drivers = p.drivers(disk, true)
+    let pick = drivers.least[p.count - 1]
+    let ids: Vec<u32> = []
+    if pick > 0 {
+        let w = sic.index.Window { start: 0, end: 1u64 << 32 }
+        p.collect_ids(drivers.slots[pick - 1], disk, w, mut ids)
+        let _ = p.intersect(disk, drivers, pick - 1, mut ids, 1, { => false })
+        if Source.selection(s) is .Filter(f) { f.keep(disk, mut ids) }
+    }
+    for i in 0..p.terms.len() {
+        let n = 0u64
+        for f in p.terms[i].forms { if f.phrase { n += 1 } }
+        if n == 0 { continue }
+        let t = p.terms[i].clone()
+        let original = if t.parts.len() == 2 { t.parts[0].len() } else { 0u64 }
+        // A sole cut wins everywhere it occurs. A two-word join
+        // also competes against the original pair, even on a tie.
+        if pick != 0 && n == 1 && original == 0 { continue }
+        let best = 0u64
+        if pick == 0 || t.witness(p, disk, ids) {
+            let cuts = counts.cuts(s, std.text.join(t.parts, ""), original, p.together)
+            if !cuts.is_empty() { best = cuts[0] }
+        }
+        t.forms.retain { f => !f.phrase || p.words[f.words[0]].len() == best }
+        p.terms[i] = t
+    }
+    if pick == 0 { .None } else { .Some(ids) }
+}

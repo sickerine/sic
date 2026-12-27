@@ -85,8 +85,9 @@ Field numbers index `s.fields()` in discovery order. Nested names use dots. Sear
 `s.settings().searchable` in order, with `["*"]` for discovery order. Word counts exclude stop words
 and include repeats. Top-level fields follow discovery order. Nested objects retain their input order.
 If a document has a field both ways, as `"a.b"` and as `"a": {"b": ...}`, its words come in the order in
-which the document was sent, a partial update before what was there, as in Meilisearch. That order isn't
-stored. When such a document is updated later or its index is rebuilt, its fields come in discovery order.
+which the document was sent, a partial update before what was there, as in Meilisearch. If both came in the
+same write, the update's new fields come last. That order isn't stored:
+when such a document is updated later or its index is rebuilt, its fields come in discovery order.
 Reuse a `Selection` across the page to fetch only the requested top-level names, including
 the primary key only when named. A missing document clears the output and returns false.
 A live document with no selected fields returns true and writes `{}`.
@@ -127,6 +128,8 @@ p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ()
 p.filtered_until(s: Snapshot, w: Window, bits: [u64], stop: () -> bool, emit: (u32, u32, u16, u16) -> ()) -> bool
 p.combined(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32) -> ())
 p.counted(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ())
+p.ids(s: Snapshot, w: Window, mut out: Vec<u32>)
+p.mark_ids(s: Snapshot, ids: [u32], mut keep: Vec<u64>)
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
@@ -158,6 +161,13 @@ as an upper bound. `bitmap` returns all matching documents in a window, low bit 
 relative to its start. Pass bits in the same layout to `filtered` to read only selected
 occurrences. The callback gets document, tag, field and position in any order of traversal.
 `counted` also passes the number of words in that field.
+
+For a short list, `ids` fills a reusable vector with sorted, unique document numbers.
+It can hold up to `df()` numbers before combining spellings. Pass sorted unique numbers
+to `mark_ids` to test another list. Every match sets bit i for the ith number, leaving
+other bits unchanged. Supply one u64 for every 64 candidates, rounding up. Neither
+call reads positions, expands a stored prefix or moves the cursor.
+
 `combined` gives just the document and position with all its fields laid
 end to end. It preserves every gap within a field. Check the fields before
 treating any close pair as a match.
@@ -266,7 +276,8 @@ names are asked for besides, to learn the compression from. `store.write` always
 The old document includes stored vectors. The merged document includes any vectors
 the user supplied. On an embedder settings change the existing documents are passed
 through with identical old and new versions. Each `segment.attachment(name)` borrows
-a part for one embedder, readable with `sic.vector.Part.open`. Its document numbers
+a part for one embedder. Read ordinary parts with `sic.vector.Part.open` and
+clustered parts with `sic.vector.Lists.open`. Their document numbers
 are global. Apply the same live-row checks as for column data.
 
 For exact and binary embedders, only the part holds the numbers. The stored
@@ -282,8 +293,17 @@ segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model.
 The immutable model file belongs to the generation and all its segments.
 
-Use `b.attach(name, bytes)` for an embedder's shared table. Replacing the table
-or removing it with empty bytes rebuilds the affected index in the same commit.
+Use `b.attach(name, bytes)` to supply a shared table before writing lists.
+The built-in embedder trains one automatically when none has been supplied.
+A table cannot change while any lists depend on it. Each detail file belongs
+to one segment and is published in the same manifest with its checksum.
+A small commit leaves its syncs to the caller's log too, and room for a
+merge counts it. Segments with such lists start with SEV8 and NUV8, which
+older versions refuse to open; all others are as they were.
+Updates with unchanged text reuse both records. A merge drops removed
+rows in both files in the same order. For these vectors the document
+reader returns empty component lists internally. The server regenerates
+the actual values from the stored document only when requested.
 `s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
 those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.
 

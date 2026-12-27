@@ -1,14 +1,48 @@
 namespace sic.index
 
+priv fn join_limit(memory: u64) -> u64 { std.num.min(working_memory(memory), 4u64 << 30) }
+
+// Each worker keeps one spelling and heap entry per mapped input.
+priv fn cursor_bytes() -> u64 needs { std.tasks.Tasks } { 512 * std.tasks.Tasks.width() }
+
+priv const ROW_BYTES: u64 = 256
+
+priv fn Generation.join_cost(st: Generation, i: u64) -> u64 {
+    let p = st.info.pieces[i]
+    let s = st.segment(i)
+    let other = p.bytes - s.record_size() - s.words().len()
+    // The per-row allowance covers the usual field bounds and
+    // prefix maps. For wide rows, budget the extra field starts too.
+    4 * other + 3 * st.info.detail_bytes(p.id) + p.docs.to_u64() * ROW_BYTES + s.words().len() / 4 + s.extra_starts()
+}
+
+// The other inputs must cost at least a quarter as much as the largest.
+priv fn balanced(largest: u64, total: u64) -> bool { largest * 5 <= total * 4 }
+
+fn Generation.needs_trim(st: Generation, memory: u64, limit: u64) -> bool needs { std.tasks.Tasks } {
+    if st.info.pieces.len() <= limit || st.info.settings.geojson() { return false }
+    let room = join_limit(memory)
+    let cursors = 2 * cursor_bytes()
+    if room <= cursors { return false }
+    let count = 0u64
+    for i in 0..st.info.pieces.len() {
+        // Rule out large segments from the manifest without paging them in.
+        if st.info.pieces[i].docs.to_u64() * ROW_BYTES > room { continue }
+        if balanced(st.join_cost(i), room - cursors) {
+            count += 1
+            if count > limit { return true }
+        }
+    }
+    false
+}
+
 // Never rewrite a large segment just for a small edit. Records pass straight
 // through the writer. Keys, row numbers and column ranks stay in memory.
 priv fn Generation.group(st: Generation, memory: u64) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
     let m = st.info
-    if m.settings.geojson() || (m.settings.embedders != "{}" && m.assets.any({ a => a.name.is_some() })) { return .None }
-    let limit = std.num.min(working_memory(memory), 4u64 << 30)
-    // Each worker keeps one spelling and heap entry per mapped input. Only
-    // the output and spill streams need open descriptors, whatever the fan-in.
-    let cursors = 512 * std.tasks.Tasks.width()
+    if m.settings.geojson() { return .None }
+    let limit = join_limit(memory)
+    let cursors = cursor_bytes()
     for start in 0..m.pieces.len() {
         let size = 0u64
         let largest = 0u64
@@ -16,18 +50,14 @@ priv fn Generation.group(st: Generation, memory: u64) -> Option<(u64, u64)> need
         let end = start
         let stop = start
         while end < m.pieces.len() {
-            let p = m.pieces[end]
-            let s = st.segment(end)
-            let other = p.bytes - s.record_size() - s.words().len()
-            // The per-row allowance covers the usual field bounds and
-            // prefix maps. For wide rows, budget the extra field starts too.
-            let cost = 4 * other + p.docs.to_u64() * 256 + s.words().len() / 4 + s.extra_starts()
+            if start != end && m.settings.embedders != "{}" && !st.same_vectors(start, end) { break }
+            let cost = st.join_cost(end)
             if cost + cursors > left { break }
             left -= cost + cursors
             size += cost
             largest = std.num.max(largest, cost)
             end += 1
-            if largest <= (size - largest) * 4 { stop = end }
+            if balanced(largest, size) { stop = end }
         }
         if stop > start { return .Some((start, stop)) }
     }
@@ -103,7 +133,7 @@ priv fn Generation.peak(st: Generation, start: u64, end: u64, memory: u64) -> u6
     let (total, words, prefix, extra) = (0u64, 0u64, 0u64, 0u64)
     for i in start..end {
         let bounds = st.files[i].sections
-        total += st.info.pieces[i].bytes
+        total += st.info.pieces[i].bytes + st.info.detail_bytes(st.info.pieces[i].id)
         words += bounds.end - bounds.words
         prefix += bounds.end
         extra += bounds.heads - bounds.lists
@@ -116,13 +146,15 @@ priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u6
     -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let path = segment_path(store.dir, st.info.next)
     let file = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
-    let piece = match try st.stream(start, end, memory, bell, pending, path, file) {
+    let extra: Vec<Upload> = []
+    let piece = match try st.stream(start, end, memory, bell, pending, path, file, mut extra) {
         .Ok(.Some(p)) => move p,
         .Ok(.None) => { std.sys.AtomicFile.abort(move file); return false },
         .Err(e) => { std.sys.AtomicFile.abort(move file); fail e },
     }
     finish_part(path, move file, !st.is_late(piece.bytes))?
     st.install(path, move piece)?
+    st.install_details(store.dir, extra)?
     let i = end
     while i > start {
         i -= 1
@@ -141,7 +173,7 @@ priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u6
 }
 
 priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
-    bell: std.sync.WaitFlag, pending: || -> bool, path: str, file: std.sys.AtomicFile)
+    bell: std.sync.WaitFlag, pending: || -> bool, path: str, file: std.sys.AtomicFile, mut extra: Vec<Upload>)
     -> Option<Piece> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let live = 0u64
     let numbers: Vec<std.bytes.Bytes> = []
@@ -210,9 +242,9 @@ priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
     let vectors = words + written
     if !writers.is_empty() {
         let shapes = sic.geo.Writer.new()
-        store_attachments(writers, mut shapes, st, mut bytes)?
+        store_attachments(writers, mut shapes, st, mut bytes, mut extra)?
     }
-    write_footer(mut bytes, documents, columns, words, vectors, format)
+    write_footer(mut bytes, documents, columns, words, vectors, format, extra.len() > 0)
     file.write_all(bytes) catch { e => fail io(e) }
     piece.bytes = vectors + bytes.len()
     .Some(move piece)

@@ -6,12 +6,9 @@ namespace sic.bm25
 const VERSION: u64 = 1
 
 linear struct File {
-    dir: str
-    name: str
     docs: u64
     mapped: Vec<std.ReadMap> = []
     local: std.bytes.Bytes = std.bytes.Bytes.new()
-    recent: Vec<(str, Vec<str>)> = []
 }
 
 fn File.close(move f: File) {
@@ -53,16 +50,16 @@ fn File.open(s: sic.index.Snapshot, i: u64) -> File needs { std.sys.Fs } {
     let source = s.segment_name(i)
     let name = "$source.ask"
     if move mapped(name, docs) is .Some(m) {
-        return File { dir: s.directory(), name, docs, mapped: [move m] }
+        return File { docs, mapped: [move m] }
     }
     let local = build(part)
     // A concurrent merge can retire the segment while we still have it mapped.
     if (std.sys.Fs.exists(source) ?? false) && (try std.sys.Fs.write_atomic(name, local)) is .Ok(_) {
         if !(std.sys.Fs.exists(source) ?? true) { let _ = try std.sys.Fs.remove(name) }
-        if move mapped(name, docs) is .Some(m) { return File { dir: s.directory(), name, docs, mapped: [move m] } }
+        if move mapped(name, docs) is .Some(m) { return File { docs, mapped: [move m] } }
     }
     // Search still works on a read-only filesystem, or when out of space.
-    File { dir: s.directory(), name, docs, local }
+    File { docs, local }
 }
 
 /// The background writer only prepares segments created by its own commit.
@@ -72,50 +69,128 @@ pub fn prepare(s: sic.index.Snapshot, first: u64) needs { std.sys.Fs } {
     }
 }
 
-/// Mappings and recently used families, keyed by immutable segment path.
-pub linear struct Cache { files: Vec<File> }
+// Like index.Snapshot, each simultaneous reader needs a distinct ReadMap
+// (Blood gives it a single owner). Their pages are shared by the OS. Only
+// the handles and the most recent spellings travel through a mutex.
+linear struct Slot {
+    dir: str
+    name: str
+    // Only a snapshot at least this new can retire the segment.
+    last_seen: u64
+    idle: Vec<File> = []
+    recent: Vec<(str, Vec<str>)> = []
+}
+
+linear struct Slots { items: Vec<Shared<Mutex<Slot>>> = [] }
+
+fn Slots.close(move slots: Slots) {
+    let Slots { items } = move slots
+    items.drain_with { move item =>
+        Shared.release_mutex_with(move item) { move slot =>
+            let Slot { idle, .. } = move slot
+            Files.close(Files { files: move idle })
+        }
+    }
+}
+
+pub struct Cache { slots: Mutex<Slots> }
 
 /// No files are opened until a question is asked.
-pub fn Cache.new() -> Cache { Cache { files: [] } }
+pub fn Cache.new() -> Cache { Cache { slots: Mutex.new(Slots {}) } }
 
-/// Release all outstanding mappings.
 pub fn Cache.close(move c: Cache) {
-    let Cache { files } = move c
+    let Cache { slots } = move c
+    Slots.close(Mutex.into_inner(move slots))
+}
+
+/// Pin one entry per segment. An upload can retire a slot without closing
+/// the mappings or changing the families used by an earlier question.
+fn Cache.pin(c: Cache, s: sic.index.Snapshot) -> Slots {
+    let dir = s.directory()
+    let names: Vec<str> = [s.segment_name(i) for i in 0..s.segments()]
+    let generation = s.generation()
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..names.len() { positions.insert(names[i].clone(), i) }
+    let retired = Slots {}
+    let held = Slots {}
+    c.slots.with { mut slots =>
+        // Visit each slot once. A delayed question may still need an old
+        // segment, but must leave the newer reader's mappings in the cache.
+        let missing = slots.items.len()
+        let found = Vec.filled<u64>(names.len(), missing)
+        let older = false
+        let i = 0u64
+        while i < slots.items.len() {
+            let remove: bool = Shared.with_mutex(slots.items[i]) { mut slot =>
+                if slot.dir != dir { return false }
+                if slot.last_seen > generation { older = true }
+                if positions.lookup(slot.name) is .Some(j) {
+                    found[j] = i
+                    slot.last_seen = std.num.max(slot.last_seen, generation)
+                    return false
+                }
+                slot.last_seen <= generation
+            }
+            if remove && (try slots.items.swap_remove(i)) is .Ok(item) {
+                retired.items.push_linear(move item)
+            } else { i += 1 }
+        }
+        for j in 0..names.len() {
+            if found[j] != missing { held.items.push_linear(slots.items[found[j]].share()); continue }
+            let item = Shared.new_mutex(Slot { dir: dir.clone(), name: names[j].clone(), last_seen: generation })
+            if !older { slots.items.push_linear(item.share()) }
+            held.items.push_linear(move item)
+        }
+    }
+    Slots.close(move retired)
+    move held
+}
+
+linear struct Files { files: Vec<File> = [] }
+
+fn Files.close(move set: Files) {
+    let Files { files } = move set
     files.drain_with { move f => File.close(move f) }
 }
 
-fn Cache.prepare(mut c: Cache, s: sic.index.Snapshot) -> Vec<u64> needs { std.sys.Fs } {
-    let dir = s.directory()
-    let names: Vec<str> = ["${s.segment_name(i)}.ask" for i in 0..s.segments()]
-    let i = c.files.len()
-    while i > 0 {
-        i -= 1
-        if c.files[i].dir == dir && !names.contains(c.files[i].name) {
-            if (try c.files.swap_remove(i)) is .Ok(f) { File.close(move f) }
+fn Slots.acquire(slots: Slots, s: sic.index.Snapshot) -> Files needs { std.sys.Fs } {
+    let set = Files {}
+    for i in 0..slots.items.len() {
+        let ready = Shared.with_mutex(slots.items[i], { mut slot => try slot.idle.pop_linear() })
+        if move ready is .Ok(f) { set.files.push_linear(move f) }
+        else { set.files.push_linear(File.open(s, i)) }
+    }
+    move set
+}
+
+fn Slots.put(slots: Slots, move set: Files) {
+    let Files { files } = move set
+    let i = 0u64
+    files.drain_with { move f =>
+        let spare: Option<File> = .Some(move f)
+        Shared.with_mutex(slots.items[i]) { mut slot =>
+            if std.mem.replace(mut spare, .None) is .Some(ready) { slot.idle.push_linear(move ready) }
         }
+        if move spare is .Some(left) { File.close(move left) }
+        i += 1
     }
-    let ids: Vec<u64> = []
-    for j in 0..names.len() {
-        let at = c.files.len()
-        for k in 0..c.files.len() { if c.files[k].name == names[j] { at = k; break } }
-        if at == c.files.len() { c.files.push_linear(File.open(s, j)) }
-        ids.push(at)
-    }
-    ids
 }
 
 /// The spellings to mark, grouped by question word.
-pub fn Cache.expand(mut c: Cache, s: sic.index.Snapshot, q: Question) -> Vec<Vec<str>> needs { std.sys.Fs } {
-    let ids = c.prepare(s)
-    c.groups(s, ids, q)
+pub fn Cache.expand(c: Cache, s: sic.index.Snapshot, q: Question) -> Vec<Vec<str>> {
+    let held = c.pin(s)
+    defer Slots.close(move held)
+    held.groups(s, q)
 }
 
-fn Cache.groups(mut c: Cache, s: sic.index.Snapshot, ids: [u64], q: Question) -> Vec<Vec<str>> {
+fn Slots.groups(held: Slots, s: sic.index.Snapshot, q: Question) -> Vec<Vec<str>> {
     let out: Vec<Vec<str>> = []
     for root in q.words {
         let words: Vec<str> = []
         if q.forms {
-            for i in 0..ids.len() { c.files[ids[i]].expand(s.segment(i), root, mut words) }
+            for i in 0..held.items.len() {
+                expand_family(held.items[i], s.segment(i), root, mut words)
+            }
         } else { words.push(root.clone()) }
         out.push(move words)
     }
