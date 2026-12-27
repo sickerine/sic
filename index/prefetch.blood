@@ -60,109 +60,15 @@ pub struct ReadWord {
     pub edits: u8
 }
 
+priv enum Stage { Heads, Spellings, Lists }
+
+// The upper directory is resident. Start the next reads in every segment
+// before following offsets again. One budget covers all three levels.
 fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64) needs { std.sys.Fs } {
     if s.segments() == 0 || words.is_empty() { return }
     let st = s.state
     st.prefetch_models()
-    if words.len() != 1 || page == 0 || words[0].word.is_empty() {
-        st.many(words)
-        return
-    }
     let budget = READ_AHEAD
-    s.prepare(words[0], mut budget)
-    if budget == 0 { return }
-    let rows: Vec<RowHint> = []
-    s.one_word(words[0], page, maximum, mut rows, mut budget)
-    if !rows.is_empty() { st.prefetch_rows(mut rows, true, mut budget) }
-}
-
-// For several words the fields and counts needed after dropping terms
-// can be scattered throughout the segment. Read them in runs.
-priv fn Generation.many(st: Generation, words: [ReadWord]) needs { std.sys.Fs } {
-    let n = st.files.len()
-    // Keep speculative reads bounded even for a corpus larger than RAM.
-    let spellings = (8u64 << 20) / n
-    for i in 0..n {
-        let .Ok(fd) = try st.open_piece(i) else { continue }
-        defer std.sys.Fs.close_quiet(move fd)
-        let r = st.files[i].sections
-        let size = st.info.pieces[i].bytes
-        ask(fd, size - FOOTER, size)
-        let budget = READ_AHEAD / n
-        if r.end - r.entries <= spellings { suggest(fd, r.entries, r.end, mut budget) }
-        else if r.end - r.heads <= budget { suggest(fd, r.heads, r.end, mut budget) }
-        else {
-            // The upper level is resident. Ask for the relevant groups in
-            // every segment before doing binary searches inside them.
-            let table = st.files[i].anchors.view_of()
-            if table.len() > 16 {
-                for t in words {
-                    let term = t.word
-                    let a = anchor_for(table, term, false)
-                    let b = anchor_for(table, term, true)
-                    for j in a..std.num.min(b + 1, a + 2) {
-                        let start = r.heads + std.bytes.load_u64_le(table, j * 16)
-                        let end = r.heads + std.bytes.load_u64_le(table, j * 16 + 16)
-                        suggest(fd, start, end, mut budget)
-                    }
-                }
-            }
-        }
-        suggest(fd, r.counts, r.lists, mut budget)
-        suggest(fd, r.table, r.columns, mut budget)
-    }
-    for i in 0..n {
-        let .Ok(fd) = try st.open_piece(i) else { continue }
-        defer std.sys.Fs.close_quiet(move fd)
-        let d = st.segment(i).dictionary()
-        if d.count == 0 { continue }
-        let r = st.files[i].sections
-        let budget = READ_AHEAD / n
-        let limits = [d.heads, d.positions, d.entries]
-        for t in words {
-            let term = t.word
-            if budget == 0 { break }
-            if term.is_empty() { continue }
-            let (first, end) = d.blocks_for(term, true)
-            let left = d.offsets(first)
-            let right = d.offsets(end)
-            let cap = std.num.min(budget, CHUNK)
-            if r.end - r.entries > spellings && right[0] > left[0] && right[0] <= limits[0] {
-                let start = r.words + left[0]
-                suggest(fd, start, start + std.num.min(right[0] - left[0], cap), mut budget)
-            }
-            // A common neighbour can fill the entire budget before the
-            // wanted list even starts. In that case find its exact offset.
-            if right[1] > left[1] + cap || right[2] > left[2] + cap {
-                let cursor = Spelling {}
-                cursor.seek(d, term)
-                if cursor.i == d.count || !std.bytes.starts_with(cursor.word, term) { continue }
-                left[1] = cursor.list.docs
-                left[2] = cursor.list.places
-                if cursor.word.len() == term.len() {
-                    right[1] = cursor.docs
-                    right[2] = cursor.places
-                }
-            }
-            for j in 1..3 {
-                let a = left[j]
-                let b = right[j]
-                if b > a && b <= limits[j] {
-                    let start = r.words + a
-                    suggest(fd, start, start + std.num.min(b - a, cap), mut budget)
-                }
-            }
-        }
-    }
-}
-
-// For a single word, start each level of the lookup in every segment
-// before following its offsets. The upper directory is resident.
-priv enum Stage { Heads, Spellings, Lists }
-
-priv fn Snapshot.prepare(s: Snapshot, term: ReadWord, mut budget: u64) needs { std.sys.Fs } {
-    let st = s.state
-    let key = literal_key(term.word)
     for stage in [Stage.Heads, Stage.Spellings, Stage.Lists] {
         for i in 0..s.segments() {
             if budget == 0 { return }
@@ -172,39 +78,56 @@ priv fn Snapshot.prepare(s: Snapshot, term: ReadWord, mut budget: u64) needs { s
             if stage is .Heads {
                 suggest(fd, st.info.pieces[i].bytes - FOOTER, st.info.pieces[i].bytes, mut budget)
                 suggest(fd, r.end - WORD_FOOTER, r.end, mut budget)
-                if term.word.len() <= 4 {
+                if words.any({ t => t.word.len() <= 4 }) {
                     suggest(fd, r.words, std.num.min(r.words + 8192, r.counts), mut budget)
                 }
                 let table = st.files[i].anchors.view_of()
                 if table.len() <= 16 { continue }
-                let (a, b) = anchor_range(table, term.word, false)
-                suggest(fd, r.heads + a, r.heads + b, mut budget)
-                if term.prefix && !one_letter(term.word) {
-                    let (x, y) = anchor_range(table, term.word, true)
-                    if x != a { suggest(fd, r.heads + x, r.heads + y, mut budget) }
+                for term in words {
+                    if term.word.is_empty() { continue }
+                    let (a, b) = anchor_range(table, term.word, false)
+                    suggest(fd, r.heads + a, r.heads + b, mut budget)
+                    if term.extends() {
+                        let (x, y) = anchor_range(table, term.word, true)
+                        if x != a { suggest(fd, r.heads + x, r.heads + y, mut budget) }
+                    }
                 }
                 continue
             }
             let seg = s.segment(i)
             let d = seg.dictionary()
             if d.count == 0 { continue }
-            let starts: Option<Summary> = if key != 0 { seg.summary(i, key) } else { .None }
-            if stage is .Spellings {
-                let maps: Option<Summary> = if starts is .Some(_) { starts }
-                    else if term.prefix && one_letter(term.word) { seg.summary(i, first_letter(term.word)) }
-                    else { .None }
-                if maps is .Some(entry) {
-                    let (a, b) = entry.range(d, r.counts - r.words)
-                    suggest(fd, r.words + a, r.words + b, mut budget)
+            for term in words {
+                if term.word.is_empty() { continue }
+                let key = if words.len() == 1 { literal_key(term.word) } else { 0u32 }
+                let starts: Option<Summary> = if key != 0 { seg.summary(i, key) } else { .None }
+                if stage is .Spellings {
+                    let maps: Option<Summary> = if starts is .Some(_) { starts }
+                        else if term.prefix && !term.extends() { seg.summary(i, first_letter(term.word)) }
+                        else { .None }
+                    if maps is .Some(entry) {
+                        let (a, b) = entry.range(d, r.counts - r.words)
+                        suggest(fd, r.words + a, r.words + b, mut budget)
+                    }
+                    let (first, end) = d.blocks_for(term.word, term.prefix && starts is .None)
+                    let at = d.offsets(first)[0]
+                    suggest(fd, r.words + at, r.words + std.num.min(at + CHUNK, d.offsets(end)[0]), mut budget)
+                } else if starts is .None || i == 0 {
+                    term.lists(fd, d, r.words, starts is .Some(_), mut budget)
                 }
-                let (first, end) = d.blocks_for(term.word, term.prefix && starts is .None)
-                let at = d.offsets(first)[0]
-                suggest(fd, r.words + at, r.words + std.num.min(at + CHUNK, d.offsets(end)[0]), mut budget)
-            } else if starts is .None || i == 0 {
-                term.lists(fd, d, r.words, starts is .Some(_), mut budget)
             }
         }
     }
+    if page == 0 || budget == 0 || words.len() > 10 || words.any({ t => t.word.is_empty() }) { return }
+    let rows: Vec<RowHint> = []
+    if words.len() == 1 { s.one_word(words[0], page, maximum, mut rows, mut budget) }
+    else { s.several(words, maximum, mut budget) }
+    if !rows.is_empty() { st.prefetch_rows(mut rows, true, mut budget) }
+}
+
+// Single letters have their own maps. Avoid walking every extension of one.
+priv fn ReadWord.extends(t: ReadWord) -> bool {
+    t.prefix && !one_letter(t.word)
 }
 
 priv fn ReadWord.lists(t: ReadWord, fd: std.os.Fd, d: Dictionary, base: u64, starts: bool, mut budget: u64)
@@ -220,7 +143,7 @@ priv fn ReadWord.lists(t: ReadWord, fd: std.os.Fd, d: Dictionary, base: u64, sta
         return
     }
     let (docs, places) = (c.docs, c.places)
-    if t.prefix && !one_letter(t.word) {
+    if t.extends() {
         let block = d.offsets(d.floor(t.word, true) + 1)
         docs = block[1]
         places = block[2]
@@ -260,29 +183,36 @@ fn Generation.prefetch_columns(st: Generation, fields: [u16]) needs { std.sys.Fs
 
 // With one edit only the group under the first letter is needed. A
 // change of the initial costs two and can reach every group.
-priv fn Snapshot.spellings(s: Snapshot, term: ReadWord, mut budget: u64) needs { std.sys.Fs } {
-    if term.edits == 0 || term.word.len() > sic.text.MAX_WORD { return }
+priv fn Snapshot.spellings(s: Snapshot, words: [ReadWord], mut budget: u64) needs { std.sys.Fs } {
+    let check: Vec<ReadWord> = [t.clone() for t in words if t.edits > 0 && t.word.len() <= sic.text.MAX_WORD]
+    if check.is_empty() { return }
+    let any_first = check.any({ t => t.edits > 1 })
     for heads in [true, false] {
         for i in 0..s.segments() {
-            if budget == 0 { return }
             let d = s.segment(i).dictionary()
             if d.count == 0 { continue }
             let .Ok(fd) = try s.state.open_piece(i) else { continue }
             defer std.sys.Fs.close_quiet(move fd)
             let r = s.state.files[i].sections
-            if heads && term.edits > 1 {
+            if heads && any_first {
                 if r.end - r.heads > budget { return }
                 suggest(fd, r.heads, r.end, mut budget)
-            } else if heads {
-                let bytes: [u8] = term.word
-                let first = bytes[..std.text.scalar_len(bytes[0])]
-                let (a, _) = anchor_range(d.anchors, first, false)
-                let (_, b) = anchor_range(d.anchors, first, true)
-                suggest(fd, r.heads + a, r.heads + b, mut budget)
-            } else {
-                let pages = Pages {}
-                d.nearby(term) { a, b => pages.include(fd, r.words + a, r.words + b, mut budget) }
-                pages.send(fd, mut budget)
+                continue
+            }
+            for term in check {
+                if budget == 0 { return }
+                if heads {
+                    let bytes: [u8] = term.word
+                    let first = bytes[..std.text.scalar_len(bytes[0])]
+                    let (a, _) = anchor_range(d.anchors, first, false)
+                    let (_, b) = anchor_range(d.anchors, first, true)
+                    suggest(fd, r.heads + a, r.heads + b, mut budget)
+                } else {
+                    let pages = Pages {}
+                    let gap = if words.len() == 1 { 4096u64 } else { 131072u64 }
+                    d.nearby(term) { a, b => pages.include(fd, r.words + a, r.words + b, mut budget, gap) }
+                    pages.send(fd, mut budget)
+                }
             }
         }
     }
@@ -310,7 +240,7 @@ priv fn Snapshot.one_word(s: Snapshot, term: ReadWord, page: u64, maximum: u64, 
         }
     }
     let broad = if term.prefix { s.prefix_postings(word) } else { literal.clone() }
-    if broad.df() < maximum { s.spellings(term, mut budget) }
+    if broad.df() < maximum && term.edits > 0 { s.spellings([term.clone()], mut budget) }
     if budget == 0 { return }
     let layout = s.segment(0).layout
     let common = literal.df() >= maximum && !layout.single
@@ -332,6 +262,26 @@ priv fn Snapshot.one_word(s: Snapshot, term: ReadWord, page: u64, maximum: u64, 
             if last == 0 { count += 1 }
         }
         if rows.len() >= 65536 { break }
+    }
+}
+
+priv fn Snapshot.several(s: Snapshot, words: [ReadWord], maximum: u64, mut budget: u64)
+    needs { std.sys.Fs }
+{
+    let st = s.state
+    // When a full page can come from the leading word, dropping a trailing
+    // term may require counts throughout the index. A rare leading word
+    // needs its typo alternatives instead.
+    let first = s.postings(words[0].word)
+    if first.df() < maximum {
+        s.spellings(words, mut budget)
+        return
+    }
+    for i in 0..s.segments() {
+        let .Ok(fd) = try st.open_piece(i) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        let r = st.files[i].sections
+        suggest(fd, r.counts, r.lists, mut budget)
     }
 }
 

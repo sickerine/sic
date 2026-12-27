@@ -128,6 +128,8 @@ p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ()
 p.filtered_until(s: Snapshot, w: Window, bits: [u64], stop: () -> bool, emit: (u32, u32, u16, u16) -> ()) -> bool
 p.combined(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32) -> ())
 p.counted(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ())
+p.ids(s: Snapshot, w: Window, mut out: Vec<u32>)
+p.mark_ids(s: Snapshot, ids: [u32], mut keep: Vec<u64>)
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
 p.window(s: Snapshot, w: Window) -> Hits
@@ -159,6 +161,13 @@ as an upper bound. `bitmap` returns all matching documents in a window, low bit 
 relative to its start. Pass bits in the same layout to `filtered` to read only selected
 occurrences. The callback gets document, tag, field and position in any order of traversal.
 `counted` also passes the number of words in that field.
+
+For a short list, `ids` fills a reusable vector with sorted, unique document numbers.
+It can hold up to `df()` numbers before combining spellings. Pass sorted unique numbers
+to `mark_ids` to test another list. Every match sets bit i for the ith number, leaving
+other bits unchanged. Supply one u64 for every 64 candidates, rounding up. Neither
+call reads positions, expands a stored prefix or moves the cursor.
+
 `combined` gives just the document and position with all its fields laid
 end to end. It preserves every gap within a field. Check the fields before
 treating any close pair as a match.

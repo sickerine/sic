@@ -5,6 +5,7 @@ namespace sic.bm25
 /// sum of their frequencies and counts once for document frequency.
 struct Posting {
     rows: Option<sic.index.Rows> = .None
+    members: Vec<sic.index.Rows> = []
     combined: Vec<(u32, u32)> = []
     tops: Vec<f32> = []
 }
@@ -19,57 +20,112 @@ fn Posting.read(p: Posting, s: sic.index.Segment, block: u64, mut docs: [u32; 12
     n
 }
 
-priv fn Posting.merge(mut p: Posting, s: sic.index.Segment, r: sic.index.Rows) {
-    let out = Vec.with_capacity<(u32, u32)>(p.combined.len() + r.len())
-    let (rows, more) = ([0u32; 128], [0u32; 128])
-    let k = 0u64
-    for b in 0..(r.len()+127)/128 {
-        for j in 0..r.read(s, b, mut rows, mut more) {
-            while k < p.combined.len() && p.combined[k].0 < rows[j] { out.push(p.combined[k]); k += 1 }
-            let count = more[j]
-            if k < p.combined.len() && p.combined[k].0 == rows[j] {
-                count += p.combined[k].1 + 1
-                k += 1
-            }
-            out.push((rows[j], count))
-        }
-    }
-    while k < p.combined.len() { out.push(p.combined[k]); k += 1 }
-    p.combined = move out
+// Broad questions merge at most one window of rows per word at a time.
+// Singleton lists stay in the segment.
+const WINDOW: u32 = 65536
+// The bitmap needs only one bit per record. Use up to 256 KiB to avoid
+// repeatedly seeking into the same lists just to count their union.
+const COUNT_SPAN: u32 = 2097152
+
+fn Posting.open(mut p: Posting, s: sic.index.Segment, group: [str]) {
+    p.rows = .None
+    p.members.clear()
+    p.combined.clear()
+    p.tops.clear()
+    for word in group { if s.rows(word) is .Some(r) { p.members.push(r) } }
+    if p.members.len() == 1 { p.rows = .Some(p.members[0]) }
+    else if p.members.len() > 1 { p.members.sort_by { a, b => a.len().cmp(b.len()) } }
 }
 
-fn Posting.new(s: sic.index.Segment, group: [str], scale: Scale, table: Table) -> (Posting, u64) {
-    let lists: Vec<sic.index.Rows> = []
-    for word in group { if s.rows(word) is .Some(r) { lists.push(r) } }
-    if lists.is_empty() { return (Posting {}, 0) }
-    let dead = s.removed()
-    if lists.len() == 1 {
-        let r = lists[0]
-        let count = r.len()
-        if !dead.is_empty() {
-            let (rows, more) = ([0u32; 128], [0u32; 128])
-            for b in 0..(count + 127)/128 {
-                for j in 0..r.read(s, b, mut rows, mut more) {
-                    if removed(dead, rows[j]) { count -= 1 }
-                }
-            }
-        }
-        return (Posting { rows: .Some(r) }, count)
+/// An upper bound on the number of rows the family needs to merge.
+fn Posting.space(p: Posting) -> u64 {
+    if p.members.len() < 2 { return 0 }
+    let n = 0u64
+    for r in p.members { n += r.len() }
+    n
+}
+
+fn reset_bits(mut bits: Vec<u64>, n: u32) {
+    let size = (n.to_u64()+63)/64
+    if bits.len() != size {
+        bits.clear()
+        for _ in 0..size { bits.push(0) }
+    } else {
+        for i in 0..size { bits[i] = 0 }
     }
-    lists.sort_by { a, b => a.len().cmp(b.len()) }
-    let p = Posting {}
-    for r in lists { p.merge(s, r) }
-    let count = p.combined.len()
+}
+
+fn mark(s: sic.index.Segment, r: sic.index.Rows, from: u32, end: u32, mut bits: Vec<u64>) {
+    if r.mark_contiguous(s, from, end, mut bits) { return }
+    let dead = s.removed()
+    let (rows, more) = ([0u32; 128], [0u32; 128])
+    for b in r.first_block(s, from)..(r.len()+127)/128 {
+        for i in 0..r.read(s, b, mut rows, mut more) {
+            let d = rows[i]
+            if d >= end { return }
+            if d < from || (!dead.is_empty() && dead[d.to_u64() >> 6] & (1u64 << (d.to_u64() & 63)) != 0) { continue }
+            let at = (d - from).to_u64()
+            bits[at >> 6] |= 1u64 << (at & 63)
+        }
+    }
+}
+
+/// Count the union of spellings before scoring. Document frequency, unlike
+/// term frequency, counts a record only once even if several variants occur.
+fn Posting.frequency(p: Posting, s: sic.index.Segment, mut bits: Vec<u64>) -> u64 {
+    if p.members.is_empty() { return 0 }
+    if p.rows is .Some(r) && s.removed().is_empty() { return r.len() }
+    let count = 0u64
+    let from = 0u32
+    while from < s.docs {
+        let end = from + std.num.min(COUNT_SPAN, s.docs - from)
+        reset_bits(mut bits, end - from)
+        for r in p.members { mark(s, r, from, end, mut bits) }
+        for word in bits { count += word.popcount() }
+        from = end
+    }
+    count
+}
+
+/// Merge shortest lists first. At most WINDOW distinct rows can enter
+/// either buffer, by the range of row numbers or by the list lengths.
+fn Posting.window(mut p: Posting, s: sic.index.Segment, from: u32, end: u32, scale: Scale, table: Table, mut scratch: Vec<(u32, u32)>) {
+    if p.members.len() < 2 { return }
+    p.combined.clear()
+    p.tops.clear()
+    let (rows, more) = ([0u32; 128], [0u32; 128])
+    for r in p.members {
+        let k = 0u64
+        scratch.clear()
+        let first = if from == 0 { 0u64 } else { r.first_block(s, from) }
+        for b in first..(r.len()+127)/128 {
+            let n = r.read(s, b, mut rows, mut more)
+            let (lo, hi) = (0u64, n)
+            while lo < hi && rows[lo] < from { lo += 1 }
+            while hi > lo && rows[hi-1] >= end { hi -= 1 }
+            for i in lo..hi {
+                let d = rows[i]
+                while k < p.combined.len() && p.combined[k].0 < d {
+                    scratch.push(p.combined[k])
+                    k += 1
+                }
+                let extra = more[i]
+                if k < p.combined.len() && p.combined[k].0 == d {
+                    extra += p.combined[k].1 + 1
+                    k += 1
+                }
+                scratch.push((d, extra))
+            }
+            if rows[n-1] >= end-1 { break }
+        }
+        if scratch.is_empty() { continue }
+        while k < p.combined.len() { scratch.push(p.combined[k]); k += 1 }
+        std.mem.swap(mut p.combined, mut scratch)
+    }
     let top = 0.0f32
     for i in 0..p.combined.len() {
-        let (row, more) = p.combined[i]
-        if removed(dead, row) { count -= 1 }
-        top = top.max(scale.value(table.norms[row.to_u64()], more))
+        let (d, extra) = p.combined[i]
+        top = top.max(scale.value(table.norms[d.to_u64()], extra))
         if i % 128 == 127 || i+1 == p.combined.len() { p.tops.push(top); top = 0.0f32 }
     }
-    (move p, count)
-}
-
-priv fn removed(dead: [u64], row: u32) -> bool {
-    !dead.is_empty() && dead[row.to_u64() >> 6] & (1u64 << (row.to_u64() & 63)) != 0
 }

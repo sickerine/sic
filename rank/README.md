@@ -141,6 +141,14 @@ must also reach the cap on total hits after filtering. With trailing
 drops the first word alone can reach that cap. With `all` it takes the
 intersection. A count with no page needs only the second check.
 
+For sparse matches, start with the cheapest word that every winning path
+has to cover. Include each join that spans it and the rarer half of each
+split. Use the resulting sorted document numbers as the bits of the
+remaining intersections. With trailing drops only the first word has to
+be covered until the total and the fallback page are safe. After that,
+a page that kept three words, for example, rules out any path keeping
+just one or two. Large unions keep the ordinary window bitmaps.
+
 For each split, the rarer half bounds the number of adjacent pairs.
 Count the pair with the largest bound last, stopping as soon as it
 beats the other splits. On a tie the earlier boundary wins. To test a
@@ -157,6 +165,14 @@ words. A small page with hundreds of unedited matches on one unjoined
 path can use this approach even if the tie fits in the pool. In that
 case all its document numbers are known and already filtered, so seek
 straight to their positions.
+
+With fewer than 4,096 candidates in a window, store their document
+numbers in order and keep a list of positions for each one. Counting
+the set bits before a document gives its row in this table. Denser
+windows use the document offset directly. Once the page ends in a tie
+for perfect proximity, check adjacent offsets before looking up fields
+even in a small window. Keep using prefix summaries when available to
+avoid opening every extension list.
 
 When proximity or attribute comes before typo, an edited spelling can
 improve a document that also has a literal match. Keep every spelling

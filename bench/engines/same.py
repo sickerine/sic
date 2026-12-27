@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Elasticsearch and sic on the records that race.py loaded: each as it's usually asked, and each doing the other's work.
 
-    same.py FOLDER [NEWER]   after `race.py load plain` and `race.py load sic`. FOLDER is for a copy of what sic stored, since
-                             its settings are changed. NEWER is another sic to ask the same. Results go to WORK/same.json, see race.py
+    same.py elasticsearch    after `race.py load plain` and `merge plain`
+    same.py NAME FOLDER      after `race.py load sic`. FOLDER is for a copy of what sic stored, since its settings are changed.
+                             Compares the counts too if there is something of Elasticsearch's
+
+Results go to WORK/same.json, those of sic under NAME. See race.py for what's in the environment.
 
 usual     what people get who change nothing. sic wants all words and drops some from the end until it has enough records, which
           its total counts. Elasticsearch takes records with any of the words
 typos     sic's work: all words, with typos from 5 and 9 letters on, and the last one unfinished
 exact     Elasticsearch's work: all words as they are, also with a filter
-quoted    `words: total` of race.py, with the same requests: sic gets each word in quotes, and only the count is wanted
+ask       `any` of race.py, but over HTTP: any of the words, ranked by BM25 on both sides, 10 whole records
+the rest  what race.py asks over HTTP, with the same requests: sic gets each word in quotes
 
 sic counts what it found up to 1,000 by itself, so Elasticsearch does the same in the rows without another word on it. It counts
 up to 10,000 when nobody says otherwise, which is its `usual`. sic can't leave the count out.
@@ -26,20 +30,26 @@ def row(name, total=1000, **what):
 FILTER = {"filter": True}
 ROWS = {r["name"]: r for r in (
     row("usual", None), row("usual, all counted", True), row("typos"), row("typos, all counted", True), row("exact"), row("exact, all counted", True),
-    row("exact, not counted", False), row("quoted", True), row("exact, filter", **FILTER), row("exact, filter, all counted", True, **FILTER))}
+    row("exact, not counted", False), row("exact, filter", **FILTER), row("exact, filter, all counted", True, **FILTER),
+    row("ask", False), row("ask, all counted", True), row("ask, filter", False, **FILTER))}
 CUT = WORK + "/cut"  # the name of a row for each answer sic gave before it was done, because its time was up
 # Everything goes back to what sic has by itself, but for the fields that can be searched, filtered and sorted by.
 USUAL = {"rankingRules": None, "pagination": None, "faceting": None, "typoTolerance": None, "prefixSearch": None}
 ALL, EXACT = {"pagination": {"maxTotalHits": 1 << 30}}, {"typoTolerance": {"enabled": False}, "prefixSearch": "disabled"}
-COUNT = race.ROWS["words: total"]
-SIC = [("as in race.py", {"rankingRules": ["sort"], **ALL}, ["quoted"]), ("defaults", {}, ["usual", "typos"]), ("all counted", ALL, ["typos, all counted"]),
-       ("exact", EXACT, ["exact", "exact, filter"]), ("exact, all counted", {**EXACT, **ALL}, ["exact, all counted", "exact, filter, all counted"])]
+COUNTS = {name: {**r, "name": name} for name, r in race.ROWS.items() if "top" not in r}
+ROWS |= COUNTS
+# These are asked as in race.py.
+RACE = {**COUNTS, "ask": race.ROWS["any"], "ask, all counted": race.ROWS["any, total"], "ask, filter": race.ROWS["any, filter"]}
+FACETS = {"faceting": {"maxValuesPerFacet": 100, "sortFacetValuesBy": {"*": "count"}}}
+SIC = [("as in race.py", {"rankingRules": ["sort"], **ALL, **FACETS}, list(COUNTS)), ("defaults", {}, ["usual", "typos"]), ("all counted", ALL, ["typos, all counted"]),
+       ("exact", EXACT, ["exact", "exact, filter"]), ("exact, all counted", {**EXACT, **ALL}, ["exact, all counted", "exact, filter, all counted"]),
+       ("ask", {}, ["ask", "ask, filter"]), ("ask, all counted", ALL, ["ask, all counted"])]
 
 
 class Theirs(Plain):
     def request(self, row, q, limit=10):
-        if row["name"] == "quoted":
-            return super().request(COUNT, q)
+        if row["name"] in RACE:
+            return super().request(RACE[row["name"]], q)
         words, body = q["words"], {"size": limit, "_source": ["title"]}
         if row["typos"]:
             fuzzy = [{"match": {"text": {"query": w, "fuzziness": "AUTO:5,9", "prefix_length": 1, "max_expansions": 150}}} for w in words]
@@ -59,9 +69,9 @@ class Theirs(Plain):
 
 
 class Copy(Ours):
-    def __init__(self, folder, program):
-        self.program = program
+    def __init__(self, folder, *options):
         super(Ours, self).__init__("openalex", folder)
+        self.command += options
 
     def prepare(self):
         pass
@@ -83,8 +93,11 @@ class Copy(Ours):
         return ask
 
     def request(self, row, q, limit=10):
-        if row["name"] == "quoted":
-            return super().request(COUNT, q)
+        if row["name"] in COUNTS:
+            return super().request(row, q)
+        if row["name"] in RACE:
+            body = {"q": " ".join(q["words"]), "wordForms": False, "limit": limit, **({"filter": self.filter(q)} if "filter" in row else {})}
+            return "POST", "/indexes/docs/ask", json.dumps(body)
         body = {"q": " ".join(q["words"]), "limit": limit, "attributesToRetrieve": ["title"]}
         if not row["any"]:
             body["matchingStrategy"] = "all"
@@ -100,12 +113,19 @@ class Copy(Ours):
                 f.write(row["name"] + "\n")
         return a["estimatedTotalHits"], {h["id"] for h in a["hits"]}
 
-    def arrange(self, name, settings):
+    def arrange(self, called, name, settings):
         self.start()
         began = machine.now()
         self.wait(self.http.ask("PATCH", "/indexes/docs/settings", {**USUAL, **settings}))
         self.quiet()
-        keep("settings", name, {"seconds": machine.now() - began, "all": self.http.ask("GET", "/indexes/docs/settings")})
+        out = {"seconds": machine.now() - began, "all": self.http.ask("GET", "/indexes/docs/settings")}
+        if name.startswith("ask"):
+            # The first question makes the lengths and block maxima, if they aren't there.
+            began = machine.now()
+            self.http.ask("POST", "/indexes/docs/ask", {"q": "a", "wordForms": False})
+            out["first question"] = machine.now() - began
+            out["its files"] = sum(size for path, size in machine.sizes(self.files()).items() if path.endswith(".ask"))
+        keep(called, "settings", {name: out})
         self.stop()
 
 
@@ -123,9 +143,9 @@ def keep(side, how, out):
     json.dump(all, open(path, "w"), indent=1)
 
 
-def measured(side, called, rows, asked, hows=("warm", "cold", "many")):
+def measured(side, called, rows, asked):
     race.ROWS = {name: ROWS[name] for name in rows}
-    for how in hows:
+    for how in ("warm", "cold", "many"):
         print("==", called, how, flush=True)
         cut()
         try:
@@ -137,23 +157,24 @@ def measured(side, called, rows, asked, hows=("warm", "cold", "many")):
             keep(called, how, {"cut off": times})
 
 
-def totals(ours, theirs, name, asked):
-    """How many questions find the same number of records, and for some that don't, the records only one side finds."""
+def totals(ours, theirs, called, name, asked):
+    """How many records each question finds, and for some of those that differ the ones only one side has."""
     row, all, apart = ROWS[name], [], []
-    ours.start(), theirs.start()
+    [side.start() for side in (ours, theirs) if side]
     for q in asked:
-        (a, mine), (b, other) = ours.found(row, q, 1000), theirs.found(row, q, 1000)
+        a, mine = ours.found(row, q, 1000)
+        b, other = theirs.found(row, q, 1000) if theirs else (None, set())
         all.append((a, b))
-        if a != b and max(a, b) <= 1000 and len(apart) < 40:
+        if theirs and a != b and max(a, b) <= 1000 and len(apart) < 40:
             apart.append({"words": q["words"], "sic": a, "elastic": b, "only sic": sorted(mine - other)[:3], "only elastic": sorted(other - mine)[:3]})
-    ours.stop(), theirs.stop()
-    times = cut()
-    off = sorted(abs(a - b) / max(a, b, 1) for a, b in all)
-    out = {"asked": len(all), "same": sum(a == b for a, b in all), "sic finds more": sum(a > b for a, b in all), "elastic finds more": sum(a < b for a, b in all),
-           "apart_p50": statistics.median(off), "apart_p95": off[len(off) * 95 // 100], "sic": sum(a for a, _ in all), "elastic": sum(b for _, b in all)}
-    out["cut off"] = times.get(name, 0)
+    [side.stop() for side in (ours, theirs) if side]
+    out = {"asked": len(all), "sic": sum(a for a, _ in all), "cut off": cut().get(name, 0)}
+    if theirs:
+        off = sorted(abs(a - b) / max(a, b, 1) for a, b in all)
+        out |= {"same": sum(a == b for a, b in all), "sic finds more": sum(a > b for a, b in all), "elastic finds more": sum(a < b for a, b in all),
+                "apart_p50": statistics.median(off), "apart_p95": off[len(off) * 95 // 100], "elastic": sum(b for _, b in all)}
     print(name, out, flush=True)
-    keep("totals", name, {**out, "apart": apart})
+    keep(called, "totals", {name: {**out, "apart": apart, "counts": all}})
 
 
 class Times(list):
@@ -169,20 +190,21 @@ def summary(times):
 plain_summary, race.summary = race.summary, summary
 
 
-def main(folder, newer=None):
+def main(called, folder=None):
     asked = json.load(open(WORK + "/questions.json"))
-    theirs = Theirs()
-    measured(theirs, "elasticsearch", ROWS, asked)
+    theirs = Theirs() if os.path.exists(f"{WORK}/plain/data") else None
+    if called == "elasticsearch":
+        return measured(theirs, called, ROWS, asked)
     shutil.rmtree(folder, ignore_errors=True)
     shutil.copytree(f"{WORK}/sic", folder + "/sic", ignore=shutil.ignore_patterns("side"))
-    for program, called, hows in ((Ours.program, "sic", ("warm", "cold", "many")), (newer, "newer sic", ("warm",))):
-        for name, settings, rows in SIC if program else ():
-            ours = Copy(folder + "/sic", program)
-            ours.arrange(called + ", " + name, settings)
-            measured(ours, called, rows, asked, hows)
-            for row in rows if called == "sic" and name != "as in race.py" else ():
-                totals(ours, theirs, row, asked)
+    for name, settings, rows in SIC:
+        ours = Copy(folder + "/sic", *(["--experimental-ask"] if name.startswith("ask") else []))
+        ours.arrange(called, name, settings)
+        measured(ours, called, rows, asked)
+        for row in rows:
+            if row not in RACE:
+                totals(ours, theirs, called, row, asked)
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:]) if len(sys.argv) in (2, 3) else sys.exit(__doc__)
+    main(*sys.argv[1:]) if sys.argv[1:] == ["elasticsearch"] or len(sys.argv) == 3 else sys.exit(__doc__)

@@ -108,7 +108,7 @@ A program of our own over sic's files, ranked by BM25 like Elasticsearch, inside
 | sic a97d925 | 312 s | 424 s | 2,136 s | 6.5 GB | 15.9 GB | 1.3 GB |
 | Elasticsearch 9.5.5 | 456 s | 723 s | 1,841 s | 14.7 GB | 52.3 GB | 3.0 GB |
 
-*Settled* is when merging is done. These are the loads that nobody else disturbed. Elasticsearch's had the machine to itself; during sic's others still moved 15 MB/s, so that favours Elasticsearch a little. All of them:
+*Settled* is when merging is done. These are the loads that nobody else disturbed. Elasticsearch's had the machine to itself; during sic's others still moved 15 MB/s, so that favours Elasticsearch a little. It shows in the processor time too: Elasticsearch needed 2,032 s in both loads where others were at work, and 1,841 s alone. All of them:
 
 | | searched | settled | processor time | most on disk | others on the disk | |
 |---|---:|---:|---:|---:|---:|---|
@@ -144,6 +144,6 @@ AMD Ryzen 9 9950X3D2 with Linux (Ubuntu 24.04 under WSL2), 8 cores with 16 threa
 - **Segments.** After its load Elasticsearch was merged into one, which took 533 s and 313 s of processor time that aren't in the table of loads. sic stayed as it was, with 6.
 - **Cold**: all files out of the cache before each question, with the engine running. 43 MB of sic's 6.5 GB stayed in it, probably because they're mapped twice. That helps sic a little.
 - **Others on the disk.** The machine wasn't ours alone. [engines/disk.py](engines/disk.py) wrote down every 10 s what we moved and what others did. A load counts as disturbed if others moved over 60 MB/s on average, or over 20 while something had to wait for the disk more than 5% of the time.
-- **Clock**: the processor's own counter. Linux's usual clock ran 10% fast on this machine.
+- **Clock**: the processor's own counter for all times, and what Linux counts for the group of processes for processor time. Neither was corrected by a factor. Linux's usual clock ran 10% fast on this machine the day before; during the race it agreed with the counter to within 0.4%.
 
 To repeat it: [engines/race.py](engines/race.py) and [engines/same.py](engines/same.py) say how.
