@@ -51,7 +51,7 @@ class Engine:
     headers = {}
 
     def __init__(self, name, folder):
-        self.set, self.plan, self.folder, self.data = name, SETS[name], folder, folder + "/data"
+        self.set, self.plan, self.folder, self.data = name, SETS.get(name), folder, folder + "/data"
         self.process = self.group = None
 
     def run(self, command, **how):
