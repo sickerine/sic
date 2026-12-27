@@ -325,6 +325,21 @@ The largest segment in a group must cost at most four times the rest of the grou
 together. A few edits can therefore merge with one another while leaving a large
 segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
 
+## Layouts within SEG8
+
+The high bit of the number of spellings, the last number of the words section, says how the dictionary is laid out:
+
+| High bit | Layout |
+|---|---|
+| Set | In each group of 32, first the lengths, then the letters, then the list headers. A checksum covers the anchors and the footer. |
+| Clear | Each spelling's lengths, letters and list header together, and no checksum. |
+
+[dictionary.blood](dictionary.blood) describes them bit by bit. Files with the bit clear, SEG7 among them, stay
+readable next to new ones. Joining always writes the grouped layout, whatever its inputs have.
+
+The checksum finds a damaged footer when the index is opened. Damage inside a group shows only when it's read:
+if its lengths can't be right, a search finds no more words in that segment and a join fails.
+
 ## Space on disk
 
 Bytes per live document. The last number in each heading is the segment count.
