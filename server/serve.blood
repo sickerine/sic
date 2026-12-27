@@ -8,8 +8,10 @@ namespace sic.server
 /// The most bytes of a body that a quick thread collects.
 priv const QUICK_BODY: u64 = 1 << 20
 priv const READ: u64 = 1 << 16
-/// Marks the tag of a socket that has something set aside.
+/// Marks the tag of a socket that has something set aside. Its number follows.
 priv const PARKED: u64 = 1 << 32
+/// Nanoseconds in which the head of a request has to arrive, as in Meilisearch: from the start of a connection, or else from its first byte.
+priv const HEAD_TIME: u64 = 5_000_000_000
 
 /// What all threads share.
 pub struct App {
@@ -21,7 +23,7 @@ pub struct App {
     /// Chats that need a thread, and how many are being answered.
     talks: std.sync.Channel<Talk>
     talking: Mutex<u64>
-    priv parked: Mutex<Map<u64, Parked>>
+    priv parked: Mutex<Parking>
     /// Settings of indexes that no search is using right now, the last used last.
     tuned: Mutex<Vec<Tuned>>
     /// What marked the hits of earlier searches and isn't used right now.
@@ -36,8 +38,18 @@ pub struct App {
     searches: std.sync.Atomic<u64>
 }
 
+/// The connections that have something set aside, by their sockets.
+priv struct Parking {
+    all: Map<u64, Parked>
+    last: u64 = 0
+}
+
 /// A connection waiting for the rest of a request, or for room to write.
 priv struct Parked {
+    /// Tells it apart from others that had the same socket.
+    number: u64 = 0
+    /// When the head of the next request has to be there.
+    due: Option<u64> = .None
     /// The request that a patient thread has begun with.
     arrival: Option<Arrival> = .None
     rx: std.bytes.Bytes
@@ -90,7 +102,7 @@ pub fn App.new(move options: Options) -> App needs { std.os.KqueueSys, std.os.Ep
     let places = all_places()
     let tally = Tally.new(places)
     App {
-        options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Map.new())
+        options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Parking { all: Map.new() })
         tuned: Mutex.new([]), markers: Mutex.new([]), steering: Mutex.new(Steering {}), tally: Mutex.new(move tally), logs: Mutex.new(Logs { lines: std.bytes.Bytes.new() }), heard: std.sync.Atomic.new(false)
         searches: std.sync.Atomic.new(0u64)
     }
@@ -114,13 +126,61 @@ pub fn App.accept(app: App, socket: i32) needs { std.sys.Net, std.sys.Clock, std
     while true {
         try {
             let socket = std.os.into_raw(std.sys.Net.accept_nonblocking(listener)?)
-            app.queue.watch(Watch { socket, tag: socket.to_u64() })
+            app.queue.watch(app.park(socket, move Parked { due: .Some(std.sys.Clock.now() + HEAD_TIME), rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), close: false, ready: false }, false))
         } catch {
+            // The client is gone again (the numbers are ECONNABORTED on macOS and Linux). Nobody else waits for that.
+            std.sys.IoError { kind: .Invalid, .. } => (),
+            std.sys.IoError { kind: .Other { code: 53 }, .. } => (),
+            std.sys.IoError { kind: .Other { code: 103 }, .. } => (),
             // Out of descriptors, most likely: some will come back.
             std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.millis(10))
         }
     }
     std.sys.Net.close_quiet(move listener)
+}
+
+/// Sets a connection aside, and gives what to wait for.
+priv fn App.park(app: App, socket: i32, move p: Parked, write: bool) -> Watch {
+    let number = app.parked.with({ mut parking =>
+        parking.last = (parking.last + 1) & 0x3fff_ffff
+        p.number = parking.last
+        parking.all.insert(socket.to_u64(), move p)
+        parking.last
+    })
+    Watch { socket, tag: socket.to_u64() | PARKED | number << 33, write }
+}
+
+/// Gives back what was set aside, unless somebody else has it by now.
+priv fn App.unpark(app: App, tag: u64) -> Option<Parked> {
+    let socket = tag & 0xffff_ffff
+    app.parked.with({ mut parking =>
+        let mine = match try parking.all.get(socket) { .Ok(p) => p.number == tag >> 33, .Err(_) => false }
+        if mine { parking.all.remove(socket) } else { .None }
+    })
+}
+
+/// Closes connections whose request takes too long to begin. It doesn't return.
+pub fn App.hurry(app: App) needs { std.sys.Net, std.sys.Clock } {
+    let today = Today {}
+    while true {
+        std.sys.Clock.sleep(std.time.millis(500))
+        let now = std.sys.Clock.now()
+        let late: Vec<u64> = app.parked.with({ mut parking =>
+            let out: Vec<u64> = []
+            // The thread that set it aside a moment ago may not be waiting for it yet, and closes it itself if it's too late already.
+            parking.all.for_each { socket, p => if p.due is .Some(t) && t + 250_000_000 <= now { out.push(socket) } }
+            // Whoever is woken for one of them now finds that it's gone.
+            for socket in out { let _ = parking.all.remove(socket) }
+            out
+        })
+        for socket in late {
+            let fd = std.os.from_raw(socket.to_i32())
+            let out = std.bytes.Bytes.new()
+            push_too_late(mut out, today.text())
+            let _ = send(fd, mut out)
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
 }
 
 /// What becomes of a connection after a turn.
@@ -152,17 +212,18 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
     let socket = (tag & 0xffff_ffff).to_i32()
     let close = false
     let ready = false
+    let due: Option<u64> = .None
     if tag & PARKED != 0 {
-        if app.parked.with({ mut p => p.remove(tag & 0xffff_ffff) }) is .Some(p) {
-            if p.arrival is .Some(_) {
-                let _ = patient.send(move Job { socket, rx: move p.rx, arrival: move p.arrival })
-                return .Elsewhere
-            }
-            rx = move p.rx
-            out = move p.out
-            close = p.close
-            ready = p.ready
+        let .Some(p) = app.unpark(tag) else { return .Elsewhere }
+        if p.arrival is .Some(_) {
+            let _ = patient.send(move Job { socket, rx: move p.rx, arrival: move p.arrival })
+            return .Elsewhere
         }
+        rx = move p.rx
+        out = move p.out
+        close = p.close
+        ready = p.ready
+        due = p.due
     }
     if out.len() > 0 {
         if !send(fd, mut out) { return .Close }
@@ -171,16 +232,18 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
         // One read is enough: if there's more, the socket is ready again at once.
         let n = try { std.sys.Net.recv_upto(fd, mut rx, READ)? } catch {
             // Woken for nothing.
-            std.sys.IoError { kind: .WouldBlock, .. } => return app.settle(socket, mut rx, mut out, false, false)
+            std.sys.IoError { kind: .WouldBlock, .. } => return app.settle(socket, mut rx, mut out, false, false, due)
             std.sys.IoError { .. } => 0
         }
         if n == 0 { return .Close }
     }
     let at: u64 = 0
+    // Whether a head has begun.
+    let begun = false
     while at < rx.len() && !close {
         let bytes = rx.view_range(at, rx.len())
         match parse_head(bytes) {
-            .More => break,
+            .More => { begun = true; break }
             .Bad => {
                 push_refusal(mut out)
                 close = true
@@ -203,13 +266,25 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, tag: u64, patient
                     return .Elsewhere
                 }
                 close = head.close
+                due = .None
                 at += end
             }
         }
     }
     rx.consume(at)
     if out.len() > 0 && !send(fd, mut out) { return .Close }
-    app.settle(socket, mut rx, mut out, close, false)
+    // While an answer waits to be read, no request is waited for.
+    if !begun || out.len() > 0 { due = .None } else {
+        let now = std.sys.Clock.now()
+        let end = due ?? now + HEAD_TIME
+        if end <= now {
+            push_too_late(mut out, desk.today.text())
+            let _ = send(fd, mut out)
+            return .Close
+        }
+        due = .Some(end)
+    }
+    app.settle(socket, mut rx, mut out, close, false, due)
 }
 
 /// Leaves a connection to a patient thread, from the request that begins at `at`.
@@ -220,10 +295,10 @@ priv fn hand_over(fd: std.os.Fd, socket: i32, at: u64, patient: std.sync.Sink<Jo
     .Elsewhere
 }
 
-/// Sets aside what a connection still has to read or write, if anything.
-fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, close: bool, ready: bool) -> Next {
+/// Sets aside what a connection still has to read or write, if anything. `due` is when the head that has begun has to be there.
+fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, close: bool, ready: bool, due: Option<u64> = .None) -> Next {
     if out.len() == 0 && close { return .Close }
-    if out.len() == 0 && rx.len() == 0 { return .Wait { watch: Watch { socket, tag: socket.to_u64() } } }
+    if out.len() == 0 && rx.len() == 0 && due is .None { return .Wait { watch: Watch { socket, tag: socket.to_u64() } } }
     // There's always room to write when nothing waits to be written, so this one is back at once.
     let write = out.len() > 0 || ready
     let p = Parked {
@@ -231,9 +306,9 @@ fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes
         out: std.mem.replace(mut out, move std.bytes.Bytes.new())
         close
         ready
+        due
     }
-    app.parked.with({ mut all => all.insert(socket.to_u64(), move p) })
-    .Wait { watch: Watch { socket, tag: socket.to_u64() | PARKED, write } }
+    .Wait { watch: app.park(socket, move p, write) }
 }
 
 /// Sends as much as the socket takes and keeps the rest. False if the connection is gone.
@@ -262,7 +337,7 @@ pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>) n
         out.clear()
         let next: Next = match move job.arrival {
             .Some(a) => desk.attend(app, e, fd, job.socket, move a, mut out)
-            .None => match arrival_of(app, move job.rx) { .Some(a) => desk.attend(app, e, fd, job.socket, move a, mut out), .None => .Close }
+            .None => match arrival_of(app, e, move job.rx) { .Some(a) => desk.attend(app, e, fd, job.socket, move a, mut out), .None => .Close }
         }
         match next {
             .Wait { watch } => { let _ = std.os.into_raw(move fd); app.queue.watch(watch) }
@@ -273,12 +348,12 @@ pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>) n
 }
 
 /// The request that `rx` begins with.
-priv fn arrival_of(app: App, move rx: std.bytes.Bytes) -> Option<Arrival> {
+priv fn arrival_of(app: App, e: sic.tasks.Engine, move rx: std.bytes.Bytes) -> Option<Arrival> {
     let .Whole { head } = parse_head(rx.view_of()) else { return .None }
     let lines = std.bytes.Bytes.new()
     lines.push_bytes(rx.view_range(0, head.size))
     let page = app.page_of(head, lines.view_of())
-    let source = Source.new(move rx, head, app.options.payload, page == .DocumentsPut || page == .DocumentsUpdate)
+    let source = Source.new(move rx, head, app.options.payload, page == .DocumentsPut || page == .DocumentsUpdate, if head.packed { e.new_file() } else { "" })
     .Some(move Arrival { head, lines: move lines, source: move source, body: std.bytes.Bytes.new() })
 }
 
@@ -332,6 +407,7 @@ priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, s
             }
         }
         a.phase = .Answered
+        a.source.tidy()
     }
     let goes_on = try { a.source.skip(fd)? } catch {
         Stalled { .. } => {
@@ -365,8 +441,7 @@ priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, s
 /// Keeps a request until its socket has more of it.
 priv fn App.set_aside(app: App, socket: i32, move a: Arrival) -> Next {
     let p = Parked { arrival: .Some(move a), rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), close: false, ready: false }
-    app.parked.with({ mut all => all.insert(socket.to_u64(), move p) })
-    .Wait { watch: Watch { socket, tag: socket.to_u64() | PARKED } }
+    .Wait { watch: app.park(socket, move p, false) }
 }
 
 /// Takes in the body of a request, and answers it once that's all there.
