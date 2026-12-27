@@ -7,7 +7,7 @@ ENGINE is one of those in engines.py, SET one of those in questions.py. The step
 time is up: call it again until it's done), `warm`, `cold`, `clean`. Results are added to WORK/results/ENGINE-SET-N.json.
 DIR for --flat is what flat.py wrote, and for --raw the original files. Linux, as root, for the control groups of machine.py.
 """
-import argparse, glob, json, os, re, shutil, signal, statistics, sys, time
+import argparse, glob, json, os, re, shutil, signal, statistics, sys
 from engines import ENGINES
 from questions import KINDS, SETS, questions
 import machine
@@ -35,24 +35,24 @@ def load(engine, files, result, save, limit):
         finish(engine, state)
         engine.stop()
         return save()
-    start = time.perf_counter()
+    start = machine.now()
     engine.start()
     if not state["files"]:
         engine.setup()
-    while state["files"] < len(files) and time.perf_counter() - start < limit:
+    while state["files"] < len(files) and machine.now() - start < limit:
         file = converted(engine, files[state["files"]])
-        began = time.perf_counter()
+        began = machine.now()
         engine.load(file)
-        state["seconds"] += time.perf_counter() - began
+        state["seconds"] += machine.now() - began
         state["files"] += 1
         print(state["files"], round(state["seconds"], 1), flush=True)
-    done = state["files"] == len(files) and time.perf_counter() - start < limit
+    done = state["files"] == len(files) and machine.now() - start < limit
     if done:
-        began = time.perf_counter()
+        began = machine.now()
         engine.refresh()
-        state["searchable"] = state["seconds"] + time.perf_counter() - began
+        state["searchable"] = state["seconds"] + machine.now() - began
         engine.settle()
-        state["settled"] = state["seconds"] + time.perf_counter() - began
+        state["settled"] = state["seconds"] + machine.now() - began
         finish(engine, state)
     used = engine.stop()
     state["cpu"] += used["cpu"]
@@ -63,7 +63,7 @@ def load(engine, files, result, save, limit):
 
 
 def finish(engine, state):
-    time.sleep(2)
+    engine.rest()
     sizes = engine.sizes() if hasattr(engine, "sizes") else machine.sizes(engine.files())
     state["files_on_disk"] = {}
     for f, s in sizes.items():
@@ -75,9 +75,9 @@ def finish(engine, state):
 
 
 def timed(engine, q, count=False):
-    began = time.perf_counter()
+    began = machine.now()
     hits, found, took = engine.ask(q, count)
-    return took if took is not None else (time.perf_counter() - began) * 1000, hits, found
+    return took if took is not None else (machine.now() - began) * 1000, hits, found
 
 
 def summary(times):
@@ -89,23 +89,23 @@ def warm(engine, asked, result, save):
     engine.start()
     floor = []
     for _ in range(300):
-        began = time.perf_counter()
+        began = machine.now()
         engine.floor()
-        floor.append((time.perf_counter() - began) * 1000)
+        floor.append((machine.now() - began) * 1000)
     out = result["warm"] = {"start_seconds": engine.took, "floor": statistics.median(floor)}
     result["counts"], result["hits"] = {}, {}
     for kind in KINDS:
         if kind not in engine.able or kind not in asked:
             continue
         # What runs on Java or keeps things in memory needs a while to get fast.
-        until = time.perf_counter() + 3
-        while time.perf_counter() < until:
+        until = machine.now() + 3
+        while machine.now() < until:
             for q in asked[kind]:
                 engine.ask(q)
         found = [timed(engine, q, True) for q in asked[kind]]
         result["counts"][kind], result["hits"][kind] = [f[2] for f in found], [len(f[1]) for f in found]
-        began, rounds = time.perf_counter(), []
-        while len(rounds) < 9 and (len(rounds) < 5 or time.perf_counter() - began < 2):
+        began, rounds = machine.now(), []
+        while len(rounds) < 9 and (len(rounds) < 5 or machine.now() - began < 2):
             rounds.append([timed(engine, q)[0] for q in asked[kind]])
         out[kind] = summary([statistics.median(times) for times in zip(*rounds)])
         print(f"{kind:12} {out[kind]['p50']:9.3f} {out[kind]['p95']:9.3f}", flush=True)
