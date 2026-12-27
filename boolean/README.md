@@ -27,15 +27,58 @@ It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and
 | `(heart OR lung) AND care` | Brackets go first, then `NOT`, `AND` and `OR`. So `a OR b c` is `a OR (b AND c)`. |
 | `"heart failure"` | These words next to each other. |
 | `cardio*` | Words that begin with `cardio`. A `*` needs three letters before it. |
-| `wom?n`, `behavio*r` | `?` is one letter, `*` any letters or none. |
+| `wom?n`, `behavio*r`, `colo$r` | `?` is one letter, `*` any letters or none, `$` one letter or none. |
 | `"heart fail*"` | Both work in phrases too. |
 | `heart NEAR/3 lung` | At most three words between the two, in any order. `W/3` is the same, `PRE/3` wants them in this order, and `ADJ3` allows two words between, as in Ovid. `NEAR` alone is `NEAR/15`. |
 | `(heart OR "left ventricle") NEAR/3 fail*` | Each side is a word, a phrase or a group with `OR`. |
 | `title:heart`, `title:(heart OR lung)` | Only in this attribute, or those below it, as in `authors:`. It has to be one that can be searched. |
+| `title,abstract:(heart OR lung)` | In either of them. |
 
 Words in different attributes, or in different values of one, are never a phrase or near each other. Stop words of the index are left out of a search, but keep their place in a phrase. A sign that isn't part of a word parts two of them: `heart/lung` is `heart AND lung`. In quotes, with a `*` or beside `NEAR` such words belong together, so `"covid-19"` and `e-cigarette*` are phrases. An apostrophe, a dot or an underscore doesn't part a word: `alzheimer's` is found as such.
 
 A search with a mistake is refused with status 400 and the code `invalid_search_boolean`. The message says at which character: ``Index `papers`: Invalid `boolean`: The bracket at character 7 is never closed.`` Brackets can be nested 100 deep. An empty text finds every record.
+
+## Searches from other databases
+
+`boolean` also takes a search as it stands in Ovid, PubMed, Scopus, Web of Science, Embase, the Cochrane Library or EBSCO, with its codes and numbered lines:
+
+```
+1. exp Heart Failure/
+2. (heart adj3 fail$).ti,ab.
+3. 1 or 2
+4. limit 3 to english language
+```
+
+The reply then says how it was read:
+
+```json
+"booleanRead": {
+  "from": "Ovid",
+  "boolean": "\"Heart Failure\" OR title,abstract:(heart NEAR/2 fail*)",
+  "notes": [
+    "Left out, because it isn't about words. `filter` is for that: `limit 3 to english language`.",
+    "Headings are searched as words of the text, without the narrower headings below them: `Heart Failure`."
+  ]
+}
+```
+
+`boolean` in there finds the same records when it's sent instead. In a `/multi-search` with `federation`, `booleansRead` has one of these for each such search, by its number.
+
+- **A search counts as another database's only by signs that our own language can't have**, such as `[tiab]`, `.ti,ab.`, `TITLE-ABS-KEY(`, `TS=`, `/exp` or lines that name each other. Two are needed if one could be chance. `heart and lung` stays what it is above. If a search fits two databases and would find something else in the other, a note says so.
+- **What can't be read is an error** that names the place, as above. That goes for lines without anything that joins them, a line that isn't there, and a bracket that's never closed.
+- **Everything left out or widened has a note.** Limits by year, language or kind of publication are left out, because `filter` is for them. In a `NOT` they take along what stands with them, which would leave out more alone. Headings are searched as a phrase in all attributes, and those about humans and animals are left out. A limit to an attribute that the index doesn't have is left out too. `title`, `abstract` and `keywords` are the names it looks for.
+
+| | Goes first without brackets | Words side by side | `adj3`, `N3`, `NEAR/3` |
+|---|---|---|---|
+| Ovid | `AND` | a phrase | two words between |
+| PubMed | from left to right | `AND`, a phrase before a code | |
+| Scopus | `OR`, then `AND`, then `AND NOT` | `AND` | three words between |
+| Web of Science | `AND` | `AND` | three words between |
+| Embase | from left to right | `AND` | three words between |
+| Cochrane Library | `AND` | `AND` | three words between |
+| EBSCO | `AND` | a phrase | three words between |
+
+READNUMBERS
 
 ## Why it reads searches this way
 
@@ -53,7 +96,7 @@ Databases disagree about details. Where they do, this follows [OpenAlex](https:/
 It's different from OpenAlex in these ways:
 
 - **What can't be read is an error.** OpenAlex closes a bracket that was left open and ignores an operator at the end. In a search of a hundred terms, that finds the wrong records without a word.
-- **`NEAR/3` works inside a search.** OpenAlex writes `"heart lung"~3`, which only takes words. Here `~`, `[tiab]`, `.ti,ab.`, `TITLE-ABS-KEY(…)`, `[heart OR lung]` and `{heart attack}` are refused with a hint, rather than searched for as words.
+- **`NEAR/3` works inside a search.** OpenAlex writes `"heart lung"~3`, which only takes words. Here `~`, `[heart OR lung]` and `{heart attack}` are refused with a hint, rather than searched for as words.
 - **`NEAR` counts a comma, a semicolon or the end of a sentence as seven words.** So `aspirin NEAR/3 ibuprofen` misses "aspirin, paracetamol, ibuprofen", which it should find. It will once the files say where these signs are.
 - **A phrase ends at a comma, a semicolon or the end of a sentence.** `"lung cancer"` doesn't find "lung, cancer", and `"lung, cancer"` finds only that. In OpenAlex either finds both.
 - **A `?` at the end of a word** is only a wildcard if the word is the whole search. Otherwise it's taken for the end of a question.
