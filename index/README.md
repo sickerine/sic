@@ -116,6 +116,7 @@ p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
 p.filtered(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16) -> ())
+p.combined(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32) -> ())
 p.counted(s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ())
 p.seek(s: Snapshot, min: u32) -> Option<u32>
 p.positions(s: Snapshot, mut out: Vec<Position>)
@@ -141,6 +142,9 @@ as an upper bound. `bitmap` returns all matching documents in a window, low bit 
 relative to its start. Pass bits in the same layout to `filtered` to read only selected
 occurrences. The callback gets document, tag, field and position in any order of traversal.
 `counted` also passes the number of words in that field.
+`combined` gives just the document and position with all its fields laid
+end to end. It preserves every gap within a field. Check the fields before
+treating any close pair as a match.
 `field_bitmap` restricts matches to one field and, with a mask, to selected rows.
 `first_bitmap` checks for position zero in
 one field or any field (`.None`). With `single`, the same field must contain only one word.

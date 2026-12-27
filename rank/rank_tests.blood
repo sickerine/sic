@@ -512,6 +512,35 @@ test "rank takes languages from the searched fields unless the query gives its o
     }
 }
 
+test "rank counts a prefix spelling only in fields that allow typos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let base = sic.index.Batch.new()
+        base.settings = .Some(sic.index.Settings { searchable: ["title", "by"], exact: ["by"] })
+        base.put(r#"{"id":0,"title":"asking linux","by":"asker"}"#)
+        for i in 0..98 { base.put("{\"id\":${i + 1},\"title\":\"ask$i\"}") }
+        let _ = store.write(base, 1_000_000)?
+        for step in 0..3 {
+            if step != 0 {
+                let change = sic.index.Batch.new()
+                if step == 1 { change.put(r#"{"id":99,"title":"asker"}"#) }
+                else { change.delete("99") }
+                let _ = store.write(change, 1_000_000)?
+            }
+            let snapshot = store.snapshot()?
+            defer sic.index.Snapshot.close(move snapshot)
+            let settings = Settings.of(snapshot)
+            settings.rules = ["words", "typo", "proximity"]
+            let tokenizer = settings.splitter()
+            let source: Reader<Plain> = Reader { snapshot, tokenizer, columns: Plain {} }
+            let answer = search(source, settings, Query { q: "linux ask" })
+            assert answer.hits.len() == 1
+            assert answer.hits[0].details[2].rank == if step == 1 { 1 } else { 3 }
+        }
+    }
+}
+
 test "rank only reverses literal occurrences at the common prefix boundary" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = sic.index.Store.open("db")?
@@ -1338,6 +1367,25 @@ test "rank stops a large sort when the clock runs out inside a window" {
     }
 }
 
+test "rank keeps distinct representatives and thresholds when the deadline interrupts membership" {
+    let settings = Settings { rules: ["price:asc", "words"], cutoff_ms: .Some(60_000) }
+    let rows: Vec<Record> = []
+    for i in 0..64 { rows.push(Record { title: "red", body: "", group: "${i % 3}", price: (64 - i).to_f64() }) }
+    let s = Memory.new(rows, settings)
+    s.elapsed_ns = .Some(60_000_000_000)
+    let q = Query { q: "red ", distinct: .Some("group"), page: .Some(1), per_page: .Some(2) }
+    let selected: Vec<u32> = []
+    let job = with_previous(s, settings, q, 4, Plan {})
+    let page = job.collect(s, settings, q, true) { w, ids => for id in ids { selected.push(id) } }
+    assert page.degraded && page.total == 3 && page.hits.len() == 2
+    assert page.hits[0].doc == 0 && page.hits[1].doc == 1 && page.hits[1].score == 0.0
+    assert selected == [0u32, 1u32, 2u32]
+    q.threshold = .Some(0.2)
+    let windows = 0u64
+    let rejected = job.collect(s, settings, q, true) { w, ids => windows += 1; assert ids.len == 0 }
+    assert rejected.degraded && rejected.total == 0 && rejected.hits.is_empty() && windows == 1
+}
+
 test "rank counts the same facet members after the deadline on a large tie" {
     let settings = Settings { fields: [0], maximum: 10000 }
     let rows: Vec<Record> = []
@@ -1359,7 +1407,7 @@ test "rank counts the same facet members after the deadline on a large tie" {
     }
 }
 
-test "rank compares reordered rules with a full scan when typo does not separate the matches" (seed: u64) {
+test "rank compares reordered rules with a full scan before and after typo narrows the spellings" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = sic.index.Store.open("db")?
         defer sic.index.Store.close(move store)
@@ -1387,7 +1435,12 @@ test "rank compares reordered rules with a full scan when typo does not separate
         keys.sort_unstable()
         settings.rules = ["words"]
         for key in keys { settings.rules.push(names[key.1].clone()) }
-        for text in ["red m", "ma", "red man"] {
+        // A hit with both "man" and "map" may use the other spelling
+        // to improve proximity and position before it wins on typos.
+        let shuffled = settings.rules.clone()
+        for (text, edits) in [("red m", false), ("ma", false), ("red man", false), ("red map", true), ("man ", true), ("map ", true)] {
+            settings.one = if edits { 1 } else { 5 }
+            settings.rules = if edits { ["proximity", "attribute", "typo", "price:asc", "exactness"] } else { shuffled.clone() }
             let q = Query { q: text.clone(), sort: ["other:desc"], strategy: ["last", "all", "frequency"][seed % 3].clone(),
                 limit: 5, offset: seed % 4 }
             let parsed = parse(s.tokenizer, q, settings)

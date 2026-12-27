@@ -50,6 +50,8 @@ PANIC = " panicked with message "
 SLOW, SLOW_TASK = 60, 1800
 # An answer that takes this many seconds, and this many times as long as Meilisearch's, is a difference too.
 LONG_WAIT, TIMES_LONGER = 3, 50
+# With --large searches have Meilisearch's usual time, 1.5 seconds. Once it needs about that itself, its answer isn't the full one.
+ALMOST_CUT_OFF = 1.4
 
 
 def hide(value, names):
@@ -263,7 +265,7 @@ class Pair:
     """Meilisearch and the other program, side by side."""
 
     def __init__(self, options, folder):
-        self.order, self.panics, self.made, self.ties = options.order, 0, [], False
+        self.order, self.panics, self.made, self.ties, self.large = options.order, 0, [], False, options.large
         # Meilisearch reads the last digit of some scores wrong when they come from another server.
         self.tolerance = max(options.tolerance, 1e-14 if options.network else 0)
         self.pool = ThreadPoolExecutor(2)
@@ -298,6 +300,8 @@ class Pair:
         view = with_order if self.order else lambda value: value
         found = differences(view(real), view(untie(real, other) if self.ties else other), self.tolerance)
         fast, slow = (side.took for side in self.sides)
+        if self.large and is_question(step) and fast > ALMOST_CUT_OFF:
+            found = []
         if not found and slow > max(LONG_WAIT, fast * TIMES_LONGER):
             found = [("seconds", round(fast, 3), round(slow, 3))]
         if any("no answer" in str(answer["status"]) for answer in (real, other)) and not self.alive():
@@ -315,9 +319,10 @@ class Pair:
     def run(self, steps):
         """Yields the place and differences of each step that has any."""
         self.empty(steps)
-        # Which of equally frequent facet values Meilisearch gives depends on how documents came in.
-        writes = [step for step in steps if step["method"] != "GET" and "/documents" in step["path"] and not is_question(step)]
-        self.ties = len(writes) > 1 and '": "count"' in json.dumps([step for step in steps if step not in writes])
+        # Which of equally frequent facet values Meilisearch gives depends on how documents came in, and on settings after them.
+        writes = [step for step in steps if step["method"] != "GET" and not is_question(step)]
+        documents = [step for step in writes if "/documents" in step["path"]]
+        self.ties = bool(documents) and writes[-1] is not documents[0] and '": "count"' in json.dumps([step for step in steps if step not in documents])
         for place, step in enumerate(steps):
             try:
                 real, other, found = self.ask(step)
