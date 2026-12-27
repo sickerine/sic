@@ -95,6 +95,30 @@ def mistakes(c, path):
     assert "`boolean`" not in x["message"], x
 
 
+def pasted(c, path):
+    """Searches from other databases find what the reply says they were read as."""
+    for text, name, ours, notes in [
+        ("(heart or lung).mp. not cancer.ti.", "Ovid", "(heart OR lung) NOT title:cancer", 0),
+        ("1. exp Heart/\n2. lung$.mp.\n3. or/1-2\n4. limit 3 to english", "Ovid", "\"Heart\" OR lung*", 2),
+        ("heart[ti] OR lung[tiab] AND care", "PubMed", "(title:heart OR lung) AND care", 2),
+        ("TITLE(heart OR lung AND care) AND PUBYEAR > 2004", "Scopus", "title:((heart OR lung) AND care)", 2),
+        ("TS=(heart NEAR/2 care)", "Web of Science", "heart NEAR/2 care", 1),
+    ]:
+        for page, more in ("/search", {}), ("/search", {"filter": "year > 2004"}), ("/search", {"page": 1}):
+            a = c.call("POST", path + page, {"boolean": text, **more})
+            read = a.pop("booleanRead")
+            assert (read["from"], read["boolean"], len(read["notes"])) == (name, ours, notes), read
+            b = c.call("POST", path + page, {"boolean": ours, **more})
+            assert "booleanRead" not in b and all(a[k] == b[k] for k in a if k not in ("processingTimeMs", "requestUid")), text
+            assert a["hits"] == b["hits"] and a["hits"], text
+    many = c.call("POST", "/multi-search", {"queries": [{"indexUid": "books", "boolean": t} for t in ("heart", "heart[ti]")]})["results"]
+    assert "booleanRead" not in many[0] and many[1]["booleanRead"]["boolean"] == "title:heart"
+    both = c.call("POST", "/multi-search", {"federation": {}, "queries": [{"indexUid": "books", "boolean": t} for t in ("heart", "heart[ti]")]})
+    assert {k: v["boolean"] for k, v in both["booleansRead"].items()} == {"1": "title:heart"}
+    x = c.call("POST", path + "/search", {"boolean": "(heart OR lung[ti]"}, 400)
+    assert x["message"] == "Index `books`: Invalid `boolean`: The bracket at character 1 is never closed.", x
+
+
 def shown(c, path):
     c.write("POST", path + "/documents", [{"id": 9001, "title": "Heartbeat of quiet zebras", "text": "A quiet zebra. Zebras of the quiet savanna"}])
     a = c.call("POST", path + "/search", {"boolean": "zeb* AND \"quiet savanna\" NOT lung", "attributesToHighlight": ["*"], "showMatchesPosition": True})
@@ -125,6 +149,7 @@ def check(binary, folder):
         assert lengths(folder)
         combinations(c, path, records)
         mistakes(c, path)
+        pasted(c, path)
         # Once they were made, new texts get theirs before anyone asks.
         shown(c, path)
         before = set(lengths(folder))
@@ -142,6 +167,7 @@ def check(binary, folder):
         c = Client(engine)
         assert c.call("POST", path + "/search", top)["hits"] == first
         assert c.call("POST", path + "/ask", top)["hits"] == first
+        assert c.call("POST", path + "/ask", {"boolean": "heart[ti]"})["booleanRead"]["boolean"] == "title:heart"
         forms = c.call("POST", path + "/ask", {"boolean": "trials", "wordForms": True})["estimatedTotalHits"]
         assert forms == c.call("POST", path + "/ask", {"boolean": "trial"})["estimatedTotalHits"] > 0
         assert c.call("POST", path + "/ask", {"boolean": "trials"})["estimatedTotalHits"] == 0
