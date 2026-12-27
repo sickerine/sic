@@ -31,8 +31,10 @@ store. A snapshot and its segment views must stay together with any cursors made
   new model or merges a group of segments. It returns false if there is no
   suitable group or new work arrived. The callback must be quick and must not write
   to the store. Merges keep the same document numbers and leave old snapshots valid.
-  When a collection outgrows its model, training samples live rows across every
-  segment. Each segment keeps its own model until a merge rewrites its records.
+  Training samples live rows across every segment after ninefold growth.
+  Once the model has sampled at least 50,000 rows from a collection of a
+  million or more, the next training waits for 81-fold growth. Each segment
+  keeps its model until a merge rewrites its records.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
   or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
