@@ -96,10 +96,18 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | `models` | what `huggingFace` embedders run |
 | `attempt` | what the current batch is, for the case that the server breaks down with it, see [attempt.blood](attempt.blood). It may be lost when the machine stops |
 | `scratch`, `log.new` | only there while something is made |
+| `importing` | there while a start makes all this from a dump or a snapshot, so that the next one clears it away if that was cut short |
 
 Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 128 KiB, and once
 when its batch ends, with what the index committed if that's at most 256 KiB. After a start, whatever the disk lacks is
 written again from the log. Larger documents and commits are files that are synced themselves before the log names them.
+
+What was never synced may be gone or in pieces after a crash, and a start cuts it off the log. After every sync a small record
+says up to where the log is safe. If a start finds something before such a point that can't be read, or an index that the log
+doesn't know, or no log beside indexes and files, it fails, says which file and byte, and changes nothing. So the log also has
+the number of an index before its folder is made. An index is only ever removed because a log with all of this says that it
+was deleted, or that its first batch never ended. A log that was cut short between two records, and has all indexes, can't be
+told from one that ends there.
 
 When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
 what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
