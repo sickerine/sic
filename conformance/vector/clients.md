@@ -33,8 +33,9 @@ sets, about all documents:
 
 So at the quality that comes nearest to sic's, 95% against 99%, half of its answers take 143 ms, and of sic's 5 ms.
 
-What the lists cost: the same 100 uploads, until nothing was left to join, took 173 s of processor time with them and 160 s
-without (means of two loads each), 11% more instructions, and the index 1,633 MB instead of 1,575. An index from before gets them by itself while the server has nothing else to do, and until then compares
+What the lists cost: the same 100 uploads, until nothing was left to join, took 1,955 billion instructions with them and 1,838
+billion without, 6% more, and the index 1,633 MB instead of 1,575. In processor time that was 176 s on a busy computer, against
+160 s without. All of them then lay in one segment. An index from before gets them by itself while the server has nothing else to do, and until then compares
 all vectors as it did.
 
 A damaged file of lists isn't noticed. It can hide a hit until the next join makes the lists anew from the vectors, but
@@ -66,3 +67,14 @@ passages of NQ (`embed-english-v3`, 1,024 numbers) and 99.8% of those of MS MARC
 
 So a question reads 1.6 million rows of 5 million, 1.7 times as many whenever there are twice as many vectors (their number to the power of 0.78), and
 at least 524,288. That is set for the papers, which need more than the passages. More than 10 million weren't measured.
+
+While vectors are being loaded they lie in more and smaller segments, and the same rows find a little less. With 125,000 in each segment:
+
+| vectors | segments | rows read | found | before |
+|---|---:|---:|---:|---:|
+| 1.25M | 10 | 541,867 | 98.8% | |
+| 2.5M | 20 | 931,778 | 98.4% | |
+| 5M | 40 | 1,600,000 | 98.0% | 13.2 ms |
+| 10M | 80 | 2,747,409 | 97.1% | 22.5 ms |
+
+Once the server has joined them, it's as in the table above.

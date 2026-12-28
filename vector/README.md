@@ -66,7 +66,8 @@ each score is as exact as without it, but one of the nearest may be missed, as i
 With at most 65,536 documents that may be found, all are compared as before.
 
 - `write_near(part, known, mut out) { => pending() }?` makes the file from the exact part, when a
-  segment is written and anew when segments are joined. `known` is any other such file of the
+  segment is written and anew when segments are joined. The vectors themselves then pass from file to file, a megabyte at a
+  time ([joined.blood](joined.blood)), so a join needs memory for the lists but not for them. `known` is any other such file of the
   index. It writes nothing if a document has several vectors or fragments, if they're
   binary, shorter than 32 or longer than 4,096 numbers, or if more than one in 17 is so short, long or infinite that
   its direction is uncertain. `write_none` notes that, so that nobody looks again. Such segments are always
