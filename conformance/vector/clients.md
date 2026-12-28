@@ -17,6 +17,7 @@ of a Linux PC with other work going on, 28 December 2026. "Found" is how many of
 | a tenth, by a filter | 99.9% | 12.9 ms | 15.8 ms | 100.0% | 81.6 ms | 98.5 ms |
 | a hundredth | 99.9% | 5.3 ms | 7.7 ms | 99.9% | 14.7 ms | 17.9 ms |
 
+Since then a question about all documents reads 317,000 rows of these vectors instead of 524,288, and the lists are better. That wasn't timed again.
 The first row of sic is from the same turn as Meilisearch. In three more turns half of the questions took at most 5.4 to 6.4 ms, as
 other programs used the processor. Up to 65,536 documents that may be found, all are compared. What's missing to 100% then are vectors that are as near as
 the last of the 20.
@@ -33,8 +34,8 @@ sets, about all documents:
 
 So at the quality that comes nearest to sic's, 95% against 99%, half of its answers take 143 ms, and of sic's 5 ms.
 
-What the lists cost: the same 100 uploads, until nothing was left to join, took 1,955 billion instructions with them and 1,838
-billion without, 6% more, and the index 1,633 MB instead of 1,575. In processor time that was 176 s on a busy computer, against
+What the lists cost: the same 100 uploads, until nothing was left to join, took 1,996 billion instructions with them and 1,838
+billion without, 9% more, and the index 1,633 MB instead of 1,575. In processor time that was 186 s on a busy computer, against
 160 s without. All of them then lay in one segment. An index from before gets them by itself while the server has nothing else to do, and until then compares
 all vectors as it did.
 
@@ -43,38 +44,34 @@ never give a wrong score or document.
 
 ## Longer vectors, and more of them
 
-In memory, one core, without HTTP, with other work going on. The questions are real ones too. "Before" is the time until it's known which 2,400
-vectors to compare, which then takes 1 to 2 ms. Bold is what a question reads.
+How many rows of the lists a question about all documents has to read, and how many of the true nearest 20 are then found.
+The vectors are 384 numbers of papers and of texts of five judged sets (`mdbr-leaf-ir`), the 1,250 questions real ones, and each segment has
+1.25 million vectors. 2,400 of them are compared by their original numbers.
 
-| vectors | numbers | segments | rows read | found | before |
-|---|---:|---:|---:|---:|---:|
-| 1.25M papers and texts of five judged sets, `mdbr-leaf-ir` | 384 | 2 | **541,867** | 99.2% | 3.4 ms |
-| 2.5M | 384 | 4 | 524,288 | 97.5% | 5.3 ms |
-| | | | **931,778** | 99.0% | 7.9 ms |
-| 5M | 384 | 8 | 1,000,000 | 97.6% | 8.0 ms |
-| | | | **1,600,000** | 98.7% | 11.2 ms |
-| 10M | 384 | 8 | 1,545,417 | 97.3% | 11.9 ms |
-| | | | 2,097,152 | 98.1% | 15.7 ms |
-| | | | **2,747,409** | 98.7% | 19.3 ms |
-| | | | 3,000,000 | 98.9% | 19.9 ms |
-| 1.25M passages of HotpotQA, `embed-english-v3` | 1,024 | 2 | **541,867** | 99.7% | 3.9 ms |
-| 2.5M | 1,024 | 4 | **931,778** | 99.6% | 7.2 ms |
-| 5M | 1,024 | 8 | 900,000 | 98.9% | 7.9 ms |
-| | | | **1,600,000** | 99.6% | 13.1 ms |
+| vectors | rows read | found |
+|---|---:|---:|
+| 1.25M | 300,000 | 98.6% |
+| | 400,000 | 99.1% |
+| 2.5M | 650,000 | 98.7% |
+| | 780,000 | 99.0% |
+| 5M | 1,200,000 | 98.6% |
+| | 1,350,000 | 98.8% |
+| | 1,600,000 | 99.0% |
+| 10M | 2,300,000 | 98.6% |
+| | 2,747,409 | 98.8% |
 
-One million need fewer. Before each row was moved to its nearest list, 524,288 rows found 99.0% of papers in 8 segments, 99.8% of
-passages of NQ (`embed-english-v3`, 1,024 numbers) and 99.8% of those of MS MARCO (`text-embedding-ada-002`, 1,536 numbers).
+So a question reads 1.35 million rows of 5 million, 1.87 times as many whenever there are twice as many vectors (their number to the power of 0.9), and
+at least 131,072. More than 10 million weren't measured.
 
-So a question reads 1.6 million rows of 5 million, 1.7 times as many whenever there are twice as many vectors (their number to the power of 0.78), and
-at least 524,288. That is set for the papers, which need more than the passages. More than 10 million weren't measured.
+While vectors are being loaded they lie in more and smaller segments, and the same rows find a little less. 388,000 rows of 1.25 million vectors
+find 98.2% in ten segments. Once the server has joined them, it's as above.
 
-While vectors are being loaded they lie in more and smaller segments, and the same rows find a little less. With 125,000 in each segment:
+Passages need fewer rows than papers. These were counted when each row of a list was moved to its nearest list once and not twice, in segments of 625,000 or
+1.25 million vectors. "Before" is the time until it's known which vectors to compare, in memory on one core, with other work going on:
 
-| vectors | segments | rows read | found | before |
+| vectors | numbers | rows read | found | before |
 |---|---:|---:|---:|---:|
-| 1.25M | 10 | 541,867 | 98.8% | |
-| 2.5M | 20 | 931,778 | 98.4% | |
-| 5M | 40 | 1,600,000 | 98.0% | 13.2 ms |
-| 10M | 80 | 2,747,409 | 97.1% | 22.5 ms |
-
-Once the server has joined them, it's as in the table above.
+| 1.25M passages of HotpotQA, `embed-english-v3` | 1,024 | 541,867 | 99.7% | 3.9 ms |
+| 2.5M | 1,024 | 931,778 | 99.6% | 7.2 ms |
+| 5M | 1,024 | 900,000 | 98.9% | 7.9 ms |
+| | | 1,600,000 | 99.6% | 13.1 ms |
