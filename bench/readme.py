@@ -212,77 +212,36 @@ def every():
         table(["weight of meaning", "engine", *all["sets"]], [[text, e, *(f"{x:g}" for x in r["weights"])] for text, e, r in rows if "weights" in r])])
 
 
-LARGER = {"movies": "31,944 movies", "hackernews": "1 million Hacker News stories", "papers": "10.3 million papers"}
-
-
-def cells(by, get, unit="", more=False):
-    """A row of what `get` finds for each engine. sic's is in bold if none does better."""
-    values = {e: get(x) for e, x in by.items()}
-    return {e: ours(v, [o for n, o in values.items() if n != "sic"], more, unit) if e == "sic" else number(v) + (unit if v is not None else "") for e, v in values.items()}
-
-
-def named(engine):
-    """What an engine is called, also with a heap of its own size."""
-    name, _, heap = engine.partition(" ")
-    return ENGINES[name] + (f", {heap.rstrip('g')} GB heap" if heap else "")
-
-
-def order(by):
-    return sorted(by, key=lambda e: (list(ENGINES).index(e.split(" ")[0]), e))
-
-
-def idle():
-    all = json.load(open(kept("load")))
-    rest, start = all["idle"], all["start"].get("movies", {})
-    start |= {e: {**start[e.split(" ")[0]], "in memory": None, "nothing in memory": None} for e in rest["movies"] if e not in start and e.split(" ")[0] in start}
-    memory, processor = lambda x: x["private"] / 1e6, lambda x: x["cpu_ms_a_minute"]
-    takes = {"memory": (rest["movies"], memory, " MB", "most memory"), "processor time": (rest["movies"], processor, " ms", "processor time")}
-    parts = [["memory", "without records", "processor time"]]
-    more = {"without records": (rest["empty"], memory, " MB")}
-    if start:
-        takes = {"to install": (start, lambda x: x["installed"] / 1e6, " MB", "on disk"), "first answer": (start, lambda x: x["in memory"], " s", "ready to search"), **takes}
-        more["nothing in memory"] = start, lambda x: x["nothing in memory"], " s"
-        parts.append(["to install", "first answer", "nothing in memory"])
-    names = [e for e in order(rest["movies"]) if not start or e in start]
-    shown = {k: cells(*x[:3]) for k, x in (takes | more).items()}
-    larger = [s for s in LARGER if s in rest and s != "movies"]
-    return "\n\n".join([
-        table(["sic, compared with", *takes], [[named(e), *(than(get(by["sic"]), get(by[e]), WORDS[words]) for by, get, _, words in takes.values())] for e in names if e != "sic"]),
-        folded("All numbers", *(table([LARGER["movies"], *part], [[bold(named(e), e == "sic"), *(shown[k][e] for k in part)] for e in names]) for part in parts),
-               *(table([LARGER[s], "memory", "cached files", "processor time"], [[bold(named(e), e == "sic"), *(cells(rest[s], get, unit)[e] for get, unit in (
-                   (memory, " MB"), (lambda x: x["files"] / 1e6, " MB"), (processor, " ms")))] for e in order(rest[s])]) for s in larger))])
-
-
-WORK = {"typos": "typos and an unfinished last word allowed", "exact": "all words as spelled"}
-
-
 def load():
-    """What load.json has beyond the README, for load.md."""
-    all, out = json.load(open(kept("load"))), []
-    mb = lambda x: number(x / 1e6)
-    for name in (n for n in ("empty", *LARGER) if n in all["idle"]):
-        by = all["idle"][name]
-        out.append(table([LARGER.get(name, "no records"), "own memory, MB", "kernel, MB", "cached files, MB", "processor, ms a minute", "wakeups a second"],
-                         [[named(e), mb(x["private"]), mb(x["kernel"]), mb(x["files"]), number(x["cpu_ms_a_minute"]), number(x["wakeups_a_second"])] for e, x in ((e, by[e]) for e in order(by))]))
-    for name, by in all["rested"].items():
-        out.append(table([f"{LARGER[name]}, ms", "first, before", "median, before", "first, after the rest", "median, after", "first, once more"],
-                         [[ENGINES[e], *map(number, (*x["before"], *x["after"], x["again"][0]))] for e, x in by.items()]))
-    for name, by in all["open"].items():
-        out.append(table([f"{LARGER[name]}, 10,000 connections", "open", "own memory, MB", "kernel, MB", "answered a minute later"],
-                         [[ENGINES[e], f"{x['open']:,}", mb(x["private"]), mb(x["kernel"]), f"{x['answered later']:,}"] for e, x in by.items()]))
-    for name, ways in all["many"].items():
-        for way, by in ways.items():
-            out.append(table([f"{LARGER[name]}, {WORK[way]}", "clients", "answers a second", "cores used", "longest wait, ms", "refused", "asking program"],
-                             [[ENGINES[e], f"{int(c):,}", number(r["a_second"]), number(r["cores"]), number(r["max"]), f"{r['refused']:,.0f}", f"{r['askers_busy']:.0%} busy"] for e, x in by.items() for c, r in x.items()]))
-    for name, by in all["mixed"].items():
-        out.append(table([f"{LARGER[name]}, 16 clients", "answers a second", "typical, ms", "slow, ms", "99 of 100 within, ms"],
-                         [[f"{ENGINES[e]}, {text}", *(number(x[how][k]) for k in ("a_second", "p50", "p95", "p99"))] for e, x in by.items() for how, text in (("alone", "only searches"), ("adding", "while records are added"))]))
-    return "\n\n".join(out)
+    """Servers at rest, starting and with many clients: how sic compares, and all numbers."""
+    all = json.load(open(kept("load")))
+    names = ("meilisearch", "elasticsearch", "sic")
+    clients = [int(c) for c in all["typos"]]
+    # What a row is called, its numbers for each engine, their unit, how to say which is better, and whether more is.
+    faster = ("faster", "slower")
+    rows = [("memory at rest", lambda e: all["rest"][e]["own"] / 1e6, " MB", ("less", "more"), False),
+            ("processor time at rest, a minute", lambda e: all["rest"][e]["ms a minute"], " ms", ("less", "more"), False),
+            ("size of the program", lambda e: all["rest"][e]["installed"] / 1e6, " MB", ("smaller", "bigger"), False),
+            ("start to first answer", lambda e: all["rest"][e]["files in memory"], " s", faster, False),
+            ("the same, nothing in memory", lambda e: all["rest"][e]["nothing in memory"], " s", faster, False),
+            ("4,000 silent connections", lambda e: (all["open"][e]["own"] + all["open"][e]["kernel"]) * 4000 / 1e6, " MB", ("less", "more"), False)]
+    asked = [(f"{c:,} client{'s' * (c > 1)}", lambda e, c=c: all["typos"][str(c)][e]["a second"], "", ("more", "less"), True) for c in clients]
+    asked += [(f"{c} clients, words as spelled", lambda e, c=c: all["exact"][c][e]["a second"], "", ("more", "less"), True) for c in all["exact"]]
+    waits = [(f"{c:,} client{'s' * (c > 1)}", lambda e, c=c: all["typos"][str(c)][e]["slow"], "", faster, False) for c in clients]
+
+    def compared(first, rows):
+        return table([first, *(f"than {ENGINES[e]}" for e in names[:-1])], [[name, *(than(get("sic"), get(e), words, more) for e in names[:-1])] for name, get, _, words, more in rows])
+
+    def numbers(first, rows):
+        return table([first, *(ENGINES[e] for e in names)],
+                     [[name, *(number(get(e)) + unit for e in names[:-1]), ours(get("sic"), [get(e) for e in names[:-1]], more, unit)] for name, get, unit, _, more in rows])
+    return "\n\n".join([compared("sic takes", rows), compared("sic answers a second", asked),
+                        folded("All numbers", numbers("", rows), numbers("answers a second", asked), numbers("a slow answer, ms", waits))])
 
 
 def write():
-    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "engines": engines, "retrieval": retrieval, "idle": idle},
-              "retrieval.md": {"every": every}, "load.md": {"load": load}}
+    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "engines": engines, "retrieval": retrieval, "load": load},
+              "retrieval.md": {"every": every}}
     for file, parts in blocks.items():
         text = open(os.path.join(HERE, file)).read()
         for name, part in parts.items():

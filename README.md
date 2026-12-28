@@ -444,16 +444,16 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 
 [bench/engines.md](bench/engines.md) has the other kinds of search, the settings and what isn't the same work.
 
-### At rest
+### At rest and with many clients
 
-What each server takes while nobody asks, with the 31,944 movies loaded: memory a minute after a search, and processor time in each of the five minutes after that. Memory is what only the server has, without cached files. sic SICHASH, 27 December 2026, the others as above.
+1,000,000 Hacker News records on SERVERCORES cores, medians of 5 rounds in turns. sic SICHASH, DATE. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory.
 
-<!-- idle -->
+<!-- load -->
 <!-- end -->
 
 LOSES
 
-[bench/load.md](bench/load.md) says how it was measured.
+[bench/load.md](bench/load.md) says how it was measured and how to repeat it.
 
 ## How good the answers are
 
