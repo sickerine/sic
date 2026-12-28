@@ -343,8 +343,10 @@ fn Sort.unlike(x: Sort, s: sic.index.Snapshot, found: Finder, field: str, w: Pag
     }
     if w.whole || kept.len() >= most { return Listed { docs, nearest: [], total: kept.len(), found: .Some(Finder.of(s, kept)) } }
     let left = seen.others(s, found)
+    // If all of them are wanted, as for facets, they'll be asked for again.
+    if most >= s.len() { left = left.settled_here(s) }
     let total = seen.docs.len() + count_upto(s, left, most - seen.docs.len())
-    Listed { docs, nearest: [], total, found: .Some(left.or(Finder.of(s, seen.docs))) }
+    Listed { docs, nearest: [], total, found: .Some(left.with_docs(s, seen.docs)) }
 }
 
 /// Whether any rule goes by how far documents are from a place.
@@ -358,22 +360,112 @@ fn Sort.has_places(x: Sort) -> bool {
 fn Sort.take(x: Sort, s: sic.index.Snapshot, found: Finder, want: u64, most: u64, mut seen: Seen, mut kept: Vec<u32>) {
     // Those without a value, which aren't found out by it.
     let blank: Vec<u32> = []
-    let step = want
+    // If it's sorted by the same field and everything has one value there, each value has one hit.
+    let single = x.field().is_some() && x.field() == seen.field && !(found.known(s) is .Few(_)) && !seen.several(s)
+    let after: Option<(Value, bool)> = .None
+    let (step, misses, walked) = (want, 0u64, false)
     while true {
-        let left = seen.others(s, found)
-        if !blank.is_empty() { left = left.without(Finder.of(s, blank)) }
-        let some = x.list_alone(s, left, 0, step)
+        let climbs = x.climbs(s, found, after)
+        if single {
+            let (n, places, v) = x.best(climbs)
+            // Of rare values many are looked up at once.
+            if n > ONE && misses < 4 && seen.field is .Some(f) {
+                after = .Some((v, true))
+                let .Some(d) = Sort { rules: x.rules.slice(1, x.rules.len()) }.first(s, found.with(s, f, places)) else { misses += 1; continue }
+                let _ = seen.add(s, d)
+                kept.push(d)
+                if kept.len() == want { return }
+                continue
+            }
+        }
+        let left = seen.others(s, found).without_docs(s, blank)
+        let some: Vec<u32> = []
+        if x.climb_on(s, left, climbs, step, tries(s)) is .Some(piles) { some = x.finish(s, piles, 0, step).0 } else {
+            // Going through everything again and again takes longer than looking for the best document of each value left.
+            let each: Option<Vec<Pile>> = if walked && x.field() != seen.field && seen.field is .Some(f) { x.best_of_each(s, left, f, want - kept.len()) } else { .None }
+            if each is .Some(piles) {
+                step = want - kept.len()
+                some = x.finish(s, piles, 0, step).0
+            } else { some = x.list_alone(s, left, 0, step) }
+            walked = true
+        }
         for d in some {
             if seen.has(s, d) { continue }
             if !seen.add(s, d) { blank.push(d) }
             kept.push(d)
             if kept.len() < want { continue }
-            seen.take(s, found.and(x.tied(s, d)).without(Finder.of(s, blank)), d + 1, most, mut kept)
+            if single { return }
+            seen.take(s, found.and(x.tied(s, d)).without_docs(s, blank), d + 1, most, mut kept)
             return
         }
         if some.len() < step { return }
-        step = step.saturating_mul(4)
+        // What comes before the last one has been gone through.
+        if row_of(s, some[some.len() - 1]) is .Some((i, row)) { after = .Some((x.rules[0].value(s.segment(i), row), single)) }
+        step = step.saturating_mul(if step < s.len() / 256 { 4 } else { 2 })
     }
+}
+
+/// For how many values the best documents are kept.
+priv const EACH: u32 = 1 << 18
+
+/// The best `most` of what's found if of each value only the first document counts, each segment's by itself. None if documents
+/// have several values, or there are too many.
+fn Sort.best_of_each(x: Sort, s: sic.index.Snapshot, found: Finder, field: u16, most: u64) -> Option<Vec<Pile>> {
+    let rules: Vec<Vec<Within>> = [x.within(s.segment(j)) for j in 0..s.segments()]
+    let piles: Vec<Pile> = [Pile.new(r, most) for r in rules]
+    // By place the best row, and its keys.
+    let (rows, keys) = (Vec.new<Vec<u32>>(), Vec.new<Vec<u32>>())
+    for j in 0..s.segments() {
+        let n = 0u32
+        if open(s.segment(j), field) is .Some(c) {
+            if c.several() || c.values > EACH { return .None }
+            n = c.values
+        }
+        rows.push(Vec.filled<u32>(n.to_u64(), std.u32.MAX))
+        keys.push(Vec.filled<u32>(n.to_u64() * rules[j].len(), 0))
+    }
+    let (room, bits, run) = (Room.new(), Vec.new<u64>(), Vec.new<u8>())
+    for i in 0..s.windows() {
+        let w = sic.index.Window.new(i)
+        if !found.find(s, w, mut room, mut bits) { continue }
+        for j in 0..rules.len() {
+            let segment = s.segment(j)
+            let .Some(some) = rows_in(segment, w) else { continue }
+            some.of_documents(segment, bits, w, mut run)
+            let (column, n) = (open(segment, field), rules[j].len())
+            for k in 0..run.len() / 8 {
+                let b = std.bytes.load_u64_le(run, k * 8)
+                while b != 0 {
+                    let row = some.from + (k * 64 + b.trailing_zeros()).to_u32()
+                    b &= b - 1
+                    let p = if column is .Some(c) { place_for(c, false, row).to_u64() } else { std.u64.MAX }
+                    // Those without a value all count.
+                    if p >= rows[j].len() { piles[j].add(rules[j], row); continue }
+                    let better = rows[j][p] == std.u32.MAX
+                    for m in 0..n {
+                        let key = rules[j][m].key(row)
+                        if !better && key > keys[j][p * n + m] { break }
+                        if better || key < keys[j][p * n + m] { better = true; keys[j][p * n + m] = key }
+                    }
+                    if better { rows[j][p] = row }
+                }
+            }
+        }
+    }
+    for j in 0..rules.len() {
+        for row in rows[j] { if row != std.u32.MAX { piles[j].add(rules[j], row) } }
+        piles[j].prune()
+    }
+    .Some(piles)
+}
+
+/// From so many documents on a value is asked for by itself.
+priv const ONE: u64 = 1024
+
+/// The first document in the order.
+fn Sort.first(x: Sort, s: sic.index.Snapshot, found: Finder) -> Option<u32> {
+    let one = if x.climb(s, found, 1, tries(s)) is .Some(piles) { x.finish(s, piles, 0, 1).0 } else { x.list_alone(s, found, 0, 1) }
+    if one.is_empty() { .None } else { .Some(one[0]) }
 }
 
 /// Finds the documents that come out equal to this one, and maybe some that come before it.
