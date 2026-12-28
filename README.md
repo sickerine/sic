@@ -446,7 +446,7 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 
 ### At rest and with many clients
 
-1,000,000 Hacker News records on SERVERCORES cores, medians of 5 rounds in turns. sic SICHASH, DATE. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory.
+1,000,000 Hacker News records, the servers on 6 cores and the clients on 2 others, medians of 5 rounds in turns. sic SICHASH, DATE. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory.
 
 <!-- load -->
 <!-- end -->

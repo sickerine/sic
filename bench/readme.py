@@ -62,6 +62,8 @@ def than(mine, other, words=("faster", "slower"), more=False):
     """How `mine` compares with `other`, as "2.7× faster", in bold if it's better or the same."""
     if mine is None or other is None:
         return "–"
+    if mine == 0 < other:
+        return bold("nothing")
     better = times(mine, other, more)
     by = max(better, 1 / better)
     text = "the same" if by < 1.05 else f"{by:,.0f}× {words[better < 1]}" if by >= 9.95 else f"{by:.1f}× {words[better < 1]}"
@@ -74,7 +76,7 @@ def bold(text, really=True):
 
 def ours(mine, others, more=False, unit=""):
     """A number of sic's, in bold if none of the others is better."""
-    return bold(number(mine) + unit, all(o is None or times(mine, o, more) > 1 / 1.05 for o in others))
+    return bold(number(mine) + unit, mine == 0 or all(o is None or times(mine, o, more) > 1 / 1.05 for o in others))
 
 
 def table(heads, rows):
@@ -222,8 +224,8 @@ def load():
     rows = [("memory at rest", lambda e: all["rest"][e]["own"] / 1e6, " MB", ("less", "more"), False),
             ("processor time at rest, a minute", lambda e: all["rest"][e]["ms a minute"], " ms", ("less", "more"), False),
             ("size of the program", lambda e: all["rest"][e]["installed"] / 1e6, " MB", ("smaller", "bigger"), False),
-            ("start to first answer", lambda e: all["rest"][e]["files in memory"], " s", faster, False),
-            ("the same, nothing in memory", lambda e: all["rest"][e]["nothing in memory"], " s", faster, False),
+            ("start to first answer", lambda e: all["rest"][e]["files in memory"] * 1000, " ms", faster, False),
+            ("the same, nothing in memory", lambda e: all["rest"][e]["nothing in memory"] * 1000, " ms", faster, False),
             ("4,000 silent connections", lambda e: (all["open"][e]["own"] + all["open"][e]["kernel"]) * 4000 / 1e6, " MB", ("less", "more"), False)]
     asked = [(f"{c:,} client{'s' * (c > 1)}", lambda e, c=c: all["typos"][str(c)][e]["a second"], "", ("more", "less"), True) for c in clients]
     asked += [(f"{c} clients, words as spelled", lambda e, c=c: all["exact"][c][e]["a second"], "", ("more", "less"), True) for c in all["exact"]]
