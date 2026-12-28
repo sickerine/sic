@@ -19,7 +19,7 @@ $WORK/env/bin/python bench/readme.py write
 
 - **Engines:** Meilisearch 1.60.1 with its defaults, Elasticsearch 9.5.5 with one shard, no replicas, a heap of 2 GB and without its security, machine learning and GeoIP parts. Each may use 8 GB of memory, cached files included.
 - **Records:** 1,000,000 Hacker News records of Meilisearch's own benchmarks, 460 MB of JSON. Titles are searched. Each engine keeps the whole record and returns it. Elasticsearch gets the words lowercased and cut beforehand, so that all three index the same ones.
-- **Machine:** MACHINE. The servers have 12 threads and the clients 4 others.
+- **Machine:** Linux on an AMD Zen 5. The servers have 6 cores with 12 threads, the clients 2 others with 4. Other work ran on the remaining ones.
 - **In turns:** five rounds, each with the engines in another order. The tables show medians.
 
 ## Starting and at rest
