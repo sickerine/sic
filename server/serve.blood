@@ -8,6 +8,8 @@ namespace sic.server
 /// The most bytes of a body that a quick thread collects.
 priv const QUICK_BODY: u64 = 1 << 20
 const READ: u64 = 1 << 16
+/// Bytes of answers that wait to be sent, after which no more requests of the connection are answered until they're gone.
+priv const MUCH: u64 = 1 << 20
 /// Marks the tag of a socket that has something set aside. Its number follows.
 const PARKED: u64 = 1 << 32
 /// Nanoseconds in which the head of a request has to arrive, as in Meilisearch: from the start of a connection, or else from its first byte.
@@ -83,6 +85,8 @@ struct Parked {
     arrival: Option<Arrival> = .None
     rx: std.bytes.Bytes
     out: std.bytes.Bytes
+    /// How much of `out` has been sent.
+    sent: u64 = 0
     close: bool
     /// Whether what's been read may hold a whole request.
     ready: bool
@@ -105,7 +109,7 @@ pub struct Job {
 priv enum Phase { New, Body, Size, Answered }
 
 /// A request with a body that patient threads take in, one turn at a time.
-priv struct Arrival {
+struct Arrival {
     head: Head
     lines: std.bytes.Bytes
     source: Source
@@ -241,7 +245,8 @@ fn App.park(app: App, socket: i32, move p: Parked, write: bool) -> Watch {
 fn App.unpark(app: App, tag: u64) -> Option<Parked> {
     let socket = tag & 0xffff_ffff
     app.parked.with({ mut parking =>
-        let mine = match try parking.all.get(socket) { .Ok(p) => p.number == tag >> 33, .Err(_) => false }
+        // Looked at where it is: a copy would have all of the answer.
+        let mine = if parking.all.get_view(socket) is .Some(p) { p.number == tag >> 33 } else { false }
         if mine { parking.all.remove(socket) } else { .None }
     })
 }
@@ -275,7 +280,7 @@ fn has_more(socket: i32) -> bool needs { std.sys.Net } {
 }
 
 /// What becomes of a connection after a turn.
-priv enum Next { Wait { watch: Watch }, Elsewhere, Close }
+enum Next { Wait { watch: Watch }, Elsewhere, Close }
 
 /// A quick thread's work. It doesn't return.
 fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
@@ -330,6 +335,7 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
     let ready = false
     let due: Option<u64> = .None
     let since: Option<u64> = .None
+    let sent: u64 = 0
     if move held is .Some(p) {
         if p.arrival is .Some(_) {
             let _ = patient.send(move Job { socket, rx: move p.rx, arrival: move p.arrival })
@@ -337,14 +343,15 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
         }
         rx = move p.rx
         out = move p.out
+        sent = p.sent
         close = p.close
         ready = p.ready
         due = p.due
         since = p.since
     }
     if out.len() > 0 {
-        if !send(fd, mut out) { return .Close }
-        if out.len() > 0 || close { return app.settle(socket, mut rx, mut out, close, ready) }
+        if !send_on(fd, mut out, mut sent) { return .Close }
+        if out.len() > 0 || close { return app.settle(socket, mut rx, mut out, close, ready, .None, sent) }
     } else if !ready {
         // One read is enough: if there's more, the socket is ready again at once.
         let n = try { std.sys.Net.recv_upto(fd, mut rx, READ)? } catch {
@@ -355,9 +362,10 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
         if n == 0 { return .Close }
     }
     let at: u64 = 0
-    // Whether a head has begun.
-    let begun = false
+    // Whether a head has begun, and whether there may be more to answer.
+    let (begun, more) = (false, false)
     while at < rx.len() && !close {
+        if out.len() > MUCH { more = true; break }
         let bytes = rx.view_range(at, rx.len())
         match parse_head(bytes) {
             .More => { begun = true; break }
@@ -391,7 +399,7 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
         }
     }
     rx.consume(at)
-    if out.len() > 0 && !send(fd, mut out) { return .Close }
+    if out.len() > 0 && !send_on(fd, mut out, mut sent) { return .Close }
     // While an answer waits to be read, no request is waited for.
     if !begun || out.len() > 0 { due = .None } else {
         let now = std.sys.Clock.now()
@@ -403,7 +411,7 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
         }
         due = .Some(end)
     }
-    app.settle(socket, mut rx, mut out, close, false, due)
+    app.settle(socket, mut rx, mut out, close, more, due, sent)
 }
 
 /// Where a request ends, or nothing if a patient thread has to take in its body.
@@ -412,14 +420,17 @@ fn Head.quick_end(h: Head) -> Option<u64> { if h.chunked || h.packed || h.length
 /// Leaves a connection to a patient thread, from the request that begins at `at`. A whole search counts as one that waits, and has since then.
 priv fn App.hand_over(app: App, fd: std.os.Fd, socket: i32, at: u64, since: Option<u64>, patient: std.sync.Sink<Job>, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Next needs { std.sys.Net } {
     rx.consume(at)
-    if !send(fd, mut out) { return .Close }
+    let sent: u64 = 0
+    if !send_on(fd, mut out, mut sent) { return .Close }
+    // The answers to earlier requests go first.
+    if out.len() > 0 { return app.settle(socket, mut rx, mut out, false, true, .None, sent) }
     if since is .Some(_) { let _ = app.waiting.fetch_add(1, .Relaxed) }
     let _ = patient.send(move Job { socket, rx: std.mem.replace(mut rx, move std.bytes.Bytes.new()), since })
     .Elsewhere
 }
 
 /// Sets aside what a connection still has to read or write, if anything. `due` is when the head that has begun has to be there.
-fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, close: bool, ready: bool, due: Option<u64> = .None) -> Next {
+fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, close: bool, ready: bool, due: Option<u64> = .None, sent: u64 = 0) -> Next {
     if out.len() == 0 && close { return .Close }
     if out.len() == 0 && rx.len() == 0 && due is .None { return .Wait { watch: Watch { socket, tag: socket.to_u64() } } }
     // There's always room to write when nothing waits to be written, so this one is back at once.
@@ -427,6 +438,7 @@ fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes
     let p = Parked {
         rx: std.mem.replace(mut rx, move std.bytes.Bytes.new())
         out: std.mem.replace(mut out, move std.bytes.Bytes.new())
+        sent
         close
         ready
         due
@@ -436,15 +448,25 @@ fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes
 
 /// Sends as much as the socket takes and keeps the rest. False if the connection is gone.
 priv fn send(fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-    let at: u64 = 0
+    let sent: u64 = 0
+    let alive = send_on(fd, mut out, mut sent)
+    out.consume(sent)
+    alive
+}
+
+/// The same from `sent` on. A long rest stays where it is, for moving it each time takes longer than sending it.
+priv fn send_on(fd: std.os.Fd, mut out: std.bytes.Bytes, mut sent: u64) -> bool needs { std.sys.Net } {
     let alive = true
-    while at < out.len() {
-        at += try { std.sys.Net.send_from(fd, out, at)? } catch {
+    while sent < out.len() {
+        sent += try { std.sys.Net.send_from(fd, out, sent)? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => break
             std.sys.IoError { .. } => { alive = false; break }
         }
     }
-    out.consume(at)
+    if sent >= out.len() / 2 {
+        out.consume(sent)
+        sent = 0
+    }
     alive
 }
 
@@ -489,7 +511,7 @@ priv fn App.unpack_next(app: App, patient: std.sync.Sink<Job>) needs { std.os.Li
 }
 
 /// The request that `rx` begins with.
-priv fn arrival_of(app: App, e: sic.tasks.Engine, move rx: std.bytes.Bytes) -> Option<Arrival> {
+fn arrival_of(app: App, e: sic.tasks.Engine, move rx: std.bytes.Bytes) -> Option<Arrival> {
     let .Whole { head } = parse_head(rx.view_of()) else { return .None }
     let lines = std.bytes.Bytes.new()
     lines.push_bytes(rx.view_range(0, head.size))
@@ -532,7 +554,7 @@ priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, r: Request, begu
 }
 
 /// Goes on with a request until it's answered or has to wait for the client.
-priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move arrival: Arrival, mut out: std.bytes.Bytes) -> Next
+fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move arrival: Arrival, mut out: std.bytes.Bytes) -> Next
     needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc }
 {
     let a = move arrival
@@ -579,9 +601,10 @@ priv fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, s
         let _ = app.talks.send(move t)
         return .Elsewhere
     }
-    if !send(fd, mut out) { return .Close }
+    let sent: u64 = 0
+    if !send_on(fd, mut out, mut sent) { return .Close }
     let ready = rx.len() > 0
-    app.settle(socket, mut rx, mut out, close, ready)
+    app.settle(socket, mut rx, mut out, close, ready, .None, sent)
 }
 
 /// Keeps a request until its socket has more of it.
@@ -599,14 +622,15 @@ priv fn Desk.take(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, mut
     if a.phase == .New {
         let asked = request_of(app, a.head, a.lines.view_of(), [], true)
         a.begun = app.begin(e, asked)
-        if documents {
-            match app.enter(e, asked) {
-                .Page { call } => { a.intake = .Some(call.begin_documents(e, a.head.packed)?) }
-                .Refused { error } => fail error.clone()
-                _ => {}
-            }
+        // A body that nobody is going to read isn't kept.
+        match app.enter(e, asked) {
+            .Page { call } if documents => { a.intake = .Some(call.begin_documents(e, a.head.packed)?) }
+            .Page { .. } => {}
+            .Refused { error } if documents => fail error.clone()
+            .Refused { error } => { a.mistake = .Some(error.clone()) }
+            _ => return d.answer(app, e, asked, a.begun, mut out)
         }
-        a.phase = .Body
+        a.phase = if a.mistake is .Some(_) { .Size } else { .Body }
     }
     if a.phase == .Body {
         if a.intake.take() is .Some(in) {
