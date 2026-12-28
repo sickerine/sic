@@ -1,0 +1,265 @@
+"""Checks that a server ends when it's told to, whatever it's doing and whichever of its two processes is told, and that
+nothing is missing after the next start."""
+import argparse
+import http.client
+import os
+import random
+import select
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+
+from ask import Client
+from engine import Engine, free_port, spawn
+
+# A server that's asked to end while it's open needs a tenth of a second. A busy machine may take longer.
+PATIENCE = 10
+
+
+def child_of(process):
+    """The process that does the work. The shell that `spawn` uses leaves another one."""
+    until = time.monotonic() + PATIENCE
+    while time.monotonic() < until and process.poll() is None:
+        for pid in subprocess.run(["pgrep", "-P", str(process.pid)], capture_output=True, text=True).stdout.split():
+            with open(f"/proc/{pid}/cmdline", "rb") as command:
+                if b"--kept" in command.read():
+                    return int(pid)
+        time.sleep(0.02)
+    raise SystemExit("the server has no child")
+
+
+def runs(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except FileNotFoundError:
+        return False
+
+
+def children_in(folder):
+    """Whether a server's second process still works in this folder."""
+    return subprocess.run(["pgrep", "-f", f"^[^ ]* --kept.*{folder}/data"], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def ends(what, process, tell, code):
+    """Tells it, and checks that both processes end in time, with this code."""
+    child = child_of(process)
+    began = time.monotonic()
+    tell(child)
+    while time.monotonic() - began < PATIENCE and (process.poll() is None or runs(child)):
+        time.sleep(0.005)
+    left = [pid for pid in (process.pid, child) if runs(pid)]
+    for pid in left:
+        os.kill(pid, signal.SIGKILL)
+    assert not left, f"{what}: still there after {PATIENCE} s"
+    assert process.wait() == code, f"{what}: ended with {process.wait()} instead of {code}"
+    print(f"{what}: ended after {(time.monotonic() - began) * 1000:.0f} ms")
+
+
+def open_servers(binary, folder):
+    snapshots = ["--schedule-snapshot=1"]
+    for options in [], snapshots:
+        for name, sent, code in ("TERM", signal.SIGTERM, 0), ("INT", signal.SIGINT, 130):
+            for whom in "parent", "child":
+                engine = Engine(binary, tempfile.mkdtemp(dir=folder), *options)
+                ends(f"{name} to the {whom} {' '.join(options)}", engine.process,
+                     lambda child: os.kill(child if whom == "child" else engine.process.pid, sent), code)
+    engine = Engine(binary, tempfile.mkdtemp(dir=folder), *snapshots)
+    ends("a parent that's killed", engine.process, lambda _: engine.process.kill(), -signal.SIGKILL)
+
+
+def start(binary, folder, *options):
+    """A server that can't answer yet, or not in plain HTTP."""
+    port = free_port()
+    command = [str(binary), "--http-addr", f"127.0.0.1:{port}", "--no-analytics", "--db-path", f"{folder}/data", *options]
+    with open(f"{folder}/log", "ab") as log:
+        return port, spawn(command, stdout=log, stderr=log)
+
+
+def make_papers(folder):
+    """A certificate, its key, and a pipe that a key can come through."""
+    chain, key, pipe = f"{folder}/chain.pem", f"{folder}/key.pem", f"{folder}/pipe"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+                    "-keyout", key, "-out", chain, "-subj", "/CN=localhost", "-addext", "basicConstraints=critical,CA:FALSE",
+                    "-addext", "subjectAltName=DNS:localhost"], check=True, stderr=subprocess.DEVNULL)
+    os.mkfifo(pipe)
+    return chain, key, pipe
+
+
+def unreadable_key(binary, folder):
+    chain, _, pipe = make_papers(folder)
+    for what, key in ("gone", f"{folder}/none"), ("wrong", pipe):
+        _, process = start(binary, folder, "--ssl-cert-path", chain, "--ssl-key-path", key)
+        if key == pipe:
+            with open(pipe, "wb") as target:
+                target.write(b"no key")
+        assert process.wait(PATIENCE) == 1, what
+        with open(f"{folder}/log") as log:
+            assert "private key file" in log.read().splitlines()[-1], what
+    print("a key that's gone or wrong: ended with a message")
+
+
+def opening_one(binary, folder):
+    """A key that doesn't come keeps a server from being open, as a large dump does for an hour."""
+    chain, _, pipe = make_papers(folder)
+    for what, tell, code in [("TERM while a server opens", lambda process: process.terminate(), 0),
+                             ("a parent that's killed while it opens", lambda process: process.kill(), -signal.SIGKILL)]:
+        _, process = start(binary, folder, "--ssl-cert-path", chain, "--ssl-key-path", pipe)
+        # This waits until the server reads.
+        with open(pipe, "wb"):
+            ends(what, process, lambda _: tell(process), code)
+
+
+def one_with_tls(binary, folder):
+    """The key comes through a pipe, so it can be read once."""
+    chain, key, pipe = make_papers(folder)
+    port, process = start(binary, folder, "--ssl-cert-path", chain, "--ssl-key-path", pipe)
+    with open(key, "rb") as source, open(pipe, "wb") as target:
+        target.write(source.read())
+    trust = ssl.create_default_context(cafile=chain)
+    answered = False
+    until = time.monotonic() + PATIENCE
+    while not answered and time.monotonic() < until:
+        try:
+            connection = http.client.HTTPSConnection("localhost", port, timeout=2, context=trust)
+            connection.request("GET", "/health")
+            answered = connection.getresponse().status == 200
+        except OSError:
+            time.sleep(0.02)
+    ends("TERM to one with TLS", process, lambda _: process.terminate(), 0)
+    assert answered, "one with TLS: no answer"
+
+
+def fill(binary, folder, count, wait):
+    """Gives a server documents in many small tasks, and kills it as soon as the last is accepted, or done
+    and in a dump."""
+    engine = Engine(binary, folder)
+    c = Client(engine)
+    words = [f"word{i}" for i in range(500)]
+    rng = random.Random(count)
+    for first in range(0, count, 50):
+        some = [{"id": i, "text": " ".join(rng.choices(words, k=30))} for i in range(first, min(first + 50, count))]
+        last = c.call("POST", "/indexes/docs/documents?primaryKey=id", some, 202)["taskUid"]
+    dump = None
+    if wait:
+        last = c.call("POST", "/dumps", None, 202)["taskUid"]
+        while (task := c.call("GET", f"/tasks/{last}"))["status"] != "succeeded":
+            assert task["status"] in ("enqueued", "processing"), task
+            time.sleep(0.02)
+        dump = f"{folder}/dumps/{task['details']['dumpUid']}.dump"
+    engine.process.kill()
+    engine.stop()
+    return dump
+
+
+def answer(process, port, until):
+    """Whether a server answers before this moment. The port listens long before that."""
+    asked = None
+    while (left := until - time.monotonic()) > 0 and process.poll() is None:
+        if asked is None:
+            asked = socket.socket()
+            if asked.connect_ex(("127.0.0.1", port)):
+                asked.close()
+                asked = None
+                time.sleep(min(left, 0.0005))
+                continue
+            asked.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        if select.select([asked], [], [], left)[0]:
+            break
+    answered = asked is not None and bool(select.select([asked], [], [], 0)[0])
+    if asked is not None:
+        asked.close()
+    return answered
+
+
+def cut_short(what, binary, make, count, options, rng, rounds, twice=False):
+    """Ends a server at random moments of its start, several times in one folder, and then lets it start."""
+    folder = make()
+    began = time.monotonic()
+    port, process = start(binary, folder, *options)
+    assert answer(process, port, began + 300), f"{what}: didn't start"
+    whole = time.monotonic() - began
+    ends(f"{what}, once it's open", process, lambda _: process.terminate(), 0)
+    cuts = early = 0
+    for _ in range(rounds):
+        folder = make()
+        for _ in range(rng.randint(1, 3)):
+            began = time.monotonic()
+            port, process = start(binary, folder, *options)
+            moment = began + rng.uniform(0, whole * 1.1)
+            early += not answer(process, port, moment)
+            time.sleep(max(moment - time.monotonic(), 0))
+            sent = rng.choice([signal.SIGTERM, signal.SIGINT])
+            process.send_signal(sent)
+            if twice:
+                time.sleep(rng.uniform(0, 0.01))
+                if process.poll() is None:
+                    process.send_signal(sent)
+            asked = time.monotonic()
+            while time.monotonic() - asked < PATIENCE and (process.poll() is None or children_in(folder)):
+                time.sleep(0.005)
+            assert process.poll() is not None and not children_in(folder), f"{what}: still there after {PATIENCE} s"
+            # One that doesn't listen for signals yet is ended by the signal itself.
+            assert process.wait() in (130 if sent == signal.SIGINT else 0, 128 + sent, -sent), f"{what}: ended with {process.wait()}"
+            cuts += 1
+        engine = Engine(binary, folder, *options)
+        c = Client(engine)
+        until = time.monotonic() + 60
+        while (n := c.call("GET", "/indexes/docs/stats")["numberOfDocuments"]) != count and time.monotonic() < until:
+            time.sleep(0.05)
+        assert n == count, f"{what}: {n} of {count} documents"
+        failed = c.call("GET", "/tasks?statuses=failed,canceled")["total"]
+        assert failed == 0, f"{what}: {failed} tasks failed"
+        for i in rng.sample(range(count), 20):
+            assert c.call("GET", f"/indexes/docs/documents/{i}")["id"] == i, what
+        engine.stop()
+        shutil.rmtree(folder)
+    print(f"{what}: {cuts} times cut short at some moment of {whole * 1000:.0f} ms, {early} times before it was open, nothing is missing")
+
+
+def long_starts(binary, root, seed, older, count):
+    rng = random.Random(seed)
+
+    def folder():
+        return tempfile.mkdtemp(dir=root)
+
+    def copy_of(source):
+        def copy():
+            target = folder()
+            shutil.copytree(f"{source}/data", f"{target}/data")
+            return target
+        return copy
+
+    source = folder()
+    dump = fill(binary, source, count, True)
+    cut_short("a dump", binary, folder, count, ["--import-dump", dump, "--ignore-dump-if-db-exists"], rng, 12)
+    source = folder()
+    fill(binary, source, count, False)
+    cut_short("a log with much to do", binary, copy_of(source), count, [], rng, 12)
+    cut_short("two signals", binary, copy_of(source), count, [], rng, 12, True)
+    if older:
+        source = folder()
+        fill(older, source, count, True)
+        cut_short("a folder of an older version", binary, copy_of(source), count, [], rng, 12)
+        source = folder()
+        fill(older, source, count, False)
+        cut_short("one of an older version with much to do", binary, copy_of(source), count, [], rng, 12)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("server")
+    parser.add_argument("--older", help="a server of an older version, whose folders are opened too")
+    parser.add_argument("--seed", type=int, default=random.randrange(1 << 32))
+    parser.add_argument("--documents", type=int, default=20_000, help="how many there are in the folders that are opened")
+    options = parser.parse_args()
+    binary = os.path.abspath(options.server)
+    print("seed", options.seed)
+    with tempfile.TemporaryDirectory() as root:
+        for check in unreadable_key, opening_one, one_with_tls, open_servers:
+            check(binary, tempfile.mkdtemp(dir=root))
+        long_starts(binary, root, options.seed, options.older and os.path.abspath(options.older), options.documents)
