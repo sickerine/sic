@@ -29,7 +29,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again, for most only say what changed since
   the one before. `store.settle()` makes it safe
-  without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
+  without them. While `store.is_large()`, call it before `merge`: files that a large commit made aren't in the records. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
   close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
