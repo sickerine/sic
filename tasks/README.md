@@ -28,12 +28,13 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 
 ## Requests that become tasks
 
-- `e.enqueue(w: Work, metadata: Option<str>) -> str`: the body of the 202 answer. When it returns, the
+- `e.enqueue(w: Work, metadata: Option<str>, documents: [u8] = []) -> str`: the body of the 202 answer. `documents` has
+  what's in the file of `w` if that's little. When it returns, the
   task is on disk. Requests arriving at the same time share one sync.
 - `e.new_file() -> str`: a path for a body of documents. Write one JSON object per line, then pass the
   path and the count in `Work.Add`; the file belongs to the engine from there on. Remove it if the
   request turns out bad. Leftovers go at the next start.
-- `e.cancel(q: Query, text: str, a: Access) -> str` and `e.forget(q: Query, text: str, a: Access) -> str`
+- `e.cancel(query: Query, text: str, a: Access) -> str` and `e.forget(query: Query, text: str, a: Access) -> str`
   for `POST /tasks/cancel` and `DELETE /tasks`, with the query string as it was sent, from its `?` on.
   Whether there's a filter at all is for the caller to see: `uids=*` is one.
 
@@ -42,9 +43,9 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 
 ## Tasks and batches
 
-- `e.tasks(q: Query, a: Access) -> str`, `e.task(uid: u32, a: Access) -> str`
-- `e.batches(q: Query, a: Access) -> str`, `e.batch(uid: u32, a: Access) -> str`
-- `e.task_file(uid: u32, a: Access) -> str`: the path of a task's documents, for
+- `e.tasks(query: Query, a: Access) -> str`, `e.task(uid: u32, a: Access) -> str`
+- `e.batches(query: Query, a: Access) -> str`, `e.batch(uid: u32, a: Access) -> str`
+- `e.task_documents(uid: u32, a: Access) -> std.bytes.Bytes`: the documents of a task, for
   `GET /tasks/{uid}/documents`
 - `e.metrics() -> Metrics`: tasks per status, kind and index, for `/metrics`
 - `e.changes(after: u64, wait: u64) -> Changes { at: u64, uids: Vec<u32> }`: the tasks whose status changed
@@ -62,9 +63,9 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `e.settings(uid: str) -> std.json.Value`: all of them, with defaults and hidden secrets, in the order
   of `GET /indexes/{uid}/settings`, without those of features that are off. A sub-route answers with one
   member.
-- `e.read(uid: str) -> Reader`: for searching and for reading documents.
+- `e.read(uid: str, known: Option<u64> = .None) -> Reader`: for searching and for reading documents.
   `Reader { snapshot: sic.index.Snapshot, settings: std.json.Value }`, with secrets this time, as they
-  were when that snapshot was committed. End it with `Reader.close(move r)`.
+  were when that snapshot was committed, or `null` if their version is `known`. End it with `Reader.close(move r)`.
 
 ## Keys
 
@@ -74,7 +75,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `a.allows(index: str) -> bool` and `a.filter(index: str) -> Option<std.json.Value>`, the filter a
   tenant token adds to searches. `a.creates` tells whether documents may create an index.
 - `e.keys(offset: u64, limit: u64) -> str`, `e.key(name: str) -> str` by uid or by key
-- `e.add_key(k: NewKey) -> str`, `e.rename_key(name: str, k: KeyNames) -> str`, `e.drop_key(name: str)`
+- `e.add_key(new: NewKey) -> str`, `e.rename_key(name: str, names: KeyNames) -> str`, `e.drop_key(name: str)`
 
 ## The rest
 
