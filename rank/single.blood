@@ -160,10 +160,11 @@ fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Se
     let (only, least) = x.best_field(weights)
     if cursor.len() != 1 || settings.fields.len() < 2 { only = .None }
     // On a full page few documents are left by their value and field, so that only they have to be asked about in the filter.
-    let late = x.sort != MOST_RULES && !cursor.is_empty() && Source.disk(s) is .Some(disk) && often_sorted(disk, entries) &&
+    let slow = x.sort != MOST_RULES && !cursor.is_empty() && Source.disk(s) is .Some(disk) &&
         Source.selection(s) is .Filter(f) && !f.listed() && f.effort(disk) > disk.windows() * MANY_LEFT.to_u64()
+    let late = slow && Source.disk(s) is .Some(disk) && often_sorted(disk, entries)
     if x.sort < std.num.min(x.position, std.num.min(x.exact, x.words)) && x.k != 0 && only is .Some(field) && Source.disk(s) is .Some(disk) {
-        start = x.sample(job, s, disk, settings, weights, field, cursor, literal, fields, start, finish, mut lead, mut rows, mut top)
+        start = x.sample(job, s, disk, settings, weights, field, cursor, literal, fields, start, finish, slow, mut lead, mut rows, mut top)
     }
     for n in start..finish {
         if settings.over(job.start) { break }
@@ -280,46 +281,70 @@ fn matched(disk: sic.index.Snapshot, cursors: [sic.index.Postings], fields: Opti
     count
 }
 
-// For how many documents of a page the values of others are looked up first.
+// How many documents are compared by their values for each place on a page before any is read.
 priv const SAMPLED: u64 = 128
 
 // Fills a page from the first windows that have enough documents with the word in the best field, where only the sort tells these apart
 // before anything else does. Their values say which of them can get on the page, and only these are read. Says which window comes next.
+// Of a word in few documents it looks at all of them, as long as not too many have the same value.
 fn Single.sample<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, weights: [u32], field: u16, cursors: [sic.index.Postings],
-    literal: bool, fields: Option<Vec<u16>>, start: u64, finish: u64, mut lead: Lead, mut rows: Vec<Minimum>, mut top: Top) -> u64 {
-    let enough = std.num.max(x.k, std.num.min(x.k.saturating_mul(SAMPLED), cursors[0].df() / 8))
+    literal: bool, fields: Option<Vec<u16>>, start: u64, finish: u64, slow: bool, mut lead: Lead, mut rows: Vec<Minimum>, mut top: Top) -> u64 {
+    let often = often_sorted(disk, cursors[0].df())
+    let enough = std.num.max(x.k.saturating_mul(4), std.num.min(x.k.saturating_mul(SAMPLED), cursors[0].df() / 8))
+    let rule = job.order[x.sort].clone()
     let docs: Vec<u32> = []
+    let nearer: Option<sic.filter.Finder> = .None
     let count = 0u64
     let next = start
-    while next < finish && docs.len() < enough {
+    while next < finish {
         if settings.over(job.start) { break }
+        if docs.len() >= enough {
+            let last = first_by_value(s, rule, x.k, mut docs)
+            if often || docs.len() * 2 > enough { break }
+            nearer = Source.no_later(s, rule, last, true, false)
+        }
         let w = sic.index.Window.new(next)
         next += 1
         let bits: Vec<u64> = []
-        if !opened(s, cursors, w, mut lead, mut bits) { continue }
-        if count < settings.maximum { count += matched(disk, cursors, fields, w, bits) }
-        sic.filter.push_documents(cursors[0].field_bitmap(disk, w, field, bits), w, mut docs)
+        // Once all are counted the filter is only asked about those that have the word in the field.
+        let counted = count >= settings.maximum
+        if counted && slow { if !reachable(s, disk, w) { continue } } else if !opened(s, cursors, w, mut lead, mut bits) { continue }
+        if !counted { count += matched(disk, cursors, fields, w, bits) }
+        let some = cursors[0].field_bitmap(disk, w, field, bits)
+        if counted && slow { some = narrowed(s, disk, w, move some, mut lead) }
+        let found: Vec<u32> = []
+        sic.filter.push_documents(some, w, mut found)
+        if nearer is .Some(f) { f.keep(disk, mut found) }
+        docs.append_copy(found)
     }
     if docs.len() < x.k { return start }
-    let ranks = Source.ranks(s, job.order[x.sort], docs)
-    let sorted = ranks.clone()
-    sorted.sort_unstable()
-    let last = sorted[x.k - 1]
+    let _ = first_by_value(s, rule, x.k, mut docs)
     let some: Vec<Candidate> = []
     let i = 0u64
     while i < docs.len() {
         let w = sic.index.Window.new(docs[i].to_u64() >> 16)
         let bits = Vec.filled<u64>(1024, 0)
         while i < docs.len() && docs[i].to_u64() < w.end {
-            if ranks[i] <= last { let at = (docs[i] - w.start).to_u64(); bits[at >> 6] |= 1u64 << (at & 63) }
+            let at = (docs[i] - w.start).to_u64()
+            bits[at >> 6] |= 1u64 << (at & 63)
             i += 1
         }
-        if !bits.any({ b => b != 0 }) { continue }
         x.rows(s, disk, settings, weights, w, bits, cursors[0], literal, job.plan.terms[0].start == 0, mut rows) { row, id => some.push(x.candidate(row, id)) }
     }
     top.count = count
     offer_all(s, job.order, x.sort, mut top.best, x.k, mut some)
     next
+}
+
+// Leaves the first `k` of at least so many documents by their value, and those with the same value as the last of these, which it returns.
+fn first_by_value<S: ?Discard + Source>(s: S, rule: str, k: u64, mut docs: Vec<u32>) -> u32 {
+    let ranks = Source.ranks(s, rule, docs)
+    let sorted = ranks.clone()
+    sorted.sort_unstable()
+    let last = 0u32
+    for i in 0..docs.len() { if ranks[i] == sorted[k - 1] { last = docs[i]; break } }
+    docs = [docs[i] for i in 0..docs.len() if ranks[i] <= sorted[k - 1]]
+    last
 }
 
 // The field that every document on a page has to have the word in if nothing on it can be better by the rules before the sort, if there's
