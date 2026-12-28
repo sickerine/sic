@@ -15,6 +15,7 @@ while words.next(splitter, value, languages) {
     words.long()                                         // the word's bytes if key.len > 16; key.push_to(..) appends either kind
 }
 place = words.place()                                    // for the field's next value in this document
+words.rest()                                             // before a pause: gives back all room but that for what was looked up in dictionaries
 ```
 
 - **No allocation per word.** `long()` is valid until the next call of `next`.
@@ -40,7 +41,7 @@ Meilisearch's messages have numbers and text in them as Rust prints them: `plain
 
 ## Languages without spaces
 
-Thai, Khmer, Chinese, Japanese and Korean are cut with the words in [`dictionaries`](../dictionaries/README.md), by the ways of charabia's own libraries: the longest word that fits for Thai and Khmer, the likeliest words for Chinese (jieba), and the cheapest way through a sentence for Japanese and Korean (MeCab, with lindera's changes). `Words` keeps what it looked up lately, up to 3 MB each for Japanese and for Korean, and nothing as long as none comes.
+Thai, Khmer, Chinese, Japanese and Korean are cut with the words in [`dictionaries`](../dictionaries/README.md), by the ways of charabia's own libraries: the longest word that fits for Thai and Khmer, the likeliest words for Chinese (jieba), and the cheapest way through a sentence for Japanese and Korean (MeCab, with lindera's changes). `Words` keeps what it looked up lately, up to 3 MB each for Japanese and for Korean, and nothing as long as none comes. After a rest it's 3.1 MB at most for all languages together.
 
 ## State
 
