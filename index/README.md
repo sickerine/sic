@@ -137,8 +137,8 @@ A note that's late, dropped or about an older generation changes nothing but the
 `s.expect_models()` leaves another kind of note: this search shows records. Whoever follows it checks the index's document
 models and copies them into the memory of the process, where they stay for all readers, so that no later search waits for the
 disk to unpack what it found. Opening an index doesn't read through its models. `store.model_bytes()` tells how much is copied and how
-much isn't, `store.forget_models()` gives the copies up, and `note.keeps()` tells these notes from the others. sic keeps at most 256 MB for all
-indexes together (`tasks/shelf.blood`).
+much isn't, `store.forget_models()` gives the copies up, and `note.keeps()` tells these notes from the others. sic keeps at most a
+sixteenth of `--max-indexing-memory` for all indexes together, and no more than 256 MB (`tasks/shelf.blood`).
 
 ## Words and matches
 
