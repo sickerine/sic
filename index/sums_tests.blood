@@ -245,5 +245,184 @@ test "a write takes nothing from a damaged row" (seed: u64) {
     }
 }
 
+test "a write finds no document through damaged keys" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let numeric = r.below(2) == 0
+        // Long keys, so that text ones aren't all compared when a file is opened, and numbers with gaps, so that they have a table.
+        let long = "k".repeat(100)
+        let n = 4000u64
+        let keys: Vec<str> = [if numeric { "${(i * 7919 + 13) % 100003}" } else { "$long${(i * 7919 + 13) % 100003}-" } for i in 0..n]
+        let (from, to) = (0u64, 0u64)
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            for key in keys { b.put("{\"id\":\"$key\",\"text\":\"cobalt\"}") }
+            let _ = store.write(b, 64 << 20)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1 && s.segment(0).numeric_keys().is_some() == numeric
+            from = s.segment(0).key_start()
+            to = s.segment(0).docs_start()
+        }
+        let name = "db/1.seg"
+        let whole = std.sys.Fs.read(name)?
+        for how in 0..5 {
+            let bad = whole.clone()
+            // All of a block of keys, so that every way of looking one up meets it somewhere.
+            let at = r.range_u64((from + 1024) / SUMMED + 1, to / SUMMED) * SUMMED
+            for i in at..at + SUMMED { bad[i] ^= 1u8 << r.below(8).to_u8() }
+            std.sys.Fs.write(name, bad)?
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            let lines = ""
+            for key in keys {
+                let part = "{\"id\":\"$key\",\"more\":\"of it\"}"
+                if how == 0 { b.put(part) }
+                if how == 1 { b.update(part) }
+                if how == 2 { b.delete(key) }
+                lines.push("$part\n")
+            }
+            if how > 2 {
+                std.sys.Fs.write("new", std.bytes.of_str(lines))?
+                b.load("new", how == 3)
+            }
+            assert (try store.write(b, 64 << 20)) is .Err(e) && e.message.contains("segment 1 at byte $at")
+        }
+        std.sys.Fs.write(name, whole)?
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let b = Batch.new()
+        for key in keys { b.update("{\"id\":\"$key\",\"more\":\"of it\"}") }
+        let _ = store.write(b, 64 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.len() == n
+    }
+}
+
+test "a few documents are found without comparing all keys, but no damaged one" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let long = "k".repeat(200)
+        let keys: Vec<str> = ["$long${(i * 7919 + 13) % 100003}-" for i in 0..3000]
+        let key = keys[r.below(keys.len())].clone()
+        let (at, far, id) = (0u64, 0u64, 0u64)
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            for key in keys { b.put("{\"id\":\"$key\",\"text\":\"cobalt\"}") }
+            let _ = store.write(b, 256 << 20)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1 && s.segment(0).finds_alone(1)
+            id = s.state.info.pieces[0].id
+            // Which blocks finding it reads.
+            let blocks: Vec<u64> = []
+            assert s.segment(0).string_row(key) { from, to =>
+                for x in from / SUMMED..(to - 1) / SUMMED + 1 { blocks.push(x) }
+                true
+            }.is_some()
+            at = blocks[r.below(blocks.len())] * SUMMED + r.below(SUMMED)
+            far = r.range_u64(1, s.segment(0).docs_start() / SUMMED)
+            while blocks.contains(far) { far = r.range_u64(1, s.segment(0).docs_start() / SUMMED) }
+        }
+        let name = "db/$id.seg"
+        let whole = std.sys.Fs.read(name)?
+        for (place, bad) in [(at, true), (far * SUMMED, false)] {
+            let file = whole.clone()
+            file[place] ^= 1
+            std.sys.Fs.write(name, file)?
+            let store = match try Store.open("db") { .Ok(x) => move x, .Err(e) => { assert e.message.contains("segment $id at byte"); continue } }
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.delete(key)
+            assert (try store.write(b, 64 << 20)).is_err() == bad
+        }
+    }
+}
+
+test "whatever damaged tables say of a key or a number is right once compared, or an error" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let numeric = r.below(2) == 0
+        let n = r.range_u64(8000, 16000)
+        // So that there are others between them.
+        let gap = [2u64, 30, 100_000][r.below(3)]
+        let begin = "k".repeat(r.below(60))
+        let end = if numeric { "" } else { "-" }
+        let order: Vec<u64> = [i for i in 0..n]
+        r.shuffle(mut order)
+        let keys: Vec<str> = ["$begin${i * gap}$end" for i in order]
+        let places: Vec<u64> = []
+        let found: Vec<u64> = []
+        let id = 0u64
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            // The second segment has some of the numbers of the first.
+            for part in 0..2 {
+                let b = Batch.new()
+                for key in keys { if part == 0 || r.below(4) != 0 { b.put("{\"id\":\"$key\",\"part\":$part}") } }
+                let _ = store.write(b, 64 << 20)?
+            }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 2 && !s.segment(1).dense() && s.segment(1).numeric_keys().is_some() == numeric
+            id = s.state.info.pieces[1].id
+            for key in keys { found.push(one(s.state.lookup(key))) }
+            for i in 0..n { places.push(one(s.state.place(i.to_u32()))) }
+        }
+        let name = "db/$id.seg"
+        let whole = std.sys.Fs.read(name)?
+        for _ in 0..4 {
+            let bad = whole.clone()
+            {
+                let store = Store.open("db")?
+                defer Store.close(move store)
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                // The first and the last block are compared when the file is opened, and that where the keys start.
+                for b in 1..s.segment(1).docs_start() / SUMMED {
+                    if r.below(2) == 0 || b == s.segment(1).key_start() / SUMMED { continue }
+                    for i in 0..SUMMED { bad[b * SUMMED + i] = r.below(256).to_u8() }
+                }
+            }
+            std.sys.Fs.write(name, bad)?
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let (right, failed) = (0u64, 0u64)
+            for _ in 0..500 {
+                let i = r.below(n)
+                if (try s.state.trust_search(keys[i], 2)) is .Err(_) { failed += 1 } else {
+                    assert one(s.state.lookup(keys[i])) == found[i]
+                    right += 1
+                }
+                // No document has this one.
+                let other = "$begin${order[i] * gap + 1}$end"
+                if (try s.state.trust_search(other, 2)) is .Ok(_) { assert s.state.lookup(other) is .None }
+                let j = r.below(n)
+                if (try s.state.trust_number(j.to_u32(), 2)) is .Err(_) { continue }
+                assert one(s.state.place(j.to_u32())) == places[j]
+                if s.state.place(j.to_u32()) is .Some(p) && (try s.state.trust_names(p)) is .Ok(_) {
+                    assert s.segment(p.piece).global(p.local) == j.to_u32()
+                    let key = s.segment(p.piece).key(p.local)
+                    assert (try s.state.trust_search(key, 2)) is .Err(_) || one(s.state.lookup(key)) == places[j]
+                }
+            }
+            assert right != 0 || failed != 0
+        }
+        std.sys.Fs.write(name, whole)?
+    }
+}
+
+/// A place as one number.
+priv fn one(p: Option<Place>) -> u64 { match p { .Some(x) => x.piece << 32 | x.local.to_u64(), .None => std.u64.MAX } }
+
 @derive(std.Json)
 priv struct Named { id: str }
