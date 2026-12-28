@@ -123,8 +123,8 @@ own sync failed may be done nevertheless.
 
 ## Webhooks and exports
 
-`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on threads of its own, each
-of which sends one request at a time. An export is a task like others, see [exports.blood](exports.blood).
+`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on `CALLERS` threads of its
+own, each of which sends one request at a time. One that doesn't answer keeps no other webhook waiting. An export is a task like others, see [exports.blood](exports.blood).
 
 ## Checks
 
