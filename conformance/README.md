@@ -69,6 +69,10 @@ It holds that many uploads open that send a little at a time, and answers that a
 
 It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same. When they come and how many there are differs, see not-tested.md.
 
+    server/parked.py BINARY
+
+It holds up the disk while many more uploads wait for it than there are threads, plainly and with TLS. Nobody may hear of a task before it's safe, and everything else has to be answered meanwhile. Then some clients hang up, the disk refuses or is full, or the server is killed or stopped, after which everyone has to have heard of their own task and every task that was promised has to be there. It runs on Linux and needs `cc`, `openssl`, `unshare` and `nsenter`.
+
 ## HTTPS
 
     server/secure.py MEILISEARCH BINARY
