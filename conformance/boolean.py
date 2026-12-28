@@ -18,6 +18,8 @@ SEARCHES = [
     ("NOT heart", False, lambda w: "heart" not in w),
     ("zebra", False, lambda w: False),
     ("", False, lambda w: True),
+    ("notes:heart", False, lambda w: False),
+    ("lung NOT notes:lung", False, lambda w: "lung" in w),
     ("hearts AND trial", True, lambda w: bool({"heart", "hearts"} & w) and bool({"trial", "trials"} & w)),
     ("(caring OR lung) NOT risks", True, lambda w: bool({"care", "caring", "lung"} & w) and not {"risk", "risks"} & w),
     ("\"trial\" care", True, lambda w: "trial" in w and bool({"care", "caring"} & w)),
@@ -149,7 +151,8 @@ def check(binary, folder):
     try:
         c = Client(engine)
         c.write("POST", "/indexes", {"uid": "books", "primaryKey": "id"})
-        c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "text"], "filterableAttributes": ["year", "group"], "sortableAttributes": ["year"],
+        # No record has notes.
+        c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "text", "notes"], "filterableAttributes": ["year", "group"], "sortableAttributes": ["year"],
                                                  "pagination": {"maxTotalHits": 100}})
         c.write("POST", path + "/documents", records)
         # Neither counting nor sorting needs the lengths of texts.
