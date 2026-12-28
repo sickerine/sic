@@ -217,8 +217,10 @@ fn Plan.suffix(p: Plan, q: Query) -> Suffix {
     Suffix { slot: p.extension() }
 }
 
-priv fn wider(w: sic.index.Window, disk: sic.index.Snapshot) -> sic.index.Window {
-    sic.index.Window { start: w.start, end: std.num.min(w.start.to_u64() + (16 << 16), disk.windows() << 16) }
+priv const BATCH: u64 = 16
+
+priv fn wider(w: sic.index.Window, disk: sic.index.Snapshot, windows: u64 = BATCH) -> sic.index.Window {
+    sic.index.Window { start: w.start, end: std.num.min(w.start.to_u64() + (windows << 16), disk.windows() << 16) }
 }
 
 priv fn Suffix.read(mut x: Suffix, p: Plan, slot: u64, disk: sic.index.Snapshot, w: sic.index.Window, stop: () -> bool) -> Vec<u64> {
@@ -279,8 +281,8 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         for j in 0..1024 {
             if !allow.is_empty() { bits[j] &= allow[j] }
             total += bits[j].popcount()
-            if !all && settings.cutoff_ms.is_some() { seen.remember(bits[j], w, j, k) }
         }
+        if !all && settings.cutoff_ms.is_some() { seen.remember(bits, w, k) }
         if required != 0 && (seen.full.count < required || seen.full.count <= capacity) {
             for i in 1..words.len() {
                 if !bits.any({ x => x != 0 }) { break }
@@ -293,11 +295,9 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
                 for j in 0..1024 { bits[j] &= hits[j] }
             }
             for j in 0..1024 {
-                if bits[j] != 0 {
-                    seen.full.add(bits[j], w.start + (j * 64).to_u32(), capacity)
-                    if all && settings.cutoff_ms.is_some() { seen.remember(bits[j], w, j, k) }
-                }
+                if bits[j] != 0 { seen.full.add(bits[j], w.start + (j * 64).to_u32(), capacity) }
             }
+            if all && settings.cutoff_ms.is_some() { seen.remember(bits, w, k) }
         }
         if total >= settings.maximum && seen.full.count >= required {
             // Continue the same intersection while the tie still fits.
@@ -311,11 +311,15 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
     seen.windows != 0
 }
 
-fn Intersections.remember(mut seen: Intersections, bits: u64, w: sic.index.Window, j: u64, k: u64) {
-    let mask = bits
-    while mask != 0 && seen.unranked.len() < k {
-        seen.unranked.push(w.start + (64 * j + mask.trailing_zeros()).to_u32())
-        mask &= mask - 1
+// Keep the window's first documents until there are k.
+fn Intersections.remember(mut seen: Intersections, bits: [u64], w: sic.index.Window, k: u64) {
+    for j in 0..bits.len {
+        if seen.unranked.len() >= k { return }
+        let mask = bits[j]
+        while mask != 0 && seen.unranked.len() < k {
+            seen.unranked.push(w.start + (64 * j + mask.trailing_zeros()).to_u32())
+            mask &= mask - 1
+        }
     }
 }
 
@@ -355,40 +359,29 @@ fn Term.members(t: Term, ids: [u32], p: Plan, disk: sic.index.Snapshot, w: sic.i
         if f.edits == 2 && result.two.is_empty() { result.two = Vec.filled<u64>(width, 0) }
         if !f.phrase || f.words.len() == 1 {
             // Forms are in edit order. Every bit enters at its cheapest cost.
-            for j in 0..width {
-                let added = slots[i][j] & ~result.any[j]
-                if f.edits == 1 { result.one[j] |= added }
-                if f.edits == 2 { result.two[j] |= added }
-                result.any[j] |= added
-            }
+            let hits = slots[i][..width]
+            if f.edits == 1 { for j in 0..width { result.one[j] |= hits[j] & ~result.any[j] } }
+            if f.edits == 2 { for j in 0..width { result.two[j] |= hits[j] & ~result.any[j] } }
+            for j in 0..width { result.any[j] |= hits[j] }
             continue
         }
         let other = f.words[1]
-        let a = p.cursors[i].clone()
-        let b = p.cursors[other].clone()
-        let scratch: Vec<u32> = []
+        let some = Vec.filled<u64>(width, 0)
+        let next = if later.is_empty() || f.edits != 1 { [] } else { [k for k in 1..later.len if p.terms[k].first == 1] }
         for j in 0..width {
             let bits = (slots[i][j] & slots[other][j]) & ~result.any[j]
             if bits != 0 && t.first != 0 && !earlier.is_empty() { bits &= p.reachable_rows(t.first, earlier, j) }
             if bits != 0 && f.edits == 1 && !later.is_empty() {
-                let next = 0u64
-                for k in 1..later.len {
-                    if p.terms[k].first > 1 { break }
-                    if p.terms[k].first == 1 { next |= later[k].any[j] }
-                }
-                bits &= next
+                let more = 0u64
+                for k in next { more |= later[k].any[j] }
+                bits &= more
             }
-            while bits != 0 {
-                let bit = bits.trailing_zeros()
-                let id = row_id(ids, w.start, 64 * j + bit)
-                let _ = a.seek(disk, id)
-                let _ = b.seek(disk, id)
-                if a.followed_by(disk, b, mut scratch) {
-                    result.any[j] |= 1u64 << bit
-                    result.one[j] |= 1u64 << bit
-                }
-                bits &= bits - 1
-            }
+            some[j] = bits
+        }
+        p.cursors[i].followed(disk, p.cursors[other], w.start, ids, some) { at =>
+            result.any[at >> 6] |= 1u64 << (at & 63)
+            result.one[at >> 6] |= 1u64 << (at & 63)
+            true
         }
     }
     result
@@ -927,6 +920,19 @@ priv fn crowded(rows: [u32]) -> bool {
     full * 16 >= windows && full != 0
 }
 
+// When the selected rows fill most windows, read the lists in larger
+// batches. Otherwise skipping the gaps costs less.
+priv fn filled(rows: [u32]) -> bool {
+    if rows.is_empty() { return false }
+    let windows = ((rows[rows.len - 1] >> 16) - (rows[0] >> 16) + 1).to_u64()
+    if windows <= BATCH || rows.len < windows || rows.len > 16 * windows { return false }
+    let seen = 1u64
+    for i in 1..rows.len {
+        if rows[i] >> 16 != rows[i - 1] >> 16 { seen += 1 }
+    }
+    seen * 4 >= windows * 3
+}
+
 // The places of the words in some documents, of which the first ones dropped no word. None if time ran out.
 fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, some: [u32], complete: u64) -> Option<Pool> {
     let pool = Pool {}
@@ -946,12 +952,18 @@ fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Q
     if bulk {
         let many = job.plan.cursors.any({ c => c.many() })
         let together = crowded(selected) && job.plan.cursors.any({ c => c.summarized() && c.long(disk) })
+        // Each 64 documents need a mask, a row number and sometimes a
+        // second mask for documents that kept the terminal prefix.
+        let bytes = if terminal == GAP { 12u64 } else { 20u64 }
+        let windows = if job.plan.cursors.any({ c => c.broad() }) && filled(selected) {
+            sic.index.MASK_BUDGET / (1024 * bytes)
+        } else { BATCH }
         let i: u64 = 0
         while i < selected.len() {
             if settings.over(job.start) { return .None }
             let w = sic.index.Window.new(selected[i].to_u64() >> 16)
             let last = selected[selected.len() - 1].to_u64() + 1
-            if together { w.end = last } else if many { w.end = std.num.min(wider(w, disk).end, last) }
+            if together { w.end = last } else if many { w.end = std.num.min(wider(w, disk, windows).end, last) }
             let size = (w.end - w.start.to_u64() + 63) >> 6
             let bits = Vec.filled<u64>(size, 0)
             let ends = if terminal != GAP { Vec.filled<u64>(size, 0) } else { [] }
