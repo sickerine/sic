@@ -63,6 +63,10 @@ class Group:
         text = self.text("io.stat")
         return [sum(map(int, re.findall(rf"{name}=(\d+)", text))) for name in ("rbytes", "rios")]
 
+    def faults(self):
+        """How often a page of a file had to come from the disk so far."""
+        return int(re.search(r"^pgmajfault (\d+)", self.text("memory.stat"), re.M)[1])
+
     def result(self):
         """Processor seconds, the most memory that isn't files, and the most with cached files."""
         self.look()
