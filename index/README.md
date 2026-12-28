@@ -215,7 +215,8 @@ end to end. It preserves every gap within a field. Check the fields before
 treating any close pair as a match.
 `field_bitmap` restricts matches to one field and, with a mask, to selected rows.
 `first_bitmap` checks for position zero in
-one field or any field (`.None`). With `single`, the same field must contain only one word.
+one field or any field (`.None`). With `single`, that field must contain only one word. For any field
+that can be another one with the same spelling, where a stop word comes before it.
 `may_start` can rule out a start in a given field across the whole window.
 A positive answer still needs checking. `first_in` visits the first occurrence
 of each matching spelling in that field. With a selection of rows it can
