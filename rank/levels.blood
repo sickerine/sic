@@ -80,17 +80,21 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
     page.start = job.start
     let k = page.offset + page.limit
     // Of documents with the same distinct value only one gets on the page, and with a threshold all pages count.
-    let quick: Option<(Vec<Level>, u64)> = .None
+    let quick: Option<(Level, u64, bool)> = .None
     if !page.whole && q.distinct.is_none() { quick = job.clean(s, disk, settings, q, k) }
-    let enough = quick.is_some()
-    let levels: Vec<Level> = []
-    let total = 0u64
+    let (levels, total, enough) = (Vec.new<Level>(), 0u64, false)
+    // Those without a typo if they're too few for the page. If time runs out later, they're still the best.
+    let few: Option<Level> = .None
     let looked_up = job.slots()
     if read.keeps && read.slot == looked_up.ahead.slot { looked_up.ahead = move read }
     if quick is .Some(found) {
-        let (some, count) = move found
-        levels = move some
-        total = count
+        let (first, count, fills) = move found
+        enough = fills
+        if fills {
+            levels.push(move first)
+            levels.push(Level { dropped: 1, whole: Group.new(1, 0, disk), left_out: true })
+            total = count
+        } else { few = .Some(move first) }
     }
     // Late this fills the rest of the page.
     if !enough || settings.over(job.start) {
@@ -124,7 +128,10 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
             }
         }
     }
-    if settings.over(job.start) { return job.cut_levels(s, disk, settings, q, move page, levels) }
+    if settings.over(job.start) {
+        if few is .Some(first) { levels.push(move first) }
+        return job.cut_levels(s, disk, settings, q, move page, levels)
+    }
     .Some(page.answer)
 }
 
@@ -137,7 +144,7 @@ fn Search.cut_levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let most = page.taken.len() + page.offset + page.limit
     for level in levels {
         if page.full(q) { break }
-        if level.whole.count == 0 { continue }
+        if level.whole.count == 0 && level.groups.is_empty() { continue }
         let details: Vec<Detail> = if words { [Detail { rule: "words", rank: job.initial.words - level.dropped, maximum: job.initial.words }] } else { [] }
         let graph = Graph { words: job.initial.words, paths: if words { [job.initial.paths[i] for i in level.paths] } else { job.initial.paths.clone() } }
         let maximum = graph.maximum(job.plan, settings, "typo")
@@ -240,8 +247,8 @@ fn Search.parted<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
 // where there are several.
 fn Search.few(job: Search, disk: sic.index.Snapshot) -> bool { disk.windows() == 1 && job.fewest() <= job.capacity }
 
-// At most how many documents have a word that every path needs one of.
-fn Search.fewest(job: Search) -> u64 {
+// At most how many documents have each term.
+fn Search.amounts(job: Search) -> Vec<u64> {
     let costs: Vec<u64> = []
     for t in job.plan.terms {
         let cost = 0u64
@@ -252,6 +259,12 @@ fn Search.fewest(job: Search) -> u64 {
         }
         costs.push(cost)
     }
+    costs
+}
+
+// At most how many documents have a word that every path needs one of.
+fn Search.fewest(job: Search) -> u64 {
+    let costs = job.amounts()
     let count = 0u64
     for i in job.initial.cover(costs) { count += costs[i] }
     count
@@ -271,26 +284,71 @@ fn Search.plainest(job: Search) -> Option<u64> {
 // Whether so many documents in the first `n` windows say that there won't be `k` in all. The first quarter says nothing yet.
 fn falls_short(count: u64, n: u64, windows: u64, k: u64) -> bool { n != 0 && n * 4 >= windows && count * windows / n < k }
 
-// The same as `levels` if enough documents for the page have all words without a typo. The others only count, as far as the
-// total needs them.
-fn Search.clean<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, k: u64) -> Option<(Vec<Level>, u64)> {
+/// So many lists take longer to read in a window than most filters.
+priv const LISTS: u64 = 64
+/// So many entries in each window as well.
+priv const ENTRIES: u64 = 8192
+/// Checking the distances in so few documents is quick whatever the words are.
+priv const SPARSE: u64 = 64
+
+// What tells which documents are worth asking the filter about: of each of the shortest paths the terms that are quickly looked up,
+// the rarest first. Nothing if the filter comes first.
+fn Search.cheapest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot) -> Vec<Vec<u64>> {
+    if !(Source.selection(s) is .Filter(_)) { return [] }
+    let (amounts, n) = (job.amounts(), disk.windows())
+    let (out, entries) = (Vec.new<Vec<u64>>(), 0u64)
+    for terms in job.shortest() {
+        let some = [t for t in terms if amounts[t] <= n * SPARSE || (job.plan.terms[t].forms.len() <= LISTS &&
+            job.plan.terms[t].forms.all({ f => f.words.len() < 2 && f.words.all({ w => w == GAP || !job.plan.cursors[w].many() }) }))]
+        some.sort_by { a, b => amounts[a].cmp(amounts[b]) }
+        let (sum, few) = (0u64, 0u64)
+        while few < some.len() && sum + amounts[some[few]] <= n * ENTRIES { sum += amounts[some[few]]; few += 1 }
+        if few == 0 { return [] }
+        some.truncate(few)
+        entries += sum
+        out.push(some)
+    }
+    if waits(s, disk, entries) { out } else { [] }
+}
+
+// The documents of a window that the filter finds, or nothing. If the words lead they also have what's in one of `cheapest`.
+// What's looked up for that goes to `members`.
+fn Search.open<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, cheapest: [Vec<u64>], mut lead: Lead, mut x: Slots, mut members: Vec<Membership>, clean: bool = false) -> Vec<u64> {
+    let all = Vec.filled<u64>(1024, std.u64.MAX)
+    if !lead.words {
+        let left: Vec<u64> = []
+        if !Source.allows(s, x.window, mut left) { return [] }
+        return if left.is_empty() { all } else { left }
+    }
+    if !reachable(s, disk, x.window) { return [] }
+    let some: Vec<u64> = []
+    for terms in cheapest {
+        let mask = x.takes(job.plan, disk, settings, q, terms, all, all, mut members, clean)
+        if some.is_empty() { some = mask } else { for j in 0..mask.len() { some[j] |= mask[j] } }
+    }
+    narrowed(s, disk, x.window, move some, mut lead)
+}
+
+// The documents that have all words without a typo, and whether they're enough for the page. Then the others only count, as far as
+// the total needs them, and otherwise not all of these may be there.
+fn Search.clean<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, k: u64) -> Option<(Level, u64, bool)> {
     let .Some(i) = job.plainest() else { return .None }
     let path = job.initial.paths[i]
-    let shortest = job.shortest()
+    let (shortest, cheapest) = (job.shortest(), job.cheapest(s, disk))
+    let lead = Lead { words: !cheapest.is_empty() }
     let (best, counted) = (Group.new(0, 0, disk), Group.new(0, 0, disk))
-    let late = false
+    let (late, enough) = (false, true)
     for clean in [true, false] {
         for n in 0..disk.windows() {
             if !clean && counted.count >= settings.maximum { break }
-            if clean && falls_short(best.count, n, disk.windows(), k) { return .None }
+            if clean && falls_short(best.count, n, disk.windows(), k) { enough = false; break }
             if settings.over(job.start) { late = true; break }
             let w = sic.index.Window.new(n)
-            let left: Vec<u64> = []
-            if !Source.allows(s, w, mut left) { continue }
-            if left.is_empty() { left = Vec.filled<u64>(1024, std.u64.MAX) }
-            for j in 0..counted.windows[n].len() { left[j] &= ~counted.windows[n][j] }
             let x = Slots.new(job.plan, w)
             let members: Vec<Membership> = [Membership { any: [] } for t in job.plan.terms]
+            let left = job.open(s, disk, settings, q, cheapest, mut lead, mut x, mut members, clean)
+            if left.is_empty() { continue }
+            for j in 0..counted.windows[n].len() { left[j] &= ~counted.windows[n][j] }
             if clean {
                 let mask = x.takes(job.plan, disk, settings, q, path.list(), left, left, mut members, true)
                 for j in 0..mask.len() { if mask[j] != 0 { best.take(n, j, mask[j], 0, path, members) } }
@@ -303,10 +361,11 @@ fn Search.clean<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
         }
         // Then these are the best that are known.
         if late { break }
-        if best.count < k { return .None }
+        if best.count < k { enough = false }
+        if !enough { break }
     }
-    let first = Level { dropped: 0, paths: [i], whole: best.clone(), groups: [move best] }
-    .Some(([move first, Level { dropped: 1, whole: Group.new(1, 0, disk), left_out: true }], counted.count))
+    let whole = if enough { best.clone() } else { Group.new(0, 0, disk) }
+    .Some((Level { dropped: 0, paths: [i], whole, groups: [move best] }, counted.count, enough))
 }
 
 // For `levels`. With several paths `typos` asks for the same again.
@@ -324,7 +383,8 @@ fn Search.levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
     let out: Vec<Level> = []
     for d in 0..=job.plan.count { out.push(Level { dropped: d, whole: Group.new(d, 0, disk) }) }
     let total = 0u64
-    let shortest: Vec<Vec<u64>> = []
+    let (shortest, cheapest) = (Vec.new<Vec<u64>>(), job.cheapest(s, disk))
+    let lead = Lead { words: !cheapest.is_empty() }
     for n in 0..disk.windows() {
         let w = sic.index.Window.new(n)
         // Late, what fills the page is enough, and the others only count.
@@ -334,11 +394,10 @@ fn Search.levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
             total += count_of([job.members(s, disk, settings, q, shortest, w)])
             continue
         }
-        let left: Vec<u64> = []
-        if !Source.allows(s, w, mut left) { continue }
-        if left.is_empty() { left = Vec.filled<u64>(1024, std.u64.MAX) }
         x.next(n)
         let members: Vec<Membership> = [Membership { any: [] } for t in job.plan.terms]
+        let left = job.open(s, disk, settings, q, cheapest, mut lead, mut x, mut members)
+        if left.is_empty() { continue }
         let (better, passed) = (0u64, 0u64)
         for i in order {
             let path = paths[i]
