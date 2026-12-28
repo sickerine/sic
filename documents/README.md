@@ -32,8 +32,8 @@ sic.documents.write_lengths(lengths, mut table)
 - `model.encode_clean(json: [u8], mut out: std.bytes.Bytes)` skips validation and
   duplicate detection for objects the index has already checked and normalized.
 - To write many, keep an `Encoder.new()` for each worker and share one
-  `Symbols.new()`. Call `symbols.prepare(model, records)` with the number of
-  records to come, then `encoder.encode(model, symbols, json, mut out)` for each.
+  `Symbols.new()`. Call `symbols.prepare(model, bytes)` with the bytes of
+  JSON to come, then `encoder.encode(model, symbols, json, mut out)` for each.
   The bytes are the same as those of `encode_clean`.
 - `write_lengths(lengths: [u32], mut out: std.bytes.Bytes, initial: u64 = 0)`
   appends the table. Pass the data prefix length as `initial` to include it in
