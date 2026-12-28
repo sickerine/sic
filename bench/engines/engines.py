@@ -183,7 +183,8 @@ class Elasticsearch(Engine):
         subprocess.run(["chown", "-R", "engines:engines", self.folder], check=True)
 
     def env(self):
-        return {"ES_PATH_CONF": self.folder + "/config", "ES_JAVA_HOME": self.home + "/jdk"}
+        # Without the last one it asks Amazon's cloud at every start where it is, and waits seven seconds for no answer.
+        return {"ES_PATH_CONF": self.folder + "/config", "ES_JAVA_HOME": self.home + "/jdk", "AWS_EC2_METADATA_DISABLED": "true"}
 
     def up(self):
         try:
