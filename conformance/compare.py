@@ -624,7 +624,9 @@ class Search:
             if maybe or taken:
                 if is_question(step) and pair.alive():
                     step = ask_less(pair, step, kind, self.options.shrink / 3)
-                    real, other, found = pair.ask(step)
+                    again = pair.ask(step)
+                    # What was seen only once is told as it was seen.
+                    real, other, found = again if again[2] else (real, other, found)
                 new.append((kind, taken, [*steps[:place], step], found, real, other))
             if not is_question(step):
                 # From here on they may hold different things.
