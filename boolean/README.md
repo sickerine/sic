@@ -14,7 +14,7 @@ It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and
 
 - **The number of records is exact.** `estimatedTotalHits` and `totalHits` aren't cut at `maxTotalHits`. That still limits which hits can be listed, so `totalPages` counts only the pages that can be reached. `"limit": 0` only counts.
 - **Nothing is left out.** `*` stands for all words there are, there are no typos, and no time limit changes the hits or their order.
-- **The best records come first**, by [BM25](../bm25/README.md) over everything in the search that isn't in a `NOT`. `_rankingScore` is that score, which can be above 1. Hits with the same score are in the order the records came. With `sort`, that alone decides, then the index's ranking rules.
+- **The best records come first**, by [BM25](../bm25/README.md) over everything in the search that isn't in a `NOT`. `_rankingScore` is that score, which can be above 1. In a `federation` it's multiplied by the search's `weight`, and that decides the order. Hits with the same score are in the order the records came. With `sort`, that alone decides, then the index's ranking rules.
 - **Words are found as they are written**, whatever their capitals and accents. With `"wordForms": true` they find their [other English forms](../bm25/README.md) too, so `trial` also finds `trials`. Words in quotes or with a `*` stay as they are.
 
 ## The language
