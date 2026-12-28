@@ -28,7 +28,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 |---|---:|---:|
 | Meilisearch's own tests¹ | 1,172 of 1,179 | all but the [differences on purpose](conformance/not-tested.md) |
 | tests of its JavaScript SDK | 1,763 of 1,765 | the same |
-| random hard searches, right and in time² | 1,079 of 1,128 | 1,128 |
+| random hard searches, right and in time² | 1,119 of 1,128 | 1,128 |
 
 | Small and fast, 10.3 million papers | now | goal | still to go |
 |---|---:|---:|---:|
@@ -47,7 +47,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s.
 
-¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 44 take longer than the limit of 1.5 s, one didn't end within 30 s, and in 4 Meilisearch is the slow one. ³ 95 of 100 take less. These are searches asked for the first time, on one core. ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower, one word is 11% slower.
+¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 2 take a little longer than the limit of 1.5 s, and in 7 Meilisearch is the slow one, so that there's no whole answer to compare with. ³ 95 of 100 take less. These are searches asked for the first time, on one core. ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower, one word is 11% slower.
 
 ## What each can do
 
@@ -386,7 +386,7 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 </details>
 <!-- end -->
 
-These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 44 took longer than sic's limit of 1.5 s, where Meilisearch takes about 0.01 s.
+These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.37 s, against 0.09 s in Meilisearch, and 2 passed sic's limit of 1.5 s.
 
 ### Other engines, 31,944 movies
 
