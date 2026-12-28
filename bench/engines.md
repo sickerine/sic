@@ -15,14 +15,14 @@
 |---|---:|---:|---:|---:|---:|---:|
 | **sic** | 0.46 | 0.46 | 1.07 | 162 | 11.2 | 0.08 |
 | Meilisearch | 2.32 | 2.32 | 8.64 | 1167 | 155 | 0.23 |
-| Elasticsearch | 1.39 | 2.41 | 57.4 | 2874 | 14.9 | 20.7 |
+| Elasticsearch | 1.39 | 2.41 | 57.4 | 2874 | 14.9 | – |
 | Tantivy ¹ | 1.61 | 2.14 | 1.71 | 147 | 13.7 | 0.06 |
 | Quickwit | 2.82 | 2.82 | 1.29 | 85.5 | 10.9 | 0.97 |
 | Manticore | 0.31 | 1.02 | 1.26 | 118 | 19.7 | 0.27 |
 | Typesense | 1.80 | 53.4 | 2.93 | 450 | 118 | 1.17 |
 | Vespa | 8.49 | 9.49 | 125 | 2381 | 49.0 | 19.6 |
 
-*Searchable* is when a question finds everything, *settled* when merging is done. Each engine loaded once. Memory is the most used besides cached files. Disk includes the documents. Typesense's 53 s are mostly waiting for its next snapshot.
+*Searchable* is when a question finds everything, *settled* when merging is done. Each engine loaded once. Memory is the most used besides cached files. Disk includes the documents. Typesense's 53 s are mostly waiting for its next snapshot. Elasticsearch's start isn't given, because it spent about seven seconds of it asking Amazon's cloud where it is, which we now switch off.
 
 ## Searching, everything in memory
 
