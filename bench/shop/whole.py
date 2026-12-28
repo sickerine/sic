@@ -4,7 +4,7 @@
     whole.py fetch FOLDER      needs the network and git: the engines, the products, the libraries sic is built with by the race
     whole.py race FOLDER       the race. Ends with the summary, which is also in FOLDER/summary.md
 
-Linux on x86-64 with Python 3.11 or newer, and Blood for building sic (or SIC=PROGRAM). The race needs no network, no git and no root. It's best
+Linux on x86-64 with Python 3.11 or newer, and Blood with Clang 16 or newer and lld for building sic (or SIC=PROGRAM). The race needs no network, no git and no root. It's best
 given a machine of its own. Started again it goes on after the last finished run.
 """
 import argparse, hashlib, json, os, pathlib, platform, re, shutil, signal, statistics, subprocess, sys, time, urllib.request
