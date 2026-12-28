@@ -181,7 +181,8 @@ class Elasticsearch(Engine):
     def __init__(self, *a):
         super().__init__(*a)
         # It refuses to run as root.
-        self.command = ["setpriv", "--reuid", "engines", "--regid", "engines", "--clear-groups", self.home + "/bin/elasticsearch"]
+        root = os.geteuid() == 0
+        self.command = [*(["setpriv", "--reuid", "engines", "--regid", "engines", "--clear-groups"] if root else []), self.home + "/bin/elasticsearch"]
         config = self.folder + "/config"
         if not os.path.exists(config):
             shutil.copytree(self.home + "/config", config)
@@ -191,7 +192,8 @@ class Elasticsearch(Engine):
                 "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
                 "cluster.routing.allocation.disk.threshold_enabled: false\nhttp.max_content_length: 200mb\n")
         os.makedirs(self.data, exist_ok=True)
-        subprocess.run(["chown", "-R", "engines:engines", self.folder], check=True)
+        if root:
+            subprocess.run(["chown", "-R", "engines:engines", self.folder], check=True)
 
     def env(self):
         # Without the last one it asks Amazon's cloud at every start where it is, and waits seven seconds for no answer.

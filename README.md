@@ -145,6 +145,8 @@ Five comparisons, measured again when sic changes enough to matter. *Typical* is
 | how many match a new filter | **3.7× faster** | **1.2× faster** | **1.2× faster** |
 | all records by author | **5.3× faster** | **2.9× faster** | **Elasticsearch failed** |
 
+Elasticsearch wasn't fully warm in two rows, which flatters sic. *As people type them* is rather 3.4× slower with files in memory and about 4.5× with 16 at once, *a new filter* rather 2.7× faster with files in memory and level with 16 at once. [What we checked of the other rows](bench/elasticsearch.md#how-long-elasticsearch-takes-to-get-warm) moves by about a tenth at most. *Nothing in memory* wasn't checked.
+
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
 | ready to search | **1.4× faster** | 456 s | 332 s |
@@ -568,8 +570,8 @@ Public sets of questions with documents that people judged, asked of the real se
 |---|---:|---:|---:|
 | words, with the defaults | 17.5 | 17.5 | 41.0 |
 | words, set up for questions | **43.2** | 22.3 | 42.6 |
-| by meaning | **52.4** | 52.3 | 51.7 |
-| words and meaning | **53.2** | 52.3 | 52.2 |
+| by meaning | **52.4** | 52.3 | 52.1 |
+| words and meaning | **53.2** | 52.3 | 52.9 |
 
 <details>
 <summary>Every set</summary>
@@ -598,25 +600,25 @@ Public sets of questions with documents that people judged, asked of the real se
 
 | by meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| scifact | **70.6** | 70.6 | 70.0 |
+| scifact | **70.6** | 70.6 | 70.4 |
 | nfcorpus | **36.6** | 36.6 | 36.6 |
-| scidocs | **19.8** | 19.8 | 19.7 |
-| litsearch | **50.3** | 50.2 | 48.2 |
-| trec-covid | **82.0** | 81.8 | 81.6 |
-| fiqa | **39.2** | 39.0 | 38.6 |
-| arguana | **59.8** | 59.8 | 59.7 |
-| cqadupstack-gaming | **60.7** | 60.6 | 59.1 |
+| scidocs | **19.8** | 19.8 | 19.8 |
+| litsearch | **50.3** | 50.2 | 50.0 |
+| trec-covid | **82.0** | 82.0 | 82.1 |
+| fiqa | **39.2** | 38.8 | 38.0 |
+| arguana | **59.8** | 59.8 | 59.8 |
+| cqadupstack-gaming | **60.7** | 60.6 | 60.3 |
 
 | words and meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| scifact | **72.1** | 70.6 | 72.3 |
-| nfcorpus | **37.5** | 36.6 | 37.7 |
+| scifact | **72.1** | 70.6 | 72.7 |
+| nfcorpus | **37.5** | 36.6 | 37.8 |
 | scidocs | **19.8** | 19.8 | 19.9 |
-| litsearch | **52.1** | 50.2 | 48.5 |
-| trec-covid | **83.9** | 81.8 | 83.5 |
-| fiqa | **39.3** | 39.0 | 39.3 |
-| arguana | **60.1** | 59.8 | 55.9 |
-| cqadupstack-gaming | **60.4** | 60.6 | 60.1 |
+| litsearch | **52.1** | 50.2 | 52.3 |
+| trec-covid | **83.9** | 82.0 | 83.8 |
+| fiqa | **39.3** | 38.8 | 39.1 |
+| arguana | **60.1** | 59.8 | 56.1 |
+| cqadupstack-gaming | **60.4** | 60.6 | 61.3 |
 
 </details>
 <!-- end -->
@@ -625,7 +627,7 @@ Public sets of questions with documents that people judged, asked of the real se
 - `/ask` is made for questions. It's experimental and off by default, and stands behind sic's numbers for *set up for questions* and for *words and meaning*.
 - With words set up for questions sic loses one set, cqadupstack-gaming, questions of a forum for players, by 1.4 points.
 - With its [own model](#search-by-meaning-without-a-service) instead of vectors made outside, sic gets 51.3 by meaning and 52.2 mixed, about a point less.
-- All three got the same vectors. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
+- All three got the same vectors, turned by chance so that Elasticsearch's one-bit codes can do their best. That changes no distance. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
 
 [bench/retrieval.md](bench/retrieval.md) has Quickwit and Typesense too, the settings, how the weights were chosen and more numbers.
 
