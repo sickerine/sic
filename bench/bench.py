@@ -7,7 +7,7 @@ SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the fo
 The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
 --answers also puts what was found in FILE, with scores, to compare two servers. The sets of shapes.py have to be written first.
 """
-import argparse, collections, glob, gzip, http.client, itertools, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
+import argparse, collections, glob, gzip, hashlib, http.client, itertools, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
 
 SETS = {
     "movies": {
@@ -257,10 +257,15 @@ def questions(plan, files, count, seed=1):
     return asked
 
 
+def key(hit):
+    """What tells a document from the others. Hacker News doesn't show its ids."""
+    return hit.get("id", hit.get("title"))
+
+
 def answer(client, body):
     """What a search finds: the documents with their scores, the total and the counts of facets."""
     found = client.ask("POST", "/indexes/docs/search", json.dumps({**body, "showRankingScore": True}))
-    return [[h.get("id", h.get("title")), h["_rankingScore"]] for h in found["hits"]], found["estimatedTotalHits"], found.get("facetDistribution")
+    return [[key(h), h["_rankingScore"]] for h in found["hits"]], found["estimatedTotalHits"], found.get("facetDistribution")
 
 
 def main():
@@ -297,7 +302,7 @@ def main():
     result["searches"] = {}
     asked = questions(plan, files, a.searches, a.seed)
     for kind, bodies in asked.items():
-        took = []
+        took, replies = [], []
         try:
             for body in bodies:
                 if sum(t for t, _ in took) > 20_000:
@@ -305,14 +310,18 @@ def main():
                     break
                 body = json.dumps(body)
                 began = clock()
-                client.send("POST", "/indexes/docs/search", body)
+                reply = client.send("POST", "/indexes/docs/search", body)
                 took.append(((clock() - began) * 1000, body))
+                replies.append(reply)
         except SystemExit as refusal:
             print(f"{kind}: left out, {refusal}")
             continue
         if not took:
             continue
-        result["searches"][kind] = {"first": round(took[0][0], 3), **summary([t for t, _ in took]), "slowest": max(took)[1]}
+        # Only the times of the same searches can be compared, so it's kept how many of them were asked and what they found.
+        found = [[key(hit) for hit in json.loads(reply)["hits"]] for reply in replies]
+        result["searches"][kind] = {"first": round(took[0][0], 3), **summary([t for t, _ in took]), "slowest": max(took)[1], "asked": len(took), "of": len(bodies),
+                                    "found": hashlib.sha256(json.dumps(found).encode()).hexdigest()[:16]}
     result["search_cpu_seconds"], result["search_memory_bytes"] = stop(process)
     if a.answers:
         process, client, _ = start(os.path.abspath(a.server), folder)
