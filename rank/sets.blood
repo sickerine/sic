@@ -90,6 +90,11 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
             let late = settings.over(start)
             seen = Intersections { total: if late { seen.total } else { .None }, known: move seen.known, unranked: if late { move seen.unranked } else { [] } }
             if late && !settings.by_attribute && q.strategy != "frequency" {
+                if seen.total.is_none() {
+                    let (total, ids) = matches(s, disk, settings, q, start, k)
+                    seen.total = .Some(total)
+                    seen.others = move ids
+                }
                 // Then only what has the words as they are. Which words can be left out by how frequent they are depends on all spellings.
                 for i in 0..p.terms.len() {
                     if p.terms[i].size != 1 || !p.terms[i].forms.is_empty() { continue }
@@ -165,12 +170,13 @@ fn Search.cut_word<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
     spell(s, settings, mut plan, mut term, plan.terms[0].parts.clone(), plan.terms[0].prefix, mut Counts {})
     plan.terms[0] = term
     let page = Page.new(s, q, settings.maximum)
-    let .Some(known) = bucket_plan(s, disk, settings, q, move plan, job.order, job.capacity, job.start).buckets(s, disk, settings, q.from_start(page), false, mut Given {}, { w, ids => () }) else { return .None }
+    let .Some(known) = bucket_plan(s, disk, settings, q, move plan, job.order, job.capacity, job.start).buckets(s, disk, settings, q.from_start(page), false, mut Given {}, { w, ids => () }, false, false, Intersections { total: .Some(0) }) else { return .None }
+    let (total, ids) = matches(s, disk, settings, q, job.start, page.offset + page.limit)
     for c in top.best { page.take(s, q, c.doc, c.hit(job.order).details) }
-    page.answer.total = std.num.max(known.total, std.num.min(top.count, settings.maximum))
+    page.answer.total = total
     let given = Given {}
     job.keep(s, settings, q, before, mut given)
-    .Some(given.join(settings, q, page.late(s, q, [Known { details: [], ids: [h.doc for h in known.hits] }])))
+    .Some(given.join(settings, q, page.late(s, q, [Known { details: [], ids: [h.doc for h in known.hits] }, Known { details: [], ids }])))
 }
 
 fn Search.keep<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, before: [Top], mut given: Given) {
@@ -247,6 +253,8 @@ struct Intersections {
     windows: u64 = 0
     full: Bucket = Bucket {}
     unranked: Vec<u32> = []
+    // The first of all that match, for when only some of them are looked for.
+    others: Vec<u32> = []
     // If time ran out: documents that lack so many words.
     known: Vec<(u64, Vec<u32>)> = []
 }
@@ -707,13 +715,14 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     let estimate = GAP
     let room = sic.filter.Room.new()
     if !drivers.slots.is_empty() && selection is .Filter(f) { estimate = f.estimate(disk) }
+    let shortest: Vec<Vec<u64>> = []
     let next = seen.windows
     while next < disk.windows() {
         let n = next
         next += 1
         let expired = settings.over(job.start)
-        // Late there's no more to find than something for the page, and a little time to count.
-        if expired && !facets && (unranked.len() >= k && seen.total.is_some() || seen.candidates.is_none() && (!unranked.is_empty() || !seen.known.is_empty()) && settings.far_over(job.start)) { break }
+        // Late there's no more to find than something for the page, and how many there are.
+        if expired && !facets && unranked.len() >= k && seen.total.is_some() { break }
         // Once the best bucket overflows, wide selection will read it
         // again across every window. No later path can change its score
         // if there is just one way to keep every word. Facets still
@@ -740,6 +749,11 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             job.plan.collect_ids(drivers.slots[pick - 1], disk, span, mut sparse)
             next = disk.windows()
             if sparse.is_empty() { break }
+        }
+        if expired && !facets && unranked.len() >= k && sparse.is_empty() {
+            if shortest.is_empty() { shortest = job.shortest() }
+            total += count_of([job.members(s, disk, settings, q, shortest, w)])
+            continue
         }
         let width = mask_width(sparse)
         let members = job.plan.batch(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, sparse) { => !facets && settings.over(job.start) }
@@ -1036,7 +1050,22 @@ fn Search.known(job: Search, settings: Settings, q: Query, buckets: [Bucket], pa
         out.push(Known { details, ids: buckets[i].ids.clone() })
     }
     out.push(Known { details: [], ids: unranked.to_vec() })
+    out.push(Known { details: [], ids: seen.others.clone() })
     out
+}
+
+// Whether at least one in 16 of the windows with rows has more than the 16 whose words that begin with a letter are read
+// from their records. All such words are gone through for the others, and that's worth doing only once for all windows.
+// With a few of them, as among the first rows of a sort, the walk would mostly pass rows that nobody asked for.
+priv fn crowded(rows: [u32]) -> bool {
+    let (full, windows, first) = (0u64, 0u64, 0u64)
+    for i in 0..rows.len {
+        if i + 1 < rows.len && rows[i + 1] >> 16 == rows[i] >> 16 { continue }
+        windows += 1
+        if i + 1 - first > 16 { full += 1 }
+        first = i + 1
+    }
+    full * 16 >= windows && full != 0
 }
 
 // The places of the words in some documents, of which the first ones dropped no word. None if time ran out.
@@ -1057,14 +1086,13 @@ fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Q
     let _ = disk.expect_lists(job.plan.cursors, [], selected, true, true)
     if bulk {
         let many = job.plan.cursors.any({ c => c.many() })
+        let together = crowded(selected) && job.plan.cursors.any({ c => c.summarized() && c.long(disk) })
         let i: u64 = 0
         while i < selected.len() {
             if settings.over(job.start) { return .None }
             let w = sic.index.Window.new(selected[i].to_u64() >> 16)
-            if many {
-                w = wider(w, disk)
-                w.end = std.num.min(w.end, selected[selected.len() - 1].to_u64() + 1)
-            }
+            let last = selected[selected.len() - 1].to_u64() + 1
+            if together { w.end = last } else if many { w.end = std.num.min(wider(w, disk).end, last) }
             let size = (w.end - w.start.to_u64() + 63) >> 6
             let bits = Vec.filled<u64>(size, 0)
             let ends = if terminal != GAP { Vec.filled<u64>(size, 0) } else { [] }
