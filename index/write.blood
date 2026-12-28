@@ -43,6 +43,9 @@ priv linear struct Writer {
     now: u64 = 0
     begun: bool = false
     later: Option<Later> = .None
+    // Numbers that change without their documents, if there's a log that can have them.
+    renews: bool = false
+    renewals: Renewals = Renewals {}
 }
 
 fn Store.check(s: Store, stops: u64) fails { Error } {
@@ -161,6 +164,8 @@ priv fn Generation.names(st: Generation, p: Place, fields: Fields) -> Outer fail
 }
 
 priv fn Generation.holds(st: Generation, p: Place, json: str) -> bool fails { Error } {
+    let s = st.segment(p.piece)
+    if s.is_renewed() && s.is_changed(p.local) { return s.record(p.local, st.model_for(p.piece)?)? == json }
     let (model, record) = st.segment(p.piece).stored(p.local, st.model_for(p.piece)?)?
     try { model.holds(record, json)? } catch { _ => fail damaged("document record") }
 }
@@ -254,12 +259,22 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
     let first = w.first(a, first_piece)
     let updates = match value { .Object { partial, .. } => partial, .Ready { .. } => false }
     let old: Option<Outer> = .None
+    let waiting: Option<u64> = if a.live { w.renewals.find(a.number) } else { .None }
     if !a.live {
         st.info.docs += 1
     } else if a.disk is .Some(p) {
+        if updates && p.piece < w.origin && w.can_renew() && value is .Object { doc, .. } {
+            let now = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)?
+            if w.fields.renewal(st, p.piece, doc, now)? is .Some((values, same)) {
+                if !same || waiting.is_some() { w.renewals.add(a.number, p, values) }
+                w.kept.insert(a.number, true)
+                return first
+            }
+        }
         let names = st.names(p, w.fields)?
         tracked = w.fill || (w.sparse && names.vectors)
-        if updates || tracked { before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)? }
+        if updates || tracked || waiting.is_some() { before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)? }
+        if waiting is .Some(i) { before = w.renewals.merged(i, w.fields, st.info, before)? }
         old = .Some(move names)
     }
     let (text, order) = match move value {
@@ -276,10 +291,11 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
     if old is .Some(names) && a.disk is .Some(p) {
         // An embedder may make other vectors, and words of dotted names go by the order in which they were sent.
         if st.info.settings.embedders == "{}" && !names.dotted &&
-            (if updates { text == before } else { a.same ?? st.holds(p, text)? }) {
+            (if updates || waiting.is_some() { text == before } else { a.same ?? st.holds(p, text)? }) {
             w.kept.insert(a.number, true)
             return first
         }
+        if waiting is .Some(i) { w.renewals.drop(i) }
         st.retire(p, names)
     }
     w.remember(a, move key, move text, move order)
@@ -301,6 +317,7 @@ priv fn Writer.delete(mut w: Writer, mut st: Generation, key: str, hint: Hint) -
     if a.live {
         if a.disk is .Some(p) {
             let names = st.names(p, w.fields)?
+            if w.renewals.find(a.number) is .Some(i) { w.renewals.drop(i) }
             st.retire(p, names)
         }
         st.info.docs -= 1
@@ -320,6 +337,7 @@ priv fn Generation.truncate(mut st: Generation, pieces: u64) {
 priv fn Writer.clear(mut w: Writer, mut st: Generation) -> u64 {
     let removed = st.info.docs
     w.pending = Run.new()
+    w.renewals = Renewals {}
     st.truncate(0)
     st.info.counts = Vec.filled<u64>(st.info.names.len(), 0)
     st.info.free = 0
@@ -328,6 +346,29 @@ priv fn Writer.clear(mut w: Writer, mut st: Generation) -> u64 {
     w.hole = END_DOC
     w.limit = 0
     removed
+}
+
+// Those that wait take memory. Once there are that many, documents are written as others are.
+priv fn Writer.can_renew(w: Writer) -> bool { w.renews && w.renewals.list.len() < w.budget / 128 }
+
+// Going through a column takes about as long for this many rows as writing a document anew and joining it later.
+priv const WORTH: u64 = 26_000
+
+// Documents of a segment that few of the batch are in are written anew after all.
+priv fn Writer.write_few(mut w: Writer, mut st: Generation) fails { Error } {
+    let counts = Vec.filled<u64>(w.origin, 0)
+    for r in w.renewals.list { if !r.values.is_empty() { counts[r.place.piece] += 1 } }
+    for i in 0..w.renewals.list.len() {
+        let p = w.renewals.list[i].place
+        if w.renewals.list[i].values.is_empty() || counts[p.piece] * WORTH >= st.info.pieces[p.piece].docs.to_u64() { continue }
+        let s = st.segment(p.piece)
+        let text = w.renewals.merged(i, w.fields, st.info, s.record(p.local, st.model_for(p.piece)?)?)?
+        let (key, number) = (s.key(p.local), s.global(p.local))
+        w.renewals.drop(i)
+        let names = st.names(p, w.fields)?
+        st.retire(p, names)
+        w.remember(Assignment { number, pending: .None, disk: .Some(p), live: true }, move key, move text)
+    }
 }
 
 // Embedding a chunk is part of the transaction. An error cancels the entire
@@ -841,7 +882,7 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input:
                     if ready {
                         let a = w.assign(mut st, keys[i], hint)?
                         // An earlier line may have changed what this one was merged into.
-                        ready = !partial || a.same.is_some() || (a.pending is .None && a.disk is .None)
+                        ready = !partial || (a.same.is_some() && w.renewals.find(a.number) is .None) || (a.pending is .None && a.disk is .None)
                         if ready {
                             let key = std.mem.replace(mut keys[i], "")
                             if w.accept(mut st, a, move key, .Ready { json, order }, first_piece)? { count += 1 }
@@ -887,6 +928,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     }
     let saved = st.info.clone()
     let hole = w.hole
+    let renewals = w.renewals.clone()
     if create && !w.fill && st.info.latest_model() == 0 {
         st.train_file(store, path, w.budget, w.source, w.stops)?
     }
@@ -896,6 +938,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
             // What waits of earlier operations couldn't be brought back.
             if w.abort || w.later is .Some(_) || fatal(e) { fail e }
             w.pending = Run.new()
+            w.renewals = move renewals
             w.hole = hole
             st.truncate(saved.pieces.len())
             while st.assets.len() > saved.assets.len() {
@@ -1092,8 +1135,11 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
         w.begun = true
         if w.full() { w.flush(mut st, store, b.operations, complete)? }
     }
+    w.write_few(mut st)?
     w.flush(mut st, store, b.operations, complete, true)?
     w.sync_files()?
+    st.renewed = w.renewals.by_field(st)
+    st.put_numbers(store.dir, st.renewed)?
     st.info.free = std.num.min(st.info.free, w.hole)
     if !accepted {
         st.info.primary = primary_before
@@ -1127,7 +1173,7 @@ priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool,
         fill
         fields: Fields.new(st.info.names), pending: Run.new()
         change: Change { generation: 0, documents: 0, outcomes: [] }
-        budget: run_budget(memory), stops
+        budget: run_budget(memory), stops, renews: s.logged && s.brief
     }
     let result = try w.apply(mut st, s, batch, complete)
     let Writer { change, files, .. } = move w

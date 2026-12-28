@@ -8,6 +8,10 @@ namespace sic.index
 //   record   u64 generation, u32 length of the manifest, the manifest as JSON, then per segment
 //            and per file that belongs to one, u64 id, u32 length, its bytes
 //
+// New columns, see renewed.blood, aren't in there but only the numbers that changed: the segment's id, the length with its
+// highest bit set, and a `NewNumbers`. When the index is opened they are made again from the last ones that the manifest on
+// disk has, or the segment's own, with the numbers of all records since.
+//
 // A manifest has a bit for each row of each segment that has lost one, which is much more than a small commit has to say.
 // So if the highest bit of the length is set, the JSON is a `Delta` of the state before: that of the last record, or of
 // the manifest on disk if there's none. The first record after the index was opened or after a failure is whole, unless the
@@ -161,11 +165,14 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
     }
     let unsynced: Vec<u64> = []
     let lost = lost || try { std.sys.Fs.exists(lost_mark(dir))? } catch { e => fail io(e) }
-    if behind { for bytes in records { put_back(dir, info, bytes, lost, mut unsynced)? } }
+    let numbers: Vec<NewNumbers> = []
+    if behind { for bytes in records { put_back(dir, info, bytes, lost, old.generation, mut unsynced, mut numbers)? } }
+    let made: Vec<(u64, u64)> = [(a.owner ?? 0, a.id) for a in info.assets if a.is_columns() && !old.assets.any({ o => o.id == a.id })]
+    for (_, id) in made { unsynced.push(id) }
     if lost { let _ = try std.sys.Fs.remove(lost_mark(dir)) }
     let large = behind && (info.pieces.any({ p => p.id >= old.next && !unsynced.contains(p.id) }) || info.assets.any({ a => a.id >= old.next && !unsynced.contains(a.id) }))
     // Files of a batch that doesn't count are in the way of the next ones, and readers may know them by their numbers.
-    if !(lost && behind) { info.collect(dir, false, .Some(old)) }
+    if !(lost && behind) { info.collect(dir, false, .Some(old.clone())) }
     // The manifest on disk may be one that a killed process didn't get to make safe, but what the log says it has.
     let told: Option<u64> = if behind { .Some(info.generation) } else { .None }
     info.next = std.num.max(info.next, free_number(dir))
@@ -173,7 +180,7 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
         info.generation = std.num.max(info.generation, generation + 1)
         info.next = std.num.max(info.next, next)
     }
-    let state = Generation.open(dir, info.clone())?
+    let state = open_with(dir, mut info, old, made, numbers)?
     let checked = state.checked()
     let idle: Vec<Generation> = []
     idle.push_linear(move state)
@@ -181,6 +188,26 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
         dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced, large, told })
         writer: Shared.new_mutex(0u64), stops: Shared.new_atomic<u64>(0), logged: true, brief
     }
+}
+
+// Opens the index and makes the new columns again that only the log knows, under the numbers in `made`, which has them by segment.
+priv fn open_with(dir: str, mut info: Manifest, old: Manifest, made: [(u64, u64)], numbers: [NewNumbers]) -> Generation needs { std.sys.Fs } fails { Error } {
+    if made.is_empty() { return Generation.open(dir, info.clone())? }
+    let before = info.clone()
+    before.assets.retain { a => !made.any({ m => m.1 == a.id }) }
+    for a in old.assets { if a.is_columns() && made.any({ m => a.owner == .Some(m.0) }) { before.assets.push(a.clone()) } }
+    let state = Generation.open(dir, move before)?
+    errdefer Generation.close(move state)
+    let some: Vec<NewNumbers> = [x.clone() for x in numbers if made.any({ m => m.0 == x.piece })]
+    for m in made { if !some.any({ x => x.piece == m.0 }) { fail damaged("commit record, new numbers are missing") } }
+    let all = together(some)
+    state.check_numbers(all)?
+    let columns: Vec<std.bytes.Bytes> = []
+    for x in all { columns.push(state.new_column(x)) }
+    state.put_columns(dir, all, columns, made)?
+    state.unsynced.clear()
+    info = state.info.clone()
+    state
 }
 
 /// The last record with a whole manifest, for what's before it doesn't matter.
@@ -220,16 +247,20 @@ pub fn Store.is_lost(s: Store) -> bool { Shared.with_mutex(s.pool) { mut p => p.
 fn Store.can_wait(s: Store) -> bool { s.logged && Shared.with_mutex(s.pool) { mut p => p.named || !p.saved } }
 
 // Writes the files of a record that are still part of the index, unless they made it to the disk. If they were `lost`
-// it writes all of them.
-priv fn put_back(dir: str, info: Manifest, record: [u8], lost: bool, mut unsynced: Vec<u64>) needs { std.sys.Fs } fails { Error } {
+// it writes all of them. Notes the new numbers of records after the manifest on disk, which is of generation `saved`.
+priv fn put_back(dir: str, info: Manifest, record: [u8], lost: bool, saved: u64, mut unsynced: Vec<u64>, mut numbers: Vec<NewNumbers>) needs { std.sys.Fs } fails { Error } {
     let r = std.bytes.Reader.new(record)
-    let _ = r.skip(8)
+    let generation = r.u64_le() ?? 0
     let n = (r.u32_le() ?? 0) & ~CHANGED
     let _ = r.skip(n.to_u64())
     while r.remaining() > 0 {
         let id = r.u64_le() ?? 0
-        let size = (r.u32_le() ?? 0).to_u64()
-        let .Some(bytes) = r.take(size) else { fail damaged("commit record") }
+        let size = r.u32_le() ?? 0
+        let .Some(bytes) = r.take((size & ~CHANGED).to_u64()) else { fail damaged("commit record") }
+        if size & CHANGED != 0 {
+            if generation > saved { numbers.push(NewNumbers.read(id, bytes)?) }
+            continue
+        }
         let .Some(path) = info.path(dir, id) else { continue }
         let there = !lost && match try std.sys.Fs.read(path) { .Ok(old) => std.bytes.eq(old, bytes), .Err(_) => false }
         if !there { write_part(path, bytes, false)? }
@@ -301,7 +332,8 @@ priv fn Store.hand_over(s: Store, move st: Generation) needs { std.sys.Fs } fail
     let record = std.bytes.Bytes.new()
     let (state, changed) = s.state_of(st)
     push_state(mut record, st.info.generation, state, changed)
-    st.unsynced.clear()
+    st.push_numbers(mut record)
+    st.unsynced.retain { id => st.info.has_columns(id) }
     s.publish(move st, .Some(move record), true)
     Shared.with_mutex(s.pool) { mut p =>
         p.named = true
@@ -310,7 +342,7 @@ priv fn Store.hand_over(s: Store, move st: Generation) needs { std.sys.Fs } fail
 }
 
 priv fn Store.sync_new(s: Store, st: Generation) needs { std.sys.Fs } fails { Error } {
-    for id in st.unsynced { if st.info.path(s.dir, id) is .Some(path) { sync_part(path)? } }
+    for id in st.unsynced { if !st.info.has_columns(id) && st.info.path(s.dir, id) is .Some(path) { sync_part(path)? } }
     let named = Shared.with_mutex(s.pool) { mut p => p.named }
     let dirs: Vec<str> = [s.dir.clone()]
     if !named { dirs.push(std.path.parent(s.dir) ?? ".") }
@@ -335,7 +367,7 @@ priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
     let next = Shared.with_mutex(s.pool) { mut p => p.info.next }
     let size = 0u64
     for a in st.info.assets {
-        if a.id < next { continue }
+        if a.id < next || a.is_columns() { continue }
         if !st.unsynced.contains(a.id) { return .None }
         size += a.bytes
     }
@@ -344,6 +376,7 @@ priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
         if !st.unsynced.contains(p.id) { return .None }
         size += p.bytes
     }
+    for x in st.renewed { size += x.size() }
     if size > SMALL { return .None }
     let (state, changed) = s.state_of(st)
     size += state.len()
@@ -357,12 +390,23 @@ priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
         out.push_bytes(st.files[i].file.view_of())
     }
     for i in 0..st.info.assets.len() {
-        if st.info.assets[i].id < next { continue }
+        if st.info.assets[i].id < next || st.info.assets[i].is_columns() { continue }
         out.push_u64_le(st.info.assets[i].id)
         out.push_u32_le(st.info.assets[i].bytes.to_u32())
         out.push_bytes(st.assets[i].view_of())
     }
+    st.push_numbers(mut out)
     .Some(move out)
+}
+
+priv fn Manifest.has_columns(m: Manifest, id: u64) -> bool { m.assets.any({ a => a.id == id && a.is_columns() }) }
+
+priv fn Generation.push_numbers(st: Generation, mut out: std.bytes.Bytes) {
+    for x in st.renewed {
+        out.push_u64_le(x.piece)
+        out.push_u32_le(x.size().to_u32() | CHANGED)
+        x.push(mut out)
+    }
 }
 
 priv fn Store.persist(s: Store, move st: Generation) -> Option<Error> needs { std.sys.Fs } fails { Error } {
@@ -418,14 +462,17 @@ priv fn sync_part(path: str) needs { std.sys.Fs } fails { Error } {
 }
 
 // With a record the generation is only in memory and in the segments that it names.
-priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes.Bytes>, batch: bool = false) {
+priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes.Bytes>, batch: bool = false) needs { std.sys.Fs } {
     let late = record is .Some(_)
     let next = Pool { info: state.info.clone(), idle: [], checked: state.checked(), told: if late { .Some(state.info.generation) } else { .None } }
     if late { next.unsynced.append_cloned(state.unsynced) }
     state.unsynced.clear()
+    state.renewed.clear()
     next.behind = late
     next.idle.push_linear(move state)
+    let replaced: Vec<u64> = []
     Shared.with_mutex(s.pool) { mut p =>
+        for id in p.unsynced { if p.info.has_columns(id) && next.info.path("", id) is .None { replaced.push(id) } }
         next.named = p.named
         next.saved = p.saved || !late
         next.large = p.large && late
@@ -442,4 +489,6 @@ priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.
     idle.drain_with { move g => keep(s.pool, move g) }
     // No reader wanted these since the last commit.
     drain(move old)
+    // No manifest names these and the log can do without them. There may be some for every commit.
+    for id in replaced { let _ = try std.sys.Fs.remove(asset_path(s.dir, id)) }
 }

@@ -1020,12 +1020,8 @@ priv fn push_bits(mut out: std.bytes.Bytes, list: [u32], docs: u32) {
     push_words(mut out, bits)
 }
 
-priv fn Layout.finish(mut l: Layout, mut out: std.bytes.Bytes) {
-    l.encoder.flush()
-    let base: u64 = out.len()
-    out.resize(base + HEAD * 8, 0)
-    let at: Vec<u64> = []
-
+/// Who has values, and where each document's entries are.
+priv fn Layout.push_rows(l: Layout, base: u64, mut at: Vec<u64>, mut out: std.bytes.Bytes) {
     at.push(out.len() - base)
     if l.sparse { push_words(mut out, l.having) }
     at.push(out.len() - base)
@@ -1054,16 +1050,39 @@ priv fn Layout.finish(mut l: Layout, mut out: std.bytes.Bytes) {
         }
         out.push_u32_le(before)
     }
+}
+
+/// Copies parts of another column, by their places in the head.
+priv fn copy_parts(like: [u8], from: u64, to: u64, base: u64, mut at: Vec<u64>, mut out: std.bytes.Bytes) {
+    for i in from..to {
+        at.push(out.len() - base)
+        out.push_bytes(like[std.bytes.load_u64_le(like, i * 8)..std.bytes.load_u64_le(like, i * 8 + 8)])
+    }
+}
+
+/// Writes all of it. What says who has a value may come from another column where the same documents do, which is `like` it.
+priv fn Layout.finish(mut l: Layout, mut out: std.bytes.Bytes, like: [u8] = []) {
+    l.encoder.flush()
+    let base: u64 = out.len()
+    out.resize(base + HEAD * 8, 0)
+    let at: Vec<u64> = []
+    if like.is_empty() { l.push_rows(base, mut at, mut out) } else { copy_parts(like, 4, 8, base, mut at, mut out) }
     at.push(out.len() - base)
     push_planes(mut out, l.entries, l.total, l.plan)
     at.push(out.len() - base)
     if l.repeated { push_words(mut out, l.firsts) }
-    at.push(out.len() - base)
-    let bare: u64 = push_docs(mut out, l.bare, l.docs, l.having, l.present)
-    at.push(out.len() - base)
-    let nulls: u64 = push_docs(mut out, l.nulls, l.docs, l.having, l.present)
-    at.push(out.len() - base)
-    let empties: u64 = push_docs(mut out, l.empties, l.docs, l.having, l.present)
+    let how = 0u64
+    if like.is_empty() {
+        at.push(out.len() - base)
+        how = push_docs(mut out, l.bare, l.docs, l.having, l.present)
+        at.push(out.len() - base)
+        how |= push_docs(mut out, l.nulls, l.docs, l.having, l.present) << 2
+        at.push(out.len() - base)
+        how |= push_docs(mut out, l.empties, l.docs, l.having, l.present) << 4
+    } else {
+        copy_parts(like, 10, 13, base, mut at, mut out)
+        how = std.bytes.load_u64_le(like, 8) >> 32
+    }
     at.push(out.len() - base)
     let values = std.bytes.Bytes.new()
     l.encoder.out.finish(mut out, mut values)
@@ -1080,7 +1099,7 @@ priv fn Layout.finish(mut l: Layout, mut out: std.bytes.Bytes) {
     }
 
     let head: Vec<u64> = [
-        l.docs.to_u64() | (l.values.to_u64() << 32), l.numbers.to_u64() | ((bare | (nulls << 2) | (empties << 4)) << 32), l.entries.len(), out.len() - base
+        l.docs.to_u64() | (l.values.to_u64() << 32), l.numbers.to_u64() | (how << 32), l.entries.len(), out.len() - base
     ]
     head.append_copy(at)
     for i in 0..head.len() { out.put_u64_le(base + i * 8, head[i]) }
@@ -1134,6 +1153,100 @@ fn Column.read_first(b: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = [(0, part[9])]
     if part[3] - part[9] <= 1 << 20 { out.push((part[9], part[3])) }
     out
+}
+
+/// A column in which some documents that had exactly one value have another number instead. `docs` are in order. What says who has
+/// a value stays as it is. For values that several documents have it isn't noted which blocks they're in, which takes most of the
+/// time that writing a column takes.
+fn Column.with_numbers(c: Column, bytes: [u8], docs: [u32], numbers: [f64]) -> std.bytes.Bytes {
+    let entries: Vec<u32> = Vec.with_capacity<u32>(c.entries + 128)
+    let some: [u32; 128] = [0u32; 128]
+    for g in 0..(c.entries + GROUP - 1) / GROUP {
+        c.planes.unpack(g, mut some)
+        for x in some { entries.push(x) }
+    }
+    entries.truncate(c.entries)
+    let gone: Vec<u32> = Vec.filled<u32>(c.values.to_u64() + 1, 0)
+    let at: Vec<u64> = Vec.with_capacity<u64>(docs.len())
+    let order: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(docs.len())
+    for i in 0..docs.len() {
+        let (from, _) = c.of(docs[i])
+        gone[entries[from].to_u64()] += 1
+        at.push(from)
+        order.push((sortable(numbers[i]), i))
+    }
+    order.sort_unstable()
+
+    // The values that are still there and the new ones, in order.
+    let places: Vec<u32> = Vec.filled<u32>(c.values.to_u64() + 1, 0)
+    let fresh: Vec<u32> = Vec.filled<u32>(docs.len(), 0)
+    let counts: Vec<u32> = Vec.with_capacity<u32>(c.values.to_u64() + docs.len() + 1)
+    let values: Vec<f64> = []
+    let texts: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = []
+    let next = 0u64
+    let w = if c.values > 0 { c.walk(0) } else { Walk.none() }
+    for p in 0..c.values {
+        let is_number = p < c.numbers
+        let key = if is_number { sortable(w.number) } else { std.u64.MAX }
+        while next < order.len() && (order[next].0 < key || !is_number) { add_new(order, mut next, 0, mut fresh, mut counts, mut values) }
+        let left = w.count - gone[p.to_u64()]
+        places[p.to_u64()] = counts.len().to_u32()
+        if next < order.len() && order[next].0 == key { add_new(order, mut next, left, mut fresh, mut counts, mut values) }
+        else if left > 0 {
+            counts.push(left)
+            if is_number { values.push(w.number) } else { texts.push((w.key.clone(), w.text.clone())) }
+        }
+        let _ = c.next(mut w)
+    }
+    while next < order.len() { add_new(order, mut next, 0, mut fresh, mut counts, mut values) }
+
+    let l = Layout.new(c.docs, counts.len().to_u32(), values.len().to_u32())
+    // Entries that say that a document has no value.
+    let missing = c.planes.total > c.values
+    places[c.values.to_u64()] = l.values
+    let blocks: Vec<u32> = Vec.filled<u32>(counts.len() + 1, 0)
+    for i in 0..at.len() { entries[at[i]] = std.u32.MAX }
+    for i in 0..entries.len() {
+        if entries[i] == std.u32.MAX { continue }
+        let p = places[entries[i].to_u64()]
+        entries[i] = p
+        blocks[p.to_u64()] = (i / BLOCK.to_u64()).to_u32()
+    }
+    for i in 0..at.len() {
+        entries[at[i]] = fresh[i]
+        blocks[fresh[i].to_u64()] = (at[i] / BLOCK.to_u64()).to_u32()
+    }
+    l.from.push(0)
+    for i in 0..counts.len() {
+        if counts[i] == 1 { l.blocks.push(blocks[i]) }
+        l.from.push(l.blocks.len().to_u32())
+    }
+    let often = counts.clone()
+    if missing { often.push(c.docs - c.rank(c.docs)) }
+    l.plan = Plan.of(often)
+    l.total = often.len().to_u32()
+    l.counts = move counts
+    l.entries = move entries
+    l.encoder = Encoder.new(c.blocks())
+    l.firsts = Vec.filled<u64>(words_for(l.values.to_u64()), 0)
+    for x in values { l.number(x) }
+    for (key, text) in texts { l.text(key, text) }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + bytes.len() / 8)
+    l.finish(mut out, bytes)
+    out
+}
+
+/// Notes the next new number and which documents have it, together with the `left` ones that had it before.
+@inline
+priv fn add_new(order: [(u64, u64)], mut next: u64, left: u32, mut fresh: Vec<u32>, mut counts: Vec<u32>, mut values: Vec<f64>) {
+    let (key, n) = (order[next].0, left)
+    while next < order.len() && order[next].0 == key {
+        fresh[order[next].1] = counts.len().to_u32()
+        n += 1
+        next += 1
+    }
+    counts.push(n)
+    values.push(unsortable(key))
 }
 
 /// Whether a document can have several values.
