@@ -103,6 +103,12 @@ It starts both programs some 480 times, with each option, variable and entry of 
 
 The first sends some 1,500 heads that are unusual or wrong, with every byte in each place, two hosts or two lengths, and compares the status and whether the connection ends. The second compares what `/logs/stream` tells of the same requests in both forms and for many targets.
 
+## Networks
+
+    server/network.py MEILISEARCH BINARY
+
+It asks a network of two servers while the other one has trouble: a wrong key, no such index, networks switched off, twelve kinds of wrong answers, one that comes too late, or nobody there. Errors that only come up in a network with a leader need the Enterprise Edition and [aren't tested](not-tested.md).
+
 ## An hour of use
 
     server/endurance.py BINARY --minutes 60 --records 50000
