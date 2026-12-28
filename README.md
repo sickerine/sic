@@ -39,7 +39,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 | 16 clients at once | 733 a second | 5,000 a second | 6.8× more |
 | processor time to load them | 1,541 s | 700 s | 2.2× less |
 | a typical search after deleting 1.7%⁴ | the same | 10% slower at most | reached |
-| a question to `/ask` after deleting 1.7% | 36% slower | 10% slower at most | 1.2× faster |
+| a question to `/ask` after deleting 1.7% | 10% slower | 10% slower at most | reached |
 
 | All of OpenAlex on a small machine | now | goal | still to go |
 |---|---:|---:|---:|
