@@ -509,9 +509,10 @@ Public sets of questions with documents that people judged, asked of the real se
 - `/search` ranks like Meilisearch: every question got the same documents in the same order. That's made for a few words. For whole questions Elasticsearch's defaults are far better.
 - `/ask` is made for questions. It's experimental and off by default, and stands behind sic's numbers for *set up for questions* and for *words and meaning*.
 - With words set up for questions sic loses one set, cqadupstack-gaming, questions of a forum for players, by 1.4 points.
+- With its [own model](#search-by-meaning-without-a-service) instead of vectors made outside, sic gets 51.3 by meaning and 52.2 mixed, about a point less.
 - All three got the same vectors. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
 
-[bench/retrieval.md](bench/retrieval.md) has the settings, how the weights were chosen and more numbers.
+[bench/retrieval.md](bench/retrieval.md) has Quickwit and Typesense too, the settings, how the weights were chosen and more numbers.
 
 ## Search by meaning without a service
 
