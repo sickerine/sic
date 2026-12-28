@@ -13,16 +13,18 @@ priv const KINDS: str = "`application/json`, `application/x-ndjson`, `text/csv`"
 
 /// Bytes of documents that are kept before they're written.
 priv const PIECE: u64 = 1 << 20
+/// Bytes of documents that aren't worth packing.
+priv const SMALL: u64 = 1 << 17
 /// Bytes of a slow body that are kept before they're looked at.
 priv const SLOW_PIECE: u64 = 1 << 16
 
-/// Begins to take in documents, unless something about the request is wrong already.
-fn Call.begin_documents(c: Call, e: sic.tasks.Engine) -> Intake needs { std.sys.Fs } fails { sic.tasks.Error } {
+/// Begins to take in documents, which are kept packed if they come packed, unless something about the request is wrong already.
+fn Call.begin_documents(c: Call, e: sic.tasks.Engine, packed: bool) -> Intake needs { std.sys.Fs } fails { sic.tasks.Error } {
     let p = params_like(c.r, addition_params())?
     let _ = c.index()?
     let delimiter = text_in(p.root(), "csvDelimiter")
     let shape = shape_of(c.r, delimiter is .Some(_))?
-    Intake.new(shape, match delimiter { .Some(d) => d.byte(0), .None => ',' }, e.new_file())
+    Intake.new(shape, match delimiter { .Some(d) => d.byte(0), .None => ',' }, e.new_file(), packed)
 }
 
 /// Makes a task of documents that have all arrived.
@@ -66,14 +68,16 @@ struct Intake {
     /// Lines and columns before the buffer.
     priv before: Origin
     pub path: str
+    /// Whether the file is to be packed too, unless it's small.
+    priv packed: bool
     priv out: std.bytes.Bytes
     priv written: u64 = 0
     priv advised: u64 = 0
     pub count: u64 = 0
 }
 
-fn Intake.new(shape: Shape, delimiter: u8, path: str) -> Intake {
-    Intake { shape, delimiter, buf: std.bytes.Bytes.new(), before: Origin {}, path: path.clone(), out: std.bytes.Bytes.new() }
+fn Intake.new(shape: Shape, delimiter: u8, path: str, packed: bool) -> Intake {
+    Intake { shape, packed, delimiter, buf: std.bytes.Bytes.new(), before: Origin {}, path: path.clone(), out: std.bytes.Bytes.new() }
 }
 
 /// Writes the documents of a body to the file and counts them, as far as they have arrived.
@@ -96,13 +100,15 @@ fn Intake.read_all(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { st
         in.buf.clear()
         in.over = !source.read(fd, mut in.buf)?
     }
-    in.write()?
+    in.write(true)?
 }
 
 /// Writes what's ready and keeps no more memory than what's left takes.
 fn Intake.rest(mut in: Intake) needs { std.sys.Fs } fails { sic.tasks.Error } {
-    in.write()?
-    in.out = std.bytes.Bytes.new()
+    in.write(false)?
+    let waiting = std.bytes.Bytes.with_capacity(in.out.len())
+    waiting.push_bytes(in.out.view_of())
+    in.out = move waiting
     let left = std.bytes.Bytes.with_capacity(in.buf.len())
     left.push_bytes(in.buf.view_of())
     in.buf = move left
@@ -133,18 +139,64 @@ priv fn Intake.more(mut in: Intake, mut source: Source, fd: std.os.Fd) needs { s
 /// Adds a document to the file as one line.
 priv fn Intake.add(mut in: Intake, from: u64, to: u64) needs { std.sys.Fs } fails { sic.tasks.Error } {
     push_tidy(mut in.out, in.buf.view_range(from, to))
-    in.out.push_byte('\n')
-    in.count += 1
-    if in.out.len() >= PIECE { in.write()? }
+    in.added()?
 }
 
-priv fn Intake.write(mut in: Intake) needs { std.sys.Fs } fails { sic.tasks.Error } {
-    if in.out.len() == 0 { return }
+priv fn Intake.added(mut in: Intake) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    in.out.push_byte('\n')
+    in.count += 1
+    if in.out.len() >= PIECE { in.write(false)? }
+}
+
+// Adjacent ranges that needed no tidying can go straight from the
+// receive buffer to the file, or into the next block to pack.
+priv fn checked_lines(buf: [u8], parts: [Option<Checked>], emit: |[u8]| -> () fails E) -> u64 fails E {
+    let start = 0u64
+    let end = 0u64
+    let count = 0u64
+    for part in parts {
+        if part is .Some(p) {
+            if p.bytes is .Some(bytes) {
+                if start != end { emit(buf[start..end])? }
+                emit(bytes)?
+                start = end + p.size
+            }
+            end += p.size
+            count += p.count
+        }
+    }
+    if start != end { emit(buf[start..end])? }
+    count
+}
+
+priv fn send_bytes(file: std.os.Fd, mut written: u64, bytes: [u8]) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    let at = 0u64
+    while at < bytes.len() { at += (std.sys.Fs.write_at(file, written + at, bytes[at..]) catch { x => fail broken(x) }) }
+    written += at
+}
+
+// Before the last write there may be too little to pack.
+priv fn Intake.write(mut in: Intake, last: bool, parts: [Option<Checked>] = []) needs { std.sys.Fs } fails { sic.tasks.Error } {
+    if in.out.len() == 0 && parts.is_empty() { return }
+    if in.packed {
+        let out = std.mem.take(mut in.out)
+        in.count += checked_lines(in.buf, parts) { bytes => out.push_bytes(bytes) }
+        in.out = move out
+        if in.out.len() == 0 || !last && in.out.len() <= SMALL { return }
+        if in.written > 0 || in.out.len() > SMALL {
+            let packed = sic.tasks.pack_documents(in.out, in.written == 0)
+            in.out.clear()
+            in.out.push_bytes(packed)
+        }
+    }
     let file = std.sys.Fs.open(in.path, .WriteOnly) catch { x => fail broken(x) }
     defer std.sys.Fs.close_quiet(move file)
-    let done: u64 = 0
-    while done < in.out.len() { done += (std.sys.Fs.write_at(file, in.written + done, in.out.view_range(done, in.out.len())) catch { x => fail broken(x) }) }
-    in.written += done
+    send_bytes(file, mut in.written, in.out)?
+    if !in.packed {
+        let written = in.written
+        in.count += checked_lines(in.buf, parts) { bytes => send_bytes(file, mut written, bytes)? }?
+        in.written = written
+    }
     // Linux starts writing dirty pages on this hint. Enqueue still syncs
     // the whole file and its directory before logging the task.
     if std.os.linux() && in.written - in.advised >= 32 << 20 {
@@ -258,6 +310,12 @@ priv fn Intake.read_list(mut in: Intake, mut source: Source, fd: std.os.Fd) need
         }
         if !ready && in.over { fail in.malformed(s.wrong_next("EOF while parsing a list")) }
         let from = s.at
+        if ready && check_next(in.buf.view_of(), from, mut in.out) is .Some(to) {
+            in.added()?
+            in.at = to
+            in.any = true
+            continue
+        }
         let end: Option<u64> = if ready { in.value(from, true)? } else { .None }
         if end is .Some(to) {
             in.add(from, to)?
@@ -315,12 +373,14 @@ priv fn Intake.piece(mut in: Intake, mut source: Source, fd: std.os.Fd) -> bool
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.os.Libc } fails { sic.tasks.Error } {
     let end = if in.over { in.buf.len() } else { (std.bytes.rfind_byte(in.buf, '\n') ?? return false) + 1 }
     if end < PIECE / 4 { return false }
-    let more = std.bytes.Bytes.new()
+    let more = if in.out.is_empty() { std.mem.take(mut in.out) } else { std.bytes.Bytes.new() }
+    more.push_bytes(in.buf.view_range(end, in.buf.len()))
+    let left = more.len()
     let parts = scope {
         let text = in.buf.view_range(0, end)
         let work = fork { check_ranges(text) }
         let result = try {
-            while !in.over && more.len() < PIECE {
+            while !in.over && more.len() - left < PIECE {
                 in.over = !(source.read(fd, mut more) catch { Stalled { .. } => break, _ => ? })
             }
         }
@@ -328,21 +388,16 @@ priv fn Intake.piece(mut in: Intake, mut source: Source, fd: std.os.Fd) -> bool
         result?
         move checked
     }
-    let ok = true
-    for part in parts { if part is .None { ok = false; break } }
-    if ok {
-        for part in parts {
-            if part is .Some(p) {
-                in.out.push_bytes(p.bytes)
-                in.count += p.count
-            }
-        }
-        in.write()?
-        in.before = in.before.after(in.buf.view_range(0, end))
-        in.buf.consume(end)
+    if parts.any({ part => part is .None }) {
+        in.buf.push_bytes(more.view_range(left, more.len()))
+        return false
     }
-    in.buf.push_bytes(more)
-    ok
+    in.write(false, parts)?
+    in.before = in.before.after(in.buf.view_range(0, end))
+    in.buf.clear()
+    if in.out.is_empty() { in.out = std.mem.replace(mut in.buf, move more) }
+    else { in.buf = move more }
+    true
 }
 
 /// Reads documents one after another, which don't even have to be on lines of their own.
@@ -502,7 +557,7 @@ priv fn Intake.add_row(mut in: Intake, names: [str], columns: [(u64, Reading)], 
     }
     in.out.push_str("}\n")
     in.count += 1
-    if in.out.len() >= PIECE { in.write()? }
+    if in.out.len() >= PIECE { in.write(false)? }
 }
 
 /// A number as JSON: whole if it can be, null if JSON has no such number.
