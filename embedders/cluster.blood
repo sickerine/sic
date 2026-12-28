@@ -33,7 +33,7 @@ priv fn make(dir: str, d: u64, n: u64, groups: u64, leaves: u64, precision: str)
     b.finish(mut out)
     if precision == "refine" {
         let details = std.bytes.Bytes.new()
-        b.finish_details(mut details)?
+        b.finish_details(out, mut details)?
         std.sys.Fs.write_atomic("$dir/details", details)?
     }
     std.sys.Fs.write_atomic("$dir/lists", out)?
@@ -71,7 +71,7 @@ priv fn partition(dir: str, base: u64, precision: str, run: u64, file: str)
     b.finish(mut out)
     if precision == "refine" {
         let details = std.bytes.Bytes.new()
-        b.finish_details(mut details)?
+        b.finish_details(out, mut details)?
         std.sys.Fs.write_atomic("$dir/details-$run", details)?
     }
     std.sys.Fs.write_atomic("$dir/run-$run", out)?
@@ -85,7 +85,7 @@ priv fn Runs.close(move runs: Runs) {
 }
 
 priv fn combine(dir: str, count: u64, refine: bool)
-    needs { std.sys.Fs } fails { sic.vector.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { sic.vector.Error, std.sys.IoError } {
     let table = std.sys.Fs.read("$dir/centers")?
     let c = sic.vector.Centers.open(table)?
     let runs = Runs { files: [] }
@@ -96,22 +96,21 @@ priv fn combine(dir: str, count: u64, refine: bool)
     }
     let parts: Vec<sic.vector.Lists> = []
     for i in 0..count { parts.push(sic.vector.Lists.open(c, runs.files[i].view_of())?) }
-    let fd = std.sys.Fs.open("$dir/lists", .Truncate)?
-    defer std.sys.Fs.close_quiet(move fd)
-    sic.vector.merge_lists(parts, |_, _| true) { bytes => std.sys.Fs.write_all(fd, bytes)? }?
+    let more = Runs { files: [] }
+    defer Runs.close(move more)
     if refine {
-        let more = Runs { files: [] }
-        defer Runs.close(move more)
         for i in 0..count {
             let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/details-$i"))?
             more.files.push_linear(move file)
         }
-        let blocks: Vec<sic.vector.Details> = []
-        for i in 0..count { blocks.push(sic.vector.Details { data: more.files[i].view_of() }) }
-        let dst = std.sys.Fs.open("$dir/details", .Truncate)?
-        defer std.sys.Fs.close_quiet(move dst)
-        sic.vector.merge_details(parts, blocks, |_, _| true) { bytes => std.sys.Fs.write_all(dst, bytes)? }?
     }
+    let blocks: Vec<sic.vector.Details> = []
+    for i in 0..more.files.len() { blocks.push(sic.vector.Details { data: more.files[i].view_of() }) }
+    let lists = std.bytes.Bytes.new()
+    let details = std.bytes.Bytes.new()
+    sic.vector.merge_lists(c, parts, blocks, |_, _| true, mut lists, mut details)?
+    std.sys.Fs.write_atomic("$dir/lists", lists)?
+    if refine { std.sys.Fs.write_atomic("$dir/details", details)? }
 }
 
 priv fn score_read(p: sic.vector.Lists, route: sic.vector.Route, span: sic.vector.Span, move bytes: Vec<u8>,
@@ -143,20 +142,28 @@ priv fn run(dir: str, probes: u64, limit: u64, filter: str, repeats: u64, cold: 
     let queries = std.sys.Fs.read("$dir/queries")?
     let mask: Vec<u8> = if filter == "all" { [] } else { std.sys.Fs.read("$dir/$filter")? }
     let opened = std.perf.now_ns()
-    let positions: Option<sic.vector.Positions> = if refine || filtered { .Some(p.positions()?) } else { .None }
+    // The row of each document, where there is one.
+    let places: Vec<u32> = []
+    if refine || filtered {
+        for row in 0..p.rows() {
+            let doc = p.doc(row.to_u32()).to_u64()
+            while doc >= places.len() { places.push(std.u32.MAX) }
+            places[doc] = row.to_u32()
+        }
+    }
     let words: Vec<u8> = if refine { std.sys.Fs.read("$dir/words")? } else { [] }
     let skip: Vec<u8> = if refine { std.sys.Fs.read("$dir/skip")? } else { [] }
     if refine && (words.len() != 8000 * (queries.len() / (4 * c.dimensions)) || skip.len() != words.len() / 2000) {
         fail invalid("Mismatched hybrid questions")
     }
     let selection: Option<sic.vector.Selection> = if filtered {
-        let .Some(index) = positions else { fail invalid("Missing filter positions") }
         let ready = std.perf.now_ns()
-        let docs: Vec<u32> = []
-        for i in 0..mask.len() { if mask[i] != 0 { docs.push(i.to_u32()) } }
-        let picked = p.select(index, docs)?
+        let rows: Vec<u32> = []
+        for i in 0..mask.len() { if mask[i] != 0 && i < places.len() && places[i] != std.u32.MAX { rows.push(places[i]) } }
+        let count = rows.len()
+        let picked = p.select(move rows)
         let elapsed = std.perf.now_ns() - ready
-        std.sys.Stdio.write_err_bytes("positions_ns ${ready - opened} filter_ns $elapsed docs ${docs.len()}\n")?
+        std.sys.Stdio.write_err_bytes("places_ns ${ready - opened} filter_ns $elapsed docs $count\n")?
         .Some(picked)
     } else { .None }
     let row: Vec<f32> = []
@@ -176,12 +183,12 @@ priv fn run(dir: str, probes: u64, limit: u64, filter: str, repeats: u64, cold: 
             let route = c.plan(row)?
             let spans = match selection {
                 .Some(selected) => p.filtered(route, selected, probes)?,
-                .None => p.spans(route, probes)?,
+                .None => if refine { sic.vector.choose(c, [p], route, probes)?[0].clone() } else { p.spans(route, probes)? },
             }
             let s = sic.vector.Search.new(row, limit)
             if cold {
                 let file = "$dir/lists"
-                let order = p.nearest(route, spans)?
+                let order = if refine { spans.clone() } else { p.nearest(route, spans)? }
                 let ranges: [sic.vector.Span] = order
                 let fd = std.sys.Fs.open(file, .Read)?
                 defer std.sys.Fs.close_quiet(move fd)
@@ -207,7 +214,7 @@ priv fn run(dir: str, probes: u64, limit: u64, filter: str, repeats: u64, cold: 
                 p.scan(route, spans, mut s) { doc => doc.to_u64() != omit && (mask.len() == 0 || mask[doc.to_u64()] != 0) }?
             }
             let hits = s.results(.None)
-            if refine && positions is .Some(index) {
+            if refine {
                 let first = std.perf.now_ns() - start
                 let lexical: Vec<sic.vector.Hit> = []
                 for j in 0..1000 {
@@ -218,7 +225,7 @@ priv fn run(dir: str, probes: u64, limit: u64, filter: str, repeats: u64, cold: 
                     }
                 }
                 let joined = sic.vector.blend(lexical, hits, 0.7, 1000)
-                let ranges = p.details(index, joined.shortlist())?
+                let ranges = p.details([places[doc.to_u64()] for doc in joined.shortlist() if doc.to_u64() < places.len() && places[doc.to_u64()] != std.u32.MAX])
                 let second = std.perf.now_ns()
                 let fd = std.sys.Fs.open("$dir/details", .Read)?
                 defer std.sys.Fs.close_quiet(move fd)
@@ -275,5 +282,5 @@ fn cluster(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fai
     } else if (args.len() == 6 || (args.len() == 7 && (args[6] == "refine" || (args[6] == "filtered" && args[4] != "all")))) &&
         (args[0] == "query" || args[0] == "cold") {
         run(args[1], std.num.parse_u64(args[2]) ?? 0, std.num.parse_u64(args[3]) ?? 0, args[4], std.num.parse_u64(args[5]) ?? 0, args[0] == "cold", args.len() == 7 && args[6] == "filtered", args.len() == 7 && args[6] == "refine")?
-    } else { fail invalid("Expected build dir d n groups leaves bits or query dir probes limit filter repeats [filtered]") }
+    } else { fail invalid("Expected build dir d n groups leaves bits or query dir probes limit filter repeats [filtered]. With refine, rows in place of probes") }
 }
