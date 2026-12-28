@@ -427,6 +427,8 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 </details>
 <!-- end -->
 
+Runs that something else on the machine disturbed were done again, by themselves and not in turns.
+
 These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.40 s, against 0.09 s in Meilisearch, and 3 passed sic's limit of 1.5 s.
 
 <!-- facet_search -->
