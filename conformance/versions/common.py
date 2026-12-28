@@ -31,7 +31,7 @@ def seeds(text):
 
 def options(description, epilog=None):
     p = argparse.ArgumentParser(description=description, epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("old", help="a commit of this repository, a folder with a commit checked out, or the path of a server program")
+    p.add_argument("old", help="a commit of this repository, a folder with a commit checked out, or the path of a server program, whose name may be its commit")
     p.add_argument("new", help="the same for the version that's looked at")
     p.add_argument("work", type=Path, help="a folder for programs, stores and the summary; what's there already is used again")
     p.add_argument("--seeds", type=seeds, default=seeds("1-16"), help="FIRST-LAST, 1-16 if left out")
@@ -48,7 +48,8 @@ def run(*command, cwd=None):
 def program(name, work):
     """The server built from a commit, or the one at a path. Returns its path and what the summary says of it."""
     if os.path.isfile(name):
-        path, commit = Path(name).resolve(), None
+        path = Path(name).resolve()
+        commit = path.name if re.fullmatch("[0-9a-f]{40}", path.name) else None
     else:
         # A folder is built as it is, which needs no git.
         folder = Path(name).resolve() if os.path.isdir(name) else None
