@@ -13,9 +13,9 @@ A dump of 1 million papers took sic 25 s, 0.4 GB of memory of its own and at mos
 <!-- short -->
 | 100,000 papers | Meilisearch 1.60.1 | sic | sic is |
 |---|---:|---:|---:|
-| a typical search for 2 to 4 words | 5.15 ms | 1.99 ms | **2.6× faster** |
-| ready to search | 26.4 s | 5.70 s | **4.6× faster** |
-| on disk | 1,610 MB | 66.5 MB | **24× smaller** |
+| a typical search for 2 to 4 words | 4.04 ms | 1.48 ms | **2.7× faster** |
+| ready to search | 16.5 s | 2.29 s | **7.2× faster** |
+| on disk | 1,597 MB | 59.0 MB | **27× smaller** |
 <!-- end -->
 
 It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead in ordinary searches, and some unusual searches take much longer than in Meilisearch.
@@ -203,7 +203,7 @@ Elasticsearch wasn't fully warm in two rows, which flatters sic. *As people type
 </details>
 <!-- end -->
 
-With nothing in memory sic is typically faster in eight of ten kinds, but its slow searches take longer in three: as people type them five times as long as with Elasticsearch, as spelled almost three times and with typos more than twice. Two typical times are close to what differs from one pass to the next, with typos and with a filter, so take them as about level.
+With nothing in memory sic is typically faster in eight of ten kinds, but its slow searches take longer in three: by default five times as long as with Elasticsearch, as spelled almost three times and with typos more than twice. Two typical times are close to what differs from one pass to the next, with typos and with a filter, so take them as about level.
 
 Before each question the index's files are dropped from memory. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models, 27 MB here. These times come from 50 searches a kind, and all records by author from 10. Ten of the 460 are left out for both, because something else used the disk, two of them by author. With 1 GB instead of 8, sic takes the same time: at most 4% more typically in every kind but one, a new filter (10.1 instead of 9.6 ms). Elasticsearch wasn't measured with 1 GB.
 
@@ -317,58 +317,58 @@ The time that 95 of 100 searches stay under is shorter as well, by 2.6 to 6.1 ti
 ### Meilisearch
 
 <!-- meilisearch -->
-sic edd2ed10 and Meilisearch 1.60.1, 2026-12-27, on 4 cores with 8 GB of memory. Medians of 5 rounds in turns.
+sic 3c485caa and Meilisearch 1.60.1, 2026-12-28, on 4 cores with 8 GB of memory. Medians of 5 rounds in turns.
 
 | sic answers a typical search | papers | Hacker News | movies |
 |---|---:|---:|---:|
-| one word | **2.6× faster** | **2.8× faster** | **1.8× faster** |
-| 2 to 4 words | **2.6× faster** | **2.5× faster** | **2.6× faster** |
-| 2 to 4 words, all needed | **2.7× faster** | **2.7× faster** | **2.7× faster** |
-| while typing | **2.1× faster** | **2.3× faster** | **2.1× faster** |
-| a misspelled word | **2.3× faster** | **2.6× faster** | **2.5× faster** |
-| a whole title | **2.9× faster** | **2.3× faster** | **2.7× faster** |
-| a phrase | **3.4× faster** | **3.0× faster** | **2.8× faster** |
-| with a very common word | **1.8× faster** | **2.9× faster** | **2.1× faster** |
-| with a filter | **3.0× faster** | **1.3× faster** | **2.0× faster** |
-| sorted | **2.4× faster** | **2.0× faster** | **2.4× faster** |
-| with facet counts | **2.0× faster** | **1.6× faster** | **2.0× faster** |
-| no words: filter, sort, facets | **4.8× faster** | **2.5× faster** | **2.2× faster** |
+| one word | **2.6× faster** | **2.4× faster** | **2.2× faster** |
+| 2 to 4 words | **2.7× faster** | **2.6× faster** | **2.7× faster** |
+| 2 to 4 words, all needed | **2.7× faster** | **2.5× faster** | **2.6× faster** |
+| while typing | **2.0× faster** | **2.4× faster** | **2.1× faster** |
+| a misspelled word | **2.3× faster** | **2.5× faster** | **2.4× faster** |
+| a whole title | **2.6× faster** | **2.4× faster** | **2.7× faster** |
+| a phrase | **2.8× faster** | **2.8× faster** | **2.8× faster** |
+| with a very common word | **2.2× faster** | **2.8× faster** | **2.4× faster** |
+| with a filter | **2.7× faster** | **1.4× faster** | **2.0× faster** |
+| sorted | **2.4× faster** | **1.9× faster** | **2.3× faster** |
+| with facet counts | **2.1× faster** | **1.6× faster** | **2.1× faster** |
+| no words: filter, sort, facets | **4.9× faster** | **2.1× faster** | **2.2× faster** |
 
 | sic loads | papers | Hacker News | movies |
 |---|---:|---:|---:|
-| ready to search | **4.6× faster** | **3.1× faster** | **6.7× faster** |
-| processor time | **6.3× less** | **2.7× less** | **11× less** |
-| most memory | **12× less** | **4.6× less** | **5.6× less** |
-| on disk | **24× smaller** | **7.3× smaller** | **14× smaller** |
+| ready to search | **7.2× faster** | **3.5× faster** | **11× faster** |
+| processor time | **7.0× less** | **2.5× less** | **14× less** |
+| most memory | **13× less** | **6.5× less** | **6.1× less** |
+| on disk | **27× smaller** | **7.9× smaller** | **15× smaller** |
 
-Processor time, memory and disk are taken when a server has nothing left to do. In Hacker News, checked with 8 threads, sic is busy for 0.8 s more once everything can be searched, which isn't counted in its time. Meilisearch isn't.
+Processor time, memory and disk are taken when a server has nothing left to do. sic then still merged for 0.4 s with papers and 0.5 s with Hacker News, which isn't counted in its time to be ready. Meilisearch was busy for 0.1 s with papers.
 
-Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases, and in 35 for the slow ones (95 of 100 searches take less).
+Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases, and in 34 for the slow ones (95 of 100 searches take less).
 
 <details>
 <summary>All numbers for papers: 100,000 records, 872 MB of JSON</summary>
 
 | milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| one word | 4.07 | **1.56** | 6.43 | **4.21** |
-| 2 to 4 words | 5.15 | **1.99** | 8.99 | **4.70** |
-| 2 to 4 words, all needed | 3.52 | **1.32** | 7.20 | **4.41** |
-| while typing | 4.58 | **2.23** | 8.72 | **6.44** |
-| a misspelled word | 5.12 | **2.27** | 11.8 | **7.27** |
-| a whole title | 7.75 | **2.65** | 14.9 | **5.45** |
-| a phrase | 1.74 | **0.50** | 5.07 | **3.38** |
-| with a very common word | 4.55 | **2.56** | 8.08 | **6.36** |
-| with a filter | 6.58 | **2.21** | 12.2 | **5.79** |
-| sorted | 5.96 | **2.50** | 10.2 | **8.51** |
-| with facet counts | 5.94 | **2.95** | 10.6 | **7.81** |
-| no words: filter, sort, facets | 10.8 | **2.23** | 15.6 | **2.98** |
+| one word | 3.06 | **1.18** | 5.07 | **3.08** |
+| 2 to 4 words | 4.04 | **1.48** | 6.98 | **3.43** |
+| 2 to 4 words, all needed | 2.73 | **1.01** | 5.89 | **3.07** |
+| while typing | 3.56 | **1.80** | 6.60 | **6.03** |
+| a misspelled word | 3.87 | **1.69** | 7.00 | **4.91** |
+| a whole title | 5.64 | **2.14** | 9.65 | **4.36** |
+| a phrase | 1.24 | **0.44** | 3.76 | **2.56** |
+| with a very common word | 3.41 | **1.57** | 5.5 | 5.97 |
+| with a filter | 4.42 | **1.62** | 7.40 | **4.14** |
+| sorted | 4.50 | **1.91** | 7.94 | **6.11** |
+| with facet counts | 4.33 | **2.07** | 7.60 | **5.75** |
+| no words: filter, sort, facets | 8.75 | **1.77** | 12.1 | **2.27** |
 
 | loading | Meilisearch | sic |
 |---|---:|---:|
-| ready to search | 26.4 s | **5.70 s** |
-| processor time | 68.0 s | **10.8 s** |
-| most memory | 4,553 MB | **388 MB** |
-| on disk | 1,610 MB | **66.5 MB** |
+| ready to search | 16.5 s | **2.29 s** |
+| processor time | 60.3 s | **8.60 s** |
+| most memory | 4,727 MB | **364 MB** |
+| on disk | 1,597 MB | **59.0 MB** |
 
 </details>
 
@@ -377,25 +377,25 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 | milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| one word | 1.87 | **0.68** | 3.82 | **1.48** |
-| 2 to 4 words | 1.92 | **0.76** | 3.51 | **1.55** |
-| 2 to 4 words, all needed | 1.45 | **0.54** | 2.11 | **1.32** |
-| while typing | 1.98 | **0.86** | 3.52 | **2.66** |
-| a misspelled word | 1.80 | **0.70** | 3.09 | **1.24** |
-| a whole title | 2.58 | **1.10** | 4.49 | **1.89** |
-| a phrase | 1.07 | **0.36** | 1.49 | **0.65** |
-| with a very common word | 2.04 | **0.71** | 3.86 | **2.83** |
-| with a filter | 1.06 | **0.80** | 1.59 | 2.35 |
-| sorted | 2.28 | **1.15** | 3.83 | **3.14** |
-| with facet counts | 2.62 | **1.68** | 5.52 | **3.58** |
-| no words: filter, sort, facets | 2.00 | **0.79** | 3.17 | **1.59** |
+| one word | 1.31 | **0.56** | 3.13 | **1.13** |
+| 2 to 4 words | 1.65 | **0.64** | 2.6 | **1.33** |
+| 2 to 4 words, all needed | 1.20 | **0.48** | 1.81 | **1.09** |
+| while typing | 1.60 | **0.68** | 2.80 | **1.89** |
+| a misspelled word | 1.52 | **0.61** | 2.28 | **1.03** |
+| a whole title | 2.20 | **0.92** | 3.61 | **1.56** |
+| a phrase | 0.93 | **0.34** | 1.29 | **0.59** |
+| with a very common word | 1.66 | **0.58** | 3.15 | **1.86** |
+| with a filter | 0.89 | **0.63** | 1.32 | 1.82 |
+| sorted | 1.95 | **1.02** | 3.08 | **2.70** |
+| with facet counts | 2.15 | **1.31** | 4.00 | **2.69** |
+| no words: filter, sort, facets | 1.74 | **0.81** | 2.69 | **1.42** |
 
 | loading | Meilisearch | sic |
 |---|---:|---:|
-| ready to search | 10.2 s | **3.27 s** |
-| processor time | 27.4 s | **10.1 s** |
-| most memory | 2,078 MB | **455 MB** |
-| on disk | 1,137 MB | **156 MB** |
+| ready to search | 7.00 s | **2.00 s** |
+| processor time | 25.3 s | **9.96 s** |
+| most memory | 2,886 MB | **447 MB** |
+| on disk | 1,153 MB | **146 MB** |
 
 </details>
 
@@ -404,25 +404,25 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 | milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| one word | 1.41 | **0.76** | 1.76 | **1.51** |
-| 2 to 4 words | 1.94 | **0.74** | 3.38 | **1.34** |
-| 2 to 4 words, all needed | 1.65 | **0.62** | 3.19 | **2.17** |
-| while typing | 1.71 | **0.81** | 2.84 | **2.40** |
-| a misspelled word | 1.79 | **0.73** | 2.88 | **1.74** |
-| a whole title | 2.15 | **0.80** | 3.96 | **1.31** |
-| a phrase | 1.03 | **0.37** | 1.42 | **1.25** |
-| with a very common word | 1.54 | **0.72** | 2.45 | **2.29** |
-| with a filter | 1.75 | **0.88** | 2.86 | **2.26** |
-| sorted | 2.08 | **0.85** | 3.58 | **2.53** |
-| with facet counts | 1.89 | **0.94** | 3.60 | **2.69** |
-| no words: filter, sort, facets | 1.39 | **0.62** | 1.63 | **0.74** |
+| one word | 1.23 | **0.56** | 1.59 | **1.26** |
+| 2 to 4 words | 1.76 | **0.66** | 2.88 | **1.27** |
+| 2 to 4 words, all needed | 1.36 | **0.52** | 2.49 | **1.64** |
+| while typing | 1.40 | **0.68** | 2.34 | **1.83** |
+| a misspelled word | 1.57 | **0.65** | 2.43 | **1.53** |
+| a whole title | 1.93 | **0.70** | 3.38 | **1.17** |
+| a phrase | 0.90 | **0.32** | 1.20 | **0.86** |
+| with a very common word | 1.34 | **0.56** | 2.00 | **1.55** |
+| with a filter | 1.44 | **0.71** | 2.43 | **1.68** |
+| sorted | 1.75 | **0.76** | 3.02 | **2.06** |
+| with facet counts | 1.54 | **0.73** | 2.86 | **2.06** |
+| no words: filter, sort, facets | 1.19 | **0.53** | 1.52 | **0.69** |
 
 | loading | Meilisearch | sic |
 |---|---:|---:|
-| ready to search | 3.31 s | **0.49 s** |
-| processor time | 8.94 s | **0.79 s** |
-| most memory | 906 MB | **162 MB** |
-| on disk | 159 MB | **11.3 MB** |
+| ready to search | 2.71 s | **0.26 s** |
+| processor time | 8.24 s | **0.57 s** |
+| most memory | 904 MB | **149 MB** |
+| on disk | 158 MB | **10.8 MB** |
 
 </details>
 <!-- end -->

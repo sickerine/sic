@@ -143,7 +143,7 @@ sic 3c485caa on 28 December 2026, against Elasticsearch measured again on the sa
 
 | middle / p95 | sic, ms | Elasticsearch, ms | sic reads, MB | Elasticsearch | questions |
 |---|---:|---:|---:|---:|---:|
-| as people type them | 51.4 / 242 | 37.3 / 48.4 | 35 | 16 | 50 |
+| by default | 51.4 / 242 | 37.3 / 48.4 | 35 | 16 | 50 |
 | all words, typos allowed | 49.7 / 327 | 54.1 / 137 | 33 | 22 | 49 |
 | all words, as spelled | 23.5 / 134 | 28.8 / 47.3 | 24 | 8 | 48 |
 | the same with a filter | 15.2 / 98.3 | 12.8 / 102 | 22 | 5 | 50 |
@@ -156,7 +156,7 @@ sic 3c485caa on 28 December 2026, against Elasticsearch measured again on the sa
 
 - **What stays in memory.** Before each question the index's files are dropped from memory, and at most 128 KB of sic's stayed, nothing of Elasticsearch's. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models, 27 MB here. The programs stay too, 100 MB of sic's and about 200 of Elasticsearch's.
 - **Left out.** A question during which something else used the disk is left out for both engines, 10 of 460.
-- **Passes.** Elasticsearch had two, from 19:43 and 19:54 UTC, and sic two, from 19:50 and 21:13, of which the first only counts for questions as people type them and BM25. The two of Elasticsearch differ by up to 13% in the middle, so what sic wins with typos and loses with a filter is hardly more than that. The authors have too few questions to say.
+- **Passes.** Elasticsearch had two, from 19:43 and 19:54 UTC, and sic two, from 19:50 and 21:13, of which the first only counts for the rows *by default* and BM25. The two of Elasticsearch differ by up to 13% in the middle, so what sic wins with typos and loses with a filter is hardly more than that. The authors have too few questions to say.
 - **Less memory.** With 1 GB instead of 8, sic takes the same time: at most 4% more in the middle in every kind but one, a new filter (10.1 instead of 9.6 ms). Elasticsearch wasn't measured with 1 GB.
 
 ## Loads
