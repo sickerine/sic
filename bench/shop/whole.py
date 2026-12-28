@@ -5,7 +5,7 @@
     whole.py race FOLDER       the race. Ends with the summary, which is also in FOLDER/summary.md
 
 Linux on x86-64 with Python 3.11 or newer, and Blood with Clang 16 or newer and lld for building sic (or SIC=PROGRAM). The race needs no network, no git and no root. It's best
-given a machine of its own. Started again it goes on after the last finished run.
+given a machine of its own. Started again it goes on after the last finished run, and repeats those that failed.
 """
 import argparse, hashlib, json, os, pathlib, platform, re, shutil, signal, statistics, subprocess, sys, time, urllib.request
 
@@ -152,6 +152,10 @@ def race(a):
             os.chown(stores, user, group)
     elif subprocess.run(["id", "engines"], capture_output=True).returncode:
         subprocess.run(["useradd", "--system", "engines"], check=True)
+    # What failed is done again, but not what was too slow.
+    lines = lines[:1] + [x for x in lines[1:] if x["ended"] in (0, "too slow")]
+    with open(path, "w") as f:
+        f.writelines(json.dumps(x) + "\n" for x in lines)
     done = {(x["round"], x["name"]) for x in lines[1:]}
 
     def note(**x):

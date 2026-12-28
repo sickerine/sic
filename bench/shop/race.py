@@ -7,7 +7,7 @@
 Linux, as root, for the control groups of ../engines/machine.py. With LOOSE=1 it needs neither, but then nothing limits the memory.
 SIC and MEILISEARCH name the programs.
 """
-import argparse, concurrent.futures, json, multiprocessing as mp, os, queue, random, signal, sys, threading, time
+import argparse, concurrent.futures, json, multiprocessing as mp, os, queue, random, signal, socket, sys, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../engines"))
 import machine
 from engines import Elasticsearch, Http, Meilisearch, Sic
@@ -24,6 +24,18 @@ def wait_until(t):
 class Lucene(Elasticsearch):
     """A change is on the disk when it's answered, and searches see it at the next refresh, or with `asked` at the one it asks for."""
     refreshes, asked = "100ms", False
+
+    def env(self):
+        """It doesn't start where the machine's own name leads nowhere, as in a container without a network. Then Java is told."""
+        out, name = super().env(), socket.gethostname()
+        try:
+            socket.getaddrinfo(name, None)
+        except OSError:
+            hosts = self.folder + "/hosts"
+            with open(hosts, "w") as f:
+                f.write(f"127.0.0.1 localhost {name}\n")
+            out["ES_JAVA_OPTS"] = out["CLI_JAVA_OPTS"] = f"-Djdk.net.hosts.file={hosts}"
+        return out
 
     def searched(self):
         return TEXTS
