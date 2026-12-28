@@ -458,15 +458,29 @@ def each_row(out, measure):
     return out
 
 
+def warm_up(ask, row, some, limit=30):
+    """Asks these questions over and over until their typical time changes by less than 3% from one three seconds to the next, for at
+    most 30 seconds. Java compiles what it runs often a little at a time: Elasticsearch's first kind of search took 6.4 ms after
+    eight seconds and 4.2 after twenty. Gives how long it took and whether it settled."""
+    began, before = machine.now(), None
+    while True:
+        part, times = machine.now(), []
+        while not times or machine.now() - part < 3:
+            times += [ask(row, q) for q in some]
+        now, took = statistics.median(times), machine.now() - began
+        if before and abs(now - before) < 0.03 * before:
+            return {"warmed": took, "settled": True}
+        if took >= limit:
+            return {"warmed": took, "settled": False}
+        before = now
+
+
 def warm(side, asked):
     def measure(row):
         some = asked if "any" in row or "filter" in row else asked[:1] * 20
-        until = machine.now() + 5
-        while machine.now() < until:
-            for q in some:
-                ask(row, q)
+        settled = warm_up(ask, row, some if some[0] is not some[-1] else some[:1])
         rounds = [[ask(row, q) for q in some] for _ in range(5)]
-        return summary([statistics.median(t) for t in zip(*rounds)])
+        return {**summary([statistics.median(t) for t in zip(*rounds)]), **settled}
     out = begin(side)
     ask = side.asker()
     return each_row(out, measure)
@@ -478,10 +492,8 @@ def cold(side, asked):
     def measure(row):
         times, reads, left, differ = [], [], 0, "any" in row or "filter" in row
         some = asked[-50:] if differ else asked[:10]
-        others, until = [q for q in asked if q not in some] if differ else [], machine.now() + 3
-        while others and machine.now() < until:
-            for q in others:
-                ask(row, q)
+        if differ:
+            warm_up(ask, row, [q for q in asked if q not in some])
         for q in some:
             left = max(left, side.evict())
             before = side.read()
@@ -493,8 +505,8 @@ def cold(side, asked):
     return each_row(out, measure)
 
 
-def many(side, asked):
-    """Sixteen clients, each with its own process, as fast as they are answered."""
+def many(side, asked, warmed=False):
+    """Sixteen clients, each with its own process, as fast as they are answered. First one asks alone, unless the server is `warmed` up already."""
     def client(row, seed, seconds, results):
         try:
             ask, chance, times = side.asker(), random.Random(seed), []
@@ -508,6 +520,8 @@ def many(side, asked):
             results.put((repr(e), 0))
 
     def measure(row):
+        if not warmed:
+            warm_up(side.asker(), row, asked if "any" in row or "filter" in row else asked[:1])
         results = multiprocessing.Queue()
         clients = [multiprocessing.Process(target=client, args=(row, i, 5, results)) for i in range(16)]
         [c.start() for c in clients]
@@ -537,6 +551,7 @@ def once(side, first):
         results.put((times, machine.now() - began))
 
     out = begin(side)
+    warm_up(side.asker(), row, all[-400:-200])  # which nobody sends again
     http = Http(side.port)
     for clients in (1, 16):
         results, some = multiprocessing.Queue(), all[first:]

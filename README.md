@@ -145,6 +145,8 @@ Five comparisons, measured again when sic changes enough to matter. *Typical* is
 | how many match a new filter | **3.7× faster** | **1.2× faster** | **1.2× faster** |
 | all records by author | **5.3× faster** | **2.9× faster** | **Elasticsearch failed** |
 
+Elasticsearch wasn't fully warm in two rows, which flatters sic. *As people type them* is rather 3.4× slower with files in memory and about 4.5× with 16 at once, *a new filter* rather 2.7× faster with files in memory and level with 16 at once. [What we checked of the other rows](bench/elasticsearch.md#how-long-elasticsearch-takes-to-get-warm) moves by about a tenth at most. *Nothing in memory* wasn't checked.
+
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
 | ready to search | **1.4× faster** | 456 s | 332 s |
