@@ -1,7 +1,7 @@
 namespace sic.text
 
-// Reads text for indexing: the same words as the walker in `walk.blood` finds, and their
-// positions, only faster.
+// Reads text for indexing and marking: the same words as the walker in `walk.blood` finds, and
+// their positions, only faster.
 //
 // First a value is copied with its ASCII letters lowered, which also shows what's unusual in it.
 // Then the copy is read in blocks of 64 bytes, each turned into bits that say where words start
@@ -9,7 +9,7 @@ namespace sic.text
 // one character at a time, from the value itself. Groups in a script whose words depend on more
 // than the character at hand go to the walker, and so do whole values that need it.
 
-/// Goes through text word by word, for indexing. Each thread has one and keeps using it.
+/// Goes through text word by word. Each thread has one and keeps using it.
 pub struct Words {
     /// The word that [[Words.next]] found.
     pub key: Key
@@ -55,8 +55,16 @@ struct Run {
     priv far: bool
     /// Script of the group.
     priv script: u8
-    /// Whether the walker is reading, and whether it does so to the end of the value.
+    /// Where the last word is in the value.
+    priv from: u64
+    priv to: u64
+    /// Script and language of the last word with anything but ASCII.
+    priv spelled: (u8, u8)
+    /// Whether words that aren't indexed come out too.
+    priv every: bool
+    /// Whether the walker is reading, whether it has in this value, and whether it does so to the end.
     priv walking: bool
+    priv walked: bool
     priv to_end: bool
     /// Position of the last word, indexed or not; one less than that of the first before there is
     /// any.
@@ -67,10 +75,12 @@ struct Run {
     priv nothing: bool
 }
 
-pub fn Words.new() -> Words {
+/// With `every`, words that aren't indexed come out as well, each as it is: stop words, those that are too long or too
+/// far in, and those that normalize to nothing.
+pub fn Words.new(every: bool = false) -> Words {
     let run = Run {
         base: 0, starts: 0, ends: 0, mixed: 0, last: false, wide: 0, hard: 0, stop: 0, any_wide: false, at: 0, piece_end: 0, far: false
-        script: OTHER, walking: false, to_end: false, offset: 0, fresh: true, nothing: false
+        script: OTHER, from: 0, to: 0, spelled: (OTHER, NO_LANGUAGE), every, walking: false, walked: false, to_end: false, offset: 0, fresh: true, nothing: false
     }
     Words {
         key: Key { k0: 0, k1: 0, len: 0 }, position: 0, long: std.bytes.Bytes.new(), open: false, run
@@ -80,6 +90,35 @@ pub fn Words.new() -> Words {
 
 /// The word that [[Words.next]] found, when its key says it is longer than 16 bytes.
 pub fn Words.long(w: Words) -> [u8] { w.long.view_of() }
+
+/// Where the word that [[Words.next]] found is in the value: its first byte, and the one after its last.
+@inline
+pub fn Words.span(w: Words) -> (u64, u64) { (w.run.from, w.run.to) }
+
+/// Whether the value was read in the slow way, at least in part, so that there can be more between words than separators.
+pub fn Words.walked(w: Words) -> bool { w.run.walked }
+
+/// How many characters of the word, as it is in the value `t`, make up the first `n` bytes of it normalized.
+pub fn Words.characters(w: Words, t: [u8], n: u64) -> u64 {
+    let raw: [u8] = t[w.run.from..w.run.to]
+    if is_plain(raw) { std.num.min(n, raw.len()) } else { characters(raw, w.run.spelled.0, w.run.spelled.1, n) }
+}
+
+/// Whether the word is a stop word.
+pub fn Words.is_stop(mut w: Words, s: Splitter, t: [u8]) -> bool {
+    if s.stop_words.len() == 0 { return false }
+    let raw: [u8] = t[w.run.from..w.run.to]
+    if is_plain(raw) { return s.stop_words.has(raw) }
+    w.walk.scratch.clear()
+    decompose(raw, w.run.spelled.1, mut w.walk.scratch)
+    s.stop_words.has(w.walk.scratch)
+}
+
+/// Whether there's nothing but ASCII without control characters.
+priv fn is_plain(raw: [u8]) -> bool {
+    for b in raw { if b < 32 || b > 126 { return false } }
+    true
+}
 
 /// Starts on a value of a field. `place` is 0 for the first value the document has for the field,
 /// and what [[Words.place]] returned at the end of the last one for each after that.
@@ -97,9 +136,10 @@ pub fn Words.place(w: Words) -> u32 { w.position + FAR }
 
 /// Finds the next word of the value `t`; false when there are no more. `languages` are those of
 /// the field. The value stays the same from [[Words.start]] until there are no more words.
+/// With `wanted` and `every`, words in a row that aren't among them can come as one, and an empty one.
 @inline(always)
 @overflow(wrap)
-pub fn Words.next(mut w: Words, s: Splitter, t: [u8], languages: Languages) -> bool {
+pub fn Words.next(mut w: Words, s: Splitter, t: [u8], languages: Languages, wanted: Option<Wanted> = .None) -> bool {
     let ends: u64 = w.run.ends
     if ends != 0 && s.stop_words.len() == 0 {
         let from: u64 = w.run.starts.trailing_zeros()
@@ -108,16 +148,18 @@ pub fn Words.next(mut w: Words, s: Splitter, t: [u8], languages: Languages) -> b
             let (far, _, _) = w.run.take(ends)
             w.run.ends = ends & (ends - 1)
             if !w.run.step(far) { return false }
-            w.key = short_key(w.low, w.run.base + from, n)
+            w.run.from = w.run.base + from
+            w.run.to = w.run.from + n
+            w.key = short_key(w.low, w.run.from, n)
             w.position = w.run.offset
             return true
         }
     }
-    w.next_slowly(s, t, languages)
+    w.next_slowly(s, t, languages, wanted)
 }
 
 @inline(never)
-fn Words.next_slowly(mut w: Words, s: Splitter, t: [u8], languages: Languages) -> bool {
+fn Words.next_slowly(mut w: Words, s: Splitter, t: [u8], languages: Languages, wanted: Option<Wanted>) -> bool {
     if !w.open {
         w.open = true
         if w.low.len() < t.len() + SPARE { w.low = Vec.filled<u8>(t.len() * 2 + SPARE, 0) }
@@ -129,10 +171,10 @@ fn Words.next_slowly(mut w: Words, s: Splitter, t: [u8], languages: Languages) -
             let (far, a, b) = w.run.take(ends)
             w.run.ends = ends & (ends - 1)
             if !w.run.step(far) { return false }
-            if ascii_word(s, t, w.low, w.run.base + a, b - a, mut w.key, mut w.long) { break }
+            if w.run.ascii_word(s, t, w.low, w.run.base + a, b - a, mut w.key, mut w.long) { break }
         } else {
             if w.run.last { return false }
-            let found: Found = w.run.next_slowly(s, t, w.low, languages, mut w.key, mut w.long, mut w.walk)
+            let found: Found = w.run.next_slowly(s, t, w.low, languages, wanted, mut w.key, mut w.long, mut w.walk)
             if found == .Word { break }
             if found == .End { return false }
         }
@@ -160,6 +202,7 @@ fn Run.begin(mut r: Run, s: Splitter, t: [u8], mut low: [u8], languages: Languag
         r.script = first_script(t)
         r.walking = is_walked(r.script)
     }
+    r.walked = r.walking
     if r.walking { walk.start(0) } else if short { r.set(0, seen) } else { r.load(s, low, 0) }
 }
 
@@ -414,7 +457,7 @@ fn Run.count_from_here(mut r: Run) {
 fn Run.step(mut r: Run, far: bool) -> bool {
     r.offset += if far { FAR } else { 1 }
     r.fresh = false
-    if r.offset < MAX_POSITIONS { return true }
+    if r.offset < MAX_POSITIONS || r.every { return true }
     r.walking = false
     r.piece_end = 0
     r.leave(r.stop)
@@ -439,8 +482,8 @@ priv enum Found { Word, Nothing, End }
 
 /// Does the next step when the block has no more words that can be read right away.
 @inline(never)
-fn Run.next_slowly(mut r: Run, s: Splitter, t: [u8], low: [u8], languages: Languages, mut key: Key, mut long: std.bytes.Bytes, mut walk: Walk) -> Found {
-    if r.walking { return if r.walk_word(s, t, languages, mut key, mut long, mut walk) { .Word } else { .Nothing } }
+fn Run.next_slowly(mut r: Run, s: Splitter, t: [u8], low: [u8], languages: Languages, wanted: Option<Wanted>, mut key: Key, mut long: std.bytes.Bytes, mut walk: Walk) -> Found {
+    if r.walking { return if r.walk_word(s, t, languages, wanted, mut key, mut long, mut walk) { .Word } else { .Nothing } }
     if r.at < r.piece_end {
         let found: bool = r.wide_word(s, t, mut key, mut long, mut walk)
         if r.at >= r.piece_end && !r.walking {
@@ -458,7 +501,7 @@ fn Run.next_slowly(mut r: Run, s: Splitter, t: [u8], low: [u8], languages: Langu
         // There can have been pieces without a word.
         if r.fresh { far = false }
         if r.script == LATIN_SCRIPT && (r.wide >> a) << (64 - (b - a)) == 0 {
-            return if r.step(far) && ascii_word(s, t, low, r.base + a, b - a, mut key, mut long) { .Word } else { .Nothing }
+            return if r.step(far) && r.ascii_word(s, t, low, r.base + a, b - a, mut key, mut long) { .Word } else { .Nothing }
         }
         r.far = far
         r.at = r.base + a
@@ -491,7 +534,7 @@ fn Run.next_slowly(mut r: Run, s: Splitter, t: [u8], low: [u8], languages: Langu
         r.piece_end = to
         return .Nothing
     }
-    if r.step(far) && long_word(s, t, low, from, to, mut key, mut long) { .Word } else { .Nothing }
+    if r.step(far) && r.long_word(s, t, low, from, to, mut key, mut long) { .Word } else { .Nothing }
 }
 
 /// Masks for the first eight and the last eight bytes of a word of up to 16.
@@ -503,11 +546,13 @@ priv const LAST: [u64; 17] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFFFF, 0xFF_FFFF, 0xFFFF_FFFF, 0xFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF, 0xFF_FFFF_FFFF_FFFF, std.u64.MAX
 ]
 
-/// Reads the word of `n` ASCII characters at `from`; false if it isn't indexed.
+/// Reads the word of `n` ASCII characters at `from`; false if it doesn't come out.
 @inline(always)
-priv fn ascii_word(s: Splitter, t: [u8], low: [u8], from: u64, n: u64, mut key: Key, mut long: std.bytes.Bytes) -> bool {
-    if n > 16 { return long_word(s, t, low, from, from + n, mut key, mut long) }
-    if s.stop_words.len() > 0 && stops_at(s, t, from, n) { return false }
+fn Run.ascii_word(mut r: Run, s: Splitter, t: [u8], low: [u8], from: u64, n: u64, mut key: Key, mut long: std.bytes.Bytes) -> bool {
+    if n > 16 { return r.long_word(s, t, low, from, from + n, mut key, mut long) }
+    if s.stop_words.len() > 0 && !r.every && stops_at(s, t, from, n) { return false }
+    r.from = from
+    r.to = from + n
     key = short_key(low, from, n)
     true
 }
@@ -526,9 +571,10 @@ priv fn stops_at(s: Splitter, t: [u8], from: u64, n: u64) -> bool requires n <= 
 }
 
 @inline(never)
-priv fn long_word(s: Splitter, t: [u8], low: [u8], from: u64, to: u64, mut key: Key, mut long: std.bytes.Bytes) -> bool {
-    if s.stop_words.len() > 0 && s.stop_words.has(t[from..to]) { return false }
-    if to - from > MAX_WORD { return false }
+fn Run.long_word(mut r: Run, s: Splitter, t: [u8], low: [u8], from: u64, to: u64, mut key: Key, mut long: std.bytes.Bytes) -> bool {
+    if !r.every && (to - from > MAX_WORD || s.stop_words.len() > 0 && s.stop_words.has(t[from..to])) { return false }
+    r.from = from
+    r.to = to
     long.clear()
     long.push_bytes(low[from..to])
     key = Key.of(long)
@@ -568,6 +614,7 @@ fn Run.wide_word(mut r: Run, s: Splitter, t: [u8], mut key: Key, mut long: std.b
             if is_walked(script) {
                 walk.start(i)
                 r.walking = true
+                r.walked = true
                 r.hard = 0
                 return false
             }
@@ -598,19 +645,25 @@ fn Run.wide_word(mut r: Run, s: Splitter, t: [u8], mut key: Key, mut long: std.b
         kind = s.kind_of(walk.scratch)
     }
     if by == GREEK { end_greek(t[from..i], 0, mut long) }
+    r.from = from
+    r.to = i
+    r.spelled = (r.script, NO_LANGUAGE)
     r.finish(kind, mut key, mut long)
 }
 
 /// Reads the next token with the walker.
-fn Run.walk_word(mut r: Run, s: Splitter, t: [u8], languages: Languages, mut key: Key, mut long: std.bytes.Bytes, mut walk: Walk) -> bool {
-    if !walk.next(s, t, languages) {
+fn Run.walk_word(mut r: Run, s: Splitter, t: [u8], languages: Languages, wanted: Option<Wanted>, mut key: Key, mut long: std.bytes.Bytes, mut walk: Walk) -> bool {
+    if !walk.next(s, t, languages, wanted) {
         r.walking = false
         r.piece_end = 0
         r.leave(r.stop)
         return false
     }
     long.clear()
-    let kind: Kind = normalize(s, t[walk.from..walk.to], walk.script, walk.language, mut long)
+    let kind: Kind = if walk.passed { .Word } else { normalize(s, t[walk.from..walk.to], walk.script, walk.language, mut long) }
+    r.from = walk.from
+    r.to = walk.to
+    r.spelled = (walk.script, walk.language)
     let found: bool = r.finish(kind, mut key, mut long)
     if r.walking && !r.to_end && walk.to == walk.group_end {
         r.walking = false
@@ -624,7 +677,7 @@ fn Run.walk_word(mut r: Run, s: Splitter, t: [u8], languages: Languages, mut key
 }
 
 /// Does what's to be done with a token, given what it is and, in `long`, its word. Returns whether
-/// that is a word to index.
+/// that is a word that comes out.
 fn Run.finish(mut r: Run, kind: Kind, mut key: Key, mut long: std.bytes.Bytes) -> bool {
     if kind == .Soft || kind == .Hard {
         r.separate(kind == .Hard)
@@ -632,12 +685,18 @@ fn Run.finish(mut r: Run, kind: Kind, mut key: Key, mut long: std.bytes.Bytes) -
     }
     if long.len() == 0 {
         if r.fresh { r.nothing = true }
-        return false
+        key = Key.of(long)
+        return r.every
     }
     r.nothing = false
     let far: bool = r.far
     r.far = false
-    if !r.step(far) || kind == .Stop { return false }
+    if !r.step(far) { return false }
+    if r.every {
+        key = Key.of(long)
+        return true
+    }
+    if kind == .Stop { return false }
     let word: [u8] = trimmed(long)
     if word.len() == 0 || word.len() > MAX_WORD { return false }
     key = Key.of(word)

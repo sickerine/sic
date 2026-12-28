@@ -24,7 +24,7 @@ none of it. Searches borrow the snapshot. It remains valid across writes and eve
 store. A snapshot and its segment views must stay together with any cursors made from them.
 
 - `Store.open(dir: str) -> Store` and `store.snapshot() -> Snapshot` need `std.sys.Fs`, fail with `sic.index.Error`.
-- `Store.open_logged(dir: str, records: [std.bytes.Bytes]) -> Store` is for a caller with a log of its own, and spares
+- `Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false) -> Store` is for a caller with a log of its own, and spares
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
@@ -114,7 +114,7 @@ s.prefetch_model(all: bool = true)                    // The whole model for a l
 ```
 
 `prefetch_model` starts the reads for decoding hits while the search is still ranking them. `prefetch_documents` requests
-the records once their numbers are known. Both only ask the kernel and never change what a search finds. Where one read tells the place of the next,
+the records once their numbers are known. They only ask the kernel and never change what a search finds. Opening an index does the same for what it checks. Where one read tells the place of the next,
 they do one step for all words in all segments before the next step, and ask for at most 128 MB in one. `sic.rank.ahead` says which of the first
 three a search needs.
 
