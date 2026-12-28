@@ -92,6 +92,8 @@ def make_questions(raw, published):
         "hard phrases": HARD,
     }
     reviews = [r["text"] for r in raw["reviews"]]
+    # What sic takes for another database's it reads by that one's rules, and Elasticsearch would get another question.
+    reviews = [text for text, other in zip(reviews, trees(reviews, "paste")) if other is None]
     read = [(text, tree) for text, tree in zip(reviews, trees(reviews)) if "error" not in tree and tree not in ({"all": []}, {"any": []}) and places(tree) <= {"title"}]
     texts["small reviews"] = [t for t, tree in read if 5 <= leaves(tree) < 20]
     texts["reviews"] = [t for t, tree in read if 20 <= leaves(tree) <= 200]
@@ -272,11 +274,11 @@ def check(asked):
                 found.append((q["text"], *[s.total(json.loads(a)) for s, (_, a) in zip(sides, answers)]))
             apart = [x for x in found if x[1] != x[2]]
             totals = sorted(x[1] for x in found)
-            out[kind] = {"asked": len(some), "refused": refused, "same": len(found) - len(apart), "found": [totals[0], totals[len(totals) // 2], totals[-1]] if totals else [], "apart": apart[:20]}
+            out[kind] = {"asked": len(some), "refused": refused, "same": len(found) - len(apart), "found": [totals[0], totals[len(totals) // 2], totals[-1]] if totals else [], "apart": apart}
             print(f"{kind:20}", {k: v for k, v in out[kind].items() if k != "apart"}, *apart[:3], sep="\n  " if apart else " ", flush=True)
+            keep("check", NAME or "counts", {kind: out[kind]})
     finally:
         [s.stop() for s in sides]
-    keep("check", NAME or "counts", out)
 
 
 def possible(ask, some):
@@ -438,7 +440,7 @@ def tables(commit, state):
     """`state` is the NAME of the Elasticsearch that goes by that name alone; others keep theirs too."""
     all = kept()
     names = {side: "elasticsearch" if side == "elastic, " + state else side.replace("elastic", "elasticsearch") for side in all if side != "check"}
-    searches, memory, worst, dates, cpu = {}, {}, {}, {}, {}
+    searches, memory, worst, dates, cpu, faults = {}, {}, {}, {}, {}, {}
     for side, name in names.items():
         for step, kinds in all[side].items():
             how = "clients" if step == "many" else step
@@ -450,6 +452,8 @@ def tables(commit, state):
                     worst.setdefault(text, {}).setdefault(name, {})[how] = round(x["worst"], 1)
                     if "cpu" in x:
                         cpu.setdefault(text, {}).setdefault(name, {})[how] = [round(x["cpu"], 2), round(x["wall"], 2)]
+                    if "disk" in x:
+                        faults.setdefault(text, {})[name] = x["disk"]
                     # Megabytes besides cached files.
                     most = memory.setdefault("16 clients" if step == "many" else "one client", {})
                     most[name] = max(most.get(name, 0), round(x["used"]["peak"] / 1e6))
@@ -457,7 +461,7 @@ def tables(commit, state):
     folders = {"sic": f"{WORK}/sic/data", "elasticsearch": f"{WORK}/elastic/data"}
     disk = {name: round(sum(machine.sizes(machine.files(os.path.realpath(folder))).values()) / 1e9, 2) for name, folder in folders.items()}
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../boolean.json"), "w") as f:
-        json.dump({"sic": commit, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "cpu": cpu, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
+        json.dump({"sic": commit, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "cpu": cpu, "disk": faults, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
     print("memory", memory, "disk", disk)
     for how in ("warm", "cold", "clients"):
         print(f"\n{how}\n\n| | " + " | ".join(names.values()) + " |\n|---|" + "---:|" * len(names))
