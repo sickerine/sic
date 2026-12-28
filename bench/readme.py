@@ -126,15 +126,16 @@ WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 a
 def against(searches):
     """sic and Elasticsearch: how they compare in each kind of search, and all numbers. A way that a kind doesn't have is left out."""
     rows = searches.items()
+    ways = {w: text for w, text in WAYS.items() if any(w in r["sic"] for r in searches.values())}
 
     def cell(r, w):
         if w not in r["sic"]:
             return "–"
         return than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed")
-    return (table(["sic answers a typical search", *WAYS.values()],
-                  [[name, *(cell(r, w) for w in WAYS)] for name, r in rows]),
-            folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in WAYS.items() if w != "clients"),
-                   table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)])))
+    numbers = [pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in ways.items() if w != "clients"]
+    if "clients" in ways:
+        numbers.append(table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)]))
+    return table(["sic answers a typical search", *ways.values()], [[name, *(cell(r, w) for w in ways)] for name, r in rows]), folded("All numbers", *numbers)
 
 
 def elasticsearch():
@@ -149,8 +150,14 @@ def elasticsearch():
 
 def boolean():
     all = json.load(open(kept("boolean")))
-    compared, numbers = against(all["searches"])
-    space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory, {who}", "MB", "most memory", all["memory_mb"][who]) for who in ("one client", "16 clients"))]
+    # Elasticsearch is quicker in one segment with some searches and as its load leaves it, in 14, with others. The better number counts.
+    states = ("elasticsearch", "elasticsearch, 14 segments")
+
+    def best(row, way):
+        typical, slow = zip(*(row[s][way] for s in states if way in row.get(s, {})))
+        return [max(typical), None] if way == "clients" else [min(typical), min(slow)]
+    compared, numbers = against({name: {**row, "elasticsearch": {way: best(row, way) for way in row["sic"]}} for name, row in all["searches"].items()})
+    space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory besides cached files, {who}, Elasticsearch with {heap} GB of heap", "MB", "most memory", all["memory_mb"][who]) for who, heap in (("one client", 2), ("16 clients", 4)) if who in all["memory_mb"])]
     return "\n\n".join([
         compared,
         table(["sic takes", "", "Elasticsearch", "sic"],

@@ -546,6 +546,14 @@ priv fn Top.price(top: Top, k: u64, start: u64, bounded: bool, literal_ties: boo
     if literal_ties && price != 0 && last[start + 4] == 0 { price - 1 } else { price }
 }
 
+// Whether a later document can only come before the last hit if it has the last word itself. With any other word that begins with it,
+// a document costs 2 for exactness and 1 for the exact words even if all else is perfect.
+priv fn Top.needs_last(top: Top, k: u64, start: u64, literal_ties: bool) -> bool {
+    if !literal_ties || k == 0 || top.best.len() != k { return false }
+    let last = top.best[k - 1].costs
+    last[start] == 0 && last[start + 1] == 0 && last[start + 2] == 0 && (last[start + 3] < 2 || last[start + 4] <= 1)
+}
+
 // Only a whole field can beat a literal prefix with every other
 // cost at its minimum. Ties go to earlier documents.
 fn Candidate.needs_whole(c: Candidate, start: u64, exact: u64, end: u64) -> bool {
@@ -672,8 +680,9 @@ fn part(mut bits: Vec<u64>, n: u64) -> Vec<u64> {
 }
 
 // Only the surviving rows have position lists. A prefix sum per
-// bitmap word translates document numbers to those compact rows.
-priv fn Pending.finish(mut x: Pending, p: Plan, disk: sic.index.Snapshot, begin: u64, mut rows: Places,
+// bitmap word translates document numbers to those compact rows. With `only` those without a certain word don't count, so the last
+// word isn't looked up for them and they are left out like any without it.
+priv fn Pending.finish(mut x: Pending, p: Plan, disk: sic.index.Snapshot, begin: u64, only: Option<u64>, mut rows: Places,
     both: bool, settings: Settings, since: u64) -> bool {
     let w = sic.index.Window { start: (x.start << 16).to_u32(), end: (x.start << 16) + x.bits.len() * 64 }
     let rank = row_numbers(x.bits)
@@ -686,8 +695,16 @@ priv fn Pending.finish(mut x: Pending, p: Plan, disk: sic.index.Snapshot, begin:
         rows.clear(0)
         std.mem.swap(mut x.rows, mut rows)
     }
+    let some = x.bits.clone()
+    if only is .Some(word) {
+        for n in 0..(some.len() + 1023) / 1024 {
+            let exact = p.cursors[word].bitmap(disk, sic.index.Window.new(x.start + n))
+            for j in 0..std.num.min(1024, some.len() - n * 1024) { some[n * 1024 + j] &= exact[j] }
+        }
+        if !some.any({ b => b != 0 }) { x.bits.clear(); return true }
+    }
     for i in begin..p.cursors.len() {
-        let done = p.cursors[i].filtered_until(disk, w, x.bits, { => settings.over(since) }) { id, _, field, at =>
+        let done = p.cursors[i].filtered_until(disk, w, some, { => settings.over(since) }) { id, _, field, at =>
             let bit = (id - w.start).to_u64()
             let row = row_number(rank, x.bits, bit)
             rows.add(row, i, (field.to_u32() << 16) | at.to_u32())
@@ -839,6 +856,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let literal_ties = by_place && job.order.len() == start + 5 && job.order[start + 3] == "exactness" &&
         job.order[start + 4] == "exactWords" && literal.words.len() == p.count && p.terms.all({ t => t.start < 16 })
     let selective = bound_position && !first && p.count > 2 && rarest < disk.len() / 16 && order[0].1 + 1 < p.count
+    // When the next list is less than twice as long, intersect it before reading positions.
+    let one_short = selective && rarest <= order[1].0 / 2
     // When the first two positions together leave room for four windows
     // of starts, try both in one pass over the prefix lists.
     let sample: Vec<u64> = []
@@ -862,6 +881,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         path.terms[p.count - 1] = 0
         earlier.paths.push(path)
     }
+    // Reading which documents have the last word itself pays off unless another word is in so few that they are quickly read.
+    let ends_alike = defer_end && literal_ties && p.cursors[literal.words[p.count - 1]].df() / 16 <= rarest
     let pending = Pending {}
     let sorted = best_field && sort == start + 2 && p.cursors[p.cursors.len() - 1].summarized()
     let exact_last = first && p.count == 2 && job.order.len() == start + 5 && job.order[start + 3] == "exactness" &&
@@ -912,7 +933,9 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         let bits: Vec<u64> = if flush { [] } else { std.mem.replace(mut rest, []) }
         let narrow = false
         if flush {
-            if !pending.finish(p, disk, begin, mut rows, both, settings, job.start) { break }
+            // Rows wait in order, so all of them come after the documents of the page.
+            let only: Option<u64> = if ends_alike && top.needs_last(k, start, literal_ties) { .Some(literal.words[p.count - 1]) } else { .None }
+            if !pending.finish(p, disk, begin, only, mut rows, both, settings, job.start) { break }
         } else {
             if !again {
                 scanned += 1
@@ -924,6 +947,11 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                     if known[next].to_u64() >= w.end { continue }
                 }
                 bits = open_rows(s, w, selected, known, mut next)
+                if !bits.any({ x => x != 0 }) { continue }
+            }
+            if ends_alike && top.needs_last(k, start, literal_ties) {
+                let exact = p.cursors[literal.words[p.count - 1]].bitmap(disk, w)
+                for j in 0..1024 { bits[j] &= exact[j] }
                 if !bits.any({ x => x != 0 }) { continue }
             }
             // A few rows of a common pair can fill the page so well that hardly any of the others have to be read.
@@ -970,7 +998,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             // What is stored about a letter already narrows a window. Its rows only wait if the windows before filled the page.
             let partial = defer_end && if stored { filled } else { first || top.best.len() == k }
             let price = top.price(k, start, bound_position && partial, literal_ties)
-            let earlier_only = selective && target != 0 && price != GAP
+            let earlier_only = one_short && target != 0 && price != GAP
             if earlier_only { p.within(disk, w, price, mut bits, order, .Some(settings.fields[0])) }
             for t in p.terms {
                 // What is stored about a prefix of one letter tells the documents without opening its lists.
