@@ -48,7 +48,7 @@ linear struct Writer {
     // Numbers that change without their documents, if there's a log that can have them.
     renews: bool = false
     renewals: Renewals = Renewals {}
-    partly: Partly = Partly {}
+    renewing: Renewing
     // How many keys it has looked for.
     looked: u64 = 0
     // Whether records are missing in memory, and whether they have been requested for all that's still to come.
@@ -274,9 +274,8 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
         st.info.docs += 1
     } else if a.disk is .Some(p) {
         if updates && p.piece < w.origin && w.can_renew() && value is .Object { doc, .. } {
-            if w.renewal(st, p, doc)? is .Some((values, same)) {
-                if !same || waiting.is_some() { w.renewals.add(a.number, p, values) }
-                w.kept.insert(a.number, true)
+            if w.renewing.read(w.fields, st, p, doc)? is .Some(x) {
+                w.renew(a.number, p, x)
                 return first
             }
         }
@@ -394,19 +393,41 @@ priv fn Writer.clear(mut w: Writer, mut st: Generation) -> u64 {
     removed
 }
 
+// Notes what a document has instead of the numbers in its record, unless that's the same.
+priv fn Writer.renew(mut w: Writer, number: u32, p: Place, move x: (Vec<(u16, NewNumber)>, bool)) {
+    let (values, same) = move x
+    if !same || w.renewals.find(number) is .Some(_) { w.renewals.add(number, p, values) }
+    w.kept.insert(number, true)
+}
+
 // Those that wait take memory. Once there are that many, documents are written as others are.
 priv fn Writer.can_renew(w: Writer) -> bool { w.renews && w.renewals.list.len() < w.budget / 128 }
 
-// Going through a column takes about as long for this many rows as writing a document anew and joining it later.
+// Going through one column takes about as long for this many rows as writing a document anew and joining it later.
 priv const WORTH: u64 = 26_000
 
-// Documents of a segment that few of the batch are in are written anew after all.
-priv fn Writer.write_few(mut w: Writer, mut st: Generation) fails { Error } {
+// Documents of a segment that few of the batch are in are written anew after all, and so are those of the largest segments if all new columns
+// together would take too long.
+priv fn Writer.write_few(mut w: Writer, mut st: Generation) needs { std.tasks.Tasks } fails { Error } {
     let counts = Vec.filled<u64>(w.origin, 0)
-    for r in w.renewals.list { if !r.values.is_empty() { counts[r.place.piece] += 1 } }
+    let fields: Vec<Vec<u16>> = [[] for _ in 0..w.origin]
+    for r in w.renewals.list {
+        if !r.values.is_empty() { counts[r.place.piece] += 1 }
+        for (f, _) in r.values { if !fields[r.place.piece].contains(f) { fields[r.place.piece].push(f) } }
+    }
+    let rows: Vec<(u64, u64)> = [(st.info.pieces[i].docs.to_u64() * fields[i].len(), i) for i in 0..w.origin if counts[i] > 0]
+    rows.sort_unstable()
+    let left = SOON * std.tasks.Tasks.width()
+    let stays = Vec.filled<bool>(w.origin, false)
+    for (n, i) in rows {
+        if n > left { break }
+        if counts[i] * WORTH < n { continue }
+        left -= n
+        stays[i] = true
+    }
     for i in 0..w.renewals.list.len() {
         let p = w.renewals.list[i].place
-        if w.renewals.list[i].values.is_empty() || counts[p.piece] * WORTH >= st.info.pieces[p.piece].docs.to_u64() { continue }
+        if w.renewals.list[i].values.is_empty() || stays[p.piece] { continue }
         let s = st.segment(p.piece)
         let text = w.renewals.merged(i, w.fields, st.info, s.record(p.local, st.model_for(p.piece)?)?)?
         let (key, number) = (s.key(p.local), s.global(p.local))
@@ -819,6 +840,8 @@ priv struct Prepared {
     lines: Vec<(u64, str, Vec<u16>)>
     places: Vec<Option<Place>>
     same: Vec<Option<bool>>
+    // The new numbers of those that change nothing else.
+    renewals: Vec<Option<(Vec<(u16, NewNumber)>, bool)>>
 }
 
 // Return unfamiliar fields and invalid input to the writer. It discovers
@@ -845,9 +868,17 @@ priv fn merged(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, 
     .Some((move json, move order, same))
 }
 
-// Partial documents are merged into the stored ones until the results fill the `room`.
-priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, direct: bool, partial: bool, room: u64)
-    -> Prepared {
+priv fn renewal(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, line: [u8], mut r: Renewing)
+    -> Option<(Vec<(u16, NewNumber)>, bool)> fails { Error } {
+    input_object(mut doc, line)?
+    r.read(fields, st, p, doc.root())?
+}
+
+// Partial documents that only change numbers don't touch their records if columns may take as much memory as `renews` says. Others are
+// merged into the stored ones until the results fill the `room`.
+priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, direct: bool, partial: bool, room: u64,
+    renews: Option<u64>) -> Prepared {
+    let r = Renewing { room: renews ?? 0 }
     let doc = std.json.Doc.new()
     let keys: Vec<str> = []
     let lines: Vec<(u64, str, Vec<u16>)> = []
@@ -862,10 +893,23 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
     }
     let places = st.lookup_many(keys, origin)
     let same: Vec<Option<bool>> = []
+    let renewals: Vec<Option<(Vec<(u16, NewNumber)>, bool)>> = []
     let used: u64 = 0
     for i in 0..lines.len() {
         if partial && places[i] is .Some(p) {
             let from = lines[i].0 - start
+            if renews.is_some() && p.piece < origin && next_line(src, mut from) is .Some(line) {
+                // What's wrong is told by the writer.
+                let new = try renewal(fields, st, p, mut doc, line, mut r)
+                if new is .Err(_) || new is .Ok(.Some(_)) {
+                    let found: Option<(Vec<(u16, NewNumber)>, bool)> = match move new { .Ok(x) => x, .Err(_) => .None }
+                    renewals.push(move found)
+                    same.push(.None)
+                    continue
+                }
+                from = lines[i].0 - start
+            }
+            renewals.push(.None)
             let found: Option<(str, Vec<u16>, bool)> = .None
             if used < room && next_line(src, mut from) is .Some(line) {
                 found = merged(fields, st, p, mut doc, line) catch { _ => .None }
@@ -879,10 +923,11 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
             } else { same.push(.None) }
             continue
         }
+        renewals.push(.None)
         // The writer meets the same error if a record can't be read.
         same.push(if places[i] is .Some(p) && !lines[i].1.is_empty() { (try st.holds(p, lines[i].1)).ok() } else { .None })
     }
-    Prepared { keys, lines, places, same }
+    Prepared { keys, lines, places, same, renewals }
 }
 
 // Whole lines from there on, in at most so many parts of about a `step` for the workers.
@@ -927,16 +972,27 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input:
             let step = if partial { share } else { std.num.max(share, src.len() / workers) }
             let ranges = ranges_in(src, mut at, step, if partial { workers } else { std.u64.MAX })
             let checked = st.info.pieces.len()
+            let renews: Option<u64> = if merges && w.can_renew() { .Some(w.renewing.room) } else { .None }
             let blocks = std.tasks.par_map_dynamic(ranges, 1, { r =>
-                prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, direct, partial, room)
+                prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, direct, partial, room, renews)
             })
             for block in move blocks {
                 store.check(w.stops)?
-                let Prepared { keys, lines, places, same } = move block
+                let Prepared { keys, lines, places, same, renewals } = move block
                 let i = 0u64
                 for item in move lines {
                     let (from, json, order) = move item
                     let hint = Hint { checked, found: places[i], same: same[i] }
+                    if std.mem.replace(mut renewals[i], .None) is .Some(x) {
+                        let a = w.assign(mut st, keys[i], hint)?
+                        // Not if an earlier line wrote the document anew.
+                        if a.live && a.disk is .Some(p) && p.piece < w.origin && w.can_renew() {
+                            if w.first(a, first_piece) { count += 1 }
+                            w.renew(a.number, p, move x)
+                            i += 1
+                            continue
+                        }
+                    }
                     let ready = !json.is_empty()
                     if ready {
                         let a = w.assign(mut st, keys[i], hint)?
@@ -1229,7 +1285,7 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, 
     w.flush(mut st, store, b.operations, complete, true)?
     w.sync_files()?
     let new = w.renewals.by_field(st)
-    st.put_numbers(store.dir, new)?
+    st.put_numbers(store.dir, new, memory, []) { st, some, mut out => out.append_move(std.tasks.par_map_dynamic(some, 1, { x => st.new_column(x) })) }?
     st.renewed.append_move(move new)
     st.info.free = std.num.min(st.info.free, w.hole)
     if !accepted {
@@ -1272,7 +1328,7 @@ priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool, mut cold: 
         fill
         fields: Fields.new(st.info.names), pending: Run.new()
         change: Change { generation: 0, documents: 0, outcomes: [] }
-        budget: run_budget(memory), stops, renews: s.logged && s.brief
+        budget: run_budget(memory), stops, renews: s.logged && s.brief, renewing: Renewing { room: join_limit(memory) / 2 }
         ahead: if cold { Ahead { cold: true } } else { Ahead.for_files() }
     }
     let (before, was) = (if cold { fetched() } else { Option<u64>.None }, cold)
