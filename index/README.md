@@ -24,7 +24,7 @@ none of it. Searches borrow the snapshot. It remains valid across writes and eve
 store. A snapshot and its segment views must stay together with any cursors made from them.
 
 - `Store.open(dir: str) -> Store` and `store.snapshot() -> Snapshot` need `std.sys.Fs`, fail with `sic.index.Error`.
-  A search that finds most of its pages missing has the system read each one by itself from then on, since it asks ahead for what it
+  A search that finds nearly all of its pages missing has the system read each one by itself from then on, since it asks ahead for what it
   needs. Every other reader gets the pages around a missing one too. Joins, writes and searches each have mappings of their own, so
   none changes how another reads.
 - `Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false) -> Store` is for a caller with a log of its own, and spares
