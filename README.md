@@ -62,7 +62,7 @@ The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching the
 | A model for that inside the server | ✅ | ✅ | ✅ ¹ |
 | [Boolean search](boolean/README.md) with brackets, wildcards and distance | ✅ | ❌ | ✅ |
 | Boolean searches as they stand in Ovid, PubMed, Scopus and others | ✅ | ❌ | ❌ |
-| Runs as one program without anything else | ✅ | ✅ | ❌ |
+| Is a single file to install | ✅ | ✅ | ❌ |
 | Ranking by BM25, for questions | ✅ ² | ❌ | ✅ |
 | Finds other forms of an English word (*study*, *studies*) | ✅ ² | ❌ | ✅ |
 | The same in other languages | ❌ | ❌ | ✅ |
