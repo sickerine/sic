@@ -47,7 +47,10 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s.
 
-¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors. ² Many features at once, on a million books. None is wrong: 2 take a little longer than the limit of 1.5 s, and in 7 Meilisearch is the slow one, so that there's no whole answer to compare with. ³ 95 of 100 take less. These are searches asked for the first time, on one core. ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. One word is 11% slower, and `/ask` is in the next row.
+- ¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors.
+- ² Many features at once, on a million books. None is wrong: 2 take a little longer than the limit of 1.5 s, and in 7 Meilisearch is the slow one, so that there's no whole answer to compare with.
+- ³ 95 of 100 take less. These are searches asked for the first time, on one core.
+- ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. One word is 11% slower, and `/ask` is in the next row.
 
 ## What each can do
 
