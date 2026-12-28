@@ -82,6 +82,13 @@ It starts sic on Meilisearch's data, on a folder of something else, on data that
 
 It starts both programs some 480 times, with each option, variable and entry of the configuration file, good and bad, on data, dumps and folders of every kind, and ends them with each signal. It compares whether they run, what they end with, what they answer and which files they leave, and prints where that isn't the same. [not-tested.md](not-tested.md) says where it isn't to be.
 
+## Heads of requests and the log
+
+    server/heads.py MEILISEARCH BINARY
+    server/logs.py MEILISEARCH BINARY
+
+The first sends some 1,500 heads that are unusual or wrong, with every byte in each place, two hosts or two lengths, and compares the status and whether the connection ends. The second compares what `/logs/stream` tells of the same requests in both forms and for many targets.
+
 ## An hour of use
 
     server/endurance.py BINARY --minutes 60 --records 50000
