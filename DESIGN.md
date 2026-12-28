@@ -25,20 +25,22 @@ Each folder is a package of the workspace, and each may use only those above it.
 |---|---|
 | `dictionaries` | The words of languages that don't put spaces between them. |
 | `text` | Splits text into words the way charabia does: normalizing, scripts and languages, separators, dictionaries, stop words. Also finds words again in the original text, for highlighting and cropping. |
+| `packed` | Four interleaved lanes of integers in 128-value blocks, for the lists of `index`. |
+| `geo` | Shapes on Earth: what GeoJSON says, which of them meet an area, and the part of a segment that finds them. |
 | `documents` | Stored documents: a model learned from a sample, and each document as one short string of bits that can be read alone. |
+| `vector` | Vector storage, quantization and nearest neighbours. |
 | `index` | One index on disk: segments, the dictionary of words, postings with positions, columns for filtering and sorting, stored documents, writing, merging, snapshots. |
 | `filter` | The filter language, facet counts, facet search, sorting by value and by distance, distinct. |
-| `embed` | Turns text into vectors on the processor. |
-| `vector` | Vector storage, quantization, nearest neighbours and hybrid ranking. |
+| `format` | Marks what matched in the fields of a document, and crops them. |
 | `rhai` | Reads and runs scripts in Rhai, the language in which a function edits documents. |
 | `liquid` | Reads and fills in templates in Liquid, the language in which a document becomes a text for an embedder. |
+| `embed` | Turns text into vectors on the processor. |
 | `embedders` | Embedder settings, templates, fragments and calls to embedding services. |
-| `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
-| `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
-| `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
+| `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores. |
 | [`bm25`](bm25/README.md) | Optional question search and Boolean search over `index` postings. One scorer handles exact words and English word families, with block bounds and live collection statistics. |
 | [`boolean`](boolean/README.md) | Boolean searches as people write them for databases of literature: the language, and a plain way to answer them that checks the one in `bm25`. |
-| `packed` | Four interleaved lanes of integers in 128-value blocks, shared by the two index formats. |
+| `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
+| `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
 
 `conformance/` holds the comparison with Meilisearch and `bench/` the measurements. They may use other languages; the engine may not.
 
@@ -52,7 +54,7 @@ Each folder is a package of the workspace, and each may use only those above it.
 
 An index is a few immutable files, plus a manifest that says which of them count. A write makes a small segment; merging keeps their number low. What a segment has:
 
-- **Dictionary**: each block of 32 spellings starts with a whole word. The others keep only the suffix that changed. Exact lookup compares suffixes in place. The first word of every 128th block stays in memory so a lookup can go straight to a small group on disk. Each block records the letters and range of word lengths it covers. A typo search skips a block only when no spelling in it can match. This keeps the dictionary order that decides which spellings survive the cutoff.
+- **Dictionary**: each block of 32 spellings starts with a whole word. The others keep only the suffix that changed. Within a block the lengths and letters of all spellings come before what is known of their lists, so a search for typos reads only the former. Exact lookup compares suffixes in place. The first word of every 128th block stays in memory so a lookup can go straight to a small group on disk. Each block records the letters and range of word lengths it covers. A typo search skips a block only when no spelling in it can match. This keeps the dictionary order that decides which spellings survive the cutoff.
 - **Postings**: each block of up to 128 documents stores packed gaps or a bitmap, whichever takes less room. A skip gives the last row and the offsets of the block and its positions. The two list lengths tell the reader whether the offsets need two, four or eight bytes each. A count or an intersection can leave positions unread.
 - **Positions**: fields lie end to end, starting with the first searchable field. Lengths include holes left by punctuation, stop words and arrays, so the index keeps the word count separately when it differs. With several searchable fields a byte per row gives the first field's length or marks a longer value in the row. A search can then check the highest priority field with just the first occurrence, even if a word appears many times.
 - **Columns**: per filterable or sortable field, the distinct values in order and which documents have them.

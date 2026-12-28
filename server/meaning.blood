@@ -18,6 +18,11 @@ fn Wish.guide(w: Wish) -> Guide fails { sic.tasks.Error } {
     if w.ratio == 1.0 || blank { .Meaning } else { .Both }
 }
 
+/// Searching by a picture has to be switched on, whether or not the embedder could do it.
+fn Wish.check_media(w: Wish, on: sic.tasks.Features) fails { sic.tasks.Error } {
+    if w.media is .Some(_) { need_feature(on.multimodal, "multimodal", "passing `media` in a search query", "orgs/meilisearch/discussions/846")? }
+}
+
 /// What a search found, what rules did to each of its hits if they did anything, and the vector it went by.
 struct Finding {
     answer: sic.rank.Answer
@@ -103,17 +108,23 @@ fn Subject.vector_of(s: Subject, app: App, w: Wish, config: std.json.Value) -> V
 
 priv fn unembedded(why: str) -> sic.tasks.Error { sic.tasks.Error.new("vector_embedding_error", "Error while generating embeddings: $why") }
 
+@inline
+priv fn may_be(bits: [u64], doc: u32) -> bool { (bits[(doc >> 6).to_u64()] >> (doc & 63)) & 1 == 1 }
+
 /// Compares the vectors of all documents that may be found.
 fn Subject.compare_vectors(s: Subject, name: str, among: Chosen, mut search: sic.vector.Search) needs { std.sys.Fs } fails { sic.tasks.Error } {
     let snapshot: view sic.index.Snapshot = s.reader.snapshot
     let bits: Vec<u64> = []
-    let clustered = snapshot.attachment(name).is_some()
+    let near: Vec<bool> = [snapshot.has_near(i, name) for i in 0..snapshot.segments()]
+    // These are compared together once it's known which documents may be found.
+    let clustered = snapshot.attachment(name).is_some() || near.any({ x => x })
     let allowed: Vec<u64> = if clustered { Vec.filled<u64>(snapshot.windows() * 1024, 0) } else { [] }
     for n in 0..snapshot.windows() {
         let w = sic.index.Window.new(n)
         if !sic.filter.Documents.window<Chosen>(among, snapshot, w, mut bits) { continue }
         if clustered { for j in 0..1024 { allowed[n*1024+j] = bits[j] } }
         for i in 0..snapshot.segments() {
+            if near[i] { continue }
             let segment = snapshot.segment(i)
             let .Some(bytes) = segment.attachment(name) else { continue }
             if sic.vector.clustered(bytes) { continue }
@@ -135,8 +146,16 @@ fn Subject.compare_vectors(s: Subject, name: str, among: Chosen, mut search: sic
             let count = 0u64
             for word in allowed { count += word.popcount() }
             if count == 0 { return }
-            if count <= std.num.max(sic.vector.REFINEMENT, snapshot.len() / 32) { push_numbers(sic.index.Window.new(0), allowed, mut selected) }
-            snapshot.search_lists(name, mut search, selected) { d => (allowed[(d >> 6).to_u64()] >> (d & 63)) & 1 == 1 }?
+            if near.any({ x => x }) && !snapshot.search_near(name, mut search, count, { d => may_be(allowed, d) })? {
+                for i in 0..near.len() {
+                    if !near[i] { continue }
+                    let segment = snapshot.segment(i)
+                    search.scan(sic.vector.Part.open(segment.attachment(name) ?? [])?, 0, 4294967296) { d => may_be(allowed, d) && segment.owns(d) }?
+                }
+            }
+            if snapshot.attachment(name).is_none() { return }
+            if count <= std.num.max(sic.vector.REFINEMENT, snapshot.len() / 32) { sic.filter.push_documents(allowed, sic.index.Window.new(0), mut selected) }
+            snapshot.search_lists(name, mut search, count, selected) { d => may_be(allowed, d) }?
         } catch { x => fail sic.tasks.Error.new(x.code, x.why) }
     }
 }
@@ -156,8 +175,8 @@ fn segment_with(s: sic.index.Snapshot, number: u32, name: str) -> Option<u64> {
 
 /// The vectors of a document as `_vectors` shows them for one embedder. `kept` is what the document itself has for that.
 fn Pick.stored_vectors(pick: Pick, s: sic.index.Snapshot, number: u32, name: str, kept: std.json.Value) -> std.json.Value {
-    if (try pick.again.get(name)) is .Ok(rows) {
-        if (try rows.get(number)) is .Ok(row) { return sic.vector.generated(row) }
+    if pick.again.get_view(name) is .Some(rows) {
+        if rows.get_view(number) is .Some(row) { return sic.vector.generated(row.view_of()) }
     }
     // Those of another length than the embedder's are only in the document.
     let unfit = member(kept, "unfit")
@@ -191,19 +210,9 @@ fn Subject.numbers(s: Subject, among: Chosen) -> Vec<u32> {
     let out: Vec<u32> = []
     for n in 0..snapshot.windows() {
         let w = sic.index.Window.new(n)
-        if sic.filter.Documents.window<Chosen>(among, snapshot, w, mut bits) { push_numbers(w, bits, mut out) }
+        if sic.filter.Documents.window<Chosen>(among, snapshot, w, mut bits) { sic.filter.push_documents(bits, w, mut out) }
     }
     out
-}
-
-fn push_numbers(w: sic.index.Window, bits: [u64], mut out: Vec<u32>) {
-    for i in 0..bits.len() {
-        let left = bits[i]
-        while left != 0 {
-            out.push(w.start + (i * 64).to_u32() + left.trailing_zeros().to_u32())
-            left &= left - 1
-        }
-    }
 }
 
 /// The rules that sort before closeness does, whether closeness counts at all, and the rules after it.
@@ -261,7 +270,7 @@ fn Subject.by_meaning(s: Subject, w: Wish, config: std.json.Value, vector: [f32]
     if !plain {
         rows.sort_by { x, y =>
             let how = b.order(snapshot, before, x, y)
-            if how == .Equal { how = compare_groups(groups.lookup(x), groups.lookup(y)) }
+            if how == .Equal { how = compare_precedence(groups.lookup(x), groups.lookup(y)) }
             if how == .Equal { how = b.order(snapshot, after, x, y) }
             if how == .Equal { x.cmp(y) } else { how }
         }
@@ -275,9 +284,9 @@ fn Subject.by_meaning(s: Subject, w: Wish, config: std.json.Value, vector: [f32]
     while i < rows.len() && !cut {
         let d = rows[i]
         let full = hits.len() >= need
-        // Documents that tie with the last one on the page are looked at together with it.
-        let tied = b.distinct is .Some(_) && i > 0 && b.order(snapshot, before, rows[i - 1], d) == .Equal
-            && compare_groups(groups.lookup(rows[i - 1]), groups.lookup(d)) == .Equal && b.order(snapshot, after, rows[i - 1], d) == .Equal
+        // Documents that tie with the last one on the page are looked at together with it. Without any rule none do.
+        let tied = b.distinct is .Some(_) && i > 0 && (close || !before.is_empty() || !after.is_empty()) && b.order(snapshot, before, rows[i - 1], d) == .Equal
+            && compare_precedence(groups.lookup(rows[i - 1]), groups.lookup(d)) == .Equal && b.order(snapshot, after, rows[i - 1], d) == .Equal
         if full && !tied { break }
         let score = if close { scores.lookup(d) ?? 0.0 } else { 1.0 }
         if b.threshold is .Some(least) {
@@ -327,27 +336,34 @@ priv fn Bounds.order(b: Bounds, s: sic.index.Snapshot, rules: [str], x: u32, y: 
     .Equal
 }
 
-/// The closest first, and those without a vector last.
-priv fn compare_groups(a: Option<u64>, b: Option<u64>) -> Ordering {
-    let .Some(x) = a else { return if b is .Some(_) { .Greater } else { .Equal } }
-    let .Some(y) = b else { return .Less }
-    x.cmp(y)
-}
-
 /// One half of a search, by words or by meaning. If they're asked for, all documents that were found go to `some`.
 fn Subject.half(s: Subject, w: Wish, guide: Guide, config: std.json.Value, q: sic.rank.Query, vector: [f32], b: Bounds, all: bool, mut some: Chosen) -> sic.rank.Answer needs { std.sys.Fs } fails { sic.tasks.Error } {
     if guide == .Meaning { return s.by_meaning(w, config, vector, b, b.among(), all, mut some)? }
     let memory = sic.filter.Memory.new()
     defer sic.filter.Memory.close(move memory)
     let source: sic.rank.Reader<Lens> = sic.rank.Reader { snapshot: s.reader.snapshot, tokenizer: s.tuned.splitter, columns: Lens { filter: b.finder.clone(), found: memory, sort: b.sort.clone() } }
-    let first: sic.rank.Query = q.clone()
-    first.offset = 0
-    first.limit = b.skip + b.take
-    if b.paged { first.page = .Some(1); first.per_page = .Some(first.limit) }
+    let first = b.from_start(q)
     if !all { return sic.rank.search(source, s.tuned.rank, first) }
     let (answer, found) = sic.rank.matching(source, s.tuned.rank, first) { x, docs => some.add(x, docs) }
     if found is .Some(f) { f.each(s.reader.snapshot) { x, docs => some.add(x, docs) } }
     answer
+}
+
+/// The same query for all hits up to the end of the page.
+priv fn Bounds.from_start(b: Bounds, q: sic.rank.Query) -> sic.rank.Query {
+    let first = q.clone()
+    first.offset = 0
+    first.limit = b.skip + b.take
+    if b.paged { first.page = .Some(1); first.per_page = .Some(first.limit) }
+    first
+}
+
+/// How far the half by words got, for what it marks in the hits of both.
+priv fn Subject.lacking(s: Subject, q: sic.rank.Query, b: Bounds, words: sic.rank.Answer) -> Option<sic.rank.Lacking> needs { std.sys.Fs } {
+    let memory = sic.filter.Memory.new()
+    defer sic.filter.Memory.close(move memory)
+    let source: sic.rank.Reader<Lens> = sic.rank.Reader { snapshot: s.reader.snapshot, tokenizer: s.tuned.splitter, columns: Lens { filter: b.finder.clone(), found: memory, sort: b.sort.clone() } }
+    sic.rank.lacking(source, s.tuned.rank, b.from_start(q), words)
 }
 
 /// Mixes what the words of a search find with what's closest to its vector. The vector isn't needed if the words do well enough.
@@ -361,7 +377,7 @@ fn Subject.by_both(s: Subject, app: App, w: Wish, config: std.json.Value, q: sic
     let mine = Chosen {}
     let first = if moves is .Some(m) { s.steered(w, .Words, config, q, [], whole, m, mut mine)? } else { Finding { answer: s.half(w, .Words, config, q, [], whole, all || narrowed, mut mine)? } }
     let words: view sic.rank.Answer = first.answer
-    let lacking = words.lacking()
+    let lacking: Option<sic.rank.Lacking> = if w.format is .Some(_) { s.lacking(q, whole, words) } else { .None }
     let scores: Vec<sic.vector.Hit> = [sic.vector.Hit { doc: h.doc, score: h.score } for h in words.hits]
     let vector: Option<Vec<f32>> = .None
     if !sic.vector.enough(scores, w.ratio, count) {
@@ -385,7 +401,7 @@ fn Subject.by_both(s: Subject, app: App, w: Wish, config: std.json.Value, q: sic
     let near = Finding { answer: sic.rank.Answer {} }
     if moves is .Some(m) {
         let left = if excluding { m.finder.and(sic.filter.Finder.of(snapshot, s.numbers(among ?? Chosen {}))) } else { m.finder.clone() }
-        near = s.steered(w, .Meaning, config, q, v, whole, Moves { finder: left, pins: m.pins.clone(), scales: m.scales.clone() }, mut mine)?
+        near = s.steered(w, .Meaning, config, q, v, whole, Moves { finder: left, pins: m.pins.clone(), scales: m.scales.clone(), parts: m.parts }, mut mine)?
     } else { near.answer = s.by_meaning(w, config, v, whole, among, narrowed, mut mine)? }
     let left = near.ranked(0, 0, 0, b.sort, snapshot, w.ratio.to_f64(), true, true)
     let right = first.ranked(0, 0, 0, b.sort, snapshot, (1.0f32 - w.ratio).to_f64(), true, true)

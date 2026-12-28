@@ -21,7 +21,7 @@ pub fn Cache.find(c: Cache, s: sic.index.Snapshot, clause: Clause, finder: Optio
     let set = held.acquire(s)
     defer held.put(move set)
     let q = Prepared.new(s, clause, true)
-    Prepared.run(move q, s, finder, cold, [f.table() for f in set.files], k, false, searches).found
+    Prepared.run(move q, s, finder, cold, [set.files[i].table(s, i) for i in 0..set.files.len()], k, false, searches).found
 }
 
 /// Like `find`, for a clause whose parts are the words of a question, one after another, with the scores that `ask` gives them.
@@ -34,8 +34,9 @@ pub fn Cache.find_words(c: Cache, s: sic.index.Snapshot, words: Question, clause
     defer held.put(move set)
     let q = Prepared.new(s, clause, true)
     q.times = words.times.clone()
+    let roots = words.words.keys_view()
     if clause is .All { parts } | .Any { parts } | .Least { parts, .. } {
-        let (list, bits) = (Posting {}, Vec.new<u64>())
+        let list = Posting {}
         for i in 0..parts.len() {
             let .Word { spellings, .. } = parts[i] else { continue }
             if spellings.len() < 2 { continue }
@@ -43,25 +44,32 @@ pub fn Cache.find_words(c: Cache, s: sic.index.Snapshot, words: Question, clause
             q.census.df[i] = 0
             for j in 0..s.segments() {
                 list.open(s.segment(j), spellings)
-                q.census.df[i] += list.frequency(s.segment(j), mut bits)
+                q.census.df[i] += held.frequency(j, s.segment(j), roots[i], list)
             }
         }
     }
-    Prepared.run(move q, s, finder, cold, [f.table() for f in set.files], k, false, searches).found
+    Prepared.run(move q, s, finder, cold, [set.files[i].table(s, i) for i in 0..set.files.len()], k, false, searches).found
 }
 
 /// The words that a clause looks up.
 priv fn Clause.words(c: Clause) -> Vec<sic.index.ReadWord> {
     let out: Vec<sic.index.ReadWord> = []
-    c.each_word() { word, prefix => out.push(sic.index.ReadWord { word: word.clone(), prefix, edits: 0 }) }
+    c.each_word() { word, prefix, follows => out.push(sic.index.ReadWord { word: word.clone(), prefix, edits: 0, follows }) }
     out
 }
 
-priv fn Clause.each_word(c: Clause, emit: (str, bool) -> ()) {
+priv fn Clause.each_word(c: Clause, emit: (str, bool, bool) -> ()) {
     match c {
-        .Word { spellings, .. } => for w in spellings { emit(w, false) }
-        .Beginning { start, .. } => emit(start, true)
-        .Phrase { parts, .. } => for p in parts { for w in p.spellings { emit(w, p.beginning) } }
+        .Word { spellings, .. } => for w in spellings { emit(w, false, false) }
+        .Beginning { start, .. } => emit(start, true, false)
+        .Phrase { parts, fields } => {
+            let next = std.u32.MAX
+            for p in parts {
+                let one = fields.is_empty() && !p.beginning && p.spellings.len() == 1
+                for w in p.spellings { emit(w, p.beginning, one && p.at.to_u32() == next) }
+                next = if one { p.at.to_u32() + 1 } else { std.u32.MAX }
+            }
+        }
         .Near { left, right, .. } => { left.view().each_word(emit); right.view().each_word(emit) }
         .All { parts } | .Any { parts } | .Least { parts, .. } => for p in parts { p.each_word(emit) }
         .Not { inner } => inner.view().each_word(emit)
@@ -190,9 +198,9 @@ pub fn matches(s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.
 
 /// Asks for the places of words in all rows that can't do without them, so that the search waits for the disk once and not for
 /// one page after another.
-priv fn scout(trees: [Tree], mut work: Vec<Work>, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>) needs { std.sys.Fs } {
+fn scout(trees: [Tree], mut work: Vec<Work>, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, absent: bool = false) needs { std.sys.Fs } {
     // The store may be cold in other parts only.
-    let absent = false
+    let absent = absent
     for i in 0..trees.len { if trees[i].checks[trees[i].top] && work[i].absent(trees[i], s.segment(i), trees[i].top) { absent = true; break } }
     if !absent { return }
     let a = Asker {}
@@ -234,7 +242,7 @@ priv struct Share {
     marked: Vec<(u64, u64, Vec<u64>)> = []
 }
 
-priv struct Outcome {
+struct Outcome {
     found: Found = Found {}
     marked: Vec<Vec<u64>> = []
 }
@@ -337,21 +345,18 @@ priv fn Scan.help(p: Scan, work: [Work], searches: std.sync.Atomic<u64>, next: s
 /// The table for ranking by very many words, if nothing else counts for the score.
 priv fn long_points(trees: [Tree], work: [Work], scale: Scale, weights: [f32]) -> Option<Points> {
     if weights.len <= LONG || weights.len > MOST_LISTS { return .None }
-    let most = Vec.filled<u64>(weights.len, 0)
     for i in 0..trees.len {
         let all = 0u64
-        for (leaf, node) in trees[i].leaves {
+        for (_, node) in trees[i].leaves {
             let .Words { set } = trees[i].nodes[node] else { return .None }
-            let lists = work[i].sets[set].lists()
-            most[leaf] = std.num.max(most[leaf], lists)
-            all += lists
+            all += work[i].sets[set].lists()
         }
         if all > MOST_LISTS { return .None }
     }
-    .Some(Points.new(scale, weights, most))
+    .Some(Points.new(scale, weights))
 }
 
-priv fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, cold: bool, tables: [Table], k: u64, mark: bool, searches: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
+fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, cold: bool, tables: [Table], k: u64, mark: bool, searches: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
     let Prepared { clause, trees, work, census, times } = move q
     if trees.is_empty() { return Outcome {} }
     if cold { scout(trees, mut work, s, finder) }
@@ -397,24 +402,29 @@ priv fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic
     out
 }
 
-/// Sets how often a leaf is in each of the rows.
+/// Sets how often a leaf is in each of the rows, which are in order.
 fn Work.tally(mut w: Work, t: Tree, x: Place, n: u64, rows: [u32], mut counts: Vec<u32>) {
     if t.nodes[n] is .Words { set } { w.sets[set].count(x.part, x.from, rows, mut counts); return }
-    if w.known[n].tell(x.from, rows, mut counts) { return }
-    let grid = w.swept(t, x, n, rows.len())
-    let found = w.times(t, x, n, rows, false, grid)
-    for i in 0..rows.len { counts[i] = found[i] }
+    let (left, which) = (Vec.new<u32>(), Vec.new<u32>())
+    w.known[n].tell(x.from, rows, mut counts, mut left, mut which)
+    if left.is_empty() { return }
+    let grid = w.swept(t, x, n, left.len())
+    let found = w.times(t, x, n, left, false, grid)
+    for i in 0..left.len() { counts[which[i].to_u64()] = found[i] }
     w.numbers.push(move found)
 }
 
-/// Copies what's known of these rows. False if something isn't.
-priv fn Known.tell(k: Known, from: u32, rows: [u32], mut counts: Vec<u32>) -> bool {
-    if k.from != from { return false }
+/// Copies what's known of these rows. The others go into `left`, and into `which` which of all they are.
+priv fn Known.tell(k: Known, from: u32, rows: [u32], mut counts: Vec<u32>, mut left: Vec<u32>, mut which: Vec<u32>) {
     let j = 0u64
     for i in 0..rows.len {
-        while j < k.rows.len() && k.rows[j] < rows[i] { j += 1 }
-        if j == k.rows.len() || k.rows[j] != rows[i] { return false }
-        counts[i] = k.counts[j]
+        let row = rows[i]
+        if k.from != from || (!k.asked.is_empty() && k.asked[((row - from) >> 6).to_u64()] & (1u64 << (row & 63).to_u64()) == 0) {
+            left.push(row)
+            which.push(i.to_u32())
+            continue
+        }
+        while j < k.rows.len() && k.rows[j] < row { j += 1 }
+        counts[i] = if j < k.rows.len() && k.rows[j] == row { k.counts[j] } else { 0 }
     }
-    true
 }

@@ -24,10 +24,11 @@ none of it. Searches borrow the snapshot. It remains valid across writes and eve
 store. A snapshot and its segment views must stay together with any cursors made from them.
 
 - `Store.open(dir: str) -> Store` and `store.snapshot() -> Snapshot` need `std.sys.Fs`, fail with `sic.index.Error`.
-- `Store.open_logged(dir: str, records: [std.bytes.Bytes]) -> Store` is for a caller with a log of its own, and spares
+- `Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false) -> Store` is for a caller with a log of its own, and spares
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
-  records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
+  records needless. Give all others back in order when you open the index again, for most only say what changed since
+  the one before. `store.settle()` makes it safe
   without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
   close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
@@ -52,7 +53,9 @@ store. A snapshot and its segment views must stay together with any cursors made
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
   cancellation of the current write, which fails with `aborted` before publication.
 - Leave `b.primary` unset to keep the current key or infer it from the first object.
-  `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed.
+  `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed. If only columns are to come
+  or go, it writes each segment once more with the same keys, documents, words and vectors, and reads the documents
+  only for the new columns. See [recolumn.blood](recolumn.blood).
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
@@ -114,7 +117,7 @@ s.prefetch_model(all: bool = true)                    // The whole model for a l
 ```
 
 `prefetch_model` starts the reads for decoding hits while the search is still ranking them. `prefetch_documents` requests
-the records once their numbers are known. Both only ask the kernel and never change what a search finds. Where one read tells the place of the next,
+the records once their numbers are known. They only ask the kernel and never change what a search finds. Opening an index does the same for what it checks. Where one read tells the place of the next,
 they do one step for all words in all segments before the next step, and ask for at most 128 MB in one. `sic.rank.ahead` says which of the first
 three a search needs.
 
@@ -159,6 +162,7 @@ p.may_start(s: Snapshot, w: Window, field: u16) -> bool
 p.possible_whole(s: Snapshot, w: Window) -> Vec<u64>
 p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
 p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0) -> Vec<u64>
+p.might_fill(s: Snapshot, w: Window, field: Option<u16>, at: u64, count: u64, mut bits: Vec<u64>)
 p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool, bits: [u64] = [], last: u16 = 0) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
@@ -230,8 +234,10 @@ at position zero in any field. Two different occurrences can supply these,
 even when one is a prefix extension. `starts_in` checks both conditions
 exactly, optionally accepting positions up to and including `max`.
 `possible_whole` keeps blocks that may contain a match in a one-word
-field. Pass candidate sets to `counted` to check the fields and positions
-of the surviving rows.
+field. `might_fill` checks the offsets and first field span for the requested
+position, field length and optional field. A different occurrence can
+supply each one. It leaves the mask alone for several spellings in one
+piece. Pass the survivors to `counted` for their fields and positions.
 
 For lists of at least 128 documents, SEG8 uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
@@ -275,6 +281,39 @@ the window, parking at the next match. `hits.docs: Vec<u32>` is in ascending ord
 positions, `window` to get a whole union with positions at once. For a stream of
 (document, field, position) use `visit`. For distinct input words, `tagged` streams
 (document, input word index, field, position) in document order. Both advance as for `window`.
+
+### Counts of adjacent words
+
+A segment with at least 200,000 rows may have a `\0pairs` attachment after the
+word section. A missing pair says nothing. A listed pair with no rows rules out
+that order of those words. Search can always fall back to positions. Each hit
+counts places where the second word follows the first by one in the same
+field. Positions already include the gaps between array entries. Repeated words,
+fields specified by the query, alternative spellings and gaps still use positions.
+
+The writer considers distinct words in decreasing order of the product of their
+row counts. It keeps both orders for up to 14 pairs whose product divided by
+the segment's row count is at least 200,000. It stops before the first pair that
+would take more than one byte per row or 64 MiB in all. A join chooses and counts
+again on the rows that survive it. A final join has at most 7/8 of 4 GiB and
+needs at least 39 bytes per input row. At that upper bound of about 96 million
+rows, the 64 MiB limit is the tighter one. Later deletions leave the list and
+its row count alone. Readers apply the snapshot's mask of live rows.
+
+All numbers are little-endian. The first two u32s are version 1 and the number
+of ordered pairs. Unknown versions mean no lists. Each 32-byte directory entry
+has two u64 word list offsets (`docs` from the start of the word section),
+a u64 offset from the start of the attachment, then the list length in bytes
+and the number of matching rows as u32s. Entries are sorted by the two word
+offsets. The length is zero exactly when the count is zero.
+
+Each nonempty list begins with a u32 byte offset from the list and a u32 hit
+count per 65,536 local rows. Each stretch ends at the next offset or the list
+end. An empty stretch occupies no bytes. Below 4,096 hits, sorted u16 offsets
+identify the rows within the stretch. Otherwise 1,024 u64s hold their bits,
+with zeros past the last row. Then come u64s of unary counts, low bit first,
+one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
+are set. The segment's block checksums cover the whole attachment.
 
 ## Columns
 
@@ -332,21 +371,33 @@ can skip that work. Merges copy the live vector rows in document order.
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model.
+A model written before SIC.S9.1 is only read. New records do without one until
+there are enough of them, or until the next quiet moment, when the index learns a
+new model once. Merges then write older records with it too, and the older model
+goes when no segment has it anymore.
 The immutable model file belongs to the generation and all its segments.
 
-Segments have no checksum yet. Opening one checks its size, its format and where its
-sections are, not what's in them. So a damaged one can give wrong answers or end the
-server, and a join copies the damage. Shared files and the manifest have one.
+A segment has a checksum of each 16 KB of it. A join compares all it copies and fails with
+the segment's number and the damaged place, so damage never gets into a new segment. The
+damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
+one compares its end, the checksums themselves and the starts of its directories, not the rest:
+that would mean reading the whole index. Searches don't compare anything, so a damaged segment
+can still give wrong answers or end the server. Segments of SIC.SEG8 and before have no
+checksums, and a join copies what's damaged in them. Shared files and the manifest have one each.
+The lists beside exact vectors (near.blood) end with one too, but it only shows that the file belongs
+to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
+change a score, because those come from the vectors in the segment, and a join makes the lists anew.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
 A table cannot change while any lists depend on it. Each detail file belongs
-to one segment and is published in the same manifest with its checksum.
+to one segment and is published in the same manifest with its checksum, which
+covers those of its blocks. Opening it doesn't read the rest.
 A small commit leaves its syncs to the caller's log too, and room for a
-merge counts it. Segments with such lists start with SEV8 and NUV8, which
-older versions refuse to open; all others are as they were.
+merge counts it.
 Updates with unchanged text reuse both records. A merge drops removed
-rows in both files in the same order. For these vectors the document
+rows in both files in the same order, and gives a segment that outgrew the
+shared lists its own. For these vectors the document
 reader returns empty component lists internally. The server regenerates
 the actual values from the stored document only when requested.
 `s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
@@ -369,6 +420,20 @@ merge releases its unpublished files before returning `no_space_left_on_device`.
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
 segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
+
+## Dictionaries
+
+In each group of 32 spellings the lengths come first, then the letters, then the list headers, as
+[dictionary.blood](dictionary.blood) describes bit by bit. In SIC.SEG8 and before, each spelling's lengths,
+letters and list header are together. They stay readable next to new ones, and joining always writes the new layout.
+
+Lists of more than 128 rows start with skips. Each skip holds the last row, the ends of the two
+blocks and a byte bounding the word's BM25 score, as described in [lists.blood](lists.blood).
+The rounded lengths and segment totals come just before the count table, as described in
+[word_stats.blood](word_stats.blood).
+
+Damage inside a group shows only when it's read or joined: if its lengths can't be right, a search finds no more
+words in that segment.
 
 ## Space on disk
 

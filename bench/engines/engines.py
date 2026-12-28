@@ -46,6 +46,12 @@ def batches(file, size):
             yield part
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Engine:
     command, port, ready, able = None, 7900, "/", set()
     headers = {}
@@ -585,6 +591,7 @@ class Meilisearch(Engine):
 
     def __init__(self, *a):
         super().__init__(*a)
+        self.port = self.port or free_port()
         self.command = [self.program, "--db-path", self.data, "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--http-payload-size-limit", "100GiB"]
 
     def field(self, f):
@@ -621,7 +628,19 @@ class Meilisearch(Engine):
 
 
 class Sic(Meilisearch):
-    port, program = 7907, f"{APPS}/sic/sic"
+    port, program = None, f"{APPS}/sic/sic"  # a free port, so that several can be measured at once
+
+    def settle(self, limit=600):
+        """Waits until the server has done next to nothing for two seconds, and returns the moment that began. It can pause before it
+        merges what is left, which its stats tell. Without room on the disk that never happens, so `limit` seconds of rest are the end."""
+        idle, before = machine.now(), self.group.cpu()
+        while True:
+            time.sleep(2)
+            if self.group.cpu() - before >= 0.02:
+                idle = machine.now()
+            elif machine.now() - idle > limit or not self.http.ask("GET", "/indexes/docs/stats?showInternalDatabaseSizes=true").get("segmentsToMerge", 0):
+                return idle
+            before = self.group.cpu()
 
 
 ENGINES = {c.__name__.lower(): c for c in (Elasticsearch, Tantivy, Quickwit, Typesense, Manticore, Vespa, Meilisearch, Sic)}

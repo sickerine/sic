@@ -1,0 +1,212 @@
+namespace sic.index
+
+// Fields that are filtered or sorted by are often added to an index that's there already, or taken away. Only the columns
+// change then. So each segment is written once more in the format it has, with its keys, documents, words and vectors as
+// they are. Like a join, this compares what it copies with the segment's sums and fails if it's damaged.
+
+/// The rows of a segment that are read at once by a worker, and the new columns that came out.
+priv struct Portion { from: u32, to: u32, columns: Vec<EncodedColumn> = [] }
+
+/// Gives all segments the columns of the current settings. `before` are those they were made with.
+fn Writer.recolumn(mut w: Writer, mut st: Generation, store: Store, before: Settings, memory: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let (now, names) = (st.info.settings.clone(), st.info.names.clone())
+    let all: Vec<u16> = [i.to_u16() for i in 0..names.len() if now.column(names[i])]
+    let new: Vec<u16> = [f for f in all if !(before.column(names[f.to_u64()]) && before.same_column(now, names[f.to_u64()]))]
+    for i in 0..st.info.pieces.len() {
+        store.check(w.stops)?
+        if new.is_empty() && !st.segment(i).has_others(all) { continue }
+        let path = segment_path(store.dir, st.info.next)
+        let file = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+        let out = Output { file: move file, sums: Sums {} }
+        let size = match try w.rewrite(st, store, i, all, new, memory, mut out) {
+            .Ok(n) => n,
+            .Err(e) => { std.sys.AtomicFile.abort(Output.into_file(move out)); fail e },
+        }
+        let written = Output.into_file(move out)
+        if st.is_late(size) { finish_part(path, move written, false)? } else {
+            w.files.push_linear(name_part(path, move written)?)
+            if w.files.len() >= 8 { w.sync_files()? }
+        }
+        let piece = st.info.pieces[i].clone()
+        for a in mut st.info.assets { if a.owner == .Some(piece.id) { a.owner = .Some(st.info.next) } }
+        piece.id = st.info.next
+        piece.bytes = size
+        st.install(path, move piece)?
+        // It takes the place of the one it was made from.
+        let last = st.files.len() - 1
+        st.info.pieces.swap(i, last)
+        st.files.swap(i, last)
+        let _ = try st.info.pieces.pop()
+        if (try st.files.pop_linear()) is .Ok(old) { MappedPiece.close(move old) }
+    }
+}
+
+/// Whether it has a column of another field than these, which are in order.
+priv fn Segment.has_others(s: Segment, fields: [u16]) -> bool {
+    let found = 0u64
+    for f in fields { if s.column_span(f).is_some() { found += 1 } }
+    let count = 0u64
+    s.each_column { _ => count += 1 }
+    count != found
+}
+
+// Writes the segment with all these columns, of which some are new, and returns its size.
+priv fn Writer.rewrite(w: Writer, st: Generation, store: Store, i: u64, all: [u16], new: [u16], memory: u64, mut out: Output)
+    -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let s = st.segment(i)
+    let (columns, words, vectors) = (s.columns_start(), s.words_start(), s.vectors_start())
+    w.pass_on(store, st, i, 0, columns, mut out)?
+    let list = ColumnList {}
+    let next = 0u64
+    let left = new
+    while next < all.len {
+        // As many new ones at a time as there's memory for.
+        let portions: Vec<Portion> = if left.is_empty() { [] } else { w.portions(st, store, i, left, memory)? }
+        let made = if portions.is_empty() { 0u64 } else { portions[0].columns.len() }
+        let end = if made == left.len { all.len } else { position(all, left[made]) }
+        let costs: Vec<u64> = [join_cost_of(portions, k) for k in 0..made]
+        let done: Vec<std.bytes.Bytes> = []
+        while done.len() < made {
+            let from = done.len()
+            done.append_move(std.tasks.par_map_dynamic(left[from..from + as_many(costs[from..], memory)], 1, { field => whole_column(portions, field) }))
+        }
+        let k = 0u64
+        for field in all[next..end] {
+            if k < made && left[k] == field {
+                if !done[k].is_empty() {
+                    list.add(field, done[k].len())
+                    out.write(done[k])?
+                }
+                k += 1
+            } else if s.column_span(field) is .Some((from, to)) {
+                list.add(field, to - from)
+                w.pass_on(store, st, i, columns + from, columns + to, mut out)?
+            }
+        }
+        left = left[made..]
+        next = end
+    }
+    let bytes = std.bytes.Bytes.new()
+    list.finish(mut bytes)
+    let start = columns + list.size + bytes.len()
+    out.write(bytes)?
+    w.pass_on(store, st, i, words, body_end(s.file), mut out)?
+    let (documents, end) = (s.docs_start(), start + vectors - words)
+    bytes.clear()
+    let size = out.sums.size
+    if summed(s.format()) {
+        let piece = st.info.pieces[i].clone()
+        piece.id = st.info.next
+        piece.finish(mut out.sums, documents, columns, start, end, s.format(), mut bytes)
+    } else {
+        bytes.push_bytes(s.file[s.file.len() - FOOTER..])
+        bytes.put_u64_le(16, start)
+        bytes.put_u64_le(24, end)
+    }
+    out.file.write_all(bytes) catch { e => fail io(e) }
+    size + bytes.len()
+}
+
+priv fn position(fields: [u16], field: u16) -> u64 { fields.find_index({ f => f == field }) ?? fields.len }
+
+// Copies these bytes of a segment if they're what was written.
+priv fn Writer.pass_on(w: Writer, store: Store, st: Generation, i: u64, from: u64, to: u64, mut out: Output)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let at = from
+    while at < to {
+        store.check(w.stops)?
+        let end = std.num.min(to, at + (8 << 20))
+        st.compare(i, at, end)?
+        out.write(st.files[i].file.view_of()[at..end])?
+        at = end
+    }
+}
+
+// The columns of the first of some fields, for some rows at a time. How many fields depends on the memory they take, but it's
+// at least one, and each portion has an entry for each, which is empty if no row has the field.
+priv fn Writer.portions(w: Writer, st: Generation, store: Store, i: u64, fields: [u16], memory: u64)
+    -> Vec<Portion> needs { std.tasks.Tasks } fails { Error } {
+    let s = st.segment(i)
+    let width = std.tasks.Tasks.width()
+    let rows = std.num.clamp(w.budget / (4 * width) * s.docs.to_u64() / (s.record_size() + 1), 256, 65536)
+    let out: Vec<Portion> = []
+    let sizes = Vec.filled<u64>(fields.len, 0)
+    let count = fields.len
+    let from = 0u64
+    while from < s.docs.to_u64() {
+        store.check(w.stops)?
+        let some: Vec<Portion> = []
+        while from < s.docs.to_u64() && some.len() < 2 * width {
+            let to = std.num.min(s.docs.to_u64(), from + rows)
+            some.push(Portion { from: from.to_u32(), to: to.to_u32() })
+            from = to
+        }
+        let done = std.tasks.par_map_dynamic(some, 1, { p => try st.read_columns(i, p, fields[..count]) })
+        for answer in move done {
+            let p = match move answer { .Ok(p) => move p, .Err(e) => fail e }
+            for k in 0..p.columns.len() { sizes[k] += p.columns[k].bytes.len() }
+            out.push(move p)
+        }
+        let total = 0u64
+        for k in 0..count { total += sizes[k] }
+        while count > 1 && total > join_limit(memory) / 4 { count -= 1; total -= sizes[count] }
+        for p in mut out { p.columns.truncate(count) }
+    }
+    out
+}
+
+priv fn Generation.read_columns(st: Generation, i: u64, p: Portion, fields: [u16]) -> Portion fails { Error } {
+    let s = st.segment(i)
+    let model = st.model_for(i)?
+    let m = Manifest.new()
+    m.settings = st.info.settings.clone()
+    m.settings.searchable = []
+    m.names = st.info.names.clone()
+    m.counts = Vec.filled<u64>(m.names.len(), 0)
+    let known = Fields.new(m.names)
+    let x = Extract.new(m.settings, true)?
+    x.only = fields.to_vec()
+    // The top fields that can have their values in them.
+    let pick = sic.documents.Selection.new([n.clone() for n in m.names if fields.any({ f => matches_field(st.info.names[f.to_u64()], n) })])
+    let (json, doc) = (std.bytes.Bytes.new(), std.json.Doc.new())
+    for local in p.from..p.to {
+        if !s.alive(local) { continue }
+        let (decoder, record) = s.stored(local, model)?
+        try { decoder.fields(record, mut pick, mut json)? } catch { _ => fail damaged("document record") }
+        if json.len() == 2 { continue }
+        parse_object(mut doc, json)?
+        x.row(mut known, mut m, local - p.from, s.global(local), s.key(local), doc.root(), [])?
+    }
+    if m.names.len() != st.info.names.len() { fail damaged("field name") }
+    let out = Portion { from: p.from, to: p.to }
+    for f in fields {
+        let c = EncodedColumn { field: f }
+        if (try x.numbers.binary_search(f)) is .Ok(k) {
+            x.columns[k].end()
+            if !x.columns[k].docs.is_empty() || !x.columns[k].bare.is_empty() { x.columns[k].finish(p.to - p.from, mut c.bytes) }
+        }
+        out.columns.push(move c)
+    }
+    out
+}
+
+/// About how much memory it takes to make one column of those of the portions.
+priv fn join_cost_of(portions: [Portion], k: u64) -> u64 {
+    let cost = 0u64
+    for p in portions { if !p.columns[k].bytes.is_empty() { cost += Column.open(p.columns[k].bytes).join_cost(p.columns[k].bytes.len()) } }
+    cost
+}
+
+// A column for all rows from those of the portions, or nothing if no row has the field.
+priv fn whole_column(portions: [Portion], field: u16) -> std.bytes.Bytes {
+    let k = position([c.field for c in portions[0].columns], field)
+    let (all, runs) = (ColumnMerge.new(0, portions.len), Vec.new<Stretch>())
+    for i in 0..portions.len {
+        let p = portions[i]
+        runs.push(Stretch { piece: i, local: 0, first: p.from, count: p.to - p.from })
+        if !p.columns[k].bytes.is_empty() { all.add(i, Column.open(p.columns[k].bytes), false) }
+    }
+    let out = std.bytes.Bytes.new()
+    if !all.columns.is_empty() { all.write(runs, mut out) }
+    out
+}

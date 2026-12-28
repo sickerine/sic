@@ -1,0 +1,236 @@
+namespace sic.index
+
+// What the columns say about a field of a document. A segment may have one just for its removed rows, which says no more than none.
+priv fn told(s: Snapshot, doc: u32, name: str) -> str fails { Error } {
+    let .Some(field) = s.field(name) else { return "no no no" }
+    let p = s.place(doc) ?? fail damaged("missing document")
+    let .Some(bytes) = s.segment(p.piece).column_bytes(field) else { return "no no no" }
+    let c = Column.open(bytes)
+    let (lo, hi) = c.of(p.local)
+    let out: Vec<str> = []
+    for e in lo..hi { if c.entry(e) < c.values {
+        let w = c.walk(c.entry(e))
+        out.push(if c.entry(e) < c.numbers { "${w.number}" } else { "'${std.text.from_utf8_lossy(w.text)}'" })
+    } }
+    let (room, from) = (Room.new(), p.local / 128 * 128)
+    let n = std.num.min(c.docs - from, 128)
+    for kind in [State.Empty, State.Null, State.Exists] {
+        let bits = Vec.filled<u8>(run_size(n), 0)
+        c.mark_state(kind, from, n, mut room, mut bits)
+        let i = (p.local - from).to_u64()
+        out.push(if bits[i / 8] & (1u8 << (i % 8).to_u8()) != 0 { "yes" } else { "no" })
+    }
+    std.text.join(out, " ")
+}
+
+priv fn some_value(mut r: std.rand.Rng, deep: u64) -> str {
+    match r.below(if deep == 0 { 6 } else { 9 }) {
+        0 => "null", 1 => "\"\"", 2 => "${r.below(9)}", 3 => "\"text ${r.below(99999)} and more of it\"", 4 => "true", 5 => "[]"
+        6 => "{\"b\":${some_value(mut r, deep - 1)},\"xb\":${some_value(mut r, deep - 1)}}"
+        7 => "[${some_value(mut r, deep - 1)},${some_value(mut r, deep - 1)}]"
+        _ => "{}"
+    }
+}
+
+priv fn some_columns(mut r: std.rand.Rng, vectors: str) -> Settings {
+    let out = Settings { searchable: ["t"], embedders: vectors.clone() }
+    for name in ["a", "a.b", "a.xb", "a.b.b", "c", "_geo", "t", "id"] {
+        if r.below(3) == 0 { out.filterable.push(name.clone()) }
+        if r.below(4) == 0 { out.sortable.push(name.clone()) }
+        if r.below(6) == 0 { out.ranked.push(name.clone()) }
+    }
+    for p in ["*b", "a*", "*"] { if r.below(5) == 0 { out.patterns.push(p.clone()) } }
+    if r.below(3) == 0 { out.distinct = .Some("c") }
+    out
+}
+
+test "other columns are those of an index that always had them, and nothing else is written anew" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let vectors = if r.below(3) == 0 { r#"{"e":{"source":"userProvided","dimensions":2}}"# } else { "{}" }
+        let batches: Vec<Batch> = []
+        let next = 0u64
+        for _ in 0..r.below(4) + 1 {
+            let b = Batch.new()
+            for _ in 0..r.below(700) + 1 {
+                // Some come again and leave a removed row in an earlier segment.
+                let id = if next > 0 && r.below(8) == 0 { r.below(next) } else { next += 1; next - 1 }
+                let dotted = if r.below(4) == 0 { ",\"a.b\":${some_value(mut r, 1)}" } else { "" }
+                let more = if vectors != "{}" { ",\"_vectors\":{\"e\":[1,$id]}" } else { "" }
+                if r.below(30) == 0 { b.delete("$id") } else {
+                    b.put("{\"id\":$id,\"t\":\"word ${r.below(50)}\",\"a\":${some_value(mut r, 2)},\"c\":${some_value(mut r, 1)}$dotted,\"_geo\":{\"lat\":${r.below(90)},\"lng\":3}$more}")
+                }
+            }
+            batches.push(move b)
+        }
+        let states: Vec<Settings> = [some_columns(mut r, vectors) for _ in 0..4]
+        {
+            let store = Store.open("changed")?
+            defer Store.close(move store)
+            batches[0].settings = .Some(states[0].clone())
+            for b in batches { let _ = store.write(b, 1 << 20)? }
+        }
+        // The segments keep their format, also if they're older ones.
+        let letter = [0u8, '7', '8', '1'][r.below(4)]
+        if letter != 0 { make_older("changed", letter)? }
+        let store = Store.open("changed")?
+        defer Store.close(move store)
+        for i in 1..states.len() {
+            let old = store.snapshot()?
+            defer Snapshot.close(move old)
+            let change = Batch.new()
+            change.settings = .Some(states[i].clone())
+            // With so little memory the new columns don't all fit at once.
+            let _ = store.write(change, if r.below(2) == 0 { 4096 } else { 1 << 20 })?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let dir = "fresh$i"
+            let other = Store.open(dir)?
+            defer Store.close(move other)
+            batches[0].settings = .Some(states[i].clone())
+            for b in batches { let _ = other.write(b, 1 << 20)? }
+            let right = other.snapshot()?
+            defer Snapshot.close(move right)
+            assert s.segments() == old.segments() && s.len() == right.len() && s.distribution() == right.distribution()
+            for k in 0..s.segments() {
+                let (x, y) = (s.segment(k), old.segment(k))
+                assert x.words() == y.words() && x.records() == y.records() && x.format() == y.format() && x.docs == y.docs && x.removed() == y.removed()
+                assert x.attachment("e") == y.attachment("e")
+                for name in right.fields() {
+                    if !states[i].column(name) { assert x.column_bytes(s.field(name) ?? 0) is .None }
+                }
+            }
+            for id in 0..next {
+                assert s.number("$id") == right.number("$id")
+                let .Some(doc) = s.number("$id") else { continue }
+                assert s.document(doc)? == right.document(doc)?
+                for name in right.fields() { assert told(s, doc, name)? == told(right, doc, name)? }
+            }
+        }
+    }
+}
+
+test "columns are added to segments that a restart finds again, and joined like others" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let n = 300 + r.below(300)
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            for part in 0..3 {
+                let b = Batch.new()
+                for i in 0..n { b.put("{\"id\":${part * n + i},\"c\":${(part * n + i) % 7}}") }
+                let _ = store.write(b, 1 << 20)?
+            }
+            let change = Batch.new()
+            change.settings = .Some(Settings { filterable: ["c"] })
+            let _ = store.write(change, 1 << 20)?
+        }
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        for joined in [false, true] {
+            if joined { while store.merge(64 << 20)? {} }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.len() == 3 * n && (s.segments() == 1) == joined
+            for i in 0..3 * n { assert told(s, i.to_u32(), "c")? == "${(i % 7).to_f64()} no no yes" }
+            // A dictionary for all rows, not one after the other for every portion of them.
+            let c = Column.open(s.segment(0).column_bytes(s.field("c") ?? 0) ?? fail damaged("missing column"))
+            assert c.values == 7
+        }
+    }
+}
+
+test "segments of an earlier version, and of this one with a model, get other columns and otherwise stay as they are" (seed: u64) {
+    for earlier in [true, false] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let r = std.rand.seeded(seed)
+            if earlier { unpack_index("db")? }
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            if !earlier {
+                // The same documents, with enough memory to learn a model from them.
+                let (first, again) = (Batch.new(), Batch.new())
+                for i in 0..600 { first.put(invented(i, false)) }
+                for i in 0..660 {
+                    if i % 13 == 0 || i >= 600 { again.put(invented(i, true)) } else if i % 17 == 5 { again.delete("$i") }
+                }
+                let _ = store.write(first, 128 << 20)?
+                let _ = store.write(again, 128 << 20)?
+            }
+            let old = store.snapshot()?
+            defer Snapshot.close(move old)
+            assert (old.state.writing_model() == 0) == earlier && old.state.info.latest_model() != 0
+            let change = Batch.new()
+            let settings = old.state.info.settings.clone()
+            settings.filterable = [f.clone() for f in ["tags", "place.city", "note"] if r.below(2) == 0]
+            settings.sortable = ["year", "score"]
+            change.settings = .Some(settings.clone())
+            let _ = store.write(change, if r.below(2) == 0 { 4096 } else { 1 << 20 })?
+            // All the documents in an index that always had these columns.
+            let other = Store.open("fresh")?
+            defer Store.close(move other)
+            let b = Batch.new()
+            b.settings = .Some(settings)
+            for id in 0..660 { if old.number("$id") is .Some(doc) { b.put(old.document(doc)? ?? fail damaged("missing document")) } }
+            let _ = other.write(b, 1 << 20)?
+            let right = other.snapshot()?
+            defer Snapshot.close(move right)
+            for joined in [false, true] {
+                if joined { while store.merge(64 << 20)? {} }
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.len() == right.len() && s.len() == old.len()
+                if !joined {
+                    assert s.segments() == old.segments()
+                    for k in 0..s.segments() {
+                        let (x, y) = (s.segment(k), old.segment(k))
+                        assert x.format() == y.format() && x.words() == y.words() && x.records() == y.records() && x.removed() == y.removed()
+                    }
+                }
+                for id in 0..660 {
+                    assert s.number("$id").is_some() == right.number("$id").is_some()
+                    let (.Some(a), .Some(b)) = (s.number("$id"), right.number("$id")) else { continue }
+                    assert s.document(a)? == right.document(b)?
+                    for name in right.fields() { assert told(s, a, name)? == told(right, b, name)? }
+                }
+            }
+        }
+    }
+}
+
+test "other columns take nothing from a damaged segment" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { filterable: ["c"], embedders: r#"{"e":{"source":"userProvided","dimensions":2}}"# })
+            for i in 0..500 + r.below(500) { b.put("{\"id\":$i,\"c\":${r.below(1 << 40)},\"t\":\"${r.below(1 << 40)} ${r.below(1 << 40)}\",\"_vectors\":{\"e\":[1,$i]}}") }
+            let _ = store.write(b, 64 << 20)?
+        }
+        let whole = std.sys.Fs.read("db/1.seg")?
+        for _ in 0..8 {
+            let bad = whole.clone()
+            bad[r.below(body_end(whole))] ^= 1u8 << r.below(8).to_u8()
+            std.sys.Fs.write("db/1.seg", bad)?
+            // Opening sees some of it.
+            let .Ok(store) = try Store.open("db") else { continue }
+            defer Store.close(move store)
+            let change = Batch.new()
+            change.settings = .Some(Settings { filterable: ["c", "id"], embedders: r#"{"e":{"source":"userProvided","dimensions":2}}"# })
+            assert (try store.write(change, 1 << 20)) is .Err(e) && e.message.contains("segment 1 at byte")
+        }
+        std.sys.Fs.write("db/1.seg", whole)?
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let change = Batch.new()
+        change.settings = .Some(Settings { filterable: ["c", "id"], embedders: r#"{"e":{"source":"userProvided","dimensions":2}}"# })
+        let _ = store.write(change, 1 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1 && s.segment(0).column_bytes(s.field("id") ?? 0).is_some()
+        s.state.compare(0, 0, body_end(s.segment(0).file))?
+    }
+}

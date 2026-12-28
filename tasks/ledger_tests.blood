@@ -17,7 +17,7 @@ test "a log gives back the whole records in front of any damage" (seed: u64) {
             records.push(b)
             ends.push(l.end)
         }
-        let hurt: u64 = rng.below(l.end)
+        let hurt: u64 = l.start + rng.below(l.end - l.start)
         if rng.below(2) == 0 { l.cut(hurt)? } else {
             let old: std.bytes.Bytes = l.read(hurt, 1)?
             let _ = std.sys.Fs.write_at(l.fd, hurt, [old.byte(0) ^ 1])?
@@ -30,7 +30,7 @@ test "a log gives back the whole records in front of any damage" (seed: u64) {
             seen += 1
         }?
         assert seen == whole
-        assert end == if whole == 0 { 0 } else { ends[whole - 1] }
+        assert end == if whole == 0 { l.start } else { ends[whole - 1] }
     }
 }
 
@@ -239,7 +239,7 @@ test "changes of the catalog survive" {
             assert c.next_dir == 0
             ([.Index { entry: entry.clone() }, .Settings { uid: "films", settings: object_of([("stopWords", texts(["the"]))]) }, .Key { key: key.clone() }, .Rule { uid: "r", rule: number(1) }], "")
         }?
-        let _ = l.change { _ => ([.Rule { uid: "s", rule: number(2) }, .Rule { uid: "r", rule: .Null }, .Features { on: flag(true) }], "") }?
+        let _ = l.change { _ => ([.Rule { uid: "s", rule: number(2) }, .Rule { uid: "r", rule: .Null }, .Features { on: Features { metrics: true }.json() }], "") }?
         // The folder of an index that's gone may still be there.
         let gone = Entry { uid: "gone", dir: 8, created: 5, updated: 6 }
         let _ = l.change { _ => ([.Index { entry: gone.clone() }, .Drop { uid: "gone" }], "") }?
@@ -376,9 +376,11 @@ test "a full disk refuses new work, and leaves room to end what's there and to d
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.sys.Fs.stat("/log")?.len + 1 + rng.below(3 << 20) })
             let refused: bool = false
             while !refused {
-                let body = Vec.filled<u8>(rng.below(100_000), 'x')
+                let job = some_job(mut rng)
+                // Documents only come with what takes room. With them, a few deletions would use up what's kept for the next ones.
+                let body = Vec.filled<u8>(if job.makes_room() { 0 } else { rng.below(100_000) }, 'x')
                 let before: str = everything(l)?
-                let result = try l.add(.None, body) { _, _ => some_job(mut rng) }
+                let result = try l.add(.None, body) { _, _ => job.clone() }
                 match result {
                     .Ok(_) => (),
                     .Err(x) => {
@@ -400,6 +402,218 @@ test "a full disk refuses new work, and leaves room to end what's there and to d
                 let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
                 l.finish([Ending { uid, status: .Failed, error: .Some(Error.new(FULL, "x".repeat(rng.below(9000)))) }], Effects {}, 2, object_of([]))?
             }
+        }
+    }
+}
+
+/// Lets syncs begin, but ends them only up to the one it's told, and makes some fail.
+priv struct Gate {
+    begun: u64 = 0
+    open: u64 = std.u64.MAX
+    /// One in so many fails, but not more than so many in a row.
+    fails: u64 = 0
+    most: u64 = 0
+    row: u64 = 0
+    dice: u64 = 88172645463325252
+    /// The tasks of which it was said that they're safe, and those that were refused.
+    safe: Vec<str> = []
+    refused: Vec<str> = []
+}
+
+priv layer Gated(gate: Shared<Mutex<Gate>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let (turn, bad) = Shared.with_mutex(gate) { mut g =>
+            g.begun += 1
+            g.dice ^= g.dice << 13
+            g.dice ^= g.dice >> 7
+            g.dice ^= g.dice << 17
+            let bad: bool = g.fails > 0 && g.row < g.most && (g.dice >> 9) % g.fails == 0
+            g.row = if bad { g.row + 1 } else { 0 }
+            (g.begun, bad)
+        }
+        while Shared.with_mutex(gate, { mut g => g.open < turn }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        if bad { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv linear struct Sender { ledger: Ledger, gate: Shared<Mutex<Gate>>, name: str, count: u64 }
+
+/// Adds tasks one after the other, and notes which of them it was told are safe.
+priv fn Sender.run(move s: Sender) needs { std.sys.Fs, std.sys.Clock } {
+    let Sender { ledger, gate, name, count } = move s
+    provide { Gated(gate) } {
+        for i in 0..count {
+            let task = "<$name-$i>"
+            let end = try ledger.add(.Some(task.clone()), []) { _, _ => Job.Do { work: .Dump } }
+            let good: bool = end is .Ok(_)
+            Shared.with_mutex(gate) { mut g => if good { g.safe.push(task) } else { g.refused.push(task) } }
+        }
+    }
+    Ledger.close(move ledger)
+    Shared.release_mutex(move gate)
+}
+
+/// Starts a sender on a thread of its own.
+priv fn start(l: Ledger, gate: Shared<Mutex<Gate>>, name: str, count: u64, mut all: Vec<std.sys.Thread<()>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let made = std.sys.Thread.spawn(Sender { ledger: l.share(), gate: gate.share(), name: name.clone(), count }, std.sys.Thread.Options {}, { move s => Sender.run(move s) })
+    match move made {
+        .Ok(t) => all.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Sender { ledger, gate, .. } = move arg
+            Ledger.close(move ledger)
+            Shared.release_mutex(move gate)
+        }
+    }
+}
+
+/// Waits until something is so, and tells whether it came to that within ten seconds.
+priv fn comes(so: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..10_000 {
+        if so() { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn written(l: Ledger) -> u64 { Shared.with_mutex(l.queue) { mut q => q.written } }
+
+test "each of several tasks that were written down learns for itself whether it's safe" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (good, bad) = (0u64, 0u64)
+    for _ in 0..12 {
+        let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate { dice: rng.next() | 1 })
+        defer Shared.release_mutex(move gate)
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            let (safe, refused): (Vec<str>, Vec<str>) = ([], [])
+            provide { Gated(gate) } {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                // The engine does that for a new log.
+                sync_dir("/log")?
+                // A sync that fails is tried once more, and only then are tasks taken back.
+                Shared.with_mutex(gate) { mut g => { g.fails = 2; g.most = 2 + rng.below(3) } }
+                for round in 0..4 {
+                    let open: Vec<(str, u32, u64)> = []
+                    for i in 0..2 + rng.below(4) {
+                        let task = "<$round-$i>"
+                        let written = try l.propose(.Some(task.clone()), Vec.filled<u8>(rng.below(300), 'x')) { _, _ => Job.Do { work: .Dump } }
+                        match written {
+                            .Ok((uid, n, _, _)) => open.push((task, uid, n)),
+                            .Err(_) => refused.push(task),
+                        }
+                    }
+                    // In any order, and for some of them nobody asks.
+                    while open.len() > 0 {
+                        let (task, uid, n) = open.swap_remove(rng.below(open.len()))?
+                        if rng.below(5) == 0 { continue }
+                        if (try l.confirm(uid, n)) is .Ok(_) { safe.push(task) } else { refused.push(task) }
+                    }
+                }
+                Shared.with_mutex(gate) { mut g => g.fails = 0 }
+                // That a task was taken back is only safe with the next sync.
+                let _ = l.add(.Some("<last>"), []) { _, _ => Job.Do { work: .Dump } }?
+            }
+            std.sim.Disk.crash(rng.next())
+            let l = Ledger.open("/log")?
+            defer Ledger.close(move l)
+            let there: str = everything(l)?
+            assert there.contains("<last>")
+            for x in safe { assert there.contains(x) }
+            for x in refused { assert !there.contains(x) }
+            good += safe.len()
+            bad += refused.len()
+        }
+    }
+    assert good > 0 && bad > 0
+}
+
+test "nobody whose task is safe waits for the sync of others, and one sync is for all who came before it" {
+    let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate {})
+    defer Shared.release_mutex(move gate)
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let l = Ledger.open(dir.join("log"))?
+        defer Ledger.close(move l)
+        let before: u64 = Shared.with_mutex(gate) { mut g => { g.open = g.begun; g.begun } }
+        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+        defer Shared.with_mutex(gate) { mut g => g.open = std.u64.MAX }
+        start(l, gate, "first", 1, mut threads)
+        assert comes({ => Shared.with_mutex(gate) { mut g => g.begun == before + 1 } })
+        for round in 1..4u64 {
+            // While one sync runs, others come. They're for the next one.
+            let there: u64 = written(l)
+            for i in 0..8 { start(l, gate, "round $round, $i", 1, mut threads) }
+            assert comes({ => written(l) == there + 8 })
+            std.sys.Clock.sleep(std.time.millis(20))
+            assert Shared.with_mutex(gate) { mut g => g.begun == before + round && g.safe.len() == if round == 1 { 0 } else { 1 + (round - 2) * 8 } }
+            Shared.with_mutex(gate) { mut g => g.open += 1 }
+            // All whose sync that was go on, although the next one is under way and doesn't end.
+            assert comes({ => Shared.with_mutex(gate) { mut g => g.begun == before + round + 1 && g.safe.len() == 1 + (round - 1) * 8 } })
+        }
+        Shared.with_mutex(gate) { mut g => g.open += 1 }
+        assert comes({ => Shared.with_mutex(gate) { mut g => g.safe.len() == 25 } })
+        assert Shared.with_mutex(gate) { mut g => g.begun == before + 4 }
+    }
+}
+
+test "everybody whose task a sync made safe goes on before the next one ends, also when others come at that moment" {
+    let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate {})
+    defer Shared.release_mutex(move gate)
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let l = Ledger.open(dir.join("log"))?
+        defer Ledger.close(move l)
+        let before: u64 = written(l)
+        Shared.with_mutex(gate) { mut g => g.open = g.begun }
+        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+        defer Shared.with_mutex(gate) { mut g => g.open = std.u64.MAX }
+        for i in 0..8 { start(l, gate, "thread $i", 40, mut threads) }
+        // Whoever goes on comes again at once, and could get in before those that still sleep.
+        loop {
+            assert comes({ =>
+                let safe: u64 = Shared.with_mutex(l.crew) { mut c => c.safe }
+                Shared.with_mutex(gate) { mut g => g.safe.len() == 320 || g.begun == g.open + 1 && g.safe.len() == safe.saturating_sub(before) }
+            })
+            if Shared.with_mutex(gate, { mut g => g.safe.len() == 320 }) { break }
+            Shared.with_mutex(gate) { mut g => g.open += 1 }
+        }
+    }
+}
+
+test "of tasks that come at once, those that were said to be safe are there after a start, and the others aren't" (seed: u64) {
+    for most in 0..4u64 {
+        let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate {})
+        defer Shared.release_mutex(move gate)
+        provide { std.sys.Host, std.sys.Threads.Live } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            {
+                let l = Ledger.open(dir.join("log"))?
+                defer Ledger.close(move l)
+                Shared.with_mutex(gate) { mut g => { g.fails = 2 + seed % 3; g.most = most; g.dice ^= seed * 7919 + 1 } }
+                let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+                for i in 0..7 { start(l, gate, "thread $i", 12, mut threads) }
+                assert comes({ => Shared.with_mutex(gate) { mut g => g.safe.len() + g.refused.len() == 84 } })
+                Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+                Shared.with_mutex(gate) { mut g => g.fails = 0 }
+                let _ = l.add(.Some("<last>"), []) { _, _ => Job.Do { work: .Dump } }?
+            }
+            let l = Ledger.open(dir.join("log"))?
+            defer Ledger.close(move l)
+            let there: str = everything(l)?
+            let (safe, refused) = Shared.with_mutex(gate) { mut g => (g.safe.clone(), g.refused.clone()) }
+            assert safe.len() + refused.len() == 84 && there.contains("<last>")
+            // One sync that fails is tried once more, and nobody hears of it.
+            assert most >= 2 || refused.is_empty()
+            for t in safe { assert there.contains(t) }
+            for t in refused { assert !there.contains(t) }
         }
     }
 }

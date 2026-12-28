@@ -28,12 +28,16 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 
 ## Requests that become tasks
 
-- `e.enqueue(w: Work, metadata: Option<str>) -> str`: the body of the 202 answer. When it returns, the
+- `e.enqueue(w: Work, metadata: Option<str>, documents: [u8] = []) -> str`: the body of the 202 answer. `documents` has
+  what's in the file of `w` if that's little. When it returns, the
   task is on disk. Requests arriving at the same time share one sync.
+- `e.propose(w, metadata, documents) -> (Pledge, str)` and `e.confirm(p: Pledge)` are its two halves. Between them the task is
+  written down but may be lost, so the answer has to wait for `confirm`, which can come from another thread. It fails if the
+  disk refused this task, whatever became of others. A task that nobody confirms is done nevertheless if it isn't lost.
 - `e.new_file() -> str`: a path for a body of documents. Write one JSON object per line, then pass the
   path and the count in `Work.Add`; the file belongs to the engine from there on. Remove it if the
   request turns out bad. Leftovers go at the next start.
-- `e.cancel(q: Query, text: str, a: Access) -> str` and `e.forget(q: Query, text: str, a: Access) -> str`
+- `e.cancel(query: Query, text: str, a: Access) -> str` and `e.forget(query: Query, text: str, a: Access) -> str`
   for `POST /tasks/cancel` and `DELETE /tasks`, with the query string as it was sent, from its `?` on.
   Whether there's a filter at all is for the caller to see: `uids=*` is one.
 
@@ -42,9 +46,9 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 
 ## Tasks and batches
 
-- `e.tasks(q: Query, a: Access) -> str`, `e.task(uid: u32, a: Access) -> str`
-- `e.batches(q: Query, a: Access) -> str`, `e.batch(uid: u32, a: Access) -> str`
-- `e.task_file(uid: u32, a: Access) -> str`: the path of a task's documents, for
+- `e.tasks(query: Query, a: Access) -> str`, `e.task(uid: u32, a: Access) -> str`
+- `e.batches(query: Query, a: Access) -> str`, `e.batch(uid: u32, a: Access) -> str`
+- `e.task_documents(uid: u32, a: Access) -> std.bytes.Bytes`: the documents of a task, for
   `GET /tasks/{uid}/documents`
 - `e.metrics() -> Metrics`: tasks per status, kind and index, for `/metrics`
 - `e.changes(after: u64, wait: u64) -> Changes { at: u64, uids: Vec<u32> }`: the tasks whose status changed
@@ -62,9 +66,9 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `e.settings(uid: str) -> std.json.Value`: all of them, with defaults and hidden secrets, in the order
   of `GET /indexes/{uid}/settings`, without those of features that are off. A sub-route answers with one
   member.
-- `e.read(uid: str) -> Reader`: for searching and for reading documents.
+- `e.read(uid: str, known: Option<u64> = .None) -> Reader`: for searching and for reading documents.
   `Reader { snapshot: sic.index.Snapshot, settings: std.json.Value }`, with secrets this time, as they
-  were when that snapshot was committed. End it with `Reader.close(move r)`.
+  were when that snapshot was committed, or `null` if their version is `known`. End it with `Reader.close(move r)`.
 
 ## Keys
 
@@ -74,7 +78,7 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `a.allows(index: str) -> bool` and `a.filter(index: str) -> Option<std.json.Value>`, the filter a
   tenant token adds to searches. `a.creates` tells whether documents may create an index.
 - `e.keys(offset: u64, limit: u64) -> str`, `e.key(name: str) -> str` by uid or by key
-- `e.add_key(k: NewKey) -> str`, `e.rename_key(name: str, k: KeyNames) -> str`, `e.drop_key(name: str)`
+- `e.add_key(new: NewKey) -> str`, `e.rename_key(name: str, names: KeyNames) -> str`, `e.drop_key(name: str)`
 
 ## The rest
 
@@ -91,7 +95,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 
 | In the directory | |
 |---|---|
-| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood) |
+| `VERSION` | how the files are written, as `sic` and a number. A start refuses a higher one than it knows, and changes nothing |
+| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). One from before 28 December 2026 is written anew by the first start |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
 | `files/N` | the documents of a task that isn't done, as gzip in pieces if they came packed and are more than 128 KiB |
 | `models` | what `huggingFace` embedders run |
@@ -121,8 +126,8 @@ own sync failed may be done nevertheless.
 
 ## Webhooks and exports
 
-`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on threads of its own, each
-of which sends one request at a time. An export is a task like others, see [exports.blood](exports.blood).
+`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on `CALLERS` threads of its
+own, each of which sends one request at a time. One that doesn't answer keeps no other webhook waiting. An export is a task like others, see [exports.blood](exports.blood).
 
 ## Checks
 

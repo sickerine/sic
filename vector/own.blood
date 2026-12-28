@@ -1,0 +1,356 @@
+namespace sic.vector
+
+// A segment that outgrew the shared lists gets lists of its own when it's
+// joined. They are cut from its own rows, one for about every 128, so what a
+// search finds and reads doesn't depend on what the shared table was made
+// from. After the rows come the length of a second table (u64), that table,
+// with a center for every group of lists, how far the rows of each list reach
+// along its center on average (a byte, in steps of 1/255), and a small file of
+// lists over the table. Its rows are the centers of the lists, with their
+// numbers in place of a document. All of these are in the rotated space of the codes.
+priv const SIZE: u64 = 128
+// Fewer rows than this are quickly read together.
+const LEAST: u64 = 4096
+// Steps in a unit of a rotated component. Unit rows have few beyond 0.3.
+const STEPS: f32 = 400.0f32
+// Rows for every center that's learned: of a list, and of a part that's cut further.
+priv const SAMPLE: u64 = 48
+priv const LARGE_SAMPLE: u64 = 256
+// Rows are parted by at most so many centers at a time. Each is then compared with
+// few of them, however many lists a segment gets.
+priv const PARTS: u64 = 16
+// Rows that are almost all alike stay together in every step, so there is an end to the steps.
+priv const DEPTH: u64 = 8
+
+/// What lists are cut from: the runs of a join, with the shared centers in the same steps as the
+/// rows they give, or `plain` rows in these steps, whose numbers count from 0.
+struct Inputs {
+    priv parts: [Lists] = []
+    priv details: [Details] = []
+    priv centers: std.bytes.Bytes = std.bytes.Bytes.new()
+    plain: [u8] = []
+}
+
+fn step(x: f32) -> i32 { (x * STEPS).round().clamp(-127.0f32, 127.0f32).to_i32() }
+
+fn Inputs.new(c: Centers, parts: [Lists], details: [Details]) -> Inputs {
+    let centers = std.bytes.Bytes.new()
+    for x in residuals(c, true).centers { centers.push_byte((step(x) + 128).to_u8()) }
+    Inputs { parts, details, centers }
+}
+
+// Adds the direction of a row to `out`, a signed byte for each component. The
+// tables hold how far each code lies above or below its center.
+priv fn Inputs.decode(s: Inputs, at: u64, mut out: std.bytes.Bytes) {
+    if !s.plain.is_empty() { out.push_bytes(s.plain[at * 384..(at + 1) * 384]); return }
+    let p = s.parts[at >> 32]
+    let row = at & 0xffffffff
+    let extra = s.details[at >> 32].data
+    let upper = p.offset(0) + row * p.shape.width
+    let lower = row * DETAIL
+    let first = list_of(p.pair(upper)) * 384
+    let scale = std.f32.from_bits(std.bytes.load_u32_le(extra, lower) << 16)
+    let up: [u8; 16] = [0u8; 16]
+    let down: [u8; 16] = [0u8; 16]
+    let more: [u8; 16] = [0u8; 16]
+    let less: [u8; 16] = [0u8; 16]
+    for i in 0..8 {
+        let x = scale * (2 * i + 1).to_f32()
+        let y = step(x).to_u8()
+        up[8 + i] = y
+        down[(i + 4) % 8] = y
+        if i < 4 {
+            let z = step(2.0f32 * x).to_u8()
+            more[4 + i] = z
+            less[i] = z
+        }
+    }
+    let tables = [std.simd.u8x16.from_array(up), std.simd.u8x16.from_array(down),
+        std.simd.u8x16.from_array(more), std.simd.u8x16.from_array(less)]
+    let three = std.simd.u8x16.splat(3)
+    let start = out.len()
+    out.resize(start + 384, 0)
+    let dst = out.slice_mut(start, start + 384)
+    for j in 0..24 {
+        let two = std.simd.u8x16.splat((2 * (j % 4)).to_u8())
+        let low = (std.simd.u8x16.load(extra, lower + 4 + j / 4 * 16) >> two) & three
+        let high = if j < 8 { (std.simd.u8x16.load(p.data, upper + 8 + j / 4 * 16) >> two) & three }
+            else { (std.simd.u8x16.load(p.data, upper + 40 + (j - 8) / 8 * 16) >> std.simd.u8x16.splat((j % 8).to_u8())) & std.simd.u8x16.splat(1) }
+        let code = (high << std.simd.u8x16.splat(2)) | low
+        let which = if j < 8 { 0u64 } else { 2u64 }
+        let value = std.simd.u8x16.load(s.centers, first + j * 16)
+        value = std.simd.u8x16.sat_add(value, std.simd.u8x16.swizzle(tables[which], code))
+        value = std.simd.u8x16.sat_sub(value, std.simd.u8x16.swizzle(tables[which + 1], code))
+        std.simd.u8x16.store(std.simd.u8x16.wrapping_add(value, std.simd.u8x16.splat(128)), mut dst, j * 16)
+    }
+}
+
+// A bounded sample, evenly spread.
+priv fn Inputs.sample(s: Inputs, rows: [u64], most: u64) -> Points {
+    let points = Points.new()
+    let n = std.num.min(rows.len(), most)
+    for i in 0..n {
+        s.decode(rows[i * rows.len() / n], mut points.rows)
+        points.scales.push(1.0f32 / STEPS)
+    }
+    points
+}
+
+priv fn Inputs.learn(s: Inputs, rows: [u64], count: u64, each: u64) -> std.bytes.Bytes {
+    let sample = s.sample(rows, count * each)
+    sample.fit(numbers(sample.scales.len()), 384, count, 2)
+}
+
+/// Lists with their rows in order.
+priv struct Cut {
+    centers: std.bytes.Bytes
+    sizes: Vec<u64>
+    lengths: std.bytes.Bytes
+    rows: Vec<u64>
+}
+
+priv fn numbers(n: u64) -> Vec<u64> { [i for i in 0..n] }
+
+// Sorts rows by the center they are nearest to, otherwise leaving their order.
+fn sorted(rows: [u64], place: [u32], count: u64) -> (Vec<u64>, Vec<u64>) {
+    let sizes = Vec.filled<u64>(count, 0)
+    for i in place { sizes[i.to_u64()] += 1 }
+    let next = Vec.filled<u64>(count, 0)
+    for i in 1..count { next[i] = next[i - 1] + sizes[i - 1] }
+    let out = Vec.filled<u64>(rows.len(), 0)
+    for i in 0..rows.len() {
+        let j = place[i].to_u64()
+        out[next[j]] = rows[i]
+        next[j] += 1
+    }
+    (out, sizes)
+}
+
+// The nearest center of each row, and how far the rows of each reach along it, added up.
+priv fn Inputs.place(s: Inputs, rows: [u64], centers: [u8]) -> (Vec<u32>, Vec<f32>) {
+    let out = Vec.with_capacity<u32>(rows.len())
+    let count = centers.len() / 388
+    let reach = Vec.filled<f32>(count, 0.0f32)
+    let q = std.bytes.Bytes.new()
+    for row in rows {
+        q.clear()
+        s.decode(row, mut q)
+        let (i, score) = nearest_scored(centers, q, 0, count)
+        out.push(i.to_u32())
+        reach[i] += score / STEPS
+    }
+    (out, reach)
+}
+
+priv fn lists_for(rows: u64) -> u64 { std.num.max((rows + SIZE / 2) / SIZE, 1) }
+
+priv fn parts_for(lists: u64) -> u64 { std.num.min(lists.to_f64().sqrt().ceil().to_u64(), PARTS) }
+
+// Parts rows until a part has few enough lists to cut them at once. Rows that are
+// all alike can't be told apart by centers. They are cut by number, so that no
+// list takes more than its share of a search.
+priv fn Inputs.cut(s: Inputs, rows: [u64], steps: u64, mut cut: Cut) {
+    if rows.is_empty() { return }
+    let lists = lists_for(rows.len())
+    if lists > PARTS && steps > 0 {
+        let centers = s.learn(rows, parts_for(lists), LARGE_SAMPLE)
+        let (order, sizes) = sorted(rows, s.place(rows, centers).0, parts_for(lists))
+        let members: [u64] = order
+        let at = 0u64
+        for n in sizes { s.cut(members[at..at + n], steps - 1, mut cut); at += n }
+        return
+    }
+    let count = if lists > PARTS { 1u64 } else { lists }
+    let centers = s.learn(rows, count, SAMPLE)
+    let (place, reach) = s.place(rows, centers)
+    let (order, sizes) = sorted(rows, place, count)
+    for i in 0..count {
+        let left = sizes[i]
+        while left > 0 {
+            let n = if left > 4 * SIZE { 2 * SIZE } else { left }
+            cut.centers.push_bytes(centers.view_of()[i * 388..(i + 1) * 388])
+            cut.sizes.push(n)
+            cut.lengths.push_byte((reach[i] / sizes[i].to_f32() * 255.0f32).round().clamp(0.0f32, 255.0f32).to_u8())
+            left -= n
+        }
+    }
+    for row in order { cut.rows.push(row) }
+}
+
+/// Whether the rows outgrew the shared lists that have some.
+fn outgrown(sizes: [u64]) -> bool {
+    let rows = 0u64
+    let lists = 0u64
+    for n in sizes { rows += n; if n != 0 { lists += 1 } }
+    rows >= LEAST && rows > 2 * SIZE * lists
+}
+
+fn Lists.crowded(p: Lists) -> bool { !p.own && outgrown([(p.offset(i + 1) - p.offset(i)) / p.shape.width for i in 0..p.count]) }
+
+// Puts rows, given by run and place, in the order of new lists. Returns the
+// sizes of the lists and what comes after the rows.
+fn cut_lists(inputs: Inputs, mut rows: Vec<u64>) -> (Vec<u64>, std.bytes.Bytes) needs { std.tasks.Tasks } fails { Error } {
+    let count = parts_for(lists_for(rows.len()))
+    let centers = inputs.learn(rows, count, LARGE_SAMPLE)
+    let all: [u64] = rows
+    let starts: Vec<u64> = [i * 16384 for i in 0..(all.len() + 16383) / 16384]
+    let placed = std.tasks.par_map_dynamic(starts, 1) { at =>
+        inputs.place(all[at..std.num.min(at + 16384, all.len())], centers).0
+    }
+    let place = Vec.with_capacity<u32>(all.len())
+    for some in placed { for i in some { place.push(i) } }
+    let (order, sizes) = sorted(all, place, count)
+    let ends: Vec<(u64, u64)> = []
+    let end = 0u64
+    for n in sizes { ends.push((end, end + n)); end += n }
+    let members: [u64] = order
+    let cuts = std.tasks.par_map_dynamic(ends, 1) { range =>
+        let cut = Cut { centers: std.bytes.Bytes.new(), sizes: [], lengths: std.bytes.Bytes.new(), rows: [] }
+        inputs.cut(members[range.0..range.1], DEPTH, mut cut)
+        cut
+    }
+    rows.clear()
+    let out: Vec<u64> = []
+    let unit: Vec<f32> = []
+    let points = Points.new()
+    let lengths = std.bytes.Bytes.new()
+    for cut in cuts {
+        for row in cut.rows { rows.push(row) }
+        for n in cut.sizes { out.push(n) }
+        lengths.push_bytes(cut.lengths)
+        for i in 0..cut.sizes.len() {
+            let at = i * 388
+            let scale = std.f32.from_bits(std.bytes.load_u32_le(cut.centers, at))
+            points.scales.push(scale)
+            points.rows.push_bytes(cut.centers.view_of()[at + 4..at + 388])
+            for j in 0..384 { unit.push(cut.centers.view_of()[at + 4 + j].to_i8().to_f32() * scale) }
+        }
+    }
+    let heads: [f32] = unit
+    let groups = std.num.max(out.len().to_f64().sqrt().round().to_u64(), 1)
+    let roots = points.fit(numbers(out.len()), 384, groups, 2)
+    let outer = table(384, 1, roots.view_of()[0..388], roots, heads)?
+    let over = Centers.open(outer)?
+    let b = over.buckets(4)?
+    for i in 0..out.len() { b.add(over, i.to_u32(), heads[i * 384..(i + 1) * 384])? }
+    let tail = std.bytes.Bytes.new()
+    tail.push_u64_le(outer.len())
+    tail.push_bytes(outer)
+    tail.push_bytes(lengths)
+    b.finish(mut tail)
+    (move out, move tail)
+}
+
+/// Something a search may read: a list, or all the shared lists of one center. `near` is the cosine to a list's
+/// center times the center's length.
+@derive(Copy)
+struct Choice { score: f32, near: f32 = 0.0f32, part: u32, list: u32, rows: u64 }
+
+priv const SHARED: u32 = 0xffffffff
+
+// The best until they have so many rows together. What's as good stays in its order.
+fn take(mut found: Vec<Choice>, rows: u64) {
+    let keys: Vec<u64> = [(((found[i].score + 4.0f32).to_bits() ^ 0xffffffff).to_u64() << 32) | i for i in 0..found.len()]
+    keys.sort_u64()
+    let out: Vec<Choice> = []
+    let seen = 0u64
+    for k in keys {
+        if seen >= rows { break }
+        let x = found[k & 0xffffffff]
+        out.push(x)
+        seen += x.rows
+    }
+    found = move out
+}
+
+// What the best rows of a list may score. A question asks for rows on the near
+// side of a list, so a list whose rows lie far apart may have better ones than
+// a dense one whose center is as near. Measured on real questions.
+priv const SPREAD: f32 = 0.25f32
+
+priv fn promise(cosine: f32, length: f32) -> f32 { cosine * length + SPREAD * (1.0f32 - length * length).max(0.0f32).sqrt() }
+
+/// How many lists the versions that wrote old files read of each. A center there says little about how
+/// good its rows are, so fewer would find less than these versions did.
+priv const OLD_LISTS: u64 = 128
+
+/// Adds the lists of segments that have some of their own, but for groups that are too far away. `turned` has the
+/// rotated question for each part, or one for all.
+fn own_choices(parts: [Lists], turned: [Vec<f32>], rows: u64, mut found: Vec<Choice>) fails { Error } {
+    let groups: Vec<Choice> = []
+    let chosen: Vec<Vec<u64>> = [[] for _ in parts]
+    let above: Vec<Option<(Route, [u8], Lists)>> = []
+    for i in 0..parts.len() {
+        if !parts[i].own { above.push(.None); continue }
+        let (over, lengths, heads) = parts[i].above()?
+        let plan = over.plan(turned[std.num.min(i, turned.len() - 1)])?
+        for probe in plan.order {
+            let n = (heads.offset(probe.list + 1) - heads.offset(probe.list)) / heads.shape.width
+            if n != 0 { groups.push(Choice { score: probe.score * plan.inverse, part: i.to_u32(), list: probe.list.to_u32(), rows: n * SIZE }) }
+        }
+        above.push(.Some((move plan, lengths, heads)))
+    }
+    take(mut groups, 16 * rows)
+    for g in groups { chosen[g.part.to_u64()].push(g.list.to_u64()) }
+    for i in 0..parts.len() {
+        let .Some((plan, lengths, heads)) = above[i] else { continue }
+        let q = heads.shape.query(plan)
+        let near = std.mem.replace(mut chosen[i], [])
+        for span in heads.join(move near) {
+            heads.walk(plan, q, span.start, heads.data[span.start..span.end], |_| true) { list, _, score =>
+                let at = list.to_u64()
+                if at >= parts[i].count { return 0.0f32 }
+                let n = (parts[i].offset(at + 1) - parts[i].offset(at)) / parts[i].shape.width
+                let cosine = 2.0f32 * score - 1.0f32
+                let length = lengths[at].to_f32() / 255.0f32
+                found.push(Choice { score: promise(cosine, length), near: cosine * length, part: i.to_u32(), list, rows: n })
+                0.0f32
+            }
+        }
+    }
+}
+
+/// Picks what to read of all segments for a question: the most promising lists,
+/// wherever they are, until they hold enough rows. An index in many segments
+/// therefore reads as much as one in a single segment. Old files are read as they always were.
+pub fn choose(c: Centers, parts: [Lists], route: Route, rows: u64) -> Vec<Vec<Span>> fails { Error } {
+    let chosen: Vec<Vec<u64>> = [[] for _ in parts]
+    let found: Vec<Choice> = []
+    let own = false
+    let shared = Vec.filled<u64>(route.order.len(), 0)
+    for p in parts {
+        if p.own { own = true; continue }
+        if p.old { continue }
+        if p.count != route.order.len() { fail invalid("Mismatched query route") }
+        for i in 0..p.count { shared[i] += (p.offset(i + 1) - p.offset(i)) / p.shape.width }
+    }
+    for probe in route.order {
+        let n = shared[probe.list]
+        if n == 0 { continue }
+        found.push(Choice { score: promise(probe.score * route.inverse, c.radius(probe.list)), part: SHARED, list: probe.list.to_u32(), rows: n })
+    }
+    if own {
+        let turned = route.values.clone()
+        rotate(mut turned)
+        own_choices(parts, [turned], rows, mut found)?
+        take(mut found, rows)
+    }
+    if !own { take(mut found, rows) }
+    for x in found {
+        if x.part != SHARED { chosen[x.part.to_u64()].push(x.list.to_u64()); continue }
+        for i in 0..parts.len() { if !parts[i].own && !parts[i].old { chosen[i].push(x.list.to_u64()) } }
+    }
+    let out: Vec<Vec<Span>> = []
+    for i in 0..parts.len() { out.push(if parts[i].old { parts[i].spans(route, OLD_LISTS)? } else { parts[i].join(std.mem.replace(mut chosen[i], [])) }) }
+    out
+}
+
+// Rows to read for a question about all documents. On real questions this finds as
+// much as twice as many rows of lists that aren't cut to size.
+priv const ROWS: u64 = 196608
+
+/// How many rows a question reads when it's about `among` of `all` documents. The fewer
+/// may be found, the more lists they are spread over, but the nearest stay in the nearest.
+pub fn budget(among: u64, all: u64, rows: u64 = ROWS) -> u64 {
+    if among >= all { rows } else { (rows.to_f64() * (all.to_f64() / std.num.max(among, 1).to_f64()).sqrt()).to_u64() }
+}
