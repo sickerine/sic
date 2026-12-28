@@ -115,7 +115,7 @@ s.prefetch_model(all: bool = true)                    // The whole model for a l
 ```
 
 `prefetch_model` starts the reads for decoding hits while the search is still ranking them. `prefetch_documents` requests
-the records once their numbers are known. Both only ask the kernel and never change what a search finds. Where one read tells the place of the next,
+the records once their numbers are known. They only ask the kernel and never change what a search finds. Opening an index does the same for what it checks. Where one read tells the place of the next,
 they do one step for all words in all segments before the next step, and ask for at most 128 MB in one. `sic.rank.ahead` says which of the first
 three a search needs.
 
