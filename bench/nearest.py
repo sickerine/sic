@@ -39,7 +39,7 @@ if "THREADS" in os.environ:
     os.environ["OMP_NUM_THREADS"] = os.environ["OPENBLAS_NUM_THREADS"] = os.environ["THREADS"]
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
-from bench import Client, start, stop
+from bench import Client, free_port, start, stop
 
 WIDTH, WANTED, TARGET, PART = 384, 20, 98.5, 8192
 
@@ -251,17 +251,13 @@ def meilisearch(folder, count, program):
 
 
 def elasticsearch(folder, count, program, order=""):
-    import base64, orjson, socket
+    import base64, orjson
     job = f"elasticsearch {count} {order}".strip()
     set, found, home = Set(folder, count), Found(folder, job), os.path.abspath(f"{folder}/{job.replace(' ', '-')}")
     turn = turned().T if order == "sorted" else np.eye(WIDTH, dtype="f4")
     asked = set.asked @ turn
     program = os.path.abspath(program)
-    ports = []
-    for _ in range(2):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            ports.append(s.getsockname()[1])
+    ports = [free_port(), free_port()]
     os.makedirs(home, exist_ok=True)
     shutil.rmtree(home + "/config", ignore_errors=True)
     shutil.copytree(program + "/config", home + "/config")

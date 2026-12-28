@@ -8,7 +8,11 @@ worked out here, as far as it goes without typos: its words, words that start wi
 its phrases and synonyms.
 """
 
-import argparse, json, random, socket, subprocess, sys, time, unicodedata, urllib.request
+import argparse, json, random, subprocess, sys, time, unicodedata, urllib.request
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from engine import free_port  # noqa: E402
 
 LETTERS = {
     "Latin": "abcdefghijklmnopqrstuvwxyzéàçöåñüÉÀß",
@@ -66,9 +70,7 @@ def lines(program, rows):
 
 class Server:
     def __init__(self, program, folder):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         self.process = subprocess.Popen(
             [program, "--db-path", f"{folder}/db", "--dump-dir", f"{folder}/dumps", "--snapshot-dir", f"{folder}/snapshots",
              "--no-analytics", "--http-addr", f"127.0.0.1:{self.port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -13,11 +13,15 @@ import collections
 import http.client
 import json
 import os
-import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from engine import free_port  # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("server")
@@ -28,9 +32,7 @@ p.add_argument("--drop", type=int, default=60)
 p.add_argument("--searches", type=int, default=300, help="how many are in one request")
 a = p.parse_args()
 folder = tempfile.mkdtemp(prefix="queue-")
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
+port = free_port()
 server = subprocess.Popen(
     [a.server, "--http-addr", f"127.0.0.1:{port}", "--db-path", f"{folder}/db", "--no-analytics", f"--experimental-search-queue-size={a.waiting}", f"--experimental-nb-searches-per-core={a.each}", f"--experimental-drop-search-after={a.drop}", "--experimental-enable-metrics"],
     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=folder)
