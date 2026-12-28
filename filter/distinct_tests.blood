@@ -109,6 +109,8 @@ test "hits with nothing in common, and how many are left, are what going through
         for i in 0..things.len() { things[i].doc = s.number("$i") ?? 0 }
         things.sort_unstable_by { a, b => a.doc.cmp(b.doc) }
         let rules = Rules.read("[\"v\",\"g\"]")?
+        let numbers = Numberings.new()
+        defer Numberings.close(move numbers)
         for _ in 0..12 {
             let below = match r.below(4) { 0 => 0u64, 1 => r.below(4), _ => r.below(groups + 1) }
             let fits: Vec<bool> = [below == 0 || x.groups.any({ g => g % 2 == 0 && g < below }) for x in things]
@@ -152,10 +154,15 @@ test "hits with nothing in common, and how many are left, are what going through
             let (_, others) = plainly(things, fits, sorted, offset, limit, true)
             assert short.docs == docs && short.cut
             assert short.total >= docs.len() && short.total <= std.num.min(others.len(), offset.saturating_add(limit))
-            // Going through all of them in order leaves the same ones for every page.
+            // Going through all of them in order leaves the same ones for every page, and what's known of the values from before doesn't change that.
             let (every, kept) = plainly(things, fits, sorted, 0, things.len(), false)
-            let got = found.list(s, Page { rules: by.clone(), distinct: .Some("v"), whole, in_order: true, offset, limit, among: among.clone() })
-            assert got.docs == every.slice(std.num.min(offset, every.len()), std.num.min(offset + limit, every.len()))
+            let got = found.list(s, Page { rules: by.clone(), distinct: .Some("v"), whole, in_order: true, offset, limit, among: among.clone() }, if r.below(2) == 0 { .Some(numbers) } else { .None })
+            let page = every.slice(std.num.min(offset, every.len()), std.num.min(offset + limit, every.len()))
+            assert got.docs == page
+            // Time can end that too, but not before the page is full.
+            let until = if r.below(2) == 0 { 0u64 } else { std.perf.now_ns() + r.below(4_000_000) }
+            let short = found.list(s, Page { rules: by.clone(), distinct: .Some("v"), whole, in_order: true, until, offset, limit, among: among.clone() }, .Some(numbers))
+            assert short.docs == page && short.total >= page.len() && short.total <= every.len() && (short.cut || short.total == every.len())
             assert got.total == every.len()
             let all: Vec<u32> = []
             (got.found ?? Finder.of(s, [])).each(s) { _, docs => for d in docs { all.push(d) } }
@@ -187,7 +194,7 @@ test "documents found besides have no value of the page, however many values tha
     }
 }
 
-test "seen values are the same where a window ends and in every segment, before and after they're numbered" (seed: u64) {
+test "seen values are the same in every segment, numbered or not, and with numbers kept" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
         let store = sic.index.Store.open("db")?
@@ -221,38 +228,120 @@ test "seen values are the same where a window ends and in every segment, before 
         let dead = Vec.filled<bool>(things.len(), false)
         for i in empty..things.len() { if r.below(20) == 0 { gone.delete("$i"); dead[i] = true; things[i] = [] } }
         let _ = store.write(gone, 1 << 28)?
+        // What the values are in several segments is kept for the next search, if there's room, and a commit changes only some segments.
+        let kept = Numberings.with_room([0u64, 20_000, 1 << 25, 1 << 25][r.below(4)])
+        defer Numberings.close(move kept)
+        let names = ["$i" for i in 0..things.len()]
+        for turn in 0..4 {
+            let fresh: Vec<(str, Vec<u64>)> = []
+            if turn > 0 && r.below(4) != 0 {
+                // A value can come to be in several segments that are all new, and there can be as many as before, but others.
+                for part in 0..1 + r.below(3) {
+                    let more = sic.index.Batch.new()
+                    for i in 0..1 + r.below(if r.below(3) == 0 { 2000 } else { 40 }) {
+                        let some: Vec<u64> = [r.below(kinds + 50)]
+                        let d = empty + r.below(things.len() - empty)
+                        let again = r.below(3) == 0 && !dead[d]
+                        let name = if again { names[d].clone() } else { "$turn${part}00000$i" }
+                        more.put("{\"id\":$name,\"v\":[${written(mut r, some[0])}]}")
+                        if again { things[d] = some } else { fresh.push((move name, some)) }
+                    }
+                    let _ = store.write(more, 1 << 28)?
+                }
+                if r.below(2) == 0 { let _ = store.merge(1 << 28)? }
+            }
+            let s = store.snapshot()?
+            defer sic.index.Snapshot.close(move s)
+            // New ones get the numbers of removed ones first.
+            for (name, some) in fresh {
+                let d = (s.number(name) ?? 0).to_u64()
+                while things.len() <= d { things.push([]); dead.push(true); names.push("") }
+                assert dead[d]
+                things[d] = some.clone()
+                dead[d] = false
+                names[d] = name.clone()
+            }
+            let x = Seen.new(s, "v")
+            let room = Room.new()
+            let seen = Vec.filled<bool>(kinds + 50, false)
+            let steps: u64 = if turn == 0 { 30 } else { 12 }
+            for step in 0..steps {
+                for _ in 0..[1u64, 9, 60, 250][r.below(4)] {
+                    let d = empty + r.below(things.len() - empty)
+                    let met = things[d].any({ v => seen[v] })
+                    assert x.has(s, d.to_u32()) == met
+                    if met || dead[d] { continue }
+                    assert x.add(s, d.to_u32(), .Some(kept)) == !things[d].is_empty()
+                    for v in things[d] { seen[v] = true }
+                }
+                // A few documents of a window are looked at one by one, many through the column.
+                let sparse = r.below(2) == 0
+                for n in 0..s.windows() {
+                    let w = sic.index.Window.new(n)
+                    let (bits, left) = (Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0))
+                    for d in s.documents(w) {
+                        if sparse && r.below(16) != 0 { continue }
+                        let k = (d - w.start).to_u64()
+                        bits[k >> 6] |= 1u64 << (k & 63)
+                        if !things[d.to_u64()].any({ v => seen[v] }) { left[k >> 6] |= 1u64 << (k & 63) }
+                    }
+                    x.strike(s, w, mut room, mut bits)
+                    assert bits == left
+                }
+                if step % 5 != 0 { continue }
+                let got: Vec<u32> = []
+                x.others(s, Finder.all(s)).each(s) { _, docs => for d in docs { got.push(d) } }
+                assert got == [d.to_u32() for d in 0..things.len() if !dead[d] && !things[d].any({ v => seen[v] })]
+            }
+            // Going through all of them, or those from one on and up to so many, keeps each value once, whether a window is looked at as a whole or not.
+            let (first, most) = (r.below(2) * r.below(things.len()), if r.below(2) == 0 { std.u64.MAX } else { r.below(things.len()) })
+            let sparse = if r.below(3) == 0 { 1 + r.below(40) } else { 1u64 }
+            let (wanted, all) = (Vec.new<u32>(), Vec.new<u32>())
+            let had = Vec.filled<bool>(kinds + 50, false)
+            for d in 0..things.len() {
+                if dead[d] || d % sparse != 0 { continue }
+                all.push(d.to_u32())
+                if d < first || wanted.len() >= most || things[d].any({ v => had[v] }) { continue }
+                wanted.push(d.to_u32())
+                for v in things[d] { had[v] = true }
+            }
+            let (whole, got) = (Seen.new(s, "v"), Vec.new<u32>())
+            // Once enough values are seen they're numbered. Then the rest of a window can be gone through together.
+            if r.below(2) == 0 { whole.take(s, Finder.of(s, all), first.to_u32(), std.num.min(most, r.below(600)), mut got, .Some(kept)) }
+            whole.take(s, Finder.of(s, all), if got.is_empty() { first.to_u32() } else { got[got.len() - 1] + 1 }, most, mut got, .Some(kept))
+            assert got == wanted
+            assert whole.docs == [d for d in wanted if !things[d.to_u64()].is_empty()]
+            if s.field("v") is .Some(f) && !x.at.is_empty() && kept.room == 1 << 25 {
+                let ids: Vec<u64> = [s.column_id(i, f) for i in 0..s.segments() if open(s.segment(i), f).is_some()]
+                assert kept.shares(s, f, { old => .Some(old.clone()) }) is .Some(found) && found.fits(ids)
+            }
+        }
+    }
+}
+
+test "values that took too long to compare between segments are only compared again without an end" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        for part in 0..2 {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { filterable: ["v"], searchable: ["none"] }) }
+            for i in 0..3000 { b.put("{\"id\":${part * 3000 + i},\"v\":${part * 2000 + i}}") }
+            let _ = store.write(b, 1 << 28)?
+        }
         let s = store.snapshot()?
         defer sic.index.Snapshot.close(move s)
-        let x = Seen.new(s, "v")
-        let room = Room.new()
-        let seen = Vec.filled<bool>(kinds, false)
-        for step in 0..30 {
-            for _ in 0..[1u64, 9, 60, 250][r.below(4)] {
-                let d = empty + r.below(things.len() - empty)
-                let met = things[d].any({ v => seen[v] })
-                assert x.has(s, d.to_u32()) == met
-                if met || dead[d] { continue }
-                assert x.add(s, d.to_u32()) == !things[d].is_empty()
-                for v in things[d] { seen[v] = true }
-            }
-            // A few documents of a window are looked at one by one, many through the column.
-            let sparse = r.below(2) == 0
-            for n in 0..s.windows() {
-                let w = sic.index.Window.new(n)
-                let (bits, left) = (Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0))
-                for d in s.documents(w) {
-                    if sparse && r.below(16) != 0 { continue }
-                    let k = (d - w.start).to_u64()
-                    bits[k >> 6] |= 1u64 << (k & 63)
-                    if !things[d.to_u64()].any({ v => seen[v] }) { left[k >> 6] |= 1u64 << (k & 63) }
-                }
-                x.strike(s, w, mut room, mut bits)
-                assert bits == left
-            }
-            if step % 5 != 0 { continue }
-            let got: Vec<u32> = []
-            x.others(s, Finder.all(s)).each(s) { _, docs => for d in docs { got.push(d) } }
-            assert got == [d.to_u32() for d in 0..things.len() if !dead[d] && !things[d].any({ v => seen[v] })]
+        let .Some(f) = s.field("v") else { assert false; return }
+        let far = std.perf.now_ns() + 3_600_000_000_000
+        for (cut, until, numbered) in [(false, far, true), (true, far, false), (true, std.u64.MAX, true), (false, 1, false)] {
+            let kept = Numberings.with_room(1 << 25)
+            defer Numberings.close(move kept)
+            if cut { kept.keep_shares(s, f, sic.index.Shares { cut: true }) }
+            let (x, got) = (Seen.new(s, "v"), Vec.new<u32>())
+            x.until = until
+            for d in 0..6000u32 { if !x.has(s, d) { let _ = x.add(s, d, .Some(kept)); got.push(d) } }
+            assert got == [d for d in 0..6000u32 if d < 3000 || d >= 4000]
+            assert x.bits.is_empty() == !numbered
         }
     }
 }

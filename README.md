@@ -93,7 +93,7 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
 | data of an older sic | opens as it is, see below |
 | data of a newer sic | refused if its files are written differently. Nothing is changed then |
-| checksums | of each 16 KB of the files with documents and words, compared when they're joined, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. Not of the lists that find your own vectors |
+| checksums | of each 16 KB of the files with documents and words, compared when they're joined and before a document in them is changed, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. Not of the lists that find your own vectors |
 | after a crash | starts again, open requests are lost |
 
 **A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it. Some of them say that there's something in it that isn't sic's, which then means that a newer version wrote it. So **copy the folder before you start a newer version** if you may want to go back.
@@ -424,6 +424,20 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 <!-- end -->
 
 These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.40 s, against 0.09 s in Meilisearch, and 3 passed sic's limit of 1.5 s.
+
+<!-- facet_search -->
+Looking for values of a field with `/facet-search`, here for authors by what's typed of a name. sic f09f530d and Meilisearch 1.60.1, 2026-12-28, files in memory, on 16 threads, one search at a time in turns. Median in milliseconds. Both give the same replies.
+
+| typed | 40,000 papers, Meilisearch | 40,000 papers, sic | 0.3M papers, Meilisearch | 0.3M papers, sic |
+|---|---:|---:|---:|---:|
+| `smith` | 0.98 | **0.77** | 1.91 | **1.52** |
+| `smith j` | 1.05 | **0.81** | 1.76 | **1.27** |
+| `jonhson` | 1.04 | **0.86** | 1.8 | **1.39** |
+| `christopher` | 1.86 | 2.13 | 5.84 | **4.09** |
+| `wang` | 0.96 | **0.5** | 2.29 | **1.64** |
+| `s` | 8.91 | **4.02** | 68.5 | **20.4** |
+| nothing | 43.4 | **18.7** | 453 | **35.9** |
+<!-- end -->
 
 ### Other engines, 31,944 movies
 
