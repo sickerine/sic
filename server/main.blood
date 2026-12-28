@@ -2,12 +2,14 @@ namespace sic.server
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads.Live, std.tasks.PoolTasks, Alarms } {
+        // Nobody may read what we write any more, which is no reason to stop.
+        std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
         if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
             std.sys.Stdio.write_out("sic 1.60.1\n") ?? ()
             return 0
         }
-        if args.contains("--help") || args.contains("-h") {
+        if asks_for_help(args) {
             std.sys.Stdio.write_out(help()) ?? ()
             return 0
         }
@@ -17,6 +19,7 @@ pub fn main() -> u8 {
                 return 0
             }
             let options = Options.read(args[1..args.len()])?
+            options.need_key()?
             options.engine.broke_down = args[0] == AGAIN
             start(move options)?
         } catch {
@@ -37,6 +40,15 @@ pub fn main() -> u8 {
     }
 }
 
+/// Whether one of the flags is for the help. There are none behind `--`.
+priv fn asks_for_help(args: [str]) -> bool {
+    for a in args {
+        if a == "--" { return false }
+        if a == "--help" || a == "-h" { return true }
+    }
+    false
+}
+
 /// Writes what goes wrong while nobody waits for an answer to the standard error output.
 priv layer Alarms: std.Log needs { std.os.Libc } {
     fn enabled(level: std.log.Level, _target: str) -> bool { level == .Error }
@@ -45,11 +57,20 @@ priv layer Alarms: std.Log needs { std.os.Libc } {
     fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
 }
 
+/// Splits work among fewer threads than there are processors, if fewer are wanted.
+priv layer Narrow(most: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.max(std.num.min(std.tasks.Tasks.width(), most), 1) }
+    ..
+}
+
 /// How many patient threads there are.
 priv const THREADS: u64 = 10
 
 /// How many threads call webhooks. More than one, because one that doesn't answer keeps a thread for a while.
 priv const CALLERS: u64 = 4
+
+/// How many threads ask the disk for what searches say they'll read.
+priv const READERS: u64 = 4
 
 /// The addresses a text such as `localhost:7700` stands for.
 priv fn addresses(text: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Refusal } {
@@ -81,14 +102,15 @@ priv fn start(move options: Options)
     // `localhost` is two addresses, and a machine may have only one of them.
     if listeners.len() == 0 { fail failed ?? std.sys.IoError { path: "", kind: .Invalid } }
     sic.tasks.claim(options.engine.dir)?
+    std.sys.Fs.make_dir_all(options.engine.dumps)?
     let variables = std.sys.Env.snapshot()
     // A dump may have embedders that have to be asked for something.
     let engine = provide {
-        std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(options.reach.clone())
+        std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(options.reach.clone()), Narrow(options.load_threads)
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), http.Client.Redirects(http.RedirectConfig { allow_https_downgrade: true })
     } { sic.tasks.Engine.open(options.engine.clone())? }
     defer sic.tasks.Engine.close(move engine)
-    let (every, address) = (options.snapshot_every, options.address.clone())
+    let (every, greeting) = (options.snapshot_every, options.greeting()?)
     let app = std.sync.Shared.new(move App.new(move options, std.tasks.Tasks.width())?)
     let quick = std.sync.Shared.with(app) { a => a.quick }
     defer std.sync.Shared.release_with(move app) { move a => App.close(move a) }
@@ -98,14 +120,16 @@ priv fn start(move options: Options)
     defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
     // Until the pool has had something to do, each thread that waits looks up once a second.
     let _ = std.tasks.run_workers(2) { _ => () }
-    let duties: Vec<Duty> = [.Work, .Tell, .Host, .Hurry]
+    let duties: Vec<Duty> = [.Work, .Tell, .Host, .Hurry, .Log, .Batches]
     for _ in 0..THREADS { duties.push(.Patient) }
     for _ in 0..quick { duties.push(.Quick) }
+    for _ in 0..READERS { duties.push(.Ahead) }
     for _ in 0..CALLERS { duties.push(.Call) }
     if every is .Some(n) { duties.push(.Save { every: n }) }
     for l in listeners { duties.push(.Accept { listener: l.borrow().raw_fd() }) }
     // Said before any task is begun, for a breakdown in the first one is a reason to start again.
     tell_parent()
+    std.os.write_stderr(greeting)
     for duty in duties {
         let post = Post {
             app: app.share(), engine: engine.share(), put: jobs.sink(), take: jobs.with_receiver({ r => r.share() }), variables: variables.clone(), duty
@@ -113,11 +137,13 @@ priv fn start(move options: Options)
         if start_thread(move post) is .Some(t) { threads.push_linear(move t) }
     }
     if end_with_parent() is .Some(t) { threads.push_linear(move t) }
-    std.sys.Stdio.eprintln("Server listening on:\t\"http://$address\"")
-    while std.sys.Signals.wait(watcher, .None)? is .None {}
+    let ended: Option<std.sys.Signal> = .None
+    while ended is .None { ended = std.sys.Signals.wait(watcher, .None)? }
     // What was promised is on the disk, so there's nothing to wait for.
     engine.stop()
-    std.os.exit(0)
+    std.sync.Shared.with(app) { a => a.finish_log() }
+    // Shells and Meilisearch tell a Ctrl-C this way.
+    std.os.exit(if ended == .Some(.Int) { 130 } else { 0 })
 }
 
 /// Listens at an address. One that's taken is tried for a second, since a server that was just killed may still have it.
@@ -135,7 +161,7 @@ priv fn listen_at(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net,
 
 /// What a thread does.
 @derive(Copy, Eq)
-priv enum Duty { Quick, Patient, Work, Tell, Host, Hurry, Talk, Call, Accept { listener: i32 }, Save { every: u64 } }
+priv enum Duty { Quick, Patient, Ahead, Work, Tell, Host, Hurry, Log, Batches, Talk, Call, Accept { listener: i32 }, Save { every: u64 } }
 
 /// What a thread starts with.
 priv linear struct Post {
@@ -158,11 +184,14 @@ priv fn App.run(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net
             .Quick => a.serve(post.engine, post.put),
             .Patient => a.attend(post.engine, post.take, post.put),
             .Accept { listener } => a.accept(listener),
-            .Work => post.engine.work() { bytes => post.engine.has_room(bytes) },
+            .Work => provide { Narrow(a.options.load_threads) } { post.engine.work() { bytes => post.engine.has_room(bytes) } },
             .Tell => a.tell(post.engine),
             .Host => a.host(post),
             .Hurry => a.hurry(post.put),
+            .Log => a.write_log(),
+            .Batches => a.log_batches(post.engine),
             .Talk => if post.talk is .Some(t) { a.talk(post.engine, t) },
+            .Ahead => post.engine.read_ahead(),
             .Call => post.engine.call_webhooks(),
             .Save { every } => {
                 while true {
