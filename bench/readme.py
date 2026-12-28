@@ -99,6 +99,8 @@ def meilisearch():
     out = [f"sic {all['sic']} and Meilisearch 1.60.1, {all['date']}, on 4 cores with 8 GB of memory. Medians of {all['rounds']} rounds in turns.",
            table(["sic answers a typical search", *sets], [[text, *(than(s["sic"][k][0], s["meilisearch"][k][0]) for s in sets.values())] for k, text in KINDS.items()]),
            table(["sic loads", *sets], [[text, *(than(s["sic"][k], s["meilisearch"][k], WORDS[text]) for s in sets.values())] for k, (text, _, _) in LOADS.items()]),
+           "Processor time, memory and disk are taken when a server has nothing left to do. In Hacker News, checked with 8 threads, sic is busy for 0.8 s more "
+           "once everything can be searched, which isn't counted in its time. Meilisearch isn't.",
            f"Typical is the middle one of 200 searches. sic is faster there in {won[0]} of {len(sets) * len(KINDS)} cases, and in {won[1]} for the slow ones (95 of 100 searches take less)."]
     for name, s in sets.items():
         o, m = s["meilisearch"], s["sic"]

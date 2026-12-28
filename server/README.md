@@ -7,10 +7,31 @@ Nothing depends on this package, so it has no interface other than HTTP.
     blood build --release sic.server.main -o sic
     ./sic --db-path data --http-addr 127.0.0.1:7700
 
+## Starting
+
+The options, their variables and the configuration file are Meilisearch's, and so are the rules for the master key, the
+messages and the exit codes. `--help` lists what each option does. These are different:
+
+| Option | In sic |
+| --- | --- |
+| `--upgrade-db` | does nothing: sic opens the data of its older versions as it is |
+| `--experimental-reduce-indexing-memory-usage` | does nothing: use `--max-indexing-memory` |
+| `--no-analytics` | does nothing: sic never sends any |
+| `MEILI_EXPERIMENTAL_DSR_FUEL_…` | does nothing: the limits are Meilisearch's usual ones |
+| `--ssl-resumption`, `--ssl-tickets` | do nothing without TLS, as in Meilisearch |
+| the other `--ssl-…`, `--s3-…`, `--experimental-s3-…` | aren't there yet, and sic refuses to start with them |
+
+What does nothing is named at the start if it was given, except `--no-analytics`. [options.blood](options.blood) has
+them all, [config.blood](config.blood) reads the file, and [greeting.blood](greeting.blood) has the text at the start.
+
+The log goes to the standard error output, a line for each request and each batch of tasks, in Meilisearch's words
+([logs.blood](logs.blood)). Threads that answer only put their lines in memory. The first one wakes a thread, which
+gathers for 50 ms and writes them all at once, so that a server at rest does nothing. `--log-level OFF` turns it off.
+
 ## The way of a request
 
 1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
-2. One of 10 quick threads reads what's there. If that's a whole request which needs no waiting, as most
+2. One of the quick threads, 10 or one for each processor, reads what's there. If that's a whole request which needs no waiting, as most
    searches are, it answers at once ([serve.blood](serve.blood)).
 3. What waits for a disk or another server, or has a long body, goes to one of 10 patient threads.
 4. `App.answer` finds the place and the door ([routes.blood](routes.blood)), asks whether the key opens
@@ -23,6 +44,13 @@ answer, is set aside until its socket is ready again. The head of a request has 
 then the answer is 408. Bodies and idle connections have all the time they need.
 
 Chats have a thread each, up to 64 at once, since they wait for a model.
+
+While all quick threads are busy, requests wait in their sockets. `--experimental-search-queue-size` limits how
+many searches may: once there are more connections than searches may run and wait, the thread that closes late
+connections reads what arrives and lines it up ([line.blood](line.blood)). When the turn of a search comes, it's refused with a
+503 if it has waited for 5 seconds and there are still more than may wait, or if it has waited for more than
+`--experimental-drop-search-after` seconds. So many clients with quick searches all get their answers.
+With fewer connections it only looks every half second, for the time that they wait.
 
 ## Bodies
 

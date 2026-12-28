@@ -29,21 +29,32 @@ pub fn Rules.check_facet_search(r: Rules, field: str, shown: Option<Vec<str>>) f
 pub fn find_values<C: Documents + std.Shareable>(s: sic.index.Snapshot, field: str, query: Option<str>, locales: Option<Vec<str>>, typing: Typing, faceting: Faceting, found: C) -> Vec<(str, u64)> needs { std.tasks.Tasks } {
     let .Some(f) = s.field(field) else { return [] }
     let order = faceting.order(field)
-    let wanted = [Wanted { field: f, name: field.clone(), order, tree: false }]
-    let (counts, _) = counted(s, wanted, std.u64.MAX, found)
+    // With a query the counts are only looked up, so what's known of all documents will do.
+    let wanted = [Wanted { field: f, name: field.clone(), order: if query.is_some() { .Alpha } else { order }, tree: false }]
+    let (counts, _) = counted(s, wanted, if query.is_some() { std.u64.MAX } else { faceting.most }, found)
     let columns = columns_of(s, f)
-    let v = if query.is_some() { gather(columns, counts[0], false, std.u64.MAX) } else if order == .Alpha { gather(columns, counts[0], false, faceting.most) } else { gather_frequent(columns, counts[0], false, faceting.most) }
-    if query is .Some(q) {
-        let (own, asked) = languages(s, field, locales)
-        let key = std.bytes.Bytes.new()
-        sic.text.facet_search_key(q, asked, mut key)
-        let fits = Close.new(s, std.text.from_utf8_lossy(key), field, typing)
+    let v = if query is .Some(q) { asked_values(s, columns, counts[0], field, q, locales, typing, order, faceting.most) }
+        else if order == .Alpha { gather(columns, counts[0], false, faceting.most) }
+        else { gather_frequent(columns, counts[0], false, faceting.most) }
+    if order == .Alpha { return names(s, columns, false, all_spellings(columns, v), Finder.all(s)) }
+    v.list = frequent(move v.list, faceting.most)
+    most_frequent(s, columns, all_spellings(columns, v), faceting.most)
+}
+
+/// The values that fit the query, by the form they're searched in: the first `most`, or by count those that may be among as many most
+/// frequent, and maybe others.
+fn asked_values(s: sic.index.Snapshot, columns: [Open], counts: [Counts], field: str, query: str, locales: Option<Vec<str>>, typing: Typing, order: Order, most: u64) -> Values needs { std.tasks.Tasks } {
+    let (own, asked) = languages(s, field, locales)
+    let key = std.bytes.Bytes.new()
+    sic.text.facet_search_key(query, asked, mut key)
+    let fits = Close.new(s, std.text.from_utf8_lossy(key), field, typing)
+    if own != sic.text.Languages.none() || fits.letters.len() > LETTERS {
+        let v = gather(columns, counts, false, std.u64.MAX)
         v.list = close_ones(columns, v, own, fits)
-        if order == .Alpha { v.list.truncate(faceting.most) }
+        if order == .Alpha { v.list.truncate(most) }
+        return v
     }
-    if order != .Alpha { v.list = frequent(move v.list, faceting.most) }
-    let named = names(s, columns, false, all_spellings(columns, v), Finder.all(s))
-    if order == .Alpha { named } else { most_frequent(named, faceting.most) }
+    near_values(columns, counts, fits, order, most)
 }
 
 /// Those that no `most` others are more frequent than.
@@ -58,6 +69,12 @@ fn all_spellings(columns: [Open], v: Values) -> Values {
     let out = Values { list: [], at: [] }
     for f in v.list {
         let (c, p) = v.at[f.from.to_u64()]
+        if columns.len() == 1 {
+            let from = out.at.len().to_u32()
+            for q in columns[0].column.first(p)..columns[0].column.last(p) { out.at.push((0, q)) }
+            out.list.push(Found { from, to: out.at.len().to_u32(), ..f })
+            continue
+        }
         let walk = columns[c.to_u64()].column.walk(p)
         let from = out.at.len().to_u32()
         for i in 0..columns.len() {
@@ -140,17 +157,11 @@ fn close_ones(columns: [Open], v: Values, own: sic.text.Languages, fits: Close) 
 fn some_close(columns: [Open], v: Values, own: sic.text.Languages, fits: Close, from: u64, to: u64) -> Vec<(str, u64)> {
     let out: Vec<(str, u64)> = []
     let walks: Vec<sic.index.Walk> = [sic.index.Walk.none() for _ in columns]
-    let started: Vec<bool> = [false for _ in columns]
-    let form = std.bytes.Bytes.new()
     for i in from..to {
         let (c, p) = v.at[v.list[i].from.to_u64()]
         let c = c.to_u64()
-        if !started[c] || p < walks[c].place || p - walks[c].place > 24 { walks[c] = columns[c].column.walk(p); started[c] = true }
-        while walks[c].place < p { let _ = columns[c].column.next(mut walks[c]) }
-        form.clear()
-        sic.text.facet_search_key(std.text.from_utf8_lossy(walks[c].key), own, mut form)
-        let text = std.text.from_utf8_lossy(form)
-        if text.len() > sic.index.KEY { text = cut(text) }
+        columns[c].column.go(mut walks[c], p)
+        let text = searched(walks[c].key, own)
         if fits.fits(text) { out.push((move text, i)) }
     }
     out
@@ -163,31 +174,48 @@ fn cut(text: str) -> str {
     text[0..end].clone()
 }
 
-/// The `most` most frequent, those with the same count from the last to the first.
+/// The names and counts of the `most` most frequent, those with the same count from the last to the first. No value may be less frequent
+/// than `most` others.
 ///
-/// Like Meilisearch, a value takes the place of the worst so far if it's no less frequent, even if it comes before it.
-fn most_frequent(all: Vec<(str, u64)>, most: u64) -> Vec<(str, u64)> {
-    let heap: Vec<u64> = []
-    for i in 0..all.len() {
-        if heap.len() < most {
-            heap.push(i)
-            let k = heap.len() - 1
-            while k > 0 && worse(all, heap[k], heap[(k - 1) / 2]) { heap.swap(k, (k - 1) / 2); k = (k - 1) / 2 }
-            continue
-        }
-        if most == 0 || all[heap[0]].1 > all[i].1 { continue }
-        heap[0] = i
-        let k = 0u64
-        while true {
-            let least = k
-            for c in 2 * k + 1..2 * k + 3 { if c < heap.len() && worse(all, heap[c], heap[least]) { least = c } }
-            if least == k { break }
-            heap.swap(k, least)
-            k = least
-        }
-    }
-    heap.sort_unstable_by { a, b => if worse(all, b, a) { .Less } else { .Greater } }
-    [all[i].clone() for i in heap]
+/// Like Meilisearch, a value takes the place of the worst so far if it's no less frequent, even if it comes before it. So the last one is
+/// always kept, and otherwise the best are.
+fn most_frequent(s: sic.index.Snapshot, columns: [Open], v: Values, most: u64) -> Vec<(str, u64)> {
+    if most == 0 || v.list.is_empty() { return [] }
+    let names = spellings(columns, false, v)
+    let last = v.list.len() - 1
+    let some = if last < most { [i for i in 0..last] } else { best_of(v, names, most - 1) }
+    some.push(last)
+    let out = [(names[i].0.clone(), v.list[i].count) for i in 0..names.len()]
+    name_varied(s, columns, v, [i for i in some if names[i].0 != names[i].1], Finder.all(s), mut out)
+    some.pop() ?? 0
+    some.sort_unstable_by { a, b => better(out[a], out[b]) }
+    some.truncate(most - 1)
+    some.push(last)
+    some.sort_unstable_by { a, b => better(out[a], out[b]) }
+    [out[i].clone() for i in some]
 }
 
-fn worse(all: [(str, u64)], a: u64, b: u64) -> bool { if all[a].1 != all[b].1 { all[a].1 < all[b].1 } else { all[a].0.cmp(all[b].0) == .Less } }
+fn better(a: (str, u64), b: (str, u64)) -> Ordering { if a.1 != b.1 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
+
+/// All but the last value that may be among the `most` best of those, whichever of its spellings it goes by, and maybe others.
+fn best_of(v: Values, names: [(str, str)], most: u64) -> Vec<u64> {
+    let least = std.u64.MAX
+    for f in v.list { least = std.num.min(least, f.count) }
+    let rest = v.list.len() - 1
+    let more = 0u64
+    for i in 0..rest { if v.list[i].count > least { more += 1 } }
+    // Only of the least frequent ones some are left out: those that begin with less than the last one that's needed.
+    let starts: Vec<u64> = [start_of(names[i].0) for i in 0..rest if v.list[i].count == least]
+    let needed = most - std.num.min(most, more)
+    starts.sort_u64()
+    let from = if needed == 0 { std.u64.MAX } else if needed >= starts.len() { 0 } else { starts[starts.len() - needed] }
+    [i for i in 0..rest if v.list[i].count > least || (needed > 0 && start_of(names[i].1) >= from)]
+}
+
+/// The first eight bytes, which sort as the texts do.
+fn start_of(x: str) -> u64 {
+    let bytes: [u8] = x
+    let out = 0u64
+    for i in 0..8 { out = (out << 8) | (if i < bytes.len() { bytes[i].to_u64() } else { 0 }) }
+    out
+}
