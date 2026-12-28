@@ -1,7 +1,8 @@
 namespace sic.index
 
 // Disks and memory change bytes now and then. A segment has a sum of each 16 KB, so that a join doesn't copy what's
-// damaged into a new segment, where nothing could tell anymore. Searches don't compare them.
+// damaged into a new segment, where nothing could tell anymore, and neither does a write that changes a document.
+// Searches don't compare them.
 //
 //   sums      u32 per block, the low half of its hash
 
@@ -73,4 +74,207 @@ fn Piece.compare_unseen(p: Piece, file: [u8], from: u64, to: u64, mut seen: Vec<
         }
         at += SUMMED
     }
+}
+
+/// A bit for each block. None for older files, which can't tell.
+struct Compared {
+    blocks: Vec<std.sync.Atomic<u64>>
+    /// Whether all blocks with keys were compared.
+    keys: std.sync.Atomic<bool>
+}
+
+priv fn Compared.has(c: Compared, b: u64) -> bool { c.blocks[b / 64].load(.Relaxed) >> (b % 64) & 1 == 1 }
+
+/// Takes all blocks for compared.
+fn Compared.believe(c: Compared) {
+    for i in 0..c.blocks.len() { c.blocks[i].store(std.u64.MAX, .Relaxed) }
+    c.keys.store(true, .Relaxed)
+}
+
+/// Compares the blocks with a byte in `from..to` the first time that somebody wants what's in them to be right.
+fn Generation.trust(st: Generation, i: u64, from: u64, to: u64) fails { Error } {
+    if from >= to { return }
+    if to > body_end(st.files[i].file.view_of()) { fail damaged("segment ${st.info.pieces[i].id}") }
+    for b in from / SUMMED..(to - 1) / SUMMED + 1 {
+        if Shared.with(st.files[i].compared, { c => c.has(b) }) { continue }
+        st.compare(i, b * SUMMED, b * SUMMED + 1)?
+        Shared.with(st.files[i].compared) { c => let _ = c.blocks[b / 64].fetch_or(1u64 << (b % 64), .Relaxed) }
+    }
+}
+
+fn Generation.has_sums(st: Generation, i: u64) -> bool { Shared.with(st.files[i].compared) { c => !c.blocks.is_empty() } }
+
+/// Compares what finding documents by these keys reads in the first `origin` segments. With damage there a write would miss a
+/// document, or take another one for it.
+fn Generation.trust_keys(st: Generation, keys: [str], origin: u64) fails { Error } {
+    if st.trust_tables(keys.len(), origin)? { return }
+    for key in keys { st.trust_search(key, origin)? }
+}
+
+/// The same for one key.
+fn Generation.trust_key(st: Generation, key: str, origin: u64) fails { Error } {
+    if !st.trust_tables(1, origin)? { st.trust_search(key, origin)? }
+}
+
+/// Whether the tables of keys and numbers were compared as a whole. Older files can't tell, and count as if they were.
+@inline
+priv fn Generation.has_tables(st: Generation, i: u64) -> bool { Shared.with(st.files[i].compared) { c => c.blocks.is_empty() || c.keys.load(.Relaxed) } }
+
+/// Compares the tables, but not those in which so many are found one by one. Tells whether that's all.
+priv fn Generation.trust_tables(st: Generation, keys: u64, origin: u64) -> bool fails { Error } {
+    let all = true
+    for i in 0..std.num.min(origin, st.files.len()) {
+        if st.has_tables(i) { continue }
+        let s = st.segment(i)
+        if s.finds_alone(keys) { all = false; continue }
+        st.trust(i, 0, s.docs_start())?
+        Shared.with(st.files[i].compared) { c => c.keys.store(true, .Relaxed) }
+    }
+    all
+}
+
+/// The same for finding one key in tables that weren't compared as a whole.
+fn Generation.trust_search(st: Generation, key: str, origin: u64) fails { Error } {
+    for i in 0..std.num.min(origin, st.files.len()) {
+        if st.has_tables(i) { continue }
+        let wrong: Option<Error> = .None
+        st.segment(i).sound_key(key) { from, to =>
+            if (try st.trust(i, from, to)) is .Err(e) { wrong = .Some(e) }
+            wrong is .None
+        }
+        if wrong is .Some(e) { fail e }
+    }
+}
+
+/// Compares the key and the number of a document.
+fn Generation.trust_names(st: Generation, p: Place) fails { Error } {
+    if st.has_tables(p.piece) { return }
+    let s = st.segment(p.piece)
+    if !s.dense() { st.trust(p.piece, p.local.to_u64() * 4, p.local.to_u64() * 4 + 4)? }
+    let wrong: Option<Error> = .None
+    s.sound_key_of(p.local) { from, to =>
+        if (try st.trust(p.piece, from, to)) is .Err(e) { wrong = .Some(e) }
+        wrong is .None
+    }
+    if wrong is .Some(e) { fail e }
+}
+
+/// Compares what tells which row has this number in the first `origin` segments, or that none has.
+fn Generation.trust_number(st: Generation, doc: u32, origin: u64) fails { Error } {
+    for i in 0..std.num.min(origin, st.files.len()) {
+        let s = st.segment(i)
+        if s.dense() || doc < s.first || doc > s.last || st.has_tables(i) { continue }
+        // They're in order, so the first that isn't smaller and the one before it are enough, whatever led there.
+        let at = s.lower_bound(doc)
+        let before = at.saturating_sub(1)
+        if at < s.docs { st.trust(i, before.to_u64() * 4, at.to_u64() * 4 + 4)? }
+        if at == s.docs || s.global(at) < doc || at != 0 && s.global(before) >= doc {
+            st.trust(i, 0, s.key_start())?
+            fail damaged("segment ${st.info.pieces[i].id}")
+        }
+    }
+}
+
+/// Compares what a stored document is read from, each layer before it leads to the next one.
+fn Generation.trust_record(st: Generation, p: Place) fails { Error } {
+    st.trust_renewed(p.piece)?
+    if !st.has_sums(p.piece) { return }
+    let r = st.files[p.piece].sections
+    let span = st.trust_packed(p.piece, r.table, r.columns - 8, r.record_lengths, p.local)?
+    st.trust(p.piece, r.records + span.0, r.records + span.1)?
+    st.trust_vectors(p)?
+}
+
+/// The same for a segment's new columns, from which a record gets the numbers that changed without it.
+priv fn Generation.trust_renewed(st: Generation, i: u64) fails { Error } {
+    let .Some(k) = st.files[i].renewed else { return }
+    let hash = st.info.assets[k].hash
+    if Shared.with(st.files[i].renewed_compared, { x => x.load(.Relaxed) }) == hash { return }
+    st.segment(i).compare_renewed()?
+    Shared.with(st.files[i].renewed_compared) { x => x.store(hash, .Relaxed) }
+}
+
+/// Fails if what tells which rows of a segment have a vector of this embedder is damaged.
+pub fn Snapshot.trust_rows(s: Snapshot, i: u64, name: str) fails { Error } {
+    let own = s.state.segment(i)
+    let .Some((from, to)) = own.attachment_range(name) else { return }
+    if !s.state.has_sums(i) || sic.vector.clustered(own.file[from..to]) { return }
+    if !own.dense() { s.state.trust(i, 0, own.docs.to_u64() * 4)? }
+    s.state.trust(i, from, std.num.min(from + 64, to))?
+    let part = sic.vector.Part.open(own.file[from..to]) catch { e => fail vector_error(e) }
+    s.state.trust(i, from, from + part.rows_end())?
+}
+
+/// The same for vectors that a record leaves to a part of their own.
+priv fn Generation.trust_vectors(st: Generation, p: Place) fails { Error } {
+    let i = p.piece
+    let s = st.segment(i)
+    let start = s.vectors_start()
+    let bytes = st.files[i].file.view_of()[start..body_end(st.files[i].file.view_of())]
+    if bytes.len() < 8 { return }
+    // The directory was compared when the file was opened.
+    let at = std.bytes.load_u64_le(bytes, bytes.len() - 8)
+    while next_attachment(bytes, mut at) is .Some((name, from, to)) {
+        if name.is_empty() || name[0] == 0 { continue }
+        st.trust(i, start + from, start + std.num.min(from + 64, to))?
+        if sic.vector.clustered(bytes[from..to]) { continue }
+        if !s.dense() { st.trust(i, p.local.to_u64() * 4, p.local.to_u64() * 4 + 4)? }
+        let part = sic.vector.Part.open(bytes[from..to]) catch { e => fail vector_error(e) }
+        let .Some(places) = part.places_of(s.global(p.local)) else {
+            st.trust(i, start + from, start + to)?
+            fail damaged("segment ${st.info.pieces[i].id}")
+        }
+        for x in places { st.trust(i, start + from + x.start, start + from + x.end)? }
+    }
+}
+
+/// The same for how many words a row has.
+fn Generation.trust_counts(st: Generation, p: Place) fails { Error } {
+    let i = p.piece
+    if !st.has_sums(i) { return }
+    let r = st.files[i].sections
+    let s = st.segment(i)
+    let row = p.local.to_u64()
+    if r.layout.spans != 0 {
+        let flag = r.layout.spans + s.docs.to_u64() + row / 8
+        st.trust(i, r.layout.spans + row, r.layout.spans + row + 1)?
+        st.trust(i, flag, flag + 1)?
+    }
+    if r.layout.columns == 0 {
+        let .Some(lengths) = r.count_lengths else { fail damaged("count table") }
+        let span = st.trust_packed(i, r.layout.lengths, r.lists, lengths, p.local)?
+        return st.trust(i, r.words + span.0, r.words + span.1)?
+    }
+    for table in [r.layout.ends, r.layout.rest] {
+        if table == r.layout.ends && end_columns(r.layout.columns) == 0 { continue }
+        let at = table + narrow_start(row)
+        // The start of the next block tells the end of this one.
+        st.trust(i, at, at + 8)?
+        let (from, to) = if table == r.layout.rest { s.rest_block(p.local) } else {
+            let (a, b) = narrow_block(s.file, table, r.layout.rest, s.docs.to_u64(), row)
+            (table + a, table + b)
+        }
+        st.trust(i, from, to)?
+    }
+}
+
+/// What the rows had that an older version removed from a segment, without those whose numbers are damaged.
+fn Generation.sound_gone(st: Generation, i: u64) -> Gone {
+    let s = st.segment(i)
+    let g = Gone {}
+    for local in 0..s.docs {
+        if !s.alive(local) && (try st.trust_counts(Place { piece: i, local })) is .Ok(_) { g.add(s.words_of(local)) }
+    }
+    g
+}
+
+/// The same for a row's entry in a table of packed lengths. Gives what it says about the row.
+priv fn Generation.trust_packed(st: Generation, i: u64, table: u64, end: u64, lengths: sic.documents.Lengths, local: u32) -> (u64, u64) fails { Error } {
+    let (from, to) = lengths.block(local)
+    st.trust(i, table, table + 8)?
+    st.trust(i, table + from, table + to)?
+    let bytes = st.files[i].file.view_of()[table..end]
+    let (a, b) = sic.documents.length_bits(bytes, local) catch { _ => fail damaged("length table") }
+    st.trust(i, table + a, table + b)?
+    sic.documents.span(bytes, local) catch { _ => fail damaged("length table") }
 }

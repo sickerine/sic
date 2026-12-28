@@ -93,8 +93,8 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
 | data of an older sic | opens as it is, see below |
 | data of a newer sic | refused if its files are written differently. Nothing is changed then |
-| checksums | of each 16 KB of the files with documents and words, compared when they're joined, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. Not of the lists that find your own vectors |
-| after a crash | starts again, open requests are lost |
+| checksums | of each 16 KB of the files with documents and words, compared when they're joined and before a document in them is changed, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. A document that's damaged can't be updated anymore, but replaced or deleted. `fieldDistribution` still counts it then, until a change of settings makes the index anew. Not of the lists that find your own vectors |
+| after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in files without checksums, which are those of older versions of sic and the lists that find your own vectors |
 
 **A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it. Some of them say that there's something in it that isn't sic's, which then means that a newer version wrote it. So **copy the folder before you start a newer version** if you may want to go back.
 
@@ -128,22 +128,24 @@ Five comparisons, measured again when sic changes enough to matter. *Typical* is
 
 ### Elasticsearch, 10 million papers
 
-10,300,310 works of OpenAlex with abstracts, 200 searches of each kind on 8 cores with 8 GB of memory. sic f4f8447a and Elasticsearch 9.5.5, 27 December 2026.
+10,300,310 works of OpenAlex with abstracts, 200 searches of each kind on 8 cores with 8 GB of memory. sic f4f8447a and Elasticsearch 9.5.5, 27 December 2026. With nothing in memory it's sic 3c485caa, a day later, and Elasticsearch measured again.
 
 <!-- elasticsearch -->
 | sic answers a typical search | files in memory | nothing in memory | 16 at once |
 |---|---:|---:|---:|
-| as people type them | 2.8× slower | 4.4× slower | 3.6× slower |
-| all words, typos allowed | 2.2× slower | 3.5× slower | 1.4× slower |
-| all words, as spelled | 3.2× slower | 6.2× slower | 4.1× slower |
-| the same with a filter | 11× slower | 11× slower | 6.3× slower |
-| BM25, all words | **2.2× faster** | 1.5× slower | **1.3× faster** |
-| BM25, any word | **2.4× faster** | 1.1× slower | **1.5× faster** |
-| BM25, any word, all counted | **6.1× faster** | **the same** | **5.5× faster** |
-| BM25, any word, with a filter | 1.6× slower | **the same** | 3.0× slower |
+| as people type them | 2.8× slower | 1.4× slower | 3.6× slower |
+| all words, typos allowed | 2.2× slower | **1.1× faster** | 1.4× slower |
+| all words, as spelled | 3.2× slower | **1.2× faster** | 4.1× slower |
+| the same with a filter | 11× slower | 1.2× slower | 6.3× slower |
+| BM25, all words | **2.2× faster** | **3.4× faster** | **1.3× faster** |
+| BM25, any word | **2.4× faster** | **3.9× faster** | **1.5× faster** |
+| BM25, any word, all counted | **6.1× faster** | **4.8× faster** | **5.5× faster** |
+| BM25, any word, with a filter | 1.6× slower | **2.9× faster** | 3.0× slower |
 | how many match a filter asked before | **13× faster** | – | **1.7× faster** |
-| how many match a new filter | **3.7× faster** | **1.2× faster** | **1.2× faster** |
-| all records by author | **5.3× faster** | **2.9× faster** | **Elasticsearch failed** |
+| how many match a new filter | **3.7× faster** | **2.5× faster** | **1.2× faster** |
+| all records by author | **5.3× faster** | **4.1× faster** | **Elasticsearch failed** |
+
+Elasticsearch wasn't fully warm in two rows, which flatters sic. *As people type them* is rather 3.4× slower with files in memory and about 4.5× with 16 at once, *a new filter* rather 2.7× faster with files in memory and level with 16 at once. [What we checked of the other rows](bench/elasticsearch.md#how-long-elasticsearch-takes-to-get-warm) moves by about a tenth at most. *Nothing in memory* wasn't checked.
 
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -173,16 +175,16 @@ Five comparisons, measured again when sic changes enough to matter. *Typical* is
 
 | nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| as people type them | 43.8 | 193 | 65.9 | 451 |
-| all words, typos allowed | 68.3 | 241 | 119 | 463 |
-| all words, as spelled | 25.8 | 160 | 52.5 | 259 |
-| the same with a filter | 15.9 | 171 | 95.0 | 276 |
-| BM25, all words | 27.3 | 40.9 | 49.6 | 60.2 |
-| BM25, any word | 43.2 | 48.5 | 65.7 | **64.4** |
-| BM25, any word, all counted | 48.0 | **48.9** | 112 | **59.7** |
-| BM25, any word, with a filter | 73.0 | **69.9** | 97.8 | **94.0** |
-| how many match a new filter | 21.9 | **17.8** | 31.9 | **21.7** |
-| all records by author | 1,414 | **494** | 1,530 | **559** |
+| as people type them | 37.3 | 51.4 | 48.4 | 242 |
+| all words, typos allowed | 54.1 | **49.7** | 137 | 327 |
+| all words, as spelled | 28.8 | **23.5** | 47.3 | 134 |
+| the same with a filter | 12.8 | 15.2 | 102 | **98.3** |
+| BM25, all words | 29.3 | **8.5** | 40.0 | **11.3** |
+| BM25, any word | 34.1 | **8.7** | 44.9 | **12.6** |
+| BM25, any word, all counted | 43.9 | **9.2** | 74.0 | **14.1** |
+| BM25, any word, with a filter | 53.1 | **18.3** | 82.1 | **21.7** |
+| how many match a new filter | 23.6 | **9.6** | 32.6 | **10.7** |
+| all records by author | 1,442 | **356** | 1,613 | **389** |
 
 | 16 at once, answers a second | Elasticsearch | sic |
 |---|---:|---:|
@@ -201,7 +203,11 @@ Five comparisons, measured again when sic changes enough to matter. *Typical* is
 </details>
 <!-- end -->
 
-The two rows about how many match a filter are from sic 5f951b95, later the same day, but for the times with nothing in memory. Where Elasticsearch failed it had 2 GB of heap. With 4 GB it gave 8 answers a second, and sic 26.
+With nothing in memory sic is typically faster in eight of ten kinds, but its slow searches take longer in three: as people type them five times as long as with Elasticsearch, as spelled almost three times and with typos more than twice. Two typical times are close to what differs from one pass to the next, with typos and with a filter, so take them as about level.
+
+Before each question the index's files are dropped from memory. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models, 27 MB here. These times come from 50 searches a kind, and all records by author from 10. Ten of the 460 are left out for both, because something else used the disk, two of them by author. With 1 GB instead of 8, sic takes the same time: at most 4% more typically in every kind but one, a new filter (10.1 instead of 9.6 ms). Elasticsearch wasn't measured with 1 GB.
+
+The other times of the two rows about how many match a filter are from sic 5f951b95, later the same day as the race. Where Elasticsearch failed it had 2 GB of heap. With 4 GB it gave 8 answers a second, and sic 26.
 
 *As people type them* isn't the same work: sic wants all words and then drops some from the end, Elasticsearch takes any of them. [bench/elasticsearch.md](bench/elasticsearch.md) has every kind of search, the settings and where the answers differ.
 
@@ -423,6 +429,20 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.40 s, against 0.09 s in Meilisearch, and 3 passed sic's limit of 1.5 s.
 
+<!-- facet_search -->
+Looking for values of a field with `/facet-search`, here for authors by what's typed of a name. sic f09f530d and Meilisearch 1.60.1, 2026-12-28, files in memory, on 16 threads, one search at a time in turns. Median in milliseconds. Both give the same replies.
+
+| typed | 40,000 papers, Meilisearch | 40,000 papers, sic | 0.3M papers, Meilisearch | 0.3M papers, sic |
+|---|---:|---:|---:|---:|
+| `smith` | 0.98 | **0.77** | 1.91 | **1.52** |
+| `smith j` | 1.05 | **0.81** | 1.76 | **1.27** |
+| `jonhson` | 1.04 | **0.86** | 1.8 | **1.39** |
+| `christopher` | 1.86 | 2.13 | 5.84 | **4.09** |
+| `wang` | 0.96 | **0.5** | 2.29 | **1.64** |
+| `s` | 8.91 | **4.02** | 68.5 | **20.4** |
+| nothing | 43.4 | **18.7** | 453 | **35.9** |
+<!-- end -->
+
 ### Other engines, 31,944 movies
 
 16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory. sic b48bcbf8, 26 and 27 December 2026.
@@ -568,8 +588,8 @@ Public sets of questions with documents that people judged, asked of the real se
 |---|---:|---:|---:|
 | words, with the defaults | 17.5 | 17.5 | 41.0 |
 | words, set up for questions | **43.2** | 22.3 | 42.6 |
-| by meaning | **52.4** | 52.3 | 51.7 |
-| words and meaning | **53.2** | 52.3 | 52.2 |
+| by meaning | **52.4** | 52.3 | 52.1 |
+| words and meaning | **53.2** | 52.3 | 52.9 |
 
 <details>
 <summary>Every set</summary>
@@ -598,25 +618,25 @@ Public sets of questions with documents that people judged, asked of the real se
 
 | by meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| scifact | **70.6** | 70.6 | 70.0 |
+| scifact | **70.6** | 70.6 | 70.4 |
 | nfcorpus | **36.6** | 36.6 | 36.6 |
-| scidocs | **19.8** | 19.8 | 19.7 |
-| litsearch | **50.3** | 50.2 | 48.2 |
-| trec-covid | **82.0** | 81.8 | 81.6 |
-| fiqa | **39.2** | 39.0 | 38.6 |
-| arguana | **59.8** | 59.8 | 59.7 |
-| cqadupstack-gaming | **60.7** | 60.6 | 59.1 |
+| scidocs | **19.8** | 19.8 | 19.8 |
+| litsearch | **50.3** | 50.2 | 50.0 |
+| trec-covid | **82.0** | 82.0 | 82.1 |
+| fiqa | **39.2** | 38.8 | 38.0 |
+| arguana | **59.8** | 59.8 | 59.8 |
+| cqadupstack-gaming | **60.7** | 60.6 | 60.3 |
 
 | words and meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| scifact | **72.1** | 70.6 | 72.3 |
-| nfcorpus | **37.5** | 36.6 | 37.7 |
+| scifact | **72.1** | 70.6 | 72.7 |
+| nfcorpus | **37.5** | 36.6 | 37.8 |
 | scidocs | **19.8** | 19.8 | 19.9 |
-| litsearch | **52.1** | 50.2 | 48.5 |
-| trec-covid | **83.9** | 81.8 | 83.5 |
-| fiqa | **39.3** | 39.0 | 39.3 |
-| arguana | **60.1** | 59.8 | 55.9 |
-| cqadupstack-gaming | **60.4** | 60.6 | 60.1 |
+| litsearch | **52.1** | 50.2 | 52.3 |
+| trec-covid | **83.9** | 82.0 | 83.8 |
+| fiqa | **39.3** | 38.8 | 39.1 |
+| arguana | **60.1** | 59.8 | 56.1 |
+| cqadupstack-gaming | **60.4** | 60.6 | 61.3 |
 
 </details>
 <!-- end -->
@@ -625,7 +645,7 @@ Public sets of questions with documents that people judged, asked of the real se
 - `/ask` is made for questions. It's experimental and off by default, and stands behind sic's numbers for *set up for questions* and for *words and meaning*.
 - With words set up for questions sic loses one set, cqadupstack-gaming, questions of a forum for players, by 1.4 points.
 - With its [own model](#search-by-meaning-without-a-service) instead of vectors made outside, sic gets 51.3 by meaning and 52.2 mixed, about a point less.
-- All three got the same vectors. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
+- All three got the same vectors, turned by chance so that Elasticsearch's one-bit codes can do their best. That changes no distance. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
 
 [bench/retrieval.md](bench/retrieval.md) has Quickwit and Typesense too, the settings, how the weights were chosen and more numbers.
 

@@ -11,11 +11,17 @@ pub const PAIR_MINIMUM: u64 = 200000
 priv const PAIR_LIMIT: u64 = 14
 priv const PAIR_HEADER: u64 = 32
 
-// At most one byte per row, including the directory and sums. Bound the writer's buffers
-// independently of the number of rows in a very large segment.
-fn pair_budget(rows: u64) -> u64 {
-    if rows < PAIR_MINIMUM { 0 } else { std.num.min(rows, 64 << 20) }
+/// At most one byte per row, including the directory and sums.
+fn pair_budget(rows: u64) -> u64 { if rows < PAIR_MINIMUM { 0 } else { rows } }
+
+/// The same without the sums.
+fn pair_room(rows: u64) -> u64 {
+    let budget = pair_budget(rows)
+    budget.saturating_sub(sums_size(budget) + 32)
 }
+
+/// Whether the first pair that doesn't fit ends the lists. In larger segments the rarer ones that still fit are kept.
+fn pair_stop(rows: u64) -> bool { rows <= 64 << 20 }
 
 /// The rows and counts for one order of two words in a segment.
 @derive(Copy)
@@ -133,12 +139,22 @@ fn read_pair(data: [u8], docs: u64, from: u32, wanted: [u64], mut bits: [u64], m
 }
 
 struct PairRows {
+    /// Where each stretch starts, and how many rows it has.
+    starts: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The stretches that weren't passed on yet.
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    passed: u64 = 0
+    windows: u64
     rows: u64 = 0
     here: Vec<u16> = []
     ends: Vec<u64> = []
     bits: u64 = 0
 }
+
+fn PairRows.len(p: PairRows) -> u64 { if p.rows == 0 { 0 } else { p.taken() } }
+
+/// With the starts, which a list without rows doesn't keep.
+priv fn PairRows.taken(p: PairRows) -> u64 { 8 * p.windows + p.passed + p.bytes.len() }
 
 fn PairRows.add(mut p: PairRows, row: u32, count: u64) {
     if count == 0 { return }
@@ -149,10 +165,11 @@ fn PairRows.add(mut p: PairRows, row: u32, count: u64) {
     p.ends[bit >> 6] |= 1u64 << (bit & 63)
 }
 
-fn PairRows.finish(mut p: PairRows, window: u64) {
+/// Ends a stretch.
+fn PairRows.finish(mut p: PairRows) {
     let n = p.here.len()
-    p.bytes.put_u32_le(8 * window, p.bytes.len().to_u32())
-    p.bytes.put_u32_le(8 * window + 4, n.to_u32())
+    p.starts.push_u32_le(p.taken().to_u32())
+    p.starts.push_u32_le(n.to_u32())
     if n < 4096 { for row in p.here { p.bytes.push_u16_le(row) } }
     else {
         let bits: [u64; 1024] = [0; 1024]
@@ -192,9 +209,10 @@ fn adjacent(s: Segment, row: u32, a: [u32], b: [u32]) -> (u64, u64) {
     (forward, back)
 }
 
-priv fn write_pair(s: Segment, a: Rows, b: Rows, budget: u64, pending: || -> bool, mut first: PairRows, mut second: PairRows) -> bool {
-    let windows = (s.docs.to_u64() + 65535) >> 16
-    for _ in 0..windows { first.bytes.push_u64_le(0); second.bytes.push_u64_le(0) }
+/// Makes both lists of two words. `pass` gets the number of a list after each of its stretches, and may take its bytes. Returns
+/// false if they need more than `room`, or if it was told to stop.
+priv fn write_pair(s: Segment, a: Rows, b: Rows, room: u64, pending: || -> bool, mut first: PairRows, mut second: PairRows,
+    pass: (u64, mut PairRows) -> bool) -> bool {
     let (one, two) = (Union.new(), Union.new())
     one.add(a)
     two.add(b)
@@ -203,7 +221,7 @@ priv fn write_pair(s: Segment, a: Rows, b: Rows, budget: u64, pending: || -> boo
     let (x, y) = (Places.new(), Places.new())
     let (left, right) = (Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0))
     let rows: Vec<u32> = []
-    for window in 0..windows {
+    for window in 0..first.windows {
         if pending() { return false }
         let from = (window << 16).to_u32()
         std.slice.fill(mut left, 0)
@@ -224,29 +242,30 @@ priv fn write_pair(s: Segment, a: Rows, b: Rows, budget: u64, pending: || -> boo
             x.look(s, row)
             y.look(s, row)
             let (u, v) = adjacent(s, row, x.here, y.here)
-            if first.bits + second.bits + u + v > budget * 8 { return false }
+            if first.bits + second.bits + u + v > room * 8 { return false }
             first.add(row, u)
             second.add(row, v)
         }
-        first.finish(window)
-        second.finish(window)
-        if first.bytes.len() + second.bytes.len() > budget { return false }
+        first.finish()
+        second.finish()
+        if first.taken() + second.taken() > room { return false }
+        if !pass(0, mut first) || !pass(1, mut second) { return false }
     }
-    if first.rows == 0 { first.bytes.clear() }
-    if second.rows == 0 { second.bytes.clear() }
     true
 }
 
-priv struct PairEntry { first: u64, second: u64, start: u64, size: u64, rows: u64 }
+struct PairEntry { first: u64, second: u64, start: u64, size: u64, rows: u64 }
 
-priv fn save_pair(mut out: std.bytes.Bytes, mut entries: Vec<PairEntry>, a: Rows, b: Rows, p: PairRows) {
-    entries.push(PairEntry { first: a.place(), second: b.place(), start: out.len(), size: p.bytes.len(), rows: p.rows })
-    out.push_bytes(p.bytes)
+/// The pairs that are worth a list, the most frequent first.
+struct PairPlan {
+    words: Vec<Rows> = []
+    choices: Vec<(u64, u64)> = []
+    windows: u64
 }
 
-fn pair_lists(s: Segment, minimum: u64, budget: u64, pending: || -> bool) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    if s.docs.to_u64() < minimum { return out }
+fn pair_plan(s: Segment, minimum: u64, pending: || -> bool) -> PairPlan {
+    let plan = PairPlan { windows: (s.docs.to_u64() + 65535) >> 16 }
+    if s.docs.to_u64() < minimum { return plan }
     // A word below the first limit + 1 has at least limit better pairs with the most frequent word.
     let words: Vec<Rows> = []
     s.each_word_until([], pending) { _, r =>
@@ -263,37 +282,111 @@ fn pair_lists(s: Segment, minimum: u64, budget: u64, pending: || -> bool) -> std
             if work >= minimum * s.docs.to_u64() { choices.push((work, i, j)) }
         }
     }
-    if choices.is_empty() { return out }
     choices.sort_by { a, b => b.0.cmp(a.0) }
-    let n = std.num.min(PAIR_LIMIT, choices.len())
-    let head = 8 + 2 * PAIR_HEADER * n
-    if budget < head { return out }
+    if choices.len() > PAIR_LIMIT { choices.truncate(PAIR_LIMIT) }
+    plan.choices = [(c.1, c.2) for c in choices]
+    plan.words = move words
+    plan
+}
+
+/// How long the directory is. It has room for all pairs, also for those that turn out not to fit.
+fn PairPlan.head(p: PairPlan) -> u64 { 8 + 2 * PAIR_HEADER * p.choices.len() }
+
+fn PairPlan.directory(p: PairPlan, mut entries: Vec<PairEntry>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
     out.push_u32_le(1)
-    out.push_u32_le(0)
-    for _ in 0..(head - 8) / 8 { out.push_u64_le(0) }
-    let entries: Vec<PairEntry> = []
-    for i in 0..n {
-        if pending() { break }
-        let (_, l, r) = choices[i]
-        let (a, b) = (words[l], words[r])
-        let (first, second) = (PairRows {}, PairRows {})
-        if !write_pair(s, a, b, budget - out.len(), pending, mut first, mut second) { break }
-        save_pair(mut out, mut entries, a, b, first)
-        save_pair(mut out, mut entries, b, a, second)
+    out.push_u32_le(entries.len().to_u32())
+    entries.sort_by { a, b => if a.first == b.first { a.second.cmp(b.second) } else { a.first.cmp(b.first) } }
+    for e in entries {
+        out.push_u64_le(e.first)
+        out.push_u64_le(e.second)
+        out.push_u64_le(e.start)
+        out.push_u32_le(e.size.to_u32())
+        out.push_u32_le(e.rows.to_u32())
+    }
+    out.resize(p.head(), 0)
+    out
+}
+
+/// Notes both lists of a pair, which come one after the other from `at` on, and returns where they end.
+fn PairPlan.note(p: PairPlan, i: u64, at: u64, lists: [PairRows], mut entries: Vec<PairEntry>) -> u64 {
+    let (l, r) = p.choices[i]
+    let (a, b) = (p.words[l].place(), p.words[r].place())
+    let next = at + lists[0].len()
+    entries.push(PairEntry { first: a, second: b, start: at, size: lists[0].len(), rows: lists[0].rows })
+    entries.push(PairEntry { first: b, second: a, start: next, size: lists[1].len(), rows: lists[1].rows })
+    next + lists[1].len()
+}
+
+/// The lists of a segment that's still in memory, at most `room` bytes. It's never so large that a pair after one that doesn't
+/// fit would count.
+fn pair_lists(s: Segment, minimum: u64, room: u64) -> std.bytes.Bytes {
+    let plan = pair_plan(s, minimum, { => false })
+    let (out, entries): (std.bytes.Bytes, Vec<PairEntry>) = (std.bytes.Bytes.new(), [])
+    if plan.choices.is_empty() || room < plan.head() { return out }
+    out.resize(plan.head(), 0)
+    for i in 0..plan.choices.len() {
+        let (l, r) = plan.choices[i]
+        let (first, second) = (PairRows { windows: plan.windows }, PairRows { windows: plan.windows })
+        if !write_pair(s, plan.words[l], plan.words[r], room - out.len(), { => false }, mut first, mut second, { _, _ => true }) { break }
+        let lists = [move first, move second]
+        let _ = plan.note(i, out.len(), lists, mut entries)
+        for x in lists { if x.rows > 0 { out.push_bytes(x.starts); out.push_bytes(x.bytes) } }
     }
     if entries.is_empty() { out.clear(); return out }
-    entries.sort_by { a, b => if a.first == b.first { a.second.cmp(b.second) } else { a.first.cmp(b.first) } }
-    out.put_u32_le(4, entries.len().to_u32())
-    for i in 0..entries.len() {
-        let at = 8 + PAIR_HEADER * i
-        let e = entries[i]
-        out.put_u64_le(at, e.first)
-        out.put_u64_le(at + 8, e.second)
-        out.put_u64_le(at + 16, e.start)
-        out.put_u32_le(at + 24, e.size.to_u32())
-        out.put_u32_le(at + 28, e.rows.to_u32())
-    }
+    let head = plan.directory(mut entries)
+    for i in 0..head.len() { out.set(i, head.byte(i)) }
     out
+}
+
+/// Makes both lists of two words like [[write_pair]]. Whenever one holds `chunk` bytes they go to its file.
+priv fn spool_pair(s: Segment, a: Rows, b: Rows, room: u64, pending: || -> bool, chunk: u64, mut one: std.sys.AtomicFile,
+    mut two: std.sys.AtomicFile, mut first: PairRows, mut second: PairRows) -> bool needs { std.sys.Fs } fails { Error } {
+    let failed: Option<Error> = .None
+    let fits = write_pair(s, a, b, room, pending, mut first, mut second) { k, mut p =>
+        if p.bytes.len() < chunk { return true }
+        let done = if k == 0 { try one.write_all(p.bytes) } else { try two.write_all(p.bytes) }
+        if done is .Err(e) { failed = .Some(io(e)) }
+        p.passed += p.bytes.len()
+        p.bytes.clear()
+        failed.is_none()
+    }
+    if failed is .Some(e) { fail e.clone() }
+    fits
+}
+
+/// Writes the same lists right behind what a join's file has already, through a file for each at `path` until it's known that they
+/// fit. `stop` is whether the first that doesn't ends them. Returns false if it was told to end.
+fn Output.pairs(mut o: Output, s: Segment, minimum: u64, room: u64, stop: bool, path: str, pending: || -> bool, chunk: u64 = AT_ONCE) -> bool
+    needs { std.sys.Fs } fails { Error } {
+    let plan = pair_plan(s, minimum, pending)
+    if pending() { return false }
+    if plan.choices.is_empty() || room < plan.head() { return true }
+    let (base, entries): (u64, Vec<PairEntry>) = (o.sums.size, [])
+    let open: Option<Gap> = .None
+    let end = plan.head()
+    for i in 0..plan.choices.len() {
+        let (l, r) = plan.choices[i]
+        let one = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+        defer std.sys.AtomicFile.abort(move one)
+        let two = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+        defer std.sys.AtomicFile.abort(move two)
+        let (first, second) = (PairRows { windows: plan.windows }, PairRows { windows: plan.windows })
+        let fits = spool_pair(s, plan.words[l], plan.words[r], room - end, pending, chunk, mut one, mut two, mut first, mut second)?
+        if pending() { return false }
+        if !fits { if stop { break }; continue }
+        if open is .None { open = .Some(o.gap(plan.head())?) }
+        let lists = [move first, move second]
+        end = plan.note(i, end, lists, mut entries)
+        for k in 0..2 {
+            if lists[k].rows == 0 { continue }
+            o.write(lists[k].starts)?
+            if lists[k].passed > 0 && !(if k == 0 { append_file(mut o, one, pending)? } else { append_file(mut o, two, pending)? }) { return false }
+            o.write(lists[k].bytes)?
+        }
+    }
+    if open is .Some(g) { o.fill(g, plan.directory(mut entries))? }
+    true
 }
 
 /// Removes candidates without this pair, leaving other segments alone. With a bitmap for

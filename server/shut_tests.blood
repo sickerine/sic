@@ -1,0 +1,126 @@
+namespace sic.server
+
+// Requests that wait for an index to be read through after breakdowns.
+
+/// Two indexes in a folder, the first of which nobody may open yet.
+priv fn shut_first(dir: str) -> sic.tasks.Engine needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks, http.Client, std.Log } fails { sic.tasks.Error, std.sys.IoError } {
+    {
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: dir.clone() })?
+        defer sic.tasks.Engine.close(move e)
+        for uid in ["films", "books"] {
+            let file = e.new_file()
+            std.sys.Fs.write_atomic(file, std.bytes.of_str("{\"id\":1,\"text\":\"cobalt\"}"))?
+            let _ = e.enqueue(.Add { index: uid.clone(), file, count: 1, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        }
+        while e.step()? {}
+    }
+    // Somebody read the first one when the server broke down, and it broke down again.
+    let broken = sic.tasks.Options { dir: dir.clone(), broke_down: true }
+    std.sys.Fs.write("$dir/reading", [1, 0, 0, 0, 0, 0, 0, 0])?
+    sic.tasks.Engine.close(sic.tasks.Engine.open(broken.clone())?)
+    sic.tasks.Engine.open(broken)?
+}
+
+/// A search as a quick thread hands it over, and the client's end.
+priv fn handed(uid: str) -> (std.os.Fd, Job) from {} needs { std.os.Libc, std.sys.Net } fails { std.os.Errno } {
+    let (client, served) = std.os.unix_pair_nonblocking()?
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(SEARCH.replace("none", uid))
+    (move client, Job { socket: std.os.into_raw(move served), rx: move rx })
+}
+
+test "searches that wait for an index to be read through keep no thread from other indexes" {
+    let gate: std.sync.Shared<Mutex<Gate>> = std.sync.Shared.new_mutex(Gate { open: true })
+    defer std.sync.Shared.release_mutex(move gate)
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } { provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let e = shut_first(dir.join("db")?)?
+        defer sic.tasks.Engine.close(move e)
+        let shared = std.sync.Shared.new(move App.new(Options { search_queue: 6 })?)
+        defer std.sync.Shared.release_with(move shared) { move a => App.close(move a) }
+        std.sync.Shared.with(shared) { app => let _ = app.open.fetch_add(9, .Relaxed) }
+        let ear = Queue.open()?
+        let jobs = std.sync.Channel.unbounded<Job>()
+        // Those that are let go on are put here first, or the threads wouldn't end.
+        let others = std.sync.Channel.unbounded<Job>()
+        defer { let _ = std.sync.Channel.into_vec(move others) }
+        let again = others.sink()
+        defer std.sync.Sink.release(move again)
+        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+        defer std.sync.Channel.release(move jobs)
+        for _ in 0..2 {
+            let own = e.share()
+            own.hurries = true
+            let h = Helper { app: shared.share(), engine: move own, gate: gate.share(), jobs: jobs.with_receiver({ r => r.share() }), patient: others.sink() }
+            match move std.sys.Thread.spawn(move h, std.sys.Thread.Options {}, { move h => Helper.run(move h) }) {
+                .Ok(t) => threads.push_linear(move t)
+                .Err(x) => { let std.sys.Thread.SpawnError { arg, .. } = move x; Helper.run(move arg) }
+            }
+        }
+        let clients: Vec<std.os.Fd> = Vec.new_linear()
+        defer Vec.drain_with(move clients) { move c => std.sys.Net.close_quiet(move c) }
+        // Three times as many as there are threads.
+        for _ in 0..6 {
+            let (client, job) = handed("films")?
+            clients.push_linear(move client)
+            let _ = jobs.send(move job)
+        }
+        assert comes({ => std.sync.Shared.with(shared) { app => app.shut_out.with({ mut s => s.waiting.len() == 6 }) && app.waiting.load(.Relaxed) == 0 } })
+        for (uid, status) in [("books", "200"), ("films", "503"), ("books", "200")] {
+            let (client, job) = handed(uid)?
+            defer std.sys.Net.close_quiet(move client)
+            let _ = jobs.send(move job)
+            let (got, text) = told(ear, client)
+            assert got == status
+            assert got != "503" || text.contains("\r\nretry-after: 10\r\n") && text.contains("too_many_search_requests")
+        }
+        for i in 0..6 { assert !has_more(clients[i].borrow().raw_fd()) }
+        while e.look_on() { std.sync.Shared.with(shared) { app => app.let_go(true, again) } }
+        assert others.len() == 6
+        for _ in 0..6 { let _ = jobs.send(others.recv() ?? return) }
+        for i in 0..6 { assert told(ear, clients[i]).0 == "200" }
+    } }
+}
+
+test "a search that waits for an index is given up like one in line, and asked again if the index was ready meanwhile" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let e = shut_first("/db")?
+        defer sic.tasks.Engine.close(move e)
+        e.hurries = true
+        let app = App.new(Options { drop_after: 10 })?
+        defer App.close(move app)
+        let ear = Queue.open()?
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer { let _ = std.sync.Channel.into_vec(move jobs) }
+        let patient = jobs.sink()
+        defer std.sync.Sink.release(move patient)
+        let desk = Desk.new(true)
+        let out = std.bytes.Bytes.new()
+        let (client, job) = handed("films")?
+        defer std.sys.Net.close_quiet(move client)
+        let served = std.os.from_raw(job.socket)
+        defer std.sys.Net.close_quiet(move served)
+        let a = arrival_of(app, e, move job.rx) ?? return
+        a.since = .Some(std.sys.Clock.now())
+        assert desk.attend(app, e, served, job.socket, move a, 0, patient, mut out) is .Elsewhere && jobs.len() == 0
+        assert !app.still()
+        std.sys.Clock.sleep(std.time.seconds(10))
+        app.let_go(false, patient)
+        assert jobs.len() == 0
+        std.sys.Clock.sleep(std.time.seconds(1))
+        app.let_go(false, patient)
+        assert jobs.len() == 1
+        let late = jobs.recv() ?? return
+        let _ = desk.attend(app, e, served, late.socket, late.arrival.take() ?? return, 0, patient, mut out)
+        assert told(ear, client).0 == "503" && jobs.len() == 0
+        assert app.still()
+        // Another one was told to wait before the index was through, but is only put aside after that.
+        app.let_go(true, patient)
+        let rx = std.bytes.Bytes.new()
+        rx.push_str(SEARCH.replace("none", "films"))
+        assert desk.attend(app, e, served, late.socket, arrival_of(app, e, move rx) ?? return, 0, patient, mut out) is .Elsewhere
+        assert jobs.len() == 1 && app.shut_out.with({ mut s => s.waiting.is_empty() })
+    }
+}

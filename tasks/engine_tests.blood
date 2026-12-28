@@ -164,6 +164,9 @@ priv fn write_lines(e: Engine, docs: [std.json.Value]) -> str needs { std.sys.Fs
     name
 }
 
+/// What a task in the queue calls such a file.
+priv fn file_name(path: str) -> str { std.path.file_name(path) ?? "" }
+
 /// A document with its fields in the order of their names: which order an index keeps is not what's tested here.
 priv fn by_name(d: std.json.Value) -> str {
     let all: Vec<(str, std.json.Value)> = members(d)
@@ -630,6 +633,10 @@ priv layer Refusing: std.sys.Fs needs { std.sys.Fs } {
     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
         std.sys.Fs.mmap_ro_os(if std.sys.Fs.exists("/unread") ?? false { std.path.OsPath.from_str("/missing") } else { path })?
     }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        if std.sys.Fs.exists("/unread") ?? false { return std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("/missing"))? }
+        std.sys.Fs.mmap_ro_fd(fd)?
+    }
     ..
 }
 
@@ -675,16 +682,18 @@ test "a task that the disk refused isn't done, not even by the next start or if 
                 send(e, "films", 1, text)?
                 while e.step()? { }
                 // Somebody else still waits for the disk with a task, and the worker has begun with it.
-                let work: Work = if adds { .Add { index: "films", file: write_lines(e, [object_of([("id", number(2)), ("text", sic.tasks.text(text))])])?, count: 1, primary: .None, partial: false, create: true, new_index: true } } else { searching("id") }
+                let work: Work = if adds { .Add { index: "films", file: file_name(write_lines(e, [object_of([("id", number(2)), ("text", sic.tasks.text(text))])])?), count: 1, primary: .None, partial: false, create: true, new_index: true } } else { searching("id") }
                 let (other, n) = Shared.with_mutex(e.ledger.queue) { mut q =>
                     let uid: u32 = q.next_uid()
                     q.add(uid, .Do { work }, .None, 1)?
                     (uid, q.written)
                 }
                 let g = e.next_group()? ?? fail internal("no group")
+                let before: u64 = e.generation()
                 let d = e.outcome(g) ?? fail internal("no outcome")
                 Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
                 let written: u64 = e.generation()
+                assert written > before
                 std.sys.Fs.write("/refuse", [])?
                 if ended { assert (try e.step()) is .Err(x) && x.code != "aborted" }
                 e.recover()
@@ -720,6 +729,58 @@ test "a task that the disk refused isn't done, not even by the next start or if 
             assert unlike_told(e, sent, [])? == ""
             let rows: u64 = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.len() }
             assert rows == 2
+        }
+    }
+}
+
+/// How many documents of the films say this, as filters are counted for searches, and by what number each segment and the state go.
+priv fn told_of(e: Engine, counted: sic.filter.Counted, word: str) -> (u64, Vec<u64>, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, sic.index.Error, std.json.Bad } {
+    let r = e.read("films")?
+    defer Reader.close(move r)
+    let f = sic.filter.Filter.read("\"text = $word\"", sic.filter.Features {})? ?? fail internal("no filter")
+    let n = counted.count(f, r.snapshot, sic.filter.Rules.read("[\"text\"]")?, std.u64.MAX)?
+    (n, [r.snapshot.state_of(i).0 for i in 0..r.snapshot.segments()], r.snapshot.generation())
+}
+
+test "numbers that a batch had which the disk refused don't come back, also if the index was closed twice since" {
+    for ended in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Refusing } {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            let counted = sic.filter.Counted.new()
+            defer sic.filter.Counted.close(move counted)
+            let _ = e.enqueue(.Configure { index: "films", settings: object_of([("filterableAttributes", texts(["text"]))]), reset: false, new_index: true }, .None)?
+            send(e, "films", 1, "red")?
+            while e.step()? { }
+            // The log has the next one, but it isn't safe yet when a batch does it and a search sees it.
+            let work: Work = .Add { index: "films", file: file_name(write_lines(e, [object_of([("id", number(2)), ("text", sic.tasks.text("blue"))])])?), count: 1, primary: .None, partial: false, create: true, new_index: true }
+            Shared.with_mutex(e.ledger.queue) { mut q => q.add(q.next_uid(), .Do { work }, .None, 1)? }
+            let g = e.next_group()? ?? fail internal("no group")
+            let d = e.outcome(g) ?? fail internal("no outcome")
+            Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
+            let (blue, segments, state) = told_of(e, counted, "blue")?
+            assert blue == 1
+            std.sys.Fs.write("/refuse", [])?
+            if ended { assert (try e.step()) is .Err(x) && x.code != "aborted" }
+            e.recover()
+            assert (try send(e, "films", 2, "blue")) is .Err(_)
+            let _ = std.sys.Fs.remove("/refuse")?
+            while e.step()? { }
+            // Somebody opens it again, and then so many others are used that it's closed.
+            let (left, before, _) = told_of(e, counted, "blue")?
+            assert left == 0
+            for i in 0..OPEN {
+                send(e, "other$i", 1, "red")?
+                while e.step()? { }
+            }
+            let films = e.entry("films") ?? fail index_missing("films")
+            assert !(Shared.with_mutex(e.shelf) { mut s => s.numbers() }).contains(films.dir)
+            send(e, "films", 3, "green")?
+            while e.step()? { }
+            let (now, after, last) = told_of(e, counted, "blue")?
+            assert (now, last > state) == (0, true)
+            assert !after.any({ x => segments.contains(x) && !before.contains(x) })
+            assert told_of(e, counted, "green")?.0 == 1
         }
     }
 }
@@ -1508,6 +1569,44 @@ test "a deleted index leaves no files, also when its end can't be written down a
     }
 }
 
+test "nothing is written to an index if it's damaged where it says which documents have vectors" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let n = 5000u64
+        {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            let _ = e.enqueue(.Configure { index: "books", settings: parsed("{\"embedders\":{\"own\":{\"source\":\"userProvided\",\"dimensions\":2}}}"), new_index: true, reset: false }, .None)?
+            let docs: Vec<std.json.Value> = [parsed("{\"id\":$id,\"_vectors\":{\"own\":[1,$id]}}") for id in 0..n]
+            let _ = e.enqueue(.Add { index: "books", file: write_lines(e, docs)?, count: n, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            while e.step()? { }
+        }
+        let dir = "/data/indexes/0"
+        let path: str = ""
+        for f in std.sys.Fs.list(dir)? { if f.name.ends_with(".seg") { path = "$dir/${f.name}" } }
+        let bytes = std.sys.Fs.read(path)?
+        // The second row of the vectors is behind the first by eight bytes, with one more in it.
+        let start = 0u64
+        for at in 0..bytes.len() - 32 {
+            let same = true
+            for i in 0..4 { if std.bytes.load_u32_le(bytes, at + 8 * i) != i.to_u32() { same = false } }
+            if same { start = at }
+        }
+        assert start != 0
+        // Not in the block of the header, which is compared for each document.
+        bytes[start + 8 * rng.range_u64(2100, 3900) + 3] = 255
+        std.sys.Fs.write(path, bytes)?
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        for id in n..n + 2 { let _ = e.enqueue(.Add { index: "books", file: write_lines(e, [parsed("{\"id\":$id}")])?, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?; while e.step()? { } }
+        let failed = e.tasks(Query { statuses: .Some([.Failed]) }, Access {})?
+        assert failed.count("Invalid index segment") == 2 && failed.contains(" at byte ")
+        let r = e.read("books")?
+        defer Reader.close(move r)
+        assert r.snapshot.len() == n
+    }
+}
+
 test "a batch of an index is listed whatever task has its uid" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let e = Engine.open(Options { dir: "/data" })?
@@ -1564,7 +1663,7 @@ test "vectors that documents brought outlive other lengths of their embedder, du
                     if want[id].1.len() > 0 { documents += 1 }
                 } }
                 let counted: Vec<Counted> = []
-                assert count_vectors(r.snapshot, mut counted) == (vectors, documents)
+                assert count_vectors(r.snapshot, mut counted)? == (vectors, documents)
                 for (_, json) in contents(e, "books")? {
                     let id: u64 = number_of(parsed(json), "id") ?? 0
                     let seen = value_of(value_of(parsed(portable(json, embedders_of(r.snapshot.settings().to_owned()))), "_vectors") ?? .Null, "own") ?? .Null

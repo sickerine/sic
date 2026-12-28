@@ -2,6 +2,7 @@
 """Elasticsearch against sic on many records of OpenAlex, with the same words, the same scores and the same records.
 
     race.py questions FILE...                    make WORK/questions.json from the titles in FILE
+    race.py long WORDS FILE...                   make WORK/questions.json from the abstracts, WORDS words each, as if pasted
     race.py load elastic|plain|sic FILE...       load files (.ndjson or .ndjson.zst)
     race.py merge elastic|plain                  make one segment of it
     race.py check elastic|plain                  compare its answers with those of sic
@@ -80,6 +81,25 @@ def make_questions(files):
             [(YEAR, ">=", chance.randint(1980, 2024)), (CITED, ">=", chance.choice([1, 5, 10, 50]))]])})
     json.dump(out[:1000], open(WORK + "/questions.json", "w"), indent=1)
     print(len(out[:1000]), "questions")
+
+
+def make_long_questions(count, files):
+    """The words of abstracts, one abstract after another, until there are `count`. Each word is there once: of a word that comes
+    again Elasticsearch counts every time for the share of the words that a record needs, sic only one."""
+    chance, texts, out = random.Random(1), [], []
+    for file in files:
+        texts += [a for line in opened(file).stdout if (a := json.loads(line).get("abstract"))]
+    chance.shuffle(texts)
+    words = {}
+    for part in split(b"".join(json.dumps({"title": t}).encode() + b"\n" for t in texts)):
+        words |= dict.fromkeys(w for w in part if w.isascii() and w.isalnum())
+        if len(words) >= count:
+            out.append({"words": list(words)[:count], "filter": []})
+            words = {}
+        if len(out) == 200:
+            break
+    json.dump(out, open(WORK + "/questions.json", "w"), indent=1)
+    print(len(out), "questions")
 
 
 def new_filters(count):
@@ -200,7 +220,8 @@ class Elastic(Elasticsearch):
         """The path and body for a question. With `tell` the answer has keys, scores and a total."""
         body, parts = {"size": 0 if "groups" in row else 10, "track_total_hits": bool(row.get("total") or tell)}, {}
         if "any" in row:
-            match = {"match": {"text": {**self.words(q), "operator": "or" if row["any"] else "and"}}}
+            share = {"minimum_should_match": f"{row['share']}%"} if "share" in row else {}
+            match = {"match": {"text": {**self.words(q), "operator": "or" if row["any"] else "and", **share}}}
             parts["must" if row.get("top") else "filter"] = [match]
         if row.get("filter"):
             parts.setdefault("filter", []).extend({"range": {f: {"gte": v}}} if op == ">=" else {"range": {f: {"gte": v[0], "lte": v[1]}}} if op == "TO" else {"term": {f: v}} for f, op, v in q["filter"])
@@ -458,15 +479,29 @@ def each_row(out, measure):
     return out
 
 
+def warm_up(ask, row, some, limit=30):
+    """Asks these questions over and over until their typical time changes by less than 3% from one three seconds to the next, for at
+    most 30 seconds. Java compiles what it runs often a little at a time: Elasticsearch's first kind of search took 6.4 ms after
+    eight seconds and 4.2 after twenty. Gives how long it took and whether it settled."""
+    began, before = machine.now(), None
+    while True:
+        part, times = machine.now(), []
+        while not times or machine.now() - part < 3:
+            times += [ask(row, q) for q in some]
+        now, took = statistics.median(times), machine.now() - began
+        if before and abs(now - before) < 0.03 * before:
+            return {"warmed": took, "settled": True}
+        if took >= limit:
+            return {"warmed": took, "settled": False}
+        before = now
+
+
 def warm(side, asked):
     def measure(row):
         some = asked if "any" in row or "filter" in row else asked[:1] * 20
-        until = machine.now() + 5
-        while machine.now() < until:
-            for q in some:
-                ask(row, q)
+        settled = warm_up(ask, row, some if some[0] is not some[-1] else some[:1])
         rounds = [[ask(row, q) for q in some] for _ in range(5)]
-        return summary([statistics.median(t) for t in zip(*rounds)])
+        return {**summary([statistics.median(t) for t in zip(*rounds)]), **settled}
     out = begin(side)
     ask = side.asker()
     return each_row(out, measure)
@@ -478,10 +513,8 @@ def cold(side, asked):
     def measure(row):
         times, reads, left, differ = [], [], 0, "any" in row or "filter" in row
         some = asked[-50:] if differ else asked[:10]
-        others, until = [q for q in asked if q not in some] if differ else [], machine.now() + 3
-        while others and machine.now() < until:
-            for q in others:
-                ask(row, q)
+        if differ:
+            warm_up(ask, row, [q for q in asked if q not in some])
         for q in some:
             left = max(left, side.evict())
             before = side.read()
@@ -493,8 +526,8 @@ def cold(side, asked):
     return each_row(out, measure)
 
 
-def many(side, asked):
-    """Sixteen clients, each with its own process, as fast as they are answered."""
+def many(side, asked, warmed=False):
+    """Sixteen clients, each with its own process, as fast as they are answered. First one asks alone, unless the server is `warmed` up already."""
     def client(row, seed, seconds, results):
         try:
             ask, chance, times = side.asker(), random.Random(seed), []
@@ -508,6 +541,8 @@ def many(side, asked):
             results.put((repr(e), 0))
 
     def measure(row):
+        if not warmed:
+            warm_up(side.asker(), row, asked if "any" in row or "filter" in row else asked[:1])
         results = multiprocessing.Queue()
         clients = [multiprocessing.Process(target=client, args=(row, i, 5, results)) for i in range(16)]
         [c.start() for c in clients]
@@ -537,6 +572,7 @@ def once(side, first):
         results.put((times, machine.now() - began))
 
     out = begin(side)
+    warm_up(side.asker(), row, all[-400:-200])  # which nobody sends again
     http = Http(side.port)
     for clients in (1, 16):
         results, some = multiprocessing.Queue(), all[first:]
@@ -559,6 +595,8 @@ def main():
     step, rest = sys.argv[1], sys.argv[2:]
     if step == "questions":
         return make_questions(rest)
+    if step == "long":
+        return make_long_questions(int(rest[0]), rest[1:])
     if step == "check":
         return check(rest[0])
     side = SIDES[rest[0]]()

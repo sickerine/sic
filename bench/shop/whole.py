@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""The whole race on one machine: sic, Meilisearch and Elasticsearch in turns, and one summary.
+
+    whole.py fetch FOLDER      needs the network and git: the engines, the products, the libraries sic is built with by the race
+    whole.py race FOLDER       the race. Ends with the summary, which is also in FOLDER/summary.md
+
+Linux on x86-64 with Python 3.11 or newer, and Blood with Clang 16 or newer and lld for building sic (or SIC=PROGRAM). The race needs no network, no git and no root. It's best
+given a machine of its own. Started again it goes on after the last finished run, and repeats those that failed.
+"""
+import argparse, hashlib, json, os, pathlib, platform, re, shutil, signal, statistics, subprocess, sys, time, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SIC = os.path.dirname(os.path.dirname(HERE))
+MEILISEARCH = "https://github.com/meilisearch/meilisearch/releases/download/v1.60.1/meilisearch-linux-amd64"
+MEILISEARCH_IS = "26c0be1309175050ce9b4d86b0f7653575af77595c1c4504a9892c1d1ecf7a27"
+ELASTICSEARCH = "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-9.5.5-linux-x86_64.tar.gz"
+# Engine, which fields are searched, how Elasticsearch refreshes, and what the summary calls it.
+RUNS = [
+    ("sic", "all", None, "sic, all fields"),
+    ("elasticsearch", "texts", "asked", "Elasticsearch, the four texts, refresh each second and when asked"),
+    ("meilisearch", "all", None, "Meilisearch, all fields"),
+    ("sic", "texts", None, "sic, the four texts"),
+    ("elasticsearch", "texts", "100ms", "Elasticsearch, the four texts, refresh every 100 ms"),
+    ("meilisearch", "texts", None, "Meilisearch, the four texts"),
+]
+
+
+def versions():
+    """What builds a version of sic for the jobs that compare two of them."""
+    sys.path.insert(0, SIC + "/conformance/versions")
+    import common
+    return common
+
+
+def fetch(a):
+    os.makedirs(f"{a.folder}/app/es", exist_ok=True), os.makedirs(f"{a.folder}/shop", exist_ok=True)
+    program = f"{a.folder}/app/meilisearch"
+    if not os.path.exists(program):
+        urllib.request.urlretrieve(MEILISEARCH, program + ".part")
+        with open(program + ".part", "rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != MEILISEARCH_IS:
+                raise SystemExit("this isn't the Meilisearch the numbers were measured with")
+        os.chmod(program + ".part", 0o755), os.rename(program + ".part", program)
+    if not os.path.exists(f"{a.folder}/app/es/done"):
+        packed = f"{a.folder}/app/es.tar.gz"
+        urllib.request.urlretrieve(ELASTICSEARCH, packed)
+        with open(packed, "rb") as f, urllib.request.urlopen(ELASTICSEARCH + ".sha512") as said:
+            if hashlib.file_digest(f, "sha512").hexdigest() != said.read().split()[0].decode():
+                raise SystemExit("Elasticsearch came damaged")
+        subprocess.run(["tar", "-xzf", packed, "--no-same-owner", "-C", f"{a.folder}/app/es"], check=True)
+        os.remove(packed), open(f"{a.folder}/app/es/done", "w").close()
+    if not os.environ.get("SIC"):
+        versions().program(SIC, pathlib.Path(a.folder), only_fetch=True)
+    if not os.path.exists(f"{a.folder}/shop/questions-{a.products}.json"):
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--target", f"{a.folder}/lib", "pyarrow"], check=True)
+        subprocess.run([sys.executable, "-B", f"{HERE}/prepare.py", f"{a.folder}/shop", str(a.products)], check=True, env={**os.environ, "PYTHONPATH": f"{a.folder}/lib"})
+    print("fetched")
+
+
+def limited():
+    """Whether control groups can be made here, which limit an engine's memory."""
+    sys.path.insert(0, HERE + "/../engines")
+    import machine
+    try:
+        machine.Group("try").close()
+        return os.geteuid() == 0
+    except OSError:
+        return False
+
+
+def syncs(folder):
+    """Milliseconds until 4 KB more in a file are safe on the disk. Every change waits for this at least once."""
+    times, path = [], f"{folder}/syncs"
+    with open(path, "wb", buffering=0) as f:
+        for _ in range(300):
+            f.write(os.urandom(4096))
+            began = time.perf_counter()
+            os.fdatasync(f.fileno())
+            times.append((time.perf_counter() - began) * 1000)
+    os.remove(path)
+    times.sort()
+    return {"p50": round(times[150], 2), "p99": round(times[297], 2)}
+
+
+def machine_facts(a, groups):
+    names = re.findall(r"model name\s*: (.*)", open("/proc/cpuinfo").read())
+    memory = int(re.search(r"MemTotal:\s+(\d+)", open("/proc/meminfo").read())[1]) >> 20
+    kind, longest = "?", ""
+    for line in open("/proc/mounts"):
+        _, at, k, *_ = line.split()
+        if (a.folder + "/").startswith(at.rstrip("/") + "/") and len(at) >= len(longest):
+            kind, longest = k, at
+    return {"processor": names[0] if names else platform.machine(), "cores": len(os.sched_getaffinity(0)), "memory": f"{memory} GB", "system": platform.release(),
+            "file system": kind, "a sync of 4 KB, ms": syncs(a.folder), "each engine's memory": "at most 8 GB, cached files included" if groups else "not limited"}
+
+
+def last_line(text):
+    return next((json.loads(line) for line in reversed(text.splitlines()) if line.startswith("{")), None)
+
+
+def called(command, limit, env, log):
+    """Runs one program to its end or for `limit` seconds. Returns how it ended and the last JSON it printed."""
+    with open(log, "a") as errors:
+        p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, stdin=subprocess.DEVNULL, text=True, env=env)
+        late = False
+        try:
+            said = p.communicate(timeout=limit)[0]
+        except subprocess.TimeoutExpired:
+            late = True
+            p.send_signal(signal.SIGTERM)  # then it stops the engine and prints what it has
+            try:
+                said = p.communicate(timeout=120)[0]
+            except subprocess.TimeoutExpired:
+                p.kill()
+                said = p.communicate()[0]
+    return "too slow" if late else p.returncode, last_line(said)
+
+
+def race(a):
+    began = time.time()
+    if sys.version_info < (3, 11):
+        raise SystemExit("needs Python 3.11 or newer")
+    program = os.environ.get("SIC")
+    if program:
+        about = {"commit": None}
+    else:
+        program, about = versions().program(SIC, pathlib.Path(a.folder))
+    groups = limited()
+    how = {"commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "rates": a.rates, "limited": groups}
+    path = f"{a.folder}/results.jsonl"
+    lines = [json.loads(line) for line in open(path)] if os.path.exists(path) else []
+    if not lines:
+        lines = [{"how": how, "machine": machine_facts(a, groups)}]
+        open(path, "w").write(json.dumps(lines[0]) + "\n")
+    elif lines[0]["how"] != how:
+        raise SystemExit(f"{path} is of a race with other options: move it away first")
+    stores = f"{a.folder}/stores"
+    os.makedirs(stores, exist_ok=True)
+    env = {**os.environ, "SIC": program, "MEILISEARCH": f"{a.folder}/app/meilisearch", "ENGINES": f"{a.folder}/app", "MEMORY": str(8 << 30)}
+    front = [sys.executable, "-B", f"{HERE}/race.py"]
+    if not groups:
+        env["LOOSE"] = "1"
+        if os.geteuid() == 0:
+            # Elasticsearch refuses to run as root, which is of no use here anyway: then whoever owns the folder runs it all, or nobody.
+            of = os.stat(a.folder)
+            user, group = (of.st_uid, of.st_gid) if of.st_uid else (65534, 65534)
+            as_user = ["setpriv", "--reuid", str(user), "--regid", str(group), "--clear-groups"]
+            for path_ in (f"{HERE}/race.py", program, f"{a.folder}/shop"):
+                if subprocess.run([*as_user, "test", "-r", path_]).returncode:
+                    raise SystemExit(f"user {user}, who runs the engines, may not read {path_}: put it where everybody may, or don't start this as root")
+            front = [*as_user, *front]
+            os.chown(stores, user, group)
+    elif subprocess.run(["id", "engines"], capture_output=True).returncode:
+        subprocess.run(["useradd", "--system", "engines"], check=True)
+    # What failed is done again, but not what was too slow.
+    lines = lines[:1] + [x for x in lines[1:] if x["ended"] in (0, "too slow")]
+    with open(path, "w") as f:
+        f.writelines(json.dumps(x) + "\n" for x in lines)
+    done = {(x["round"], x["name"]) for x in lines[1:]}
+
+    def note(**x):
+        lines.append(x)
+        with open(path, "a") as f:
+            f.write(json.dumps(x) + "\n")
+        summary(a, lines)
+
+    for r in range(1, a.rounds + 1):
+        for engine, searched, refresh, name in RUNS:
+            if (r, name) in done or (a.only and engine not in a.only):
+                continue
+            spent = time.time() - began
+            if spent > a.hours * 3600 - a.limit - 120:
+                print(f"no time for more after {spent / 3600:.1f} hours")
+                return summary(a, lines, True)
+            loaded, store, log = f"{stores}/{engine}-{searched}", f"{stores}/now", f"{a.folder}/log-{engine}"
+            print(f"{time.strftime('%H:%M:%S')} round {r}: {name}", flush=True)
+            shutil.rmtree(store, ignore_errors=True)
+            if not os.path.exists(loaded):
+                ended, said = called([*front, "load", engine, store, f"{a.folder}/shop", str(a.products), "--searched", searched], a.limit * 3, env, log)
+                if ended != 0:
+                    note(round=r, name=name, ended=f"loading: {ended}", result=None)
+                    continue
+                with open(f"{a.folder}/loads.jsonl", "a") as f:
+                    f.write(json.dumps(said) + "\n")
+                os.rename(store, loaded)
+            # Each run starts from the same store. Elasticsearch's settings name the folder, so they're made anew.
+            subprocess.run(["cp", "-a", loaded, store], check=True)
+            for x in ("config", "log", "logs"):
+                shutil.rmtree(f"{store}/{x}", ignore_errors=True) if os.path.isdir(f"{store}/{x}") else os.path.exists(f"{store}/{x}") and os.remove(f"{store}/{x}")
+            os.sync()
+            s = a.seconds
+            ended, said = called([*front, "run", engine, store, f"{a.folder}/shop", str(a.products), "--parts", "most", "both", "--most", str(max(3, s // 3)), "--hold", str(s),
+                                  "--seconds", str(s), "--rates", *map(str, a.rates), "--batch", "100", "--senders", "4", "--connections", "4", "--window", "1000",
+                                  *(["--refresh", refresh] if refresh else [])], a.limit, env, log)
+            note(round=r, name=name, ended=ended, result=said)
+    shutil.rmtree(f"{stores}/now", ignore_errors=True)
+    summary(a, lines, True)
+
+
+def middle(values, form="{:,.0f}"):
+    """The middle one of the rounds, and the lowest and highest if there are several."""
+    values = [v for v in values if v is not None]
+    if not values:
+        return "–"
+    text = form.format(statistics.median(values))
+    return text if len(values) == 1 else f"{text} ({form.format(min(values))} to {form.format(max(values))})"
+
+
+def highest(result, rule):
+    """The highest rate that was held by a rule, 0 if none of those tried was."""
+    return max((x["a second"] for x in result.get("held", []) if x[rule]), default=0) if result.get("held") else None
+
+
+def summary(a, lines, last=False):
+    head, runs = lines[0], lines[1:]
+    out = [f"# Price and stock changes on {head['how']['products']:,} products", "",
+           f"sic {head['how']['commit'] or head['how']['sic']}, Meilisearch 1.60.1, Elasticsearch 9.5.5, in turns on one machine, {max((x['round'] for x in runs), default=0)} rounds. "
+           "The middle of the rounds, with the lowest and highest.", ""]
+    out += [f"- {k}: {json.dumps(v) if isinstance(v, dict) else v}" for k, v in head["machine"].items()]
+    by = {name: [x["result"] for x in runs if x["name"] == name and x["result"]] for *_, name in RUNS}
+    for rate in head["how"]["rates"]:
+        out += ["", f"## With {rate:,} changes and 100 searches a second, for {head['how']['seconds']} seconds", "",
+                "| | visible, half within, ms | 99 of 100 within, ms | changes looked at | seconds behind at most | written per change, bytes | searches, 99 of 100 within, ms | most memory, MB |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|"]
+        for name, rs in by.items():
+            both = [b for r in rs for b in r.get("both", []) if b["a second"] == rate]
+            if not both:
+                continue
+            out.append(f"| {name} | {middle([b['visible'].get('p50') for b in both], '{:,.1f}')} | {middle([b['visible'].get('p99') for b in both], '{:,.0f}')} | {sum(b['visible']['of'] for b in both):,} | {middle([b['most behind'] / rate for b in both], '{:,.1f}')} | "
+                       f"{middle([b['written until done'] / b['changes'] for b in both])} | {middle([b['searches']['all'].get('p99') for b in both], '{:,.1f}')} | {middle([r['memory'] / 1e6 for r in rs if 'memory' in r])} |")
+    out += ["", "*Visible* is from sending a change until a search shows the new number. The memory is without cached files.", "", "## Changes a second, without searches", "",
+            "| | most | keeps up: never more than 5 s behind | keeps up by the rule before: at most 1 s behind at the end |", "|---|---:|---:|---:|"]
+    for name, rs in by.items():
+        if any("most" in r for r in rs):
+            out.append(f"| {name} | {middle([r['most']['a second'] for r in rs if 'most' in r])} | {middle([highest(r, 'held') for r in rs])} | {middle([highest(r, 'one second at the end') for r in rs])} |")
+    out += ["", "Rates of 90, 70, 50 and 30% of the most were tried, from the highest down; 0 means that none of them was held. The rule with five seconds was chosen after first results had been seen: by the "
+            "one before, Meilisearch, which does many changes together, held none of the rates tried on it. So both are here.", ""]
+    clients = [(p["clients"], x["name"]) for x in runs if x["result"] for p in [x["result"].get("most", {}), *x["result"].get("held", []), *x["result"].get("both", [])] if "clients" in p]
+    if clients:
+        busy, busiest = max(clients, key=lambda c: c[0]["busy"]), max(clients, key=lambda c: c[0]["busiest"])
+        out += [f"The clients had {busy[0]['cores']} cores and used at most {busy[0]['busy']:.0%} of them ({busy[1]}). The busiest of their processes used {busiest[0]['busiest']:.0%} of a core ({busiest[1]}). "
+                f"They held at most {max(c['memory'] for c, _ in clients) / 1e9:.1f} GB.", ""]
+    out += ["## Were they right?", ""]
+    bad = [x for x in runs if x["ended"] != 0 or not x["result"] or x["result"].get("wrong") != 0]
+    out += [f"- {x['name']}, round {x['round']}: ended with {x['ended']}, wrong answers: {(x['result'] or {}).get('wrong', 'not compared')}" for x in bad]
+    out.append(f"{len(runs) - len(bad)} of {len(runs)} runs ended well, with 0 wrong of 304 comparisons each.")
+    text = "\n".join(out) + "\n"
+    with open(f"{a.folder}/summary.new", "w") as f:
+        f.write(text)
+    os.replace(f"{a.folder}/summary.new", f"{a.folder}/summary.md")
+    if last:
+        print(text)
+        sys.exit(bool(bad) or not runs)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("what", choices=["fetch", "race"]), p.add_argument("folder", type=os.path.abspath)
+    p.add_argument("--products", type=int, default=500_000), p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--seconds", type=int, default=60, help="how long each part lasts. Less than 60 is only good for trying")
+    p.add_argument("--rates", type=int, nargs="*", default=[1000], help="changes a second beside the searches, one part for each")
+    p.add_argument("--limit", type=int, default=900, help="seconds that one run may take, and a third of what a load may")
+    p.add_argument("--hours", type=float, default=3.7, help="no run is begun that might not end within this")
+    p.add_argument("--only", nargs="*", choices=["sic", "meilisearch", "elasticsearch"])
+    a = p.parse_args()
+    fetch(a) if a.what == "fetch" else race(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -150,9 +150,11 @@ being encoded again.
 Rows are decoded to signed bytes and parted by k-means into at most 16 parts at a time, until
 a part has no more than 16 lists. That leaves many rows in the part they fell into first, though a list of another
 is nearer. So each row is moved to the nearest list it can find: among the four nearest groups of lists,
-by a third of the numbers of each center, and the best eight of those in full. Then the lists get new centers from the rows they hold,
-and each row is moved once more. Every join does all of it anew. The first move lets a question find as much in a fifth fewer rows,
-the second in a sixth fewer again. A third gained nothing with 1.25 million papers.
+by a third of the numbers of each center, and the best eight of those in full. Every join does all of it anew. That lets a question
+find as much in a fifth fewer rows. From a million rows on, the lists then get new centers from the rows they hold and each row is
+moved once more, which saves another sixth. A third time gained nothing with 1.25 million papers. In smaller joins the second time isn't
+worth it: with 1.25 million vectors in 100 uploads, each joined before the next came, it made 9% more work of the load if all joins did it,
+and 2.6% if only the large ones do.
 The centers of the lists are kept as a small file of four-bit lists themselves,
 with a byte for each that says how far its rows reach along it
 (see [own.blood](own.blood)).
