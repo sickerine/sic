@@ -168,6 +168,8 @@ priv fn Generation.step(st: Generation, mut reads: Vec<Read>, mut a: Ahead, gap:
 }
 
 priv const CHUNK: u64 = 512 << 10
+// The spellings with a beginning of two letters, such as "in", take about 1 MB of 10 million papers.
+priv const MOST_SPELLINGS: u64 = 4 << 20
 priv const READ_AHEAD: u64 = 128 << 20
 
 // Linux limits a single will-need request. A length of zero means to EOF.
@@ -209,8 +211,8 @@ priv enum Stage { Heads, Spellings, Lists }
 
 // The upper directory is resident. Start the next reads in every segment
 // before following offsets again.
-// Without positions it stops at the rows of the words.
-fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, positions: bool, mut a: Ahead) needs { std.sys.Fs } {
+// Without positions it stops at the rows of the words, and for the `first` rows only at what `want_rows` starts from.
+fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, positions: bool, mut a: Ahead, first: bool = false) needs { std.sys.Fs } {
     if s.segments() == 0 || words.is_empty() { return }
     let st = s.state
     let reads: Vec<Read> = []
@@ -227,11 +229,9 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                 for term in words {
                     if term.word.is_empty() { continue }
                     let (from, to) = anchor_range(table, term.word, false)
-                    reads.push(Read { piece: i, start: r.heads + from, end: r.heads + to })
-                    if term.extends() {
-                        let (x, y) = anchor_range(table, term.word, true)
-                        if x != from { reads.push(Read { piece: i, start: r.heads + x, end: r.heads + y }) }
-                    }
+                    // Gathering the lists of a beginning goes through all heads that have it.
+                    if term.extends() { to = anchor_range(table, term.word, true).1 }
+                    reads.push(Read { piece: i, start: r.heads + from, end: r.heads + std.num.max(to, from) })
                 }
                 continue
             }
@@ -244,9 +244,10 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                 } else {
                     for j in 1..words.len {
                         if !words[j].follows { continue }
-                        let .Some(left) = seg.rows(words[j-1].word) else { continue }
-                        let .Some(right) = seg.rows(words[j].word) else { continue }
-                        if seg.neighbours(left, right) is .Some(p) && p.size > 0 {
+                        // Reading from the lists here would wait for one after the other.
+                        let .Some(left) = d.listed(words[j-1].word) else { continue }
+                        let .Some(right) = d.listed(words[j].word) else { continue }
+                        if seg.listed_pair(left, right) is .Some(p) && p.size > 0 {
                             reads.push(Read { piece: i, start: start + p.start, end: start + p.start + p.size })
                         }
                     }
@@ -266,9 +267,10 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                     }
                     let (first, end) = d.blocks_for(term.word, term.prefix && starts is .None)
                     let at = d.offsets(first)[0]
-                    reads.push(Read { piece: i, start: r.words + at, end: r.words + std.num.min(at + CHUNK, d.offsets(end)[0]) })
+                    reads.push(Read { piece: i, start: r.words + at, end: r.words + std.num.min(at + MOST_SPELLINGS, d.offsets(end)[0]) })
                 } else if starts is .None || i == 0 {
-                    term.lists(i, d, r.words, starts is .Some(_), positions, mut reads)
+                    if first && a.empty && !term.prefix && seg.removed_rows == 0 { term.first_rows(i, d, r.words, mut reads) }
+                    else { term.lists(i, d, r.words, starts is .Some(_), positions, mut reads) }
                 }
             }
         }
@@ -293,6 +295,10 @@ priv fn ReadWord.extends(t: ReadWord) -> bool {
     t.prefix && !one_letter(t.word)
 }
 
+// A search reads less than a quarter of more positions than these, and they're most of the bytes. Fewer cost less than waiting for
+// some of them one after another.
+priv const FEW_POSITIONS: u64 = 512 << 10
+
 priv fn ReadWord.lists(t: ReadWord, piece: u64, d: Dictionary, base: u64, starts: bool, positions: bool, mut reads: Vec<Read>) {
     let c = Spelling {}
     c.seek(d, t.word)
@@ -313,7 +319,30 @@ priv fn ReadWord.lists(t: ReadWord, piece: u64, d: Dictionary, base: u64, starts
     }
     let cap = 8u64 << 20
     reads.push(Read { piece, start: base + list.docs, end: base + std.num.min(docs, list.docs + cap) })
-    if positions { reads.push(Read { piece, start: base + list.places, end: base + std.num.min(places, list.places + cap) }) }
+    // Gathering the lists of a beginning reads the first byte of each long one, even where they're too large to be read whole.
+    if t.extends() && docs > list.docs + cap {
+        d.prefix_headers(t.word) { l, _, _ =>
+            if l.df > POSTING_BLOCK && l.docs >= list.docs + cap { reads.push(Read { piece, start: base + l.docs, end: base + l.docs + 1 }) }
+            true
+        }
+    }
+    if positions && places <= list.places + FEW_POSITIONS { reads.push(Read { piece, start: base + list.places, end: base + places }) }
+}
+
+/// A word that so many rows have is long enough that it pays to find out which of its blocks a search needs.
+priv const LONG_LIST: u64 = 1 << 19
+
+/// Whether `first_rows` leaves out the rows of this list.
+fn List.long(l: List) -> bool { l.df >= LONG_LIST }
+
+// Requests the rows of this word, but of a long list only the skips, which tell what rows its blocks have.
+priv fn ReadWord.first_rows(t: ReadWord, piece: u64, d: Dictionary, base: u64, mut reads: Vec<Read>) {
+    let (c, word) = (Spelling {}, std.bytes.of_str(t.word))
+    c.seek(d, word)
+    if c.i == d.count || c.word != word || !c.header(d) { return }
+    let l = c.list
+    let end = if l.long() { std.num.min(c.docs, l.docs + 1 + l.blocks() * (l.width.to_u64() + 1)) } else { c.docs }
+    reads.push(Read { piece, start: base + l.docs, end: base + end })
 }
 
 /// Request what filters, sorts and counts read of these fields' columns, if it isn't in memory: the places of all documents,
@@ -465,9 +494,9 @@ fn Generation.request(st: Generation, mut reads: Vec<Read>, most: u64, gap: u64)
     }
 }
 
-// Two halves of a word and their lists in one segment.
+// Two halves of a word and their lists in one segment, and where these end.
 @derive(Copy)
-priv struct Pair { piece: u64, left: List, right: List }
+priv struct Pair { piece: u64, left: List, right: List, ends: (u64, u64) }
 
 /// Request what looking up the edits and cuts of these words reads, one level after the other in all segments:
 /// spellings, lists and, with `pairs`, the positions and counts that show two halves next to each other. No more is
@@ -512,7 +541,7 @@ pub fn Snapshot.prefetch_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
     }
     st.step(mut reads, mut a)
     if stop() { return }
-    let found: Vec<Pair> = []
+    let asked: Vec<Pair> = []
     for i in 0..s.segments() {
         let d = s.segment(i).dictionary()
         if d.count == 0 { continue }
@@ -522,19 +551,25 @@ pub fn Snapshot.prefetch_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
             let x: [u8] = halves[2 * k]
             let y: [u8] = halves[2 * k + 1]
             left.seek(d, x)
-            if left.i == d.count || !std.bytes.eq(left.word, x) || !left.read(d) { continue }
+            if left.i == d.count || !std.bytes.eq(left.word, x) || !left.header(d) { continue }
             right.seek(d, y)
-            if right.i == d.count || !std.bytes.eq(right.word, y) || !right.read(d) { continue }
-            found.push(Pair { piece: i, left: left.list, right: right.list })
-            // Of a long list only the blocks with rows of the other one are read.
+            if right.i == d.count || !std.bytes.eq(right.word, y) || !right.header(d) { continue }
+            asked.push(Pair { piece: i, left: left.list, right: right.list, ends: (left.docs, right.docs) })
+            // Of a long list only the blocks with rows of the other one are read. Its skips have a byte in front and one more each
+            // than its header says. Reading the one in front here would wait for one list after the other.
             for (list, end) in [(left.list, left.docs), (right.list, right.docs)] {
-                let size = if end - list.docs <= WHOLE_LIST { end - list.docs } else { list.blocks() * list.width.to_u64() }
+                let size = if end - list.docs <= WHOLE_LIST { end - list.docs } else { 1 + list.blocks() * (list.width.to_u64() + 1) }
                 reads.push(Read { piece: i, start: base + list.docs, end: base + list.docs + size })
             }
         }
     }
     st.step(mut reads, mut a)
     if !pairs || !a.cold { return }
+    let found: Vec<Pair> = []
+    for p in mut asked {
+        let d = s.segment(p.piece).dictionary()
+        if p.left.skips(d, p.ends.0) && p.right.skips(d, p.ends.1) { found.push(p) }
+    }
     for p in found {
         if stop() { return }
         let seg = s.segment(p.piece)
