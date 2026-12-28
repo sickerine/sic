@@ -376,13 +376,14 @@ def read_known(path=Path(__file__).resolve().parent / "known.txt"):
 KNOWN = read_known()
 
 
-def known(steps, found=()):
+def known(steps, found=(), once=False):
     """The name of the known difference that fits the last of some requests, if one does. Only what's left of a case
-    that was made small tells for sure. Without `found` it tells whether the case may turn out to be a known one."""
+    that was made small tells for sure. Without `found` it tells whether the case may turn out to be a known one. What was
+    seen only `once` can't be made small, so only entries that say what the difference looks like fit it."""
     *earlier, last = [json.dumps(step, ensure_ascii=False) for step in steps]
     told = [f"{place}: {json.dumps(real)} -> {json.dumps(ours)}" for place, real, ours in found]
     for name, where, asks, before, ones in KNOWN:
-        if found and not all(any(one.search(line) for line in told) for one in ones):
+        if once and not ones or found and not all(any(one.search(line) for line in told) for one in ones):
             continue
         if asks.search(last) and all(where.search(place) for place, *_ in found) and all(any(one.search(step) for step in earlier) for one in before):
             return name
@@ -645,7 +646,8 @@ class Search:
             last = None
             for _, *last in pair.run(small):
                 pass
-            if not (sure and last and self.excused(small, last[0], kind, taken)) and (taken or self.wants(kind)):
+            told = last[0] if sure and last else first[0]
+            if not (told and self.excused(small, told, kind, taken, not sure)) and (taken or self.wants(kind)):
                 self.report(case, kind, small, first, last if sure else None)
         if differed:
             pair.fresh()
@@ -658,9 +660,9 @@ class Search:
             self.taken += wanted
             return wanted
 
-    def excused(self, steps, found, kind, taken):
+    def excused(self, steps, found, kind, taken, once=False):
         """Counts a known difference, if it is one, and no longer as a new one that was taken for reporting."""
-        name = known(steps, found)
+        name = known(steps, found, once)
         if name:
             with self.lock:
                 self.known[name] = self.known.get(name, 0) + 1

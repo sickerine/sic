@@ -78,7 +78,7 @@ What it lets differ, because Meilisearch itself isn't consistent there:
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
 - the order of equally good hits when documents are deleted and added without waiting for each task. A new document takes the lowest place that was free when its batch began, in both, but which tasks share a batch depends on timing. `compare.py` waits for every task, and then the order has to be the same. With a million documents, of which three rounds replaced a tenth and deleted a twentieth, it was;
 - which of several equally frequent values a facet shows, when it's sorted by `count`, has more than `maxValuesPerFacet`, and documents came in several times or settings changed after them. Meilisearch goes through groups of values, and the groups depend on how the documents came in;
-- which embedder is named, when several have missing or bad vectors, and which document, when several have none: Meilisearch goes through them in random order;
+- which embedder is named, when several have missing or bad vectors, and which document, when several have none or some of a wrong length: Meilisearch goes through them in random order;
 - whether `facets: ["*"]` lists `_geo.lat` and `_geo.lng` without values: Meilisearch does once a document had them, even if `skipCreation` kept it out;
 - the place shown for a sort by distance, when several documents are equally far away. The distance has to agree;
 - all answers where Meilisearch panics. It does that for some crops of a few words, such as `"attributesToCrop": ["*:1"]`. These are counted and shown at the end.
