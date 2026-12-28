@@ -17,12 +17,15 @@ import json
 import random
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from engine import free_port  # noqa: E402
 
 MASTER = "a-master-key-of-some-length"
 MOVIES = [
@@ -236,9 +239,7 @@ def spoiled(request, r):
 
 class Server:
     def __init__(self, command, folder, key):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         args = ["--http-addr", f"127.0.0.1:{self.port}", "--db-path", folder + "/data", "--dump-dir", folder + "/dumps", "--snapshot-dir", folder + "/snapshots",
                 "--no-analytics", "--max-indexing-threads", "2"] + (["--master-key", MASTER] if key else [])
         self.process = subprocess.Popen([command] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=folder)

@@ -7,6 +7,7 @@
 DATA is the folder that bench.py takes. A round loads and searches each set in a new database. A kind of search that an engine didn't
 finish in every round, because it took too long or refused one, has no times for any of them. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
+facet_search.json is written by hand from a race of its own.
 boolean.json is written by boolean/race.py, retrieval.json by retrieval.py and load.json by load.py.
 """
 import argparse, datetime, json, os, re, statistics, subprocess, sys, tempfile
@@ -123,6 +124,16 @@ def meilisearch():
                           pairs("milliseconds", "Meilisearch", [(text, o[k], m[k]) for k, text in KINDS.items()]),
                           table(["loading", "Meilisearch", "sic"], [[text, f"{number(o[k] / by)} {unit}", ours(m[k] / by, [o[k] / by], unit=f" {unit}")] for k, (text, unit, by) in LOADS.items()])))
     return "\n\n".join(out)
+
+
+def facet_search():
+    """Looking for the values of a field: one table with all numbers."""
+    all = json.load(open(kept("facet_search")))
+    return "\n\n".join([
+        f"Looking for values of a field with `/facet-search`, here for authors by what's typed of a name. sic {all['sic']} and Meilisearch 1.60.1, {all['date']}, files in memory, "
+        "on 16 threads, one search at a time in turns. Median in milliseconds. Both give the same replies.",
+        table(["typed", *(f"{of}, {engine}" for of in all["sets"] for engine in ("Meilisearch", "sic"))],
+              [[f"`{typed}`" if typed else "nothing", *(cell for o, m in zip(row["meilisearch"], row["sic"]) for cell in (number(o), ours(m, [o])))] for typed, row in all["ms"].items()])])
 
 
 def short():
@@ -266,7 +277,7 @@ def load():
 
 
 def write():
-    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "engines": engines, "retrieval": retrieval, "load": load},
+    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "facet_search": facet_search, "engines": engines, "retrieval": retrieval, "load": load},
               "retrieval.md": {"every": every}}
     for file, parts in blocks.items():
         text = open(os.path.join(HERE, file)).read()
