@@ -52,6 +52,13 @@ The score is the sum of the leaves' points, as for a question. A phrase weighs a
 
 There's no limit on the spellings of a beginning. A question holds the lists of its words open, 8 KB for each step of the way through the clause, the rows of short lists, up to a million entries per word, beginning or group of spellings and segment, and for one of those with many long lists half a megabyte of counts per segment.
 
+For a quoted phrase, each segment can rule out rows with the rarest pair of
+adjacent words it has counted. For a two-word phrase the list also gives the
+exact count for scoring. The weights still come from the individual words.
+Segments without a list use positions, as do longer phrases after that check.
+A phrase restricted to a field or with several spellings, a word beginning
+or a gap uses positions throughout.
+
 ## Memory and the first question
 
 For the older format, the storage benchmark alternated building the lengths and bounds in memory with mapping and verifying a prepared file. Each time it opened fresh statistics and ranked the same ten hits on an existing OpenAlex index. These are medians of six release runs per method, before concurrent scoring was added. They include ranking and exclude HTTP, indexing and the cost of writing the prepared file. The operating system could keep pages between runs.

@@ -281,6 +281,39 @@ positions, `window` to get a whole union with positions at once. For a stream of
 (document, field, position) use `visit`. For distinct input words, `tagged` streams
 (document, input word index, field, position) in document order. Both advance as for `window`.
 
+### Counts of adjacent words
+
+A segment with at least 200,000 rows may have a `\0pairs` attachment after the
+word section. A missing pair says nothing. A listed pair with no rows rules out
+that order of those words. Search can always fall back to positions. Each hit
+counts places where the second word follows the first by one in the same
+field. Positions already include the gaps between array entries. Repeated words,
+fields specified by the query, alternative spellings and gaps still use positions.
+
+The writer considers distinct words in decreasing order of the product of their
+row counts. It keeps both orders for up to 14 pairs whose product divided by
+the segment's row count is at least 200,000. It stops before the first pair that
+would take more than one byte per row or 64 MiB in all. A join chooses and counts
+again on the rows that survive it. A final join has at most 7/8 of 4 GiB and
+needs at least 39 bytes per input row. At that upper bound of about 96 million
+rows, the 64 MiB limit is the tighter one. Later deletions leave the list and
+its row count alone. Readers apply the snapshot's mask of live rows.
+
+All numbers are little-endian. The first two u32s are version 1 and the number
+of ordered pairs. Unknown versions mean no lists. Each 32-byte directory entry
+has two u64 word list offsets (`docs` from the start of the word section),
+a u64 offset from the start of the attachment, then the list length in bytes
+and the number of matching rows as u32s. Entries are sorted by the two word
+offsets. The length is zero exactly when the count is zero.
+
+Each nonempty list begins with a u32 byte offset from the list and a u32 hit
+count per 65,536 local rows. Each stretch ends at the next offset or the list
+end. An empty stretch occupies no bytes. Below 4,096 hits, sorted u16 offsets
+identify the rows within the stretch. Otherwise 1,024 u64s hold their bits,
+with zeros past the last row. Then come u64s of unary counts, low bit first,
+one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
+are set. The segment's block checksums cover the whole attachment.
+
 ## Columns
 
 ```blood
