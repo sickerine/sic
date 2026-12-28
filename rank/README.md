@@ -273,6 +273,13 @@ only rows with such a first word are read.
 
 When only a whole field can improve the last hit, check the field
 lengths of the rarest literal. Every literal must occur in that field.
+For several words, if no literal occurs in more than an eighth of the
+documents, check their offsets before reading lengths. Start with the
+rarest word. When a later word rules out a whole window, try it just
+after the rarest word next time. Skip a check that kept over 95% of
+the rows in each of the first three windows. For common words the
+extra position lists can cost more than the reads they save.
+
 Once the last hit has perfect proximity and field rank, a later hit
 must match every term in the highest priority field if that field is
 unique. For a term with one occurrence across all spellings, its offset

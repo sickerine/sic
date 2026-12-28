@@ -93,6 +93,7 @@ class Maker:
         self.begun = False
         self.shapes = "_geojson" not in skip
         self.topics = [topic for topic in WORDS if topic not in skip]
+        self.repeats = "settings" in often
         # Among documents with several vectors, Meilisearch's order with `distinct` depends on the limit.
         self.several = self.chance(0.2)
         self.locales = [name for name in LOCALES if name != "deu" or "german" not in skip]
@@ -106,6 +107,9 @@ class Maker:
 
     def chance(self, share):
         return self.random.random() < share
+
+    def wanted(self, share, *names):
+        return 0.7 if share and any(name in self.often for name in names) else share
 
     def some(self, items, least=0, most=None):
         items = list(items)
@@ -386,7 +390,7 @@ class Maker:
         make = self.set if index == "a" else self.setting
         # Among thousands of vectors Meilisearch's search for the nearest misses some.
         never = [name for name, no in {"embedders": index != "a" or self.large or self.given, "distinctAttribute": self.several}.items() if no]
-        return {name: make(name) for name in ROUTES if self.chance(often.get(name, 0.2)) and name not in never}
+        return {name: make(name) for name in ROUTES if self.chance(self.wanted(often.get(name, 0.2), name)) and name not in never}
 
     # Filters and sorting
 
@@ -471,7 +475,7 @@ class Maker:
     def search(self, plain=False):
         """The parameters of a search. `plain` leaves out what a federated search refuses."""
         body = {"q": self.query()} if self.chance(0.93) else {}
-        wanted = lambda share, *names: 0.7 if share and any(name in self.often for name in names) else share
+        wanted = self.wanted
         some = lambda share, name, make: body.update({name: make()}) if self.chance(wanted(share, name)) else None
         can = lambda setting, share, name, make: body.update({name: make()}) if self.able(setting, wanted(share, name)) else None
         size = self.random.randint
@@ -488,7 +492,7 @@ class Maker:
         can("sortableAttributes", 0.25, "sort", self.sort)
         can("filterableAttributes", 0 if self.several else 0.12, "distinct", lambda: self.path("filterableAttributes"))
         some(0.35, "matchingStrategy", lambda: self.pick("last", "all", "frequency"))
-        if self.chance(0.12):
+        if self.chance(wanted(0.12, "attributesToSearchOn")):
             searchable = self.current.get("searchableAttributes") or ["*"]
             body["attributesToSearchOn"] = self.some(self.names if "*" in searchable else searchable, 0, 3)
             if self.chance(0.1):
@@ -528,7 +532,7 @@ class Maker:
         return flat
 
     def multi(self):
-        federated = self.chance(0.6)
+        federated = self.chance(self.wanted(0.6, "federation"))
         # What's possible is known of `a` only.
         queries = [{"indexUid": "a", **self.search(federated)} if not self.other or self.chance(0.75) else
                    {"indexUid": "b", "q": self.query(), "showRankingScore": True} for _ in range(self.random.randint(1, 4))]
@@ -538,7 +542,7 @@ class Maker:
             federation = self.parts({"limit": size(0, 20), "offset": size(0, 4)}, 0.3)
             if self.chance(0.15):
                 federation = {"page": size(0, 3), "hitsPerPage": size(0, 5)}
-            if self.chance(0.4):
+            if self.chance(self.wanted(0.4, "facetsByIndex")):
                 federation["facetsByIndex"] = {name: self.pick(None, ["*"], self.facets()) for name in (["a", "b"] if self.other else ["a"])}
                 if self.chance(0.5):
                     federation["mergeFacets"] = self.parts({"maxValuesPerFacet": size(0, 5)})
@@ -621,6 +625,8 @@ class Maker:
 
     def question(self):
         kind = self.random.random()
+        if "federation" in self.often and kind < 0.5:
+            return self.multi()
         if kind < 0.55:
             return {"method": "POST", "path": "/indexes/a/search", "body": self.search()}
         if kind < 0.61:
@@ -702,6 +708,8 @@ class Maker:
 
     def change(self):
         kind = self.random.randrange(12)
+        if self.repeats and kind < 6:
+            kind += 4 if kind > 1 else 8
         size = self.random.randint
         if kind < 2:
             return self.add(size(1, self.large // 5 if self.large and self.chance(0.5) else 10))
@@ -755,7 +763,7 @@ class Maker:
             self.learn(documents if len(documents) < 1000 else self.random.sample(documents, 1000))
             self.words = [word for text in self.random.sample(self.texts, min(60, len(self.texts))) for word in text.split()][:400] or ["a"]
         else:
-            topics = ["english"] + self.some(self.topics, 0, 3)
+            topics = ["english"] + self.some(self.topics, 4 if "languages" in self.often else 0, None if "languages" in self.often else 3)
             words = [word for topic in topics for word in WORDS[topic].split()]
             self.words = self.random.sample(words, min(len(words), self.pick(6, 15, 40, 100)))
             self.words += [LONG] if self.chance(0.1) else []
@@ -806,11 +814,16 @@ class Maker:
         if self.network:
             alike = settings["body"] if self.chance(0.8) else self.settings("b")
             self.steps += [{**settings, "body": alike, "to": "far"}, {**self.add(self.pick(1, 20, 60)), "to": "far"}]
+        begun = len(self.steps)
         self.questions(1500 if self.whole else 40)
+        asked = self.steps[begun:]
         if not self.given:
             for _ in range(self.pick(0, 1, 2, 4)):
                 self.steps.append(self.change())
                 self.renew_prefixes()
+                if self.repeats:
+                    # The same questions as before the change, so that nothing old may be kept.
+                    self.steps += self.random.sample(asked, 12)
                 self.questions(12)
         return self.steps
 
@@ -822,5 +835,7 @@ def kebab(name):
 def make(seed, documents=None, whole=False, skip=(), large=0, network=False, often=()):
     """`skip` has names of WORDS to do without, `large` is about how many documents to have, or 0.
     With `network`, some requests are for another server, which has an index `a` of its own.
-    `often` has names of parameters that most searches should have."""
+    `often` has names of parameters that most searches should have, and of settings that most indexes should.
+    It may also have `languages` for words of many languages together, `federation` for searches in several
+    indexes, and `settings` for changes of settings with the same questions before and after."""
     return Maker(seed, documents, whole, skip, large, network, often).make()

@@ -80,6 +80,8 @@ def base():
     add("GET", "/indexes/films/documents/1", {"fields": "id,crew.director"})
     add("POST", "/indexes/films/documents/fetch", None, {"offset": 0, "limit": 2, "fields": ["title", "crew"], "filter": "genres = Horror", "ids": [1, "2"], "sort": ["year:asc"]})
     add("POST", "/indexes/films/documents/fetch", None, {"fields": ["*"]})
+    add("POST", "/indexes/films/documents/fetch", None, {"ids": [[]], "filter": "genres"})
+    add("POST", "/indexes/films/documents/fetch", None, {"ids": ["a b"], "sort": ["year"]})
     for name in SETTINGS:
         route = "/indexes/films/settings/" + re.sub("[A-Z]", lambda c: "-" + c[0].lower(), name)
         object_like = isinstance(SETTINGS[name], dict) and name != "synonyms"
@@ -94,8 +96,12 @@ def base():
         add("POST", "/indexes/plain/search", None, q)
     add("GET", "/indexes/films/search", {"q": "alien", "limit": "2", "offset": "0", "attributesToRetrieve": "id,title", "showRankingScore": "true"})
     add("GET", "/indexes/films/search", {k: v if isinstance(v, str) else ",".join(v) if isinstance(v, list) else json.dumps(v) for k, v in SEARCH.items()})
+    for fields in (["_geo", "title"], ["_vectors"], SETTINGS["searchableAttributes"]):
+        add("PUT", "/indexes/films/settings/searchable-attributes", None, fields)
+        add("POST", "/indexes/films/search", None, {"q": "alien", "attributesToSearchOn": ["nope"]})
     add("POST", "/multi-search", None, {"queries": [{"indexUid": "films", "q": "alien"}, {"indexUid": "plain", "q": "brazil", "limit": 1}]})
     add("POST", "/multi-search", None, {"federation": {"limit": 3, "offset": 0}, "queries": [{"indexUid": "films", "q": "alien"}, {"indexUid": "plain", "q": "brazil", "federationOptions": {"weight": 0.5}}]})
+    add("POST", "/multi-search", None, {"federation": {}, "queries": [{"indexUid": "films", "q": "alien", "sort": []}, {"indexUid": "films", "sort": ["year:desc"]}]})
     add("POST", "/indexes/films/facet-search", None, {"facetName": "genres", "facetQuery": "sci", "q": "alien", "filter": "year > 1970"})
     add("POST", "/indexes/films/similar", None, {"id": 1, "embedder": "default", "limit": 2})
     add("GET", "/indexes/films/similar", {"id": "1", "embedder": "default"})
