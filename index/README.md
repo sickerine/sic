@@ -384,6 +384,9 @@ one compares its end, the checksums themselves and the starts of its directories
 that would mean reading the whole index. Searches don't compare anything, so a damaged segment
 can still give wrong answers or end the server. Segments of SIC.SEG8 and before have no
 checksums, and a join copies what's damaged in them. Shared files and the manifest have one each.
+The lists beside exact vectors (near.blood) end with one too, but it only shows that the file belongs
+to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
+change a score, because those come from the vectors in the segment, and a join makes the lists anew.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
