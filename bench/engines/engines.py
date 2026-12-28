@@ -3,10 +3,12 @@
 An engine starts with `start`, takes a file of flat.py with `load`, has everything searchable after `refresh` and nothing
 left to merge after `settle`. `ask` gives (keys, count or None, milliseconds or None for the caller to time).
 """
-import http.client, json, os, re, shutil, signal, socket, subprocess, threading, time, urllib.parse
+import http.client, json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from questions import SETS
 import machine
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from bench import to_merge
 
 APPS = os.environ.get("ENGINES", os.path.expanduser("~/.cache/sic/work/engines/app"))
 
@@ -638,7 +640,7 @@ class Sic(Meilisearch):
             time.sleep(2)
             if self.group.cpu() - before >= 0.02:
                 idle = machine.now()
-            elif machine.now() - idle > limit or not self.http.ask("GET", "/indexes/docs/stats?showInternalDatabaseSizes=true").get("segmentsToMerge", 0):
+            elif machine.now() - idle > limit or not to_merge(self.http):
                 return idle
             before = self.group.cpu()
 
