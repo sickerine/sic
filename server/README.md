@@ -74,7 +74,8 @@ many searches may: once there are more connections than searches may run and wai
 connections reads what arrives and lines it up ([line.blood](line.blood)). When the turn of a search comes, it's refused with a
 503 if it has waited for 5 seconds and there are still more than may wait, or if it has waited for more than
 `--experimental-drop-search-after` seconds. So many clients with quick searches all get their answers.
-With fewer connections it only looks every half second, for the time that they wait.
+With fewer connections it only looks every half second, for the time that they wait. While a quick thread is free and no
+head of a request is awaited it sleeps, so a server at rest isn't woken at all.
 
 ## Bodies
 
