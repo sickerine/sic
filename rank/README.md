@@ -264,6 +264,11 @@ higher than the initial allowance, repeat with the larger bound. Without
 that proof, consider every remaining match. If position is also perfect
 and only exactness remains, a later document needs the last word literally
 to win. It may still need an extension for proximity in another field.
+If the last hit already has every literal word, a later hit needs better
+exactness. Both literals must then occur at their query positions. For a
+common word repeated, skip blocks without repetitions and check both
+positions in one pass.
+
 Once the last hit has a literal prefix and every other cost is zero,
 only a whole field can beat it. For a common pair, use the stored starts
 of the first word to narrow the shortest list before checking field
