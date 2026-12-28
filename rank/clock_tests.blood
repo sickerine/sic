@@ -1,0 +1,116 @@
+namespace sic.rank
+
+/// Columns whose search runs out of time when they're asked about a window for the `at`th time. After that they count how often
+/// they're still asked, which every pass over the documents has to do.
+struct Late {
+    all: view Table
+    settings: view Settings
+    start: u64
+    at: u64
+    heard: view Heard
+}
+
+/// How often the columns were asked about a window at all, and how often after the time. The compiler refuses a search over a type
+/// with an atomic in it.
+struct Heard { counts: Shared<Mutex<(u64, u64)>> }
+
+fn Heard.new() -> Heard { Heard { counts: Shared.new_mutex((0u64, 0u64)) } }
+fn Heard.close(move h: Heard) {
+    let Heard { counts } = h
+    Shared.release_mutex(move counts)
+}
+fn Heard.all(h: Heard) -> (u64, u64) { Shared.with_mutex(h.counts) { mut c => (c.0, c.1) } }
+
+/// Counts one more, and tells how many there were.
+fn Heard.add(h: Heard, late: bool) -> u64 {
+    Shared.with_mutex(h.counts) { mut c =>
+        if late { c.1 += 1 } else { c.0 += 1 }
+        c.0 - 1
+    }
+}
+
+impl Columns for Late {
+    fn selection(c: Self) -> Selection { .Windows }
+    fn allows(c: Self, s: sic.index.Snapshot, w: sic.index.Window, mut bits: Vec<u64>) -> bool {
+        if c.heard.add(false) == c.at { while !c.settings.over(c.start) {} }
+        if c.settings.over(c.start) { let _ = c.heard.add(true) }
+        Columns.allows(c.all, s, w, mut bits)
+    }
+    fn distance(c: Self, s: sic.index.Snapshot, rule: str, doc: u32) -> Option<f64> { Columns.distance(c.all, s, rule, doc) }
+    fn order(c: Self, s: sic.index.Snapshot, rule: str, a: u32, b: u32) -> Ordering { Columns.order(c.all, s, rule, a, b) }
+    fn ranks(c: Self, s: sic.index.Snapshot, rule: str, docs: [u32]) -> Vec<u64> { Columns.ranks(c.all, s, rule, docs) }
+    fn sorted(c: Self, s: sic.index.Snapshot, wanted: sic.filter.Page) -> Option<sic.filter.Listed> { Columns.sorted(c.all, s, wanted) }
+}
+
+// The answer, with the documents of the facets if they're wanted.
+fn answered(s: Reader<Late>, settings: Settings, q: Query, facets: bool) -> (Answer, Vec<u32>) {
+    let ids: Vec<u32> = []
+    if !facets { return (search(s, settings, q), ids) }
+    let (answer, found) = matching(s, settings, q) { w, docs => for d in docs { ids.push(d) } }
+    if found is .Some(f) { f.each(s.snapshot) { w, docs => for d in docs { ids.push(d) } } }
+    (answer, ids)
+}
+
+test "a search with distinct whose time has run out goes through the documents once more at most" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        // With few values the page never gets full.
+        let values = [3u64, 5000][r.below(2)]
+        let made = 0u64
+        for part in 0..2 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], filterable: ["g"], sortable: ["n"] }) }
+            for _ in 0..70_000 {
+                batch.put("{\"id\":$made,\"title\":\"${some_words(mut r, 1 + r.below(3))}\",\"body\":\"${some_words(mut r, r.below(2))}\",\"n\":${r.below(4)},\"g\":${r.below(values)}}")
+                made += 1
+            }
+            let _ = store.write(batch, 16 << 20)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() == 3
+        let settings = Settings.of(snapshot)
+        settings.one = 3
+        settings.two = 5
+        if r.below(3) == 0 { settings.rules = ["words", "wordPosition", "typo", "exactness", "proximity"] }
+        let table = Table { sort: sic.filter.Sort.prepare(snapshot, ["n:desc"]) }
+        let tokenizer = settings.splitter()
+        let all: Reader<Table> = Reader { snapshot, tokenizer, columns: table }
+        for _ in 0..12 {
+            let parts: Vec<str> = [if r.below(5) == 0 { "\"${some_words(mut r, 2)}\"" } else { some_words(mut r, 1) } for _ in 0..1 + r.below(3)]
+            let q = Query { q: std.text.join(parts, " "), strategy: ["last", "all", "frequency"][r.below(3)].clone(), limit: 20 }
+            if r.below(4) != 0 { q.distinct = .Some("g") }
+            if r.below(4) == 0 { q.threshold = .Some(0.5) }
+            if r.below(4) == 0 { q.sort = ["n:desc"] }
+            if r.below(4) == 0 { q.fields = .Some([settings.fields[0]]) }
+            let facets = r.below(2) == 0
+            settings.cutoff_ms = .None
+            let one = Heard.new()
+            defer Heard.close(move one)
+            let calm = Late { all: table, settings, start: 0, at: std.u64.MAX, heard: one }
+            let quiet: Reader<Late> = Reader { snapshot, tokenizer, columns: calm }
+            let (full, every) = answered(quiet, settings, q, facets)
+            let (asked, _) = one.all()
+            if asked == 0 { continue }
+            settings.cutoff_ms = .Some(400)
+            q.started = .Some(std.perf.now_ns())
+            let two = Heard.new()
+            defer Heard.close(move two)
+            let late = Late { all: table, settings, start: q.started ?? 0, at: r.below(asked), heard: two }
+            let s: Reader<Late> = Reader { snapshot, tokenizer, columns: late }
+            let (some, counted) = answered(s, settings, q, facets)
+            // Once for each window to know how many there are, and a few more until everyone has noticed.
+            let (_, after) = two.all()
+            if q.distinct.is_some() && after > 9 { std.test.fail_msg("$after more questions after $asked for ${std.json.encode(q)}, facets $facets") }
+            if !some.degraded {
+                assert told(all, some) == told(all, full)
+                assert counted == every
+            }
+            let seen = Set.new<u32>()
+            for h in some.hits { assert seen.insert(h.doc) }
+            if q.distinct.is_some() && q.threshold.is_none() { assert some.hits.len() == full.hits.len() }
+        }
+    }
+}
