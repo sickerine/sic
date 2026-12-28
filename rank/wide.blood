@@ -308,10 +308,15 @@ fn Plan.visit(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64
     x.leave(disk)
 }
 
-fn Places.read(mut x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], combined: bool = false, end: u64 = GAP) {
-    let rank: Vec<u32> = []
+priv fn row_count(bits: [u64]) -> u64 {
     let count = 0u64
     for mask in bits { count += mask.popcount() }
+    count
+}
+
+fn Places.read(mut x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], combined: bool = false, end: u64 = GAP) {
+    let rank: Vec<u32> = []
+    let count = row_count(bits)
     // Dense windows index the heads directly. With only a few hits,
     // avoid clearing and walking 65,536 entries for every window.
     if !bits.is_empty() && count < 4096 {
@@ -497,6 +502,69 @@ fn Candidate.needs_whole(c: Candidate, start: u64, exact: u64, end: u64) -> bool
     true
 }
 
+// A perfect field rank forces this spelling into the best field only
+// when a term on the path has no other way to match.
+priv fn Graph.requires(g: Graph, p: Plan, word: u64) -> bool {
+    if g.paths.len() != 1 { return false }
+    for i in 0..p.count {
+        let t = g.paths[0].terms[i]
+        if t != 0 && p.terms[t.to_u64() - 1].forms.all({ f => f.words.len() == 1 && f.words[0] == word }) {
+            return true
+        }
+    }
+    false
+}
+
+priv struct Probe { word: u64, at: u64, field: Option<u16>, weak: u64 = 0 }
+priv struct ProbeOrder { order: Vec<Probe> = [], sampled: u64 = 0 }
+
+// Try the shortest list first. A position bucket beyond the first
+// sixteen stands for several positions and can't be tested as one.
+priv fn Literal.probes(literal: Literal, p: Plan, graph: Graph, settings: Settings, before: [str], shortest: u64) -> ProbeOrder {
+    let primary = false
+    for rule in before { if rule == "attributeRank" { primary = true } }
+    if settings.fields.is_empty() || settings.weight(0) != 0 { primary = false }
+    for i in 1..settings.fields.len() { if settings.weight(i) == 0 { primary = false } }
+    let checks = ProbeOrder {}
+    for pass in 0..2 {
+        for j in 0..literal.words.len() {
+            let word = literal.words[j]
+            if (word == shortest) != (pass == 0) || literal.positions[j] >= 16 { continue }
+            let field: Option<u16> = if primary && graph.requires(p, word) { .Some(settings.fields[0]) } else { .None }
+            checks.order.push(Probe { word, at: literal.positions[j], field })
+        }
+    }
+    checks
+}
+
+// A word that ruled out a whole window often does so again, but it
+// may be cheap only after the shortest list has narrowed the choices.
+// The scorer still checks every word on the rows left.
+priv fn ProbeOrder.keep(mut checks: ProbeOrder, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, count: u64, again: bool, mut bits: Vec<u64>) -> bool {
+    let sample = !again && checks.sampled < 3
+    let before = if sample { row_count(bits) } else { 0 }
+    let kept = true
+    for i in 0..checks.order.len() {
+        let check = checks.order[i]
+        p.cursors[check.word].might_fill(disk, w, check.field, check.at, count, mut bits)
+        if !bits.any({ x => x != 0 }) {
+            if i > 1 { checks.order.swap(1, i) }
+            kept = false
+            break
+        }
+        if sample {
+            let after = row_count(bits)
+            if 20 * after > 19 * before { checks.order[i].weak += 1 }
+            before = after
+        }
+    }
+    if sample {
+        checks.sampled += 1
+        if checks.sampled == 3 { checks.order.retain({ c => c.weak < 3 }) }
+    }
+    kept
+}
+
 /// Leaves the rows that have a field as long as the literal words, of which `shortest` has the fewest rows.
 fn Literal.only_whole(literal: Literal, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, shortest: u64, mut bits: Vec<u64>) {
     if literal.count == 1 {
@@ -623,11 +691,19 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     }
     let shortest = GAP
     let test_start = false
+    let checks = ProbeOrder {}
     if whole != MOST_RULES {
         let frequency = GAP
+        let largest = 0u64
         for word in literal.words {
             let docs = p.cursors[word].df()
             if docs < frequency { frequency = docs; shortest = word }
+            largest = std.num.max(largest, docs)
+        }
+        // Reading the positions of a common word can cost more than
+        // the field lengths it would rule out.
+        if literal.count > 1 && largest <= disk.len() / 8 {
+            checks = literal.probes(p, graph, settings, job.order.slice(start, whole), shortest)
         }
         // On a dense pair, restrict the first word before decoding
         // field lengths. The trial requires this field anyway.
@@ -704,7 +780,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         let flush = pending.full(n, disk.windows())
         if !flush && !again && n == disk.windows() { break }
         let w = sic.index.Window.new(if flush { pending.start } else { n })
-        let bits = std.mem.replace(mut rest, [])
+        // The rows put off come first, and the rest of the window after them.
+        let bits: Vec<u64> = if flush { [] } else { std.mem.replace(mut rest, []) }
         let narrow = false
         if flush {
             pending.finish(p, disk, begin, mut rows)
@@ -734,6 +811,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                     for j in 0..bits.len() { bits[j] &= starts[j] }
                     if !bits.any({ x => x != 0 }) { continue }
                 }
+                if !checks.order.is_empty() && !checks.keep(p, disk, w, literal.count, again, mut bits) { continue }
                 literal.only_whole(p, disk, w, shortest, mut bits)
                 if !bits.any({ x => x != 0 }) { continue }
             }
@@ -857,8 +935,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 rest = part(mut bits, stretch)
                 stretch *= 4
             }
-            let count = 0u64
-            if consecutive { for mask in bits { count += mask.popcount() } }
+            let count = if consecutive { row_count(bits) } else { 0 }
             let need = if top.best.len() < k { k - top.best.len() } else { 1 }
             // Read each spelling once. Only spend the extra pass over the
             // saved offsets if even a small fraction could fill the page.
@@ -895,8 +972,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 }
             }
             let possible = rows.adjacent(p, bits, price)
-            let found = 0u64
-            for mask in possible { found += mask.popcount() }
+            let found = row_count(possible)
             if within { bits = move possible } else if first || found + top.best.len() >= k {
                 remaining = move bits
                 bits = move possible
