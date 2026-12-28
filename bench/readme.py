@@ -228,12 +228,14 @@ def load():
     clients = [int(c) for c in all["typos"]]
     # What a row is called, its numbers for each engine, their unit, how to say which is better, and whether more is.
     faster = ("faster", "slower")
+    started = lambda e, how: None if all["rest"][e][how] is None else all["rest"][e][how] * 1000
+    shown = lambda x, unit: "–" if x is None else number(x) + unit
     rows = [("memory at rest", lambda e: all["rest"][e]["own"] / 1e6, " MB", ("less", "more"), False),
             ("memory at rest right after loading 1M records", lambda e: all["loaded"][e]["own"] / 1e6, " MB", ("less", "more"), False),
             ("processor time at rest, a minute", lambda e: all["rest"][e]["ms a minute"], " ms", ("less", "more"), False),
             ("size of the program", lambda e: all["rest"][e]["installed"] / 1e6, " MB", ("smaller", "bigger"), False),
-            ("start to first answer", lambda e: all["rest"][e]["files in memory"] * 1000, " ms", faster, False),
-            ("the same, nothing in memory", lambda e: all["rest"][e]["nothing in memory"] * 1000, " ms", faster, False),
+            ("start to first answer", lambda e: started(e, "files in memory"), " ms", faster, False),
+            ("the same, nothing in memory", lambda e: started(e, "nothing in memory"), " ms", faster, False),
             ("4,000 silent connections", lambda e: (all["open"][e]["own"] + all["open"][e]["kernel"]) * 4000 / 1e6, " MB", ("less", "more"), False)]
     asked = [(f"{c:,} client{'s' * (c > 1)}", lambda e, c=c: all["typos"][str(c)][e]["a second"], "", ("more", "less"), True) for c in clients]
     asked += [(f"{c} clients, words as spelled", lambda e, c=c: all["exact"][c][e]["a second"], "", ("more", "less"), True) for c in all["exact"]]
@@ -244,7 +246,7 @@ def load():
 
     def numbers(first, rows):
         return table([first, *(ENGINES[e] for e in names)],
-                     [[name, *(number(get(e)) + unit for e in names[:-1]), ours(get("sic"), [get(e) for e in names[:-1]], more, unit)] for name, get, unit, _, more in rows])
+                     [[name, *(shown(get(e), unit) for e in names[:-1]), "–" if get("sic") is None else ours(get("sic"), [get(e) for e in names[:-1]], more, unit)] for name, get, unit, _, more in rows])
     return "\n\n".join([compared("sic takes", rows), compared("sic answers a second", asked),
                         folded("All numbers", numbers("", rows), numbers("answers a second", asked), numbers("a slow answer, ms", waits))])
 

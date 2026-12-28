@@ -496,8 +496,8 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 | memory at rest right after loading 1M records | **1.6× less** | **12× less** |
 | processor time at rest, a minute | **nothing** | **nothing** |
 | size of the program | **8.6× smaller** | **36× smaller** |
-| start to first answer | **14× faster** | **2,317× faster** |
-| the same, nothing in memory | **3.8× faster** | **400× faster** |
+| start to first answer | – | – |
+| the same, nothing in memory | – | – |
 | 4,000 silent connections | **8.3× less** | **5.8× less** |
 
 | sic answers a second | than Meilisearch | than Elasticsearch |
@@ -519,8 +519,8 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 | memory at rest right after loading 1M records | 360 MB | 2,780 MB | **224 MB** |
 | processor time at rest, a minute | 73.1 ms | 573 ms | **0.0 ms** |
 | size of the program | 356 MB | 1,503 MB | **41.6 MB** |
-| start to first answer | 115 ms | 18,536 ms | **8.0 ms** |
-| the same, nothing in memory | 198 ms | 20,783 ms | **52.0 ms** |
+| start to first answer | – | – | – |
+| the same, nothing in memory | – | – | – |
 | 4,000 silent connections | 54.7 MB | 38.6 MB | **6.62 MB** |
 
 | answers a second | Meilisearch | Elasticsearch | sic |
@@ -545,9 +545,9 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 </details>
 <!-- end -->
 
-sic is ahead in every row, but right after loading it holds 47 times as much memory as after a fresh start. That's still too much.
+sic is ahead in every row that has numbers, but right after loading it holds 47 times as much memory as after a fresh start. That's still too much.
 
-Starting times differ from the older ones in [bench/engines.md](bench/engines.md): the clock now starts with the program instead of the script's own preparations, and stops at the first search that finds something in 1,000,000 records, not at the first sign of life with 31,944.
+Starting times are being measured again: Elasticsearch was held up by a question to a cloud that it doesn't run in.
 
 [bench/load.md](bench/load.md) says how it was measured and how to repeat it.
 
