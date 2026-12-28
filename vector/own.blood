@@ -13,8 +13,14 @@ priv const SIZE: u64 = 128
 priv const LEAST: u64 = 4096
 // Steps in a unit of a rotated component. Unit rows have few beyond 0.3.
 priv const STEPS: f32 = 400.0f32
-// Rows for every center that's learned.
+// Rows for every center that's learned: of a list, and of a part that's cut further.
 priv const SAMPLE: u64 = 48
+priv const LARGE_SAMPLE: u64 = 256
+// Rows are parted by at most so many centers at a time. Each is then compared with
+// few of them, however many lists a segment gets.
+priv const PARTS: u64 = 16
+// Rows that are almost all alike stay together in every step, so there is an end to the steps.
+priv const DEPTH: u64 = 8
 
 /// The runs of a join, with the shared centers in the same steps as the rows they give.
 priv struct Inputs {
@@ -87,7 +93,12 @@ priv fn Inputs.sample(s: Inputs, rows: [u64], most: u64) -> Points {
     points
 }
 
-/// Lists cut from one group of rows.
+priv fn Inputs.learn(s: Inputs, rows: [u64], count: u64, each: u64) -> std.bytes.Bytes {
+    let sample = s.sample(rows, count * each)
+    sample.fit(numbers(sample.scales.len()), 384, count, 2)
+}
+
+/// Lists with their rows in order.
 priv struct Cut {
     centers: std.bytes.Bytes
     sizes: Vec<u64>
@@ -128,15 +139,26 @@ priv fn Inputs.place(s: Inputs, rows: [u64], centers: [u8]) -> (Vec<u32>, Vec<f3
     (out, reach)
 }
 
-// Rows that are all alike can't be told apart by centers. Cut them by number,
-// so that no list takes more than its share of a search.
-priv fn Inputs.cut(s: Inputs, rows: [u64]) -> Cut {
-    let count = (rows.len() + SIZE / 2) / SIZE
-    let cut = Cut { centers: std.bytes.Bytes.new(), sizes: [], lengths: std.bytes.Bytes.new(), rows: [] }
-    if rows.is_empty() { return cut }
-    if count == 0 { count = 1 }
-    let sample = s.sample(rows, count * SAMPLE)
-    let centers = sample.fit(numbers(sample.scales.len()), 384, count, 2)
+priv fn lists_for(rows: u64) -> u64 { std.num.max((rows + SIZE / 2) / SIZE, 1) }
+
+priv fn parts_for(lists: u64) -> u64 { std.num.min(lists.to_f64().sqrt().ceil().to_u64(), PARTS) }
+
+// Parts rows until a part has few enough lists to cut them at once. Rows that are
+// all alike can't be told apart by centers. They are cut by number, so that no
+// list takes more than its share of a search.
+priv fn Inputs.cut(s: Inputs, rows: [u64], steps: u64, mut cut: Cut) {
+    if rows.is_empty() { return }
+    let lists = lists_for(rows.len())
+    if lists > PARTS && steps > 0 {
+        let centers = s.learn(rows, parts_for(lists), LARGE_SAMPLE)
+        let (order, sizes) = sorted(rows, s.place(rows, centers).0, parts_for(lists))
+        let members: [u64] = order
+        let at = 0u64
+        for n in sizes { s.cut(members[at..at + n], steps - 1, mut cut); at += n }
+        return
+    }
+    let count = if lists > PARTS { 1u64 } else { lists }
+    let centers = s.learn(rows, count, SAMPLE)
     let (place, reach) = s.place(rows, centers)
     let (order, sizes) = sorted(rows, place, count)
     for i in 0..count {
@@ -149,8 +171,7 @@ priv fn Inputs.cut(s: Inputs, rows: [u64]) -> Cut {
             left -= n
         }
     }
-    cut.rows = move order
-    cut
+    for row in order { cut.rows.push(row) }
 }
 
 /// Whether the rows outgrew the shared lists that have some.
@@ -168,25 +189,29 @@ fn Lists.crowded(p: Lists) -> bool { !p.own && outgrown([(p.offset(i + 1) - p.of
 fn cut_lists(c: Centers, parts: [Lists], details: [Details], mut rows: Vec<u64>) -> (Vec<u64>, std.bytes.Bytes)
     needs { std.tasks.Tasks } fails { Error } {
     let inputs = Inputs.new(c, parts, details)
-    let groups = std.num.max((rows.len() / SIZE).to_f64().sqrt().round().to_u64(), 1)
-    let sample = inputs.sample(rows, groups * 256)
-    let roots = sample.fit(numbers(sample.scales.len()), 384, groups, 2)
+    let count = parts_for(lists_for(rows.len()))
+    let centers = inputs.learn(rows, count, LARGE_SAMPLE)
     let all: [u64] = rows
     let starts: Vec<u64> = [i * 16384 for i in 0..(all.len() + 16383) / 16384]
     let placed = std.tasks.par_map_dynamic(starts, 1) { at =>
-        inputs.place(all[at..std.num.min(at + 16384, all.len())], roots).0
+        inputs.place(all[at..std.num.min(at + 16384, all.len())], centers).0
     }
     let place = Vec.with_capacity<u32>(all.len())
     for some in placed { for i in some { place.push(i) } }
-    let (order, sizes) = sorted(all, place, groups)
+    let (order, sizes) = sorted(all, place, count)
     let ends: Vec<(u64, u64)> = []
     let end = 0u64
     for n in sizes { ends.push((end, end + n)); end += n }
     let members: [u64] = order
-    let cuts = std.tasks.par_map_dynamic(ends, 1) { range => inputs.cut(members[range.0..range.1]) }
+    let cuts = std.tasks.par_map_dynamic(ends, 1) { range =>
+        let cut = Cut { centers: std.bytes.Bytes.new(), sizes: [], lengths: std.bytes.Bytes.new(), rows: [] }
+        inputs.cut(members[range.0..range.1], DEPTH, mut cut)
+        cut
+    }
     rows.clear()
     let out: Vec<u64> = []
     let unit: Vec<f32> = []
+    let points = Points.new()
     let lengths = std.bytes.Bytes.new()
     for cut in cuts {
         for row in cut.rows { rows.push(row) }
@@ -195,10 +220,14 @@ fn cut_lists(c: Centers, parts: [Lists], details: [Details], mut rows: Vec<u64>)
         for i in 0..cut.sizes.len() {
             let at = i * 388
             let scale = std.f32.from_bits(std.bytes.load_u32_le(cut.centers, at))
+            points.scales.push(scale)
+            points.rows.push_bytes(cut.centers.view_of()[at + 4..at + 388])
             for j in 0..384 { unit.push(cut.centers.view_of()[at + 4 + j].to_i8().to_f32() * scale) }
         }
     }
     let heads: [f32] = unit
+    let groups = std.num.max(out.len().to_f64().sqrt().round().to_u64(), 1)
+    let roots = points.fit(numbers(out.len()), 384, groups, 2)
     let outer = table(384, 1, roots.view_of()[0..388], roots, heads)?
     let over = Centers.open(outer)?
     let b = over.buckets(4)?

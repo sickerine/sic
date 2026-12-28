@@ -39,8 +39,9 @@ Conditions on other indexes (`_foreign`) are asked first: `Filter.joins` says wh
 
 `found.list(snapshot, Page { rules, distinct, offset, limit, .. })` gives a page of what's found, how many there are and a
 finder for them. If many are found it looks up the rows with the best values and asks the filter about those alone, then about
-the next best ones. When that takes too long, as with a filter that none of the best fit, it goes through everything: each segment
-keeps its best rows and passes over whole windows that have nothing better.
+the next best ones. If the filter is about the value sorted by, it begins with the best one the filter allows, and if more have that
+one than it would look up, the other rules choose among them. When it takes too long, as with a filter that none of the best fit,
+it goes through everything: each segment keeps its best rows and passes over whole windows that have nothing better.
 
 - Rules are written `price:asc` or `_geoPoint(1, 2):desc`. Documents without a value come last either way.
 - As in Meilisearch, places count as equally far up to a metre from the first of them, and at most a thousand at a time.
@@ -63,6 +64,8 @@ by their beginning, with typos. Both ask the windows from several threads.
 - `find_values` walks the sorted texts of each column, long ones in parts at once. Once the beginning of a text is too far from the
   query, it goes on with the next letter that could still fit, or after a whole block of characters, such as all Chinese ones.
 - By count it leaves out values too rare to be listed before it puts together what the columns have.
+- With a filter it looks for values among those of all documents first, and then counts only the ones that fit in the documents found.
+  By name it looks for no more than are likely to be enough, and for all if they weren't.
 
 ## Comparing with Meilisearch
 
