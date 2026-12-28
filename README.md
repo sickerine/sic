@@ -89,7 +89,7 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
 | data of an older sic | opens as it is |
 | data of a newer sic | may be refused |
-| checksums | not on the files with documents and words |
+| checksums | compared when files are joined, not when they're searched, and not for the lists that find your own vectors |
 | after a crash | starts again, open requests are lost |
 
 ### Clients that work unchanged
