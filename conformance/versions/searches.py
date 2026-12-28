@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Asks two versions of sic the same random searches, on the same stores of real papers, and writes down every difference.
 
-    searches.py OLD NEW WORK [--seeds 1-16] [--jobs N] [--searches N] [--records N] [--limit SECONDS] [--prepare]
+    searches.py OLD NEW WORK [--seeds 1-16] [--jobs N] [--searches N] [--records N] [--limit SECONDS] [--prepare | --fetch]
 
 The papers are a sample of OpenAlex's free snapshot. OLD writes three stores of them: one like that of a library, one with
 stop words, and one where every field is searched. Each ends with a small new segment and has deletions. Both versions then
@@ -451,14 +451,18 @@ def main():
     p.add_argument("--limit", type=int, default=20, help="seconds after which a search is stopped, 20 if left out")
     args = p.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
-    (old, about_old), (new, about_new) = (program(name, args.work) for name in (args.old, args.new))
+    if args.fetch:
+        for name in (args.old, args.new):
+            program(name, args.work, only_fetch=True)
+    else:
+        (old, about_old), (new, about_new) = (program(name, args.work) for name in (args.old, args.new))
     if not (args.work / "papers").exists():
         # Some files of the snapshot are mostly empty records, so more than are used.
         part = args.work / "papers.part"
         shutil.rmtree(part, ignore_errors=True)
         run(sys.executable, SIC / "bench/openalex.py", "--sample", args.records + 1000, part)
         part.rename(args.work / "papers")
-    if args.prepare:
+    if args.prepare or args.fetch:
         return
     # Each older version writes stores of its own.
     stores = args.work.resolve() / "stores" / f"{short(about_old)}-{args.records}"
