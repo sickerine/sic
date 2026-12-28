@@ -11,7 +11,7 @@ several threads or stores much larger than the caches. The last line names what 
 the processor's counters be read: GitHub's ARM machines do, the others don't.
 """
 import argparse, concurrent.futures, ctypes, glob, itertools, json, os, random, struct, tempfile, time
-from bench import SETS, disk, questions, start, stop
+from bench import SETS, create, disk, questions, start, stop
 
 SEARCHES = 50
 ROUNDS = 2
@@ -76,8 +76,7 @@ def run(server, plan, files, asked):
         os.sched_setaffinity(0, {max(ours)})
         process, client, _ = start(server, folder)
         os.sched_setaffinity(0, ours - {max(ours)} or ours)
-        client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
-        client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(plan["settings"]))["taskUid"])
+        create(client, plan["settings"])
         before = settled()
         for file in files:
             with open(file, "rb") as body:
