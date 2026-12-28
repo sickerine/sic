@@ -180,7 +180,7 @@ if __name__=='__main__':
     p.add_argument('--crowd',choices=['1m','10m'],default='1m')
     p.add_argument('--workers',type=int,default=2)
     p.add_argument('--groups',type=int,default=32)
-    p.add_argument('--rows',type=int,default=65536)
+    p.add_argument('--rows',type=int,default=196608)
     p.add_argument('--cold',action='store_true')
     p.add_argument('--temp',type=Path)
     p.add_argument('--rounds',type=int,default=1)

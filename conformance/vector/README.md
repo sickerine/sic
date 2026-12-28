@@ -154,7 +154,7 @@ full-width projection cannot deliver a handful of cold reads at this scale.
 
 Build the release fixture with `blood build --release sic.embedders.main -o /tmp/vectors`.
 Use `refine.py build /tmp/vectors EMBED OUTPUT`, then
-`refine.py score /tmp/vectors EMBED OUTPUT --rows 65536`. The input
+`refine.py score /tmp/vectors EMBED OUTPUT --rows 196608`. The input
 folder needs the embed benchmark's cached judgments in `data`, the
 384-column basis, 768-dimensional rows and queries under `emb`, and
 BM25 and exact Leaf rankings under `runs/SET+1m`. The driver projects
