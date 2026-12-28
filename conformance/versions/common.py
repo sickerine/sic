@@ -85,6 +85,21 @@ def copy(store, to):
     shutil.copytree(store, to, copy_function=link)
 
 
+def gone(processes, patience=30):
+    """Waits until these have ended with all their threads. One that was killed can still write to its folder for a moment."""
+    until = time.monotonic() + patience
+    for pid in processes:
+        while time.monotonic() < until:
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+            except OSError:
+                break
+            # Nobody may ask how it ended, but then it has let go of everything.
+            if state[0] in "ZX" and int(state[17]) <= 1:
+                break
+            time.sleep(0.01)
+
+
 class Server(Engine):
     """A server that's asked over one connection."""
 
@@ -149,12 +164,19 @@ class Server(Engine):
         return [line.strip()[:300] for line in self.log().splitlines() if "trap" in line or "panic" in line]
 
     def kill(self):
-        for pid in reversed(self.works()):
+        works = self.works()
+        for pid in works:
             try:
                 os.kill(pid, 9)
             except ProcessLookupError:
                 pass
         self.process.wait()
+        gone(works)
+
+    def stop(self):
+        works = self.works()
+        super().stop()
+        gone(works)
 
 
 def small(value, most=600):
