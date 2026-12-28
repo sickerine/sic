@@ -21,8 +21,20 @@ The first row of sic is from the same turn as Meilisearch. In three more turns h
 other programs used the processor. Up to 65,536 documents that may be found, all are compared. What's missing to 100% then are vectors that are as near as
 the last of the 20.
 
-The lists cost little: the same 100 uploads took 158 s of processor time with them and 151 s without, and the index 1,656 MB
-instead of 1,597. An index from before gets them by itself while the server has nothing else to do, and until then compares
+Meilisearch has no setting for search effort. It looks at ten candidates for every hit that's asked for, at least 100, so it
+finds more of the true nearest 20 if more hits are asked for. These are its answers to the first questions of the same
+sets, about all documents:
+
+| hits asked for | questions | found among the first 20 | half within | 95% within |
+|---|---:|---:|---:|---:|
+| 200 | 400 | 84.3% | 32 ms | 73 ms |
+| 500 | 200 | 93.0% | 91 ms | 553 ms |
+| 1,000, the most by default | 200 | 95.3% | 143 ms | 368 ms |
+
+So at the quality that comes nearest to sic's, 95% against 99%, half of its answers take 143 ms, and of sic's 5 ms.
+
+What the lists cost: the same 100 uploads, until nothing was left to join, took 173 s of processor time with them and 160 s
+without (means of two loads each), 11% more instructions, and the index 1,633 MB instead of 1,575. An index from before gets them by itself while the server has nothing else to do, and until then compares
 all vectors as it did.
 
 A damaged file of lists isn't noticed. It can hide a hit until the next join makes the lists anew from the vectors, but

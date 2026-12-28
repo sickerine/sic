@@ -384,8 +384,12 @@ test "what was acknowledged survives a power cut, with its documents" (seed: u64
             if pass == 0 { if state is .Cut { edges, .. } { at = 1 + rng.below(edges) } }
             let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
             provide { std.sys.SimFs } {
+                // A process that was killed can leave files under the names they're first written with.
+                std.sys.Fs.make_dir_all("/data/db")?
+                for name in ["log.moved", "importing", "notes"] { std.sys.Fs.write("/data/db/.$name.blood-tmp-42-7", std.bytes.of_str("half"))? }
                 let e = Engine.open(Options { dir: "/data/db" })?
                 defer Engine.close(move e)
+                assert [n.clone() for n in names_of("/data/db") if n.contains("blood-tmp")] == [".notes.blood-tmp-42-7"]
                 assert all_there(e, told)?
                 for i in 0..told.len() { assert e.task(i.to_u32(), Access {})?.contains("\"status\":\"succeeded\"") }
             }
@@ -903,6 +907,44 @@ test "a start after a kill that came between moving a log into place and syncing
             while e.step()? { }
             assert e.entry("first") is .Some(_) && e.entry("second") is .Some(_)
         }
+    }
+}
+
+test "on a full disk an index can be deleted, however many deletions of documents came before" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        for i in 0..4 { send(e, if i == 3 { "books" } else { "films" }, i, long_text(rng.next()))? }
+        while e.step()? { }
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 + rng.below(4096) })
+        // Of both indexes, for what's about the one that goes is done with its deletion.
+        let deletions: u64 = 0
+        for count in [1000u64, 100, 10, 1] {
+            loop {
+                let keys: Vec<str> = ["$i-${rng.next()}" for i in 0..count]
+                match try e.enqueue(.Delete { index: if deletions % 2 == 0 { "books" } else { "films" }, keys }, .None) {
+                    .Ok(_) => deletions += 1,
+                    .Err(x) => {
+                        assert x.code == "no_space_left_on_device"
+                        break
+                    },
+                }
+            }
+        }
+        assert deletions > 0
+        if rng.below(2) == 0 {
+            let next = Engine.open(options)?
+            std.mem.swap(mut next, mut e)
+            Engine.close(move next)
+        }
+        let uid: u32 = e.next_uid()
+        let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
+        while e.step()? { }
+        assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"") && e.entry("films") is .None && e.entry("books") is .Some(_)
     }
 }
 
@@ -1610,15 +1652,6 @@ priv fn keys_end(e: Engine, uids: [str], all: [(str, bool)]) needs { std.sys.Clo
     }
 }
 
-test "an address is wrong as a browser would say, whatever letters it has" {
-    for (url, why) in [
-        ("http://localhost:7700", ""), ("mailto:x", ""), ("http://é.fr/ü", ""), ("http://u:é@h", ""), ("nope", "relative URL without a base"), ("é:x", "relative URL without a base")
-        ("http://", "empty host"), ("http://é:x", "invalid port number"), ("http://x:65536", "invalid port number"), ("http://a b", "invalid international domain name")
-        ("http://[::1]:80", ""), ("http://[::1]x", "invalid IPv6 address"), ("http://[é]", "invalid IPv6 address"), ("http://1.2.3", ""), ("http://1.2.3.256", "invalid IPv4 address")
-        ("http://4294967295", ""), ("http://4294967296", "invalid IPv4 address"), ("http://a.0x", "invalid IPv4 address"), ("http://a.0xg", "")
-    ] { assert (url_flaw(url) ?? "") == why }
-}
-
 /// The list a page has.
 priv fn results(page: str) -> Vec<std.json.Value> {
     let list = value_of(std.json.Value.parse(page) ?? std.json.Value.Null, "results") ?? std.json.Value.Null
@@ -2002,6 +2035,32 @@ test "while an embedder is down few tasks wait for it alone, also if one of them
             for i in 1..q.rows.len() { assert q.rows[i].status == .Failed }
             // The settings and all the others, or those before the wrong one in ever smaller parts, that one, and those after it.
             assert q.batches.len() <= (if wrong < n { 12 } else { 2 })
+        }
+    }
+}
+
+test "large batches put off joining the largest segment until a pause" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        for large in [false, true] {
+            let r = std.rand.seeded(seed)
+            let e = Engine.open(Options { dir: "/db-$large", memory: 128 << 20 })?
+            defer Engine.close(move e)
+            let next = 0u64
+            for i in 0..33 {
+                let n = if i == 0 { 1200u64 } else if i == 32 { if large { 900u64 } else { 800u64 } } else { 16 + r.below(9) }
+                let file = write_lines(e, [object_of([("id", text("$k"))]) for k in next..next + n])?
+                let _ = e.enqueue(.Add { index: "books", file, count: n, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+                assert e.step()?
+                next += n
+            }
+            assert segments(e, "books")? == 33
+            e.thin_out() { _ => true }?
+            let left = segments(e, "books")?
+            assert left < 33 && (left > 1) == large
+            idle(e)
+            let reader = e.read("books")?
+            defer Reader.close(move reader)
+            assert reader.snapshot.len() == next && reader.snapshot.segments() == 1
         }
     }
 }

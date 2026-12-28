@@ -145,8 +145,11 @@ of about 128 rows. They follow from its rows alone, not from how these arrived.
 Each row names the shared center its code belongs to, so it moves without
 being encoded again.
 
-Rows are decoded to signed bytes and k-means runs twice, first for the square
-root of the number of lists and then for the lists within each group.
+Rows are decoded to signed bytes and parted by k-means into at most 16 parts at a time, until
+a part has no more than 16 lists. That leaves many rows in the part they fell into first, though a list of another
+is nearer. So each row is moved once more, to the nearest list it can find: among the four nearest groups of lists,
+by a third of the numbers of each center, and the best eight of those in full. Every join does all of it anew.
+A question then finds as much in a fifth fewer rows.
 The centers of the lists are kept as a small file of four-bit lists themselves,
 with a byte for each that says how far its rows reach along it
 (see [own.blood](own.blood)).
@@ -160,6 +163,12 @@ Files that earlier versions wrote (`SCL2`) can still be read. Their rows don't n
 their shared center and their second file has neither places nor checksums. Keep
 `lists.old_places()` for such a segment and look rows up there. A question
 reads their nearest 128 lists, as those versions did. A join writes them anew.
+
+A join also cuts all lists anew, those beside exact vectors too. It could keep the lists of its largest input if that has
+half of the rows or more, and only find places for the others. That was estimated, not built. With a million vectors in 100
+uploads each one is cut 3.4 to 6.9 times, depending on how joins and uploads fall together, and 28 to 66% of that would go.
+A load whose joins all come at its end saves nothing. Lists grow with each such join, so they need a new cut at
+twice their size, which these numbers leave out. And making lists beside exact vectors is a tenth of the instructions of such a load.
 
 The index keeps user-supplied vectors, remote results, binary values
 and failed rows in ordinary parts. It separates those rows even when
