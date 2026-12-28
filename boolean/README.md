@@ -137,4 +137,4 @@ Here a word between the two others counts, because its distance to them is none,
 
 `read.blood` makes a tree of terms from the text, after `signs.blood` and `paste.blood` have put a search from another database into our language, `words.blood` a [`Clause`](../bm25/clause.blood) for the words of an index, and `bm25` finds it. `plain.blood` answers the same clause by going through the stored text of every record, one word after another. The tests make up nested searches of up to a few hundred terms over records that are added, changed and deleted, and both have to find the same records with the same scores in the same order. `conformance/boolean.py` checks it over HTTP together with everything else a search can have.
 
-The [comparison with Elasticsearch](../bench/boolean.md) uses searches that reviewers published. Both count the same for all 1,612 questions on 10.3 million records.
+The [comparison with Elasticsearch](../bench/boolean.md) uses searches that reviewers published. Of 2,613 searches on 10.3 million records both count 2,591 alike. Elasticsearch refuses 17, and five differ because of [how it takes NEAR and gaps in phrases](../bench/boolean.md).
