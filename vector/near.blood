@@ -1,0 +1,285 @@
+namespace sic.vector
+
+// Lists beside the exact vectors of a segment, for models of clients. They only find the rows that may be the
+// nearest. Those are then compared by their original floats, so a score never comes from a code. Damaged
+// codes can hide a row, but not change what's said about one. A join makes them anew from the originals.
+//
+// The file starts like one with lists of its own (own.blood), but with blocks of rows as in blocks.blood.
+// All rows of a list are encoded beside its center, as the list of centers has it, so their factors name
+// center 0. Then come the turn, with 384 directions as long as the vectors, each with its scale (f32) in
+// front, the documents (u32) that are always compared, the size of the first part (u64), how many rows
+// the turn was learned from (u32), how many documents are always compared (u32) and a checksum (u64).
+priv const NEAR_MAGIC: u32 = 0x344c4353 // SCL4
+priv const NEAR_FOOTER: u64 = 24
+priv const WIDE: u64 = 384
+/// Longer vectors are always compared with each other.
+priv const LONGEST: u64 = 4096
+// Rows and rounds to learn a turn from.
+priv const TURN_SAMPLE: u64 = 16384
+priv const TURN_ROUNDS: u64 = 4
+
+/// So many rows are read together quickly enough, so an index with no more has no lists.
+pub const LISTED: u64 = 65536
+/// Rows that a question about all documents reads, and how many of them are compared by their floats.
+pub const NEAR_ROWS: u64 = 524288
+pub const NEAR_KEPT: u64 = 2400
+
+pub struct Near { priv lists: Lists, priv dimensions: u64, priv turn: [u8], priv learned: u64, priv aside: [u8] }
+
+/// Reads the ends of the file and checks where its lists are.
+pub fn Near.open(data: [u8]) -> Near fails { Error } {
+    let n = data.len()
+    if n < LIST_HEADER + 8 + NEAR_FOOTER || std.bytes.load_u32_le(data, 0) != NEAR_MAGIC { fail invalid("Invalid vector lists") }
+    let d = std.bytes.load_u32_le(data, 4).to_u64()
+    let count = std.bytes.load_u32_le(data, 12).to_u64()
+    let size = std.bytes.load_u64_le(data, n - 24)
+    let learned = std.bytes.load_u32_le(data, n - 16).to_u64()
+    let aside = std.bytes.load_u32_le(data, n - 12).to_u64() * 4
+    let turn = if d > WIDE { WIDE * (d + 4) } else { 0u64 }
+    if d == 0 || d > LONGEST || size > n || size + turn + aside + NEAR_FOOTER != n || size < LIST_HEADER + (count + 1) * 8 { fail invalid("Incomplete vector lists") }
+    let lists = Lists { data: data[..size], shape: Layout { d: WIDE, bits: 1, prefix: 0, width: ROW }, count, own: true, old: false }
+    let start = LIST_HEADER + (count + 1) * 8
+    if lists.offset(0) != start || lists.offset(count) < start || lists.offset(count) > size || (lists.offset(count) - start) % ROW != 0 { fail invalid("Incomplete vector lists") }
+    Near { lists, dimensions: d, turn: data[size..size + turn], learned, aside: data[size + turn..size + turn + aside] }
+}
+
+/// Checks the whole directory once, without touching any rows.
+pub fn Near.check(p: Near) fails { Error } {
+    for i in 0..p.lists.count { if p.lists.offset(i + 1) < p.lists.offset(i) || (p.lists.offset(i + 1) - p.lists.offset(i)) % ROW != 0 { fail invalid("Invalid vector list boundary") } }
+    let (_, _, heads) = p.lists.above()?
+    heads.check([])?
+}
+
+pub fn Near.dimensions(p: Near) -> u64 { p.dimensions }
+
+// Turns a vector to unit length and into the space of the codes. Of longer ones the 384 directions are left
+// that tell the most about such vectors.
+priv fn turned(turn: [u8], row: [f32], mut bytes: std.bytes.Bytes, mut out: Vec<f32>) {
+    out.clear()
+    if row.len() > WIDE {
+        bytes.clear()
+        let inverse = 1.0f32 / quantize(row, mut bytes).sqrt()
+        for i in 0..WIDE { out.push(center_score(turn, i, bytes) * inverse) }
+        return
+    }
+    let inverse = 1.0f32 / squared(row).sqrt()
+    for x in row { out.push(x * inverse) }
+    while out.len() < WIDE { out.push(0.0f32) }
+    rotate(mut out)
+}
+
+// Adds a multiple of the row to `sum`.
+priv fn add_to(mut sum: [f32], row: [f32], times: f32) {
+    let t = std.simd.f32x8.splat(times)
+    let i = 0u64
+    while i + 8 <= row.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, i), t, std.simd.f32x8.load_slice(sum, i)), mut sum, i)
+        i += 8
+    }
+    while i < row.len() { sum[i] += row[i] * times; i += 1 }
+}
+
+// Makes 384 rows as long as 1 and square to each other.
+priv fn straighten(mut rows: Vec<Vec<f32>>) {
+    for i in 0..rows.len() {
+        // Once more, for the rounding of the first time.
+        for _ in 0..2 {
+            for j in 0..i {
+                let other = rows[j].clone()
+                let along = 0.0f32
+                for k in 0..other.len() { along += other[k] * rows[i][k] }
+                add_to(mut rows[i], other, -along)
+            }
+            let length = squared(rows[i]).sqrt()
+            if length < 1.0e-12f32 {
+                for k in 0..rows[i].len() { rows[i][k] = if std.hash.mix64(i * 65537 + k) & 1 == 0 { 1.0f32 } else { -1.0f32 } }
+                length = (rows[i].len().to_f32()).sqrt()
+            }
+            for k in 0..rows[i].len() { rows[i][k] /= length }
+        }
+    }
+}
+
+// Finds the directions that hold the most of such rows. Every round multiplies them by the products of the sample.
+priv fn learn_turn(p: Part, rows: [u64]) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let d = p.format.dimensions.to_u64()
+    let n = std.num.min(rows.len(), TURN_SAMPLE)
+    let found: Vec<Vec<f32>> = [[if std.hash.mix64(i * d + k) & 1 == 0 { 1.0f32 } else { -1.0f32 } for k in 0..d] for i in 0..WIDE]
+    straighten(mut found)
+    let starts: Vec<u64> = [i * 1024 for i in 0..(n + 1023) / 1024]
+    for _ in 0..TURN_ROUNDS {
+        let table = std.bytes.Bytes.new()
+        for row in found { center(row, mut table) }
+        let sums = std.tasks.par_map_dynamic(starts, 1) { from =>
+            let sum: Vec<Vec<f32>> = [Vec.filled<f32>(d, 0.0f32) for _ in 0..WIDE]
+            let bytes = std.bytes.Bytes.new()
+            for i in from..std.num.min(from + 1024, n) {
+                let row = p.values(rows[i * rows.len() / n])
+                bytes.clear()
+                let inverse = 1.0f32 / quantize(row, mut bytes).sqrt()
+                // By its bytes, whose length is known whatever the row's is.
+                for k in 0..d { row[k] = bytes.view_of()[k].to_i8().to_f32() * inverse }
+                for j in 0..WIDE { add_to(mut sum[j], row, center_score(table, j, bytes) * inverse) }
+            }
+            sum
+        }
+        found = [Vec.filled<f32>(d, 0.0f32) for _ in 0..WIDE]
+        for sum in sums { for j in 0..WIDE { add_to(mut found[j], sum[j], 1.0f32) } }
+        straighten(mut found)
+    }
+    // The first directions hold more than the others. Spread them evenly, for the signs to say as much of each.
+    let column = Vec.filled<f32>(WIDE, 0.0f32)
+    for k in 0..d {
+        for j in 0..WIDE { column[j] = found[j][k] }
+        rotate(mut column)
+        for j in 0..WIDE { found[j][k] = column[j] }
+    }
+    let out = std.bytes.Bytes.new()
+    for row in found { center(row, mut out) }
+    out
+}
+
+/// Makes lists for a segment's vectors, unless they are few, too long or not one for each document.
+/// `known` are lists of the same index, whose turn is used again if it was learned from enough.
+pub fn write_near(p: Part, known: Option<Near>, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { Error } {
+    let d = p.format.dimensions.to_u64()
+    if p.len() < LEAST || d > LONGEST || p.format.binary || p.format.projection { return }
+    let rows: Vec<u64> = []
+    let aside: Vec<u32> = []
+    for i in 0..p.len() {
+        if (i != 0 && p.doc(i) == p.doc(i - 1)) || p.entry(i).fragment != 0 { return }
+        if !p.present(i) { continue }
+        if p.ordinary(i) { rows.push(i) } else { aside.push(p.doc(i)) }
+    }
+    if rows.len() < LEAST || aside.len() > rows.len() / 16 { return }
+    let sample = std.num.min(rows.len(), TURN_SAMPLE)
+    let turn = std.bytes.Bytes.new()
+    let learned = 0u64
+    if d > WIDE {
+        match known {
+            .Some(k) if k.dimensions == d && 4 * k.learned >= sample => { turn.push_bytes(k.turn); learned = k.learned },
+            _ => { turn = learn_turn(p, rows); learned = sample },
+        }
+    }
+    let starts: Vec<u64> = [i * 4096 for i in 0..(rows.len() + 4095) / 4096]
+    let some = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let made = std.bytes.Bytes.new()
+        let bytes = std.bytes.Bytes.new()
+        let x: Vec<f32> = []
+        for i in from..std.num.min(from + 4096, rows.len()) {
+            turned(turn, p.values(rows[i]), mut bytes, mut x)
+            for v in x { made.push_byte(step(v).to_u8()) }
+        }
+        made
+    }
+    let plain = std.bytes.Bytes.new()
+    for x in some { plain.push_bytes(x) }
+    some.clear()
+    let order: Vec<u64> = [i for i in 0..rows.len()]
+    let (sizes, tail) = cut_lists(Inputs { plain }, mut order)?
+    let centers = list_centers(tail, sizes.len())?
+    let ends: Vec<u64> = [0]
+    for n in sizes { ends.push(ends[ends.len() - 1] + n) }
+    let firsts: Vec<u64> = [i * 32 for i in 0..(sizes.len() + 31) / 32]
+    let made = std.tasks.par_map_dynamic(firsts, 1) { first =>
+        let some = std.bytes.Bytes.new()
+        let block = Block.new()
+        let left = Vec.filled<f32>(WIDE, 0.0f32)
+        let bytes: [u8] = plain
+        let middles: [f32] = centers
+        for list in first..std.num.min(first + 32, sizes.len()) {
+            let middle = middles[list * WIDE..(list + 1) * WIDE]
+            for i in ends[list]..ends[list + 1] {
+                let row = bytes[order[i] * WIDE..(order[i] + 1) * WIDE]
+                for j in 0..WIDE { left[j] = row[j].to_i8().to_f32() / STEPS - middle[j] }
+                block.add(p.doc(rows[order[i]]), left, middle, 0)
+            }
+            block.finish(mut some)
+        }
+        some
+    }
+    let start = out.len()
+    out.push_u32_le(NEAR_MAGIC)
+    out.push_u32_le(d.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(sizes.len().to_u32())
+    let base = LIST_HEADER + ends.len() * 8
+    for end in ends { out.push_u64_le(base + end * ROW) }
+    for x in made { out.push_bytes(x) }
+    out.push_bytes(tail)
+    let size = out.len() - start
+    out.push_bytes(turn)
+    for doc in aside { out.push_u32_le(doc) }
+    out.push_u64_le(size)
+    out.push_u32_le(learned.to_u32())
+    out.push_u32_le(aside.len().to_u32())
+    out.push_u64_le(std.hash.wyhash(out.view_of()[start..], 0))
+}
+
+// The centers of lists as a question sees them: by their short codes and as long as their rows reach on average.
+priv fn list_centers(tail: [u8], count: u64) -> Vec<f32> fails { Error } {
+    let size = std.bytes.load_u64_le(tail, 0)
+    let over = Centers.open(tail[8..8 + size])?
+    let lengths = tail[8 + size..8 + size + count]
+    let heads = Lists.open(over, tail[8 + size + count..])?
+    let out = Vec.filled<f32>(count * WIDE, 0.0f32)
+    for i in 0..heads.rows() {
+        let at = heads.offset(0) + i * heads.shape.width
+        let list = std.bytes.load_u32_le(heads.data, at).to_u64()
+        let scale = std.f32.from_bits(std.bytes.load_u32_le(heads.data, at + 4)) * lengths[list].to_f32() / 255.0f32
+        for j in 0..WIDE {
+            let code = (heads.data[at + 8 + j / 32 * 16 + j % 16] >> (4 * (j / 16 % 2)).to_u8()) & 15
+            out[list * WIDE + j] = (2 * code.to_i32() - 15).to_f32() * scale
+        }
+    }
+    out
+}
+
+/// What a question reads of some lists.
+pub struct Reading { priv signs: Vec<Signs>, priv chosen: Vec<Choice> }
+
+/// Picks the most promising lists of all segments, until they hold enough rows. None if there's no telling.
+pub fn read_near(parts: [Near], values: [f32], rows: u64) -> Option<Reading> fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let turns: Vec<Vec<f32>> = []
+    let lengths: Vec<f32> = []
+    let signs: Vec<Signs> = []
+    for p in parts {
+        if p.dimensions != values.len() { fail invalid("Mismatched query dimensions") }
+        let q: Vec<f32> = []
+        turned(p.turn, values, mut bytes, mut q)
+        let length = squared(q).sqrt()
+        if !(length > 1.0e-3f32) { return .None }
+        signs.push(Signs.new(q))
+        lengths.push(length)
+        turns.push(move q)
+    }
+    let chosen: Vec<Choice> = []
+    own_choices([p.lists.clone() for p in parts], turns, rows, mut chosen)?
+    take(mut chosen, rows)
+    for i in 0..chosen.len() { chosen[i].near *= lengths[chosen[i].part.to_u64()] }
+    .Some(Reading { signs, chosen })
+}
+
+/// The ranges of one file that will be read.
+pub fn Reading.spans(r: Reading, p: Near, part: u64) -> Vec<Span> { p.lists.join([x.list.to_u64() for x in r.chosen if x.part.to_u64() == part]) }
+
+/// The documents of each file that should be compared, in order. Those are the best `kept` that the lists have, and all that have none.
+pub fn Reading.scan(r: Reading, parts: [Near], kept: u64, accept: (u64, u32) -> bool) -> Vec<Vec<u32>> {
+    let always: Vec<Vec<u32>> = [[] for _ in parts]
+    for i in 0..parts.len() {
+        for j in 0..parts[i].aside.len() / 4 {
+            let doc = std.bytes.load_u32_le(parts[i].aside, 4 * j)
+            if accept(i, doc) { always[i].push(doc) }
+        }
+    }
+    let best = Best.new(kept)
+    for x in r.chosen {
+        let part = x.part.to_u64()
+        let lists = parts[part].lists
+        r.signs[part].scan(lists.data[lists.offset(x.list.to_u64())..], x.rows, [x.near], part, mut best) { doc => accept(part, doc) }
+    }
+    let out = best.docs(parts.len())
+    for i in 0..parts.len() { for doc in always[i] { out[i].push(doc) } }
+    out
+}
