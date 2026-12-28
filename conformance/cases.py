@@ -781,8 +781,10 @@ class Maker:
             self.steps.append(self.spoil(step) if self.chance(0.08) else step)
 
     def renew_prefixes(self):
-        """Meilisearch keeps what it knows of the beginnings of 100 words or more when settings change what words there are."""
-        if self.large and "/settings" in self.steps[-1]["path"] and self.current.get("prefixSearch") != "disabled":
+        """Meilisearch keeps what it knows of the beginnings of 100 words or more when settings change what words there are.
+
+        In languages with few letters, or without spaces, a few hundred documents have that many."""
+        if "/settings" in self.steps[-1]["path"] and self.current.get("prefixSearch") != "disabled":
             path = "/indexes/a/settings/prefix-search"
             self.steps += [{"method": "PUT", "path": path, "body": value} for value in ("disabled", "indexingTime")]
 
