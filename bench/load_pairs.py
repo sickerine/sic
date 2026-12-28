@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Compare two changes to loading on the papers kept by large.py.
 
-    python3 bench/load_pairs.py WORK PLAIN,PACKED BASE,POSITIONS [--rounds 2] [--documents 10300310]
+    python3 bench/load_pairs.py WORK PLAIN,PACKED BASE,POSITIONS [--papers DIR] [--files N] [--rounds 2]
+
+By default use the 10,300,310 OpenAlex records in WORK/papers. With --papers use the
+papers-*.jsonl.gz in DIR and the settings of papers.json. --files takes the first N
+in number order. For either option, count records before timing unless --documents
+gives the expected total.
 
 Give each version as a detached checkout with its packages fetched, or a release server.
 On Linux, use eight cores, 16 GB of memory and 20 GB of free disk beside the papers,
-programs and search store. No counters, root or git needed. Keep WORK/papers until done.
+programs and search store. No counters, root or git needed.
 Both pairs run in order, then both in reverse. Repeat the command after a stop, or
 increase --rounds by two for another pass. Keep the job on the same node.
 
@@ -27,7 +32,7 @@ import sys
 
 import bench
 from grow import numbered, processor
-from large import SETTINGS, program, short, write
+from large import OPENALEX, PAPERS, index_settings, program, short, write
 from moving import Watch
 
 
@@ -110,10 +115,10 @@ def send(client, files, folder):
     return {"seen": len(receipts), "packed": sum(p for _, p in receipts.values()), "bytes": sum(n for n, _ in receipts.values())}
 
 
-def load(server, folder, files, cores, expected):
+def load(server, folder, files, plan):
     # Each full file already fills a batch. Keep the same boundaries on small
     # samples, where the time of arrival would otherwise change segment IDs.
-    process, client, _ = bench.start(server, str(folder), "--max-indexing-threads", str(cores),
+    process, client, _ = bench.start(server, str(folder), "--max-indexing-threads", str(plan["cores"]),
                                      "--experimental-max-number-of-batched-tasks", "1")
     cg = group()
     peak = {}
@@ -131,7 +136,7 @@ def load(server, folder, files, cores, expected):
         published.setdefault(state["generation"], (state["docs"], {p["id"]: p["bytes"] for p in state["pieces"]}))
 
     try:
-        bench.create(client, SETTINGS)
+        bench.create(client, plan["settings"])
         watch = Watch(folder, sample)
         watch.process = process
         try:
@@ -147,6 +152,7 @@ def load(server, folder, files, cores, expected):
             if bench.processes(process) != pids or bench.to_merge(client):
                 raise SystemExit("Server restarted or still has work to join")
             count = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
+            expected = plan["documents"]
             if count != expected:
                 raise SystemExit(f"Expected {expected} papers, found {count}")
             if not watch.thread.is_alive() or not watch.own:
@@ -196,27 +202,42 @@ def main():
     parser.add_argument("work", type=Path)
     parser.add_argument("pairs", nargs=2, metavar="BASE,NEW")
     parser.add_argument("--rounds", type=int, default=2)
-    parser.add_argument("--documents", type=int, default=10_300_310)
+    parser.add_argument("--papers", type=Path)
+    parser.add_argument("--files", type=int)
+    parser.add_argument("--documents", type=int)
     args = parser.parse_args()
     work = args.work.resolve()
-    files = sorted((work / "papers").glob("*.ndjson.gz"), key=numbered)
-    if not files:
-        parser.error("Run large.py first and keep WORK/papers")
+    sources = args.papers.glob("papers-*.jsonl.gz") if args.papers else (work / "papers").glob("*.ndjson.gz")
+    files = sorted(sources, key=numbered)[:args.files]
+    if not files or args.files is not None and len(files) != args.files:
+        parser.error(f"Check the number of files in {args.papers or work / 'papers'}")
     if args.rounds < 2 or args.rounds % 2 or any(pair.count(",") != 1 for pair in args.pairs):
         parser.error("Give two pairs and an even number of rounds")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Stopped. Repeat the command to resume."))
     os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:8])
     cores = len(os.sched_getaffinity(0))
     root = work / "loads"
-    root.mkdir(exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
     lock = (root / "lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     known = root / "plan.json"
     folder = root / "current"
     if folder.exists() and not known.exists():
         parser.error("WORK/loads/current is already in use")
+    if any(folder.resolve() in file.resolve().parents for file in files):
+        parser.error("Keep the papers outside WORK/loads/current")
+    settings = index_settings(PAPERS if args.papers else OPENALEX)
+    documents = args.documents
+    if documents is None:
+        if args.papers or args.files:
+            documents = 0
+            for file in files:
+                with gzip.open(file, "rb") as source:
+                    documents += sum(1 for line in source if not line.isspace())
+        else:
+            documents = 10_300_310
     pairs = [[program(name, work) for name in pair.split(",")] for pair in args.pairs]
-    plan = dict(cores=cores, processor=processor(), documents=args.documents, settings=SETTINGS, batch_tasks=1,
+    plan = dict(cores=cores, processor=processor(), documents=documents, settings=settings, batch_tasks=1,
                 versions=[[about for _, about in pair] for pair in pairs], files={f.name: digest(f) for f in files})
     if known.exists() and json.loads(known.read_text()) != plan:
         raise SystemExit("Inputs, server builds or machine changed since the previous load")
@@ -235,7 +256,7 @@ def main():
                     print(f"{tag} {short(about)} starting", flush=True)
                     folder.mkdir()
                     try:
-                        data = load(server, folder, files, cores, args.documents)
+                        data = load(server, folder, files, plan)
                         write(result, json.dumps(dict(version=short(about), **data)))
                     finally:
                         shutil.rmtree(folder)
