@@ -29,7 +29,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again, for most only say what changed since
   the one before. `store.settle()` makes it safe
-  without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
+  without them. While `store.is_large()`, call it before `merge`: files that a large commit made aren't in the records. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
   close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
@@ -215,7 +215,8 @@ end to end. It preserves every gap within a field. Check the fields before
 treating any close pair as a match.
 `field_bitmap` restricts matches to one field and, with a mask, to selected rows.
 `first_bitmap` checks for position zero in
-one field or any field (`.None`). With `single`, the same field must contain only one word.
+one field or any field (`.None`). With `single`, that field must contain only one word. For any field
+that can be another one with the same spelling, where a stop word comes before it.
 `may_start` can rule out a start in a given field across the whole window.
 A positive answer still needs checking. `first_in` visits the first occurrence
 of each matching spelling in that field. With a selection of rows it can
@@ -332,6 +333,32 @@ bound is the first row at or after a global number, including deleted rows, or `
 bit first. The other window methods use global numbers. A document is live in at most one segment.
 The [column reader](../filter/README.md) takes a field's bytes directly.
 
+### Numbers that change
+
+A price or a stock can change without its document being written again. An update takes this way if it only changes fields
+that are filterable or sortable but not searchable, and if each has exactly one value before and after, a number, `true`
+or `false`, written as sic writes it. Fields within objects and an index with embedders are left out, and so is every field
+as long as `searchable` has `*`. All other updates write the document again, also in the same batch.
+
+- **Files:** the segment stays as it is. All its fields that changed have a new column in one file next to it, which the next
+  change replaces. Each batch writes these columns whole, so its cost grows with the segment's rows and hardly with the
+  number of changes. [renewed.blood](renewed.blood) describes the file.
+- **Reading:** `segment.column_bytes` gives the new column if there is one. The columns' rows are those of the segment.
+  A document that's shown gets its changed values from the columns, wherever it's read.
+- **Log:** a commit record has only the row and the number of each change. The file isn't synced for it. A start makes the
+  columns again from the records if the file isn't the one the manifest names.
+- **Joins and settings:** a join writes the changed values into the documents and drops the file. If a field stops having a
+  column, or becomes searchable, the documents get its values too.
+- **Damage:** the file has a checksum of each 16 KB and its format's version. Its end, directory and names are compared when
+  the index is opened, and all of it before anything is computed from it or copied. An index with a version it doesn't know
+  isn't opened. If a segment's own column is damaged while the log still has numbers for it, the index can't be opened either.
+
+After a start the first changes need the table of keys and the columns of their fields. Both are requested at once then, and
+not before, so a server without changes doesn't read them.
+
+A search holds a mapping of all files. Of the mappings that nobody holds anymore one is closed after each small commit, so that
+a commit doesn't have to wait for all of them.
+
 Merging follows the same order of surviving documents as the stored records and
 embeddings. A segment can omit a field. When a segment contains deletions, only
 values still used by live rows enter the merged dictionary. A heap orders those
@@ -371,7 +398,7 @@ can skip that work. Merges copy the live vector rows in document order.
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model.
-A model written before SIC.S9.1 is only read. New records do without one until
+A model written before SIC.S9.5 is only read. New records do without one until
 there are enough of them, or until the next quiet moment, when the index learns a
 new model once. Merges then write older records with it too, and the older model
 goes when no segment has it anymore.
@@ -387,6 +414,11 @@ checksums, and a join copies what's damaged in them. Shared files and the manife
 The lists beside exact vectors (near.blood) end with one too, but it only shows that the file belongs
 to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
 change a score, because those come from the vectors in the segment, and a join makes the lists anew.
+
+A segment's last eight bytes name its format: `SIC.S9.5`, or `SIC.N9.5` if its keys are numbers. When older versions can't
+read what a new one writes, the last digit goes up, and after `SIC.S9.9` comes `SIC.SA.1`: the dot stays in its place, by which
+older versions tell a newer segment from one that's too old to read. In other files one character goes up, a digit
+to at most 9 in the log, the manifest and vectors, and a letter in models. So does the number in the file `VERSION`, whichever of them it is.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
@@ -420,6 +452,9 @@ merge releases its unpublished files before returning `no_space_left_on_device`.
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
 segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
+
+Segments also stay apart if a joined one would need more than 32 bits for some of its numbers: 4 GB of keys as text or of
+counts per field, or 4,294,967,295 values in a column ([together.blood](together.blood)). They're searched together as they are.
 
 ## Dictionaries
 
