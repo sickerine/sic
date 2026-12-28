@@ -48,7 +48,7 @@ Each client's tests run in a container, at the commit and with the command and s
     ./compare.py BINARY --network both --seconds 600
     ./compare.py BINARY --replay FAILURE.json
 
-Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--large` has 10,000 documents that come in several parts, and `--large 1000000` a million, for what a program only does then. Above 20,000 it makes only the question small and not the documents; `--seed SEED --case NUMBER` runs one case again. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. `--network` compares two networks of two servers: `both` puts Meilisearch's against the program's, `near` has the program ask a Meilisearch, and `far` has a Meilisearch ask the program. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet. `--often rankingScoreThreshold,page,facets` puts these in most searches, to try what they do together.
+Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--large` has 10,000 documents that come in several parts, and `--large 1000000` a million, for what a program only does then. Above 20,000 it makes only the question small and not the documents; `--seed SEED --case NUMBER` runs one case again. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. `--network` compares two networks of two servers: `both` puts Meilisearch's against the program's, `near` has the program ask a Meilisearch, and `far` has a Meilisearch ask the program. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet. `--often rankingScoreThreshold,page,facets` puts these in most searches, to try what they do together. It also takes settings, such as `stopWords`, and `languages` (words of several in one document), `federation` and `settings` (changed between searches).
 
 [known.txt](known.txt) describes the differences that are known, most of them Meilisearch's own, by what the request, the ones before it and the differing places look like. `compare.py` makes such a case small too, and if what's left fits an entry it only counts it: `19  known: maps, Meilisearch's`. The rest is new, and only that makes it end with 1. An entry can hide a new fault that looks the same, so keep its lines narrow and take it out when its cause is gone; [filter/shapes.py](filter/shapes.py) checks the maps against the true answer.
 
@@ -68,6 +68,12 @@ It holds that many uploads open that send a little at a time, and answers that a
     server/overload.py BINARY --clients 200 --waiting 5
 
 It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same. When they come and how many there are differs, see not-tested.md.
+
+## HTTPS
+
+    server/secure.py MEILISEARCH BINARY
+
+It gives both programs good and bad certificates, sends the same requests with TLS and without, whose answers have to be the same to the byte, and then clients that say nothing, know only old versions or vanish. It needs `openssl` 3.0.
 
 ## Folders that aren't its own
 

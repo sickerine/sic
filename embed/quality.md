@@ -82,7 +82,9 @@ The built-in models multiply [numbers of 8 bits](README.md#numbers-of-8-bits), q
 | trec-covid | 50 | 81.97 | 81.30 | −0.67 ±0.88 | 53.43 | 53.97 | +0.54 ±0.91 |
 | mean | | 51.82 | 51.66 | −0.16 | 44.47 | 44.57 | +0.10 |
 
-No difference is larger than its margin. The largest is trec-covid's with `english`, 0.67 lower: with 50 questions that can be chance, and a small real loss can't be ruled out.
+No difference in the table is larger than its margin. The largest is trec-covid's with `english`, 0.67 lower: with 50 questions that can be chance, and a small real loss can't be ruled out.
+
+Other languages, `multilingual` only, with the questions and passages described [below](#other-languages): 18 of MIRACL's languages and NeuCLIRTech in Chinese and in English, 20 sets. Their mean is 58.33 in single precision and 58.35 in 8 bits. Persian loses more than its margin, 0.88 ±0.84; among 20 sets one such result is expected by chance. The next largest changes are Yoruba +0.79 ±1.08 and Swahili −0.51 ±0.99.
 
 ## Smaller vectors
 
