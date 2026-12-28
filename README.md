@@ -39,7 +39,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 | 16 clients at once | 733 a second | 5,000 a second | 6.8× more |
 | processor time to load them | 1,541 s | 700 s | 2.2× less |
 | a typical search after deleting 1.7%⁴ | the same | 10% slower at most | reached |
-| a question to `/ask` after deleting 1.7% | 10% slower | 10% slower at most | reached |
+| a question to `/ask` after deleting 1.7%⁴ | 14% slower | 10% slower at most | 1.04× faster |
 
 | All of OpenAlex on a small machine | now | goal | still to go |
 |---|---:|---:|---:|
@@ -52,7 +52,7 @@ All of OpenAlex, with all fields, would take about 375 GB. That's an estimate fr
 - ¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors.
 - ² Many features at once, on a million books. None is wrong: 3 take longer than the limit of 1.5 s, and in 10 Meilisearch is the slow one, so that there's no whole answer to compare with.
 - ³ 95 of 100 take less. These are searches asked for the first time, on one core.
-- ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. One word is 11% slower, and `/ask` is in the next row.
+- ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. One word is 11% slower. For `/ask` 648 questions were asked once each, of a server started anew for every hundred or so.
 
 ## What each can do
 
@@ -92,7 +92,7 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | checksums | of each 16 KB of the files with documents and words, compared when they're joined, not when they're searched. Not of the lists that find your own vectors |
 | after a crash | starts again, open requests are lost |
 
-**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it, so **copy the folder before you start a newer version** if you may want to go back.
+**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it. Some of them say that there's something in it that isn't sic's, which then means that a newer version wrote it. So **copy the folder before you start a newer version** if you may want to go back.
 
 ### Clients that work unchanged
 
