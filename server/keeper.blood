@@ -21,7 +21,8 @@ priv const TRAPPED: u8 = 101
 priv struct Bond {
     child: std.sync.Atomic<u32>
     ready: std.sync.Atomic<bool>
-    stopping: std.sync.Atomic<bool>
+    /// The number of the signal that ends it, or 0.
+    stopping: std.sync.Atomic<u32>
 }
 
 /// Whether a server that ended is started again: only if it broke down, after it could answer, and not over and over.
@@ -37,7 +38,7 @@ fn keep(args: [str]) needs { std.sys.Process, std.sys.Signals, std.sys.Threads, 
     for a in args { command.args.push(a.clone()) }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer std.sys.Signals.close(move watcher) ?? ()
-    let bond = std.sync.Shared.new(Bond { child: std.sync.Atomic.new(0u32), ready: std.sync.Atomic.new(false), stopping: std.sync.Atomic.new(false) })
+    let bond = std.sync.Shared.new(Bond { child: std.sync.Atomic.new(0u32), ready: std.sync.Atomic.new(false), stopping: std.sync.Atomic.new(0u32) })
     defer std.sync.Shared.release(move bond)
     let made = std.sys.Thread.spawn((bond.share(), command), std.sys.Thread.Options {}, { move x => {
         let (bond, command) = move x
@@ -78,14 +79,15 @@ priv fn Bond.restart(b: Bond, command: std.sys.Command) -> u8 needs { std.sys.Pr
         let child = std.sys.spawn_io(next, options)?
         b.child.store(child.pid(), .SeqCst)
         // A signal may have come while there was no child to pass it to.
-        if b.stopping.load(.SeqCst) { std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.number(.Term)) ?? () }
+        let missed = b.stopping.load(.SeqCst)
+        if missed != 0 { std.sys.Process.kill(child.pid().to_u64(), missed.to_i32()) ?? () }
         // Waiting for the end of the output needs no looking now and then whether the child still runs.
         let word = std.bytes.Bytes.new()
         while (child.read_stdout_some(mut word) ?? 0) > 0 { b.ready.store(true, .SeqCst) }
         let exit = std.sys.IoChild.wait(move child)?
         b.child.store(0, .SeqCst)
         quick = if std.sys.Clock.now() - began < SOON { quick + 1 } else { 0 }
-        if !starts_again(exit, b.ready.load(.SeqCst), b.stopping.load(.SeqCst), quick) {
+        if !starts_again(exit, b.ready.load(.SeqCst), b.stopping.load(.SeqCst) != 0, quick) {
             return match exit { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 }
         }
         std.os.write_stderr("error: the server broke down and is started again\n")
@@ -96,9 +98,42 @@ priv fn Bond.restart(b: Bond, command: std.sys.Command) -> u8 needs { std.sys.Pr
 
 /// Takes a signal to end, which the child gets too.
 priv fn Bond.hear(b: Bond, s: std.sys.Signal) needs { std.sys.Process } {
-    b.stopping.store(true, .SeqCst)
+    b.stopping.store(std.sys.Signal.number(s).to_u32(), .SeqCst)
     let child = b.child.load(.SeqCst)
     if child != 0 { std.sys.Process.kill(child.to_u64(), std.sys.Signal.number(s)) ?? () }
+}
+
+/// What the thread that waits for signals and the one that opens the server and ends it both know.
+struct Ending {
+    /// Whether the server is open, so that there's something to end in order.
+    up: std.sync.Atomic<bool>
+    signals: std.sync.Channel<std.sys.Signal>
+}
+
+/// How long a server has to end in order, in nanoseconds.
+priv const LAST: u64 = 5_000_000_000
+
+/// Shells and Meilisearch tell a Ctrl-C this way.
+fn code_after(s: std.sys.Signal) -> u8 { if s == .Int { 130 } else { 0 } }
+
+/// Waits for a signal and gives the exit code once the server has to end at once. It waits from the very start: a dump may take
+/// an hour to open, and somebody who doesn't want to wait for that would have to kill the server. An open server ends in order,
+/// unless that takes too long or there's a second signal. Nothing is lost either way, for what was promised is on the disk.
+fn wait_for_end(watcher: std.sys.SignalWatcher, ending: std.sync.Shared<Ending>) -> u8 needs { std.sys.Signals } {
+    while true {
+        let s = match try std.sys.Signals.wait(watcher, .None) { .Ok(.Some(s)) => s, .Ok(.None) => continue, .Err(_) => return 1 }
+        if std.sync.Shared.with(ending, { e => e.up.load(.SeqCst) }) {
+            std.sync.Shared.with(ending) { e => e.signals.send(s) }
+            let _ = try std.sys.Signals.wait(watcher, .Some(LAST))
+        }
+        return code_after(s)
+    }
+    1
+}
+
+fn Ending.close(move e: Ending) {
+    let Ending { signals, .. } = move e
+    std.sync.Channel.release(move signals)
 }
 
 /// Tells the parent that the server can answer. If it breaks down from here on it's started again.
