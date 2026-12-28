@@ -96,10 +96,14 @@ A live document with no selected fields returns true and writes `{}`.
 
 ### When the files aren't in memory
 
-Every page that a search touches would be a wait of its own, so the pages are requested ahead,
-many at once. `s.prefetch(page, maximum) { words }` looks at one dictionary head, another one each time.
-If that takes more than 8 µs it requests the lists of the words as written and returns true. Otherwise
-it has cost two looks at the clock. These follow only on true:
+Every page that a search touches would be a wait of its own, so the pages are requested ahead, many at once. That costs
+time too, so first a search reads three pages of the dictionaries. If one takes more than 8 µs, each step looks at up to 48 of the
+pages it's about to read, and at places in long lists. If one takes more than 20 µs, the next few decide: Linux says in `/proc/thread-self/stat` how many
+pages this thread has had to wait for. If that's two or more, all of the step's are requested, and those of all later steps.
+A page can also take long because another program had the core, which that number doesn't count. Where it can't be read, two
+pages that took long are enough. `s.prefetch(page, maximum) { words }` does this for the lists of the words as written.
+It returns true if at least a third of what it had looked at was missing. Finding out what comes next takes as much work as the
+search itself, so these are for that case only:
 
 ```blood
 s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits and splits reads.
@@ -109,9 +113,23 @@ s.prefetch_documents(docs: [u32])                     // The stored records of a
 s.prefetch_model()                                    // What reading records of any kind needs, all of it.
 ```
 
-They only ask the kernel, and never change what a search finds. Where one read tells the place of the next,
-they do one step for all words in all segments before the next step. `sic.rank.ahead` says which of the first
+`prefetch_documents` is for every search, `prefetch_model` for those that read many records. They only ask the kernel, and never change what a search finds. Where one read tells the place of the next,
+they do one step for all words in all segments before the next step, and ask for at most 128 MB in one. `sic.rank.ahead` says which of the first
 three a search needs.
+
+Ranking can't reach the disk, but only it knows which rows are read last. It says so with these, which look at a few places
+and, if one of them took long, leave a note for another thread:
+
+```blood
+s.expect_lists(words: [Postings], some: [u64], docs: [u32], positions: bool, counts: bool) -> bool
+s.expect_records(docs: [u32]) -> bool
+p.expect(s, n: u64, bits: [u64]) -> u64           // The word counts of rows with this word, and from which window on to call it again.
+Store.hinting(store, sink: Sink<Upcoming>) -> Store  // Where the notes go. Without it nothing is said.
+store.follow(note, useless: mut u64)              // Requests it all. After eight in a row about nothing that was missing,
+                                                  // only if one of a few other places is.
+```
+
+A note that's late, dropped or about an older generation changes nothing but the time.
 
 ## Words and matches
 
