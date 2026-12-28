@@ -455,7 +455,7 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 <!-- end -->
 
 - Tantivy is a library and was asked without HTTP, which the others weren't.
-- Elasticsearch had only just started when nothing was in memory, and Java is slow then.
+- Elasticsearch had only just started when nothing was in memory, and Java is slow then. On 100,000 larger documents it needed about 20 ms instead of 190, so 56× says little.
 - sic and Meilisearch always look for misspellings, the others only under *misspelled*. A dash is what an engine can't do the way it was set up.
 
 [bench/engines.md](bench/engines.md) has the other kinds of search, the settings and what isn't the same work.
