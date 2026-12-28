@@ -18,7 +18,7 @@ priv fn told(ear: Queue, client: std.os.Fd, limit: i32 = 5000) -> (str, str) nee
 }
 
 /// Does what a quick thread does until nothing waits here or in the kernel. A search takes no time.
-priv fn App.work_off(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>)
+fn App.work_off(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>)
     needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys }
 {
     let desk = Desk.new(false)
@@ -26,11 +26,11 @@ priv fn App.work_off(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>)
         let rx = std.bytes.Bytes.new()
         let out = std.bytes.Bytes.new()
         if app.take() is .Some(c) {
-            let _ = app.see_to(e, c.socket, .Some(move c.held), patient, mut rx, mut out, mut desk)
+            if app.see_to(e, c.socket, .Some(move c.held), patient, mut rx, mut out, mut desk) is .Some(w) { app.queue.watch(w) }
             continue
         }
         let tag = app.queue.ready(.None, 0) ?? return
-        let _ = app.see_to(e, (tag & 0xffff_ffff).to_i32(), app.unpark(tag), patient, mut rx, mut out, mut desk)
+        if app.see_to(e, (tag & 0xffff_ffff).to_i32(), app.unpark(tag), patient, mut rx, mut out, mut desk) is .Some(w) { app.queue.watch(w) }
     }
 }
 
@@ -126,5 +126,116 @@ test "a search that waited for too long is refused, but not one with a mistake o
         app.work_off(e, patient)
         assert jobs.len() == 1 && app.waiting.load(.Relaxed) == 1
         assert (jobs.recv() ?? return).since == .Some(begin)
+    }
+}
+
+test "an answer that its client reads late arrives whole, also if the next request is for a patient thread" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer { let _ = std.sync.Channel.into_vec(move jobs) }
+        let patient = jobs.sink()
+        defer std.sync.Sink.release(move patient)
+        let (client, served) = std.os.unix_pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = app.open.fetch_add(1, .Relaxed)
+        app.queue.watch(app.park(std.os.into_raw(move served), move Parked { rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), close: false, ready: false }, false))
+        // The answer has the wrong name in it, and is more than fits between the sockets.
+        let body = "{\"${"x".repeat(1_000_000)}\":1}"
+        let asked = std.bytes.Bytes.new()
+        asked.push_str("${SEARCH.replace("length: 2", "length: ${body.len()}").replace("{}", body)}${SEARCH.replace("content-length: 2", "transfer-encoding: chunked")}")
+        let sent: u64 = 0
+        for _ in 0..100_000 {
+            if sent == asked.len() { break }
+            sent += std.sys.Net.send_from(client, asked, sent) catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
+            app.work_off(e, patient)
+        }
+        let got = std.bytes.Bytes.new()
+        for _ in 0..100_000 {
+            if jobs.len() > 0 { break }
+            let _ = try std.sys.Net.recv_upto(client, mut got, 1 << 18)
+            app.work_off(e, patient)
+        }
+        while (std.sys.Net.recv_upto(client, mut got, 1 << 18) catch { std.sys.IoError { .. } => 0 }) > 0 {}
+        let text: str = std.text.from_utf8_lossy(got)
+        let start = text.find("\r\n\r\n")? + 4
+        let from = text.find("content-length: ")? + 16
+        assert got.len() > body.len()
+        assert "${got.len() - start}" == text[from..text.find_from("\r\n", from) ?? from]
+    }
+}
+
+/// How long something takes that's done so often, in nanoseconds.
+fn time_of(times: u64, what: () -> ()) -> u64 {
+    let start = std.perf.now_ns()
+    for _ in 0..times { what() }
+    std.perf.now_ns() - start
+}
+
+test "a connection is taken up again without a copy of the answer that waits there" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let out = std.bytes.Bytes.new()
+        out.resize(32 * 1024 * 1024, 120)
+        let one = time_of(3) { let _ = out.clone().len().black_box() }
+        let watch = app.park(1_000_000, move Parked { rx: std.bytes.Bytes.new(), out, close: false, ready: false }, true)
+        // Somebody else's number, so that it stays there.
+        let looks = time_of(5000) { assert app.unpark(watch.tag ^ (1 << 33)) is .None }
+        assert looks < one * 10
+        assert (app.unpark(watch.tag) ?? return).out.len() == 32 * 1024 * 1024
+    }
+}
+
+test "vectors made for a page are shown without a copy of all of them for each document" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let pick = Pick.new(.None, .All, s)
+        let rows: Map<u32, Vec<f32>> = Map.new()
+        for i in 0..20_000 { rows.insert(i.to_u32(), Vec.filled<f32>(64, 0.5)) }
+        let one = time_of(3) { let _ = rows.clone().len().black_box() }
+        pick.again.insert("m", move rows)
+        let all = time_of(300) { let _ = pick.stored_vectors(s, 7, "m", .Null) }
+        assert all < one * 10
+        assert pick.stored_vectors(s, 7, "m", .Null) == sic.vector.generated(Vec.filled<f32>(64, 0.5))
+    }
+}
+
+test "a client that asks very much at once and reads nothing gets no further than a few answers, and all once it reads" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer { let _ = std.sync.Channel.into_vec(move jobs) }
+        let patient = jobs.sink()
+        defer std.sync.Sink.release(move patient)
+        let (client, served) = std.os.unix_pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move client)
+        let rx = std.bytes.Bytes.new()
+        for _ in 0..30000 { rx.push_str("GET /health HTTP/1.1\r\nhost: a\r\n\r\n") }
+        let _ = app.open.fetch_add(1, .Relaxed)
+        app.queue.watch(app.park(std.os.into_raw(move served), move Parked { rx: move rx, out: std.bytes.Bytes.new(), close: false, ready: true }, true))
+        let got = std.bytes.Bytes.new()
+        let most = 0u64
+        for _ in 0..10000 {
+            app.work_off(e, patient)
+            let waiting = app.parked.with({ mut parking =>
+                let n = 0u64
+                parking.all.for_each { _, p => n += p.out.len() }
+                n
+            })
+            most = std.num.max(most, waiting)
+            if (try std.sys.Net.recv_upto(client, mut got, 1 << 20)) is .Err(_) { break }
+        }
+        assert most > 0 && most < 1 << 21
+        assert std.text.from_utf8_lossy(got).split("HTTP/1.1 200 OK").len() == 30001
     }
 }
