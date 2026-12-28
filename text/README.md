@@ -34,6 +34,10 @@ place = words.place()                                    // for the field's next
 - `facet_search_key(value, languages, mut out)` appends the one that facet search looks in (`normalize_facet_string`). Cutting it to its longest length is up to the caller.
 - `plain_form(word, mut out)` appends a stop word as Meilisearch keeps it. Synonyms aren't kept like that: split them as they are, like a query.
 
+## For messages
+
+Meilisearch's messages have numbers and text in them as Rust prints them: `plain(x)` is `{}`, `scientific(x)` is `{:e}`, `quoted(s)` is `{:?}` and `escaped(s)` is `escape_debug`. `push_float` and `push_float32` write floats as its JSON has them.
+
 ## Languages without spaces
 
 Thai, Khmer, Chinese, Japanese and Korean are cut with the words in [`dictionaries`](../dictionaries/README.md), by the ways of charabia's own libraries: the longest word that fits for Thai and Khmer, the likeliest words for Chinese (jieba), and the cheapest way through a sentence for Japanese and Korean (MeCab, with lindera's changes). `Words` keeps what it looked up lately, up to 4 MB each for Japanese and for Korean, and nothing as long as none comes.
