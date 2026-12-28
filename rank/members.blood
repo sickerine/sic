@@ -56,17 +56,30 @@ fn Slots.word(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Setting
     x.known[k][i].clone()
 }
 
-/// The documents with a form, `within` some or all. Each pair of words in a slice of three has to be at its distance,
-/// whichever occurrences that takes.
-fn Slots.form(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, f: Form, derived: bool, within: [u64] = []) -> Vec<u64> {
+/// The documents that have all words of a form, `within` some or all, and those of a phrase that are known to have it. The others may.
+priv fn Slots.candidates(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, f: Form, derived: bool, within: [u64] = []) -> (Vec<u64>, Vec<u64>) {
     let out: Vec<u64> = []
     for i in f.words {
         if i == GAP { continue }
         let bits = x.word(p, disk, settings, q, i, derived && !f.phrase)
         if out.is_empty() { out = bits } else { for j in 0..1024 { out[j] &= bits[j] } }
     }
-    if out.is_empty() { return Vec.filled<u64>(1024, 0) }
+    if out.is_empty() { return (Vec.filled<u64>(1024, 0), []) }
     for j in 0..within.len { out[j] &= within[j] }
+    let matched: Vec<u64> = []
+    if f.words.len() > 1 && f.phrase && f.exact && q.fields.is_none() && p.together is .None && out.any({ b => b != 0 }) {
+        for (i, list) in f.pairs(p, disk) {
+            if f.words.len() == 2 && matched.is_empty() { matched = Vec.filled<u64>(1024, 0) }
+            list.narrow(disk.segment(i), x.window, mut out, mut matched)
+        }
+    }
+    (move out, move matched)
+}
+
+/// The documents with a form, `within` some or all. Each pair of words in a slice of three has to be at its distance,
+/// whichever occurrences that takes.
+fn Slots.form(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, f: Form, derived: bool, within: [u64] = []) -> Vec<u64> {
+    let (out, matched) = x.candidates(p, disk, settings, q, f, derived, within)
     if f.words.len() < 2 { return out }
     if p.together is .Some(some) {
         for i in 0..f.words.len() {
@@ -83,15 +96,7 @@ fn Slots.form(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Setting
         }
         return out
     }
-    if out.all({ b => b == 0 }) { return out }
-    let matched: Vec<u64> = []
-    if f.phrase && f.exact && q.fields.is_none() {
-        for (i, list) in f.pairs(p, disk) {
-            if f.words.len() == 2 && matched.is_empty() { matched = Vec.filled<u64>(1024, 0) }
-            list.narrow(disk.segment(i), x.window, mut out, mut matched)
-        }
-        if !matched.is_empty() && out.all({ b => b == 0 }) { return matched }
-    }
+    if out.all({ b => b == 0 }) { return if matched.is_empty() { out } else { matched } }
     let lists: Map<u64, u64> = Map.new<u64, u64>()
     let (spots, pairs) = (Vec.new<Vec<u64>>(), Vec.new<u64>())
     for i in f.words {
@@ -254,13 +259,71 @@ fn Parsed.required_words(p: Parsed, settings: Settings, q: Query) -> bool {
     true
 }
 
+// How many windows to ask for at once, and of how many forms. Splits hardly ever leave more than one or two.
+priv const FORMS_AHEAD: u64 = 16
+priv const MOST_FORMS: u64 = 4
+
+/// Where the words of a form stand is only known from their positions in each document with all of them. Whoever goes through all
+/// windows says ahead which documents those are, for otherwise each window waits several times for the disk.
+priv struct Joined {
+    form: Form
+    derived: bool
+    /// The first window it hasn't looked at, and whether pages were missing.
+    next: u64 = 0
+    missing: bool = false
+}
+
+/// The forms of several words that are looked for if there's nothing to rank.
+priv fn Search.joined(job: Search, paths: [Vec<u64>], from: u64) -> Vec<Joined> {
+    let out: Vec<Joined> = []
+    if job.plan.together.is_some() { return out }
+    let seen: Vec<u64> = []
+    for path in paths {
+        for t in path {
+            if seen.contains(t) { continue }
+            seen.push(t)
+            let term: view Term = job.plan.terms[t]
+            for f in term.forms { if f.words.len() > 1 && out.len() < MOST_FORMS { out.push(Joined { form: f.clone(), derived: term.size > 1 || f.edits > 0, next: from }) } }
+        }
+    }
+    out
+}
+
+/// Before the window of `x` is looked at. In memory it costs a look at a few places of one window in 16.
+priv fn Joined.reach(mut j: Joined, mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query) {
+    let n = (x.window.start >> 16).to_u64()
+    let words: Vec<u64> = [i for i in j.form.words if i != GAP]
+    let ids: Vec<u32> = []
+    if !j.missing {
+        if n < j.next { return }
+        sic.filter.push_documents(x.candidates(p, disk, settings, q, j.form, j.derived).0, x.window, mut ids)
+        // One without any doesn't tell.
+        j.next = n + if ids.is_empty() { 1 } else { FORMS_AHEAD }
+        j.missing = !ids.is_empty() && disk.expect_lists(p.cursors, words, ids, true, true)
+        if !j.missing { return }
+        j.next = n + 1
+    }
+    while j.next < disk.windows() && j.next <= n + FORMS_AHEAD / 2 {
+        ids.clear()
+        let end = std.num.min(j.next + FORMS_AHEAD, disk.windows())
+        while j.next < end && ids.len() < sic.index.MOST_AHEAD {
+            let y = Slots.new(p, sic.index.Window.new(j.next))
+            sic.filter.push_documents(y.candidates(p, disk, settings, q, j.form, j.derived).0, y.window, mut ids)
+            j.next += 1
+        }
+        if !ids.is_empty() { let _ = disk.expect_lists(p.cursors, words, ids, true, true) }
+    }
+}
+
 /// Everything it finds, window by window. For a column sort leave filtering to the columns.
 fn found<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, start: u64, sorting: bool = false) -> Vec<Vec<u64>> {
     let (job, paths) = finding(s, disk, settings, q, parsed, start)
     let x = Slots.through(job.plan)
     let all: Vec<Vec<u64>> = []
+    let ahead = job.joined(paths, 0)
     for n in 0..disk.windows() {
         x.next(n)
+        for j in mut ahead { j.reach(mut x, job.plan, disk, settings, q) }
         all.push(job.members_in(mut x, s, disk, settings, q, paths, sorting))
     }
     all
@@ -272,9 +335,11 @@ fn matches<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Setti
     let (total, ids) = (count, Vec.new<u32>())
     let (job, paths) = finding(s, disk, settings, q, parse(Source.splitter(s), q, settings), start)
     let x = Slots.through(job.plan)
+    let ahead = job.joined(paths, windows)
     for n in windows..disk.windows() {
         if total >= settings.maximum && ids.len() >= k { break }
         x.next(n)
+        for j in mut ahead { j.reach(mut x, job.plan, disk, settings, q) }
         let bits = job.members_in(mut x, s, disk, settings, q, paths)
         for j in 0..bits.len() {
             total += bits[j].popcount()
