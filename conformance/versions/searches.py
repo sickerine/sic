@@ -381,6 +381,10 @@ def one(seed, name, work, stores, programs, count, limit):
                 def prepare(side):
                     assert servers[side].do("PATCH", DOCS + "/settings", settings)["status"] == "succeeded"
 
+                def allow(side, times):
+                    servers[side].wait_for(limit * times * 4)
+                    assert servers[side].do("PATCH", DOCS + "/settings", {"searchCutoffMs": limit * 1000 * times})["status"] == "succeeded"
+
                 def ask(side, q):
                     began = time.monotonic()
                     try:
@@ -410,10 +414,16 @@ def one(seed, name, work, stores, programs, count, limit):
                         if old[1] != 0:
                             faults.append({**about, "what": ["only the new version gives no answer"], "new": new[2]})
                         continue
-                    # What was stopped by the time limit depends on the time.
+                    # What was stopped by the time limit depends on the time, so both get ten times as much.
                     if max(old[0], new[0]) >= limit:
-                        counts["left out at the time limit"] += 1
-                        continue
+                        counts["asked again with more time"] += 1
+                        list(both.map(allow, (0, 1), (10, 10)))
+                        old, new = both.map(ask, (0, 1), (q, q))
+                        list(both.map(allow, (0, 1), (1, 1)))
+                        about["seconds"] = {"old": round(old[0], 1), "new": round(new[0], 1)}
+                        if 0 in (old[1], new[1]) or max(old[0], new[0]) >= limit * 10:
+                            counts["left out at the time limit"] += 1
+                            continue
                     counts["compared"] += 1
                     # Both were asked at the same moment, so whatever else the machine did slowed both down.
                     before, after = (round(x[0] * 1000, 1) for x in (old, new))
