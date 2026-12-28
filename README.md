@@ -69,7 +69,7 @@ The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching the
 | Counts and groups of any kind, beyond facets | ❌ | ❌ | ✅ |
 | Splits German compounds | ❌ | ✅ | ✅ ³ |
 | TLS in the server | ✅ ² | ✅ | ✅ |
-| A page to try searches in | ❌ | ✅ | ✅ ⁴ |
+| A page to try searches in | ✅ | ✅ | ✅ ⁴ |
 | Snapshots straight to S3 | ❌ | ✅ ⁵ | ✅ |
 | One index over several machines | ❌ | ✅ ⁵ | ✅ |
 

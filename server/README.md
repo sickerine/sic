@@ -44,6 +44,13 @@ anything that matters. Clients need TLS 1.3, which came in 2018. HTTP/2 isn't th
 Four threads for each address take the connections, and hand the server the same bytes that would come without TLS
 ([secure.blood](secure.blood)). Plain HTTP doesn't pass there.
 
+## The page at `/`
+
+Unless it runs with `--env production`, the server shows a page there to try searches in: choose an index, type, and see
+the documents with what matched. It's one text in [front.blood](front.blood) without anything to build, and asks for the
+indexes and searches as any other client does. If the server has a master key, the page asks for a key and keeps it
+until the tab is closed.
+
 ## The way of a request
 
 1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
