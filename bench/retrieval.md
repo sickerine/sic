@@ -1,6 +1,6 @@
 # How good the answers are
 
-Public sets of questions with documents that people judged, asked of each engine's own server over HTTP. sic 25d372a2, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 December 2026.
+Public sets of questions with documents that people judged, asked of each engine's own server over HTTP. sic 3d6367af, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 and 28 December 2026.
 
 - **With the defaults sic's `/search` is as weak on questions as Meilisearch, because it ranks the same.** It wants the words to be there, all if it can, which suits a few words typed into a box and not a sentence. Asked by words, every question got the same documents in the same order from both.
 - **With words alone sic's `/ask` and Elasticsearch are level.** The mean difference is smaller than what chance can do. sic is ahead in trec-covid and litsearch, Elasticsearch in cqadupstack-gaming.
@@ -42,7 +42,7 @@ Public sets of questions with documents that people judged, asked of each engine
 | words, the engine's own rules | Meilisearch | 37.7 | 25.7 | 4.7 | 1.1 | 18.8 | 6.3 | 15.1 | 30.3 |
 | words as spelled, BM25 | sic | 66.2 | 30.6 | 14.9 | 40.3 | 59.0 | 23.7 | 45.9 | 47.6 |
 | words as spelled, BM25 | Elasticsearch | 66.1 | 30.7 | 14.9 | 39.9 | 59.4 | 23.9 | 45.8 | 47.1 |
-| words, set up for questions | sic | 68.8 | 32.4 | 15.5 | 42.4 | 65.4 | 25.2 | 47.8 | 47.7 |
+| words, set up for questions | sic | 68.8 | 32.4 | 15.5 | 42.4 | 65.5 | 25.2 | 47.8 | 47.7 |
 | words, set up for questions | Meilisearch | 46.7 | 26.9 | 8.6 | 3.7 | 23.6 | 11.6 | 19.6 | 37.6 |
 | words, set up for questions | Elasticsearch | 68.3 | 32.2 | 15.5 | 41.1 | 61.4 | 25.4 | 48.3 | 49.1 |
 | meaning | sic | 70.6 | 36.6 | 19.8 | 50.3 | 82.0 | 39.2 | 59.8 | 60.7 |
