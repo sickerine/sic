@@ -57,6 +57,34 @@ accepts both layouts and `copy_document` emits complete rows from either.
 
 See [embedders](../embedders/README.md) for settings, templates and HTTP.
 
+## Lists beside exact vectors
+
+An index with at least 65,536 documents gives every segment of 4,096 or more exact vectors
+a second file with lists of short codes ([near.blood](near.blood)). It only finds the
+vectors that may be the nearest. Those are then compared by their original floats, so
+each score is as exact as without it, but one of the nearest may be missed, as in Meilisearch.
+With at most 65,536 documents that may be found, all are compared as before.
+
+- `write_near(part, known, mut out) { => pending() }?` makes the file from the exact part, when a
+  segment is written and anew when segments are joined. `known` is any other such file of the
+  index. It writes nothing if a document has several vectors or fragments, if they're
+  binary, shorter than 32 or longer than 4,096 numbers, or if more than one in 17 is so short, long or infinite that
+  its direction is uncertain. `write_none` notes that, so that nobody looks again. Such segments are always
+  compared as a whole. A few uncertain vectors are named in the file and always compared.
+- A code is the signs of 384 numbers and a factor, 56 bytes with the number of the document. Vectors
+  with fewer numbers are filled up with zeros and rotated. Of longer ones the 384 directions are kept that say the most about
+  up to 16,384 of the index's own vectors (its "turn").
+- The lists are cut like those of [built-in models](#lists-of-a-segments-own), about 128 rows
+  each. The rows of one lie in blocks of up to 32, side by side ([blocks.blood](blocks.blood)), so that
+  one instruction looks at all of them.
+- `read_near(files, query, rows)?` picks the most promising lists of all segments together, until they
+  have so many rows. Then `reading.scan(files, kept) { part, doc => live(part, doc) }` names the documents to compare
+  with `Search.list`. A question about all documents reads 524,288 rows, or a fifth of them if that's more, and compares 2,400 vectors, or ten
+  times as many as it wants. With a filter it reads and compares more, see `budget`.
+
+No score comes from this file, so damage to it can only hide a vector, and the next join writes it anew.
+Opening it checks where its lists are, and `check()?` all of them.
+
 ## Search projections
 
 The full part is sufficient by itself. For large scans, write a second part

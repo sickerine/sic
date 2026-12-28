@@ -1,9 +1,27 @@
 namespace sic.index
 
-// A row lists its nonempty fields, with word count and (if different)
-// position span. In a multi-field index a byte per row gives the span of
-// the first searchable field. Zero means absent, 255 leaves the full entry
-// in the row. A bit per row marks a separate word count at the row's start.
+// How many places and words each searchable field of a row has. In a
+// multi-field index a byte per row gives the span of the first searchable
+// field, how many places it takes. Zero means absent, 255 that it's longer.
+// A bit per row marks a word count that differs from this span.
+//
+// The rest is in columns if the segment has at most eight such fields and
+// every row lays them out in the same order: the first searchable field,
+// then the others by number, so that their order in the settings can change.
+//   ends     narrow.blood: the first field's span if it's 255 or more, then
+//            the spans of all others but the last
+//   rest     narrow.blood: for each field how many places aren't words, then
+//            the last field's span
+//   table    u64 number of rows, u64 where the byte per row starts, u64 zero,
+//            u64 where ends and rest start, u64 number of fields, a u16 each
+// Finding the field of a position only reads the byte and the ends.
+//
+// Otherwise a row lists its nonempty fields, with word count and (if
+// different) span. The first field is left out if its span is in the byte,
+// and its word count, if it differs, stands at the row's start. The table is
+// that of lengths.blood, whose packed lengths are never zero bits wide.
+const MOST_COLUMNS: u64 = 8
+
 @derive(Copy)
 struct FieldLayout {
     field: u16 = 0
@@ -12,16 +30,52 @@ struct FieldLayout {
     lengths: u64 = 0
     lists: u64 = 0
     words: u64 = 0
+    words_end: u64 = 0
+    /// The number of fields if they're in columns, else 0.
+    columns: u64 = 0
+    ends: u64 = 0
+    rest: u64 = 0
+}
+
+/// Where the counts begin, behind the prefix table. None if their table is damaged.
+fn Dictionary.count_start(d: Dictionary) -> Option<u64> {
+    if d.has_columns() { return .Some(std.bytes.load_u64_le(d.bytes, d.lengths + 8)) }
+    let .Ok((start, _)) = try sic.documents.span(d.bytes[d.lengths..d.docs], 0) else { return .None }
+    .Some(start)
+}
+
+// A table of rows without words can have zeros there too, but not after a plain number of rows.
+fn Dictionary.has_columns(d: Dictionary) -> bool {
+    d.docs - d.lengths >= 48 && d.bytes[d.lengths + 7] == 0 && std.bytes.load_u64_le(d.bytes, d.lengths + 16) == 0
+}
+
+fn check_columns(d: Dictionary, rows: u32) fails { Error } {
+    if !d.has_columns() { return }
+    let spans = std.bytes.load_u64_le(d.bytes, d.lengths + 8)
+    let ends = std.bytes.load_u64_le(d.bytes, d.lengths + 24)
+    let rest = std.bytes.load_u64_le(d.bytes, d.lengths + 32)
+    let n = std.bytes.load_u64_le(d.bytes, d.lengths + 40)
+    let blocks = narrow_start(rows.to_u64() + 127)
+    if n == 0 || n > MOST_COLUMNS || d.docs - d.lengths != 48 + 2 * n || ends > rest || rest > d.lengths ||
+        spans > ends || ends - spans != span_bytes(rows.to_u64()) || rest - ends < blocks || d.lengths - rest < blocks + (if d.ranked { ranking_bytes(rows) } else { 0 }) ||
+        std.bytes.load_u16_le(d.bytes, d.lengths + 48) != std.bytes.load_u16_le(d.bytes, 0) {
+        fail damaged("field columns")
+    }
 }
 
 fn span_bytes(n: u64) -> u64 { n + ((n + 7) >> 3) }
 
 fn Dictionary.layout(d: Dictionary, words: u64, rows: u32, start: u64) -> FieldLayout {
-    let layout = FieldLayout { lengths: words + d.lengths, lists: words + d.docs, words }
+    let layout = FieldLayout { lengths: words + d.lengths, lists: words + d.docs, words, words_end: words + d.bytes.len() }
     if start != 0 {
         layout.field = std.bytes.load_u16_le(d.bytes, 0)
         layout.single = std.bytes.load_u16_le(d.bytes, 2) == 2
-        if !layout.single { layout.spans = words + start - span_bytes(rows.to_u64()) }
+        if d.has_columns() {
+            layout.spans = words + start
+            layout.ends = words + std.bytes.load_u64_le(d.bytes, d.lengths + 24)
+            layout.rest = words + std.bytes.load_u64_le(d.bytes, d.lengths + 32)
+            layout.columns = std.bytes.load_u64_le(d.bytes, d.lengths + 40)
+        } else if !layout.single { layout.spans = words + start - span_bytes(rows.to_u64()) }
     }
     layout
 }
@@ -49,6 +103,92 @@ fn take_count(bytes: [u8], mut at: u64) -> (u16, u32, u32) {
 fn WordWriter.finish_counts(mut w: WordWriter, mut out: std.bytes.Bytes) -> u64 {
     let start = out.len()
     w.prefixes.finish(mut out)
+    if !w.fields.is_empty() && w.prefixes.planes == 3 {
+        let order = w.field_order()
+        if !order.is_empty() { return w.count_columns(order, start, mut out) }
+    }
+    w.count_rows(start, mut out)
+}
+
+/// The fields for columns, or none if there are too many or a row has them in another order, which can come from joining
+/// segments that began with different fields.
+priv fn WordWriter.field_order(w: WordWriter) -> Vec<u16> {
+    let ranks: Vec<u64> = []
+    for i in 0..w.fields.len() {
+        let field = w.fields[i].to_u64()
+        while ranks.len() <= field { ranks.push(0) }
+        ranks[field] = i + 1
+    }
+    let used = Vec.filled<bool>(w.fields.len(), false)
+    used[0] = true
+    let count = 1u64
+    let at = 0u64
+    for size in w.lengths {
+        let end = at + size.to_u64()
+        let before = 0u64
+        while at < end {
+            let (field, _, _) = take_count(w.counts, mut at)
+            let rank = if field.to_u64() < ranks.len() { ranks[field.to_u64()] } else { 0u64 }
+            if rank <= before { return [] }
+            before = rank
+            if !used[rank - 1] {
+                if count == MOST_COLUMNS { return [] }
+                used[rank - 1] = true
+                count += 1
+            }
+        }
+    }
+    [w.fields[i] for i in 0..w.fields.len() if used[i]]
+}
+
+priv fn put_span(mut out: std.bytes.Bytes, spans: u64, rows: u64, i: u64, count: u32, span: u32) {
+    out.set(spans + i, std.num.min(255u32, span).to_u8())
+    if span < 255 && count != span {
+        let bit = spans + rows + (i >> 3)
+        out.set(bit, out.byte(bit) | (1u8 << (i & 7).to_u8()))
+    }
+}
+
+priv fn WordWriter.count_columns(w: WordWriter, order: [u16], start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let spans = out.len()
+    let rows = w.lengths.len()
+    out.resize(spans + span_bytes(rows), 0)
+    let n = order.len
+    let ends = Narrow { columns: end_columns(n) }
+    let rest = Narrow { columns: n + 1 }
+    let at = 0u64
+    for i in 0..rows {
+        let end = at + w.lengths[i].to_u64()
+        let a: [u32; 8] = [0; 8]
+        let b: [u32; 9] = [0; 9]
+        while at < end {
+            let (field, count, span) = take_count(w.counts, mut at)
+            let k = 0u64
+            while order[k] != field { k += 1 }
+            b[k] = span - count
+            if k == 0 {
+                put_span(mut out, spans, rows, i, count, span)
+                if span >= 255 { a[0] = span }
+            } else if k == n - 1 { b[n] = span } else { a[k] = span }
+        }
+        ends.push(a[..ends.columns])
+        rest.push(b[..rest.columns])
+    }
+    let first = out.len()
+    ends.finish(mut out)
+    let second = out.len()
+    rest.finish(mut out)
+    w.stats.write(mut out)
+    let table = out.len()
+    for x in [rows, spans - start, 0u64, first - start, second - start, n] { out.push_u64_le(x) }
+    for field in order { out.push_u16_le(field) }
+    table
+}
+
+@inline
+priv fn end_columns(fields: u64) -> u64 { std.num.max(fields - 1, 1) }
+
+fn WordWriter.count_rows(mut w: WordWriter, start: u64, mut out: std.bytes.Bytes) -> u64 {
     let spans = out.len()
     let rows = w.lengths.len()
     if w.prefixes.planes == 3 { out.resize(spans + span_bytes(rows), 0) }
@@ -62,14 +202,10 @@ fn WordWriter.finish_counts(mut w: WordWriter, mut out: std.bytes.Bytes) -> u64 
             let next = at
             let (field, count, span) = take_count(w.counts, mut next)
             if field == w.prefixes.field {
-                out.set(spans + i, std.num.min(255u32, span).to_u8())
+                put_span(mut out, spans, rows, i, count, span)
                 if span < 255 {
                     at = next
-                    if count != span {
-                        let bit = spans + rows + (i >> 3)
-                        out.set(bit, out.byte(bit) | (1u8 << (i & 7).to_u8()))
-                        push_var(mut out, count.to_u64())
-                    }
+                    if count != span { push_var(mut out, count.to_u64()) }
                 }
             }
             out.push_bytes(w.counts.view_of()[at..end])
@@ -77,6 +213,7 @@ fn WordWriter.finish_counts(mut w: WordWriter, mut out: std.bytes.Bytes) -> u64 
             at = end
         }
     } else { out.push_bytes(w.counts) }
+    w.stats.write(mut out)
     let lengths = out.len()
     sic.documents.write_lengths(w.lengths, mut out, prefix)
     lengths
@@ -99,41 +236,101 @@ fn Segment.count_range(s: Segment, local: u32) -> (u64, u64) {
     (s.layout.words + lo, s.layout.words + hi)
 }
 
+@inline
+fn Segment.end_row(s: Segment, local: u32) -> NarrowRow {
+    narrow_row(s.file, s.layout.ends, end_columns(s.layout.columns), s.docs.to_u64(), local.to_u64())
+}
+
+@inline
+priv fn Segment.rest_row(s: Segment, local: u32) -> NarrowRow {
+    narrow_row(s.file, s.layout.rest, s.layout.columns + 1, s.docs.to_u64(), local.to_u64())
+}
+
+/// The field of a column.
+@inline
+fn Segment.column_field(s: Segment, k: u64) -> u16 { std.bytes.load_u16_le(s.file, s.layout.lengths + 48 + 2 * k) }
+
 fn Segment.first_length(s: Segment, local: u32) -> u32 {
+    let span = s.first_span(local)
+    if s.layout.spans != 0 && span < 255 { return span }
+    if s.layout.columns != 0 {
+        let r = s.end_row(local)
+        return r.next(s.file)
+    }
     let (at, _) = s.count_range(local)
     let (_, _, span) = take_count(s.file, mut at)
     span
 }
 
-fn WordWriter.copy_counts(mut w: WordWriter, s: Segment, local: u32) {
-    let (at, end) = s.count_range(local)
+/// Visits the nonempty fields of a row in the order of their places, each with its words and its span.
+fn Segment.each_count(s: Segment, local: u32, emit: (u16, u32, u32) -> ()) {
     let span = s.first_span(local)
-    if span == 0 || span == 255 { w.row(s.file[at..end]); return }
-    let count = if s.has_count(local) { read_var(s.file, mut at).to_u32() } else { span }
+    let n = s.layout.columns
+    if n != 0 {
+        let ends = s.end_row(local)
+        let rest = s.rest_row(local)
+        let last = rest
+        last.skip(s.file, n)
+        for k in 0..n {
+            let size = if k == 0 {
+                let long = ends.next(s.file)
+                if span == 255 { long } else { span }
+            } else if k == n - 1 { last.next(s.file) } else { ends.next(s.file) }
+            let holes = rest.next(s.file)
+            if size != 0 { emit(s.column_field(k), size - holes, size) }
+        }
+        return
+    }
+    let (at, end) = s.count_range(local)
+    if span != 0 && span != 255 {
+        emit(s.layout.field, if s.has_count(local) { read_var(s.file, mut at).to_u32() } else { span }, span)
+    }
+    while at < end {
+        let (field, count, span) = take_count(s.file, mut at)
+        emit(field, count, span)
+    }
+}
+
+fn WordWriter.copy_counts(mut w: WordWriter, s: Segment, local: u32) {
     let start = w.counts.len()
-    write_count(mut w.counts, s.layout.field, count, span)
-    w.counts.push_bytes(s.file[at..end])
+    s.each_count(local) { field, count, span => write_count(mut w.counts, field, count, span) }
     w.lengths.push((w.counts.len() - start).to_u32())
 }
 
-/// Whether one of the document's fields has this many words.
+/// Whether one of the row's fields has this many words.
 fn Segment.has_length(s: Segment, local: u32, count: u32) -> bool {
-    let (at, end) = s.count_range(local)
-    let span = s.first_span(local)
-    if span != 0 && span < 255 {
-        if s.has_count(local) { span = read_var(s.file, mut at).to_u32() }
-        if span == count { return true }
-    }
-    while at < end {
-        let (_, n, _) = take_count(s.file, mut at)
-        if n == count { return true }
-    }
-    false
+    // Mostly the first field's byte says so.
+    if count < 255 && s.first_span(local) == count && !s.has_count(local) { return true }
+    let found = false
+    s.each_count(local) { _, n, _ => if n == count { found = true } }
+    found
+}
+
+/// The words of a column's field, of which a row has `span` places. The last field's span isn't among the ends, so it's read here.
+fn Segment.column_count(s: Segment, local: u32, k: u64, span: u32) -> u32 {
+    let r = s.rest_row(local)
+    let last = r
+    r.skip(s.file, k)
+    let holes = r.next(s.file)
+    if k == 0 || k + 1 != s.layout.columns { return span - holes }
+    last.skip(s.file, s.layout.columns)
+    last.next(s.file) - holes
 }
 
 fn Segment.word_count(s: Segment, local: u32, field: u16) -> u32 {
     let span = s.first_span(local)
     if span < 255 && field == s.layout.field && s.layout.spans != 0 && !s.has_count(local) { return span }
+    let n = s.layout.columns
+    if n != 0 {
+        let k = 0u64
+        while k < n && s.column_field(k) != field { k += 1 }
+        if k == n { return 0 }
+        if k == 0 { return s.column_count(local, 0, s.first_length(local)) }
+        if k == n - 1 { return s.column_count(local, k, 0) }
+        let r = s.end_row(local)
+        r.skip(s.file, k)
+        return s.column_count(local, k, r.next(s.file))
+    }
     let (at, end) = s.count_range(local)
     if span != 0 && span < 255 && s.has_count(local) {
         let n = read_var(s.file, mut at)
