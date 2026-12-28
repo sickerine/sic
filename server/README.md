@@ -57,11 +57,15 @@ until the tab is closed.
 1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
 2. One of the quick threads, 10 or one for each processor, reads what's there. If that's a whole request which needs no waiting, as most
    searches are, it answers at once ([serve.blood](serve.blood)).
-3. What waits for a disk or another server, or has a long body, goes to one of 10 patient threads.
+3. What waits for a disk or another server, or has a long body, goes to one of 10 patient threads. So does the first question
+   (`/ask`) to an index of an older version, for which the lengths of the records have to be made.
 4. `App.answer` finds the place and the door ([routes.blood](routes.blood)), asks whether the key opens
    it, and goes to the page ([pages.blood](pages.blood)).
 5. The body is checked against its form ([forms.blood](forms.blood), [check.blood](check.blood)). The
    first mistake, in Meilisearch's order, is the answer.
+
+A search that runs alone may split its work among all processors. The more searches run, the fewer threads each gets, and
+with as many as there are processors only its own: helpers would then keep the others waiting.
 
 No thread waits for a client. A connection whose request hasn't all arrived, or that doesn't take its
 answer, is set aside until its socket is ready again. The head of a request has 5 seconds to arrive,
