@@ -136,6 +136,13 @@ def used(process):
     return total / os.sysconf("SC_CLK_TCK")
 
 
+def to_merge(client):
+    """How many bytes sic merges next, 0 once nothing is left. Meilisearch, which always has a part `main`, never merges.
+    Fails when a server doesn't say, since what it still has to do would be missed."""
+    parts = client.ask("GET", "/indexes/docs/stats?showInternalDatabaseSizes=true")["internalDatabaseSizes"]
+    return 0 if "main" in parts else parts["segmentsToMerge"]
+
+
 def settle(process, client=None, limit=1800):
     """Waits until a server has done nothing for three seconds, and returns the moment it finished working. sic can pause before
     it merges what is left: its stats say how many bytes that will be, if there is a client to ask with. It may never happen when
@@ -147,7 +154,7 @@ def settle(process, client=None, limit=1800):
         if now - before > 0.02:
             quiet, before = clock(), now
         elif client and clock() - asked > 1:
-            left = client.ask("GET", "/indexes/docs/stats?showInternalDatabaseSizes=true").get("segmentsToMerge", 0)
+            left = to_merge(client)
             # Being asked is work too.
             asked, before = clock(), used(process)
     return quiet

@@ -20,6 +20,7 @@ priv struct FieldWords {
     count: u32 = 0
     base: u32 = 0
     span: u32 = 0
+    next: u64 = 0
 }
 
 struct Inverted {
@@ -36,6 +37,10 @@ struct Inverted {
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     uses: Vec<Occurrence> = []
     start: u64 = 0
+    /// The field that was read last, and whether one came after another that goes behind it.
+    last: u16 = 0
+    mixed: bool = false
+    row: Vec<Occurrence> = []
 }
 
 fn Inverted.new(s: Settings) -> Inverted { Inverted { splitter: s.splitter(), words: sic.text.Words.new() } }
@@ -66,15 +71,16 @@ fn Snapshot.extensions(s: Snapshot, start: u32, mask: [u64], prefix: str, budget
 }
 
 /// Read a page in document order using the indexer's tokenizer. Tags match
-/// prefix_postings. Returns false without emitting if the lists are needed.
+/// prefix_postings. With `only`, reads no other fields. Returns false without emitting if the lists are needed.
 pub fn Snapshot.replay(s: Snapshot, docs: [u32], word: str, prefix: bool, budget: u64,
-    emit: (u32, u32, u16, u16, u32) -> ()) -> bool fails { Error } {
+    emit: (u32, u32, u16, u16, u32) -> (), only: [u16] = []) -> bool fails { Error } {
     if prefix && !uncapped(word) { return false }
     let m = Manifest.new()
     m.settings = s.settings().to_owned()
     let names: Vec<str> = []
     for name in s.fields() {
         m.names.push(name.clone())
+        if !only.is_empty() && !only.any({ f => f.to_u64() + 1 == m.names.len() }) { continue }
         if name.is_empty() || m.settings.priority(name) != std.u64.MAX || m.settings.searchable.any({ f => matches_field(f, name) }) {
             names.push(name.clone())
         }
@@ -149,13 +155,16 @@ priv fn Inverted.term(mut inv: Inverted) -> u32 {
     i
 }
 
+// The first searchable field comes before the others, which go by their numbers.
+priv fn Inverted.before(inv: Inverted, a: u16, b: u16) -> bool { b.to_u64() != inv.primary && (a.to_u64() == inv.primary || a < b) }
+
 fn Inverted.value(mut inv: Inverted, m: Manifest, row: u32, field: u16, v: std.json.DocNode) fails { Error } {
     let f = field.to_u64()
-    while inv.fields.len() <= f {
+    // All at once, so that every row has the same first field.
+    while inv.fields.len() < m.names.len() {
         let name = m.names[inv.fields.len()]
         let priority = m.settings.priority(name)
         if priority < inv.priority { inv.primary = inv.fields.len(); inv.priority = priority }
-        let enabled = priority != std.u64.MAX
         let languages = sic.text.Languages.none()
         for rule in m.settings.localized {
             if matches_rule(name, rule.patterns) {
@@ -163,7 +172,7 @@ fn Inverted.value(mut inv: Inverted, m: Manifest, row: u32, field: u16, v: std.j
                 break
             }
         }
-        inv.fields.push(FieldWords { enabled, languages })
+        inv.fields.push(FieldWords { enabled: priority != std.u64.MAX, languages })
     }
     if !inv.fields[f].enabled { return }
     if inv.fields[f].row != row {
@@ -171,8 +180,14 @@ fn Inverted.value(mut inv: Inverted, m: Manifest, row: u32, field: u16, v: std.j
         inv.fields[f].place = 0
         inv.fields[f].count = 0
         inv.seen.push(field)
-        if f == inv.primary && inv.seen.len() > 1 { inv.seen.swap(0, inv.seen.len() - 1) }
-    }
+        let i = inv.seen.len() - 1
+        while i > 0 && inv.before(field, inv.seen[i - 1]) {
+            inv.seen.swap(i - 1, i)
+            i -= 1
+            inv.mixed = true
+        }
+    } else if field != inv.last { inv.mixed = true }
+    inv.last = field
     if inv.fields[f].place >= sic.text.MAX_POSITIONS { return }
     inv.words.start(inv.fields[f].place)
     if !v.is_null() && !v.is_object() && !v.is_array() {
@@ -289,30 +304,37 @@ fn SortedWords.counts(s: SortedWords, row: u32) -> [u8] {
 
 // Lay the nonempty fields end to end. A field's span includes holes from
 // punctuation, array boundaries and stop words. Its word count does not.
+// They go in the same order in every row, see `before`.
 fn Inverted.end_row(mut inv: Inverted) {
     let base: u64 = 0
+    let next = inv.start
     for field in inv.seen {
         let f = field.to_u64()
         let n = inv.fields[f].count
         if n == 0 { continue }
         let span = inv.fields[f].span
         inv.fields[f].base = base.to_u32()
+        inv.fields[f].next = next
         base += span.to_u64()
+        next += n.to_u64()
         write_count(mut inv.counts, field, n, span)
     }
-    let descending = false
-    let previous: u32 = 0
-    for i in inv.start..inv.uses.len() {
-        let x = inv.uses[i].place
-        let position = inv.fields[(x >> 16).to_u64()].base + (x & 65535)
-        if position < previous { descending = true }
-        inv.uses[i].place = position
-        previous = position
-    }
-    if descending {
-        let end = inv.uses.len()
-        let row = inv.uses.slice_mut(inv.start, end)
-        row.sort_unstable_by { a, b => a.place.cmp(b.place) }
+    if inv.mixed {
+        // The words of each field are in order, so it's enough to put the fields one behind the other.
+        inv.row.clear()
+        for i in inv.start..inv.uses.len() { inv.row.push(inv.uses[i]) }
+        for x in inv.row {
+            let f = (x.place >> 16).to_u64()
+            let i = inv.fields[f].next
+            inv.fields[f].next = i + 1
+            inv.uses[i] = Occurrence { term: x.term, row: x.row, place: inv.fields[f].base + (x.place & 65535) }
+        }
+        inv.mixed = false
+    } else {
+        for i in inv.start..inv.uses.len() {
+            let x = inv.uses[i].place
+            inv.uses[i].place = inv.fields[(x >> 16).to_u64()].base + (x & 65535)
+        }
     }
     inv.start = inv.uses.len()
     inv.offsets.push(inv.counts.len().to_u32())

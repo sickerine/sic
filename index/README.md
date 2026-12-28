@@ -27,7 +27,8 @@ store. A snapshot and its segment views must stay together with any cursors made
 - `Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false) -> Store` is for a caller with a log of its own, and spares
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
-  records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
+  records needless. Give all others back in order when you open the index again, for most only say what changed since
+  the one before. `store.settle()` makes it safe
   without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
   close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
@@ -281,6 +282,39 @@ positions, `window` to get a whole union with positions at once. For a stream of
 (document, field, position) use `visit`. For distinct input words, `tagged` streams
 (document, input word index, field, position) in document order. Both advance as for `window`.
 
+### Counts of adjacent words
+
+A segment with at least 200,000 rows may have a `\0pairs` attachment after the
+word section. A missing pair says nothing. A listed pair with no rows rules out
+that order of those words. Search can always fall back to positions. Each hit
+counts places where the second word follows the first by one in the same
+field. Positions already include the gaps between array entries. Repeated words,
+fields specified by the query, alternative spellings and gaps still use positions.
+
+The writer considers distinct words in decreasing order of the product of their
+row counts. It keeps both orders for up to 14 pairs whose product divided by
+the segment's row count is at least 200,000. It stops before the first pair that
+would take more than one byte per row or 64 MiB in all. A join chooses and counts
+again on the rows that survive it. A final join has at most 7/8 of 4 GiB and
+needs at least 39 bytes per input row. At that upper bound of about 96 million
+rows, the 64 MiB limit is the tighter one. Later deletions leave the list and
+its row count alone. Readers apply the snapshot's mask of live rows.
+
+All numbers are little-endian. The first two u32s are version 1 and the number
+of ordered pairs. Unknown versions mean no lists. Each 32-byte directory entry
+has two u64 word list offsets (`docs` from the start of the word section),
+a u64 offset from the start of the attachment, then the list length in bytes
+and the number of matching rows as u32s. Entries are sorted by the two word
+offsets. The length is zero exactly when the count is zero.
+
+Each nonempty list begins with a u32 byte offset from the list and a u32 hit
+count per 65,536 local rows. Each stretch ends at the next offset or the list
+end. An empty stretch occupies no bytes. Below 4,096 hits, sorted u16 offsets
+identify the rows within the stretch. Otherwise 1,024 u64s hold their bits,
+with zeros past the last row. Then come u64s of unary counts, low bit first,
+one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
+are set. The segment's block checksums cover the whole attachment.
+
 ## Columns
 
 ```blood
@@ -337,11 +371,27 @@ can skip that work. Merges copy the live vector rows in document order.
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model.
+A model written before SIC.S9.5 is only read. New records do without one until
+there are enough of them, or until the next quiet moment, when the index learns a
+new model once. Merges then write older records with it too, and the older model
+goes when no segment has it anymore.
 The immutable model file belongs to the generation and all its segments.
 
-Segments have no checksum yet. Opening one checks its size, its format and where its
-sections are, not what's in them. So a damaged one can give wrong answers or end the
-server, and a join copies the damage. Shared files and the manifest have one.
+A segment has a checksum of each 16 KB of it. A join compares all it copies and fails with
+the segment's number and the damaged place, so damage never gets into a new segment. The
+damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
+one compares its end, the checksums themselves and the starts of its directories, not the rest:
+that would mean reading the whole index. Searches don't compare anything, so a damaged segment
+can still give wrong answers or end the server. Segments of SIC.SEG8 and before have no
+checksums, and a join copies what's damaged in them. Shared files and the manifest have one each.
+The lists beside exact vectors (near.blood) end with one too, but it only shows that the file belongs
+to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
+change a score, because those come from the vectors in the segment, and a join makes the lists anew.
+
+A segment's last eight bytes name its format: `SIC.S9.5`, or `SIC.N9.5` if its keys are numbers. When older versions can't
+read what a new one writes, the last digit goes up, and after `SIC.S9.9` comes `SIC.SA.1`: the dot stays in its place, by which
+older versions tell a newer segment from one that's too old to read. In other files one character goes up, a digit
+to at most 9 in the log, the manifest and vectors, and a letter in models. So does the number in the file `VERSION`, whichever of them it is.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
@@ -349,8 +399,7 @@ A table cannot change while any lists depend on it. Each detail file belongs
 to one segment and is published in the same manifest with its checksum, which
 covers those of its blocks. Opening it doesn't read the rest.
 A small commit leaves its syncs to the caller's log too, and room for a
-merge counts it. Segments with such lists start with SEV8 and NUV8, which
-older versions refuse to open; all others are as they were.
+merge counts it.
 Updates with unchanged text reuse both records. A merge drops removed
 rows in both files in the same order, and gives a segment that outgrew the
 shared lists its own. For these vectors the document
@@ -376,6 +425,23 @@ merge releases its unpublished files before returning `no_space_left_on_device`.
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
 segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
+
+Segments also stay apart if a joined one would need more than 32 bits for some of its numbers: 4 GB of keys as text or of
+counts per field, or 4,294,967,295 values in a column ([together.blood](together.blood)). They're searched together as they are.
+
+## Dictionaries
+
+In each group of 32 spellings the lengths come first, then the letters, then the list headers, as
+[dictionary.blood](dictionary.blood) describes bit by bit. In SIC.SEG8 and before, each spelling's lengths,
+letters and list header are together. They stay readable next to new ones, and joining always writes the new layout.
+
+Lists of more than 128 rows start with skips. Each skip holds the last row, the ends of the two
+blocks and a byte bounding the word's BM25 score, as described in [lists.blood](lists.blood).
+The rounded lengths and segment totals come just before the count table, as described in
+[word_stats.blood](word_stats.blood).
+
+Damage inside a group shows only when it's read or joined: if its lengths can't be right, a search finds no more
+words in that segment.
 
 ## Space on disk
 
