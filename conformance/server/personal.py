@@ -40,6 +40,8 @@ class Ranker(BaseHTTPRequestHandler):
         random.Random(Ranker.luck).shuffle(order)
         if mood == "few":
             order = order[: len(order) // 2] + [len(order) + 3] + order[:1]
+        if mood == "more":
+            order += order
         results = [{"index": i, "relevance_score": 0.5} for i in order]
         if mood == "odd":
             results.append({"index": -1})
@@ -124,7 +126,7 @@ def main():
                     settle(pair[0], "PATCH", f"/dynamic-search-rules/rule-{i}", x)
             for _ in range(20):
                 path, body = personal(r)
-                Ranker.mood = "fine" if r.random() < 0.6 else r.choice(["few", "odd", "broken", "empty", "400", "401", "404", "422", "429", "500", "503"])
+                Ranker.mood = "fine" if r.random() < 0.6 else r.choice(["few", "more", "odd", "broken", "empty", "400", "401", "404", "422", "429", "500", "503"])
                 Ranker.luck = r.random()
                 answers = []
                 for pair in pairs:
