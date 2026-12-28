@@ -4,7 +4,7 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** There is no release, and the format of its files may still change. So far a newer sic opens the folder of an older one, but an older one may refuse what a newer one wrote. It can't read Meilisearch's data: give it a folder of its own and load a dump.
+**Don't use it for real work yet.** There is no release, and the format of its files may still change. It can't read Meilisearch's data: give it a folder of its own and load a dump.
 
 <!-- short -->
 | 100,000 papers | Meilisearch 1.60.1 | sic | sic is |
@@ -28,7 +28,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 |---|---:|---:|
 | Meilisearch's own tests¹ | 1,172 of 1,179 | all but the [differences on purpose](conformance/not-tested.md) |
 | tests of its JavaScript SDK | 1,763 of 1,765 | the same |
-| random hard searches, right and in time² | 1,119 of 1,128 | 1,128 |
+| random hard searches, right and in time² | 1,115 of 1,128 | 1,128 |
 
 | Small and fast, 10.3 million papers | now | goal | still to go |
 |---|---:|---:|---:|
@@ -39,7 +39,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 | 16 clients at once | 733 a second | 5,000 a second | 6.8× more |
 | processor time to load them | 1,541 s | 700 s | 2.2× less |
 | a typical search after deleting 1.7%⁴ | the same | 10% slower at most | reached |
-| a question to `/ask` after deleting 1.7% | 36% slower | 10% slower at most | 1.2× faster |
+| a question to `/ask` after deleting 1.7% | 10% slower | 10% slower at most | reached |
 
 | All of OpenAlex on a small machine | now | goal | still to go |
 |---|---:|---:|---:|
@@ -47,7 +47,12 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s.
 
-¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors. ² Many features at once, on a million books. None is wrong: 2 take a little longer than the limit of 1.5 s, and in 7 Meilisearch is the slow one, so that there's no whole answer to compare with. ³ 95 of 100 take less. These are searches asked for the first time, on one core. ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. One word is 11% slower, and `/ask` is in the next row.
+All of OpenAlex, with all fields, would take about 375 GB. That's an estimate from these 50 million, which take 809 bytes each: they're whole files picked by chance, and 55% of them have an abstract, against 53% of all works. The 10.3 million above are smaller records, and 46% have one.
+
+- ¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors.
+- ² Many features at once, on a million books. None is wrong: 3 take longer than the limit of 1.5 s, and in 10 Meilisearch is the slow one, so that there's no whole answer to compare with.
+- ³ 95 of 100 take less. These are searches asked for the first time, on one core.
+- ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. One word is 11% slower, and `/ask` is in the next row.
 
 ## What each can do
 
@@ -74,6 +79,20 @@ The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching the
 | One index over several machines | ❌ | ✅ ⁵ | ✅ |
 
 Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ With a word list of your own. ⁴ Kibana, a program of its own. ⁵ Only in the Enterprise Edition. ⁶ Only TLS 1.3, with a library that's unaudited and at an early stage, so [use a proxy](server/README.md#https) for anything that matters.
+
+### Running it
+
+| | sic |
+|---|---|
+| systems | Linux and macOS |
+| processors | Arm, or x86-64 with AVX2 |
+| to install | [built from source](CONTRIBUTING.md#build-and-run) |
+| data of an older sic | opens as it is, see below |
+| data of a newer sic | refused if its files are written differently. Nothing is changed then |
+| checksums | of each 16 KB of the files with documents and words, compared when they're joined, not when they're searched. Not of the lists that find your own vectors |
+| after a crash | starts again, open requests are lost |
+
+**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it, so **copy the folder before you start a newer version** if you may want to go back.
 
 ### Clients that work unchanged
 
@@ -388,7 +407,7 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 </details>
 <!-- end -->
 
-These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.37 s, against 0.09 s in Meilisearch, and 2 passed sic's limit of 1.5 s.
+These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.40 s, against 0.09 s in Meilisearch, and 3 passed sic's limit of 1.5 s.
 
 ### Other engines, 31,944 movies
 
@@ -525,9 +544,10 @@ Public sets of questions with documents that people judged, asked of the real se
 - `/search` ranks like Meilisearch: every question got the same documents in the same order. That's made for a few words. For whole questions Elasticsearch's defaults are far better.
 - `/ask` is made for questions. It's experimental and off by default, and stands behind sic's numbers for *set up for questions* and for *words and meaning*.
 - With words set up for questions sic loses one set, cqadupstack-gaming, questions of a forum for players, by 1.4 points.
+- With its [own model](#search-by-meaning-without-a-service) instead of vectors made outside, sic gets 51.3 by meaning and 52.2 mixed, about a point less.
 - All three got the same vectors. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
 
-[bench/retrieval.md](bench/retrieval.md) has the settings, how the weights were chosen and more numbers.
+[bench/retrieval.md](bench/retrieval.md) has Quickwit and Typesense too, the settings, how the weights were chosen and more numbers.
 
 ## Search by meaning without a service
 
@@ -567,6 +587,8 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 - nDCG@10 goes from 0 to 100 and is the mean over four public sets of questions with judged papers. The words are ranked by Meilisearch's rules, which want most words of a question to be there. [embed/quality.md](embed/quality.md) has every set, other languages and larger collections.
 - In other languages than English use `multilingual`: `english` finds next to nothing in many of them.
 - A search reads the 196,608 vectors that promise most, wherever they are in the index, 20 to 30 MB. With fewer documents it reads all of them.
+
+Vectors that you send, or that any other embedder makes, are compared with every question as long as at most 65,536 documents may be found. With more, sic looks in lists for those that may be the nearest and compares only these, so the nearest are found approximately, as in Meilisearch: of the true nearest 20 among a million, 99% against 66%, in 5 to 6 ms against 10 ([how that was measured](conformance/vector/clients.md)).
 
 ## Licence
 
