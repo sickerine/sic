@@ -89,9 +89,9 @@ class Lucene(Elasticsearch):
             body["aggs"] = {f: {"terms": {"field": f, "size": 100}} for f in ("brand.is", "color.is", "rating")}
         return [h["_id"] for h in http.ask("POST", "/docs/_search?request_cache=false", body)["hits"]["hits"]]
 
-    def shows(self, http, k, price):
-        a = http.ask("POST", "/docs/_search?request_cache=false", {"query": {"bool": {"filter": [{"term": {"id": k}}, {"term": {"price": price}}]}}, "size": 1, "_source": ["price"]})
-        return [h["_source"]["price"] for h in a["hits"]["hits"]] == [price]
+    def prices(self, http, ids):
+        a = http.ask("POST", "/docs/_search?request_cache=false", {"query": {"bool": {"filter": [{"terms": {"id": ids}}]}}, "size": len(ids), "_source": ["price"]})
+        return {h["_id"]: h["_source"]["price"] for h in a["hits"]["hits"]}
 
     def count(self, most):
         self.refresh()
@@ -149,9 +149,9 @@ class Tasks:
             body["facets"] = ["brand", "color", "rating"]
         return [h["id"] for h in http.ask("POST", "/indexes/docs/search", body)["hits"]]
 
-    def shows(self, http, k, price):
-        a = http.ask("POST", "/indexes/docs/search", {"filter": [f'id = "{k}"', f"price = {price}"], "limit": 1, "attributesToRetrieve": ["price"]})
-        return [h["price"] for h in a["hits"]] == [price]
+    def prices(self, http, ids):
+        a = http.ask("POST", "/indexes/docs/search", {"filter": f"id IN {json.dumps(ids)}", "limit": len(ids), "attributesToRetrieve": ["id", "price"]})
+        return {str(h["id"]): h["price"] for h in a["hits"]}
 
     def count(self, most):
         a = self.http.ask("POST", "/indexes/docs/search", {"filter": f"price <= {most}", "limit": 0, "facets": ["in_stock"]})
@@ -396,27 +396,38 @@ def searcher(engine, me, a, questions, begin, seconds, out):
 
 
 def prober(engine, a, table, begin, seconds, out):
-    """Changes one product at a time and asks for it until a search has the new price."""
-    http, r, took, last = Http(engine.port, engine.headers), random.Random(a.seed), [], {}
+    """Changes single products at fixed times, however long the ones before take, and asks for all that weren't seen yet until a search has
+    their new price. One after another would look least often while the server is slow."""
+    http, r, took, last, waits, answered = Http(engine.port, engine.headers), random.Random(a.seed), [], {}, {}, {}
     mine = [k for j, k in enumerate(table) if j % 97 == 0]
     r.shuffle(mine)
-    wait_until(begin + 0.5)
-    for n, k in enumerate(mine):
-        if now() > begin + seconds - 1:
-            break
-        price = round(table[k][0] + 0.03, 2)
-        body = engine.body([(k, {"price": price})])
-        t = now()
-        engine.send_urgent(http, body)
-        answered = now() - t
-        while not engine.shows(http, k, price):
-            if now() - t > 60:
-                break
+    due = [begin + 0.5 + (i + r.random()) / a.looks for i in range(int((seconds - 1.5) * a.looks))]
+    turns, own = iter(list(zip(due, mine))), threading.local()
+
+    def change_one(t, k):
+        if not hasattr(own, "http"):
+            own.http = Http(engine.port, engine.headers)
+        engine.send_urgent(own.http, engine.body([(k, {"price": last[k][0]})]))
+        answered[k] = now() - t
+
+    with concurrent.futures.ThreadPoolExecutor(64) as pool:
+        coming, sent = next(turns, None), []
+        while coming or waits:
+            while coming and now() >= coming[0]:
+                t, k = coming
+                last[k] = (round(table[k][0] + 0.03, 2), table[k][1])
+                waits[k] = t
+                sent.append(pool.submit(change_one, t, k))
+                coming = next(turns, None)
+            if waits:
+                have = engine.prices(http, list(waits))
+                seen = now()
+                for k in [k for k, t in waits.items() if have.get(k) == last[k][0] or seen - t > 60]:
+                    took.append((k, waits.pop(k), seen))
             time.sleep(0.0005)
-        took.append((t - begin, now() - t, answered))
-        last[k] = (price, table[k][1])
-        time.sleep(r.uniform(0, 2 * a.pause))
-    out.put((last, took))
+        for x in sent:
+            x.result()
+    out.put((last, [(t - begin, seen - t, answered[k]) for k, t, seen in took]))
 
 
 # An engine keeps up when it's never more than so many seconds behind. Some gather changes for seconds and do them together.
@@ -632,8 +643,9 @@ def main():
     x.add_argument("--clients", type=int, default=8), x.add_argument("--senders", type=int, default=4)
     x.add_argument("--connections", type=int, default=1, help="how many each sender has, to send as many shops at once do")
     x.add_argument("--refresh", choices=["100ms", "asked"], default="100ms", help="Elasticsearch: every 100 ms, or every second and at once for a change that asks for it")
+    x.add_argument("--looks", type=float, default=18, help="changes a second of single products that are looked for until a search shows them")
     x.add_argument("--window", type=int, default=20, help="requests that may wait while looking for the most changes a second")
-    x.add_argument("--seconds", type=float, default=30), x.add_argument("--hold", type=float, default=30), x.add_argument("--pause", type=float, default=0.05)
+    x.add_argument("--seconds", type=float, default=30), x.add_argument("--hold", type=float, default=30)
     x.add_argument("--most", type=float, help="seconds of looking for the most changes a second, if not --seconds")
     x.add_argument("--alone", type=float, help="seconds of searches without changes, if not --seconds")
     x.add_argument("--parts", nargs="*", default=["searches", "most", "both"]), x.add_argument("--seed", type=int, default=1)

@@ -30,7 +30,7 @@ They're asked at fixed times, and an answer's time counts from when the question
 
 Seven in ten are a new price, the others a new stock, which can sell out or come back. They're partial updates: `PUT /indexes/docs/documents`, and `update` in a `_bulk` request. Each sender has products of its own, so the last value sent is the one that has to be there. In the end 300 products and four counts by price and stock are compared with the script's own books.
 
-- **Visible:** from sending the change of one product until a search that filters by its number and the new price shows it, for all engines alike. An answer to the change itself doesn't count. The search is repeated without a pause.
+- **Visible:** 18 times a second the change of a single product is due, at times fixed before. It counts from then until a search shows the new price, for all engines alike. An answer to the change itself doesn't count. One search asks for all products that weren't seen yet, and is repeated without a pause.
 - **Held:** the rate at which the engine is never more than five seconds behind. Some gather changes for seconds and do them together, so give `--hold` a minute: in less, one that slowly falls behind isn't noticed. This rule was chosen after first results had been seen. The one before was at most one second behind at the end; by it Meilisearch held none of the rates tried on it, since it does many changes together. The result by that rule is given too, as `one second at the end`.
 - **Processor time and bytes** are those of the whole server until it's at rest, joins included.
 
