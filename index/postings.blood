@@ -470,10 +470,7 @@ priv fn Postings.scan_until(p: Postings, s: Snapshot, start: u32, end: u64, expa
         if stop() { return false }
         let seg = s.segment(a.piece)
         if seg.global(0).to_u64() >= end || seg.global(seg.docs - 1) < start { continue }
-        let open = s.take_opened(a.piece, p.prefix) ?? {
-            if s.ahead().cold { s.expect_opening(a.piece, p.prefix) }
-            seg.open(a.piece, p.prefix, s.closed(), stop) ?? return false
-        }
+        let open = s.take_opened(a.piece, p.prefix) ?? (seg.open(s, a.piece, p.prefix, s.closed(), stop) ?? return false)
         let done = open.scan(s, seg, start, end, base, bits, mut rows, stop, hit)
         Shared.with_mutex(s.opened) { mut all => all.letters.push(move open) }
         if !done { return false }
@@ -504,24 +501,64 @@ fn Opened.hold(mut out: Opened, list: List) -> bool {
     true
 }
 
-// With the buffers of an earlier one. None if time runs out.
-priv fn Segment.open(s: Segment, piece: u64, prefix: str, move out: Opened, stop: () -> bool) -> Option<Opened> {
+// With the buffers of an earlier one. None if time runs out. In a cold store all the words are asked for first, and once they say
+// where their lists are, what every search reads of those: all of the short ones, and where the blocks of the long ones are.
+priv fn Segment.open(s: Segment, disk: Snapshot, piece: u64, prefix: str, move out: Opened, stop: () -> bool) -> Option<Opened> {
     out.piece = piece
     out.prefix = prefix.clone()
     out.held = 0
     out.short.clear()
     out.long.clear()
     out.ends.clear()
-    let (d, n, late) = (s.dictionary(), 0u64, false)
+    let d = s.dictionary()
+    let cold = disk.ahead().cold && d.count != 0
+    if cold {
+        let (first, last) = d.blocks_for(prefix, true)
+        disk.expect_stretches(piece, [(d.offsets(first)[0], d.offsets(last)[0])])
+    }
+    let ends: Vec<u64> = []
+    let parts: Vec<(u64, u64)> = []
+    if !out.take_lists(d, prefix, cold, mut ends, mut parts, stop) { return .None }
+    disk.expect_stretches(piece, move parts)
+    if !out.find_skips(d, ends, stop) { return .None }
+    .Some(move out)
+}
+
+// Takes the lists of all longer words, which end there. The stretches that every search reads of them are only put together if
+// they're `wanted`. False if time runs out.
+priv fn Opened.take_lists(mut out: Opened, d: Dictionary, prefix: str, wanted: bool, mut ends: Vec<u64>, mut parts: Vec<(u64, u64)>, stop: () -> bool) -> bool {
+    let (n, late, from, upto) = (0u64, false, 0u64, 0u64)
     d.prefix_headers(prefix) { list, end, same =>
         n += 1
         late = n % LISTS_A_LOOK == 0 && stop()
-        let l = list
-        let go = !late && l.skips(d, end)
-        if go && !same && !out.hold(l) { out.long.push(l) }
-        go
+        if !late && !same {
+            if wanted {
+                let size = if list.df <= POSTING_BLOCK { 2 * list.df + 4 } else { 1 + list.blocks() * (list.width.to_u64() + 1) }
+                let to = std.num.min(end, list.docs + size)
+                // Most lie next to each other.
+                if upto != 0 && list.docs >= from && list.docs <= upto + 4096 { upto = std.num.max(upto, to) } else {
+                    if upto != 0 { parts.push((from, upto)) }
+                    from = list.docs
+                    upto = to
+                }
+            }
+            if !out.hold(list) { out.long.push(list); ends.push(end) }
+        }
+        !late
     }
-    if late { .None } else { .Some(move out) }
+    if upto != 0 { parts.push((from, upto)) }
+    !late
+}
+
+// Finds where the blocks of the long lists are, which end there. False if time runs out.
+priv fn Opened.find_skips(mut out: Opened, d: Dictionary, ends: [u64], stop: () -> bool) -> bool {
+    for i in 0..ends.len {
+        if i % LISTS_A_LOOK == 0 && stop() { return false }
+        let list = out.long[i]
+        if !list.skips(d, ends[i]) { out.long.truncate(i); return true }
+        out.long[i] = list
+    }
+    true
 }
 
 // How many visits to one window it takes to save more list lookups than
@@ -1425,7 +1462,13 @@ pub fn Postings.followed(left: Postings, s: Snapshot, right: Postings, start: u3
             let mask = bits[j]
             while mask != 0 { docs.push(marked(ids, start, j * 64 + mask.trailing_zeros())); mask &= mask - 1 }
         }
-        let _ = s.expect_lists([left.clone(), right.clone()], [], docs, true, true)
+        // Waiting for one takes no longer than asking for it.
+        if docs.len() > 1 {
+            let lists = left.covering(s, first, last.to_u64() + 1).to_vec()
+            for l in right.covering(s, first, last.to_u64() + 1) { lists.push(l) }
+            lists.truncate(MOST_LISTS)
+            s.leave_word(move lists, docs, true, .Ends)
+        }
     }
     let steps: Vec<u32> = []
     let others = right.covering(s, first, last.to_u64() + 1)
