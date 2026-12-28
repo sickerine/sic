@@ -29,7 +29,7 @@ TARGET. Printed are the first way, those that find more than every cheaper one, 
 or the one that found the most. found.json has them all. Needs numpy and orjson, and faiss-cpu for `graph`.
 
 Elasticsearch stores one bit for each number. That works if all numbers weigh about the same, as in the vectors of most models,
-and `make` turns ours by chance so that they do. With `sorted` it gets the same vectors as they were before that turn, with
+and retrieval.py turns ours by chance so that they do. With `sorted` it gets the same vectors as they were before that turn, with
 the numbers that carry most of the length in front, as those of a model reduced to its main directions come. All distances
 are the same, but not what the bits say about them.
 """
@@ -49,10 +49,6 @@ def unit(x):
     return x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-20)
 
 
-def turned():
-    return np.linalg.qr(np.random.default_rng(1).normal(size=(WIDTH, WIDTH)))[0].astype("f4")
-
-
 def make(folder, count, papers):
     if os.path.exists(folder + "/rows.f16"):
         raise SystemExit("it's made")
@@ -62,7 +58,6 @@ def make(folder, count, papers):
     retrieval.vectors([s for s in retrieval.SCIENCE if not os.path.exists(f"{retrieval.VECTORS}/{s}.questions.npy")])
     read = lambda s, kind: np.load(f"{retrieval.VECTORS}/{s}.{kind}.npy", mmap_mode="r")
     directions = np.load(retrieval.VECTORS + "/directions.npy")
-    turn = turned()  # Those directions come in the order of how much of the length lies in them. See above.
 
     def texts():
         for file in papers:
@@ -89,10 +84,10 @@ def make(folder, count, papers):
     place, at = np.random.default_rng(5).permutation(count), 0
     out = np.memmap(folder + "/rows.part", "<f2", "w+", shape=(count, WIDTH))
     for block in itertools.chain(judged, map(np.load, parts)):
-        out[place[at:at + len(block)]] = unit(np.asarray(block, "f4") @ turn)
+        out[place[at:at + len(block)]] = unit(block)
         at += len(block)
     out.flush()
-    unit(np.concatenate([read(s, "questions")[:300] for s in retrieval.SCIENCE]) @ turn).astype("<f4").tofile(folder + "/questions.f32")
+    unit(np.concatenate([read(s, "questions")[:300] for s in retrieval.SCIENCE])).astype("<f4").tofile(folder + "/questions.f32")
     os.replace(folder + "/rows.part", folder + "/rows.f16")
     shutil.rmtree(folder + "/parts")
     print(f"{count:,} rows", flush=True)
@@ -254,7 +249,10 @@ def elasticsearch(folder, count, program, order=""):
     import base64, orjson, socket
     job = f"elasticsearch {count} {order}".strip()
     set, found, home = Set(folder, count), Found(folder, job), os.path.abspath(f"{folder}/{job.replace(' ', '-')}")
-    turn = turned().T if order == "sorted" else np.eye(WIDTH, dtype="f4")
+    turn = np.eye(WIDTH, dtype="f4")
+    if order == "sorted":
+        import retrieval
+        turn = retrieval.turn().T
     asked = set.asked @ turn
     program = os.path.abspath(program)
     ports = []
