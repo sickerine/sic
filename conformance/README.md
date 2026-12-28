@@ -52,6 +52,13 @@ Each failure is made as small as possible and written to a file, which `--replay
 
 [known.txt](known.txt) describes the differences that are known, most of them Meilisearch's own, by what the request, the ones before it and the differing places look like. `compare.py` makes such a case small too, and if what's left fits an entry it only counts it: `19  known: maps, Meilisearch's`. The rest is new, and only that makes it end with 1. An entry can hide a new fault that looks the same, so keep its lines narrow and take it out when its cause is gone; [filter/shapes.py](filter/shapes.py) checks the maps against the true answer.
 
+## On a machine of its own
+
+    CORES=8 MINUTES=60 ./batch.sh random 7001
+    CORES=8 MINUTES=60 ./batch.sh large 7001
+
+[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in five ways, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases.
+
 ## Whole lives
 
     ./lives.py MEILISEARCH BINARY --seconds 600
@@ -114,6 +121,17 @@ It asks a network of two servers while the other one has trouble: a wrong key, n
     server/endurance.py BINARY --minutes 60 --records 50000
 
 Eight clients search in every way while records come and go, settings change, indexes swap places, dumps and snapshots are made, and other clients vanish halfway. How much there is stays the same, so whatever keeps growing is a leak. Every minute it prints memory, open files, connections, threads, disk and the time of 100 fixed searches, and in the end it compares every document with what was sent. A second server that's left alone gets the same minute of searches at the start and at the end, to tell its age from a busy machine. It works for Meilisearch too.
+
+## Two versions of sic
+
+    versions/searches.py OLD NEW WORK --seeds 1-16
+    versions/kills.py OLD NEW WORK --seeds 1-16
+
+`OLD` and `NEW` are commits, which they build, folders with a commit checked out, which they build without git, or paths of programs. They need Blood as [CONTRIBUTING.md](../CONTRIBUTING.md) installs it, git and Python 3.9, `kills.py` a C compiler too. Everything goes into the folder `WORK`. With `--prepare` they only fetch and build, for computers that have no network later on.
+
+`searches.py` puts papers from [OpenAlex](https://openalex.org) into three folders with the old version, starts both on them and compares the answers to the same random searches. `kills.py` has the new version go on with folders that the old one wrote, kills it at a chosen change of a file, before, after or in the middle of it, and looks for documents or answers that changed. Then it damages bytes of files: no document may come back changed without an error.
+
+After each round they write `searches-OLD-NEW.json` or `kills-OLD-NEW.json`, with every fault and what's needed to see it again, and a short `.txt` of it. The `.jsonl` of `searches.py` has the time of each search with both versions. Started again with the same `WORK`, they go on after the last round. They end with 1 if there's a fault.
 
 ## Checking the checks
 

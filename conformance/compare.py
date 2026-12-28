@@ -265,7 +265,7 @@ class Pair:
     """Meilisearch and the other program, side by side."""
 
     def __init__(self, options, folder):
-        self.order, self.panics, self.made, self.ties, self.large = options.order, 0, [], False, options.large
+        self.order, self.panics, self.made, self.ties, self.large, self.any_time = options.order, 0, [], False, options.large, options.any_time
         # Meilisearch reads the last digit of some scores wrong when they come from another server.
         self.tolerance = max(options.tolerance, 1e-14 if options.network else 0)
         self.pool = ThreadPoolExecutor(2)
@@ -302,7 +302,7 @@ class Pair:
         fast, slow = (side.took for side in self.sides)
         if self.large and is_question(step) and fast > ALMOST_CUT_OFF:
             found = []
-        if not found and slow > max(LONG_WAIT, fast * TIMES_LONGER):
+        if not found and not self.any_time and slow > max(LONG_WAIT, fast * TIMES_LONGER):
             found = [("seconds", round(fast, 3), round(slow, 3))]
         if any("no answer" in str(answer["status"]) for answer in (real, other)) and not self.alive():
             # Both may have ended, and then nothing differs.
@@ -723,6 +723,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=2, help="pairs of programs at a time")
     parser.add_argument("--tolerance", type=float, default=0, help="how far numbers with a fraction may be apart")
     parser.add_argument("--order", action="store_true", help="also compare the order of names in objects")
+    parser.add_argument("--any-time", action="store_true", help="a much slower answer isn't a difference, for a machine that does other things too")
     parser.add_argument("--out", type=Path, help="where to write failures")
     options = parser.parse_args()
     if not options.real:
