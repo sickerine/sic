@@ -88,7 +88,7 @@ priv fn crossed(pieces: [Piece]) -> Vec<bool> {
 priv fn Generation.full_group(st: Generation, memory: u64, broken: Vec<u64>) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
     let m = st.info
     if m.pieces.len() < FULL { return .None }
-    let limit = join_limit(memory) / 8 * 7
+    let limit = join_limit(memory) / 8 * 7 - column_room(memory)
     let mixed = crossed(m.pieces)
     let costs: Vec<u64> = [st.join_memory(i, mixed[i]) + cursor_bytes() for i in 0..m.pieces.len()]
     for start in 0..m.pieces.len() + 1 - FULL {
@@ -123,14 +123,15 @@ pub fn Snapshot.unmerged(s: Snapshot, memory: u64, broke_down: bool = false) -> 
 priv const FULL: u64 = 5
 
 // The counts, their lengths and the row map stay for the whole join.
-// Keys and their sort, the largest column and the field bounds take turns.
+// Keys and their sort, the largest column and the field bounds take turns. What all columns have in common isn't in it, see
+// `column_room`.
 priv fn Generation.join_memory(st: Generation, i: u64, mixed: bool) -> u64 {
     let p: view Piece = st.info.pieces[i]
     let b: view Sections = st.files[i].sections
     let s = st.segment(i)
     let rows = p.docs.to_u64()
     let most = std.num.max(b.records + 8 * rows, 35 * rows + s.extra_starts())
-    s.each_column { bytes => most = std.num.max(most, Column.open(bytes).join_cost(bytes.len())) }
+    s.each_column { bytes => most = std.num.max(most, Column.open(bytes).join_cost()) }
     // A row between those of another segment, or after a removed one, starts a stretch of its own.
     let stretches = if mixed { rows } else { p.removed.to_u64() + 1 }
     let mapped = if mixed { rows } else if p.removed > 0 { (rows + 63) / 64 } else { 0u64 }
@@ -236,12 +237,13 @@ priv fn Generation.combine(mut st: Generation, store: Store, start: u64, end: u6
     let path = segment_path(store.dir, st.info.next)
     let file = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
     let extra: Vec<Upload> = []
-    let piece = match try st.stream(start, end, memory, bell, pending, path, file, mut extra) {
+    let out = Output.new(move file)
+    let piece = match try st.stream(start, end, memory, bell, pending, path, mut out, mut extra) {
         .Ok(.Some(p)) => move p,
-        .Ok(.None) => { std.sys.AtomicFile.abort(move file); return false },
-        .Err(e) => { std.sys.AtomicFile.abort(move file); fail e },
+        .Ok(.None) => { std.sys.AtomicFile.abort(out.into_file()); return false },
+        .Err(e) => { std.sys.AtomicFile.abort(out.into_file()); fail e },
     }
-    finish_part(path, move file, !st.is_late(piece.bytes))?
+    finish_part(path, out.into_file(), !st.is_late(piece.bytes))?
     st.install(path, move piece)?
     st.install_details(store.dir, extra)?
     let i = end
@@ -352,7 +354,7 @@ priv fn Generation.interleave(st: Generation, start: u64, end: u64,
 }
 
 priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
-    bell: std.sync.WaitFlag, pending: || -> bool, path: str, file: std.sys.AtomicFile, mut extra: Vec<Upload>)
+    bell: std.sync.WaitFlag, pending: || -> bool, path: str, mut out: Output, mut extra: Vec<Upload>)
     -> Option<Piece> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let pieces = st.info.pieces[start..end]
     let mixed = crossed(pieces)
@@ -374,79 +376,93 @@ priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
     }, st.info.latest_model(), mut bytes)?
     let documents = bytes.len()
     if pending() { return .None }
-    file.write_all(bytes) catch { e => fail io(e) }
+    out.write(bytes)?
     bytes = std.bytes.Bytes.new()
-    let .Some(size) = st.recode(runs, memory, pending, file)? else { return .None }
+    let .Some(size) = st.recode(runs, memory, pending, mut out)? else { return .None }
     let writers = st.combine_vectors(start, end, runs)?
     let columns = documents + size
     if pending() { return .None }
-    let .Some(all) = st.combine_columns(start, end, runs, memory, bell, pending, file)? else { return .None }
+    let .Some(all) = st.combine_columns(start, end, runs, memory, bell, pending, mut out)? else { return .None }
     let words = columns + all
-    let .Some(written) = st.combine_words(start, numbers, disjoint, mut writer, memory, bell, pending, path, file)? else { return .None }
+    let .Some(written) = st.combine_words(start, numbers, disjoint, mut writer, memory, bell, pending, path, mut out)? else { return .None }
     let vectors = words + written
     if !writers.is_empty() {
         let shapes = sic.geo.Writer.new()
         store_attachments(writers, mut shapes, st, mut bytes, mut extra)?
     }
     write_footer(mut bytes, documents, columns, words, vectors, format, extra.len() > 0)
-    file.write_all(bytes) catch { e => fail io(e) }
+    out.write(bytes)?
+    out.check()?
     piece.bytes = vectors + bytes.len()
     .Some(move piece)
 }
 
-// Writes the columns in the order of their fields, as many at a time as there's memory for, and returns their size.
+/// How much memory the columns that are joined at the same time may take, or a large one besides what it takes for its size.
+priv fn column_room(memory: u64) -> u64 { std.num.min(join_limit(memory) / 4, 128 << 20) }
+
+// Writes the columns in the order of their fields. Small ones are made in memory, as many at a time as there's room for. A large
+// one is written while it's made.
 priv fn Generation.combine_columns(st: Generation, start: u64, end: u64, runs: [Stretch], memory: u64,
-    bell: std.sync.WaitFlag, pending: || -> bool, file: std.sys.AtomicFile)
+    bell: std.sync.WaitFlag, pending: || -> bool, mut out: Output)
     -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let fields: Vec<(u16, u64)> = []
     for f in 0..st.info.names.len() {
-        let cost = 0u64
+        let (cost, found) = (0u64, false)
         for i in start..end {
-            if st.segment(i).column_bytes(f.to_u16()) is .Some(bytes) { cost += Column.open(bytes).join_cost(bytes.len()) }
+            if st.segment(i).column_bytes(f.to_u16()) is .Some(bytes) {
+                cost += Column.open(bytes).whole_cost(bytes.len())
+                found = true
+            }
         }
-        if cost > 0 { fields.push((f.to_u16(), cost)) }
+        if found { fields.push((f.to_u16(), cost)) }
     }
     let list = ColumnList {}
     let next = 0u64
+    let room = column_room(memory)
     while next < fields.len() {
+        if fields[next].1 > room {
+            let field = fields[next].0
+            let column = st.column_merge(start, end, runs, field, bell)
+            let .Some(size) = out.column(move column, room)? else { return .None }
+            list.add(field, size)
+            next += 1
+            continue
+        }
         let some: Vec<u16> = []
-        let left = join_limit(memory) / 2
-        while next < fields.len() && (some.is_empty() || fields[next].1 <= left) {
+        let left = room
+        while next < fields.len() && fields[next].1 <= left {
             some.push(fields[next].0)
-            left = left.saturating_sub(fields[next].1)
+            left -= fields[next].1
             next += 1
         }
-        let columns = st.join_columns(start, end, runs, some, bell)
+        let columns = std.tasks.par_map_dynamic(some, 1, { field =>
+            let made = Draft {}
+            let column = st.column_merge(start, end, runs, field, bell)
+            let _ = (move column).write(room, mut made) { _ => true }
+            made
+        })
         if pending() { return .None }
-        for c in columns {
-            list.add(c.field, c.bytes.len())
-            file.write_all(c.bytes) catch { e => fail io(e) }
+        for i in 0..some.len() {
+            list.add(some[i], columns[i].len())
+            out.write(columns[i].bytes)?
         }
     }
     let bytes = std.bytes.Bytes.new()
     list.finish(mut bytes)
-    file.write_all(bytes) catch { e => fail io(e) }
+    out.write(bytes)?
     .Some(list.size + bytes.len())
 }
 
-priv fn Generation.join_columns(st: Generation, start: u64, end: u64, runs: [Stretch], fields: [u16], bell: std.sync.WaitFlag)
-    -> Vec<EncodedColumn> needs { std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(fields, 1, { field =>
-        if bell.is_set() { return EncodedColumn { field } }
-        let column = ColumnMerge.new(start, end - start)
-        for i in start..end {
-            if st.segment(i).column_bytes(field) is .Some(bytes) {
-                column.add(i, Column.open(bytes), st.info.pieces[i].removed != 0)
-            }
-        }
-        let col = EncodedColumn { field }
-        column.write(runs, mut col.bytes, bell)
-        col
-    })
+priv fn Generation.column_merge(st: Generation, start: u64, end: u64, runs: [Stretch], field: u16, bell: std.sync.WaitFlag) -> ColumnMerge from { st, runs, bell } {
+    let column = ColumnMerge.new(start, end - start, runs, bell)
+    for i in start..end {
+        if st.segment(i).column_bytes(field) is .Some(bytes) { column.add(i, Column.open(bytes), st.info.pieces[i].removed != 0) }
+    }
+    column
 }
 
 priv fn Generation.combine_words(st: Generation, start: u64, numbers: [NewRows], ordered: bool,
-    mut out: WordWriter, memory: u64, bell: std.sync.WaitFlag, pending: || -> bool, path: str, file: std.sys.AtomicFile)
+    mut out: WordWriter, memory: u64, bell: std.sync.WaitFlag, pending: || -> bool, path: str, mut file: Output)
     -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let largest = start
     let bytes = 0u64
@@ -478,7 +494,7 @@ priv fn Generation.combine_words(st: Generation, start: u64, numbers: [NewRows],
         if pending() { return .None }
         out.finish(mut buf)
         if pending() { return .None }
-        file.write_all(buf) catch { e => fail io(e) }
+        file.write(buf)?
         return .Some(buf.len())
     }
 
@@ -519,16 +535,16 @@ priv fn Generation.combine_words(st: Generation, start: u64, numbers: [NewRows],
     }
     let lengths = out.finish_counts(mut buf)
     let lists = buf.len()
-    file.write_all(buf) catch { e => fail io(e) }
-    if !append_file(file, docs, pending)? || !append_file(file, positions, pending)? ||
-        !append_file(file, entries, pending)? { return .None }
+    file.write(buf)?
+    if !append_file(mut file, docs, pending)? || !append_file(mut file, positions, pending)? ||
+        !append_file(mut file, entries, pending)? { return .None }
     buf.clear()
     out.lexicon.finish_spilled(lengths, lists, lists + rows, lists + rows + places, mut buf)
-    file.write_all(buf) catch { e => fail io(e) }
+    file.write(buf)?
     .Some(lists + rows + places + out.lexicon.spilled + buf.len())
 }
 
-priv fn append_file(file: std.sys.AtomicFile, source: std.sys.AtomicFile, pending: || -> bool)
+priv fn append_file(mut file: Output, source: std.sys.AtomicFile, pending: || -> bool)
     -> bool needs { std.sys.Fs } fails { Error } {
     let fd = std.sys.Fs.open_os(source.temp_path(), .Read) catch { e => fail io(e) }
     defer std.sys.Fs.close_quiet(move fd)
@@ -539,7 +555,7 @@ priv fn append_file(file: std.sys.AtomicFile, source: std.sys.AtomicFile, pendin
         buf.clear()
         let n = std.sys.Fs.read_at(fd, at, 1 << 20, mut buf) catch { e => fail io(e) }
         if n == 0 { return true }
-        file.write_all(buf) catch { e => fail io(e) }
+        file.write(buf)?
         at += n
     }
 }
