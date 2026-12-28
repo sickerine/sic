@@ -112,9 +112,7 @@ def fill(a):
 
 def unjoined(engine):
     """How many bytes sic still has to join. It can pause before it does, and looks as if it had nothing to do."""
-    if type(engine).__name__ != "Sic":
-        return 0
-    return engine.http.ask("GET", "/indexes/docs/stats?showInternalDatabaseSizes=true")["internalDatabaseSizes"]["segmentsToMerge"]
+    return bench.to_merge(engine.http) if isinstance(engine, ENGINES["meilisearch"]) else 0
 
 
 def settled(engine, patience=0):
