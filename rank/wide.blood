@@ -8,14 +8,14 @@ fn Plan.extension(p: Plan) -> u64 {
     GAP
 }
 
-// Stored prefix summaries already narrow the lists by field. Otherwise
-// a large expansion benefits from checking the earlier terms first.
+// The positions of a large expansion are worth reading only where
+// the earlier terms leave a row that can still win.
 priv fn Plan.broad(p: Plan, rows: u64) -> bool {
     if p.count < 2 { return false }
     let tail = p.extension()
     // A long list of rare extensions can still be the cheapest way
     // to narrow the earlier words. Read it first in that case.
-    tail != GAP && p.cursors[tail].many() && !p.cursors[tail].summarized() &&
+    tail != GAP && p.cursors[tail].scattered() &&
         p.cursors[tail].df() >= std.num.min(rows / 8, p.cursors[0].df() / 2)
 }
 
@@ -199,7 +199,7 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
     // A page with perfect proximity and field rank can only lose
     // to other matches in the best field. For a common pair, check
     // both field bitmaps before loading any positions.
-    let dense = !joined && !split && p.terms[0].forms.len() == 1 && p.broad(disk.len()) &&
+    let dense = !joined && !split && p.terms[0].forms.len() == 1 && p.broad(disk.len()) && !p.cursors[p.cursors.len() - 1].summarized() &&
         try_starts(settings, p.cursors[0].df(), k) &&
         p.terms.all({ t => t.first + 1 == p.count || p.cursors[t.forms[0].words[0]].df() >= disk.len() / 8 })
     if q.fields.is_none() && !joined && !split && leading && known.is_empty() && (p.count == 2 || dense) && edits == 0 && job.order.len() >= typo + 4 && job.order[typo + 3] == "wordPosition" &&
@@ -444,9 +444,10 @@ priv fn Term.candidates(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index
 // lists the scorer will need. Slots were appended in term order. Each
 // pair may have a different witness, even for a repeated middle word.
 // Collisions on the low six bits are checked by the full scorer.
-priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64) -> Vec<u64> {
+// Only the first `count` terms are looked at.
+priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64, count: u64) -> Vec<u64> {
     let start: [u64; 10] = [0; 10]
-    for i in 0..p.count { start[i] = p.terms[i].forms[0].words[0] }
+    for i in 0..count { start[i] = p.terms[i].forms[0].words[0] }
     let keep = Vec.filled<u64>(1024, 0)
     let row = 0u64
     for j in 0..bits.len {
@@ -458,8 +459,8 @@ priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64) -> Vec<u64>
             let near = true
             let last = 0u64
             let cost = 0u64
-            for n in 0..p.count {
-                let i = p.count - 1 - n
+            for n in 0..count {
+                let i = count - 1 - n
                 let matched = n == 0 || p.terms[i].end != p.terms[i + 1].start
                 let here = 0u64
                 let prior = next
@@ -487,6 +488,17 @@ priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64) -> Vec<u64>
         }
     }
     keep
+}
+
+// The highest position cost with which neighbours in the best field can still get into the page.
+priv fn Top.price(top: Top, k: u64, start: u64, bounded: bool, literal_ties: bool) -> u64 {
+    if !bounded || top.best.len() != k { return GAP }
+    let last = top.best[k - 1].costs
+    if last[start] != 0 || last[start + 1] != 0 { return GAP }
+    let price = last[start + 2].to_u64()
+    // A literal prefix would place every word at its query position, hence cost zero. At a
+    // positive cost a tie on every exact word always goes to the earlier document.
+    if literal_ties && price != 0 && last[start + 4] == 0 { price - 1 } else { price }
 }
 
 // Only a whole field can beat a literal prefix with every other
@@ -701,7 +713,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         if expired || settings.over(job.start) { break }
         let again = !rest.is_empty()
         let n = if again { scanned - 1 } else { scanned }
-        let flush = pending.full(n, disk.windows())
+        // The rest of a window comes first: a flush would take its place.
+        let flush = !again && pending.full(n, disk.windows())
         if !flush && !again && n == disk.windows() { break }
         let w = sic.index.Window.new(if flush { pending.start } else { n })
         let bits = std.mem.replace(mut rest, [])
@@ -762,7 +775,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             }
             let partial = defer_end && (first || top.best.len() == k)
             for t in p.terms {
-                if partial && t.first + 1 == p.count { break }
+                // What is stored about a prefix of one letter tells the documents without opening its lists.
+                if partial && t.first + 1 == p.count && !p.cursors[begin].summarized() { break }
                 if tested && t.first == 0 { continue }
                 if steps || (again || !known.is_empty()) && !ranked { break }
                 // To tie a literal prefix, the second word has to occur at
@@ -840,8 +854,15 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 let costs = base.costs
                 if first { costs[start + 2] = limit.to_u32() }
                 if top.best.len() == k && (!first || perfect) { costs = top.best[k - 1].costs }
-                rows.read(p, disk, w, bits, false, begin)
-                rows.each(p, disk, w, bits, false) { mut d =>
+                // To tie a page of neighbours, the earlier words have to be neighbours too. That needs no fields,
+                // which pays unless only a few rows are left.
+                let price = top.price(k, start, bound_position, literal_ties)
+                let left = 0u64
+                for mask in bits { left += mask.popcount() }
+                let near = left > 512 && top.best.len() == k && top.best[k - 1].costs[start] == 0 && (p.count > 2 || price != GAP)
+                rows.read(p, disk, w, bits, near, begin)
+                if near { bits = rows.adjacent(p, bits, price, p.count - 1) }
+                rows.each(p, disk, w, bits, near) { mut d =>
                     if expired || settings.due(s, job.start, mut work) { expired = true; return }
                     d.match_terms(p, settings, q)
                     for j in start..start + 3 {
@@ -875,26 +896,14 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 for j in 0..128 { some[j] = bits[j] }
                 rows.read(p, disk, w, some, true)
                 let found = 0u64
-                rows.each(p, disk, w, rows.adjacent(p, some, GAP), true) { mut d => if d.together(p) { found += 1 } }
+                rows.each(p, disk, w, rows.adjacent(p, some, GAP, p.count), true) { mut d => if d.together(p) { found += 1 } }
                 if found * 8 < need { top = Top {}; through = limit; break }
             }
             rows.read(p, disk, w, bits, narrow)
         }
         let remaining: Vec<u64> = []
         if narrow {
-            let price = GAP
-            if bound_position && top.best.len() == k {
-                let last = top.best[k - 1].costs
-                if last[start] == 0 && last[start + 1] == 0 {
-                    price = last[start + 2].to_u64()
-                    // A literal prefix would place every word at
-                    // its query position, hence cost zero. At a
-                    // positive cost a tie on every exact word
-                    // always goes to the earlier document.
-                    if literal_ties && price != 0 && last[start + 4] == 0 { price -= 1 }
-                }
-            }
-            let possible = rows.adjacent(p, bits, price)
+            let possible = rows.adjacent(p, bits, top.price(k, start, bound_position, literal_ties), p.count)
             let found = 0u64
             for mask in possible { found += mask.popcount() }
             if within { bits = move possible } else if first || found + top.best.len() >= k {
@@ -931,7 +940,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             if remaining.is_empty() || first || expired || (top.best.len() == k && top.best[k - 1].costs[start] == 0) { break }
             bits = std.mem.replace(mut remaining, [])
         }
-        if sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == floor { break }
+        // Rows that wait for a second look are earlier than this window's others, and win a tie.
+        if sort == MOST_RULES && pending.rows.ids.is_empty() && top.best.len() == k && top.best[k - 1].costs == floor { break }
     }
     rows.leave(disk)
     (top, through)
