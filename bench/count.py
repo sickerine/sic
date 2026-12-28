@@ -61,6 +61,12 @@ def run(server, plan, files, asked):
     def note(kind, before, after, times=1):
         found[kind] = [(b - a) / times for a, b in zip(before, after)]
 
+    def logged():
+        """The count once the log tells of all searches. Another thread writes that a little later and for many at once,
+        so that without waiting some kinds would pay for others."""
+        time.sleep(0.15)
+        return count()
+
     def settled(tenths=5):
         """The count once joining is done, which goes on after the last task."""
         last, quiet = count(), 0
@@ -85,12 +91,14 @@ def run(server, plan, files, asked):
         client.wait(task["taskUid"])
         note("load", before, settled())
         client.send("POST", "/indexes/docs/search", '{"q": "a"}')
+        before = logged()
         for kind, bodies in asked.items():
             route = "/indexes/docs/ask" if kind.startswith("ask") else "/indexes/docs/search"
-            before = count()
             for body in bodies:
                 client.send("POST", route, json.dumps(body))
-            note(kind, before, count(), len(bodies))
+            after = logged()
+            note(kind, before, after, len(bodies))
+            before = after
         found["bytes on disk"] = [disk(folder)]
         # One after the other, since what goes into one batch or is joined with the last one depends on time.
         before = count()
