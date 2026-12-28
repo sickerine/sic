@@ -462,7 +462,7 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 
 ### At rest and with many clients
 
-1,000,000 Hacker News records, the servers on 6 cores and the clients on 2 others, without a limit on memory, medians of 5 rounds in turns. sic SICHASH, DATE. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers above, which had 8 cores and 8 GB. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory.
+1,000,000 Hacker News records, each server on 6 cores with 8 GB of memory and the clients on 2 others, medians of 5 rounds in turns. sic SICHASH, DATE. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers above, searched on 8 cores. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory.
 
 <!-- load -->
 <!-- end -->
