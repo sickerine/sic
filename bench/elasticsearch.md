@@ -10,6 +10,27 @@ Milliseconds, over HTTP to both, 200 questions of 2 to 5 words taken from titles
 
 Commits have other names since then: a97d925 is 4e5bcca1 in today's history and 8839ace is f4f8447a, with the same files.
 
+### How long Elasticsearch takes to get warm
+
+Each row above was asked for 5 s before it was measured. That's too short for Java, which compiles what it runs often a little at a time, most of all in the first row after a start. On 28 December both were asked the same 200 questions for 25 s a row, by one client, in the order of this table and after a single start each. Typical times of a round in milliseconds:
+
+| | the first round | after 3 s | the last 10 s |
+|---|---:|---:|---:|
+| Elasticsearch, as people type them | 40.0 | 6.4 | 4.2 |
+| all words, typos allowed | 24.2 | 8.0 | 7.3 |
+| all words, as spelled | 2.6 | 2.2 | 2.0 |
+| the same with a filter | 2.2 | 1.2 | 1.1 |
+| BM25, any word | 4.0 | 3.7 | 3.4 |
+| BM25, any word, with a filter | 27.2 | 6.9 | 6.8 |
+| how many match a filter asked before | 5.4 | 3.9 | 3.7 |
+| sic, as people type them | 22.2 | 7.1 | 7.0 |
+
+After three seconds means the first round that began then, which was after 8.5 s in the first row, for its first round alone took that long. So of the numbers on this page the 5.1 ms of *as it comes* are too high, the first row after a start: warm it's about 4.2, and sic's 14.4 are 3.4 times as much, not 2.8. The 5.9 ms for new filters are too high as well. They were measured right after a start with 20 filters to warm up, and after other rows it was 4.3 ms, so sic's 1.6 ms are 2.7 times faster, not 3.7. The other rows here were as fast as in this check or up to a tenth slower. All words by BM25, the same with all counted and all records by author weren't checked.
+
+The other two columns began with a start of their own. With 16 clients each of them only asked 20 questions before it was measured, so there the same two rows are too low for Elasticsearch: *as it comes* had 2,594 answers a second, and 2,770 to 3,359 on 28 December after all rows with one client. New filters had 2,495, and 3,001 to 3,259 then. That's 3.9 to 4.7 times sic's 716, and level with sic's 2,972. With nothing in memory a row had 3 s of other questions first. How much warmer Elasticsearch would have been in its first row there we haven't checked.
+
+Since then `race.py` asks a row until its typical time changes by less than 3% from one three seconds to the next, for at most 30 s, both engines alike. In this check that would have ended after 7 to 24 s, at most 11% above the last 10 s. Where a row hasn't settled after 30 s it says so.
+
 ### The same work: Elasticsearch's
 
 All words, spelled as they are. sic had typos and beginnings of words switched off for it. By itself it counts up to 1,000 records, so Elasticsearch did the same, and once each counted all. sic can't leave the count out.
