@@ -160,8 +160,9 @@ def answer(s, slow=None, rest=None):
 
 
 def healthy(server, context):
+    # We take connections before our data is open, which may take seconds on a busy disk.
     try:
-        with context.wrap_socket(server.plain(5), server_hostname="127.0.0.1") as s:
+        with context.wrap_socket(server.plain(30), server_hostname="127.0.0.1") as s:
             s.sendall(message("GET", "/health"))
             return s.version(), json.loads(answer(s)[1])["status"]
     except (OSError, ValueError, TypeError) as e:
@@ -204,7 +205,7 @@ def compare(name, both):
 
 def unsafe(server):
     """Whether it speaks plain HTTP."""
-    with server.plain(5) as s:
+    with server.plain(30) as s:
         s.sendall(message("GET", "/health"))
         return answer(s)[0][:15]
 
@@ -311,6 +312,8 @@ def clients(servers):
               ("a client that comes back", again), ("a hello byte by byte", lambda s: by_hand(s, 1)), ("a hello in pieces of 100", lambda s: by_hand(s, 100)), ("a hello with a wrong byte", lambda s: by_hand(s, change=lambda b: b[:30] + b"\0" + b[31:-1] + bytes([b[-1] ^ 1]) if len(b) > 31 else b)),
               ("a client that hangs up without a word", lambda s: by_hand(s, rude=True)), ("noise", lambda s: raw(s, random.Random(3).randbytes(5000))), ("a record that's too long", lambda s: raw(s, b"\x16\x03\x01\xff\xff" + bytes(70000))),
               ("a record of nothing", lambda s: raw(s, b"\x16\x03\x01\x00\x00")), ("an alert first", lambda s: raw(s, b"\x15\x03\x03\x00\x02\x02\x28")), ("data before the hello", lambda s: raw(s, b"\x17\x03\x03\x00\x20" + bytes(32)))]
+    for s in servers:
+        healthy(s, client())
     with ThreadPoolExecutor(4) as pool:
         for (name, _), both in zip(cases, pool.map(lambda c: [c[1](s) for s in servers], cases)):
             compare(name, both)
