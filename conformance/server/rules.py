@@ -80,7 +80,7 @@ def rule(r):
     if r.random() < 0.2:
         conditions["time"] = {k: moment(r) for k in some(r, ["start", "end"], 1, 1)}
     if r.random() < 0.4:
-        conditions["query"] = {"words": " ".join(some(r, WORDS))} if r.random() < 0.7 else {"isEmpty": r.random() < 0.5}
+        conditions["query"] = {"words": " ".join(some(r, WORDS + ["long" * 70] * 2))} if r.random() < 0.7 else {"isEmpty": r.random() < 0.5}
     if r.random() < 0.3:
         conditions["filter"] = {"values": {f: value(r, f) if r.random() < 0.6 else [value(r, f) for _ in range(2)] for f in some(r, FIELDS, 1, 2)}}
     actions = {}
