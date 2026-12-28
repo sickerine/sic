@@ -27,18 +27,27 @@ sic.documents.write_lengths(lengths, mut table)
   mapping use `Prepared.read(bytes: [u8]) -> Prepared` once, then
   `prepared.model(bytes: [u8]) -> Model` with the same immutable bytes on each read.
 - `prepared.page_ranges()` gives pairs of byte offsets to read ahead for a page of hits.
-  The second offset is exclusive. The ranges cover the decoding tables, the first
-  2 MiB of strings in order of frequency and the tables of word pairs.
+  The second offset is exclusive. The ranges cover the decoding tables, the lists of what
+  follows what, the states for unknown words, the first 2 MiB of strings in order of
+  frequency and the tables of word pairs.
 - `model.encode(json: [u8], mut out: std.bytes.Bytes)` appends one record.
   Concatenate workers' bytes and lengths in the same order. Records can move
   between segments unchanged as long as they use the same model.
 - `model.encode_clean(json: [u8], mut out: std.bytes.Bytes)` skips validation and
   duplicate detection for objects the index has already checked and normalized.
+- To write many, keep an `Encoder.new()` for each worker and share one
+  `Symbols.new()`. Call `symbols.prepare(model, bytes)` with the bytes of
+  JSON to come, then `encoder.encode(model, symbols, json, mut out)` for each.
+  The bytes are the same as those of `encode_clean`.
 - `write_lengths(lengths: [u32], mut out: std.bytes.Bytes, initial: u64 = 0)`
   appends the table. Pass the data prefix length as `initial` to include it in
   all returned offsets.
   `span(table: [u8], local: u32) -> (u64, u64)` gives the start and exclusive
   end in the concatenation. Check the end against its length before slicing.
+  `Lengths.read(table: [u8], count: u32) -> Lengths` checks the count and
+  directory bounds when opening a segment. Keep this layout to read ahead
+  the range from `layout.block(local)`, followed by `length_bits(table, local)`.
+  Record and word-count tables can have different layouts in one segment.
 - `model.decode(record: [u8], mut out: std.bytes.Bytes)` replaces out with one
   JSON object. Walk the local numbers in order to scan a segment.
   `model.append(record: [u8], mut out: std.bytes.Bytes)` appends it instead,
@@ -66,6 +75,49 @@ Inputs are limited to 100 MiB per object and the nesting limit of Blood's JSON
 parser. Unpaired surrogate escapes are errors.
 Checksums detect accidental damage. They do not authenticate files.
 
+## Record layout
+
+The model signature selects the record layout. SICDOCD is written today.
+Records of SICDOCB and SICDOCC models can only be read, and
+`prepared.writes()` says so. Without a model the first four bytes give the
+uncompressed size, as with SICDOCB. In the later layouts two bytes do, and a
+value of 65,535 introduces the full four-byte size. A body as long as the
+uncompressed size stores the original JSON. Each record ends with an
+eight-byte checksum, unless it was written through `model.unsummed()`. Such
+records need a checksum kept by the caller and the same `unsummed()` to read
+them. Damage then gives an error or wrong bytes, never more than the record's
+size says.
+
+The compressed body ends with a four-byte rANS state, whose high byte is
+dropped when zero. The rest of the stream consists of two-byte words, so odd
+lengths identify three-byte states.
+
+One symbol can stand for a whole object. A template has the text of an object
+that comes up often, with holes for the values that vary, which follow as
+symbols of their own. An object or list that's equal to an earlier one in the
+record is written as a copy of it. `templates.blood` describes a template's
+spelling. SICDOCB models have neither.
+
+Most symbols depend on what came before. Learning picks for each path the one
+path, itself or another, whose last symbol says most about the next, and keeps
+a short list of what usually follows each of its symbols. A symbol that isn't
+on the list takes a mark and then its place in the path's whole alphabet
+(`contexts.blood`). Older models have no such lists.
+
+A number of four digits or more that no alphabet has is written as a symbol for
+the text around its digits, followed by the digits (`numbers.blood`). Where the
+first digits aren't evenly spread, as in ids and scores, learning makes them
+part of the symbol.
+
+A word that no alphabet has is spelled out. Each letter's odds depend on the
+two before it (`letters.blood`). In older models they depend on the letter
+before, and the word's length comes first (`older.blood`).
+
+The length table uses one eight-byte directory entry per 32 rows when the
+data offsets fit 34 bits and the table fits 128 MiB. Larger tables and older
+segments use two words per entry. This choice belongs to each table, so
+a merge can copy unchanged records and write a new directory.
+
 ## Training in chunks
 
 Use `sample_size(expected_rows, mean_bytes, budget)` to estimate how many rows
@@ -74,7 +126,7 @@ for reading the current chunk. The estimate depends on the distribution of
 values and keys. Zero means the allowance is too small for training.
 
 Start `let trainer = sic.documents.Trainer.new(n, expected_rows)` with the
-actual sample count. Feed the sample in order with `trainer.add(rows)?` for
+actual sample count, or `rows_to_learn(expected_rows)` if that's fewer. Feed the sample in order with `trainer.add(rows)?` for
 each chunk of JSON strings. Read the same rows in the same order again with
 `trainer.replay(rows)?`. The chunk boundaries may differ. Finish with
 `let bytes = sic.documents.Trainer.finish(move trainer)?`. Each pass must
@@ -87,5 +139,6 @@ per call. Both expect validated objects with duplicate keys resolved. Reuse
 the decode buffer between calls.
 
 When the sample already fits in memory, `learn_for` handles both passes. It
-checks all input rows and trains on a prefix. Its target is 5% of the expected
-collection, clamped to 20,000–200,000 rows or the available sample if smaller.
+takes `rows_to_learn(expected_rows)` rows evenly from the sample: 5% of the
+expected collection, but at least 5,000 and at most 200,000, or the whole
+sample if that's smaller.

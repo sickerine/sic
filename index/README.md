@@ -338,11 +338,19 @@ can skip that work. Merges copy the live vector rows in document order.
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model.
+A model written before SIC.S9.1 is only read. New records do without one until
+there are enough of them, or until the next quiet moment, when the index learns a
+new model once. Merges then write older records with it too, and the older model
+goes when no segment has it anymore.
 The immutable model file belongs to the generation and all its segments.
 
-Segments have no checksum yet. Opening one checks its size, its format and where its
-sections are, not what's in them. So a damaged one can give wrong answers or end the
-server, and a join copies the damage. Shared files and the manifest have one.
+A segment has a checksum of each 16 KB of it. A join compares all it copies and fails with
+the segment's number and the damaged place, so damage never gets into a new segment. The
+damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
+one compares its end, the checksums themselves and the starts of its directories, not the rest:
+that would mean reading the whole index. Searches don't compare anything, so a damaged segment
+can still give wrong answers or end the server. Segments written before SIC.S9.2 have no
+checksums, and a join copies what's damaged in them. Shared files and the manifest have one each.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
@@ -350,8 +358,7 @@ A table cannot change while any lists depend on it. Each detail file belongs
 to one segment and is published in the same manifest with its checksum, which
 covers those of its blocks. Opening it doesn't read the rest.
 A small commit leaves its syncs to the caller's log too, and room for a
-merge counts it. Segments with such lists start with SEV8 and NUV8, which
-older versions refuse to open; all others are as they were.
+merge counts it.
 Updates with unchanged text reuse both records. A merge drops removed
 rows in both files in the same order, and gives a segment that outgrew the
 shared lists its own. For these vectors the document
@@ -377,6 +384,15 @@ merge releases its unpublished files before returning `no_space_left_on_device`.
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
 segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
+
+## Dictionaries
+
+In each group of 32 spellings the lengths come first, then the letters, then the list headers, as
+[dictionary.blood](dictionary.blood) describes bit by bit. In segments before SIC.S9.2 each spelling's lengths,
+letters and list header are together. They stay readable next to new ones, and joining always writes the new layout.
+
+Damage inside a group shows only when it's read or joined: if its lengths can't be right, a search finds no more
+words in that segment.
 
 ## Space on disk
 
