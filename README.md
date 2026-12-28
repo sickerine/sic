@@ -33,12 +33,13 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 | Small and fast, 10.3 million papers | now | goal | still to go |
 |---|---:|---:|---:|
 | on disk per paper | 632 bytes | 400 bytes | 1.6× smaller |
-| a typical search | 17 ms | 3 ms | 5.7× faster |
-| a slow search³ | 76 ms | 15 ms | 5.1× faster |
+| a typical search | 12 ms | 3 ms | 3.9× faster |
+| a slow search³ | 77 ms | 15 ms | 5.1× faster |
 | a typical search, nothing in memory | 193 ms | 25 ms | 7.7× faster |
 | 16 clients at once | 733 a second | 5,000 a second | 6.8× more |
 | processor time to load them | 1,541 s | 700 s | 2.2× less |
-| searches after a few papers were deleted | 3 to 9× slower | 10% slower at most | being fixed |
+| a typical search after deleting 1.7%⁴ | the same | 10% slower at most | reached |
+| a question to `/ask` after deleting 1.7% | 36% slower | 10% slower at most | 1.2× faster |
 
 | All of OpenAlex on a small machine | now | goal | still to go |
 |---|---:|---:|---:|
@@ -46,7 +47,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s.
 
-¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 44 take longer than the limit of 1.5 s, one didn't end within 30 s, and in 4 Meilisearch is the slow one. ³ 95 of 100 take less. These are searches asked for the first time, on one core.
+¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 44 take longer than the limit of 1.5 s, one didn't end within 30 s, and in 4 Meilisearch is the slow one. ³ 95 of 100 take less. These are searches asked for the first time, on one core. ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower, one word is 11% slower.
 
 ## What each can do
 
@@ -285,7 +286,7 @@ sic edd2ed10 and Meilisearch 1.60.1, 2026-12-27, on 4 cores with 8 GB of memory.
 | most memory | **12× less** | **4.6× less** | **5.6× less** |
 | on disk | **24× smaller** | **7.3× smaller** | **14× smaller** |
 
-Processor time, memory and disk are taken when a server has nothing left to do. For sic that is as soon as everything can be searched. Meilisearch worked on for 1.5 s after Hacker News, which isn't counted in its time.
+Processor time, memory and disk are taken when a server has nothing left to do. In Hacker News, checked with 8 threads, sic is busy for 0.8 s more once everything can be searched, which isn't counted in its time. Meilisearch isn't.
 
 Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases, and in 35 for the slow ones (95 of 100 searches take less).
 

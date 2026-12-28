@@ -31,7 +31,7 @@ REQUESTS = [
 TARGETS = ["info", "warn", "off", "error", "INFO", "3", "info,", "meilisearch=", "meili=info", "MEILI=info", "meilisearch=off,info", "tracing_actix_web=warn", "index_scheduler=info", "index_scheduler=info,index_scheduler::scheduler=off",
            "index_scheduler::scheduler::x=info,meilisearch=info", "meilisearch=error,meilisearch=info", "meilisearch[{method}]=info", "info,nope=debug"]
 INSIDE = re.compile(r"Primary key was not specified|document indexing done|Batch failed while doing")
-LENGTH = re.compile(r"(\d\.\d\d|\d\d\.\d|\d\d\d)(ns|µs|ms)")
+LENGTH = re.compile(r"(\d\.\d\d|\d\d\.\d|\d{3,4})(ns|µs|ms)")
 
 FORM = re.compile(r"HTTP request: (ResponseError|DeserrError) \{.*?(?=$|\"\},\"target\")")
 TWICE = re.compile(r"(\x1b\[3m(status_code|error)\x1b.*?)(?: \1)(?=\x1b\[1m\}| \x1b\[3merror)")
