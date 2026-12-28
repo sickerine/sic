@@ -107,7 +107,7 @@ fn read_var(b: [u8], mut at: u64) -> u64 {
     if c < 128 { return c.to_u64() }
     let x: u64 = (c & 127).to_u64()
     let shift: u32 = 7
-    while true {
+    while shift < 64 {
         c = b[at]
         at += 1
         x |= (c & 127).to_u64() << shift
@@ -122,9 +122,9 @@ fn read_var(b: [u8], mut at: u64) -> u64 {
 // A group of numbers starts with the power of ten they were multiplied by to make them whole, or `RAW`.
 // Then for each value
 //   a number   the difference to the one before, the first one zigzagged; or 8 bytes, see `sortable`
-//   a text     a byte with its `Spelling` above 5 bits of how many bytes the key shares with the one
-//              before (31 and a number for more), the length of the rest and the rest, and if it's
-//              spelled otherwise the text's length and the text
+//   a text     a byte with its spelling above 5 bits of how many bytes the key shares with the one
+//              before (31 and a number for more), the length of the rest and the rest, and what
+//              its spelling needs, see spelled.blood
 //   how many documents have it
 //   if the column has several blocks: how many of them it's in, unless one document has it, and
 //              the differences between their numbers; or 0 if it's in most
@@ -145,42 +145,6 @@ const KEYS: u64 = 9
 @inline(always)
 fn kind_after(b: u8) -> u64 { if b >= '0' && b <= '9' { KEYS } else if b >= 'a' && b <= 'z' { KEYS + 1 } else if b >= 128 { KEYS + 2 } else { KEYS + 3 } }
 
-/// How a text follows from its key.
-priv const SAME: u8 = 0
-priv const FIRST: u8 = 1
-priv const WORDS: u8 = 2
-priv const UPPER: u8 = 3
-priv const OTHER: u8 = 4
-
-/// Writes `key` in the given spelling.
-priv fn spell(key: [u8], how: u8, mut out: std.bytes.Bytes) {
-    let from: u64 = out.len()
-    out.push_bytes(key)
-    if how == SAME { return }
-    let to: [u8] = out.slice_mut(from, from + key.len())
-    let start: bool = true
-    for i in 0..to.len() {
-        let c: u8 = to[i]
-        if (how == UPPER || start) && c >= 'a' && c <= 'z' { to[i] = c - 32 }
-        if how == FIRST { return }
-        start = how == WORDS && (c == ' ' || c == '-')
-    }
-}
-
-/// Whether `text` is what [[spell]] writes.
-priv fn is_spelled(key: [u8], how: u8, text: [u8]) -> bool {
-    if key.len != text.len { return false }
-    if how == SAME { return text.eq(key) }
-    let start: bool = true
-    for i in 0..key.len {
-        let c: u8 = key[i]
-        if text[i] != if (how == UPPER || start) && c >= 'a' && c <= 'z' { c - 32 } else { c } { return false }
-        if how == FIRST { return text[1..].eq(key[1..]) }
-        start = how == WORDS && (c == ' ' || c == '-')
-    }
-    true
-}
-
 /// Writes values in order. All of them come twice: first to be measured, and after `start` to be written.
 struct Encoder {
     out: Speller
@@ -195,12 +159,15 @@ struct Encoder {
     ends: Vec<u64>
     lists: Vec<u32>
     before: std.bytes.Bytes
+    room: std.bytes.Bytes
+    turns: Vec<u32>
+    few: Vec<u32>
 }
 
 fn Encoder.new() -> Encoder {
     Encoder {
         out: Speller.new(), blocks: 0, n: 0
-        held: [], counts: [], ends: [], lists: [], before: std.bytes.Bytes.new()
+        held: [], counts: [], ends: [], lists: [], before: std.bytes.Bytes.new(), room: std.bytes.Bytes.new(), turns: [], few: []
     }
 }
 
@@ -285,6 +252,7 @@ fn Encoder.text(mut e: Encoder, key: [u8], text: [u8], count: u32, blocks: [u32]
     let shared: u64 = std.bytes.common_prefix_len(e.before, key)
     let how: u8 = SAME
     while how < OTHER && !is_spelled(key, how, text) { how += 1 }
+    if how == OTHER { how = find_turns(key, text, mut e.turns, mut e.few, mut e.room) }
     e.out.byte(HEADS, (how << 5) | std.num.min(shared, 31).to_u8())
     if shared >= 31 { e.out.number(LENGTH, shared - 31) }
     e.out.number(LENGTH, key.len() - shared)
@@ -292,6 +260,9 @@ fn Encoder.text(mut e: Encoder, key: [u8], text: [u8], count: u32, blocks: [u32]
     if how == OTHER {
         e.out.number(LENGTH, text.len())
         for b in text { e.out.byte(TEXT, b) }
+    } else if how >= TURNED {
+        e.out.number(TEXT, e.turns.len())
+        for i in 0..e.turns.len() { e.out.number(TEXT, (e.turns[i] - if i == 0 { 0 } else { e.turns[i - 1] + 1 }).to_u64()) }
     }
     if e.out.writing { e.having(count, blocks) }
     e.before.clear()
@@ -315,11 +286,13 @@ pub struct Walk {
     priv whole: i64
     /// To read texts faster, see [[Column.hurry]].
     priv quick: Vec<u16>
+    /// The characters to turn, see [[TURNED]].
+    priv turns: Vec<u32>
 }
 
 /// One that isn't anywhere yet.
 pub fn Walk.none() -> Walk {
-    Walk { place: 0, number: 0.0, key: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), count: 0, blocks: [], at: 0, tens: 0, whole: 0, quick: [] }
+    Walk { place: 0, number: 0.0, key: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), count: 0, blocks: [], at: 0, tens: 0, whole: 0, quick: [], turns: [] }
 }
 
 /// The bit where a group starts.
@@ -389,8 +362,10 @@ priv fn Column.read(c: Column, mut w: Walk, spelled: bool = true) {
         if head >> 5 == OTHER {
             n = b.number(LENGTH, mut w.at)
             for _ in 0..n { w.text.push_byte(b.next(TEXT, mut w.at)) }
-        } else if spelled {
-            spell(w.key, head >> 5, mut w.text)
+        } else {
+            w.turns.clear()
+            if head >> 5 >= TURNED { for _ in 0..std.num.min(b.number(TEXT, mut w.at), TURNS) { w.turn(b.number(TEXT, mut w.at)) } }
+            if spelled { w.spell(head >> 5) }
         }
     }
     w.count = b.number(COUNT, mut w.at).to_u32()
@@ -403,6 +378,16 @@ priv fn Column.read(c: Column, mut w: Walk, spelled: bool = true) {
         w.blocks.push(last)
     }
 }
+
+/// Takes in the next character to turn, which has `n` others between it and the one before.
+@inline
+priv fn Walk.turn(mut w: Walk, n: u64) {
+    let last = w.turns.len()
+    w.turns.push(n.to_u32() + if last == 0 { 0 } else { w.turns[last - 1] + 1 })
+}
+
+@inline
+priv fn Walk.spell(mut w: Walk, how: u8) { if how >= JOINED { spell_joined(w.key, how, w.turns, mut w.text) } else { spell(w.key, how, mut w.text) } }
 
 /// The same for a text with what [[Column.hurry]] made.
 priv fn Column.read_quick(c: Column, mut w: Walk, spelled: bool) {
@@ -426,8 +411,10 @@ priv fn Column.read_quick(c: Column, mut w: Walk, spelled: bool) {
     if how == OTHER {
         n = b.number_ahead(q, LENGTH, mut a)
         for _ in 0..n { w.text.push_byte((b.ahead(q, TEXT, mut a) & 255).to_u8()) }
-    } else if spelled {
-        spell(w.key, how, mut w.text)
+    } else {
+        w.turns.clear()
+        if how >= TURNED { for _ in 0..std.num.min(b.number_ahead(q, TEXT, mut a), TURNS) { w.turn(b.number_ahead(q, TEXT, mut a)) } }
+        if spelled { w.spell(how) }
     }
     w.count = b.number_ahead(q, COUNT, mut a).to_u32()
     w.blocks.clear()
@@ -519,6 +506,8 @@ priv fn Column.pass_to(c: Column, mut w: Walk, key: [u8]) -> bool {
         }
         if (head & 255) >> 5 == OTHER.to_u64() {
             for _ in 0..b.number_ahead(q, LENGTH, mut a) { let _ = b.ahead(q, TEXT, mut a) }
+        } else if (head & 255) >> 5 >= TURNED.to_u64() {
+            for _ in 0..std.num.min(b.number_ahead(q, TEXT, mut a), TURNS) { let _ = b.number_ahead(q, TEXT, mut a) }
         }
         w.count = b.number_ahead(q, COUNT, mut a).to_u32()
         if many { for _ in 0..if w.count > 1 { b.number_ahead(q, MANY, mut a) } else { 1 } { let _ = b.number_ahead(q, WHERE, mut a) } }

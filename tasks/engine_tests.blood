@@ -904,6 +904,126 @@ test "a start after a kill that came between moving a log into place and syncing
     }
 }
 
+test "on a full disk an index can be deleted, however many deletions of documents came before" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        for i in 0..4 { send(e, if i == 3 { "books" } else { "films" }, i, long_text(rng.next()))? }
+        while e.step()? { }
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 + rng.below(4096) })
+        // Of both indexes, for what's about the one that goes is done with its deletion.
+        let deletions: u64 = 0
+        for count in [1000u64, 100, 10, 1] {
+            loop {
+                let keys: Vec<str> = ["$i-${rng.next()}" for i in 0..count]
+                match try e.enqueue(.Delete { index: if deletions % 2 == 0 { "books" } else { "films" }, keys }, .None) {
+                    .Ok(_) => deletions += 1,
+                    .Err(x) => {
+                        assert x.code == "no_space_left_on_device"
+                        break
+                    },
+                }
+            }
+        }
+        assert deletions > 0
+        if rng.below(2) == 0 {
+            let next = Engine.open(options)?
+            std.mem.swap(mut next, mut e)
+            Engine.close(move next)
+        }
+        let uid: u32 = e.next_uid()
+        let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
+        while e.step()? { }
+        assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"") && e.entry("films") is .None && e.entry("books") is .Some(_)
+    }
+}
+
+/// Puts back what `whole_tree` found in `/data`.
+priv fn put_tree(files: std.OrderedMap<str, Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("/data")?
+    std.sys.Fs.make_dir_all("/data")?
+    for (path, bytes) in files.entries() { if path.ends_with("/") { std.sys.Fs.make_dir_all(path)? } else { std.sys.Fs.write(path, bytes)? } }
+}
+
+/// How many commits in the log tell only what changed, and how many tell everything.
+priv fn told_commits(e: Engine) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let all: Vec<std.bytes.Bytes> = Shared.with_mutex(e.ledger.queue) { mut q => q.commits_of(0)? }
+    let brief: u64 = all.filter({ r => std.bytes.load_u32_le(r, 8) >> 31 == 1 }).len()
+    (brief, all.len() - brief)
+}
+
+test "cut off anywhere in its last records, the log gives a state that was there" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // What the log's end was and what the index had after each upload.
+        let states: Vec<(u64, Vec<(str, str)>)> = []
+        {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            for i in 0..9 {
+                send(e, "films", rng.below(5), "word$i")?
+                while e.step()? { }
+                states.push((e.ledger.size().0, contents(e, "films")?))
+            }
+            assert told_commits(e)?.0 >= 5
+        }
+        // It says up to where the log was safe, and that isn't cut off by any crash.
+        std.sys.Fs.remove("/data/attempt")?
+        let files = whole_tree("/data")?
+        let log: Vec<u8> = files.get("/data/log")?
+        let cut: u64 = states[6].0 + rng.below(9)
+        while cut <= states[8].0 {
+            put_tree(files)?
+            std.sys.Fs.write("/data/log", log[0..cut].to_vec())?
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            let there = contents(e, "films")?
+            assert states[6..9].any({ s => s.1 == there })
+            assert !states[6..9].any({ s => s.0 <= cut && s.1 != there }) || states[7..9].any({ s => s.1 == there })
+            assert cut < states[8].0 || there == states[8].1
+            cut += 9
+        }
+    }
+}
+
+test "a folder of an older version is taken over with all it has, and from then on says that it's a newer one's" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let there: Vec<(str, str)> = {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            Shared.with_mutex(e.shelf) { mut s => s.brief = false }
+            for i in 0..5 {
+                send(e, "films", i % 3, "word$i")?
+                while e.step()? { }
+            }
+            assert told_commits(e)?.0 == 0 && told_commits(e)?.1 > 0
+            contents(e, "films")?
+        }
+        std.sys.Fs.remove("/data/attempt")?
+        std.sys.Fs.write("/data/VERSION", std.bytes.of_str("sic 1\n"))?
+        // Before, a log began with its first record.
+        let log: Vec<u8> = std.sys.Fs.read("/data/log")?
+        std.sys.Fs.write("/data/log", log[TITLE.len()..log.len()].to_vec())?
+        for again in [false, true] {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            assert std.sys.Fs.read("/data/VERSION")? == std.bytes.of_str("sic 2\n")
+            let now: Vec<u8> = std.sys.Fs.read("/data/log")?
+            assert now[0..TITLE.len()] == std.bytes.of_str(TITLE)
+            if !again {
+                assert contents(e, "films")? == there
+                send(e, "films", 9, "more")?
+                while e.step()? { }
+                assert told_commits(e)?.0 > 0
+            } else { assert contents(e, "films")?.len() == there.len() + 1 }
+        }
+    }
+}
+
 /// Everything in a directory: the names, those of directories with a `/` at the end, and what's in the files.
 priv fn whole_tree(dir: str) -> std.OrderedMap<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
@@ -935,7 +1055,7 @@ test "a start refuses a log that lacks something it had, and changes nothing" (s
         }
         let log: Vec<u8> = std.sys.Fs.read("/data/log")?
         let reached: u64 = options.last_attempt().safe
-        let (end, safe, told_at, starts): (u64, u64, u64, Vec<u64>) = (0, 0, 0, [])
+        let (end, safe, told_at, starts): (u64, u64, u64, Vec<u64>) = (TITLE.len(), 0, 0, [])
         loop {
             let before: u64 = end
             let .Some((from, _)) = next_record(log, mut end) else { break }
@@ -1514,15 +1634,6 @@ priv fn keys_end(e: Engine, uids: [str], all: [(str, bool)]) needs { std.sys.Clo
         let good = match try e.authorize(.Some(member_text(k, "key")), "search", .Some("a")) { .Ok(_) => true, .Err(_) => false }
         assert good == all[i].1
     }
-}
-
-test "an address is wrong as a browser would say, whatever letters it has" {
-    for (url, why) in [
-        ("http://localhost:7700", ""), ("mailto:x", ""), ("http://é.fr/ü", ""), ("http://u:é@h", ""), ("nope", "relative URL without a base"), ("é:x", "relative URL without a base")
-        ("http://", "empty host"), ("http://é:x", "invalid port number"), ("http://x:65536", "invalid port number"), ("http://a b", "invalid international domain name")
-        ("http://[::1]:80", ""), ("http://[::1]x", "invalid IPv6 address"), ("http://[é]", "invalid IPv6 address"), ("http://1.2.3", ""), ("http://1.2.3.256", "invalid IPv4 address")
-        ("http://4294967295", ""), ("http://4294967296", "invalid IPv4 address"), ("http://a.0x", "invalid IPv4 address"), ("http://a.0xg", "")
-    ] { assert (url_flaw(url) ?? "") == why }
 }
 
 /// The list a page has.
