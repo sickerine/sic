@@ -32,6 +32,13 @@ priv struct Block {
     vectors: Vec<sic.vector.Writer>
 }
 
+/// Reads one block of each run, always the one at the same place among them. So nobody else is at its words, and what
+/// they looked up in dictionaries is there for the next run without a lock.
+struct BlockReader {
+    words: sic.text.Words
+    block: Option<Result<Block, Error>> = .None
+}
+
 // In a run of new documents the rows only own their keys and numbers.
 // Until the run is accepted the source lines are available for a retry.
 struct Lines {
@@ -45,7 +52,7 @@ fn Lines.line(lines: Lines, i: u64) -> [u8] from { lines } {
 }
 
 priv fn read_block(rows: [Row], start: u64, end: u64, info: Manifest, model: sic.documents.Model,
-    symbols: sic.documents.Symbols, written: sic.documents.Written, input: Option<Lines>, encode: bool = true)
+    symbols: sic.documents.Symbols, written: sic.documents.Written, input: Option<Lines>, mut kept: sic.text.Words, encode: bool = true)
     -> Block fails { Error } {
     let m = Manifest.new()
     m.settings = info.settings.clone()
@@ -53,6 +60,7 @@ priv fn read_block(rows: [Row], start: u64, end: u64, info: Manifest, model: sic
     m.counts = Vec.filled<u64>(m.names.len(), 0)
     let fields = Fields.new(m.names)
     let x = Extract.new(m.settings)?
+    std.mem.swap(mut x.inverted.words, mut kept)
     x.fresh = input.is_some()
     let top: Vec<u16> = []
     let records = Records {}
@@ -104,6 +112,8 @@ priv fn read_block(rows: [Row], start: u64, end: u64, info: Manifest, model: sic
         } else { records.add(mut encoder, model, symbols, json)? }
     }
     for i in 0..x.columns.len() { x.columns[i].end() }
+    std.mem.swap(mut x.inverted.words, mut kept)
+    kept.rest()
     let words = x.inverted.sort()
     let Manifest { names, counts, .. } = move m
     let Extract { numbers, columns, vectors, shapes, unused, .. } = move x
@@ -113,27 +123,31 @@ priv fn read_block(rows: [Row], start: u64, end: u64, info: Manifest, model: sic
 /// How many rows of an empty index are read for their names alone.
 priv const NAMING: u64 = 64
 
-priv fn blocks(rows: [Row], mut st: Generation, mut fields: Fields, symbols: sic.documents.Symbols, written: sic.documents.Written, input: Option<Lines>)
+priv fn blocks(rows: [Row], mut st: Generation, mut fields: Fields, symbols: sic.documents.Symbols, written: sic.documents.Written, input: Option<Lines>, mut readers: Vec<BlockReader>)
     -> Vec<Block> needs { std.tasks.Tasks } fails { Error } {
     let width = if st.info.settings.embedders == "{}" && !st.info.settings.geojson() { std.tasks.Tasks.width() } else { 1u64 }
     let n = std.num.min(width, std.num.max(1u64, rows.len() / 128))
+    while readers.len() < n { readers.push(BlockReader { words: sic.text.Words.new() }) }
     if st.info.pieces.is_empty() && rows.len() > NAMING {
         // The first rows have nearly all names. Numbered before the rest is read, they are the same for all workers.
         let some = {
             let model = st.model()?
-            read_block(rows, 0, NAMING, st.info, model, symbols, written, input, false)?
+            read_block(rows, 0, NAMING, st.info, model, symbols, written, input, mut readers[0].words, false)?
         }
         for id in some.top { let _ = fields.id(mut st.info, some.names[id.to_u64()])? }
         for name in some.names { let _ = fields.id(mut st.info, name)? }
     }
     let known = st.info.names.len()
-    let done = {
+    {
         let model = st.model()?
         let info = st.info
-        std.tasks.run_workers(n) { i =>
-            try read_block(rows, rows.len() * i / n, rows.len() * (i + 1) / n, info, model, symbols, written, input)
+        std.tasks.par_for_chunks_mut(mut readers[..n], 1) { i, mut own =>
+            own[0].block = .Some(try read_block(rows, rows.len() * i / n, rows.len() * (i + 1) / n, info, model, symbols, written, input, mut own[0].words))
         }
     }
+    // Taken from the readers all at once, so that none stays there when one has failed.
+    let done: Vec<Result<Block, Error>> = []
+    for i in 0..n { if std.mem.replace(mut readers[i].block, Option<Result<Block, Error>>.None) is .Some(answer) { done.push(move answer) } }
     let result: Vec<Block> = []
     for answer in move done {
         let b = match move answer { .Ok(block) => move block, .Err(e) => fail e }
@@ -144,7 +158,7 @@ priv fn blocks(rows: [Row], mut st: Generation, mut fields: Fields, symbols: sic
     for i in 0..result.len() {
         if result[i].top.any({ id => fields.ids.lookup(result[i].names[id.to_u64()]) != .Some(id) }) {
             // The records have their fields in another order too.
-            result[i] = read_block(rows, rows.len() * i / n, rows.len() * (i + 1) / n, st.info, st.model()?, symbols, written, input)?
+            result[i] = read_block(rows, rows.len() * i / n, rows.len() * (i + 1) / n, st.info, st.model()?, symbols, written, input, mut readers[i].words)?
         }
         let same = true
         for j in known..result[i].names.len() {
@@ -158,7 +172,8 @@ priv fn blocks(rows: [Row], mut st: Generation, mut fields: Fields, symbols: sic
             let model = st.model()?
             let info = st.info
             std.tasks.run_workers(moved.len()) { k =>
-                try read_block(rows, rows.len() * moved[k] / n, rows.len() * (moved[k] + 1) / n, info, model, symbols, written, input, false)
+                let words = sic.text.Words.new()
+                try read_block(rows, rows.len() * moved[k] / n, rows.len() * (moved[k] + 1) / n, info, model, symbols, written, input, mut words, false)
             }
         }
         let k = 0u64
@@ -198,14 +213,14 @@ priv fn columns(blocks: [Block], docs: u32) -> Vec<EncodedColumn> needs { std.ta
     })
 }
 
-fn extract(rows: [Row], mut st: Generation, mut fields: Fields, mut symbols: sic.documents.Symbols, move written: sic.documents.Written = sic.documents.Written.new(), input: Option<Lines> = .None)
+fn extract(rows: [Row], mut st: Generation, mut fields: Fields, mut symbols: sic.documents.Symbols, mut readers: Vec<BlockReader>, move written: sic.documents.Written = sic.documents.Written.new(), input: Option<Lines> = .None)
     -> Parts needs { std.tasks.Tasks } fails { Error } {
     let bytes = match input { .Some(lines) => lines.text.len(), .None => 0u64 }
     for row in rows { bytes += row.text.len() }
     symbols.prepare(st.model()?, bytes)
     // The run may have brought a new model.
     let written = written.only(st.writing_model())
-    let all = blocks(rows, mut st, mut fields, symbols, written, input)?
+    let all = blocks(rows, mut st, mut fields, symbols, written, input, mut readers)?
     let parts = Parts { written: move written }
     parts.columns = columns(all, rows.len().to_u32())
     parts.words = merge_words(all, st.info)
