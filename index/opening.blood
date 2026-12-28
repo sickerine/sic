@@ -1,0 +1,92 @@
+namespace sic.index
+
+// Opening an index checks the ends of its segments, and in each the pages of some 300 common beginnings.
+// On a cold disk each would be a wait of its own, so they're requested in all segments at once. Nothing
+// has been checked here yet: a damaged file only leads to wrong requests or to none.
+
+// The end of a segment's words holds the directory that stays in memory, some 30 KB in one of 3 GB.
+priv const END: u64 = 64 << 10
+// Longer shared files are read in order, which the kernel sees by itself.
+priv const SHARED: u64 = 16 << 20
+
+/// Requests what opening an index reads of its files.
+fn ask_for_checks(dir: str, info: Manifest) needs { std.sys.Fs } {
+    if !std.os.linux() { return }
+    for a in info.assets {
+        if a.bytes > SHARED { continue }
+        let .Ok(fd) = try std.sys.Fs.open(asset_path(dir, a.id), .Read) else { continue }
+        ask(fd, 0, a.bytes)
+        std.sys.Fs.close_quiet(move fd)
+    }
+    let maps: Vec<std.ReadMap> = Vec.new_linear()
+    defer maps.drain_with { move m => unmap(move m) }
+    let files: Vec<std.os.Fd> = Vec.new_linear()
+    defer files.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+    let rows: Vec<u32> = []
+    for p in info.pieces {
+        let path = segment_path(dir, p.id)
+        let .Ok(map) = try map_file(path) else { continue }
+        maps.push_linear(move map)
+        let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return }
+        ask(fd, p.bytes.saturating_sub(END), p.bytes)
+        files.push_linear(move fd)
+        rows.push(p.docs)
+    }
+    // Each step reads what the one before has requested.
+    for step in 0..3 {
+        for i in 0..rows.len() {
+            checked_at(maps[i].view_of(), rows[i], step) { from, to => ask(files[i], from, to) }
+        }
+    }
+}
+
+// The places that `Piece.check` reads, in the order in which one tells the next.
+fn checked_at(file: [u8], rows: u32, step: u64, emit: (u64, u64) -> ()) {
+    let n = file.len()
+    if n < FOOTER { return }
+    let columns = std.bytes.load_u64_le(file, n - FOOTER + 8)
+    let words = std.bytes.load_u64_le(file, n - FOOTER + 16)
+    let vectors = std.bytes.load_u64_le(file, n - FOOTER + 24)
+    if vectors > n - FOOTER || words > vectors || vectors - words < WORD_FOOTER + 24 || columns > words { return }
+    if step == 0 {
+        // The keys, the end of the records and the directory of the beginnings.
+        emit(0, std.num.min(4096, n))
+        emit(columns.saturating_sub(8), columns)
+        emit(words, std.num.min(words + 8192, vectors))
+        if vectors < n - FOOTER { emit(vectors.saturating_sub(END), vectors) }
+        return
+    }
+    let d = dictionary(file[words..vectors])
+    if d.lengths > d.docs || d.docs > d.bytes.len() { return }
+    if step == 1 {
+        emit(words + d.lengths, words + std.num.min(d.lengths + 4096, d.docs))
+        // The end of the records tells where the table of their lengths begins.
+        let documents = std.bytes.load_u64_le(file, n - FOOTER)
+        if documents <= columns && columns - documents >= 8 {
+            let table = std.bytes.load_u64_le(file, columns - 8)
+            if table < columns - documents { emit(documents + table, documents + table + 8) }
+        }
+        return
+    }
+    if (try sic.documents.length_bits(d.bytes[d.lengths..d.docs], 0)) is .Ok((from, to)) { emit(words + d.lengths + from, words + d.lengths + to) }
+    let planes = std.bytes.load_u16_le(d.bytes, 2).to_u64()
+    let count = load32(d.bytes, 4)
+    if 8 + 8 * (1 + planes) * count > d.lengths { return }
+    let table = 4 * ((rows.to_u64() + 65535) >> 16)
+    let from: u64 = 0
+    let to: u64 = 0
+    for i in 0..count {
+        for j in 0..planes {
+            let code = std.bytes.load_u64_le(d.bytes, 8 + 8 * (1 + planes) * i + 8 + 8 * j)
+            let start = code >> 1
+            if code & 1 == 0 || start >= d.lengths { continue }
+            // Those on the same page or the next go together.
+            if start < from || start > to + 4096 {
+                if to != 0 { emit(words + from, words + to) }
+                from = start
+            }
+            to = start + table
+        }
+    }
+    if to != 0 { emit(words + from, words + to) }
+}
