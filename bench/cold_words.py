@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare two releases on cold and warm one-word searches. Linux, no root.
 
-    python3 bench/cold_words.py STORE WORK BEFORE AFTER
+    python3 bench/cold_words.py STORE WORK BEFORE AFTER [--questions FILE]
 
 STORE is the stopped OpenAlex database with the docs index. Run only while nobody
 else uses its files. WORK must be on the same disk. Both servers open private copies
@@ -18,7 +18,6 @@ from once import copy
 
 TURNS = 6
 PAGE = mmap.PAGESIZE
-QUERIES = Path(__file__).with_suffix(".json")
 BLOCK = ("block:block_rq_issue", "block:block_rq_complete")
 
 
@@ -217,6 +216,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("store", "work", "before", "after"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--questions", type=Path, default=Path(__file__).with_suffix(".json"))
     args = parser.parse_args()
     source, work = args.store.resolve(), args.work.resolve()
     if source == work or source in work.parents or not (source / "indexes/0").is_dir():
@@ -224,7 +224,7 @@ def main():
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     work.mkdir(parents=True, exist_ok=True)
     programs = args.before.resolve(), args.after.resolve()
-    questions = json.loads(QUERIES.read_text())
+    questions = json.loads(args.questions.read_text())
     store = Store(str(source))
     store.starts = {p: v for p, v in store.starts.items() if p.endswith((".seg", ".part"))}
     if not store.starts or (source / "indexes/0/joining").exists():
