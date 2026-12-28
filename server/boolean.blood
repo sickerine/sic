@@ -58,9 +58,16 @@ fn Subject.by_boolean(s: Subject, app: App, clause: sic.bm25.Clause, q: sic.rank
         return Finding { answer: sic.rank.Answer { hits: [hit_of(h) for h in found.hits[std.num.min(from, found.hits.len())..]], total: found.total } }
     }
     let matches = sic.bm25.matches(snapshot, clause, finder, app.searches)
+    // Which documents have a value of one before them depends on the order. If none has several values, their number doesn't.
+    let in_order = q.distinct is .Some(field) && (all || sic.filter.Seen.new(snapshot, field).several(snapshot))
+    if ranked && in_order {
+        let (hits, kept, total) = s.best(app, clause, finder, matches, q.distinct, from, to, true)
+        if all && kept is .Some(apart) { if alone { some.filter = .Some(apart) } else { apart.each(snapshot) { w, d => some.add(w, d) } } }
+        return Finding { answer: sic.rank.Answer { hits, total } }
+    }
     let memory = sic.filter.Memory.new()
     defer sic.filter.Memory.close(move memory)
-    let source: sic.rank.Reader<Lens> = sic.rank.Reader { snapshot, tokenizer: s.tuned.splitter, columns: Lens { filter: .Some(matches.clone()), found: memory, sort } }
+    let source: sic.rank.Reader<Lens> = sic.rank.Reader { snapshot, tokenizer: s.tuned.splitter, columns: Lens { filter: .Some(matches.clone()), found: memory, sort, in_order } }
     let rank = s.tuned.rank.clone()
     // Running out of time would change the order.
     rank.cutoff_ms = .None
@@ -71,6 +78,11 @@ fn Subject.by_boolean(s: Subject, app: App, clause: sic.bm25.Clause, q: sic.rank
         // Values are only counted for pages with numbers.
         plain.page = .Some(1)
         plain.per_page = .Some(std.num.max(to, 1))
+        // Distances are ranked instead of listed, and only as far as the page goes.
+        if in_order && q.sort.any({ rule => rule.starts_with("_geoPoint(") }) {
+            rank.maximum = std.num.max(matches.estimate(snapshot), 1)
+            plain.per_page = .Some(rank.maximum)
+        }
     }
     let kept: Option<sic.filter.Finder> = .Some(matches.clone())
     let answer = sic.rank.Answer {}
@@ -81,28 +93,54 @@ fn Subject.by_boolean(s: Subject, app: App, clause: sic.bm25.Clause, q: sic.rank
         if q.distinct is .Some(_) { answer.hits = answer.hits.slice(std.num.min(from, answer.hits.len()), std.num.min(to, answer.hits.len())) }
     }
     if q.distinct is .None { answer.total = matches.estimate(snapshot) }
-    if ranked && from < to { answer.hits = s.best(app, clause, finder, q.distinct, from, to) }
+    if ranked && from < to { answer.hits = s.best(app, clause, finder, matches, q.distinct, from, to, false).0 }
     if all && kept is .Some(f) { if alone { some.filter = .Some(f) } else { f.each(snapshot) { w, docs => some.add(w, docs) } } }
     Finding { answer }
 }
 
-/// The hits from one place in the order of relevance up to another, each distinct value once.
-priv fn Subject.best(s: Subject, app: App, clause: sic.bm25.Clause, finder: Option<sic.filter.Finder>, distinct: Option<str>, from: u64, to: u64) -> Vec<sic.rank.Hit> needs { std.sys.Fs, std.tasks.Tasks } {
+/// The most hits to ask for at once.
+priv const AT_ONCE: u64 = 1 << 22
+
+/// Up to how many values in a segment the best documents of all of them are looked for a few at a time.
+priv const FEW_VALUES: u64 = 1 << 16
+
+/// The hits from one place in the order of relevance up to another, each distinct value once. If `every` document that counts is
+/// wanted, also what finds them, and how many there are. `matches` finds what the clause and the filter do.
+priv fn Subject.best(s: Subject, app: App, clause: sic.bm25.Clause, finder: Option<sic.filter.Finder>, matches: sic.filter.Finder, distinct: Option<str>, from: u64, to: u64, every: bool) -> (Vec<sic.rank.Hit>, Option<sic.filter.Finder>, u64) needs { std.sys.Fs, std.tasks.Tasks } {
     let snapshot: view sic.index.Snapshot = s.reader.snapshot
-    let k = to
-    loop {
-        let found = app.questions.find(snapshot, clause, finder, k, app.searches)
-        let out: Vec<sic.rank.Hit> = []
-        let seen = if distinct is .Some(field) { sic.filter.Seen.new(snapshot, field) } else { sic.filter.Seen.none() }
+    let seen = if distinct is .Some(field) { sic.filter.Seen.new(snapshot, field) } else { sic.filter.Seen.none() }
+    // Those without a value, which aren't found out by it.
+    let (hits, n, blank) = (Vec.new<sic.rank.Hit>(), 0u64, Vec.new<u32>())
+    let (left, k, more) = (finder.clone(), to, true)
+    while more && n < to {
+        let found = app.questions.find(snapshot, clause, left, k, app.searches)
         for h in found.hits {
-            if out.len() == to { break }
             if seen.has(snapshot, h.doc) { continue }
-            let _ = seen.add(snapshot, h.doc)
-            out.push(hit_of(h))
+            if !seen.add(snapshot, h.doc) { blank.push(h.doc) }
+            if n >= from && n < to { hits.push(hit_of(h)) }
+            n += 1
+            if !every && n == to { return (hits, .None, n) }
         }
-        if out.len() == to || found.hits.len() < k { return out.slice(std.num.min(from, out.len()), out.len()) }
-        k = std.u64.saturating_mul(k, 8)
+        more = found.total > k
+        // However many have the values of those so far, they aren't asked for again.
+        if more { left = .Some(seen.others(snapshot, matches).without(sic.filter.Finder.of(snapshot, blank))) }
+        k = std.num.min(std.u64.saturating_mul(k, 8), AT_ONCE)
     }
+    if !every { return (hits, .None, n) }
+    // Behind the hits only the first one of each value is left to be found. With few values that takes a few of the best documents,
+    // as each time all that have one of theirs are out.
+    let valued = seen.valued(snapshot, matches)
+    let values = seen.largest(snapshot)
+    k = if values <= FEW_VALUES { std.num.max(values * 4, 1) } else { AT_ONCE }
+    while more {
+        let found = app.questions.find(snapshot, clause, .Some(seen.others(snapshot, valued)), k, app.searches)
+        for h in found.hits { if !seen.has(snapshot, h.doc) { let _ = seen.add(snapshot, h.doc) } }
+        more = found.total > k
+        k = std.num.min(std.u64.saturating_mul(k, 8), AT_ONCE)
+    }
+    let others = matches.without(valued)
+    let total = seen.docs.len() + sic.filter.count_found(snapshot, others)
+    (hits, .Some(others.or(sic.filter.Finder.of(snapshot, seen.docs))), total)
 }
 
 priv fn hit_of(h: sic.bm25.Hit) -> sic.rank.Hit { sic.rank.Hit { doc: h.doc, score: h.score.to_f64(), details: [] } }
