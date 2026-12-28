@@ -99,6 +99,8 @@ def meilisearch():
     out = [f"sic {all['sic']} and Meilisearch 1.60.1, {all['date']}, on 4 cores with 8 GB of memory. Medians of {all['rounds']} rounds in turns.",
            table(["sic answers a typical search", *sets], [[text, *(than(s["sic"][k][0], s["meilisearch"][k][0]) for s in sets.values())] for k, text in KINDS.items()]),
            table(["sic loads", *sets], [[text, *(than(s["sic"][k], s["meilisearch"][k], WORDS[text]) for s in sets.values())] for k, (text, _, _) in LOADS.items()]),
+           "Processor time, memory and disk are taken when a server has nothing left to do. For sic that is as soon as everything can be searched. "
+           "Meilisearch worked on for 1.5 s after Hacker News, which isn't counted in its time.",
            f"Typical is the middle one of 200 searches. sic is faster there in {won[0]} of {len(sets) * len(KINDS)} cases, and in {won[1]} for the slow ones (95 of 100 searches take less)."]
     for name, s in sets.items():
         o, m = s["meilisearch"], s["sic"]
@@ -122,11 +124,16 @@ WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 a
 
 
 def against(searches):
-    """sic and Elasticsearch: how they compare in each kind of search, and all numbers."""
+    """sic and Elasticsearch: how they compare in each kind of search, and all numbers. A way that a kind doesn't have is left out."""
     rows = searches.items()
+
+    def cell(r, w):
+        if w not in r["sic"]:
+            return "–"
+        return than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed")
     return (table(["sic answers a typical search", *WAYS.values()],
-                  [[name, *(than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed") for w in WAYS)] for name, r in rows]),
-            folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows]) for w, text in WAYS.items() if w != "clients"),
+                  [[name, *(cell(r, w) for w in WAYS)] for name, r in rows]),
+            folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in WAYS.items() if w != "clients"),
                    table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)])))
 
 

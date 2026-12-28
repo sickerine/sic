@@ -18,7 +18,7 @@ import argparse, bisect, collections, ctypes, glob, http.client, json, mmap, os,
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "engines"))
 import machine
-from bench import SETS, questions
+from bench import SETS, clock, questions
 
 FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8"}
 SHIM = """
@@ -211,10 +211,10 @@ def together(program, store, index, asked):
         for kind, bodies in asked.items():
             for body in bodies:
                 machine.evict(store.folder, server.group)
-                before, began = server.group.read(), time.monotonic()
+                before, began, start = server.group.read(), time.monotonic(), clock()
                 server.search(index, body)
-                ended = time.monotonic()
-                log.append((kind, began, ended, *(b - a for a, b in zip(before, server.group.read()))))
+                took, ended = clock() - start, time.monotonic()
+                log.append((kind, began, ended, took * 1000, *(b - a for a, b in zip(before, server.group.read()))))
         events = []
         for w in watch.events("pid,time,event,trace"):
             # 812 1234.567890: block:block_bio_queue: 8,48 RA 123456 + 256 [sic]
@@ -226,8 +226,8 @@ def together(program, store, index, asked):
         server.close()
     events.sort()
     times, out = [e[0] for e in events], {}
-    for kind, began, ended, size, reads in log:
-        out.setdefault(kind, []).append(((ended - began) * 1000, size, reads, rounds(events[bisect.bisect(times, began):bisect.bisect(times, ended)], ours)))
+    for kind, began, ended, ms, size, reads in log:
+        out.setdefault(kind, []).append((ms, size, reads, rounds(events[bisect.bisect(times, began):bisect.bisect(times, ended)], ours)))
     return out
 
 

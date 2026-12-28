@@ -14,6 +14,8 @@ blood build --release sic.server.main -o ./sic-server
 ./sic-server --db-path data --http-addr 127.0.0.1:7700
 ```
 
+On x86-64 that build needs a processor with AVX2, as nearly all of the last ten years have. With `BLOOD_CPU=native` in front it's for the one you have; if that has AVX-512, the models for search by meaning run about three times as fast.
+
 The options and the API are those of Meilisearch, so its [documentation](https://www.meilisearch.com/docs) and its SDKs apply.
 
 ## Test
@@ -23,7 +25,7 @@ blood check
 blood test --release
 ```
 
-Both have to pass on every commit. [conformance/README.md](conformance/README.md) says how to compare a build with Meilisearch, and `bench/bench.py` measures one.
+Both have to pass on every commit. [conformance/README.md](conformance/README.md) says how to compare a build with Meilisearch, and `bench/bench.py` measures one. `bench/count.py` counts the processor's instructions of two builds, which shows a slower kind of search even on a busy machine. On GitHub the workflow Checks does that for a branch's last commit against the one before, if it's run with `count`.
 
 ## Before you change something
 
