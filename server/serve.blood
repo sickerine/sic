@@ -80,6 +80,8 @@ struct Parked {
     arrival: Option<Arrival> = .None
     rx: std.bytes.Bytes
     out: std.bytes.Bytes
+    /// How much of `out` has been sent.
+    sent: u64 = 0
     close: bool
     /// Whether what's been read may hold a whole request.
     ready: bool
@@ -316,6 +318,7 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
     let ready = false
     let due: Option<u64> = .None
     let since: Option<u64> = .None
+    let sent: u64 = 0
     if move held is .Some(p) {
         if p.arrival is .Some(_) {
             let _ = patient.send(move Job { socket, rx: move p.rx, arrival: move p.arrival })
@@ -323,14 +326,15 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
         }
         rx = move p.rx
         out = move p.out
+        sent = p.sent
         close = p.close
         ready = p.ready
         due = p.due
         since = p.since
     }
     if out.len() > 0 {
-        if !send(fd, mut out) { return .Close }
-        if out.len() > 0 || close { return app.settle(socket, mut rx, mut out, close, ready) }
+        if !send_on(fd, mut out, mut sent) { return .Close }
+        if out.len() > 0 || close { return app.settle(socket, mut rx, mut out, close, ready, .None, sent) }
     } else if !ready {
         // One read is enough: if there's more, the socket is ready again at once.
         let n = try { std.sys.Net.recv_upto(fd, mut rx, READ)? } catch {
@@ -377,7 +381,7 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
         }
     }
     rx.consume(at)
-    if out.len() > 0 && !send(fd, mut out) { return .Close }
+    if out.len() > 0 && !send_on(fd, mut out, mut sent) { return .Close }
     // While an answer waits to be read, no request is waited for.
     if !begun || out.len() > 0 { due = .None } else {
         let now = std.sys.Clock.now()
@@ -389,7 +393,7 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
         }
         due = .Some(end)
     }
-    app.settle(socket, mut rx, mut out, close, false, due)
+    app.settle(socket, mut rx, mut out, close, false, due, sent)
 }
 
 /// Where a request ends, or nothing if a patient thread has to take in its body.
@@ -398,14 +402,17 @@ fn Head.quick_end(h: Head) -> Option<u64> { if h.chunked || h.packed || h.length
 /// Leaves a connection to a patient thread, from the request that begins at `at`. A whole search counts as one that waits, and has since then.
 priv fn App.hand_over(app: App, fd: std.os.Fd, socket: i32, at: u64, since: Option<u64>, patient: std.sync.Sink<Job>, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Next needs { std.sys.Net, std.sys.Clock } {
     rx.consume(at)
-    if !send(fd, mut out) { return .Close }
+    let sent: u64 = 0
+    if !send_on(fd, mut out, mut sent) { return .Close }
+    // The answers to earlier requests go first.
+    if out.len() > 0 { return app.settle(socket, mut rx, mut out, false, true, .None, sent) }
     if since is .Some(_) { let _ = app.waiting.fetch_add(1, .Relaxed) }
     let _ = patient.send(move Job { socket, rx: std.mem.replace(mut rx, move std.bytes.Bytes.new()), since })
     .Elsewhere
 }
 
 /// Sets aside what a connection still has to read or write, if anything. `due` is when the head that has begun has to be there.
-fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, close: bool, ready: bool, due: Option<u64> = .None) -> Next {
+fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, close: bool, ready: bool, due: Option<u64> = .None, sent: u64 = 0) -> Next {
     if out.len() == 0 && close { return .Close }
     if out.len() == 0 && rx.len() == 0 && due is .None { return .Wait { watch: Watch { socket, tag: socket.to_u64() } } }
     // There's always room to write when nothing waits to be written, so this one is back at once.
@@ -413,6 +420,7 @@ fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes
     let p = Parked {
         rx: std.mem.replace(mut rx, move std.bytes.Bytes.new())
         out: std.mem.replace(mut out, move std.bytes.Bytes.new())
+        sent
         close
         ready
         due
@@ -422,15 +430,25 @@ fn App.settle(app: App, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes
 
 /// Sends as much as the socket takes and keeps the rest. False if the connection is gone.
 priv fn send(fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-    let at: u64 = 0
+    let sent: u64 = 0
+    let alive = send_on(fd, mut out, mut sent)
+    out.consume(sent)
+    alive
+}
+
+/// The same from `sent` on. A long rest stays where it is, for moving it each time takes longer than sending it.
+priv fn send_on(fd: std.os.Fd, mut out: std.bytes.Bytes, mut sent: u64) -> bool needs { std.sys.Net } {
     let alive = true
-    while at < out.len() {
-        at += try { std.sys.Net.send_from(fd, out, at)? } catch {
+    while sent < out.len() {
+        sent += try { std.sys.Net.send_from(fd, out, sent)? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => break
             std.sys.IoError { .. } => { alive = false; break }
         }
     }
-    out.consume(at)
+    if sent >= out.len() / 2 {
+        out.consume(sent)
+        sent = 0
+    }
     alive
 }
 
@@ -566,9 +584,10 @@ fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket
         let _ = app.talks.send(move t)
         return .Elsewhere
     }
-    if !send(fd, mut out) { return .Close }
+    let sent: u64 = 0
+    if !send_on(fd, mut out, mut sent) { return .Close }
     let ready = rx.len() > 0
-    app.settle(socket, mut rx, mut out, close, ready)
+    app.settle(socket, mut rx, mut out, close, ready, .None, sent)
 }
 
 /// Keeps a request until its socket has more of it.
