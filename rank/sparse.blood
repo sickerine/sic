@@ -41,6 +41,68 @@ fn Plan.drivers(p: Plan, disk: sic.index.Snapshot, enabled: bool, most: Option<u
     d
 }
 
+// Documents in order, and for each of the plan's lists a bit for every one that's in it, or nothing if that wasn't looked up.
+struct Found {
+    ids: Vec<u32> = []
+    lists: Vec<Vec<u64>> = []
+}
+
+// The bits of a list, which is only gone through the first time.
+fn Found.look(mut x: Found, p: Plan, disk: sic.index.Snapshot, slot: u64) -> [u64] {
+    while x.lists.len() <= slot { x.lists.push([]) }
+    if x.lists[slot].is_empty() && !x.ids.is_empty() {
+        let bits = Vec.filled<u64>(mask_width(x.ids), 0)
+        p.cursors[slot].mark_ids(disk, x.ids, mut bits)
+        x.lists[slot] = move bits
+    }
+    x.lists[slot].view_of()
+}
+
+// Leaves only the documents whose bit is set.
+fn Found.keep(mut x: Found, yes: [u64]) {
+    let left = row_count(yes)
+    if left == x.ids.len() { return }
+    keep_marked(mut x.ids, yes)
+    for bits in mut x.lists {
+        if bits.is_empty() { continue }
+        let some = Vec.filled<u64>((left + 63) >> 6, 0)
+        let n = 0u64
+        for j in 0..yes.len {
+            let mask = yes[j]
+            if bits[j] & mask == 0 { n += mask.popcount(); continue }
+            while mask != 0 {
+                some[n >> 6] |= ((bits[j] >> mask.trailing_zeros()) & 1) << (n & 63)
+                n += 1
+                mask &= mask - 1
+            }
+        }
+        bits = move some
+    }
+}
+
+// All documents in some lists. With a single one it's clear that they're in it.
+fn Found.collect(mut x: Found, p: Plan, slots: [u64], disk: sic.index.Snapshot, w: sic.index.Window) {
+    p.collect_ids(slots, disk, w, mut x.ids)
+    if slots.len != 1 || x.ids.is_empty() { return }
+    while x.lists.len() <= slots[0] { x.lists.push([]) }
+    let bits = Vec.filled<u64>(mask_width(x.ids), std.u64.MAX)
+    if x.ids.len() & 63 != 0 { bits[x.ids.len() >> 6] = (1u64 << (x.ids.len() & 63)) - 1 }
+    x.lists[slots[0]] = move bits
+}
+
+fn Found.filter(mut x: Found, f: sic.filter.Finder, disk: sic.index.Snapshot) {
+    let ids = x.ids.clone()
+    f.keep(disk, mut ids)
+    if ids.len() == x.ids.len() { return }
+    let yes = Vec.filled<u64>(mask_width(x.ids), 0)
+    let i = 0u64
+    for id in ids {
+        while x.ids[i] < id { i += 1 }
+        yes[i >> 6] |= 1u64 << (i & 63)
+    }
+    x.keep(yes)
+}
+
 fn Plan.collect_ids(p: Plan, slots: [u64], disk: sic.index.Snapshot, w: sic.index.Window, mut ids: Vec<u32>) {
     ids.clear()
     if slots.len == 0 { return }
@@ -85,15 +147,16 @@ fn sparse_filter<S: ?Discard + Source>(s: S, ids: [u32], mut masks: Vec<u64>) {
 // without a filter, a page that cannot be filled needs the edit walk.
 fn Plan.sparse_tie<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut seen: Intersections, capacity: u64, all: bool, drivers: Drivers, pick: u64) -> bool {
     let required = if all { settings.maximum } else { k }
-    let ids: Vec<u32> = []
+    let found = Found {}
     let range = sic.index.Window { start: 0, end: 1u64 << 32 }
-    p.collect_ids(drivers.slots[pick], disk, range, mut ids)
+    found.collect(p, drivers.slots[pick], disk, range)
     let selection = Source.selection(s)
     if all && selection is .Filter(f) {
-        f.keep(disk, mut ids)
-        if drivers.slots[pick].len() == 1 { seen.kept = .Some(Filtered { slot: drivers.slots[pick][0], ids: ids.clone() }) }
+        found.filter(f, disk)
+        if drivers.slots[pick].len() == 1 { seen.kept = .Some(Filtered { slot: drivers.slots[pick][0], ids: found.ids.clone() }) }
     }
-    if !p.intersect(disk, drivers, pick, p.count, mut ids, required, false, { => settings.over(start) }) { return false }
+    if !p.intersect(disk, drivers, pick, p.count, mut found, required, false, { => settings.over(start) }) { return false }
+    let ids = found.ids.view_of()
     if all && !(selection is .Windows) {
         for id in ids {
             if settings.cutoff_ms.is_some() && seen.unranked.len() < k { seen.unranked.push(id) }
@@ -110,7 +173,7 @@ fn Plan.sparse_tie<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot
         if settings.over(start) { return false }
         let w = sic.index.Window.new(n)
         let lo = next
-        while next < ids.len() && ids[next].to_u64() < w.end { next += 1 }
+        while next < ids.len && ids[next].to_u64() < w.end { next += 1 }
         if total >= settings.maximum && lo == next { continue }
         let allow: Vec<u64> = []
         if !Source.allows(s, w, mut allow) { continue }
@@ -165,7 +228,7 @@ fn Plan.matching_ids(p: Plan, f: sic.filter.Finder, disk: sic.index.Snapshot, id
 
 // Leaves the documents that have each of the first `words` words too. False if fewer than `required` are left or time ran out.
 // With `rough`, words that most of them have may be left unchecked, for when they're all looked up again.
-fn Plan.intersect(p: Plan, disk: sic.index.Snapshot, drivers: Drivers, pick: u64, words: u64, mut ids: Vec<u32>, required: u64, rough: bool, stop: () -> bool) -> bool {
+fn Plan.intersect(p: Plan, disk: sic.index.Snapshot, drivers: Drivers, pick: u64, words: u64, mut found: Found, required: u64, rough: bool, stop: () -> bool) -> bool {
     let order: Vec<(u64, u64)> = []
     for i in 0..words {
         if i == pick { continue }
@@ -173,18 +236,18 @@ fn Plan.intersect(p: Plan, disk: sic.index.Snapshot, drivers: Drivers, pick: u64
     }
     order.sort_by { a, b => a.0.cmp(b.0) }
     for (_, i) in order {
-        if ids.len() < required || stop() { return false }
-        let yes = Vec.filled<u64>(mask_width(ids), 0)
-        for slot in drivers.slots[i] { p.cursors[slot].mark_ids(disk, ids, mut yes) }
-        let (at, before) = (0u64, ids.len())
-        ids.retain { _ =>
-            let j = at
-            at += 1
-            yes[j >> 6] & (1u64 << (j & 63)) != 0
+        if found.ids.len() < required || stop() { return false }
+        let before = found.ids.len()
+        if before == 0 { break }
+        let yes = Vec.filled<u64>(mask_width(found.ids), 0)
+        for slot in drivers.slots[i] {
+            let bits = found.look(p, disk, slot)
+            for j in 0..yes.len() { yes[j] |= bits[j] }
         }
-        if rough && ids.len() > before / 2 { break }
+        found.keep(yes)
+        if rough && found.ids.len() > before / 2 { break }
     }
-    if ids.len() < required { return false }
+    if found.ids.len() < required { return false }
     true
 }
 
@@ -266,24 +329,24 @@ fn Plan.settle_split<S: ?Discard + Source>(mut p: Plan, s: S, i: u64, mut counts
 
 // Each possible split can admit a document only by way of its rarer half.
 // Keep all such halves until we know which documents can contain a path.
-fn Plan.confirm_splits<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, mut counts: Counts) -> Option<Vec<u32>> {
+fn Plan.confirm_splits<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, mut counts: Counts) -> Option<Found> {
     if !p.terms.any({ t => t.forms.any({ f => f.phrase }) }) { return .None }
     p.complete(disk)
     let drivers = p.drivers(disk, true)
     let pick = drivers.least[p.count - 1]
-    let ids: Vec<u32> = []
+    let found = Found {}
     if pick > 0 {
         let w = sic.index.Window { start: 0, end: 1u64 << 32 }
-        p.collect_ids(drivers.slots[pick - 1], disk, w, mut ids)
-        let _ = p.intersect(disk, drivers, pick - 1, p.count, mut ids, 1, false, { => false })
-        if Source.selection(s) is .Filter(f) { f.keep(disk, mut ids) }
+        found.collect(p, drivers.slots[pick - 1], disk, w)
+        let _ = p.intersect(disk, drivers, pick - 1, p.count, mut found, 1, false, { => false })
+        if Source.selection(s) is .Filter(f) { found.filter(f, disk) }
     }
     for i in 0..p.terms.len() {
         if !p.terms[i].forms.any({ f => f.phrase }) || (pick != 0 && !p.terms[i].contested()) { continue }
-        if pick == 0 || p.terms[i].witness(p, disk, ids) { p.settle_split(s, i, mut counts); continue }
+        if pick == 0 || p.terms[i].witness(p, disk, found.ids) { p.settle_split(s, i, mut counts); continue }
         let t = p.terms[i].clone()
         t.forms.retain { f => !f.phrase }
         p.terms[i] = t
     }
-    if pick == 0 { .None } else { .Some(ids) }
+    if pick == 0 { .None } else { .Some(found) }
 }
