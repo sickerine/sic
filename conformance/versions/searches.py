@@ -7,7 +7,8 @@ The papers are a sample of OpenAlex's free snapshot. OLD writes three stores of 
 stop words, and one where every field is searched. Each ends with a small new segment and has deletions. Both versions then
 get a copy and the same searches, which mix typos, unfinished and very common words, phrases, Boolean searches, filters,
 sort, distinct, facets, thresholds and deep pages, under twelve sets of ranking rules. IDs, their order, scores with
-their details, totals and facets have to be the same. WORK/searches-OLD-NEW.json has what wasn't, and which searches were slow.
+their details, totals and facets have to be the same. WORK/searches-OLD-NEW.json has what wasn't, which searches were slow and
+how long each kind took, and the .jsonl beside it how many milliseconds each search took with both.
 """
 
 import collections
@@ -18,6 +19,7 @@ import re
 import shutil
 import sys
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -55,6 +57,8 @@ KEPT = "id title display_name abstract publication_year type language cited_by_c
 STOP = "the of in and a an for on with to from by at de la et des les der die und von".split()
 COMMON = """the of and in for de to a on with from by an at is la et der using data study analysis based effect model system new
 science research health""".split()
+# Parts of a search whose times are added up by themselves.
+KINDS = ["q", "boolean", "distinct", "sort", "rankingScoreThreshold", "filter", "facets", "page", "offset", "attributesToSearchOn"]
 STORES = {
     "library": {"searchableAttributes": ["title", "abstract", "authorships.author.display_name"]},
     "stop words": {"searchableAttributes": ["title", "abstract", "authorships.author.display_name"], "stopWords": STOP},
@@ -293,6 +297,61 @@ def differences(old, new):
     return what + sorted(k for k in {*a, *b} - {"hits"} if a.get(k) != b.get(k))
 
 
+NUMBERS = {"totalHits", "totalPages", "estimatedTotalHits", "facetDistribution", "facetStats"}
+
+
+def values(paper, field):
+    """All values of a paper in a field."""
+    found = inside(paper, field.split("."))
+    return [v for v in (found if isinstance(found, list) else [found]) if v is not None]
+
+
+def same_as(value):
+    """What values are compared by for distinct, as in Meilisearch: texts decomposed, in lower case and without space around them."""
+    return unicodedata.normalize("NFKD", value).lower().strip() if isinstance(value, str) else value
+
+
+def misfits(server, settings, q, answer):
+    """Which numbers of a Boolean search with distinct aren't those of its records. We ask for all matches without distinct, best first,
+    leave out those with a value of one before them, and count the rest ourselves."""
+    facets, most, patience = q.get("facets", []), settings["pagination"]["maxTotalHits"], server.patience
+
+    def limits(hits, ms):
+        assert server.do("PATCH", DOCS + "/settings", {"pagination": {"maxTotalHits": hits}, "searchCutoffMs": ms})["status"] == "succeeded"
+
+    limits(10_000_000, 600_000)
+    server.wait_for(600)
+    left_out = ("distinct", "facets", "page", "hitsPerPage", "offset", "showRankingScore", "showRankingScoreDetails")
+    status, all_of = server.ask("POST", DOCS + "/search", {**{k: v for k, v in q.items() if k not in left_out}, "limit": 10_000_000,
+                                                           "attributesToRetrieve": ["id", q["distinct"], *facets]})
+    limits(most, settings["searchCutoffMs"])
+    server.wait_for(patience)
+    if status != 200:
+        return ["no answer to compare with"]
+    seen, kept = set(), []
+    for paper in all_of["hits"]:
+        own = {same_as(v) for v in values(paper, q["distinct"])}
+        if not own & seen:
+            seen |= own
+            kept.append(paper)
+    wrong = []
+    if "totalHits" in answer:
+        # A Boolean search says how many there are in all, but has pages only up to the most.
+        if (answer["totalHits"], answer["totalPages"]) != (len(kept), -(-min(len(kept), most) // q["hitsPerPage"])):
+            wrong.append(f"{len(kept)} records")
+    elif answer["estimatedTotalHits"] != len(kept):
+        wrong.append(f"{len(kept)} records")
+    for field in facets:
+        counted = collections.Counter(json.dumps(v, ensure_ascii=False).strip('"') for paper in kept for v in values(paper, field))
+        told = answer["facetDistribution"].get(field, {})
+        if any(counted[v] != n for v, n in told.items()) or len(told) != min(len(counted), 100):
+            wrong.append(f"{field}: {small(dict(counted.most_common(5)), 200)}")
+        numbers = [v for paper in kept for v in values(paper, field) if type(v) in (int, float)]
+        if numbers and answer["facetStats"].get(field) != {"min": min(numbers), "max": max(numbers)}:
+            wrong.append(f"{field}: from {min(numbers)} to {max(numbers)}")
+    return wrong
+
+
 def shown(answer, other):
     """The part of an answer that tells it from the other one."""
     status, body = answer
@@ -306,7 +365,7 @@ def shown(answer, other):
 
 def one(seed, name, work, stores, programs, count, limit):
     """All searches of one seed on one store."""
-    store, counts, faults, notes = Path(stores) / name.replace(" ", "-"), collections.Counter(), [], []
+    store, counts, faults, notes, lines = Path(stores) / name.replace(" ", "-"), collections.Counter(), [], [], []
     folders = [Path(work) / "run" / f"{Path(stores).name}-{name.replace(' ', '-')}-{seed}-{side}" for side in ("old", "new")]
     asker, servers = Asker(f"{seed} {name}", json.loads((store / "sample.json").read_text())), []
     try:
@@ -355,8 +414,21 @@ def one(seed, name, work, stores, programs, count, limit):
                         counts["left out at the time limit"] += 1
                         continue
                     counts["compared"] += 1
+                    # Both were asked at the same moment, so whatever else the machine did slowed both down.
+                    before, after = (round(x[0] * 1000, 1) for x in (old, new))
+                    lines.append({"store": name, "seed": seed, "rules": number, "old": before, "new": after, "search": q})
+                    for kind in ("all", *(k for k in KINDS if k in q)):
+                        counts[f"ms of the old version, {kind}"] += round(before)
+                        counts[f"ms of the new version, {kind}"] += round(after)
                     counts["with hits"] += old[1] == 200 and bool(old[2]["hits"])
                     what = differences(old[1:], new[1:])
+                    if what and "boolean" in q and "distinct" in q and set(what) <= NUMBERS:
+                        # Older versions counted other records than they showed. The new numbers have to be right, not only others.
+                        wrong = misfits(servers[1], settings, q, new[2])
+                        if not wrong:
+                            counts["Boolean with distinct, counted otherwise and right by the new version"] += 1
+                            continue
+                        about["counted by ourselves"] = wrong
                     if what:
                         counts["differences"] += 1
                         faults.append({**about, "what": what, "old": shown(old[1:], new[1:]), "new": shown(new[1:], old[1:])})
@@ -369,7 +441,7 @@ def one(seed, name, work, stores, programs, count, limit):
             server.stop()
         for folder in folders:
             shutil.rmtree(folder, ignore_errors=True)
-    return {"counts": counts, "faults": faults, "notes": notes}
+    return {"counts": counts, "faults": faults, "notes": notes, "lines": lines}
 
 
 def main():

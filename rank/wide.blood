@@ -625,6 +625,25 @@ priv fn ProbeOrder.keep(mut checks: ProbeOrder, p: Plan, disk: sic.index.Snapsho
     kept
 }
 
+// The second literal must be at its query position. Its field can
+// differ from the best field, the whole field and the adjacent pair's.
+priv fn Literal.second(literal: Literal, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut bits: Vec<u64>) {
+    let positions = Vec.filled<u64>(bits.len(), 0)
+    p.cursors[literal.words[1]].filtered(disk, w, bits) { id, _, _, at =>
+        if bucket(at.to_u64()) == literal.positions[1] {
+            let row = (id - w.start).to_u64()
+            positions[row >> 6] |= 1u64 << (row & 63)
+        }
+    }
+    bits = move positions
+}
+
+// Ask for the next word counts halfway through each group of windows.
+priv fn expect_lengths(word: sic.index.Postings, disk: sic.index.Snapshot, w: sic.index.Window, mut asked: u64) {
+    let n = (w.start >> 16).to_u64()
+    if n + sic.index.WINDOWS_AHEAD / 2 >= asked { asked = word.expect_counts(disk, std.num.max(n, asked)) }
+}
+
 /// Leaves the rows that have a field as long as the literal words, of which `shortest` has the fewest rows.
 /// `asked` is the first window whose word counts the disk wasn't asked for yet.
 fn Literal.only_whole(literal: Literal, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, shortest: u64, mut asked: u64, mut bits: Vec<u64>) {
@@ -633,9 +652,7 @@ fn Literal.only_whole(literal: Literal, p: Plan, disk: sic.index.Snapshot, w: si
         for j in 0..bits.len() { bits[j] &= possible[j] }
         if !bits.any({ x => x != 0 }) { return }
     } else {
-        // Half of them early, so that the next ones are there in time.
-        let n = (w.start >> 16).to_u64()
-        if n + sic.index.WINDOWS_AHEAD / 2 >= asked { asked = p.cursors[shortest].expect_counts(disk, std.num.max(n, asked)) }
+        expect_lengths(p.cursors[shortest], disk, w, mut asked)
     }
     let possible = Vec.filled<u64>(bits.len(), 0)
     p.cursors[shortest].counted(disk, w, bits) { id, _, _, _, count =>
@@ -883,6 +900,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let sorted = best_field && sort == start + 2 && p.cursors[p.cursors.len() - 1].summarized()
     let exact_last = first && p.count == 2 && job.order.len() == start + 5 && job.order[start + 3] == "exactness" &&
         job.order[start + 4] == "exactWords" && literal.words.len() == 2
+    let twice = exact_last && literal.positions[0] == 0 && literal.positions[1] == 1 &&
+        p.words[literal.words[0]] == p.words[literal.words[1]]
     // The pair's position bound already checks the last word. For other
     // searches, looking it up pays unless the earlier words are rare.
     let ends_alike = !exact_last && defer_end && literal_ties && p.cursors[literal.words[p.count - 1]].df() / 16 <= rarest
@@ -970,46 +989,51 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 rest = part(mut bits, stretch)
                 stretch *= 2
             }
-            // Only a whole field can beat this page. Each literal must
-            // occur in that field, so probe the shortest list for its length.
-            let tested = need_whole && test_start
-            if need_whole {
-                if tested {
-                    if field_starts is .Some(list) {
-                        let zero = list.bitmap(disk, w)
-                        for j in 0..bits.len() { bits[j] &= zero[j] }
-                        if !bits.any({ x => x != 0 }) { continue }
-                    }
-                    // For a few starts, reading a whole second bitmap costs
-                    // more than checking the fields of the rows it rules out.
-                    if shortest != literal.words[0] && row_count(bits) > 128 {
-                        let some = p.cursors[shortest].bitmap(disk, w)
-                        for j in 0..bits.len() { bits[j] &= some[j] }
-                        if !bits.any({ x => x != 0 }) { continue }
-                    }
-                    let starts = p.cursors[literal.words[0]].starts_in(disk, w, settings.fields[0], 0, bits, literal.count.to_u32())
-                    for j in 0..bits.len() { bits[j] &= starts[j] }
-                    if !bits.any({ x => x != 0 }) { continue }
-                }
-                if !checks.order.is_empty() && !checks.keep(p, disk, w, literal.count, again, mut bits) { continue }
-                literal.only_whole(p, disk, w, shortest, mut asked, mut bits)
-                if !bits.any({ x => x != 0 }) { continue }
-            }
             // A later document with just an extension can at best tie a
             // perfect prefix hit. Only a literal could beat the page, even
             // if its best proximity witness comes from an extension.
             let bound = limit
             let need_position = false
+            let need_last = false
             if first && top.best.len() == k {
                 let last = top.best[k - 1].costs
                 if last[start] == 0 && last[start + 1] == 0 {
                     bound = std.num.min(limit, last[start + 2].to_u64())
-                    if exact_last && bound == 0 {
-                        need_position = last[start + 2] == 0 && last[start + 3] <= 1
-                        let exact = p.cursors[literal.words[1]].bitmap(disk, w)
-                        for j in 0..1024 { bits[j] &= exact[j] }
-                    }
+                    need_last = exact_last && bound == 0
+                    // With every word exact, a later row must improve
+                    // exactness too. Even a start needs both positions.
+                    need_position = need_last && last[start + 2] == 0 && (last[start + 3] <= 1 || last[start + 4] == 0)
                 }
+            }
+            let repeated = test_start && twice && need_position
+            let tested = need_whole && test_start || repeated
+            if tested {
+                if field_starts is .Some(list) {
+                    let zero = list.bitmap(disk, w)
+                    for j in 0..bits.len() { bits[j] &= zero[j] }
+                    if !bits.any({ x => x != 0 }) { continue }
+                }
+                if !repeated && shortest != literal.words[0] && row_count(bits) > 128 {
+                    let some = p.cursors[shortest].bitmap(disk, w)
+                    for j in 0..bits.len() { bits[j] &= some[j] }
+                    if !bits.any({ x => x != 0 }) { continue }
+                }
+                let word: view sic.index.Postings = p.cursors[literal.words[0]]
+                let length = if need_whole { literal.count.to_u32() } else { 0u32 }
+                if repeated && need_whole { expect_lengths(word, disk, w, mut asked) }
+                let starts = if repeated { word.first_two(disk, w, settings.fields[0], bits, length) }
+                    else { word.starts_in(disk, w, settings.fields[0], 0, bits, length) }
+                for j in 0..bits.len() { bits[j] &= starts[j] }
+                if !bits.any({ x => x != 0 }) { continue }
+            }
+            if need_whole && !repeated {
+                if !checks.order.is_empty() && !checks.keep(p, disk, w, literal.count, again, mut bits) { continue }
+                literal.only_whole(p, disk, w, shortest, mut asked, mut bits)
+                if !bits.any({ x => x != 0 }) { continue }
+            }
+            if need_last && !repeated {
+                let exact = p.cursors[literal.words[1]].bitmap(disk, w)
+                for j in 0..1024 { bits[j] &= exact[j] }
             }
             let perfect = best_field && top.best.len() == k && top.best[k - 1].costs[start] == 0 &&
                 top.best[k - 1].costs[start + 1] == 0
@@ -1028,18 +1052,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 if tested && t.first == 0 { continue }
                 if steps || (again || !known.is_empty()) && !ranked { break }
                 let wait = partial && t.first + 1 == p.count && !stored
-                // To tie a literal prefix, the second word has to occur at
-                // its own query position. This can be a different field from
-                // either word's best field or their adjacent occurrences.
-                if need_position && t.first == 1 && (tested || !wait) {
-                    let positions = Vec.filled<u64>(bits.len(), 0)
-                    p.cursors[literal.words[1]].filtered(disk, w, bits) { id, _, _, at =>
-                        if bucket(at.to_u64()) == literal.positions[1] {
-                            let row = (id - w.start).to_u64()
-                            positions[row >> 6] |= 1u64 << (row & 63)
-                        }
-                    }
-                    for j in 0..bits.len() { bits[j] &= positions[j] }
+                if need_position && !repeated && t.first == 1 && (tested || !wait) {
+                    literal.second(p, disk, w, mut bits)
                     if !bits.any({ x => x != 0 }) { break }
                 }
                 // Test the literal on the few rows left before putting
