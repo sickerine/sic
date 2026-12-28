@@ -492,6 +492,9 @@ def main():
     if repeat:
         step, *rest = rest
     sides, same, done = [SIDES[name]() for name in rest], True, True
+    if step == "warm":
+        # Everything is read into memory first anyway, and the files may be links to ones that others are using.
+        machine.evict = lambda *_: 0
     print("==", step, *rest, NAME, flush=True)
     for kind in kinds:
         # All published searches are counted, and as many timed as of the other kinds.
