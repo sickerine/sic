@@ -43,61 +43,86 @@ pub enum Parsed {
     Whole { head: Head }
 }
 
-/// Reads the head of the request that starts the bytes.
+/// Bytes that a head has nowhere: control characters without tab and the ends of lines.
+priv const HIDDEN: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f")
+
+/// What a path and a query may have unescaped. Meilisearch refuses the rest, such as `é`.
+priv const IN_PATH: std.bytes.ByteSet = std.bytes.ByteSet.of(b"!\"$%&'()*+,-./0123456789:;=@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_abcdefghijklmnopqrstuvwxyz{|}~")
+priv const IN_QUERY: std.bytes.ByteSet = std.bytes.ByteSet.of(b"!$%&'()*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~")
+
+/// What a method and the name of a header are made of.
+priv const IN_NAME: std.bytes.ByteSet = std.bytes.ByteSet.of(b"!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~")
+/// What shows that a host is more than one.
+priv const NOT_IN_HOST: std.bytes.ByteSet = std.bytes.ByteSet.of(b"#/?@")
+
+/// Reads the head of the request that starts the bytes. It refuses what Meilisearch refuses, above all what a proxy in
+/// front of it could read in another way.
 pub fn parse_head(b: [u8]) -> Parsed {
     let at: u64 = 0
     while at < b.len() && (b[at] == '\r' || b[at] == '\n') { at += 1 }
     let eol = std.bytes.find_byte(b, at, b.len(), '\n')
-    if eol == b.len() { return if b.len() > MAX_HEAD { .Bad } else { .More } }
+    if eol == b.len() {
+        let known = IN_NAME.find_first_not(b, at) ?? b.len()
+        return if b.len() > MAX_HEAD || known < b.len() && (known == at || b[known] != ' ') { .Bad } else { .More }
+    }
     let space = std.bytes.find_byte(b, at, eol, ' ')
     if space == eol { return .Bad }
     let .Some(method) = method_of(b[at..space]) else { return .Bad }
     let end = std.bytes.find_byte(b, space + 1, eol, ' ')
     if end == eol || end == space + 1 { return .Bad }
-    let version = b[end + 1..eol].trim_ascii_end()
+    let version = line_of(b[end + 1..eol])
     let http10 = version.eq("HTTP/1.0")
     if !http10 && !version.eq("HTTP/1.1") { return .Bad }
     let target = target_of(b, Span { from: space + 1, to: end })
-    let mark = std.bytes.find_byte(b, target.from, target.to, '?')
+    if b[target.from] == '*' && method != .Options { return .Bad }
+    let mark = IN_PATH.find_first_not(b[0..target.to], target.from) ?? target.to
+    if mark < target.to && (b[mark] != '?' || IN_QUERY.find_first_not(b[0..target.to], mark + 1) is .Some(_)) { return .Bad }
     let h = Head {
         method
         path: Span { from: target.from, to: mark }
         query: Span { from: if mark < target.to { mark + 1 } else { mark }, to: target.to }
         size: 0
         http10
-        close: http10
     }
-    let host = http10
-    let sized = false
+    let (host, kind, sized, closes, keeps) = (false, false, false, false, false)
     at = eol + 1
     loop {
         let next = std.bytes.find_byte(b, at, b.len(), '\n')
         if next == b.len() { return if b.len() > MAX_HEAD { .Bad } else { .More } }
-        let line = b[at..next].trim_ascii_end()
+        let line = line_of(b[at..next])
         if line.len() == 0 {
-            if next > MAX_HEAD || !host || (sized && h.chunked) { return .Bad }
+            if next > MAX_HEAD || !(host || http10) || (sized && h.chunked) || HIDDEN.contains_any(b[0..next]) { return .Bad }
+            if http10 && method == .Post && !sized { return .Bad }
             h.size = next + 1
+            h.close = closes || http10 && !keeps
             return .Whole { head: h }
         }
         let colon = std.bytes.find_byte(line, 0, line.len(), ':')
-        if colon == line.len() || colon == 0 || std.bytes.is_space(line[colon - 1]) { return .Bad }
+        if colon == line.len() || colon == 0 || IN_NAME.find_first_not(line[0..colon], 0) is .Some(_) || std.bytes.find_byte(line, colon, line.len(), '\r') < line.len() { return .Bad }
         let value = line[colon + 1..line.len()].trim_ascii()
         match colon {
-            4 => if same(line[0..4], "host") { host = true }
-            6 => if same(line[0..6], "expect") { h.waits = same(value, "100-continue") }
+            4 => if same(line[0..4], "host") {
+                if host || NOT_IN_HOST.contains_any(value) || (value.is_empty() && !http10 && target.from == space + 1) { return .Bad }
+                host = true
+            }
+            6 => if same(line[0..6], "expect") && has_token(value, "100-continue") { h.waits = !http10 }
             10 => if same(line[0..10], "connection") {
-                if has_token(value, "close") { h.close = true }
-                if has_token(value, "keep-alive") { h.close = false }
+                if has_token(value, "close") { closes = true }
+                if has_token(value, "keep-alive") { keeps = true }
+            }
+            12 => if same(line[0..12], "content-type") {
+                if kind { return .Bad }
+                kind = true
             }
             14 => if same(line[0..14], "content-length") {
                 let .Some(n) = whole_number(value) else { return .Bad }
-                if sized && n != h.length { return .Bad }
+                if sized { return .Bad }
                 h.length = n
                 sized = true
             }
             16 => if same(line[0..16], "content-encoding") { h.packed = !same(value, "identity") }
             17 => if same(line[0..17], "transfer-encoding") {
-                if !same(value, "chunked") { return .Bad }
+                if http10 || h.chunked || !same(value, "chunked") { return .Bad }
                 h.chunked = true
             }
             _ => {}
@@ -105,6 +130,9 @@ pub fn parse_head(b: [u8]) -> Parsed {
         at = next + 1
     }
 }
+
+/// A line without its end.
+priv fn line_of(b: [u8]) -> [u8] { if b.len() > 0 && b[b.len() - 1] == '\r' { b[0..b.len() - 1] } else { b } }
 
 /// The value of a header, if the request has it.
 pub fn header(head: [u8], name: str) -> Option<[u8]> from { head } {
@@ -151,20 +179,19 @@ priv fn target_of(b: [u8], s: Span) -> Span {
     s
 }
 
-priv const METHODS: [(str, Method); 9] = [
-    ("GET", .Get), ("POST", .Post), ("PUT", .Put), ("PATCH", .Patch), ("DELETE", .Delete), ("HEAD", .Head), ("OPTIONS", .Options), ("CONNECT", .Connect)
-    ("TRACE", .Trace)
-]
+priv const METHODS: [Method; 9] = [.Get, .Post, .Put, .Patch, .Delete, .Head, .Options, .Connect, .Trace]
 
 fn method_of(b: [u8]) -> Option<Method> {
-    for (name, m) in METHODS { if b.eq(name) { return .Some(m) } }
+    for m in METHODS { if b.eq(m.name()) { return .Some(m) } }
     .None
 }
 
 /// The method as a request writes it.
 pub fn Method.name(m: Method) -> str {
-    for (name, x) in METHODS { if x == m { return name.clone() } }
-    ""
+    match m {
+        .Get => "GET", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE", .Head => "HEAD", .Options => "OPTIONS", .Connect => "CONNECT"
+        .Trace => "TRACE"
+    }
 }
 
 /// Puts together the bytes of a body that comes in chunks, whatever pieces they arrive in.

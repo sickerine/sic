@@ -110,10 +110,11 @@ s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits a
 s.prefetch_counts(docs: [u32])                        // The word counts of a few documents.
 s.prefetch_all_counts()                               // Those of all documents, in fewer, longer reads.
 s.prefetch_documents(docs: [u32])                     // The stored records of a page.
-s.prefetch_model()                                    // What reading records of any kind needs, all of it.
+s.prefetch_model(all: bool = true)                    // The whole model for a long search, or its common parts for a page.
 ```
 
-`prefetch_documents` is for every search, `prefetch_model` for those that read many records. They only ask the kernel, and never change what a search finds. Where one read tells the place of the next,
+`prefetch_model` starts the reads for decoding hits while the search is still ranking them. `prefetch_documents` requests
+the records once their numbers are known. Both only ask the kernel and never change what a search finds. Where one read tells the place of the next,
 they do one step for all words in all segments before the next step, and ask for at most 128 MB in one. `sic.rank.ahead` says which of the first
 three a search needs.
 
@@ -235,8 +236,9 @@ of the surviving rows.
 For lists of at least 128 documents, SEG8 uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
 With more fields a block can rule out whole fields, or matches in both the
-first field and at position zero. Merging computes these facts again for
-the new blocks. SEG7 files can stay
+first field and at position zero. When row ranges don't overlap, a new
+block inherits each exclusion shared by all contributing blocks with the
+same field layout. The writer checks the rest again. SEG7 files can stay
 alongside SEG8 files. Readers check all candidates in blocks without these facts.
 
 `frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
@@ -256,6 +258,8 @@ For some common short words, `starts` gives the documents where the literal occu
 position zero in any field. A second bitmap narrows these to possible whole-field matches.
 Check the field and word count before ranking. Return false from the callback to stop early.
 If a segment with the word lacks the maps, `starts` returns false without calling the visitor.
+A join can concatenate these sets in row order, skipping deleted rows, when
+every input with the word has both maps and enough documents remain.
 
 For a short list of document numbers, `replay` reads just the searchable fields and runs the
 indexer's tokenizer. The callback receives the same five values as `counted`, in input
