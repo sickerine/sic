@@ -103,6 +103,20 @@ test "rank shares separators and normalized synonym keys with the index" {
     assert edits("море", "моря", false) == 1
 }
 
+test "very many rules and synonyms don't take longer for each other" {
+    // Comparing each with all the others would take minutes.
+    let many: Vec<str> = ["f$i:asc" for i in 0..300_000]
+    let settings = Settings { rules: ["words", "sort"] }
+    settings.rules.append_cloned(many)
+    settings.rules.append_cloned(["attribute", "f7:desc", "attributeRank", "words", "exactness", "exactness"])
+    let order = rules(settings, Query { sort: ["f9:desc", "_geoPoint(1, 2):asc", "_geoPoint(1, 2):asc"] }, false)
+    assert order.len() == many.len() + 7
+    assert order.slice(0, 5) == ["words", "f9:desc", "_geoPoint(1, 2):asc", "_geoPoint(1, 2):asc", "f0:asc"]
+    assert order.slice(order.len() - 5, order.len()) == ["f299999:asc", "attributeRank", "wordPosition", "exactness", "exactWords"]
+    // Of what one word is replaced by only a few count, but all of what several are.
+    assert Synonym.new(settings.splitter(), "a b", many).alternatives.len() == many.len()
+}
+
 test "rank reads postings and field counts from a snapshot across edits" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = sic.index.Store.open("db")?
@@ -947,7 +961,7 @@ test "rank returns a filtered page when the bitmap search runs out of time" (see
             let order = rules(settings, q, false)
             let plan = prepared(s, settings, parsed, Plan {}, true)
             let job = bucket_plan(s, snapshot, settings, q, move plan, order, 1, settings.begin())
-            let a = job.buckets(s, snapshot, settings, q, true) { _, found => for id in found { ids.push(id) } }
+            let a = job.buckets(s, snapshot, settings, q, true, mut Given {}) { _, found => for id in found { ids.push(id) } }
             assert a.is_some()
             let answer = a ?? Answer {}
             assert ids == expected
@@ -956,7 +970,10 @@ test "rank returns a filtered page when the bitmap search runs out of time" (see
                 assert answer.hits[i].doc == ids[i + q.offset] && answer.hits[i].score == 0.0
                 assert answer.hits[i].details[0].rule == "skipped"
             }
-            assert std.json.encode(search(s, settings, q)) == std.json.encode(answer)
+            // The whole search may know more about them by then.
+            let page = search(s, settings, q)
+            assert page.total == 11 && page.degraded && page.hits.len() == 4
+            for h in page.hits { assert expected.contains(h.doc) && h.details[h.details.len() - 1].rule == "skipped" }
         }
     }
 }
@@ -1213,7 +1230,7 @@ test "rank keeps a later literal even when a prefix wins proximity in another fi
             let p = prepared(s, settings, parsed, Plan {}, true)
             let job = bucket_plan(s, snapshot, settings, q, move p, fast_order(settings, q, parsed), 1, settings.begin())
             let ids: Vec<u32> = []
-            let facets = job.buckets(s, snapshot, settings, q, true) { _, rows => for id in rows { ids.push(id) } }
+            let facets = job.buckets(s, snapshot, settings, q, true, mut Given {}) { _, rows => for id in rows { ids.push(id) } }
             assert ids.contains(65537)
             assert std.json.encode(facets ?? Answer {}) == std.json.encode(fast)
             q.threshold = .Some(0.0)
@@ -1367,7 +1384,7 @@ test "rank keeps frequency ties in the bitmap search after dropping earlier word
             if seed % 2 == 1 { q.sort = ["price:desc"] }
             let p = prepared(s, settings, parse(tokenizer, q, settings), Plan {}, true)
             let job = bucket_plan(s, snapshot, settings, q, move p, rules(settings, q, false), 12, settings.begin())
-            let fast = job.buckets(s, snapshot, settings, q, false) { _, _ => () }
+            let fast = job.buckets(s, snapshot, settings, q, false, mut Given {}) { _, _ => () }
             assert fast.is_some()
             q.threshold = .Some(0.0)
             assert std.json.encode(fast ?? Answer {}) == std.json.encode(search(s, settings, q))
@@ -1428,7 +1445,7 @@ test "rank finishes a dropped word tie even when more expensive spellings are ne
             if seed % 2 == 1 { q.sort = ["price:desc"] }
             let p = prepared(s, settings, parse(tokenizer, q, settings), Plan {}, true)
             let job = bucket_plan(s, snapshot, settings, q, move p, rules(settings, q, false), 12, settings.begin())
-            let fast = job.buckets(s, snapshot, settings, q, false) { _, _ => () }
+            let fast = job.buckets(s, snapshot, settings, q, false, mut Given {}) { _, _ => () }
             assert fast.is_some()
             q.threshold = .Some(0.0)
             assert std.json.encode(fast ?? Answer {}) == std.json.encode(search(s, settings, q))
@@ -1722,7 +1739,7 @@ test "a shared time budget belongs to one index in one request" (seed: u64) {
     assert with_previous(s, settings, Query { started: .Some(123) }, 16, Plan {}).start == 0
 }
 
-test "rank stops a large sort when the clock runs out inside a window" {
+test "rank keeps the best of a large sort when the clock runs out inside a window" {
     // Simulate expiry on the first in-window check.
     let settings = Settings { rules: ["price:asc", "words"], cutoff_ms: .Some(60_000) }
     let rows: Vec<Record> = []
@@ -1734,7 +1751,8 @@ test "rank stops a large sort when the clock runs out inside a window" {
         let job = with_previous(s, settings, q, 8, Plan {})
         let a = job.evaluate_all(s, settings, q)
         assert a.degraded && a.total == 512 && a.hits.len() == 4
-        assert a.hits[0].doc == 0 && a.hits[0].details[0].rule == "skipped"
+        // It has read fifteen of them, and each costs less than the one before.
+        for i in 0..4 { assert a.hits[i].doc == 14 - i.to_u32() && a.hits[i].details[1].rule == "skipped" }
     }
 }
 
@@ -1816,7 +1834,7 @@ test "rank compares reordered rules with a full scan before and after typo narro
                 limit: 5, offset: seed % 4 }
             let parsed = parse(s.tokenizer, q, settings)
             let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
-            let fast = quick(s, settings, q, parsed, 4, settings.begin())
+            let fast = quick(s, settings, q, parsed, 4, settings.begin(), mut Given {})
             let .Some(page) = fast else {
                 // Only a page of hits with the fewest typos can do without the full scan.
                 let first = q.clone()
@@ -1860,7 +1878,7 @@ test "rank keeps synonyms, negatives and thresholds on the same page as a full s
             if seed % 2 == 1 { q.sort = ["price:asc"] }
             let parsed = parse(s.tokenizer, q, settings)
             if text == "map" || text == "man" || text == "man map" {
-                assert quick(s, settings, q, parsed, 4, settings.begin()).is_some()
+                assert quick(s, settings, q, parsed, 4, settings.begin(), mut Given {}).is_some()
             }
             if text == "map" && seed % 2 == 0 { q.threshold = .Some(1.0) }
             let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
@@ -1892,7 +1910,7 @@ test "rank confirms the positions of a split with a joined word in a wide tie" (
             let q = Query { q: text.clone(), strategy: ["last", "all"][seed % 2].clone(), limit: 5, offset: seed % 4 }
             let parsed = parse(s.tokenizer, q, settings)
             let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
-            let .Some(answer) = quick(s, settings, q, parsed, 4, settings.begin()) else { assert false; continue }
+            let .Some(answer) = quick(s, settings, q, parsed, 4, settings.begin(), mut Given {}) else { assert false; continue }
             assert answer.hits.len() == 5
             assert std.json.encode(answer) == std.json.encode(expected)
         }
@@ -2014,5 +2032,22 @@ test "rank finds the synonyms of a key in the order they were given" (seed: u64)
     for _ in 0..40 {
         let words = some_key(mut r)
         assert std.json.encode(all.of(words).to_vec()) == std.json.encode([x.clone() for x in given if x.words == words])
+    }
+}
+
+test "groups within more groups than the stack has room for aren't ranked any further" {
+    let settings = Settings { fields: [0, 1], rules: ["sort"] }
+    let q = Query { sort: ["price:desc", "other:asc"] }
+    let m = Memory.new([Record { title: "", body: "", price: 1.0 }, Record { title: "", body: "", price: 1.0 }, Record { title: "", body: "", price: 2.0 }], settings)
+    for (nested, degraded) in [(0u64, false), (NESTED - 1, true)] {
+        let job = from_plan(m, settings, q, 4096, prepared(m, settings, parse(settings.splitter(), q, settings), Plan {}), 0)
+        let pool = Pool {}
+        let block = job.block(m, 0)
+        for id in block.ids { pool.add(block.read(m, job.plan, settings, q, id), 4096) }
+        let page = Page.new(m, q, settings.maximum)
+        page.nested = nested
+        page.refine(m, settings, q, job.plan, job.order, job.initial, pool.docs, pool.rows, mut [])
+        assert [h.doc for h in page.answer.hits] == [2, 0, 1]
+        assert page.answer.degraded == degraded && page.nested == nested
     }
 }
