@@ -40,7 +40,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   group can merge. Document numbers and old snapshots stay valid.
   After ninefold growth, training samples live rows across every segment
   once the new sample fits at least four times as many rows as the last one.
-  After 81-fold growth, training can use a smaller sample within the budget.
+  A sample has at most 200,000 rows, so after one of more than 50,000 it doesn't learn again, however large the store gets.
   Each segment keeps its model until a merge rewrites its records.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
