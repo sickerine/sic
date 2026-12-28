@@ -65,7 +65,7 @@ Milliseconds, half of 15 questions within. All files were out of the cache befor
 - **Any word**: sic and Meilisearch drop words from the end until they have enough records (`matchingStrategy: last`). The others take records with any of the words.
 - **Ranking**: BM25 in all but sic, Meilisearch and Typesense, which have rules of their own.
 - **Counting**: Elasticsearch, Tantivy, Quickwit and Manticore didn't have to count and may stop early. The others count anyway.
-- **A dash** is what an engine can't do on a field of text the way it was set up: Quickwit has no search for misspelled words; Vespa has that and beginnings of words only for its attributes; Manticore needs a request for other spellings first; Typesense can't search for any of several words.
+- **A dash** is what an engine can't do on a field of text the way it was set up: Quickwit has no search for misspelled words; Vespa has that and beginnings of words only for its attributes; Manticore has [an option for it](https://manual.manticoresearch.com/Searching/Spell_correction#Fuzzy-Search), which needs its helper Buddy and wasn't set up here; Typesense can't search for any of several words.
 
 ## Versions and settings
 
