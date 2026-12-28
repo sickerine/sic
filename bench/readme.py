@@ -158,6 +158,7 @@ def elasticsearch():
     compared, numbers = against(all["searches"])
     return "\n\n".join([
         compared,
+        *([all["note"]] if "note" in all else []),
         table(["sic loads", "", "Elasticsearch", "sic"],
               [[name, than(m, o, WORDS[name]), f"{number(o)} {unit}", f"{number(m)} {unit}"] for name, (unit, o, m) in all["loads"].items()]),
         numbers])
