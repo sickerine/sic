@@ -105,7 +105,7 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 
 ### Elasticsearch, 10 million papers
 
-10,300,310 works of OpenAlex with abstracts, 200 searches of each kind on 8 cores with 8 GB of memory. sic 8839ace and Elasticsearch 9.5.5, 27 December 2026.
+10,300,310 works of OpenAlex with abstracts, 200 searches of each kind on 8 cores with 8 GB of memory. sic f4f8447a and Elasticsearch 9.5.5, 27 December 2026.
 
 <!-- elasticsearch -->
 | sic answers a typical search | files in memory | nothing in memory | 16 at once |
@@ -390,7 +390,7 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 
 ### Other engines, 31,944 movies
 
-16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory. sic 9dda27a, 26 and 27 December 2026.
+16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory. sic b48bcbf8, 26 and 27 December 2026.
 
 <!-- engines -->
 | to load, sic is | ready to search | processor time | on disk |

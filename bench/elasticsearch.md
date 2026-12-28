@@ -8,6 +8,8 @@
 
 Milliseconds, over HTTP to both, 200 questions of 2 to 5 words taken from titles, 10 results with their titles. For each question the middle of five rounds, then the middle, the 95th of 100 and the worst over the questions. sic a97d925 is the one of the first comparison, 8839ace is from later the same day. It loaded the records again and was measured by itself, so Elasticsearch's numbers are those of the first comparison. No answer of sic was cut off at its limit of 1.5 s.
 
+Commits have other names since then: a97d925 is 4e5bcca1 in today's history and 8839ace is f4f8447a, with the same files.
+
 ### The same work: Elasticsearch's
 
 All words, spelled as they are. sic had typos and beginnings of words switched off for it. By itself it counts up to 1,000 records, so Elasticsearch did the same, and once each counted all. sic can't leave the count out.
