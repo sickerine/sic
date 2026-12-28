@@ -79,8 +79,9 @@ With at most 65,536 documents that may be found, all are compared as before.
   one instruction looks at all of them.
 - `read_near(files, query, rows)?` picks the most promising lists of all segments together, until they
   have so many rows. Then `reading.scan(files, kept) { part, doc => live(part, doc) }` names the documents to compare
-  with `Search.list`. A question about all documents reads 524,288 rows, or a fifth of them if that's more, and compares 2,400 vectors, or ten
-  times as many as it wants. With a filter it reads and compares more, see `budget`.
+  with `Search.list`. A question about all documents reads at least 524,288 rows. From 1.2 million vectors on it's more, 1.6 million of
+  5 million and 1.7 times as many whenever there are twice as many vectors, because the nearest 20 lie in more lists of a larger index
+  ([measured](../conformance/vector/clients.md#longer-vectors-and-more-of-them)). It compares 2,400 vectors, or ten times as many as it wants. With a filter it reads and compares more, see `budget`.
 
 No score comes from this file, so damage to it can only hide a vector, and the next join writes it anew.
 Opening it checks where its lists are, and `check()?` all of them.
