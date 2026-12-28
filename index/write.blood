@@ -120,16 +120,24 @@ priv fn Writer.assign(w: Writer, mut st: Generation, key: str, hint: Hint) -> As
         let row = w.pending.rows[i]
         return Assignment { number: row.number, pending: .Some(i), disk: .None, live: !row.text.is_empty() }
     }
+    st.trust_key(key, w.origin)?
     let disk = st.lookup(key, w.origin, hint.checked)
     let same = if disk is .None { hint.same } else { Option<bool>.None }
     if disk is .None { disk = hint.found }
     if disk is .Some(p) {
         let segment = st.segment(p.piece)
+        st.trust_names(p)?
+        // What's taken from the old row gets into a new segment, where nothing could tell anymore that it was damaged.
+        if segment.alive(p.local) {
+            st.trust_record(p)?
+            st.trust_counts(p)?
+        }
         return Assignment { number: segment.global(p.local), pending: .None, disk: .Some(p), live: segment.alive(p.local), same }
     }
     let n = st.info.free
     while n < w.limit {
         if w.pending.numbers.contains(n.to_u32()) { n += 1; continue }
+        st.trust_number(n.to_u32(), w.origin)?
         let .Some(p) = st.place(n.to_u32(), w.origin) else { break }
         // For isolated occupied numbers another lookup costs less than finding a run.
         n += if n == st.info.free { 1 } else { st.segment(p.piece).occupied(p.local, p.piece >= w.origin) }
@@ -211,30 +219,60 @@ priv fn Writer.infer(mut w: Writer, mut st: Generation, doc: std.json.DocNode) f
 fn Manifest.key(m: Manifest, doc: std.json.DocNode) -> str fails { Error } {
     let primary = m.primary ?? fail damaged("primary key")
     let key = document_key(doc, primary)?
-    if doc.get("_geo") is .Some(geo) && !geo.is_null() && m.settings.column("_geo") { let _ = coordinates(key, geo)? }
-    if doc.get("_geojson") is .Some(g) && m.settings.geojson() { let _ = shape(g)? }
+    m.check_geo(key, doc)?
+    m.check_geojson(doc)?
     key
 }
 
-// What to say about a refused file. Meilisearch looks at the keys of all its documents before anything else in them.
-priv fn Manifest.first_mistake(m: Manifest, path: str, budget: u64, e: Error) -> Error needs { Files } fails { Error } {
-    let .Some(primary) = m.primary else { return e.clone() }
+priv fn Manifest.check_geo(m: Manifest, key: str, doc: std.json.DocNode) fails { Error } {
+    if doc.get("_geo") is .Some(geo) && !geo.is_null() && m.settings.column("_geo") { let _ = coordinates(key, geo)? }
+}
+
+priv fn Manifest.check_geojson(m: Manifest, doc: std.json.DocNode) fails { Error } {
+    if doc.get("_geojson") is .Some(g) && m.settings.geojson() { let _ = shape(g)? }
+}
+
+// A document's key. Its place is checked with it, unless that's done for the whole file.
+priv fn Generation.key(st: Generation, doc: std.json.DocNode) -> str fails { Error } {
+    if st.placed { document_key(doc, st.info.primary ?? fail damaged("primary key"))? } else { st.info.key(doc)? }
+}
+
+// What to say about a refused file, if anything. Meilisearch looks at the keys of all its documents before anything else in them, and at the
+// places only in what the whole file leaves of each.
+priv fn Manifest.first_mistake(m: Manifest, path: str, partial: bool, budget: u64, e: Error) -> Option<Error> needs { Files } fails { Error } {
+    let .Some(primary) = m.primary else { return .Some(e.clone()) }
+    let places = e.code == PLACE
+    // For each document what's wrong with `_geo` and `_geojson`, and since which line.
+    let wrong: Map<str, (Option<(u64, Error)>, Option<(u64, Error)>)> = Map.new()
+    let count = 0u64
     let input = Input { path: path.clone(), last: false }
     while input.read(budget)? {
         let at: u64 = 0
         while next_line(input.lines(), mut at) is .Some(line) {
             let doc = std.json.Doc.new()
             if (try input_object(mut doc, line)) is .Err(_) { continue }
-            if (try document_key(doc.root(), primary)) is .Err(wrong) { return wrong }
+            let key = match try document_key(doc.root(), primary) { .Ok(key) => key, .Err(x) => return .Some(x) }
+            count += 1
+            if !places { continue }
+            let (geo, geojson) = wrong.get_cloned(key) ?? (.None, .None)
+            let some = geo is .Some(_) || geojson is .Some(_)
+            if !partial || doc.root().get("_geo").is_some() { geo = (try m.check_geo(key, doc.root())).err().map({ move x => (count, x) }) }
+            if !partial || doc.root().get("_geojson").is_some() { geojson = (try m.check_geojson(doc.root())).err().map({ move x => (count, x) }) }
+            if some || geo is .Some(_) || geojson is .Some(_) { wrong.insert(key, (geo, geojson)) }
         }
     }
-    e.clone()
+    if !places { return .Some(e.clone()) }
+    let first: Option<(u64, Error)> = .None
+    for (_, (geo, geojson)) in wrong.entries() {
+        for x in [geo.clone(), geojson.clone()] { if x is .Some((line, _)) && (first is .None || first is .Some((least, _)) && line < least) { first = x.clone() } }
+    }
+    first.map({ move x => x.1 })
 }
 
 // Only the first mention of each key in that file counts.
 priv fn Writer.put(mut w: Writer, mut st: Generation, doc: std.json.DocNode, partial: bool,
     create: bool, first_piece: u64, hint: Hint = Hint {}) -> bool fails { Error } {
-    let key = st.info.key(doc)?
+    let key = st.key(doc)?
     let ordered = w.fields.discover(mut st.info, doc)?
     let a = w.assign(mut st, key, hint)?
     // Check the operation before it retires an old row. Once rows spill, a
@@ -372,7 +410,9 @@ priv fn Writer.remove(mut w: Writer, mut st: Generation, store: Store, numbers: 
             while left != 0 {
                 let number = window.start + (j * 64 + left.trailing_zeros()).to_u32()
                 left &= left - 1
+                st.trust_number(number, w.origin)?
                 let .Some(p) = w.place_before(st, number) else { continue }
+                st.trust_names(p)?
                 let key = st.segment(p.piece).key(p.local)
                 count += w.delete(mut st, key, Hint { checked: w.origin, found: .Some(p) }, last)?
                 if w.full() { w.flush(mut st, store, ops, complete)? }
@@ -515,7 +555,7 @@ priv fn Writer.foresee(mut w: Writer, store: Store, st: Generation, ops: [Operat
 
 priv fn key_in(st: Generation, mut doc: std.json.Doc, line: [u8]) -> str fails { Error } {
     input_object(mut doc, line)?
-    st.info.key(doc.root())?
+    st.key(doc.root())?
 }
 
 // The keys of a file's documents, or why it's refused.
@@ -678,9 +718,15 @@ fn Writer.sync_files(mut w: Writer) needs { std.sys.Fs, std.tasks.Tasks } fails 
     }
 }
 
+/// Adds a segment that was just written. Its blocks count as compared if its file is safe before anybody gets to see it. With one that
+/// isn't, a disk that fails may still lose what was written.
 fn Generation.install(mut st: Generation, path: str, move piece: Piece) needs { std.sys.Fs } fails { Error } {
+    let safe = !st.unsynced.contains(st.info.next)
     st.info.next += 1
-    let map = piece.map(path)?
+    let new: Vec<Checked> = []
+    defer close_checked(move new)
+    let map = piece.map(path, new)?
+    if safe { Shared.with(map.compared) { c => c.believe() } }
     st.files.push_linear(move map)
     st.info.pieces.push(move piece)
 }
@@ -796,13 +842,17 @@ priv fn Writer.append_run(mut w: Writer, mut st: Generation, store: Store, mut i
             continue
         }
         let .Some(key) = leading_key(line, prefix) else { return 0 }
-        if keys.is_empty() && st.lookup(key, w.origin).is_some() { return 0 }
+        if keys.is_empty() {
+            st.trust_key(key, w.origin)?
+            if st.lookup(key, w.origin).is_some() { return 0 }
+        }
         if seen.contains(key) { return 0 }
         seen.insert(key.clone(), true)
         size += row_size(key, line)
         keys.push(move key)
         spans.push((at - 1 - line.len(), at - 1))
     }
+    st.trust_keys(keys, w.origin)?
     if st.info.free + keys.len() > END_DOC || st.lookup_many(keys, w.origin).any({ p => p.is_some() }) { return 0 }
     let rows = Vec.with_capacity<Row>(keys.len())
     for key in move keys {
@@ -863,7 +913,7 @@ priv struct Prepared {
 priv fn prepare(fields: Fields, st: Generation, mut doc: std.json.Doc, line: [u8], direct: bool)
     -> (str, str, Vec<u16>) fails { Error } {
     input_object(mut doc, line)?
-    let key = st.info.key(doc.root())?
+    let key = st.key(doc.root())?
     if direct && fields.order(doc.root()) is .Some(ordered) {
         let (json, order) = fields.object(st.info, doc.root(), ordered, "")?
         return (move key, move json, move order)
@@ -876,6 +926,7 @@ priv fn merged(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, 
     -> Option<(str, Vec<u16>, bool)> fails { Error } {
     input_object(mut doc, line)?
     let ordered = fields.order(doc.root())?
+    st.trust_record(p)?
     let before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)?
     let (json, order) = fields.object(st.info, doc.root(), ordered, before)?
     let same = json == before
@@ -885,6 +936,7 @@ priv fn merged(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, 
 priv fn renewal(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, line: [u8], mut r: Renewing)
     -> Option<(Vec<(u16, NewNumber)>, bool)> fails { Error } {
     input_object(mut doc, line)?
+    st.trust_record(p)?
     r.read(fields, st, p, doc.root())?
 }
 
@@ -905,7 +957,7 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
         keys.push(move key)
         lines.push((start + from, move json, move order))
     }
-    let places = st.lookup_many(keys, origin)
+    let places = st.sound_places(keys, origin)
     let same: Vec<Option<bool>> = []
     let written = sic.documents.Written.new()
     let records = Vec.filled<u64>(lines.len(), 0)
@@ -944,6 +996,7 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
         // The writer meets the same error if a record can't be read.
         same.push(if places[i] is .Some(p) && !lines[i].1.is_empty() {
             (try {
+                st.trust_record(p)?
                 let s = st.segment(p.piece)
                 // A record says nothing about numbers that changed without it.
                 let old = s.is_renewed() && s.is_changed(p.local)
@@ -1141,10 +1194,10 @@ priv fn Writer.few(mut w: Writer, mut st: Generation, path: str, size: u64, part
                 names = st.info.names.len()
                 result?
             }
-            let key = st.info.key(doc.root())?
+            let key = st.key(doc.root())?
             let ordered = w.fields.discover(mut st.info, doc.root())?
             if !w.validators.is_empty() {
-                let live = create && seen.contains(key) || w.has(st, key)
+                let live = create && seen.contains(key) || w.has(st, key)?
                 if live || create { w.check(key, doc.root(), partial && live)? }
             }
             seen.insert(key.clone(), true)
@@ -1155,7 +1208,7 @@ priv fn Writer.few(mut w: Writer, mut st: Generation, path: str, size: u64, part
     let checked = st.info.pieces.len()
     w.looked += keys.len()
     if w.ahead.cold && !w.asked { w.ask_ahead(st, ops[w.now..]) }
-    let places = if w.asked { st.lookup_many(keys, w.origin) } else { st.find_places(keys, w.origin, w.looked, mut w.ahead) }
+    let places = if w.asked { st.sound_places(keys, w.origin) } else { st.find_places(keys, w.origin, w.looked, mut w.ahead) }
     if w.ahead.cold && !w.asked { w.ask_ahead(st, ops[w.now + 1..]) }
     for i in 0..docs.len() {
         let a = w.assign(mut st, keys[i], Hint { checked, found: places[i] })?
@@ -1181,15 +1234,16 @@ priv fn Writer.ask_ahead(mut w: Writer, st: Generation, ops: [Operation]) needs 
             let at: u64 = 0
             while next_line(src, mut at) is .Some(line) {
                 input_object(mut doc, line)?
-                keys.push(st.info.key(doc.root())?)
+                keys.push(st.key(doc.root())?)
             }
         }
     }
     if !keys.is_empty() { let _ = st.find_places(keys, w.origin, w.looked + keys.len(), mut w.ahead) }
 }
 
-priv fn Writer.has(w: Writer, st: Generation, key: str) -> bool {
+priv fn Writer.has(w: Writer, st: Generation, key: str) -> bool fails { Error } {
     if w.pending.keys.get_cloned(key) is .Some(i) { return !w.pending.rows[i].text.is_empty() }
+    st.trust_key(key, w.origin)?
     match st.lookup(key, w.origin) { .Some(p) => st.segment(p.piece).alive(p.local), .None => false }
 }
 
@@ -1235,7 +1289,7 @@ priv fn Generation.hints(st: Generation, origin: u64, ops: [Operation]) -> Vec<O
         match op {
             .Delete { key } => keys.push(key.clone()),
             .Put { json, .. } => {
-                let key = try { input_object(mut doc, json)?; st.info.key(doc.root())? } catch { _ => "" }
+                let key = try { input_object(mut doc, json)?; st.key(doc.root())? } catch { _ => "" }
                 keys.push(move key)
             },
             _ => break,
@@ -1320,7 +1374,14 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, 
             (.Put { json, partial }, _) => w.single(mut st, json, partial, hint)?,
             (.File { path, partial, create }, _) => {
                 let done = w.file(mut st, store, path, partial, create, b.operations, complete)?
-                if done.error is .Some(e) { done.error = .Some(st.info.first_mistake(path, w.budget, e)?) }
+                if done.error is .Some(e) {
+                    let wrong = st.info.first_mistake(path, partial, w.budget, e)?
+                    if wrong is .None {
+                        st.placed = true
+                        done = w.file(mut st, store, path, partial, create, b.operations, complete)?
+                        st.placed = false
+                    } else { done.error = wrong }
+                }
                 done
             }
         }
@@ -1436,6 +1497,7 @@ priv fn Writer.rebuild(mut w: Writer, mut st: Generation, store: Store, retired:
         for local in 0..s.docs {
             if !s.alive(local) { continue }
             if local % 256 == 0 { store.check(w.stops)? }
+            st.trust_record(Place { piece: i, local })?
             let json = s.record(local, st.model_for(i)?)?
             let key = s.key(local)
             w.pending.size += json.len() + key.len() + 160

@@ -36,7 +36,7 @@ So at the quality that comes nearest to sic's, 95% against 99%, half of its answ
 
 What the lists cost: the same 100 uploads, until nothing was left to join, took 1,996 billion instructions with them and 1,838
 billion without, 9% more, and the index 1,633 MB instead of 1,575. In processor time that was 186 s on a busy computer, against
-160 s without. All of them then lay in one segment. An index from before gets them by itself while the server has nothing else to do, and until then compares
+160 s without. All of them then lay in one segment. Since then the joins of less than a million vectors do a little less work. An index from before gets them by itself while the server has nothing else to do, and until then compares
 all vectors as it did.
 
 A damaged file of lists isn't noticed. It can hide a hit until the next join makes the lists anew from the vectors, but
@@ -61,10 +61,46 @@ The vectors are 384 numbers of papers and of texts of five judged sets (`mdbr-le
 | | 2,747,409 | 98.8% |
 
 So a question reads 1.35 million rows of 5 million, 1.87 times as many whenever there are twice as many vectors (their number to the power of 0.9), and
-at least 131,072. More than 10 million weren't measured.
+at least 131,072. That finds 99.0% among 1.25 million, and 98.8% among 2.5 and 5 million. More than 10 million weren't measured.
+
+### With a filter
+
+The same 5 million vectors and questions, with filters on what the papers say about themselves. "Needed" is how many rows of the
+lists have to be read until they hold 98% of the true nearest 20. "Found" is what 2.1 million rows give, about 120 MB, when the 5,000 best of them that
+the filter leaves are compared by their original numbers.
+
+| filter | leaves | needed | found |
+|---|---:|---:|---:|
+| none | 100% | 0.86M | |
+| by chance | 20% | 1.00M | 99.4% |
+| | 4% | 1.15M | 99.4% |
+| | 1% | 1.32M | 99.3% |
+| | 0.1% | 1.82M | |
+| some authors | 20% | 1.09M | |
+| | 4% | 1.20M | 99.3% |
+| | 1% | 1.30M | 99.3% |
+| | 0.1% | 1.72M | |
+| years, the newest or the oldest | 20% | 1.21M, 1.25M | 99.0%, 99.3% |
+| | 4 to 5% | 1.33M, 1.58M | 99.1%, 99.0% |
+| | 1% | 1.69M | 99.0% |
+| | 0.1% | 1.97M | |
+| the domain of physical sciences | 28% | 1.39M | 99.0% |
+| the domain of social sciences | 30% | 1.79M | 98.0% |
+| the field of social sciences | 13% | 1.84M | 98.0% |
+| the domain of life sciences | 12% | 1.32M | 99.1% |
+| one of four fields | 3 to 4% | 1.49M to 1.85M | 98.5 to 98.9% |
+| one of four smaller fields | 1% | 1.54M to 1.99M | 98.3 to 99.1% |
+| one of four topics | 0.1% | 1.70M to 2.39M | |
+
+What matters is which part a filter leaves, not how large it is. The nearest papers of a subject that the question isn't about lie in
+lists far from it. If a filter leaves the question's own field, 1.06 million rows are enough. So a question with a filter reads 1.6 times as many rows as one
+without and compares 5,000 vectors, whatever the filter. If it leaves at most 65,536 documents, 100 MB of these vectors, all of them are compared
+and nothing is missed.
 
 While vectors are being loaded they lie in more and smaller segments, and the same rows find a little less. 388,000 rows of 1.25 million vectors
-find 98.2% in ten segments. Once the server has joined them, it's as above.
+find 97.9% in ten segments, 723,000 of 2.5 million 98.4% in four, and 1.35 million of 5 million 97.2% in forty. Once the server has joined them
+into segments of a million or more, it's as above. Moving each row to its nearest list twice in small joins too would find 0.2 to 0.4 points more
+until then, for 9% more work of a load in small uploads.
 
 Passages need fewer rows than papers. These were counted when each row of a list was moved to its nearest list once and not twice, in segments of 625,000 or
 1.25 million vectors. "Before" is the time until it's known which vectors to compare, in memory on one core, with other work going on:

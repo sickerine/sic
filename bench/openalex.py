@@ -54,39 +54,53 @@ def pick(records):
 
 
 def deal(out, i, file, shards):
-    """Downloads a file and adds its records to the packed files, some to each."""
+    """Downloads a file and packs its records, some for each packed file. Tells which piece is for which file, and its length."""
     raw = f"{out}/{i}.part"
-    urllib.request.urlretrieve(file["url"].replace("s3://openalex/", PLACE).replace("=", "%3D"), raw)
-    chance, parts = random.Random(i), [[] for _ in range(shards)]
+    for left in (2, 1, 0):
+        try:
+            urllib.request.urlretrieve(file["url"].replace("s3://openalex/", PLACE).replace("=", "%3D"), raw)
+            break
+        except OSError:
+            if not left:
+                raise
+    chance, parts, pieces = random.Random(i), [[] for _ in range(shards)], []
+    with gzip.open(raw) as lines, open(f"{out}/{i}.pieces", "wb") as f:
 
-    def write():
-        for n, part in enumerate(parts):
-            if part:
-                # A gzip file may have several parts. Added at once, those of different processes don't mix.
-                packed = gzip.compress("".join(part).encode("utf-8", "surrogatepass"), 6)
-                with open(f"{out}/{n:04}.ndjson.gz", "ab", buffering=0) as f:
-                    assert f.write(packed) == len(packed)
-                part.clear()
+        def write():
+            for n, part in enumerate(parts):
+                if part:
+                    pieces.append((n, f.write(gzip.compress("".join(part).encode("utf-8", "surrogatepass"), 6, mtime=0))))
+                    part.clear()
 
-    with gzip.open(raw) as lines:
         for n, line in enumerate(lines, 1):
             parts[chance.randrange(shards)].append(document(line))
             if n % 40_000 == 0:
                 write()
-    write()
+        write()
     os.remove(raw)
+    return pieces
+
+
+def sample(records, out, processes):
+    os.makedirs(out)
+    files, n = pick(records)
+    with concurrent.futures.ProcessPoolExecutor(processes) as pool:
+        jobs = [pool.submit(deal, out, i, f, max(1, n // 100_000)) for i, f in enumerate(files)]
+        # Joined in the order the files were picked in, so that the same sample has its records in the same order each time.
+        for i, job in enumerate(jobs):
+            pieces = job.result()
+            with open(f"{out}/{i}.pieces", "rb") as f:
+                for shard, size in pieces:
+                    # A gzip file may have several parts.
+                    with open(f"{out}/{shard:04}.ndjson.gz", "ab") as packed:
+                        packed.write(f.read(size))
+            os.remove(f"{out}/{i}.pieces")
+            print(f"{i + 1} of {len(files)}", flush=True)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--sample":
-        records, out = int(sys.argv[2]), sys.argv[3]
-        os.makedirs(out)
-        files, n = pick(records)
-        with concurrent.futures.ProcessPoolExecutor(min(12, os.cpu_count())) as pool:
-            jobs = [pool.submit(deal, out, i, f, max(1, records // 100_000)) for i, f in enumerate(files)]
-            for done, job in enumerate(concurrent.futures.as_completed(jobs), 1):
-                job.result()
-                print(f"{done} of {len(files)}", flush=True)
+        sample(int(sys.argv[2]), sys.argv[3], min(12, os.cpu_count()))
     else:
         os.makedirs(sys.argv[1], exist_ok=True)
         convert(sys.argv[1], sys.argv[2:])

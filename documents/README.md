@@ -109,11 +109,15 @@ on the list takes a mark and then its place in the path's whole alphabet
 A number of four digits or more that no alphabet has is written as a symbol for
 the text around its digits, followed by the digits (`numbers.blood`). Where the
 first digits aren't evenly spread, as in ids and scores, learning makes them
-part of the symbol.
+part of the symbol. In a time like `2026-10-14T06:00:48` all digits count.
+Models learned before that was so don't have such symbols, and with them a time is
+written as it always was.
 
 The previous word can select a short alphabet for the next one (`pairs.blood`).
 On a miss, the writer can refer back to one of the last 64 less common
-dictionary words in the record (`known.blood`).
+dictionary words in the record (`known.blood`). Learning writes about 500 rows
+of the sample to see how often that happens, and leaves it out where it doesn't
+pay.
 
 A word that no alphabet has is spelled out. Each letter's odds depend on up to
 two before it (`letters.blood`). In older models they depend on the letter
@@ -139,6 +143,11 @@ each chunk of JSON strings. Read the same rows in the same order again with
 have exactly n rows. The caller is responsible for replaying the same data.
 Discard the trainer on error.
 
+The learner chooses its rules by about the first thousand rows it gets. If the
+sample is sorted, those are all alike, so give it row `turns.row(i)` as the `i`th
+in both passes, with `let turns = Turns.new(rows, mean_bytes)`: some from all over
+the sample first, then the others. `learn` and `learn_for` do that themselves.
+
 When reading back records from a model, pass the decoded bytes directly to
 `trainer.add_clean(bytes)?` and `trainer.replay_clean(bytes)?`, one object
 per call. Both expect validated objects with duplicate keys resolved. Reuse
@@ -148,3 +157,9 @@ When the sample already fits in memory, `learn_for` handles both passes. It
 takes `rows_to_learn(expected_rows)` rows evenly from the sample: 5% of the
 expected collection, but at least 5,000 and at most 100,000, or the whole
 sample if that's smaller.
+
+An index learns from its first large write, and again after ninefold growth if
+the new sample has at least four times as many rows. After a sample of more
+than 50,000 rows it never does. So if a large collection arrives sorted, send
+documents from all over it first and let the merges finish: at least 1.2 million,
+of which 125,000 in the first write, as its size decides when it learns again.

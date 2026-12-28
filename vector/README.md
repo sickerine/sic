@@ -82,7 +82,7 @@ With at most 65,536 documents that may be found, all are compared as before.
   have so many rows. Then `reading.scan(files, kept) { part, doc => live(part, doc) }` names the documents to compare
   with `Search.list`. A question about all documents reads at least 131,072 rows. From 375,000 vectors on it's more, 1.35 million of
   5 million and 1.87 times as many whenever there are twice as many vectors, because the nearest 20 lie in more lists of a larger index
-  ([measured](../conformance/vector/clients.md#longer-vectors-and-more-of-them)). It compares 2,400 vectors, or ten times as many as it wants. With a filter it reads and compares more, see `budget`.
+  ([measured](../conformance/vector/clients.md#longer-vectors-and-more-of-them)). It compares 2,400 vectors, or ten times as many as it wants. With a filter it reads 1.6 times as many rows and compares 5,000 (`near_effort`).
 
 No score comes from this file, so damage to it can only hide a vector, and the next join writes it anew.
 Opening it checks where its lists are, and `check()?` all of them.
@@ -150,9 +150,11 @@ being encoded again.
 Rows are decoded to signed bytes and parted by k-means into at most 16 parts at a time, until
 a part has no more than 16 lists. That leaves many rows in the part they fell into first, though a list of another
 is nearer. So each row is moved to the nearest list it can find: among the four nearest groups of lists,
-by a third of the numbers of each center, and the best eight of those in full. Then the lists get new centers from the rows they hold,
-and each row is moved once more. Every join does all of it anew. The first move lets a question find as much in a fifth fewer rows,
-the second in a sixth fewer again. A third gained nothing with 1.25 million papers.
+by a third of the numbers of each center, and the best eight of those in full. Every join does all of it anew. That lets a question
+find as much in a fifth fewer rows. From a million rows on, the lists then get new centers from the rows they hold and each row is
+moved once more, which saves another sixth. A third time gained nothing with 1.25 million papers. In smaller joins the second time isn't
+worth it: with 1.25 million vectors in 100 uploads, each joined before the next came, it made 9% more work of the load if all joins did it,
+and 2.6% if only the large ones do.
 The centers of the lists are kept as a small file of four-bit lists themselves,
 with a byte for each that says how far its rows reach along it
 (see [own.blood](own.blood)).

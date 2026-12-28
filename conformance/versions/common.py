@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -31,24 +32,41 @@ def seeds(text):
 
 def options(description, epilog=None):
     p = argparse.ArgumentParser(description=description, epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("old", help="a commit of this repository, a folder with a commit checked out, or the path of a server program")
+    p.add_argument("old", help="a commit of this repository, a folder with a commit checked out, or the path of a server program, whose name may be its commit")
     p.add_argument("new", help="the same for the version that's looked at")
     p.add_argument("work", type=Path, help="a folder for programs, stores and the summary; what's there already is used again")
     p.add_argument("--seeds", type=seeds, default=seeds("1-16"), help="FIRST-LAST, 1-16 if left out")
     p.add_argument("--jobs", type=int, default=max(1, len(os.sched_getaffinity(0)) // 2), help="how many seeds at a time, half the cores if left out")
-    p.add_argument("--prepare", action="store_true", help="only does what needs the network, and ends")
+    p.add_argument("--prepare", action="store_true", help="only does what needs git or the network, builds, and ends")
+    p.add_argument("--fetch", action="store_true", help="the same without building, for a machine that isn't the one to build on")
     return p
 
 
-def run(*command, cwd=None):
+def run(*command, cwd=None, **env):
     print("$", *command, flush=True)
-    subprocess.run([str(c) for c in command], cwd=cwd, check=True, env={**os.environ, "BLOOD_TOOLCHAIN_AUTO": "1"})
+    subprocess.run([str(c) for c in command], cwd=cwd, check=True, env={**os.environ, "BLOOD_TOOLCHAIN_AUTO": "1", **env})
 
 
-def program(name, work):
-    """The server built from a commit, or the one at a path. Returns its path and what the summary says of it."""
+def fetched(work, commit):
+    """Blood's cache with all that this commit is built with, if it was fetched before."""
+    cache = work.resolve() / "blood"
+    if not (cache / f"has-{commit}").exists():
+        return None
+    if cache.stat().st_uid != os.geteuid():
+        # Blood takes no cache that belongs to somebody else, as it may in a container.
+        own = cache.with_name("blood-own")
+        if not (own / f"has-{commit}").exists():
+            shutil.copytree(cache, own, symlinks=True, dirs_exist_ok=True)
+        cache = own
+    return cache
+
+
+def program(name, work, only_fetch=False):
+    """The server built from a commit, or the one at a path. Returns its path and what the summary says of it. With `only_fetch` it isn't
+    built yet, but everything is put into WORK/blood that needs git or the network, and nothing is returned."""
     if os.path.isfile(name):
-        path, commit = Path(name).resolve(), None
+        path = Path(name).resolve()
+        commit = path.name if re.fullmatch("[0-9a-f]{40}", path.name) else None
     else:
         # A folder is built as it is, which needs no git.
         folder = Path(name).resolve() if os.path.isdir(name) else None
@@ -57,19 +75,29 @@ def program(name, work):
         if not re.fullmatch("[0-9a-f]{40}", commit):
             raise SystemExit(f"{name} is on a branch: check out a commit there")
         path = work.resolve() / "programs" / commit
-        if not path.exists():
+        if not path.exists() and not (only_fetch and fetched(work, commit)):
             source = folder or work.resolve() / "source" / commit
             if not folder:
                 shutil.rmtree(source, ignore_errors=True)
                 source.mkdir(parents=True)
                 archive = subprocess.run(["git", "archive", commit], cwd=SIC, check=True, capture_output=True).stdout
                 subprocess.run(["tar", "-x"], cwd=source, input=archive, check=True)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            run("blood", "pkg", "fetch", cwd=source)
-            run("blood", "build", "--release", "sic.server.main", "-o", f"{path}.new", cwd=source)
-            os.replace(f"{path}.new", path)
+            cache = work.resolve() / "blood" if only_fetch else fetched(work, commit)
+            env = {"BLOOD_CACHE_DIR": str(cache)} if cache else {}
+            if only_fetch:
+                cache.mkdir(parents=True, exist_ok=True)
+            if only_fetch or not cache:
+                run("blood", "pkg", "fetch", cwd=source, **env)
+            if only_fetch:
+                (cache / f"has-{commit}").touch()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                run("blood", "build", "--release", "sic.server.main", "-o", f"{path}.new", cwd=source, **env)
+                os.replace(f"{path}.new", path)
             if not folder:
                 shutil.rmtree(source)
+    if only_fetch:
+        return None
     return str(path), {"commit": commit, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
@@ -104,7 +132,9 @@ class Server(Engine):
     """A server that's asked over one connection."""
 
     def __init__(self, binary, folder, patience=60):
-        super().__init__(binary, str(folder), *OPTIONS)
+        # Only our own server knows this key, so another one that got its port can't be taken for it.
+        self.key = secrets.token_hex(16)
+        super().__init__(binary, str(folder), "--master-key", self.key, *OPTIONS)
         self.patience, self.link = patience, None
 
     def ask(self, method, path, body=None):
@@ -112,13 +142,15 @@ class Server(Engine):
         data = None if body is None else json.dumps(body).encode()
         self.link = self.link or http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.patience)
         try:
-            self.link.request(method, path, data, {"Content-Type": "application/json"} if data else {})
+            self.link.request(method, path, data, {"Authorization": f"Bearer {self.key}", **({"Content-Type": "application/json"} if data else {})})
             reply = self.link.getresponse()
             raw = reply.read()
         except BaseException:
             self.link.close()
             self.link = None
             raise
+        if reply.status == 403 and b'"invalid_api_key"' in raw:
+            raise SystemExit(f"another server answers on port {self.port}")
         try:
             return reply.status, json.loads(raw)
         except ValueError:
@@ -168,7 +200,15 @@ class Server(Engine):
         return most
 
     def traps(self):
-        return [line.strip()[:300] for line in self.log().splitlines() if "trap" in line or "panic" in line]
+        """What stopped a thread, each with the functions that led there."""
+        found = []
+        for line in self.log().splitlines():
+            if called := re.match(r"\s+#\d+ (\S+)", line):
+                if found and len(found[-1]) < 900:
+                    found[-1] += " < " + called[1].rpartition("_sic.")[2]
+            elif "trap" in line or "panic" in line:
+                found.append(line.strip()[:300])
+        return found
 
     def kill(self):
         works = self.works()

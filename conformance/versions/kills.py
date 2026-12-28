@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Kills sic at chosen changes of files, and damages its files, on folders that an older version wrote.
 
-    kills.py OLD NEW WORK [--seeds 1-16] [--jobs N] [--seconds N] [--prepare]
+    kills.py OLD NEW WORK [--seeds 1-16] [--jobs N] [--seconds N] [--prepare | --fetch]
 
 For each seed OLD writes a folder of made-up documents. NEW starts on copies of it, adds and deletes documents and joins
 segments, and is killed before, after or in the middle of one of all the changes it makes to files. Started again, it
@@ -373,6 +373,14 @@ def damages(seed, work, here, new, seconds, counts, faults, notes):
                 note("a thread stopped", about, log=server.traps()[:3])
         except Exception as error:
             note("a request without an answer", about, error=small(repr(error)), log=server.traps()[:3])
+            # What comes next is about new documents, not about the search that stopped it.
+            server.kill()
+            try:
+                server = Server(new, trial, patience=30)
+            except SystemExit as error:
+                faults.append({**about, "what": "doesn't start again after a request without an answer", "error": str(error)[-600:], "folder": keep(trial, work, name)})
+                continue
+        stopped = len(server.traps())
         # Whatever is damaged, it goes on with new documents, or says why not.
         try:
             for step in more[1:]:
@@ -380,7 +388,7 @@ def damages(seed, work, here, new, seconds, counts, faults, notes):
                 if done["status"] != "succeeded":
                     note("a later task failed", about, says=small(done["error"]))
         except Exception as error:
-            faults.append({**about, "what": "takes no documents anymore", "error": small(repr(error)), "log": server.traps()[:5], "folder": keep(trial, work, name)})
+            faults.append({**about, "what": "takes no documents anymore", "error": small(repr(error)), "log": server.traps()[stopped:][:5], "folder": keep(trial, work, name)})
         if sorted(f.name for f in (trial / "data/indexes").iterdir()) != before:
             faults.append({**about, "what": "an index vanished", "folder": keep(trial, work, name)})
         server.kill()
@@ -402,6 +410,10 @@ def main():
     p.add_argument("--seconds", type=int, default=600, help="how long each seed kills and damages, 600 if left out")
     args = p.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
+    if args.fetch:
+        for name in (args.old, args.new):
+            program(name, args.work, only_fetch=True)
+        return
     (old, about_old), (new, about_new) = (program(name, args.work) for name in (args.old, args.new))
     compiler = next(filter(shutil.which, ["cc", "clang", "gcc", "clang-19"]), "cc")
     run(compiler, "-O2", "-shared", "-fPIC", "-o", args.work / "kill.so", HERE.parent / "kill.c", "-ldl")

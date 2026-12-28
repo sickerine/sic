@@ -1,0 +1,155 @@
+namespace sic.rank
+
+// With `exactness` first, or right after `words`, the documents that have every word just as it was typed come before all others, and typos don't
+// tell them apart. If they fill the page, the other rules rank them alone, and the rest only have to be counted.
+
+/// The answer where `exactness` leads and the documents with every word as typed fill the page. Of the rules after it `typo` has to be the first,
+/// as then the usual ways are good.
+fn all_typed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, mut given: Given) -> Option<Answer> {
+    if settings.rules.is_empty() || !settings.rules.contains("exactness") || settings.over(start) { return .None }
+    let .Some(disk) = Source.disk(s) else { return .None }
+    let order = eligible(settings, q, parsed)
+    // Unless every word is required, how many of them a document has goes before any other rule.
+    let at: u64 = if q.strategy == "all" { 0 } else { 1 }
+    if order.len() < at + 2 || (at == 1 && order[0] != "words") || order[at] != "exactness" { return .None }
+    let others = settings.clone()
+    others.rules.retain { rule => rule != "exactness" }
+    let page = Page.new(s, q, settings.maximum)
+    let k = page.offset + page.limit
+    let plain = q.clone()
+    plain.offset = 0
+    plain.page = .None
+    plain.per_page = .None
+    if k == 0 || k > capacity || fast_order(others, plain, parsed).is_empty() { return .None }
+    let words: Vec<sic.index.Postings> = []
+    for part in parsed.parts {
+        let word = part.words[0]
+        if word.len() > sic.text.MAX_WORD || !disk.reaches(word, k) { return .None }
+        words.push(disk.postings(word))
+    }
+    let same = parsed.clone()
+    let last = same.parts.len() - 1
+    // The first letters of longer words go on counting only where Meilisearch has a list for them.
+    if same.parts[last].prefix && !indexed_prefix(s, settings, same.parts[last].words[0], last) { same.parts[last].prefix = false }
+    let levels = parsed.parts.len()
+    if q.strategy == "frequency" {
+        // How many different numbers of documents the words have is up to all their spellings.
+        levels = initial(s, prepared(s, settings, parsed, Plan {}, true), settings, q).words
+        plain.strategy = "last"
+    }
+    // With few typos allowed the rule `typo` says another maximum for words that have to be as they were typed.
+    let maximum = 1u64
+    for part in parsed.parts { if allowance(settings, part.words[0], 0) == 0 { maximum += 1 } }
+    let hits: Vec<Hit> = []
+    let late = false
+    let starts = [part.start for part in parsed.parts]
+    let t = Typed.new(disk)
+    // Once a page of documents is nothing but the words in the best field, those after them can hardly do better.
+    t.read(s, disk, settings, words, starts, if order.any({ rule => rule.contains(":") }) { std.u64.MAX } else { k }, start)
+    let i = 0u64
+    while i < 3 && hits.len() < k && !late && !settings.over(start) {
+        if t.groups[i].all({ bits => bits.is_empty() }) { i += 1; continue }
+        plain.limit = k - hits.len()
+        others.maximum = plain.limit
+        let some: Only<S> = Only { all: s, disk, only: sic.filter.Finder.among(disk, t.groups[i]) }
+        let found = Given {}
+        let first: Option<Answer> = if by_column(some, others, plain, same, capacity, start, false, mut found) is .Some((a, _)) { .Some(a) }
+            else { quick(some, others, plain, same, capacity, start, mut found) }
+        let .Some(answer) = first else { return .None }
+        late = answer.degraded
+        if t.windows < disk.windows() && !late && (answer.hits.len() < k || answer.hits.any({ h => h.details.any({ d => d.rank != d.maximum }) })) {
+            // They can after all.
+            t.read(s, disk, settings, words, starts, std.u64.MAX, start)
+            continue
+        }
+        for h in answer.hits {
+            let details: Vec<Detail> = if at == 1 { [Detail { rule: "words", rank: levels, maximum: levels }] } else { [] }
+            details.push(Detail { rule: "exactness", rank: 3 - i, maximum: 3 })
+            details.push(Detail { rule: "exactWords", rank: words.len() + 1, maximum: words.len() + 1 })
+            for d in h.details {
+                if d.rule == "typo" { details.push(Detail { rule: "typo", rank: maximum, maximum }) } else if d.rule != "words" { details.push(d.clone()) }
+            }
+            hits.push(Hit { doc: h.doc, score: score(details), details })
+        }
+        i += 1
+    }
+    let count = count_of(t.groups[0]) + count_of(t.groups[1]) + count_of(t.groups[2])
+    if late || hits.len() < k {
+        if !hits.is_empty() && settings.over(start) { given.keep(settings, q, Answer { hits, total: std.num.min(count, settings.maximum), degraded: true }) }
+        return .None
+    }
+    for h in hits.slice(page.offset, k) { page.answer.hits.push(h.clone()) }
+    page.answer.total = if count >= settings.maximum { settings.maximum } else { matches(s, disk, settings, q, start, 0).0 }
+    .Some(page.answer)
+}
+
+/// The documents with all of the words: first those that have one field of nothing else, then those where a field with all of them has them
+/// from its start, and the others. As in [[exact_cost]] the places may be in other fields than the one with all words.
+struct Typed {
+    groups: [Vec<Vec<u64>>; 3]
+    /// How many windows were read.
+    windows: u64 = 0
+    /// How many documents have a best field of nothing else. In a few the words are in another order there, and in this one elsewhere.
+    whole: u64 = 0
+}
+
+fn Typed.new(disk: sic.index.Snapshot) -> Typed {
+    let none = Vec.filled<Vec<u64>>(disk.windows(), [])
+    Typed { groups: [none.clone(), none.clone(), none] }
+}
+
+/// Reads on until so many have a best field of nothing else, or time is up.
+fn Typed.read<S: ?Discard + Source>(mut t: Typed, s: S, disk: sic.index.Snapshot, settings: Settings, words: [sic.index.Postings], starts: [u64], enough: u64, start: u64) {
+    while t.windows < disk.windows() && t.whole < enough && !settings.over(start) {
+        let n = t.windows
+        t.windows += 1
+        let w = sic.index.Window.new(n)
+        let bits: Vec<u64> = []
+        for word in words {
+            let has = word.bitmap(disk, w)
+            if bits.is_empty() { bits = move has } else { for j in 0..1024 { bits[j] &= has[j] } }
+            if bits.all({ b => b == 0 }) { break }
+        }
+        let allowed: Vec<u64> = []
+        if bits.all({ b => b == 0 }) || !Source.allows(s, w, mut allowed) { continue }
+        if !allowed.is_empty() { for j in 0..1024 { bits[j] &= allowed[j] } }
+        // For each field the documents that have the words so far in it, and those where it's as long as the words.
+        let left = if !settings.position { [] } else if starts[0] == 0 { words[0].first_bitmap(disk, w, .None, false, bits) } else { bits.clone() }
+        let fields = Vec.filled<Vec<u64>>(settings.fields.len(), left.clone())
+        let full = fields.clone()
+        for i in 0..words.len {
+            if left.all({ b => b == 0 }) { break }
+            let placed = Vec.filled<u64>(1024, 0)
+            let there = Vec.filled<Vec<u64>>(settings.fields.len(), placed.clone())
+            let filled = there.clone()
+            words[i].counted(disk, w, left) { id, _, field, at, count =>
+                let row = (id - w.start).to_u64()
+                let (j, bit) = (row >> 6, 1u64 << (row & 63))
+                if bucket(at.to_u64()) == bucket(starts[i]) { placed[j] |= bit }
+                for f in 0..settings.fields.len() {
+                    if settings.fields[f] != field { continue }
+                    there[f][j] |= bit
+                    if count.to_u64() == words.len { filled[f][j] |= bit }
+                }
+            }
+            for j in 0..1024 {
+                left[j] &= placed[j]
+                for f in 0..fields.len() { fields[f][j] &= there[f][j]; full[f][j] &= filled[f][j] }
+            }
+        }
+        for j in 0..1024 {
+            let (whole, begun) = (0u64, 0u64)
+            if !left.is_empty() {
+                for f in 0..fields.len() { whole |= full[f][j]; begun |= fields[f][j] }
+                whole &= left[j]
+                begun &= left[j] & ~whole
+                if !full.is_empty() { t.whole += (full[0][j] & left[j]).popcount() }
+            }
+            for (i, some) in [(0u64, whole), (1u64, begun), (2u64, bits[j] & ~whole & ~begun)] {
+                if some == 0 { continue }
+                if t.groups[i][n].is_empty() { t.groups[i][n] = Vec.filled<u64>(1024, 0) }
+                t.groups[i][n][j] = some
+            }
+        }
+    }
+}
