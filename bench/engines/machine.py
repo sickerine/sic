@@ -5,6 +5,7 @@ Needs root and control groups of version 2. Which cores it gets is up to `taskse
 import ctypes, os, re, threading, time
 
 MEMORY = int(os.environ.get("MEMORY", 8 << 30))
+FEW = 1 << 17  # bytes of an index that a server may always have in use
 PARENT = os.environ.get("CGROUP", "/sys/fs/cgroup")  # a group that isn't managed by anyone else, or the top one
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
@@ -169,7 +170,8 @@ def programs(group, numbers):
 
 
 def evict(folder, group=None):
-    """Drops the files in a folder from the cache, also where a process of the group has them mapped. Returns bytes left.
+    """Drops the files in a folder from the cache, also where a process of the group has them mapped. Returns bytes left. With a group
+    it stops everything if that's more than a few pages, for what comes next wouldn't be a search with nothing in memory.
 
     Call it without a group before a server starts too: what's in the cache by then belongs to another group, which can't give it up."""
     paths = files(folder)
@@ -180,7 +182,7 @@ def evict(folder, group=None):
         left = drop(paths, not again)
         if not left:
             return 0
-    if group and left > 1 << 17:  # a few pages that a server always has in use aren't worth clearing out all of its memory
+    if group and left > FEW:
         # Pages that are mapped twice stay with their process, but not if their whole group has to give up memory. The program would go
         # too, and reading that again isn't part of a search, so it's put back.
         kept = programs(group, numbers)
@@ -190,15 +192,20 @@ def evict(folder, group=None):
                     f.write("1")
             except OSError:
                 pass
-        try:
-            group.write("memory.reclaim", 1 << 28)
-        except OSError:
-            pass  # says that there was less than that
-        left = drop(paths)
+        for _ in range(50):  # one round isn't enough for a server that has just answered many questions
+            try:
+                group.write("memory.reclaim", 1 << 28)
+            except OSError:
+                pass  # says that there was less than that
+            left = drop(paths)
+            if left <= FEW:
+                break
         for f in kept:
             while os.read(f, 1 << 20):
                 pass
             os.close(f)
+        if left > FEW:
+            raise SystemExit(f"{left / 1e6:,.1f} MB of {folder} stay in memory. Does another program have these files open? Then use a copy of its own.")
     return left
 
 
