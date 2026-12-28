@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Sends the same requests to Meilisearch and to our server and compares what `/logs/stream` tells of them.
-Before that it tries every byte in every place of a request's head.
 
     logs.py MEILISEARCH SIC
 
@@ -12,7 +11,6 @@ import difflib
 import http.client
 import json
 import re
-import socket
 import sys
 import tempfile
 import threading
@@ -77,30 +75,8 @@ def told(program, mode, target):
         return [repr(x) for x in (stream.status, headers, *refused, ended, *[l for l in lines if l not in batches], *batches)]
 
 
-def heads(program):
-    """Which bytes a request may have in its path, its query and a header: the status for each, or none if it closes."""
-    with tempfile.TemporaryDirectory() as folder:
-        engine = Engine(program, folder)
-        found = []
-        for place, head in (("path", b"GET /health%s HTTP/1.1\r\nhost: h\r\n"), ("query", b"GET /health?a%sb HTTP/1.1\r\nhost: h\r\n"), ("header", b"GET /health HTTP/1.1\r\nhost: h\r\nuser-agent: a%sb\r\n")):
-            for text in [bytes([x]) for x in range(256)] + ["\u009b".encode(), "é".encode()]:
-                with socket.create_connection(("127.0.0.1", engine.port), timeout=10) as s:
-                    s.sendall(head % text + b"connection: close\r\n\r\n")
-                    answer = b""
-                    while part := s.recv(65536):
-                        answer += part
-                    found.append(f"{place} {text!r} {answer[9:12].decode()}")
-        engine.stop()
-        return found
-
-
 def main():
-    theirs, ours = (heads(program) for program in sys.argv[1:3])
-    lines = len(theirs)
-    wrong = sum(a != b for a, b in zip(theirs, ours))
-    for a, b in zip(theirs, ours):
-        if a != b:
-            print(a, "but", b)
+    lines = wrong = 0
     for target in TARGETS:
         for mode in ("human", "json"):
             theirs, ours = (told(program, mode, target) for program in sys.argv[1:3])

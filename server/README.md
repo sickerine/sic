@@ -27,8 +27,9 @@ What does nothing is named at the start if it was given, except `--no-analytics`
 them all, [config.blood](config.blood) reads the file, and [greeting.blood](greeting.blood) has the text at the start.
 
 The log goes to the standard error output, a line for each request and each batch of tasks, in Meilisearch's words
-([logs.blood](logs.blood)). Threads that answer only put their lines in memory. The first one wakes a thread, which
-gathers for 50 ms and writes them all at once, so that a server at rest does nothing. `--log-level OFF` turns it off.
+([logs.blood](logs.blood)). Threads that answer only leave the head of the request and how it went in memory. The
+first one wakes a thread, which gathers for 50 ms, makes the lines and writes them all at once, so that a server at rest
+does nothing. `--log-level OFF` turns it off.
 
 ## HTTPS
 
