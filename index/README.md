@@ -299,6 +299,32 @@ bound is the first row at or after a global number, including deleted rows, or `
 bit first. The other window methods use global numbers. A document is live in at most one segment.
 The [column reader](../filter/README.md) takes a field's bytes directly.
 
+### Numbers that change
+
+A price or a stock can change without its document being written again. An update takes this way if it only changes fields
+that are filterable or sortable but not searchable, and if each has exactly one value before and after, a number, `true`
+or `false`, written as sic writes it. Fields within objects and an index with embedders are left out, and so is every field
+as long as `searchable` has `*`. All other updates write the document again, also in the same batch.
+
+- **Files:** the segment stays as it is. All its fields that changed have a new column in one file next to it, which the next
+  change replaces. Each batch writes these columns whole, so its cost grows with the segment's rows and hardly with the
+  number of changes. [renewed.blood](renewed.blood) describes the file.
+- **Reading:** `segment.column_bytes` gives the new column if there is one. The columns' rows are those of the segment.
+  A document that's shown gets its changed values from the columns, wherever it's read.
+- **Log:** a commit record has only the row and the number of each change. The file isn't synced for it. A start makes the
+  columns again from the records if the file isn't the one the manifest names.
+- **Joins and settings:** a join writes the changed values into the documents and drops the file. If a field stops having a
+  column, or becomes searchable, the documents get its values too.
+- **Damage:** the file has a checksum of each 16 KB and its format's version. Its end, directory and names are compared when
+  the index is opened, and all of it before anything is computed from it or copied. An index with a version it doesn't know
+  isn't opened. If a segment's own column is damaged while the log still has numbers for it, the index can't be opened either.
+
+After a start the first changes need the table of keys and the columns of their fields. Both are requested at once then, and
+not before, so a server without changes doesn't read them.
+
+A search holds a mapping of all files. Of the mappings that nobody holds anymore one is closed after each small commit, so that
+a commit doesn't have to wait for all of them.
+
 Merging follows the same order of surviving documents as the stored records and
 embeddings. A segment can omit a field. When a segment contains deletions, only
 values still used by live rows enter the merged dictionary. A heap orders those
