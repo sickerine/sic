@@ -45,4 +45,4 @@ vectors to compare, which then takes 1 to 2 ms.
 | | | | 1,048,576 | 98.8% | 8.4 ms |
 | | | | 1,572,864 | 99.4% | 11.0 ms |
 
-A question reads 524,288 rows. To find as many in a larger index it would have to read more.
+A question reads 524,288 rows, or a fifth of them in an index with more than 2.6 million, to find about as many there.
