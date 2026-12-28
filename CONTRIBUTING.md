@@ -27,6 +27,18 @@ blood test --release
 
 Both have to pass on every commit. [conformance/README.md](conformance/README.md) says how to compare a build with Meilisearch, and `bench/bench.py` measures one. `bench/grow.py` loads many millions of documents into one and notes how it grows. `bench/count.py` counts the processor's instructions of two builds, which shows a slower kind of search even on a busy machine. On GitHub the workflow Checks does that for a branch's last commit against the one before, if it's run with `count`.
 
+## What makes Blood code slow
+
+Each of these was found by counting instructions, and gave the same replies after the change as before it.
+
+- **Writing single elements into a `mut Vec`.** Its length and its place are read again for each. Pass a slice, `mut [u64]`: phrases took 7% fewer instructions.
+- **Working out for each list what only depends on the segment.** Many lists have one row, and then that costs more than reading them. Done once per segment, it saved 9% for common words sorted by a field.
+- **Asking the same thing of every bit.** With the checks for window and removed rows on each bit phrases took 7% more, with one mask for 64 rows 9% less.
+- **Taking packed numbers out one by one.** `std.simd` takes out 4 or 16 at once: 10% less for a search without words that filters, sorts and counts values.
+- **Binary search among a few numbers.** Stepping through them is cheaper. That alone decided whether sorted searches of 10 million papers got 3% dearer or 8% cheaper, and the small sets of `bench/count.py` didn't show it.
+- **A call for the short, usual case.** `@inline` is only a hint, and a long function doesn't follow it. Give the usual case a small function of its own, which calls another one for the rest: up to 1%.
+- **Working something out in full where the first hit would do.** One such loop made searches with marks 8% dearer.
+
 ## Before you change something
 
 - [DESIGN.md](DESIGN.md) says what sic is for and what each folder does.
