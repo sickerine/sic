@@ -95,7 +95,9 @@ def main():
         most, own = r.choice([1000, 1000, 40, 100000]), r.choice([None, "few", "some", "many", "all"])
         rules = r.choice([RULES, RULES, ["n:desc"] + RULES, RULES + ["n:desc"], RULES + ["some:asc"], ["c:asc", "n:asc"], RULES[:2] + ["some:asc"] + RULES[2:], r.sample(RULES, 6), r.choice([["words"], RULES[:2], ["typo"]])])
         settings = {"rankingRules": rules, "filterableAttributes": ["few", "some", "many", "all", "c", "n"], "sortableAttributes": ["n", "c", "some", "_geo"], "searchableAttributes": r.choice([["t"], ["t", "u"], ["u", "t"], ["*"]]),
-                    "distinctAttribute": own, "proximityPrecision": r.choice(["byWord", "byWord", "byAttribute"]), "pagination": {"maxTotalHits": most}, "faceting": {"maxValuesPerFacet": 5000}}
+                    "distinctAttribute": own, "proximityPrecision": r.choice(["byWord", "byWord", "byAttribute"]), "pagination": {"maxTotalHits": most}, "faceting": {"maxValuesPerFacet": 5000},
+                    # With 200,000 documents the usual 1.5 seconds can run out, and what's found by then is up to the machine.
+                    "searchCutoffMs": 60000}
         if r.random() < .4:
             settings["synonyms"] = {w: r.sample(WORDS + ["warmold", "cold", "slow warm", "red old new"], r.choice([1, 1, 2, 3])) for w in r.sample(["red", "green", "blue", "slow", "smal", "re", "slow warm", "greenblue", "cold"], r.choice([1, 3, 6]))}
         blank, parts, placed = r.choice([0, 1]), r.choice([1, 3, 6, 12]), [.8, .8, .05, .05][n % 4]
