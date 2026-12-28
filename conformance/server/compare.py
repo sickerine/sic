@@ -96,6 +96,9 @@ def base():
         add("POST", "/indexes/plain/search", None, q)
     add("GET", "/indexes/films/search", {"q": "alien", "limit": "2", "offset": "0", "attributesToRetrieve": "id,title", "showRankingScore": "true"})
     add("GET", "/indexes/films/search", {k: v if isinstance(v, str) else ",".join(v) if isinstance(v, list) else json.dumps(v) for k, v in SEARCH.items()})
+    for fields in (["_geo", "title"], ["_vectors"], SETTINGS["searchableAttributes"]):
+        add("PUT", "/indexes/films/settings/searchable-attributes", None, fields)
+        add("POST", "/indexes/films/search", None, {"q": "alien", "attributesToSearchOn": ["nope"]})
     add("POST", "/multi-search", None, {"queries": [{"indexUid": "films", "q": "alien"}, {"indexUid": "plain", "q": "brazil", "limit": 1}]})
     add("POST", "/multi-search", None, {"federation": {"limit": 3, "offset": 0}, "queries": [{"indexUid": "films", "q": "alien"}, {"indexUid": "plain", "q": "brazil", "federationOptions": {"weight": 0.5}}]})
     add("POST", "/multi-search", None, {"federation": {}, "queries": [{"indexUid": "films", "q": "alien", "sort": []}, {"indexUid": "films", "sort": ["year:desc"]}]})
