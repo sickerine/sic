@@ -1,0 +1,182 @@
+namespace sic.index
+
+// The mapping of a model leaves memory like any other file's, and then each record that a search shows waits for it in many
+// places. So the first search that shows records has a copy made that stays, by a thread that also checks the model. Until it's
+// there, records are read with the mapping. An index that nobody searches gets no copy.
+
+/// A document model that all readers of a store share. Its check has a lock of its own, for it may have to wait for the disk, and
+/// whoever only asks for the copy doesn't wait for that.
+linear struct SharedModel {
+    priv check: Shared<Mutex<Option<sic.documents.Prepared>>>
+    priv copy: Shared<Mutex<Copied>>
+}
+
+priv linear struct Copied {
+    own: Option<Shared<OwnModel>> = .None
+    // Somebody is making it.
+    busy: bool = false
+}
+
+/// A checked model in memory of its own.
+struct OwnModel { prepared: sic.documents.Prepared, bytes: Vec<u8> }
+
+/// The copy of the model with this number, while a set of mappings is in use. Taking it for each record would cost more than
+/// some searches take for the rest of it.
+linear struct Taken { id: u64, model: Shared<OwnModel> }
+
+/// Starts from the bytes of a model's file. Only one that this version can't read is looked at any closer.
+fn SharedModel.begin(bytes: [u8]) -> SharedModel fails { Error } {
+    let prepared: Option<sic.documents.Prepared> = if sic.documents.is_known(bytes) { .None } else { .Some(check_model(bytes)?) }
+    SharedModel { check: Shared.new_mutex(prepared), copy: Shared.new_mutex(Copied {}) }
+}
+
+fn SharedModel.share(m: SharedModel) -> SharedModel { SharedModel { check: m.check.share(), copy: m.copy.share() } }
+
+/// Whether a shared file is a model.
+fn Asset.is_model(a: Asset) -> bool { a.owner is .None && a.name is .None }
+
+fn share_model(m: view Option<SharedModel>) -> Option<SharedModel> { if m is .Some(x) { .Some(x.share()) } else { .None } }
+
+fn SharedModel.close(move m: SharedModel) {
+    let SharedModel { check, copy } = move m
+    Shared.release_mutex(move check)
+    Shared.release_mutex_with(move copy) { move c =>
+        let Copied { own, .. } = move c
+        if move own is .Some(x) { Shared.release(move x) }
+    }
+}
+
+fn close_model(move m: Option<SharedModel>) { if move m is .Some(x) { SharedModel.close(move x) } }
+
+/// What the check of these bytes found, which are the model's. The first to need it checks them while others wait.
+fn SharedModel.prepared(m: SharedModel, bytes: [u8]) -> sic.documents.Prepared fails { Error } {
+    Shared.with_mutex(m.check) { mut known =>
+        match known {
+            .Some(p) => p,
+            .None => {
+                let p = check_model(bytes)?
+                known = .Some(p)
+                p
+            },
+        }
+    }
+}
+
+/// Takes the copies there are, for whoever reads with these mappings from now on.
+fn Generation.take_models(mut st: Generation) {
+    for i in 0..st.models.len() {
+        let .Some(m) = st.models[i] else { continue }
+        let own: Option<Shared<OwnModel>> = Shared.with_mutex(m.copy) { mut c => if c.own is .Some(x) { .Some(x.share()) } else { .None } }
+        if move own is .Some(x) { st.taken.push_linear(Taken { id: st.info.assets[i].id, model: move x }) }
+    }
+}
+
+/// Lets go of them, so that mappings nobody uses don't keep a copy that was given up.
+fn leave_models(move taken: Vec<Taken>) {
+    taken.drain_with { move t =>
+        let Taken { model, .. } = move t
+        Shared.release(move model)
+    }
+}
+
+/// Whether there's no copy yet and nobody makes one.
+fn SharedModel.lacks_own(m: SharedModel) -> bool { Shared.with_mutex(m.copy) { mut c => c.own is .None && !c.busy } }
+
+/// Copies these bytes, which are the model's, unless that's done.
+fn SharedModel.keep(m: SharedModel, bytes: [u8]) fails { Error } {
+    let mine = Shared.with_mutex(m.copy) { mut c =>
+        let free = c.own is .None && !c.busy
+        if free { c.busy = true }
+        free
+    }
+    if !mine { return }
+    errdefer Shared.with_mutex(m.copy) { mut c => c.busy = false }
+    let own: Option<Shared<OwnModel>> = .Some(Shared.new(OwnModel { prepared: m.prepared(bytes)?, bytes: bytes.to_vec() }))
+    Shared.with_mutex(m.copy) { mut c =>
+        std.mem.swap(mut c.own, mut own)
+        c.busy = false
+    }
+    if move own is .Some(x) { Shared.release(move x) }
+}
+
+/// Fails if one of the models that records are read or written with is damaged. Nothing is written to an index before that.
+fn Generation.check_models(st: Generation) fails { Error } {
+    let latest = st.info.latest_model()
+    for i in 0..st.models.len() {
+        if st.models[i] is .Some(m) && (st.is_read(i) || st.info.assets[i].id == latest) { let _ = m.prepared(st.assets[i].view_of())? }
+    }
+}
+
+/// Gives the copy up. Whoever reads with it still can.
+priv fn SharedModel.forget(m: SharedModel) {
+    let own: Option<Shared<OwnModel>> = .None
+    Shared.with_mutex(m.copy) { mut c => std.mem.swap(mut c.own, mut own) }
+    if move own is .Some(x) { Shared.release(move x) }
+}
+
+/// The bytes of this index's models that have a copy, and of those that don't.
+pub fn Store.model_bytes(s: Store) -> (u64, u64) {
+    let (own, rest) = (0u64, 0u64)
+    Shared.with_mutex(s.pool) { mut p =>
+        for c in p.checked {
+            let .Some(m) = c.model else { continue }
+            let n = if p.info.assets.find_index({ a => a.id == c.id }) is .Some(i) { p.info.assets[i].bytes } else { 0u64 }
+            if m.lacks_own() { rest += n } else { own += n }
+        }
+    }
+    (own, rest)
+}
+
+/// Gives up the copies of the models. The next search that shows records asks for them again.
+pub fn Store.forget_models(s: Store) { Shared.with_mutex(s.pool) { mut p => for c in p.checked { if c.model is .Some(m) { m.forget() } } } }
+
+priv fn check_model(bytes: [u8]) -> sic.documents.Prepared fails { Error } {
+    sic.documents.Prepared.read(bytes) catch {
+        sic.documents.Error.Version => fail newer_version(),
+        _ => fail damaged("document model"),
+    }
+}
+
+/// Lends `read` a stored record and the model it was written with. `read` returns whether it made sense.
+fn Generation.read_record(st: Generation, p: Place, read: (sic.documents.Model, [u8]) -> bool) fails { Error } {
+    let s = st.segment(p.piece)
+    let id = st.info.pieces[p.piece].model
+    let sound = if st.taken.find_index({ t => t.id == id }) is .Some(i) {
+        st.taken[i].model.with { o => if (try o.prepared.model(o.bytes)) is .Ok(model) && (try s.stored(p.local, model)) is .Ok((decoder, record)) { read(decoder, record) } else { false } }
+    } else {
+        let (decoder, record) = s.stored(p.local, st.model_for(p.piece)?)?
+        read(decoder, record)
+    }
+    if !sound { fail damaged("document record") }
+}
+
+/// Says that this search shows records, whose models then stay in memory.
+pub fn Snapshot.expect_models(s: Snapshot) {
+    if s.hints is .None { return }
+    let st = s.state
+    for i in 0..st.models.len() {
+        if st.models[i] is .Some(m) && !st.taken.any({ t => t.id == st.info.assets[i].id }) && st.is_read(i) && m.lacks_own() {
+            s.tell(Upcoming { dir: st.dir.clone(), generation: s.generation(), models: true })
+            return
+        }
+    }
+}
+
+/// Whether there's a segment whose records need this model.
+priv fn Generation.is_read(st: Generation, i: u64) -> bool { st.info.pieces.any({ p => p.model == st.info.assets[i].id }) }
+
+/// Reads those models from the disk, checks and copies them.
+fn Generation.keep_models(st: Generation) needs { std.sys.Fs } fails { Error } {
+    for i in 0..st.models.len() {
+        let .Some(m) = st.models[i] else { continue }
+        if !st.is_read(i) || !m.lacks_own() { continue }
+        ask_for_model(st.dir, st.info.assets[i])
+        m.keep(st.assets[i].view_of())?
+    }
+}
+
+fn ask_for_model(dir: str, a: Asset) needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(asset_path(dir, a.id), .Read) else { return }
+    ask(fd, 0, a.bytes)
+    std.sys.Fs.close_quiet(move fd)
+}

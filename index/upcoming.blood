@@ -12,12 +12,51 @@ pub struct Upcoming {
     priv lists: Vec<Listed> = []
     priv positions: bool = false
     priv docs: Vec<u32> = []
+    // The lists from the first of these documents to the last, with all that's between them.
+    priv between: bool = false
     priv rows: RowPart = .Nothing
+    // It's about the models of the records that the search shows, and nothing else.
+    priv models: bool = false
+    // The lengths of the documents in these rows of a segment, for ranking.
+    priv lengths: Option<(u64, u32, u32)> = .None
 }
 
 // What's read of the documents besides the lists: where their fields end, that with how many words each field has, or their records.
 @derive(Copy)
 enum RowPart { Nothing, Ends, Counts, Records }
+
+/// How many documents ranking asks the lengths of at once, which take a byte each.
+const LENGTHS: u32 = 8 << 20
+// Reading that many takes no longer than waiting for so many pages one after the other.
+priv const FEW_LENGTHS: u64 = 64
+
+/// How far ranking has asked for the lengths of a segment's documents. It goes through them in order.
+@derive(Copy)
+pub struct LengthsAhead {
+    priv next: u32 = 0
+    priv missing: bool = false
+}
+
+pub fn LengthsAhead.new() -> LengthsAhead { LengthsAhead {} }
+
+/// Says that ranking goes on from this row of a segment, and that it needs the lengths of about so many of all its rows.
+@inline
+pub fn LengthsAhead.reach(mut a: LengthsAhead, s: Snapshot, piece: u64, from: u32, rows: u64) { if from >= a.next { a.ask(s, piece, from, rows) } }
+
+priv fn LengthsAhead.ask(mut a: LengthsAhead, s: Snapshot, piece: u64, from: u32, rows: u64) {
+    let docs = s.pieces()[piece].docs
+    a.next = if docs - from > s.lengths { from + s.lengths } else { std.u32.MAX }
+    if s.hints is .None || !std.os.linux() || rows.saturating_mul(std.num.min(s.lengths, docs).to_u64()) / docs.to_u64() < FEW_LENGTHS { return }
+    let .Some(r) = s.segment(piece).ranking() else { return }
+    // Once something was missing, the next ones are asked for before they're needed.
+    let start = if a.missing { a.next } else { from }
+    a.missing = a.missing || late(r.norms, from.to_u64())
+    if !a.missing || start >= docs { return }
+    s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lengths: .Some((piece, start, std.num.min(docs.to_u64(), from.to_u64() + 2 * s.lengths.to_u64()).to_u32())) })
+}
+
+/// Whether it asks for the copies of an index's models, which stay in memory.
+pub fn Upcoming.keeps(h: Upcoming) -> bool { h.models }
 
 // How many places to look at before a hint is given, and the most rows and lists of one.
 const SAMPLES: u64 = 6
@@ -25,6 +64,8 @@ const SAMPLES: u64 = 6
 priv const FEW_PLACES: u64 = 8
 priv const MOST_AHEAD: u64 = 16384
 priv const MOST_LISTS: u64 = 4096
+/// How many windows to ask for the word counts of at once: 3 MB of them, and 4,096 places.
+pub const WINDOWS_AHEAD: u64 = 16
 // Of more short lists than this the positions aren't asked for, since most don't have a document that's wanted.
 priv const SHORT_LISTS: u64 = 512
 // After so many hints about nothing that was missing, the next ones have to prove that something is.
@@ -43,20 +84,30 @@ fn drop_sink(move s: Option<std.sync.Sink<Upcoming>>) { if move s is .Some(x) { 
 
 /// Asks the disk for what a hint says, if the index is still the same. Whoever left it goes by the clock, which other programs
 /// can disturb. `useless` counts the hints in a row that were about nothing the disk had to read. After a few it looks for itself first.
+/// Not at whole stretches: only a search that found pages missing asks for one, and what is missing can be in a few of its many lists.
 pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64) needs { std.sys.Fs } fails { Error } {
     let now = s.snapshot()?
     defer Snapshot.close(move now)
+    if h.models { return now.state.keep_models()? }
     if now.generation() != h.generation { return }
-    if useless >= USELESS {
+    if useless >= USELESS && !h.between {
         // Ranking has read the places it looked at, so these are others.
         let before = waited()
         let missing = !h.lists.is_empty() && now.waits_for_lists(h.lists.len(), h.docs, h.positions, true, { i => h.lists[i] })
         if !missing && !(h.rows is .Nothing) { missing = now.waits_for_rows(h.docs, h.rows, true) }
+        if h.lengths is .Some((piece, from, to)) && now.segment(piece).ranking() is .Some(r) {
+            for turn in 0..SAMPLES { missing = missing || late(r.norms, from.to_u64() + sample(turn, (to - from).to_u64(), true)) }
+        }
         if !missing || (before is .Some(n) && waited() == .Some(n)) { return }
     }
     let before = fetched()
     let a = Ahead { cold: true }
     if !h.lists.is_empty() { now.ask_for_lists(h, mut a) }
+    if h.lengths is .Some((piece, from, to)) {
+        let start = now.state.files[piece].sections.words + now.segment(piece).dictionary().norms_start(now.segment(piece).docs)
+        let reads: Vec<Read> = [Read { piece, start: start + from.to_u64(), end: start + to.to_u64() }]
+        now.state.request(mut reads, a.most, 4096)
+    }
     if !(h.rows is .Nothing) {
         let rows: Vec<RowHint> = []
         for doc in h.docs { if now.place(doc) is .Some(p) { rows.push(RowHint { piece: p.piece, local: p.local }) } }
@@ -93,6 +144,13 @@ fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sy
             reads.push(Read { piece: l.piece, start: base + l.list.offsets(b, 0).0, end: base + last })
             continue
         }
+        if h.between {
+            let first = l.list.jump(b, 0, seg.lower_bound(h.docs[0]))
+            if first == l.list.blocks() { continue }
+            let last = std.num.min(l.list.jump(b, first, seg.lower_bound(h.docs[h.docs.len() - 1])), l.list.blocks() - 1)
+            reads.push(Read { piece: l.piece, start: base + l.list.block_bytes(b, first).0, end: base + l.list.block_bytes(b, last).1 })
+            continue
+        }
         let (from, to) = s.within(l.piece, h.docs)
         let block = 0u64
         let before = std.u64.MAX
@@ -119,12 +177,13 @@ priv fn Snapshot.within(s: Snapshot, piece: u64, docs: [u32]) -> (u64, u64) {
 }
 
 fn Snapshot.leave_word(s: Snapshot, move lists: Vec<Listed>, docs: [u32], positions: bool, rows: RowPart) {
-    if s.hints is .Some(to) {
-        let some = docs[..std.num.min(docs.len, MOST_AHEAD)].to_vec()
-        // With many waiting already, this one would come too late.
-        let _ = to.try_send(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, positions, docs: some, rows })
-    }
+    if s.hints is .None { return }
+    let some = docs[..std.num.min(docs.len, MOST_AHEAD)].to_vec()
+    s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, positions, docs: some, rows })
 }
+
+// With many waiting already, this one would come too late.
+fn Snapshot.tell(s: Snapshot, move h: Upcoming) { if s.hints is .Some(to) { let _ = to.try_send(move h) } }
 
 // Which one to look at next. There are `others` than those looked at first.
 priv fn sample(turn: u64, n: u64, others: bool) -> u64 { ((2 * turn + if others { 1u64 } else { 0u64 }) * n) / (2 * SAMPLES) }
@@ -188,6 +247,34 @@ priv fn Snapshot.waits_for_lists(s: Snapshot, total: u64, docs: [u32], positions
     false
 }
 
+/// Says that these lists are read next, from one document to another. Like `expect_places` it doesn't look whether they're in memory.
+fn Postings.expect_between(p: Postings, s: Snapshot, first: u32, last: u32) {
+    if s.hints is .None || !std.os.linux() { return }
+    let lists: Vec<Listed> = []
+    for l in p.covering(s, first, last.to_u64() + 1) { if l.list.df > POSTING_BLOCK && lists.len() < MOST_LISTS { lists.push(l) } }
+    if lists.is_empty() { return }
+    s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, docs: [first, last], between: true })
+}
+
+/// Says that the positions of the documents that `bits` chooses from `start` until before `end` are read next. It's for a search
+/// that found pages missing before, and doesn't look whether these are.
+fn Postings.expect_places(p: Postings, s: Snapshot, start: u32, end: u64, base: u64, bits: [u64]) {
+    if s.hints is .None || !std.os.linux() { return }
+    let lists: Vec<Listed> = []
+    for l in p.covering(s, start, end) { if l.list.df > POSTING_BLOCK && lists.len() < MOST_LISTS { lists.push(l) } }
+    if lists.is_empty() { return }
+    let docs: Vec<u32> = []
+    for i in (start.to_u64() - base) >> 6..std.num.min(bits.len, (end - base + 63) >> 6) {
+        let word = bits[i]
+        while word != 0 && docs.len() < MOST_AHEAD {
+            docs.push((base + (i << 6) + word.trailing_zeros()).to_u32())
+            word &= word - 1
+        }
+    }
+    // Waiting for a single one takes no longer than asking for it.
+    if docs.len() > 1 { s.leave_word(move lists, docs, true, .Nothing) }
+}
+
 /// Says that these documents are read next. True if they weren't in memory.
 fn Snapshot.expect_records(s: Snapshot, docs: [u32]) -> bool {
     if s.hints is .None || !std.os.linux() || docs.len < 2 || !s.waits_for_rows(docs, .Records) { return false }
@@ -195,31 +282,82 @@ fn Snapshot.expect_records(s: Snapshot, docs: [u32]) -> bool {
     true
 }
 
-/// Says that the word counts of the documents with this word are read next, from window `n` on: of about a thousand, or of those that
-/// `bits` chooses in this window. Unless all are `counted`, it's only where the fields end. Gives the number of the window to call
-/// it again for, which is none that exists if they're in memory.
-pub fn Postings.expect(p: Postings, s: Snapshot, n: u64, bits: [u64], counted: bool) -> u64 {
-    if s.hints is .None || !std.os.linux() { return std.u64.MAX }
-    let next = n + if bits.is_empty() { std.num.max(1, (s.windows() << 10) / std.num.max(1, p.df())) } else { 1u64 }
-    let base = n << 16
-    let end = std.num.min(END_DOC, next.saturating_mul(65536))
-    if end <= base { return std.u64.MAX }
-    let lists = p.covering(s, base.to_u32(), end)
-    if lists.is_empty() { return next }
+// A few of the documents that these lists have from `base` up to `end`, of those that `bits` chooses.
+priv fn Snapshot.sample_rows(s: Snapshot, lists: [Listed], base: u64, end: u64, bits: [u64]) -> Vec<u32> {
     let some: Vec<u32> = []
+    if lists.is_empty() { return some }
     for turn in 0..SAMPLES {
         let l = lists[sample(turn, lists.len, false)]
         let c = l.list.cursor(l.piece)
         c.seek(s.segment(l.piece), (base + sample(turn, end - base, false)).to_u32())
         if c.doc < end && selected(bits, c.doc - base) { some.push(c.doc.to_u32()) }
     }
+    some
+}
+
+// One document of these lists for each 256 numbers from `base` up to `end` that have any. Their word counts lie together.
+fn Snapshot.one_of_each_block(s: Snapshot, lists: [Listed], base: u64, end: u64) -> Vec<u32> {
+    let rows = Vec.filled<u64>((end - base + 63) / 64, 0)
+    for l in lists { l.list.bitmap(s.segment(l.piece).extent(base.to_u32(), end), base, mut rows, false) }
+    let docs: Vec<u32> = []
+    let i = 0u64
+    while i < rows.len() {
+        if rows[i] == 0 { i += 1; continue }
+        docs.push((base + 64 * i + rows[i].trailing_zeros()).to_u32())
+        i = (i / 4 + 1) * 4
+    }
+    docs
+}
+
+/// Says that the word counts of all documents with this word are read next, window by window from `n` on, and asks for those of
+/// many windows at once. Of a common word they're spread over the whole table, and each window would wait for its part of it.
+/// Gives the number of the first window it didn't ask for, which is none that exists if they're in memory.
+pub fn Postings.expect_counts(p: Postings, s: Snapshot, n: u64) -> u64 {
+    if s.hints is .None || !std.os.linux() || n >= s.windows() { return std.u64.MAX }
+    let next = n + WINDOWS_AHEAD
+    let base = n << 16
+    let end = std.num.min(END_DOC, next << 16)
+    let lists = p.covering(s, base.to_u32(), end)
+    let some = s.sample_rows(lists, base, end, [])
     if some.is_empty() { return next }
-    let part: RowPart = if counted { .Counts } else { .Ends }
-    if !s.waits_for_rows(some, part) { return std.u64.MAX }
+    if !s.waits_for_rows(some, .Counts) { return std.u64.MAX }
+    s.leave_word([], s.one_of_each_block(lists, base, end), false, .Counts)
+    next
+}
+
+/// Says that the word counts of the documents with this word are read next, from window `n` on: of about a thousand, or of those that
+/// `bits` chooses in this window. It's where the fields end, and if whoever reads them wants to know where the word is `alone`, also
+/// the word counts of those where that's possible. Gives the number of the window to call it again for, which is none that exists
+/// if they're in memory.
+pub fn Postings.expect(p: Postings, s: Snapshot, n: u64, bits: [u64], alone: bool) -> u64 {
+    if s.hints is .None || !std.os.linux() { return std.u64.MAX }
+    let next = n + if bits.is_empty() { std.num.max(1, (s.windows() << 10) / std.num.max(1, p.df())) } else { 1u64 }
+    let base = n << 16
+    let end = std.num.min(END_DOC, next.saturating_mul(65536))
+    if end <= base { return std.u64.MAX }
+    let lists = p.covering(s, base.to_u32(), end)
+    let some = s.sample_rows(lists, base, end, bits)
+    if some.is_empty() { return next }
+    let maybe: Vec<u32> = []
+    if alone {
+        let rows = Vec.filled<u64>((end - base + 63) / 64, 0)
+        for l in lists { if l.tag == 0 { l.list.bitmap(s.segment(l.piece).extent(base.to_u32(), end), base, mut rows, true) } }
+        for i in 0..rows.len() {
+            let mask = rows[i] & if bits.is_empty() { std.u64.MAX } else if i < bits.len() { bits[i] } else { 0u64 }
+            while mask != 0 {
+                let at = 64 * i + mask.trailing_zeros()
+                maybe.push((base + at).to_u32())
+                mask &= mask - 1
+            }
+        }
+    }
+    let counts = s.waits_for_rows(maybe, .Counts)
+    if !s.waits_for_rows(some, .Ends) && !counts { return std.u64.MAX }
     let docs: Vec<u32> = []
     p.ids(s, Window { start: base.to_u32(), end }, mut docs)
     if !bits.is_empty() { docs.retain { id => selected(bits, id.to_u64() - base) } }
-    s.leave_word([], docs, false, part)
+    s.leave_word([], docs, false, .Ends)
+    if counts { s.leave_word([], maybe, false, .Counts) }
     next
 }
 
