@@ -26,6 +26,10 @@ sic.documents.write_lengths(lengths, mut table)
 - `Model.open(bytes: [u8]) -> Model` checks the model and borrows it. For a
   mapping use `Prepared.read(bytes: [u8]) -> Prepared` once, then
   `prepared.model(bytes: [u8]) -> Model` with the same immutable bytes on each read.
+- `prepared.page_ranges()` gives pairs of byte offsets to read ahead for a page of hits.
+  The second offset is exclusive. The ranges cover the decoding tables, the lists of what
+  follows what, the states for unknown words, the first 2 MiB of strings in order of
+  frequency and the tables of word pairs.
 - `model.encode(json: [u8], mut out: std.bytes.Bytes)` appends one record.
   Concatenate workers' bytes and lengths in the same order. Records can move
   between segments unchanged as long as they use the same model.
