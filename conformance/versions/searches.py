@@ -342,9 +342,10 @@ def misfits(server, settings, q, answer):
     elif answer["estimatedTotalHits"] != len(kept):
         wrong.append(f"{len(kept)} records")
     for field in facets:
-        counted = collections.Counter(json.dumps(v, ensure_ascii=False).strip('"') for paper in kept for v in values(paper, field))
+        # Facets put values together that compare the same, and tell the count under one of them. A record counts once.
+        counted = collections.Counter(v for paper in kept for v in {same_as(v if isinstance(v, str) else json.dumps(v)) for v in values(paper, field)})
         told = answer["facetDistribution"].get(field, {})
-        if any(counted[v] != n for v, n in told.items()) or len(told) != min(len(counted), 100):
+        if any(counted[same_as(v)] != n for v, n in told.items()) or len(told) != min(len(counted), 100):
             wrong.append(f"{field}: {small(dict(counted.most_common(5)), 200)}")
         numbers = [v for paper in kept for v in values(paper, field) if type(v) in (int, float)]
         if numbers and answer["facetStats"].get(field) != {"min": min(numbers), "max": max(numbers)}:
