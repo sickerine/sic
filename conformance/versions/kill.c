@@ -1,5 +1,5 @@
 // Loaded into sic with LD_PRELOAD. Counts everything that changes a file, and kills the server at a chosen one.
-// KILL_AT names a file with four u64: how many changes there were, the one to die at (0 for none), how, and which kind it was.
+// KILL_AT names a file with five u64: how many changes there were, the one to die at (0 for none), how, which kind it was, and the server's number.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -12,7 +12,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-struct control { _Atomic uint64_t count, target, how, what; };
+struct control { _Atomic uint64_t count, target, how, what, pid; };
 static struct control none, *c = &none;
 enum { GO_ON, HALF, DO_IT };
 enum { BEFORE = 1, AFTER, TORN };
@@ -26,7 +26,7 @@ __attribute__((constructor)) static void start(void) {
     for (char *a = line; a < line + n; a += strlen(a) + 1) serves |= !strncmp(a, "--kept", 6);
     if (!serves) return;
     f = open(path, O_RDWR); void *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0); close(f);
-    if (m != MAP_FAILED) c = m;
+    if (m != MAP_FAILED) c = m, c->pid = getpid();
 }
 static void die(void) { kill(getppid(), SIGKILL); kill(getpid(), SIGKILL); pause(); }
 static int step(char kind) {
