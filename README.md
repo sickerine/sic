@@ -87,10 +87,12 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | systems | Linux and macOS |
 | processors | Arm, or x86-64 with AVX2 |
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
-| data of an older sic | opens as it is |
-| data of a newer sic | may be refused |
-| checksums | not on the files with documents and words |
+| data of an older sic | opens as it is, see below |
+| data of a newer sic | refused if its files are written differently. Nothing is changed then |
+| checksums | of each 16 KB of the files with documents and words, compared when they're joined, not in searches |
 | after a crash | starts again, open requests are lost |
+
+**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it, so **copy the folder before you start a newer version** if you may want to go back.
 
 ### Clients that work unchanged
 
