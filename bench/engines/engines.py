@@ -85,6 +85,9 @@ class Engine:
         while not self.up():
             if self.process.poll() is not None:
                 raise SystemExit(open(self.folder + "/log").read()[-3000:])
+            if machine.now() - began > 300:
+                self.stop()
+                raise SystemExit(f"{type(self).__name__} doesn't answer at port {self.port} after five minutes")
             time.sleep(0.001)
         self.took = machine.now() - began
 
