@@ -63,6 +63,10 @@ class Group:
         text = self.text("io.stat")
         return [sum(map(int, re.findall(rf"{name}=(\d+)", text))) for name in ("rbytes", "rios")]
 
+    def faults(self):
+        """How often a page of a file had to come from the disk so far."""
+        return int(re.search(r"^pgmajfault (\d+)", self.text("memory.stat"), re.M)[1])
+
     def result(self):
         """Processor seconds, the most memory that isn't files, and the most with cached files."""
         self.look()
@@ -145,6 +149,25 @@ def cached_by_kind(folder):
     return out
 
 
+def programs(group, numbers):
+    """Open files for all that the group's processes have mapped but for the files with these inode numbers: programs and libraries."""
+    found = {}
+    for pid in group.processes():
+        try:
+            lines = open(f"/proc/{pid}/maps").read().splitlines()
+        except OSError:
+            continue
+        for at in (line.split(maxsplit=5) for line in lines):
+            if len(at) == 6 and at[5].startswith("/") and not at[5].startswith("/dev/") and at[4] not in numbers and (at[3], at[4]) not in found:
+                try:
+                    # By way of the process, since it may see other folders than we do.
+                    f = os.open(f"/proc/{pid}/map_files/" + "-".join(f"{int(x, 16):x}" for x in at[0].split("-")), os.O_RDONLY)
+                except OSError:
+                    continue
+                found[at[3], at[4]] = f
+    return list(found.values())
+
+
 def evict(folder, group=None):
     """Drops the files in a folder from the cache, also where a process of the group has them mapped. Returns bytes left.
 
@@ -157,8 +180,10 @@ def evict(folder, group=None):
         left = drop(paths, not again)
         if not left:
             return 0
-    if group:
-        # Pages that are mapped twice stay with their process, but not if their whole group has to give up memory.
+    if group and left > 1 << 17:  # a few pages that a server always has in use aren't worth clearing out all of its memory
+        # Pages that are mapped twice stay with their process, but not if their whole group has to give up memory. The program would go
+        # too, and reading that again isn't part of a search, so it's put back.
+        kept = programs(group, numbers)
         for pid in group.processes():
             try:
                 with open(f"/proc/{pid}/clear_refs", "w") as f:
@@ -170,6 +195,10 @@ def evict(folder, group=None):
         except OSError:
             pass  # says that there was less than that
         left = drop(paths)
+        for f in kept:
+            while os.read(f, 1 << 20):
+                pass
+            os.close(f)
     return left
 
 

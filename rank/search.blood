@@ -11,7 +11,8 @@ struct Page {
     offset: u64
     limit: u64
     exhaustive: bool
-    /// Whether all that matches is ranked to know what reaches the threshold, however full the page is.
+    /// Whether all that matches is ranked to know what reaches the threshold, however full the page is. The last page that can be asked
+    /// for is full when there are as many hits as may be counted, and then Meilisearch doesn't look at the rest. That only shows in facets.
     whole: bool
     seen: sic.filter.Seen
     pairs: Pairs = Pairs { used: Set.new<u64>() }
@@ -33,6 +34,32 @@ struct Page {
     waiting: Vec<Known> = []
     /// How many groups are being ranked that others come after.
     nested: u64 = 0
+    /// If only some are ranked at once and a rule sorts them by places, which of them go by their exact distance.
+    exact: Option<Exact> = .None
+}
+
+struct Exact { rule: str, docs: Set<u32> }
+
+fn Exact.of(rule: str, docs: [u32]) -> Exact {
+    let x = Exact { rule: rule.clone(), docs: Set.new<u32>() }
+    for id in docs { let _ = x.docs.insert(id) }
+    x
+}
+
+/// The order of a group's documents by a rule about a place, those without one last.
+fn Page.by_distance<S: ?Discard + Source>(page: Page, s: S, rule: str, ids: [u32]) -> Vec<u64> {
+    let (places, nowhere) = (Vec.new<sic.filter.Far>(), Vec.new<u64>())
+    let exact = 0u64
+    let known = page.exact is .Some(some) && some.rule == rule
+    for i in 0..ids.len {
+        let .Some(distance) = Source.distance(s, rule, ids[i]) else { nowhere.push(i); continue }
+        places.push(sic.filter.Far { distance, doc: ids[i], at: i })
+        if page.exact is .Some(some) && known && some.docs.contains(ids[i]) { exact += 1 }
+    }
+    sic.filter.in_order(mut places, rule.ends_with(":desc"), if known { exact } else { sic.filter.by_metre_from(places.len()) })
+    let out: Vec<u64> = [p.at for p in places]
+    out.append_copy(nowhere)
+    out
 }
 
 /// Documents that tie as far as they were ranked when time ran out.
@@ -62,7 +89,7 @@ fn Page.new<S: ?Discard + Source>(s: S, q: Query, maximum: u64) -> Page {
     }
     offset = std.num.min(maximum, offset)
     limit = std.num.min(limit, maximum - offset)
-    Page { offset, limit, exhaustive, whole: exhaustive && q.threshold.is_some() && limit < maximum, seen: if q.distinct is .Some(field) { Source.unseen(s, field) } else { sic.filter.Seen.none() } }
+    Page { offset, limit, exhaustive, whole: exhaustive && q.threshold.is_some() && (if q.counted { offset + limit } else { limit }) < maximum, seen: if q.distinct is .Some(field) { Source.unseen(s, field) } else { sic.filter.Seen.none() } }
 }
 
 // Documents before the page are gone through even if there are none on it.
@@ -153,7 +180,9 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
             docs[row.row].mark(mut visible)
             if settings.limits(q) { docs[row.row].mention(p, mut there) }
         }
-        page.pairs.see(s, p, settings, q, move visible, .Some(move there))
+        // The bucket is left as it is when time runs out here, as it is when that happens between two rules.
+        if !page.pairs.see(s, p, settings, q, move visible, page.start, .Some(move there)) { let _ = page.expired(settings); page.tied(s, q, docs, rows, true, details); return .None }
+        page.pairs.start(p, graph)
     }
     let steps = 0u64
     for row in rows {
@@ -166,7 +195,9 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
     let attribute = rule == "proximity" && settings.by_attribute
     let probes = Probes.new(if attribute { graph.paths.len() } else { 0 })
     // Stable sorting retains increasing internal numbers on every tie.
-    if sort {
+    if rule.starts_with("_geoPoint(") {
+        ranked = [ranked[i] for i in page.by_distance(s, rule, [docs[r.row].id for r in ranked])]
+    } else if sort {
         let ids: Vec<u32> = [docs[r.row].id for r in ranked]
         let keys = Source.ranks(s, rule, ids)
         let places: Vec<(u64, u64)> = [(keys[i], i) for i in 0..keys.len()]
@@ -362,7 +393,14 @@ fn run_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
     if q.threshold.is_none() && q.distinct.is_none() && Page.new(s, q, settings.maximum).limit == 0 && Source.disk(s) is .Some(disk) {
         return Answer { total: std.num.min(count_of(found(s, disk, settings, q, parsed, start)), settings.maximum) }
     }
-    given.join(settings, q, from_plan(s, settings, q, capacity, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q))
+    given.join(settings, q, last_resort(s, settings, q, parsed, capacity, start).execute(s, settings, q))
+}
+
+/// The search that reads every document that matches. Once time is up it reads none, and looking up each spelling would take long for
+/// nothing: with a single letter at the end there can be hundreds of thousands.
+fn last_resort<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Search {
+    let hurry = Source.disk(s).is_some() && !rules(settings, q, parsed.parts.is_empty()).is_empty()
+    from_plan(s, settings, q, capacity, if hurry && settings.over(start) { skeleton(parsed, true) } else { prepared(s, settings, parsed, Plan {}) }, start, hurry)
 }
 
 /// The answer if there's a way to it that doesn't read the words of everything that matches.
@@ -441,6 +479,21 @@ fn reached<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
     }
     let only = sic.filter.Finder.of(disk, ids)
     let some: Only<S> = Only { all: s, disk, only: only.clone() }
+    if page.seen.several(disk) {
+        // How many are left where a document has several values is up to the order. With a threshold all are gone through, best first.
+        // No more are ranked than can count. Fewer would do only if the total were sure before, and finding that out took as long or longer.
+        let more = settings.clone()
+        more.maximum += page.limit
+        plain.page = .None
+        plain.per_page = .None
+        plain.offset = 0
+        plain.limit = more.maximum
+        let first = run_words(some, more, plain, parsed, capacity, start)
+        for h in first.hits { page.put(h.clone()) }
+        page.answer.total = page.visited
+        page.answer.degraded = first.degraded
+        return .Some((page.answer, .None))
+    }
     let answer = run_words(some, settings, plain, parsed, capacity, start)
     if page.whole || few || answer.degraded || answer.hits.len() < page.limit { return .Some((answer, .Some(only))) }
     let windows = found(s, disk, settings, q, parsed, start)
@@ -605,10 +658,11 @@ fn with_previous<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capac
     from_plan(s, settings, q, capacity, prepare(s, settings, q, previous), start)
 }
 
-fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64, move plan: Plan, start: u64) -> Search {
+// With `hurry` nothing is read once time is up.
+fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64, move plan: Plan, start: u64, hurry: bool = false) -> Search {
     let graph = initial(s, plan, settings, q)
     let order = rules(settings, q, plan.count == 0)
-    let words = anchors(s, plan, graph)
+    let words = anchors(s, plan, graph) { => hurry && settings.over(start) }
     if plan.words.len() > 8 && !settings.by_attribute && !q.tells_typos_apart(settings, order, plan.count) { plan.compact() }
     plan.list_uses()
     Search { start, anchors: words, plan, initial: graph, order, capacity }
@@ -618,6 +672,11 @@ fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity:
 /// finds them if that's known without going through them. Threshold and
 /// distinct exclusions follow the same buckets as the returned page.
 pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
+    if !q.counted {
+        let same = q.clone()
+        same.counted = true
+        return matching(s, settings, same, emit)
+    }
     let start = settings.begin(q.started)
     let parsed = parse(Source.splitter(s), q, settings)
     if q.alone(parsed) is .Some(same) { return matching(s, settings, same, emit) }
@@ -679,11 +738,11 @@ fn matching_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, pars
         // The bitmap pass emits all windows before it can decline ranking.
         // A fallback only has to find the page.
         if job.buckets(s, disk, settings, q, true, mut given, emit) is .Some(answer) { return answer }
-        return given.join(settings, q, levelled(s, settings, q, parsed, 4096, start) ?? from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q))
+        return given.join(settings, q, levelled(s, settings, q, parsed, 4096, start) ?? last_resort(s, settings, q, parsed, 4096, start).execute(s, settings, q))
     }
     if Source.disk(s) is .Some(disk) && reordered(s, disk, settings, q, parsed, 4096, start) is .Some((search, together)) {
         if search.buckets(s, disk, settings, q, true, mut given, emit, false, together) is .Some(answer) { return answer }
-        return given.join(settings, q, levelled(s, settings, q, parsed, 4096, start) ?? from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).execute(s, settings, q))
+        return given.join(settings, q, levelled(s, settings, q, parsed, 4096, start) ?? last_resort(s, settings, q, parsed, 4096, start).execute(s, settings, q))
     }
     let job = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start)
     if job.independent(settings, q) {

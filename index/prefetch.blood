@@ -35,6 +35,9 @@ struct Ahead {
     watch: Watch = Watch {}
 }
 
+/// After a page that took long, so that one more is enough to know.
+fn Ahead.after_one() -> Ahead needs { std.sys.Fs } { Ahead { watch: Watch { looked: 1, late: 1, first: 1, before: waited() } } }
+
 // Whether this byte's page took long to come.
 fn late(b: [u8], at: u64) -> bool {
     let began = std.perf.now_ns()
@@ -88,12 +91,18 @@ struct Watch {
     late: u64 = 0
     priv first: u64 = 0
     priv before: Option<u64> = .None
+    // How many pages in a row tell that no others are missing. That some are is certain as soon as a second one took long.
+    priv row: u64 = ENOUGH
 }
+
+/// For a batch of many small files. Each has one or two pages of its own among several that all of them have, so few in a row are missing.
+fn Ahead.for_files() -> Ahead { Ahead { watch: Watch { row: 32 } } }
 
 // Reads a byte. True once it's known that pages are missing.
 fn Watch.sees(mut w: Watch, b: [u8], at: u64) -> bool needs { std.sys.Fs } {
     w.looked += 1
-    if late(b, at) {
+    let slow = late(b, at)
+    if slow {
         w.late += 1
         if w.late == 1 {
             w.first = w.looked
@@ -101,9 +110,11 @@ fn Watch.sees(mut w: Watch, b: [u8], at: u64) -> bool needs { std.sys.Fs } {
             return false
         }
     }
-    if w.late == 0 || w.looked - w.first < ENOUGH - 1 { return false }
+    if w.late == 0 { return false }
+    let ended = w.looked - w.first >= w.row - 1
+    if !ended && !slow { return false }
     if w.missing() > 1 { return true }
-    w.late = 0
+    if ended { w.late = 0 }
     false
 }
 
@@ -274,7 +285,7 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
     if !a.empty || !positions || page == 0 || words.len() > 10 || words.any({ t => t.word.is_empty() }) { return }
     let rows: Vec<RowHint> = []
     if words.len() == 1 { s.one_word(words[0], page, maximum, mut rows, mut a) }
-    if !rows.is_empty() { st.prefetch_rows(mut rows, true, mut a) }
+    if !rows.is_empty() { st.prefetch_rows(mut rows, .Ends, mut a) }
 }
 
 // Single letters have their own maps. Avoid walking every extension of one.
@@ -307,21 +318,27 @@ priv fn ReadWord.lists(t: ReadWord, piece: u64, d: Dictionary, base: u64, starts
 
 /// Request what filters, sorts and counts read of these fields' columns, if it isn't in memory: the places of all documents,
 /// and the values unless there are very many.
-fn Generation.prefetch_columns(st: Generation, fields: [u16]) needs { std.sys.Fs } {
+fn Generation.prefetch_columns(st: Generation, fields: [u16], mut a: Ahead) needs { std.sys.Fs } {
     if !std.os.linux() { return }
     for i in 0..st.files.len() {
         let budget = READ_AHEAD / st.files.len()
         let own: Vec<(u64, u64)> = []
         for f in fields {
+            // New columns were written a moment ago.
+            if st.segment(i).is_renewed() && st.segment(i).new_column(f) is .Some(_) { continue }
             let .Some((start, end)) = st.segment(i).column_span(f) else { continue }
             let bytes = st.segment(i).column_bytes(f) ?? []
             let base = st.files[i].sections.columns + start
-            for (a, b) in Column.read_first(bytes) { if b > a && absent(bytes[a..b]) { own.push((base + a, base + b)) } }
+            for (from, to) in Column.read_first(bytes) {
+                if to <= from || !(a.cold || absent(bytes[from..to])) { continue }
+                a.cold = true
+                own.push((base + from, base + to))
+            }
         }
         if own.is_empty() { continue }
         let .Ok(fd) = try st.open_piece(i) else { continue }
         defer std.sys.Fs.close_quiet(move fd)
-        for (a, b) in own { suggest(fd, a, b, mut budget) }
+        for (from, to) in own { suggest(fd, from, to, mut budget) }
     }
 }
 
@@ -350,7 +367,7 @@ priv fn Snapshot.spellings(s: Snapshot, words: [ReadWord], mut a: Ahead) needs {
         }
     }
     s.state.step(mut reads, mut a)
-    s.state.look(groups, mut a)
+    if !a.empty { s.state.look(groups, mut a) }
     if !a.empty { return }
     for i in 0..s.segments() {
         let d = s.segment(i).dictionary()
@@ -378,8 +395,8 @@ priv fn Snapshot.one_word(s: Snapshot, term: ReadWord, page: u64, maximum: u64, 
     if page <= 64 && literal.df() >= maximum {
         let sample = Starts {}
         let covered = s.starts(word) { w, starts, whole => sample.take(w, starts, whole, [], page) }
-        if covered && sample.ids.len() >= page && !sample.too_many() {
-            s.state.prefetch_documents(sample.ids, true)
+        if covered && sample.worth_reading(page, term.prefix) {
+            s.state.prefetch_documents(sample.ids, mut a)
             return
         }
     }
@@ -415,8 +432,9 @@ pub fn Snapshot.prefetch_all_counts(s: Snapshot) needs { std.sys.Fs } {
         let r = s.state.files[i].sections
         reads.push(Read { piece: i, start: r.counts, end: if r.layout.columns == 0 { r.lists } else { r.layout.rest } })
     }
-    let a = Ahead {}
+    let a = s.ahead()
     s.state.step(mut reads, mut a)
+    s.learn(a)
 }
 
 /// Request the parts of the document models used on a page of hits, or all of each for a longer search.
@@ -439,12 +457,13 @@ pub fn Snapshot.prefetch_model(s: Snapshot, all: bool = true) needs { std.sys.Fs
     }
 }
 
-/// Request the word counts of these documents.
+/// Request where the fields of these documents end.
 pub fn Snapshot.prefetch_counts(s: Snapshot, docs: [u32]) needs { std.sys.Fs } {
     let rows: Vec<RowHint> = []
     for doc in docs { if s.place(doc) is .Some(p) { rows.push(RowHint { piece: p.piece, local: p.local }) } }
-    let a = Ahead {}
-    s.state.prefetch_rows(mut rows, true, mut a)
+    let a = s.ahead()
+    s.state.prefetch_rows(mut rows, .Ends, mut a)
+    s.learn(a)
 }
 
 @derive(Copy)
@@ -476,7 +495,8 @@ priv struct Pair { piece: u64, left: List, right: List }
 pub fn Snapshot.prefetch_spellings(s: Snapshot, words: [ReadWord], pairs: bool, stop: () -> bool) needs { std.sys.Fs } {
     if stop() { return }
     let st = s.state
-    let a = Ahead {}
+    let a = s.ahead()
+    defer s.learn(a)
     // The left and right halves in turn.
     let halves: Vec<str> = []
     for t in words {
@@ -584,7 +604,7 @@ pub fn Snapshot.prefetch_spellings(s: Snapshot, words: [ReadWord], pairs: bool, 
             !stop()
         }
     }
-    st.prefetch_rows(mut rows, true, mut a)
+    st.prefetch_rows(mut rows, .Ends, mut a)
 }
 
 const WHOLE_LIST: u64 = 65536
@@ -639,13 +659,38 @@ priv fn Pages.include(mut p: Pages, fd: std.os.Fd, a: u64, b: u64, mut budget: u
     p.end = std.num.max(p.end, b)
 }
 
-fn Generation.prefetch_documents(st: Generation, docs: [u32], cold: bool = false) needs { std.sys.Fs } {
+fn Generation.prefetch_documents(st: Generation, docs: [u32], mut a: Ahead) needs { std.sys.Fs } {
     let rows: Vec<RowHint> = []
     for doc in docs {
         if st.place(doc) is .Some(p) { rows.push(RowHint { piece: p.piece, local: p.local }) }
     }
-    let a = Ahead { cold, most: std.u64.MAX }
-    st.prefetch_rows(mut rows, false, mut a)
+    a.most = std.u64.MAX
+    st.prefetch_rows(mut rows, .Records, mut a)
+}
+
+// Finding a key that isn't in memory waits for about four pages, and the system brings 128 KB with each.
+priv const FINDING: u64 = 512 << 10
+
+/// Finds documents by key, for them to be changed. After a start neither the keys nor the records are in memory. The table of
+/// keys is requested as a whole as soon as finding `looked` of them one by one would read as much. `a` learns whether records
+/// are missing, and once it knows, they are requested without looking.
+fn Generation.find_places(st: Generation, keys: [str], origin: u64, looked: u64, mut a: Ahead) -> Vec<Option<Place>> needs { std.sys.Fs } {
+    if std.os.linux() {
+        for i in 0..std.num.min(origin, st.files.len()) {
+            let s = st.segment(i)
+            let (from, to) = (s.key_start(), s.docs_start())
+            if to <= from || to - from > looked * FINDING || !absent(s.file[from..to]) { continue }
+            let .Ok(fd) = try st.open_piece(i) else { continue }
+            ask(fd, from, to)
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    let places = st.lookup_many(keys, origin)
+    let rows: Vec<RowHint> = []
+    for x in places { if x is .Some(p) && p.piece < origin { rows.push(RowHint { piece: p.piece, local: p.local }) } }
+    a.most = std.u64.MAX
+    if !rows.is_empty() { st.prefetch_rows(mut rows, .Records, mut a) }
+    places
 }
 
 fn Generation.fetch(st: Generation, i: u64, move wanted: Wanted) needs { std.sys.Fs } {
@@ -661,13 +706,14 @@ fn Generation.fetch(st: Generation, i: u64, move wanted: Wanted) needs { std.sys
         run.send(fd, mut budget)
     }
     let hints = [RowHint { piece: i, local: row } for row in rows]
-    st.prefetch_rows(mut hints, true, mut a)
+    st.prefetch_rows(mut hints, .Ends, mut a)
 }
 
 // Records and counts have the same packed length table. Start every
-// segment before following the offsets into the next layer. Of counts in
-// columns, only the ends are read ahead: few searches need the rest.
-fn Generation.prefetch_rows(st: Generation, mut rows: Vec<RowHint>, counts: bool, mut a: Ahead) needs { std.sys.Fs } {
+// segment before following the offsets into the next layer. In columns,
+// how many words a field has isn't where the fields end. Few searches need it.
+fn Generation.prefetch_rows(st: Generation, mut rows: Vec<RowHint>, wanted: RowPart, mut a: Ahead) needs { std.sys.Fs } {
+    let counts = !(wanted is .Records)
     rows.sort_unstable_by { a, b => if a.piece == b.piece { a.local.cmp(b.local) } else { a.piece.cmp(b.piece) } }
     let reads: Vec<Read> = []
     for part in [RecordPart.Spans, RecordPart.Header, RecordPart.Lengths, RecordPart.Data] {
@@ -703,7 +749,13 @@ fn Generation.prefetch_rows(st: Generation, mut rows: Vec<RowHint>, counts: bool
             for row in rows[first..at] {
                 if counts {
                     let size = seg.first_span(row.local)
-                    if size < 255 && (columns == 1 || columns == 2 || (row.last < size && !seg.has_count(row.local))) { continue }
+                    if size < 255 && row.last < size && !seg.has_count(row.local) { continue }
+                    if columns != 0 && wanted is .Counts {
+                        let start = r.layout.rest + narrow_start(row.local.to_u64())
+                        let (from, to) = if part is .Header { (start, start + 4) } else { seg.rest_block(row.local) }
+                        reads.push(Read { piece: i, start: from, end: to })
+                    }
+                    if size < 255 && (columns == 1 || columns == 2) { continue }
                 }
                 let local = row.local.to_u64()
                 let (from, to) = match part {
