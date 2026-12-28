@@ -75,6 +75,7 @@ fn Kept.add<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot
 fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, all: bool) -> Option<(Answer, Option<sic.filter.Finder>)> {
     let .Some(field) = q.distinct else { return .None }
     let .Some(disk) = Source.disk(s) else { return .None }
+    if settings.over(start) { return .None }
     let page = Page.new(s, q, settings.maximum)
     let want = page.offset + page.limit
     // Whoever asked may still take some off the total, but no more than there are on the page.
@@ -86,18 +87,28 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
     plain.per_page = .None
     let order = fast_order(settings, plain, parsed, true, true)
     if order.is_empty() { return .None }
+    // Then a pair of words only counts if one of the documents that are left has it, so each hit can change the rank of the others. With
+    // synonyms there are pairs of their words as well.
+    let several = parsed.parts.len() > 1 && order.contains("proximity")
+    let synonyms = parsed.uses_synonyms(settings)
+    if several && (synonyms || q.fields.is_some()) { return .None }
     let few = settings.clone()
     few.maximum = STEP
     let kept = Kept { seen: Source.unseen(s, field) }
     let over = want == 0
-    let first = std.num.min(STEP, want * 2 + 24)
+    // A word in some of the fields only is looked for in all documents that have it anyway.
+    let first = if parsed.parts.len() == 1 && q.fields.is_some() { STEP } else { std.num.min(STEP, want * 2 + 24) }
     let next: u64 = first
     if !over {
         plain.limit = first
-        let .Some(answer) = quick(s, few, plain, parsed, capacity, start) else { return .None }
+        // Synonyms are other ways without any typo, and which ways there are is up to other documents.
+        let .Some(answer) = quick(s, few, plain, parsed, capacity, start, synonyms) else { return .None }
+        // What was skipped looks like typos, and asking again would take as long.
+        if answer.degraded { return .None }
         let mixed = false
         if !answer.hits.all({ h => clean(h) }) {
-            if quick(s, few, plain, parsed, capacity, start, true) is .Some(other) { answer = other } else {
+            let shared = several && prepared(s, settings, parsed, Plan {}, true).needs_visible(settings, q)
+            if !shared && quick(s, few, plain, parsed, capacity, start, true) is .Some(other) { answer = other } else {
                 answer.hits.retain { h => clean(h) }
                 mixed = true
             }
@@ -108,7 +119,7 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
         if mixed && !over { return .None }
     }
     plain.limit = 0
-    if kept.hits.len() >= most || (kept.hits.len() >= want && !all && !page.exhaustive && q.fields.is_none() && many(s, disk, q, parsed, field, most)) {
+    if kept.hits.len() >= most || (kept.hits.len() >= want && !all && !page.exhaustive && q.fields.is_none() && many(s, disk, settings, q, parsed, field, most, start)) {
         for i in page.offset..want { page.answer.hits.push(kept.hits[i].clone()) }
         page.answer.total = most
         return .Some((page.answer, .None))
@@ -122,10 +133,10 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
         page.answer.total = kept.seen.docs.len() + rest.total
         return .Some((page.answer, .None))
     }
+    if !over && next == first { return run_out(s, settings, q, parsed, start, all, .Some(TOGETHER)) }
     // Everything that matches and has no seen value.
     let found = Vec.filled<Vec<u64>>(Source.windows(s), [])
     let plan = prepared(s, settings, parsed, Plan {}, true)
-    let synonyms = parsed.uses_synonyms(settings)
     if plan.loose(settings) || (synonyms && !plan.simple_synonyms(settings, q)) { return .None }
     let job = bucket_plan(s, disk, settings, plain, move plan, order, capacity, start)
     let .Some(every) = job.buckets(s, disk, settings, plain, true, { w, ids =>
@@ -137,24 +148,6 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
     }) else { return .None }
     if every.degraded { return .None }
     kept.seen.strike_all(disk, mut found)
-    if !over && next == first {
-        // Joined and split words can change the rank of other documents, but not of those that are clean.
-        let alone = job.separate() || (parsed.parts.len() == 1 && !synonyms && often(s, parsed, STEP))
-        // For a small page a few more looks take little, and they're often enough.
-        let done = false
-        for _ in 0..(if first < STEP { 4u64 } else { 0 }) {
-            if done || kept.hits.len() >= want { break }
-            let .Some((past, end)) = kept.next(s, disk, settings, plain, parsed, job, found, want, if alone { STEP } else { first }, alone) else { break }
-            kept.seen.strike_all(disk, mut found)
-            done = past || end
-        }
-        // Finding all that are equal to the last hit reads many documents several times. Few that are left are best ranked here.
-        if !done && !(alone && count_of(found) <= capacity) && run_out(s, settings, q, parsed, start, all, .Some(TOGETHER)) is .Some(found) { return .Some(found) }
-        let ok = if done { true } else if kept.hits.len() >= want { kept.level(s, disk, settings, q, plain, parsed, job, mut found, want, most, alone) }
-                 else if kept.others(s, disk, settings, plain, parsed, start, field, want) { true }
-                 else { kept.gather(s, disk, settings, q, plain, parsed, job, mut found, want, most, alone) }
-        if !ok { return .None }
-    }
     for i in page.offset..std.num.min(kept.hits.len(), want) { page.answer.hits.push(kept.hits[i].clone()) }
     let (total, finder) = rest(disk, mut kept.seen, move found, page.exhaustive, true, most)
     page.answer.total = total
@@ -162,7 +155,7 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
 }
 
 /// Whether the documents with the words as they are, which all match, are enough to know that at least `most` count.
-fn many<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, q: Query, parsed: Parsed, field: str, most: u64) -> bool {
+fn many<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, field: str, most: u64, start: u64) -> bool {
     let seen = Source.unseen(s, field)
     if seen.several(disk) { return false }
     let needed = if q.strategy == "last" { 1u64 } else { parsed.parts.len() }
@@ -174,6 +167,7 @@ fn many<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, q: Query, parsed: 
     }
     let (kept, room) = (Vec.new<u32>(), sic.filter.Room.new())
     for n in 0..disk.windows() {
+        if settings.over(start) { return false }
         let w = sic.index.Window.new(n)
         let allowed: Vec<u64> = []
         if !Source.allows(s, w, mut allowed) { continue }
@@ -189,177 +183,9 @@ fn many<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, q: Query, parsed: 
     false
 }
 
-/// Ranks all others once, and adds the hits that are still wanted and those equal to the last. False if that's not possible.
-fn Kept.others<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, settings: Settings, plain: Query, parsed: Parsed, start: u64, field: str, want: u64) -> bool {
-    let q = plain.clone()
-    q.distinct = .Some(field.clone())
-    q.limit = want - kept.hits.len()
-    let .Some((answer, next, level)) = reaching(s, disk, settings, q, parsed, 0.0, start, std.u64.MAX, .Some(kept), true) else { return false }
-    for h in answer.hits { kept.hits.push(h.clone()) }
-    for d in next.slice(0, level) { if !kept.seen.add(disk, d) { kept.blank.push(d) } }
-    true
-}
-
 /// Whether it has every word without typos. Joined and split words count as typos, so then it only has the words as they are, and
 /// can't change the rank of another that does.
 fn clean(h: Hit) -> bool { h.details.all({ d => !(d.rule == "words" || d.rule == "typo") || d.rank == d.maximum }) }
-
-/// Ranks what's found until there are as many as wanted, or `most`. Of what's found those with a seen value are taken out. If not
-/// every document's rank stands `alone`, only clean hits are taken. False if it has to be done in another way.
-fn Kept.gather<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, plain: Query, parsed: Parsed, job: Search, mut found: Vec<Vec<u64>>, want: u64, most: u64, alone: bool = true) -> bool {
-    while kept.hits.len() < most {
-        if alone {
-            let ids = unranked(found, kept.blank, job.capacity)
-            if ids.len() <= job.capacity { return job.finish(s, disk, settings, q, ids, want, mut kept) }
-        }
-        let .Some((over, end)) = kept.next(s, disk, settings, plain, parsed, job, found, want, if alone { STEP } else { std.num.min(STEP, want * 2 + 24) }, alone) else { return false }
-        kept.seen.strike_all(disk, mut found)
-        if over || end { return true }
-        if kept.hits.len() >= want { return kept.level(s, disk, settings, q, plain, parsed, job, mut found, want, most, alone) }
-    }
-    true
-}
-
-/// Adds the first hits of what's found but not ranked yet, `count` of them. Whether that went beyond those equal to the last one that's
-/// wanted, and whether it's the end of what's found. None if it has to be done in another way.
-fn Kept.next<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, settings: Settings, plain: Query, parsed: Parsed, job: Search, found: [Vec<u64>], want: u64, count: u64, alone: bool) -> Option<(bool, bool)> {
-    let (few, some) = (settings.clone(), plain.clone())
-    few.maximum = STEP
-    some.limit = count
-    let left: Only<S> = Only { all: s, disk, only: sic.filter.Finder.among(disk, found).without(sic.filter.Finder.of(disk, kept.blank)) }
-    let .Some(answer) = quick(left, few, some, parsed, job.capacity, job.start, alone) else { return .None }
-    if answer.degraded { return .None }
-    let all = answer.hits.len()
-    if !alone { answer.hits.retain { h => clean(h) } }
-    let over = kept.add(s, disk, answer.hits, want)
-    if !over && answer.hits.len() < all { return .None }
-    .Some((over, all < count))
-}
-
-/// Goes on with those that come out equal to the last hit that's wanted, in the order of numbers. As nothing left comes
-/// before them, and what has a seen value is never read, this takes about as long as there are values.
-fn Kept.level<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, plain: Query, parsed: Parsed, job: Search, mut found: Vec<Vec<u64>>, want: u64, most: u64, alone: bool) -> bool {
-    if parsed.parts.len() == 1 && kept.hits.len() < most {
-        let left = found.clone()
-        let _ = strike_out(mut left, kept.blank)
-        if kept.same(s, disk, settings, q, parsed, job, mut left, want, most) { kept.seen.strike_all(disk, mut found); return true }
-    }
-    // Mostly what comes next is already further down.
-    let .Some((over, end)) = kept.next(s, disk, settings, plain, parsed, job, found, want, 64, alone) else { return false }
-    kept.seen.strike_all(disk, mut found)
-    if over || end { return true }
-    let left = found.clone()
-    let _ = strike_out(mut left, kept.blank)
-    let (step, few) = (std.num.min(job.capacity, FEW), false)
-    while kept.hits.len() < most {
-        let ids = if few { [] } else { apart(disk, Source.unseen(s, q.distinct ?? ""), left, step) }
-        // With few values what's read is mostly what turns out to be further down.
-        few = few || ids.len() < step / 2
-        if few { ids = unranked(left, [], step - 1) }
-        if ids.is_empty() { break }
-        if !job.finish(s, disk, settings, q, ids, want, mut kept) { return false }
-        let _ = strike_out(mut left, ids)
-        kept.seen.strike_all(disk, mut left)
-        step = std.num.min(job.capacity, step * 2)
-    }
-    kept.seen.strike_all(disk, mut found)
-    true
-}
-
-/// The same for one common word, going through all of a window's places at once. False if that's not possible.
-fn Kept.same<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, job: Search, mut left: Vec<Vec<u64>>, want: u64, most: u64) -> bool {
-    let last = kept.hits[want - 1].clone()
-    for d in last.details { if d.rule.contains(":") || (d.rule == "typo" && d.rank != d.maximum) { return false } }
-    let part = parsed.parts[0]
-    let word = part.words[0]
-    if word.len() > sic.text.MAX_WORD || parsed.uses_synonyms(settings) { return false }
-    let cursor = if part.prefix { disk.prefix_postings(word) } else { disk.postings(word) }
-    if cursor.df() < settings.maximum { return false }
-    let x = Single.new(one_word(s, disk, settings, q, parsed, job.order, job.capacity, job.start).0, settings, 0)
-    let literal = disk.at_most(word) != 0
-    let rows = Vec.filled<Minimum>(65536, Minimum {})
-    let costs: Option<[u32; 16]> = .None
-    let own = Vec.filled<u64>(1024, 0)
-    own[((last.doc & 0xffff) >> 6).to_u64()] = 1u64 << (last.doc & 63)
-    x.rows(s, disk, settings, settings.by_field(q.fields), sic.index.Window.new((last.doc >> 16).to_u64()), own, cursor, literal, true, mut rows) { row, id => costs = .Some(x.candidate(row, id).costs) }
-    let .Some(wanted) = costs else { return false }
-    let (room, ids) = (sic.filter.Room.new(), Vec.new<u32>())
-    for n in 0..left.len() {
-        if left[n].is_empty() { continue }
-        if settings.over(job.start) { return false }
-        let w = sic.index.Window.new(n)
-        kept.seen.strike(disk, w, mut room, mut left[n])
-        let same = x.equals(s, disk, settings, w, left[n], cursor, literal, mut rows, wanted, q.fields)
-        kept.seen.take_window(disk, w, mut room, mut same, most - kept.hits.len(), mut ids)
-        if kept.hits.len() + ids.len() >= most { break }
-    }
-    for id in ids { kept.hits.push(Hit { doc: id, score: last.score, details: last.details.clone() }) }
-    true
-}
-
-/// Of the first documents found those that have no value of one before, at most `most`.
-fn apart(disk: sic.index.Snapshot, move seen: sic.filter.Seen, found: [Vec<u64>], most: u64) -> Vec<u32> {
-    let ids: Vec<u32> = []
-    let own = seen
-    let tried = 0u64
-    for w in 0..found.len {
-        for i in 0..found[w].len() {
-            let bits = found[w][i]
-            while bits != 0 {
-                let id = ((w << 16) + i * 64 + bits.trailing_zeros()).to_u32()
-                bits &= bits - 1
-                tried += 1
-                if !own.has(disk, id) { ids.push(id) }
-                let _ = own.add(disk, id)
-                if ids.len() == most || tried == most * 8 { return ids }
-            }
-        }
-    }
-    ids
-}
-
-/// The documents found that aren't among the blank ones, or more than `most`.
-fn unranked(found: [Vec<u64>], blank: [u32], most: u64) -> Vec<u32> {
-    let ids: Vec<u32> = []
-    let ranked: Set<u32> = Set.new<u32>()
-    for id in blank { let _ = ranked.insert(id) }
-    for w in 0..found.len {
-        for i in 0..found[w].len() {
-            let bits = found[w][i]
-            while bits != 0 {
-                let id = ((w << 16) + i * 64 + bits.trailing_zeros()).to_u32()
-                bits &= bits - 1
-                if ranked.contains(id) { continue }
-                ids.push(id)
-                if ids.len() > most { return ids }
-            }
-        }
-    }
-    ids
-}
-
-/// Ranks all that's left at once. False if time runs out.
-fn Search.finish<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, ids: [u32], want: u64, mut kept: Kept) -> bool {
-    let .Some(pool) = job.pooled(disk, settings, q, ids, ids.len) else { return false }
-    let rest = q.clone()
-    rest.offset = 0
-    rest.page = .None
-    rest.per_page = .None
-    // Once there are enough, it's only about which ones equal the last hit.
-    let short = kept.hits.len() < want
-    rest.limit = if short { want - kept.hits.len() } else { ids.len }
-    if !short { rest.distinct = .None }
-    let page = Page.new(s, rest, std.u64.MAX)
-    page.start = job.start
-    if short { page.seen = kept.seen.clone() }
-    page.refine(s, settings, rest, job.plan, job.order, job.initial, pool.docs, pool.rows, mut [])
-    if page.answer.degraded { return false }
-    if short {
-        for h in page.answer.hits { kept.hits.push(h.clone()) }
-        kept.seen = page.seen
-    } else { let _ = kept.add(s, disk, page.answer.hits, want) }
-    true
-}
 
 /// Whether no rule tells two hits apart.
 fn tied<S: ?Discard + Source>(s: S, a: Hit, b: Hit) -> bool {
