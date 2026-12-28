@@ -222,6 +222,7 @@ def load():
     # What a row is called, its numbers for each engine, their unit, how to say which is better, and whether more is.
     faster = ("faster", "slower")
     rows = [("memory at rest", lambda e: all["rest"][e]["own"] / 1e6, " MB", ("less", "more"), False),
+            ("memory at rest right after loading 1M records", lambda e: all["loaded"][e]["own"] / 1e6, " MB", ("less", "more"), False),
             ("processor time at rest, a minute", lambda e: all["rest"][e]["ms a minute"], " ms", ("less", "more"), False),
             ("size of the program", lambda e: all["rest"][e]["installed"] / 1e6, " MB", ("smaller", "bigger"), False),
             ("start to first answer", lambda e: all["rest"][e]["files in memory"] * 1000, " ms", faster, False),

@@ -28,6 +28,8 @@ Each server starts twice in a round. The first time neither its program nor its 
 
 Then all three are left alone. After 25 seconds their memory is noted and their processor time counted for a minute. *Memory* is heap, stacks and shared memory. Files that the system keeps in memory aren't in it, since it can take them back at any time.
 
+*Right after loading* is measured apart, five times for each: a server takes in all records in an empty folder, has nothing to do for 25 seconds, answers one search, and its memory is noted 5 seconds later.
+
 **Elasticsearch's memory is mostly its Java heap,** which it takes whole when it starts. Its size is up to whoever sets it up.
 
 *4,000 silent connections* have each had one answer and then say nothing. The number is what the server and the system need for them on top of what was there before.

@@ -5,6 +5,7 @@
     WORK/env/bin/python load.py all SIC       does all of this, one step after the other:
 
     load.py fill SIC    fetches a million Hacker News records into DATA and loads them into each; SIC is sic's program
+    load.py loaded      memory once a server has loaded all that and has nothing left to do
     load.py rest        starting, then memory and processor time while nobody asks
     load.py many        1 to 4,000 clients, each asking the next question when its answer is there
     load.py open        what 4,000 connections cost that have asked once and then say nothing
@@ -105,12 +106,45 @@ def fill(a):
     # sic writes its files once more when it has nothing else to do, and an answer from before says nothing about a server at rest.
     for e in servers().values():
         e.start()
-        used, quiet = e.group.cpu(), 0
-        while quiet < 5:
-            time.sleep(1)
-            before, used = used, e.group.cpu()
-            quiet = quiet + 1 if used - before < 0.05 else 0
+        calm(e, 5)
         e.stop()
+
+
+def calm(engine, seconds):
+    """Waits until a server has had next to nothing to do for so long."""
+    used, quiet = engine.group.cpu(), 0
+    while quiet < seconds:
+        time.sleep(1)
+        before, used = used, engine.group.cpu()
+        quiet = quiet + 1 if used - before < 0.05 else 0
+
+
+def loaded(a):
+    """Each loads everything into a new folder. All three at once: nothing here is timed."""
+    def one(name):
+        engine = ENGINES[name](SET, f"{WORK}/run/loaded-{name}")
+        files = sorted(glob.glob(f"{DATA}/{SET}/*.ndjson" if getattr(engine, "raw", False) else f"{WORK}/flat/{SET}/*.ndjson"), key=lambda f: int(re.sub(r"\D", "", os.path.basename(f))))
+        engine.start()
+        try:
+            engine.setup()
+            for file in files:
+                engine.load(file)
+            engine.refresh(), engine.settle(), calm(engine, 25)
+            if (count := found(engine.http.ask(*request(engine, "typos", asked(40)[0])))[1]) == 0:
+                raise SystemExit(f"{name} finds nothing")
+            time.sleep(5)
+            return {**memory(engine), "found": count}
+        finally:
+            engine.stop()
+            shutil.rmtree(engine.folder, ignore_errors=True)
+    for _ in range(a.rounds):
+        for name in NAMES:
+            shutil.rmtree(f"{WORK}/run/loaded-{name}", ignore_errors=True)
+            os.makedirs(f"{WORK}/run/loaded-{name}")
+        with ThreadPoolExecutor() as pool:
+            row = dict(zip(NAMES, pool.map(one, NAMES)))
+        print(json.dumps(row), flush=True)
+        keep("loaded", row)
 
 
 # ---- starting, and at rest
@@ -371,7 +405,7 @@ def middle(rows):
 def table(a):
     rows = lambda step: json.load(open(f"{WORK}/load/{step}.json"))
     out = {"sic": a.name or subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], cwd=HERE, text=True).strip(), "date": datetime.date.today().isoformat(),
-           "rounds": min(len(rows("rest")), len(rows("open")), len([r for r in rows("many") if r["way"] == "typos"])), "rest": middle(rows("rest")), "open": middle(rows("open")), "limit": middle(rows("limit"))["a second"]}
+           "rounds": min(len(rows("loaded")), len(rows("rest")), len(rows("open")), len([r for r in rows("many") if r["way"] == "typos"])), "loaded": middle(rows("loaded")), "rest": middle(rows("rest")), "open": middle(rows("open")), "limit": middle(rows("limit"))["a second"]}
     for way in LEVELS:
         out[way] = middle([{k: v for k, v in r.items() if k != "way"} for r in rows("many") if r["way"] == way])
     json.dump(out, open(HERE + "/load.json", "w"), indent=1)
@@ -380,7 +414,7 @@ def table(a):
 def main():
     global ASKERS
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    steps = {"fill": fill, "rest": rest, "many": many, "open": open_, "table": table}
+    steps = {"fill": fill, "loaded": loaded, "rest": rest, "many": many, "open": open_, "table": table}
     p.add_argument("step", choices=["all", *steps]), p.add_argument("sic", nargs="?", metavar="SIC")
     p.add_argument("--rounds", type=int, default=5), p.add_argument("--seconds", type=float, help="how long is measured, if not 60 at rest and 3 or 5 with clients")
     p.add_argument("--settle", type=float, default=25, help="seconds after a start before `rest` measures")
