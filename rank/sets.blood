@@ -526,6 +526,57 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
     terms
 }
 
+// Whether two words that the first one falls apart into are among its spellings.
+fn Plan.may_split(p: Plan) -> bool {
+    p.count > 1 && !p.terms.is_empty() && p.terms[0].size == 1 &&
+        p.terms[0].forms.any({ f => f.phrase && f.edits == 1 && f.words.len() == 2 })
+}
+
+/// What tells a search whether other cores are free, and from how much work on it pays to ask them.
+pub struct Cores {
+    /// How many searches are being answered, this one included.
+    pub searches: view std.sync.Atomic<u64>
+    /// How many entries of lists pay for getting another worker started.
+    pub least: u64 = 262144
+}
+
+// No search takes more cores than this.
+const MOST_CORES: u64 = 8
+// The most sets of one window to hold at a time, which is 64 MB.
+const MOST_SETS: u64 = 8192
+
+/// What [[Plan.batch]] gives for each window, found on several cores, for a search that needs all of them. A window is
+/// missing if another search came in between, and all are if it isn't worth it.
+fn Plan.sets(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, start: u64, cores: Cores) -> Vec<Option<Vec<Membership>>> needs { std.tasks.Tasks } {
+    let windows = disk.windows()
+    // With words that may be left out, most windows only need the first one once the page is full.
+    if q.strategy == "last" && p.count > 1 || 3 * p.terms.len() * windows > MOST_SETS || cores.searches.load(.Relaxed) > 1 { return [] }
+    let cost = 0u64
+    for c in p.cursors { cost += c.df() }
+    let workers = std.num.min(std.num.min(MOST_CORES, std.tasks.Tasks.width()), std.num.min(windows, cost / std.num.max(cores.least, 1)))
+    if workers < 2 { return [] }
+    // The last word is read for so many windows at once.
+    let step = if p.count > 1 { BATCH } else { 1u64 }
+    let need_next = q.strategy == "all" && p.may_split()
+    let next = std.sync.Atomic.new(0u64)
+    let pieces = std.tasks.run_workers<Vec<(u64, Vec<Membership>)>>(workers) { _ =>
+        let suffix = p.suffix(q)
+        let found: Vec<(u64, Vec<Membership>)> = []
+        while cores.searches.load(.Relaxed) <= 1 {
+            let from = next.fetch_add(step, .Relaxed)
+            if from >= windows { break }
+            for n in from..std.num.min(from + step, windows) {
+                let members = p.batch(disk, sic.index.Window.new(n), mut suffix, q.strategy, false, q.fields, need_next, []) { => settings.over(start) }
+                found.push((n, move members))
+            }
+        }
+        found
+    }
+    let all = Vec.filled<Option<Vec<Membership>>>(windows, .None)
+    for piece in pieces { for (n, members) in piece { all[n] = .Some(members.clone()) } }
+    all
+}
+
 // A join counts towards every word it covers. A document contributes
 // at most once per word even when several spellings or joins match it.
 fn Plan.frequencies(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query) -> [u64; 10] {
@@ -660,7 +711,7 @@ fn Search.reachable(job: Search, q: Query) -> Vec<Path> {
     paths
 }
 
-fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, facets: bool, mut given: Given, emit: (sic.index.Window, [u32]) -> (), apart: bool = false, together: bool = false, move seen: Intersections = Intersections {}) -> Option<Answer> {
+fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, facets: bool, mut given: Given, emit: (sic.index.Window, [u32]) -> (), apart: bool = false, together: bool = false, move seen: Intersections = Intersections {}, move ready: Vec<Option<Vec<Membership>>> = []) -> Option<Answer> {
     if apart && !job.separate() { return .None }
     let page = Page.new(s, q, settings.maximum)
     page.start = job.start
@@ -686,8 +737,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     // A split of the first word costs an edit. Once the total is
     // capped and a page of cheaper paths is known, it can still win
     // with a second word, including one joined to later words.
-    let split = job.plan.count > 1 && !job.plan.terms.is_empty() && job.plan.terms[0].size == 1 &&
-        job.plan.terms[0].forms.any({ f => f.phrase && f.edits == 1 && f.words.len() == 2 })
+    let split = job.plan.may_split()
     let need_next = split && q.strategy == "all"
     let drivers = job.plan.drivers(disk, seen.windows == 0 && seen.candidates.is_none() && !facets && q.fields.is_none() && (q.strategy == "last" || q.strategy == "all"))
     let sparse: Vec<u32> = []
@@ -737,7 +787,11 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             continue
         }
         let width = mask_width(sparse)
-        let members = job.plan.batch(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, sparse) { => settings.over(job.start) }
+        let known: Option<Vec<Membership>> = if n < ready.len() && sparse.is_empty() { std.mem.replace(mut ready[n], .None) } else { .None }
+        let members = match move known {
+            .Some(all) => all
+            .None => job.plan.batch(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, sparse) { => settings.over(job.start) }
+        }
         let allowed: Vec<u64> = []
         if members.is_empty() || (sparse.is_empty() && !(selection is .All) && !Source.allows(s, w, mut allowed)) {
             if facets { emit(w, []) }
