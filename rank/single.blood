@@ -115,6 +115,14 @@ fn Single.complete(x: Single, top: Top, settings: Settings, floor: [u32; 16]) ->
     top.count >= settings.maximum && (x.k == 0 || x.sort == MOST_RULES && top.best.len() == x.k && top.best[x.k - 1].costs == floor)
 }
 
+// Whether everything is counted and the page is so good that only a field with no other word can still get a document on it.
+priv fn Single.only_whole(x: Single, top: Top, settings: Settings) -> bool {
+    if x.sort != MOST_RULES || x.exact >= MOST_RULES || x.k == 0 || top.best.len() != x.k || top.count < settings.maximum { return false }
+    let start = x.literal.costs
+    start[x.exact] = 1
+    top.best[x.k - 1].costs == start
+}
+
 fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Settings, start: u64, finish: u64, count: u64, move cursor: Vec<sic.index.Postings> = [], prefix: Option<sic.index.Postings> = .None, fields: Option<Vec<u16>> = .None) -> Top {
     let top = Top {}
     let weights = settings.by_field(fields)
@@ -155,6 +163,12 @@ fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Se
             if bits.is_empty() { continue }
         } else if !Source.allows(s, window, mut bits) { continue }
         if !cursor.is_empty() && Source.disk(s) is .Some(disk) {
+            if cursor.len() == 1 && x.only_whole(top, settings) {
+                let possible = cursor[0].possible_whole(disk, window)
+                if !bits.is_empty() { for j in 0..possible.len() { possible[j] &= bits[j] } }
+                if !possible.any({ v => v != 0 }) { continue }
+                bits = move possible
+            }
             if n >= ahead { ahead = cursor[0].expect(disk, n, bits, literal && x.exact < MOST_RULES && (settings.fields.len() > 1 || job.plan.terms[0].start != 0)) }
             let extra = cursor.slice(1, cursor.len())
             // The first part often contains the whole page and capped
@@ -705,6 +719,275 @@ fn Single.early<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.in
     // sets the cutoff, an earlier start omitted from the sample may tie it.
     if last.costs[x.exact] != 0 && last.doc > sample.ids[sample.sampled - 1] { return Top {} }
     top.count = total
+    top
+}
+
+// Where a word starts a document, and whether the word is also in the best field and a whole field there.
+@derive(Copy)
+struct Opener {
+    // Whole fields first, then by document number.
+    key: u64
+    best: bool
+}
+
+fn Opener.id(o: Opener) -> u32 { (o.key & std.u32.MAX.to_u64()).to_u32() }
+
+// The documents that start with the word itself: how many have it in the best field too, and are whole fields.
+struct Literals {
+    found: Vec<Opener> = []
+    known: u64 = 0
+    perfect: u64 = 0
+}
+
+// Those of one window, given where the word starts and may be a whole field if that's stored. False if no more are needed.
+fn Single.take<S: ?Discard + Source>(x: Single, mut o: Literals, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, literal: sic.index.Postings,
+    field: Option<u16>, w: sic.index.Window, starts: Option<[u64]> = .None, whole: Option<[u64]> = .None) -> bool {
+    if settings.over(job.start) { return false }
+    let allow: Vec<u64> = []
+    if !Source.allows(s, w, mut allow) { return true }
+    // Once a page of them is known only whole fields can come before.
+    let chosen = if o.known >= x.k { if whole is .Some(b) { b.to_vec() } else { literal.possible_whole(disk, w) } }
+                 else if starts is .Some(b) { b.to_vec() } else { literal.first_bitmap(disk, w, .None, false, allow) }
+    if !allow.is_empty() { for i in 0..chosen.len() { chosen[i] &= allow[i] } }
+    if !chosen.any({ b => b != 0 }) { return true }
+    let first = Vec.filled<u64>(1024, 0)
+    let seen = literal_starts(disk, literal, w, chosen) { f, i, bit => if field.is_none() || field == .Some(f) { first[i] |= bit } }
+    for i in 0..1024 {
+        let bits = seen.zero[i]
+        while bits != 0 {
+            let bit = bits & (~bits + 1)
+            let id = w.start.to_u64() + 64 * i + bits.trailing_zeros()
+            o.found.push(Opener { key: if seen.alone[i] & bit != 0 { id } else { id | 1u64 << 32 }, best: first[i] & bit != 0 })
+            bits &= bits - 1
+        }
+        o.known += (seen.zero[i] & first[i]).popcount()
+        o.perfect += (seen.whole(i) & first[i]).popcount()
+    }
+    o.perfect < x.k
+}
+
+// What finds the documents with some beginning of a word.
+struct Beginning {
+    word: str
+    literal: sic.index.Postings
+    // The field where a match has to be, unless they're all as good.
+    field: Option<u16>
+    // About how many words begin so, and how many bytes the rows in their lists take. That's two or three for each match.
+    words: u64
+    bytes: u64
+    // The lists of all those words. There can be very many, so they're only looked up once nothing else will do.
+    lists: Option<sic.index.Postings> = .None
+}
+
+fn Beginning.new(disk: sic.index.Snapshot, word: str, literal: sic.index.Postings, field: Option<u16>) -> Beginning {
+    let (words, bytes) = disk.beginning(word)
+    Beginning { word: word.clone(), literal: literal.clone(), field, words, bytes }
+}
+
+fn Beginning.open(mut b: Beginning, disk: sic.index.Snapshot) { if b.lists.is_none() { b.lists = .Some(disk.prefix_postings(b.word)) } }
+
+// Whether so few documents match that looking at all of them takes less than going through parts of the store for those that start with
+// a match. Where the word itself fills a page that's sooner than where it's hardly ever used.
+fn Beginning.rare(b: Beginning, disk: sic.index.Snapshot) -> bool {
+    let (documents, itself) = (disk.windows() * 65536, b.literal.df())
+    if b.word.len() < 2 || itself * 110 >= documents { return false }
+    b.bytes * 50 < documents || (itself * 8192 < documents && b.bytes * 11 < documents)
+}
+
+// Whether hardly any document has a longer word.
+fn Beginning.alone(mut b: Beginning, disk: sic.index.Snapshot) -> bool {
+    b.open(disk)
+    let .Some(all) = b.lists else { return false }
+    all.df().saturating_sub(b.literal.df()) * 256 < disk.windows() * 65536
+}
+
+// Which of these documents, given in order, have a match in the field. None if that can't be told.
+fn Beginning.having(mut b: Beginning, disk: sic.index.Snapshot, move ids: Vec<u32>) -> Option<Vec<u32>> {
+    let .Some(field) = b.field else { return .Some(ids) }
+    let span = sic.index.Window { start: ids[0] & ~63u32, end: ids[ids.len() - 1].to_u64() + 1 }
+    let size = span.end - span.start.to_u64()
+    if b.read_titles(ids.len(), size) {
+        let result: Vec<u32> = []
+        let ok = try disk.replay(ids, b.word, true, 64 << 20, { id, _, _, _, _ =>
+            if result.is_empty() || result[result.len() - 1] != id { result.push(id) }
+        }, [field])
+        return if ok is .Ok(true) { .Some(result) } else { .None }
+    }
+    b.open(disk)
+    let .Some(all) = b.lists else { return .None }
+    let bits = Vec.filled<u64>((size + 63) / 64, 0)
+    for id in ids { bits[((id - span.start) >> 6).to_u64()] |= 1u64 << (id & 63) }
+    let hits = all.field_bitmap(disk, span, field, bits)
+    .Some([id for id in ids if hits[((id - span.start) >> 6).to_u64()] >> (id & 63) & 1 != 0])
+}
+
+// Whether reading one field of so many documents takes less than the lists for a part of this size. Reading it takes about 8 us, going
+// through a part 0.8 ns for each document there, and each of the words 16 ns.
+fn Beginning.read_titles(b: Beginning, documents: u64, size: u64) -> bool { documents * 10000 <= size + 20 * b.words }
+
+// Those of the chosen documents of a part that start with a match and have one in the field, in order.
+fn Beginning.openers(mut b: Beginning, disk: sic.index.Snapshot, part: sic.index.Window, chosen: [u64]) -> Vec<u32> {
+    b.open(disk)
+    let .Some(all) = b.lists else { return [] }
+    let hits: Vec<u64> = []
+    if b.field is .Some(f) && !all.summarized() {
+        // Both are seen in one walk through the lists.
+        hits = Vec.filled<u64>(chosen.len(), 0)
+        let titled = hits.clone()
+        all.filtered(disk, part, chosen) { id, _, other, pos =>
+            let row = (id - part.start).to_u64()
+            if pos == 0 { hits[row >> 6] |= 1u64 << (row & 63) }
+            if other == f { titled[row >> 6] |= 1u64 << (row & 63) }
+        }
+        for i in 0..hits.len() { hits[i] &= titled[i] }
+    } else {
+        hits = all.first_bitmap(disk, part, .None, false, chosen)
+        if b.field is .Some(f) && hits.any({ v => v != 0 }) {
+            let titled = all.field_bitmap(disk, part, f, hits)
+            for i in 0..hits.len() { hits[i] &= titled[i] }
+        }
+    }
+    ids_of(part, hits)
+}
+
+priv fn ids_of(part: sic.index.Window, bits: [u64]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for i in 0..bits.len {
+        let mask = bits[i]
+        while mask != 0 {
+            ids.push(part.start + (64 * i + mask.trailing_zeros()).to_u32())
+            mask &= mask - 1
+        }
+    }
+    ids
+}
+
+// Adds the first documents that start with any word of the beginning and have one in the best field: those that have the word itself
+// somewhere, or those without it. The parts grow, because every list is looked up again for each. False if it's given up.
+fn Single.fill<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, mut b: Beginning, itself: bool, taken: Vec<u32>, mut best: Vec<Candidate>) -> bool {
+    let (at, end, windows) = (0u64, disk.windows() * 65536, 1u64)
+    let before = best.len()
+    while at < end && best.len() < x.k {
+        if settings.over(job.start) { return false }
+        // Where few start with it, reading on takes as long as looking at each.
+        if !itself && at != 0 && at >= end / 8 && (best.len() - before) * 8 < x.k - before { return false }
+        let to = if at == 0 { 4096u64 } else if at < 65536 { 65536 } else { std.num.min(at + windows * 65536, end) }
+        if at >= 65536 { windows = std.num.min(windows * 4, 256) }
+        let part = sic.index.Window { start: at.to_u32(), end: to }
+        let bits = b.literal.bitmap(disk, part)
+        if !itself { for i in 0..bits.len() { bits[i] = ~bits[i] } }
+        for n in at >> 16..(to + 65535) >> 16 {
+            let (allow, from) = (Vec.new<u64>(), std.num.max(at, n << 16))
+            let any = Source.allows(s, sic.index.Window.new(n), mut allow)
+            if any && allow.is_empty() { continue }
+            for i in 0..(std.num.min(to, (n + 1) << 16) - from) / 64 { bits[(from - at) / 64 + i] &= if any { allow[from % 65536 / 64 + i] } else { 0u64 } }
+        }
+        at = to
+        for id in taken { if id >= part.start && id.to_u64() < part.end { bits[((id - part.start) >> 6).to_u64()] &= ~(1u64 << (id & 63)) } }
+        if !bits.any({ v => v != 0 }) { continue }
+        for id in b.openers(disk, part, bits) {
+            if best.len() == x.k { break }
+            let c = if itself { x.literal } else { x.prefix }
+            c.doc = id
+            c.costs[x.exact] = 2
+            best.push(c)
+        }
+    }
+    true
+}
+
+// Those of the documents that start with the word that have a match in the best field, as far as a page goes.
+fn Single.opened(x: Single, found: [Opener]) -> Top {
+    let top = Top {}
+    for o in found {
+        if top.best.len() == x.k { break }
+        if !o.best { continue }
+        let c = x.literal
+        c.doc = o.id()
+        c.costs[x.exact] = (o.key >> 32).to_u32()
+        top.best.push(c)
+    }
+    top
+}
+
+// The beginning of a word: documents that start with the word itself come first, then those that start with a longer one and have the
+// word itself elsewhere, then the others that start with a longer one, all with a match in the best field. The first are few and in the
+// word's own list, and the others soon fill the page, so that the lists of the longer words are read for few documents. Less than a page
+// if time is up, that's not enough or can't tell.
+fn Single.opening<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, word: str, total: u64) -> Top {
+    let t = job.plan.terms[0].clone()
+    if x.k == 0 || x.k > 1024 || !t.prefix || t.start != 0 || x.sort != MOST_RULES || x.exact == MOST_RULES { return Top {} }
+    if x.field >= x.position || x.position >= x.exact || x.position >= x.words || settings.fields.is_empty() || settings.weight(0) != 0 { return Top {} }
+    let every = settings.weight(settings.fields.len() - 1) == 0
+    if !every && settings.weight(1) == 0 { return Top {} }
+    let field = settings.fields[0]
+    let literal = disk.postings(word)
+    let only: Option<u16> = if every { .None } else { .Some(field) }
+    let b = Beginning.new(disk, word, literal, only)
+    if b.rare(disk) { return Top {} }
+    let o = Literals {}
+    if !disk.starts(word, { w, starts, whole => x.take(mut o, job, s, disk, settings, literal, only, w, .Some(starts), .Some(whole)) }) {
+        for n in 0..disk.windows() {
+            // If too few start with it so far, only longer words could fill the page.
+            if n != 0 && n % (disk.windows() / 8 + 1) == 0 && o.known * disk.windows() < x.k * n && b.alone(disk) { return Top {} }
+            if !x.take(mut o, job, s, disk, settings, literal, only, sic.index.Window.new(n)) { break }
+        }
+    }
+    let found = move o.found
+    found.sort_unstable_by { a, b => a.key.cmp(b.key) }
+    if settings.over(job.start) { return x.opened(found) }
+    // A longer word can be in the best field where the word itself isn't. Those before the end of the page are looked at, some at a time.
+    let (sure, end, some) = (0u64, 0u64, 64u64)
+    while end < found.len() && sure < x.k {
+        if settings.over(job.start) { return x.opened(found) }
+        let from = end
+        let ask: Vec<u32> = []
+        while end < found.len() && sure < x.k && ask.len() < some {
+            if found[end].best { sure += 1 } else { ask.push(found[end].id()) }
+            end += 1
+        }
+        if ask.is_empty() { continue }
+        ask.sort_unstable()
+        let .Some(titled) = b.having(disk, move ask) else { return Top {} }
+        for i in from..end { if !found[i].best && has(titled, found[i].id()) { found[i].best = true; sure += 1 } }
+        // About as many as it takes if as many of the next ones have it there.
+        some = std.num.clamp(x.k.saturating_sub(sure) * end / std.num.max(1, sure), 16, 4 * some)
+    }
+    let top = x.opened(found[..end])
+    if top.best.len() < x.k {
+        let taken: Vec<u32> = [c.doc for c in top.best]
+        taken.sort_unstable()
+        if !x.fill(job, s, disk, settings, mut b, true, taken, mut top.best) { return top }
+        if top.best.len() < x.k && !x.fill(job, s, disk, settings, mut b, false, taken, mut top.best) { return top }
+        if top.best.len() < x.k { return top }
+    }
+    let filtered = !(Source.selection(s) is .All)
+    if !filtered && disk.reaches(word, total) { top.count = total; return top }
+    // Often there are enough with the word itself in the first windows, also with a filter.
+    if literal.df() >= total {
+        let n = 0u64
+        for w in 0..std.num.min(16, disk.windows()) {
+            let allow: Vec<u64> = []
+            if !Source.allows(s, sic.index.Window.new(w), mut allow) { continue }
+            let hits = literal.bitmap(disk, sic.index.Window.new(w))
+            for i in 0..hits.len() { n += if allow.is_empty() { hits[i].popcount() } else { (hits[i] & allow[i]).popcount() } }
+            if n >= total { top.count = total; return top }
+        }
+    }
+    b.open(disk)
+    let .Some(all) = b.lists else { return top }
+    let (n, windows) = (0u64, 1u64)
+    while n < disk.windows() && top.count < total && !settings.over(job.start) {
+        // Every list is looked up again for each part.
+        let hits = all.bitmap(disk, wider(sic.index.Window.new(n), disk, windows))
+        for i in 0..hits.len() / 1024 {
+            let allow: Vec<u64> = []
+            if !Source.allows(s, sic.index.Window.new(n + i), mut allow) { continue }
+            for j in 0..1024 { top.count += if allow.is_empty() { hits[1024 * i + j].popcount() } else { (hits[1024 * i + j] & allow[j]).popcount() } }
+        }
+        n += windows
+        windows = std.num.min(windows * 4, 256)
+    }
     top
 }
 

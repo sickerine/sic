@@ -28,12 +28,13 @@ RATIOS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 BOOSTS = [3, 10, 20, 30, 50, 100, 200, 500, 1000]
 
 
-def vectors(names):
-    """mdbr-leaf-ir, its first 512 tokens of every text, in the 384 directions that its 768 numbers nearly all lie in. They're
-    found in the first documents. A run that was ended goes on after the last 8,192 texts it finished."""
+def encoder():
+    """mdbr-leaf-ir, its first 512 tokens of every text. Gives a function that turns texts into rows of 768 numbers."""
     import torch
     from sentence_transformers import SentenceTransformer
-    model = SentenceTransformer("MongoDB/mdbr-leaf-ir", revision="4262131b32c3182bd06e67e92ae69d7bd66e0c5c", device="cuda", model_kwargs={"dtype": torch.float16})
+    card = torch.cuda.is_available()
+    model = SentenceTransformer("MongoDB/mdbr-leaf-ir", revision="4262131b32c3182bd06e67e92ae69d7bd66e0c5c", device="cuda" if card else "cpu",
+                                model_kwargs={"dtype": torch.float16 if card else torch.float32})
     model.max_seq_length = 512
 
     def encode(texts, **how):
@@ -45,9 +46,16 @@ def vectors(names):
             some = order[at:at + 65536 // max(sizes[order[at]], 32)]
             out[some] = model.encode([texts[i] for i in some], batch_size=len(some), normalize_embeddings=True, show_progress_bar=False, **how)
             at += len(some)
-        torch.cuda.empty_cache()  # It keeps memory for every length.
+        if card:
+            torch.cuda.empty_cache()  # It keeps memory for every length.
         return out
+    return encode
 
+
+def vectors(names):
+    """The encoder's vectors in the 384 directions that its 768 numbers nearly all lie in. They're found in the first documents.
+    A run that was ended goes on after the last 8,192 texts it finished."""
+    encode = encoder() if names else None
     os.makedirs(VECTORS, exist_ok=True)
     kept = VECTORS + "/directions.npy"
     for name in names:
