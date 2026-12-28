@@ -25,6 +25,9 @@ The lists cost little: the same 100 uploads took 158 s of processor time with th
 instead of 1,597. An index from before gets them by itself while the server has nothing else to do, and until then compares
 all vectors as it did.
 
+A damaged file of lists isn't noticed. It can hide a hit until the next join makes the lists anew from the vectors, but
+never give a wrong score or document.
+
 ## Longer vectors, and more of them
 
 In memory, one core, without HTTP. The questions are real ones too. "Before" is the time until it's known which 2,400
