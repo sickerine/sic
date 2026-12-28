@@ -71,7 +71,7 @@ With at most 65,536 documents that may be found, all are compared as before.
 - `write_near(part, known, mut out) { => pending() }?` makes the file from the exact part, when a
   segment is written and anew when segments are joined. `known` is any other such file of the
   index. It writes nothing if a document has several vectors or fragments, if they're
-  binary or longer than 4,096 numbers, or if more than one in 17 is so short, long or infinite that
+  binary, shorter than 32 or longer than 4,096 numbers, or if more than one in 17 is so short, long or infinite that
   its direction is uncertain. `write_none` notes that, so that nobody looks again. Such segments are always
   compared as a whole. A few uncertain vectors are named in the file and always compared.
 - A code is the signs of 384 numbers and a factor, 56 bytes with the number of the document. Vectors
