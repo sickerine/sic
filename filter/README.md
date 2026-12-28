@@ -63,6 +63,8 @@ by their beginning, with typos. Both ask the windows from several threads.
 - `find_values` walks the sorted texts of each column, long ones in parts at once. Once the beginning of a text is too far from the
   query, it goes on with the next letter that could still fit, or after a whole block of characters, such as all Chinese ones.
 - By count it leaves out values too rare to be listed before it puts together what the columns have.
+- With a filter it looks for values among those of all documents first, and then counts only the ones that fit in the documents found.
+  By name it looks for no more than are likely to be enough, and for all if they weren't.
 
 ## Comparing with Meilisearch
 
