@@ -15,15 +15,39 @@ struct Listener {
     access: sic.tasks.Access
 }
 
-/// Who listens, if anybody, and the lines that weren't sent and written yet.
+/// Who listens, if anybody, and what wasn't sent and written yet.
 struct Logs {
     count: u64 = 0
     now: Option<Listener> = .None
-    lines: std.bytes.Bytes
+    unsent: Pile
     /// What's written to the standard error output, and whether some of it is being written right now.
     own: Ears
-    unwritten: std.bytes.Bytes
+    unwritten: Pile
     writing: bool = false
+}
+
+/// What the log is to tell of. The threads that answer only leave what they know. It becomes text where nobody waits.
+struct Pile {
+    priv notes: Vec<Note>
+    /// For a request its head and, if it failed, the answer. For anything else the lines themselves.
+    priv bytes: std.bytes.Bytes
+    /// How many notes became text already, and how many bytes these had.
+    priv told: u64 = 0
+    priv past: u64 = 0
+}
+
+/// A request that was answered, or lines that are ready if there is no `head`.
+@derive(Copy)
+struct Note {
+    /// What whoever reads the lines wants to hear, as `Ears.number` tells it.
+    heard: u64 = 0
+    head: Option<Head> = .None
+    status: u16 = 0
+    at: i64 = 0
+    took: u64 = 0
+    /// How many bytes are its own, and how many of these are the answer.
+    size: u64
+    answer: u64 = 0
 }
 
 /// What a thread keeps to make lines with.
@@ -56,7 +80,7 @@ priv const PAUSE: i64 = 50
 priv const PAUSES: u64 = 100
 /// How many bytes may wait for somebody who doesn't read. Then a client is given up, and what isn't written is lost.
 priv const MOST: u64 = 67_108_864
-/// How much memory the thread that writes keeps for the next lines.
+/// How many bytes are written at once, and how much memory the thread that writes keeps for what comes next.
 priv const SPARE: u64 = 1_048_576
 /// Longer than anybody waits, in milliseconds.
 priv const FOR_EVER: u64 = 1_000_000_000
@@ -76,7 +100,7 @@ fn Call.logs(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) fails { sic.
                 if new is .Some(l) {
                     all.count = l.number
                     all.now = .Some(l.clone())
-                    all.lines.clear()
+                    all.unsent.clear()
                     app.listen(all)
                 }
                 new
@@ -144,35 +168,77 @@ fn App.listen(app: App, all: Logs) {
     app.heard.store(all.own.number() * 8 + asked, .Relaxed)
 }
 
+fn Pile.new() -> Pile { Pile { notes: [], bytes: std.bytes.Bytes.new() } }
+
+fn Pile.is_empty(p: Pile) -> bool { p.notes.is_empty() }
+
+fn Pile.clear(mut p: Pile) {
+    p.notes.clear()
+    p.bytes.clear()
+    p.told = 0
+    p.past = 0
+}
+
+/// How much memory it takes.
+priv fn Pile.size(p: Pile) -> u64 { p.bytes.len() + p.notes.len() * std.mem.size_of<Note>() }
+
+/// Adds what's known of a request.
+fn Pile.add(mut p: Pile, n: Note, lines: [u8], answer: [u8]) {
+    p.notes.push(n)
+    p.bytes.push_bytes(lines)
+    p.bytes.push_bytes(answer)
+}
+
 fn Scribe.new() -> Scribe { Scribe { line: std.bytes.Bytes.new(), about: std.bytes.Bytes.new(), time: std.bytes.Bytes.new() } }
 
-/// Adds the lines about a request that took some nanoseconds, for those who wanted to hear about it when it began.
-fn App.log_request(app: App, heard: u64, r: Request, a: Answer, took: u64, mut s: Scribe) needs { std.sys.Clock } {
-    if a.status < 400 && heard & 9 == 0 { return }
-    let error: std.json.Value = if a.status >= 400 { std.json.Value.parse_bytes(a.body.view_of()) ?? .Null } else { .Null }
-    s.set_time(std.sys.Clock.wall().ns)
-    s.tell_request(heard / 8, r, a.status, error, took, false)
-    if !s.line.is_empty() { app.put_down(s.line.view_of()) }
+/// Notes a request that took some nanoseconds, for those who wanted to hear about it when it began.
+fn App.log_request(app: App, heard: u64, r: Request, a: Answer, took: u64) needs { std.sys.Clock } {
+    let failed = a.status >= 400
+    if !failed && heard & 9 == 0 { return }
+    let answer: [u8] = if failed { a.body.view_of() } else { [] }
+    let n = Note { head: .Some(r.head), status: a.status, at: std.sys.Clock.wall().ns, took, size: r.lines.len() + answer.len(), answer: answer.len() }
+    if heard >= 8 { app.put_down(Note { heard: heard / 8, ..n }, r.lines, answer) }
     if heard & 7 == 0 { return }
-    s.tell_request(heard & 7, r, a.status, error, took, true)
     app.logs.with({ mut all =>
-        if all.now is .Some(_) { all.lines.push_bytes(s.line) }
-        if all.lines.len() > MOST {
+        if all.now is .Some(_) { all.unsent.add(Note { heard: heard & 7, ..n }, r.lines, answer) }
+        if all.unsent.size() > MOST {
             all.now = .None
-            all.lines = std.bytes.Bytes.new()
+            all.unsent = Pile.new()
             app.listen(all)
         }
     })
 }
 
-/// Has lines written to the standard error output soon.
-priv fn App.put_down(app: App, lines: [u8]) {
+/// Has something written to the standard error output soon.
+priv fn App.put_down(app: App, n: Note, lines: [u8], answer: [u8]) {
     let first = app.logs.with({ mut all =>
         let first = all.unwritten.is_empty()
-        if all.unwritten.len() < MOST { all.unwritten.push_bytes(lines) }
+        if all.unwritten.size() < MOST { all.unwritten.add(n, lines, answer) }
         first
     })
     if first { let _ = app.unwritten.try_send(()) }
+}
+
+/// Adds lines about what was noted, not many more than `SPARE` bytes at once, and says whether there's more. In the stream
+/// Meilisearch tells the outcome of a request twice.
+fn Scribe.tell(mut s: Scribe, mut p: Pile, twice: bool, mut out: std.bytes.Bytes) -> bool {
+    let room = out.len() + SPARE
+    while p.told < p.notes.len() {
+        if out.len() >= room { return true }
+        let n = p.notes[p.told]
+        let bytes = p.bytes.view_range(p.past, p.past + n.size)
+        if n.head is .Some(head) {
+            let lines = bytes[0..n.size - n.answer]
+            let r = Request { head, lines, path: lines[head.path.from..head.path.to], way: .None, query: lines[head.query.from..head.query.to], body: [], patient: false }
+            let error: std.json.Value = if n.answer > 0 { std.json.Value.parse_bytes(bytes[lines.len()..n.size]) ?? .Null } else { .Null }
+            s.set_time(n.at)
+            s.tell_request(n.heard, r, n.status, error, n.took, twice)
+            out.push_bytes(s.line)
+        } else { out.push_bytes(bytes) }
+        p.told += 1
+        p.past += n.size
+    }
+    false
 }
 
 /// Makes the lines about a request, for somebody who hears what the number says.
@@ -190,7 +256,7 @@ fn Scribe.tell_request(mut s: Scribe, heard: u64, r: Request, status: u16, error
     if known { s.push_line(json, Line { from: REQUESTS, message: "close", took: .Some(took) }) }
 }
 
-/// How a line for people says what it's about. In the stream Meilisearch tells the outcome twice.
+/// How a line for people says what it's about.
 priv fn push_request(mut out: std.bytes.Bytes, r: Request, status: u16, error: std.json.Value, twice: bool) {
     let host = header(r.lines, "host") ?? ""
     out.push_str("\u{1b}[1mHTTP request\u{1b}[0m\u{1b}[1m{\u{1b}[0m\u{1b}[3mmethod\u{1b}[0m\u{1b}[2m=\u{1b}[0m")
@@ -415,10 +481,12 @@ fn App.send_logs(app: App, e: sic.tasks.Engine, l: Listener, fd: std.os.Fd, plai
         on = listening
         let news = e.changes(at, 0)
         at = news.at
-        let lines = app.logs.with({ mut all =>
+        let noted = app.logs.with({ mut all =>
             // Whoever listens next has begun with none.
-            if on || all.count == l.number { std.mem.replace(mut all.lines, move std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
+            if on || all.count == l.number { std.mem.replace(mut all.unsent, move Pile.new()) } else { Pile.new() }
         })
+        let lines = std.bytes.Bytes.new()
+        while s.tell(mut noted, true, mut lines) {}
         if news.uids.len() > 0 { lines.push_bytes(s.tell_batches(l.ears, e, news.uids, mut last, l.access)) }
         if lines.len() > 0 { push_piece(mut out, lines.view_of(), plain) }
         if !on && !plain { out.push_str("0\r\n\r\n") }
@@ -429,6 +497,7 @@ fn App.send_logs(app: App, e: sic.tasks.Engine, l: Listener, fd: std.os.Fd, plai
 /// The lines about batches of these tasks that are done and later than `last`.
 priv fn Scribe.tell_batches(mut s: Scribe, l: Ears, e: sic.tasks.Engine, tasks: Vec<u32>, mut last: i64, access: sic.tasks.Access) -> [u8] from { s } needs { std.sys.Fs } {
     s.line.clear()
+    s.about.clear()
     if l.batches < ERROR { return s.line.view_of() }
     for b in e.ended(tasks, last, access) {
         last = b.uid.to_i64()
@@ -450,17 +519,22 @@ priv fn Scribe.tell_batches(mut s: Scribe, l: Ears, e: sic.tasks.Engine, tasks: 
 
 /// A thread's work: writes the log to the standard error output. It doesn't return.
 fn App.write_log(app: App) needs { std.sys.Clock, std.os.Libc } {
-    let lines = std.bytes.Bytes.new()
+    let (noted, lines, s) = (Pile.new(), std.bytes.Bytes.new(), Scribe.new())
     while true {
         app.unwritten.recv() ?? return
         std.sys.Clock.sleep(std.time.millis(PAUSE))
         app.logs.with({ mut all =>
             all.writing = true
-            std.mem.swap(mut all.unwritten, mut lines)
+            std.mem.swap(mut all.unwritten, mut noted)
         })
-        std.os.write_stderr(lines)
+        let more = true
+        while more {
+            more = s.tell(mut noted, false, mut lines)
+            std.os.write_stderr(lines)
+            lines.clear()
+        }
         app.logs.with({ mut all => all.writing = false })
-        if lines.len() > SPARE { lines = std.bytes.Bytes.new() } else { lines.clear() }
+        if noted.size() > SPARE { noted = Pile.new() } else { noted.clear() }
     }
 }
 
@@ -487,7 +561,7 @@ priv fn App.log_ended(app: App, e: sic.tasks.Engine, mut s: Scribe) -> u64 needs
         t.at = news.at
         if news.uids.len() > 0 {
             let lines = s.tell_batches(app.logs.with({ all => all.own }), e, news.uids, mut t.last, sic.tasks.Access.all())
-            if lines.len > 0 { app.put_down(lines) }
+            if lines.len > 0 { app.put_down(Note { size: lines.len }, lines, []) }
         }
         t.at
     })
