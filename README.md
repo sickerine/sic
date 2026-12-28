@@ -586,6 +586,8 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 - In other languages than English use `multilingual`: `english` finds next to nothing in many of them.
 - A search reads the 196,608 vectors that promise most, wherever they are in the index, 20 to 30 MB. With fewer documents it reads all of them.
 
+Vectors that you send, or that any other embedder makes, are compared with every question as long as at most 65,536 documents may be found. With more, sic looks in lists for those that may be the nearest and compares only these, so the nearest are found approximately, as in Meilisearch: of the true nearest 20 among a million, 99% against 66%, in 5 to 6 ms against 10 ([how that was measured](conformance/vector/clients.md)).
+
 ## Licence
 
 sic is under the [MIT licence](LICENSE). The word lists, the tables of characters and some other parts come from others and keep their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
