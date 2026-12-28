@@ -75,6 +75,13 @@ It asks for more searches at once than may run and wait, and counts who is refus
 
 It starts sic on Meilisearch's data, on a folder of something else, on data that has lost its log and on data that another server is using, plainly and with every kind of import, and compares each file before and after. It also imports files that break off, and starts again after `kill -9`.
 
+## Every way to start
+
+    server/start.py MEILISEARCH BINARY
+    server/start.py MEILISEARCH BINARY --only dump --show
+
+It starts both programs some 480 times, with each option, variable and entry of the configuration file, good and bad, on data, dumps and folders of every kind, and ends them with each signal. It compares whether they run, what they end with, what they answer and which files they leave, and prints where that isn't the same. [not-tested.md](not-tested.md) says where it isn't to be.
+
 ## An hour of use
 
     server/endurance.py BINARY --minutes 60 --records 50000
