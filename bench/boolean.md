@@ -17,6 +17,8 @@ In these parts we looked at the words of up to 400 records that only Elasticsear
 
 **On a single core** the middle of sic is ahead of Elasticsearch in one segment in all 13 kinds, and of the better number in 12, though two of those are level, long searches of reviewers that are counted or filtered. Phrases of common words take 1.7 times as long as in 14 segments. The time for 95 of 100 is longer than Elasticsearch's better one in 6 of 13 kinds, most for long searches of reviewers (34.6 ms against 20.7) and NEAR (27.8 against 18.2). The worst search of another database takes 802 ms, Elasticsearch's 685.
 
+**Phrases of two words that sic hasn't stored as a pair** were raced later, only with files in memory and only against one segment, so they aren't among the 13 kinds. sic stores which records have up to 14 pairs of very common words side by side, and such phrases say little about others. Both engines count the same for each of the 200 others. On 8 cores sic is quicker with 199 of them, 2.6 times in the middle and 5 times in the time for 95 of 100. On a single core it's quicker with 186, 1.9 times in the middle. The time for 95 of 100 is level with Elasticsearch's (28.2 ms against 27.5) and longer than when that stops counting at 10,000 (20.6).
+
 **With nothing in memory Elasticsearch leads in 9 of 13 kinds** in the middle: 1.1 to 2.3 times for eight of them and 3.8 times for NEAR. sic leads for long searches of reviewers that are ranked, counted or filtered, and phrases of common words are level. The time for 95 of 100 is shorter with sic in only five kinds. It's far behind there with NEAR (343 ms against 65), NOT a common word (220 against 54) and the newest 100 (803 against 269). sic reads more from the disk for a question than Elasticsearch in one segment in 12 of 13 kinds, up to five times as much for NEAR.
 
 **With 16 clients sic answers more in all 13 kinds**, 1.7 to 3.2 times as many.
@@ -46,6 +48,7 @@ In 14 segments Elasticsearch was asked a few other searches for reviews: 190 of 
 | the same with a filter | 8.40 / 47.7 / 268 | 5.32 / 18.7 / 82.7 | 8.86 / 46.5 / 250 | 1.58 / 5.88 / 11.5 | 5.20 / 29.3 / 61.6 |
 | the same, newest 100 | 13.5 / 47.7 / 232 | 16.6 / 50.6 / 211 | 13.8 / 48.6 / 227 | 4.90 / 12.9 / 18.6 | 9.95 / 27.1 / 53.3 |
 | searches of other databases | 7.54 / 91.7 / 685 | – | 6.99 / 82.9 / 495 | 2.19 / 10.4 / 69.8 | 4.61 / 41.6 / 802 |
+| a phrase of two words, none stored as a pair | 3.89 / 27.5 / 48.6 | – | 3.54 / 20.6 / 30.1 | 1.51 / 5.48 / 11.7 | 2.06 / 28.2 / 49.2 |
 
 For each question the middle of five rounds. The same kind measured twice in Elasticsearch differed by up to 1.3 times in the middle, so don't read much into less than that.
 
@@ -145,6 +148,7 @@ Milliseconds for a question on average, files in memory. sic shares a search bet
 | the same with a filter | 18.7 | 11.2 | 7.54 |
 | the same, newest 100 | 20.6 | 14.7 | 11.0 |
 | searches of other databases | 29.8 | 23.0 | 13.8 |
+| a phrase of two words, none stored as a pair | 9.67 | 5.80 | 5.63 |
 
 ## With other forms of the words
 
@@ -192,6 +196,7 @@ sic's index fits into 8 GB and Elasticsearch's doesn't. That's why the questions
 | the same with a filter | 9 | 0 | 0 | 0 |
 | the same, newest 100 | 3 | 2 | 0 | 9 |
 | searches of other databases | 0 | 0 | 1 | 0 |
+| a phrase of two words, none stored as a pair | 0 | 0 | 0 | 0 |
 
 ## The questions
 
@@ -206,6 +211,7 @@ sic's index fits into 8 GB and Elasticsearch's doesn't. That's why the questions
 | phrases of common words | 12 written by us to be hard, such as `"in this study" OR "in this paper" OR …` |
 | searches for reviews | published by reviewers of medicine and computer science, 198 with 20 to 183 terms and 197 with 5 to 19 |
 | searches of other databases | 1,006 as reviews published them for Ovid, PubMed, Scopus and others, with the signs of those databases. All were counted and 200 timed |
+| a phrase of two words, none stored as a pair | two neighbours from anywhere in 200 other pieces of titles. sic may only have stored pairs made of the 20 words that most records have, and none of these phrases is made of them alone |
 
 The searches for reviews come from the [collection of seed studies](https://github.com/ielab/sysrev-seed-collection) (MIT) and [SR4CS](https://doi.org/10.5281/zenodo.17163932) (CC BY 4.0). They aren't in this repository; [boolean/questions.py](boolean/questions.py) makes the questions from them and takes out the codes of the databases they were written for, so the counts say nothing about the reviews. 6 of 100 can't be read by sic even then and were left out for both.
 

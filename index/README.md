@@ -40,7 +40,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   group can merge. Document numbers and old snapshots stay valid.
   After ninefold growth, training samples live rows across every segment
   once the new sample fits at least four times as many rows as the last one.
-  After 81-fold growth, training can use a smaller sample within the budget.
+  A sample has at most 200,000 rows, so after one of more than 50,000 it doesn't learn again, however large the store gets.
   Each segment keeps its model until a merge rewrites its records.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
@@ -105,6 +105,9 @@ pages it's about to read, and at places in long lists. If one takes more than 20
 pages this thread has had to wait for. If that's two or more, all of the step's are requested, and those of all later steps.
 A page can also take long because another program had the core, which that number doesn't count. Where it can't be read, two
 pages that took long are enough. `s.prefetch(page, maximum) { words }` does this for the lists of the words as written.
+For one word it also requests field ends, except when ranking can use the starts of a common word in several fields.
+Then only the stored sample of starts can ask for records ahead of ranking. Pass zero for the page when a filter or
+another query decides which rows can win.
 It returns true if at least a third of what it had looked at was missing. Finding out what comes next takes as much work as the
 search itself, so these are for that case only:
 
