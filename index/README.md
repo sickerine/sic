@@ -451,6 +451,8 @@ The writer takes consecutive segments that fit the working memory budget, up to 
 It counts keys, row maps, column ranks, field starts and a spelling cursor per input
 and worker. Stored records stream from their mappings. Large posting lists pass through
 three temporary streams. The input mappings have already closed their file descriptors.
+Vectors of clients pass from file to file a megabyte at a time, and aren't counted against the budget. What is counted for
+them are the lists beside them. So with 1 GB of memory, a million vectors of 384 numbers settle in one segment.
 
 Use `store.merge_with_room(memory, bell) { bytes => ... }?` to check disk space
 before writing. Returning false postpones the job. The estimate covers the larger
