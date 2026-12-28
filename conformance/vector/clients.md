@@ -33,8 +33,8 @@ sets, about all documents:
 
 So at the quality that comes nearest to sic's, 95% against 99%, half of its answers take 143 ms, and of sic's 5 ms.
 
-The lists cost little: the same 100 uploads took 158 s of processor time with them and 151 s without, and the index 1,656 MB
-instead of 1,597. An index from before gets them by itself while the server has nothing else to do, and until then compares
+What the lists cost: the same 100 uploads, until nothing was left to join, took 173 s of processor time with them and 160 s
+without (means of two loads each), 11% more instructions, and the index 1,633 MB instead of 1,575. An index from before gets them by itself while the server has nothing else to do, and until then compares
 all vectors as it did.
 
 A damaged file of lists isn't noticed. It can hide a hit until the next join makes the lists anew from the vectors, but
