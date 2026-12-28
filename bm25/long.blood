@@ -7,8 +7,10 @@ namespace sic.bm25
 
 /// A question with more words than this is long, however rare they are.
 const LONG: u64 = 32
-/// Each list of a segment takes about 800 bytes, so more than this aren't gone through that way.
+/// A Boolean search with more lists than this in a segment isn't scored that way, as each of its threads has its own readers.
 const MOST_LISTS: u64 = 4096
+/// So many lists have their unpacked block to themselves. More share these, at 660 bytes each.
+const HELD: u64 = 1024
 /// Counts from this one on share a factor.
 priv const OFTEN: u8 = 15
 /// Documents over which the most a list can add is worked out at once. Their sums are kept side by side.
@@ -22,21 +24,31 @@ priv const LOOK: u64 = 16
 /// So many documents get their exact scores together.
 priv const BATCH: u64 = 16
 
-/// The list of one spelling in a segment.
+/// The list of one spelling in a segment. A pasted text can open hundreds of thousands, so what's here has to be little.
 struct Reader {
     rows: sic.index.Rows
-    word: u64 = 0
-    blocks: u64 = 0
-    /// Where the bounds of its blocks start, if it has more than one.
-    tops_at: u64 = 0
-    /// About how many documents it has in a stretch.
-    usual: u64 = 0
-    /// The current block, the last document it holds, and where the reader was when it came to the stretch at `came`.
-    b: u64 = 0
+    word: u32
+    /// The current block, the last document it can hold, and where the reader was when it came to the stretch at `came`.
+    b: u32 = 0
     last: u32 = 0
-    start: u64 = 0
+    start: u32 = 0
     came: u32 = END
-    loaded: u64 = UNLOADED
+}
+
+/// A list that has many documents in a stretch.
+@derive(Copy)
+struct Common {
+    reader: u64
+    /// Where the bounds of its blocks start, if it has more than one.
+    tops_at: u64
+    /// About how many documents it has in a stretch.
+    usual: u64
+}
+
+/// An unpacked block of a reader.
+struct Held {
+    reader: u32 = END
+    b: u32 = 0
     n: u64 = 0
     /// Ascending; entries past `n` are `END`.
     docs: [u32; 128] = [END; 128]
@@ -56,13 +68,18 @@ struct Long {
     matched: bool = false
     /// For each spelling the segment has, those of a word together.
     readers: Vec<Reader> = []
-    /// Those with few documents, and for each a number that none of its next documents is below.
-    few: Vec<u64> = []
+    /// A number that none of the reader's next documents is below, or 0 for a common list.
     next: Vec<u32> = []
-    /// The others in the order they're added, those of them with documents in the area, and the most that all from the i-th
-    /// of these on can add.
-    order: Vec<u64> = []
-    here: Vec<u64> = []
+    /// The block of reader i is at the rest of i by `HELD`.
+    held: Vec<Held> = []
+    /// Lists with at least so many documents are common.
+    many: u64 = 0
+    /// The common lists in the order they're added, those of them with documents in the area, and the most that all from the
+    /// i-th of these on can add.
+    order: Vec<Common> = []
+    here: Vec<Common> = []
+    /// The readers that can have documents in the area, ascending.
+    near: Vec<u32> = []
     left: Vec<f32> = []
     /// The first document of the area, and the points and length codes from there on.
     base: u32 = 0
@@ -98,22 +115,37 @@ priv fn Long.needed(s: Long) -> f32 {
     s.best.floor / SLACK / (1.0 + s.readers.len().to_f32() * 0.00000012)
 }
 
-/// Points at the lists of a segment, given with the number of their word. Those of a word come after one another.
-fn Long.open(mut s: Long, part: sic.index.Segment, table: Table, points: Points, lists: [(u64, sic.index.Rows)]) {
+/// Gets ready for `lists` lists of a segment at most. Add each of them, then call `ready`.
+fn Long.open(mut s: Long, part: sic.index.Segment, lists: u64) {
     s.readers.clear()
-    s.few.clear()
     s.next.clear()
     s.order.clear()
-    for (word, rows) in lists {
-        let r = Reader { rows, word, blocks: (rows.len() + BLOCK - 1) / BLOCK, usual: rows.len() * SPAN / part.docs.to_u64() }
-        if r.blocks == 1 { r.load(part) } else { r.tops_at = table.start(rows.place()) }
-        r.last = r.block_last(part, 0)
-        if r.usual < SPARSE { s.few.push(s.readers.len()); s.next.push(0) } else { s.order.push(s.readers.len()) }
-        s.readers.push(move r)
+    if s.readers.cap() < lists { s.readers = Vec.with_capacity<Reader>(lists); s.next = Vec.with_capacity<u32>(lists) }
+    s.many = (SPARSE * part.docs.to_u64() + SPAN - 1) / SPAN
+}
+
+/// Adds a list of the question's word with this number. Those of a word come after one another.
+fn Long.add(mut s: Long, part: sic.index.Segment, word: u64, rows: sic.index.Rows) {
+    let r = Reader { rows, word: word.to_u32() }
+    r.last = r.block_last(part, 0)
+    s.readers.push(r)
+    s.next.push(0)
+}
+
+/// Call this after the last list.
+fn Long.ready(mut s: Long, part: sic.index.Segment, table: Table, points: Points) {
+    for h in mut s.held { h.reader = END }
+    while s.held.len() < std.num.min(HELD, s.readers.len()) { s.held.push(Held {}) }
+    for i in 0..s.readers.len() {
+        let rows = s.readers[i].rows
+        if rows.len() < s.many { continue }
+        s.order.push(Common { reader: i, tops_at: if rows.len() > BLOCK { table.start(rows.place()) } else { 0 }, usual: rows.len() * SPAN / part.docs.to_u64() })
     }
     // What adds the most for the least work comes first.
-    let worth: Vec<f32> = [points.weights[r.word] / r.rows.len().to_f32() for r in s.readers]
-    s.order.sort_by { a, b => if worth[a] > worth[b] { Ordering.Less } else if worth[a] < worth[b] { Ordering.Greater } else { a.cmp(b) } }
+    let worth: Vec<f32> = [points.weights[s.readers[c.reader].word.to_u64()] / s.readers[c.reader].rows.len().to_f32() for c in s.order]
+    let turns: Vec<u64> = [i for i in 0..worth.len()]
+    turns.sort_by { a, b => if worth[a] > worth[b] { Ordering.Less } else if worth[a] < worth[b] { Ordering.Greater } else { a.cmp(b) } }
+    s.order = [s.order[i] for i in turns]
 }
 
 /// Offers the best documents `from..end` of the segment that aren't removed, or those of them whose bits are set in `within`
@@ -139,29 +171,32 @@ fn Long.search(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale,
 priv fn Long.begin(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, points: Points, lo: u32, hi: u32) {
     s.base = lo
     start(table.norms[lo.to_u64()..hi.to_u64() + 1], mut s.norms, mut s.sums)
-    for i in 0..s.few.len() {
+    s.near.clear()
+    for i in 0..s.next.len() {
         if s.next[i] > hi { continue }
-        let j = s.few[i]
-        s.next[i] = s.readers[j].add(part, lo, hi, lo, points.weights[s.readers[j].word], points.factors, s.norms, mut s.sums)
+        s.near.push(i.to_u32())
+        if s.readers[i].rows.len() >= s.many { continue }
+        s.next[i] = s.readers[i].add(part, i, mut s.held[i % HELD], lo, hi, lo, points.weights[s.readers[i].word.to_u64()], points.factors, s.norms, mut s.sums)
         // The exact scores need it from the start again.
-        s.readers[j].come(part, lo)
+        s.readers[i].come(part, lo)
     }
     s.here.clear()
     s.left.clear()
-    for j in s.order {
-        let top = s.most(part, table, scale, points, j, lo, hi)
-        if top > 0.0 { s.here.push(j); s.left.push(top) }
+    for c in s.order {
+        let top = s.most(part, table, scale, points, c, lo, hi)
+        if top > 0.0 { s.here.push(c); s.left.push(top) }
     }
     s.left.push(0.0)
     for i in 0..s.here.len() { let at = s.here.len() - 1 - i; s.left[at] += s.left[at + 1] }
 }
 
-priv fn Long.most(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, points: Points, j: u64, lo: u32, hi: u32) -> f32 {
-    s.readers[j].seek(part, lo)
-    let (b, blocks, at) = (s.readers[j].b, s.readers[j].blocks, s.readers[j].tops_at)
+priv fn Long.most(mut s: Long, part: sic.index.Segment, table: Table, scale: Scale, points: Points, c: Common, lo: u32, hi: u32) -> f32 {
+    let j = c.reader
+    s.readers[j].come(part, lo)
+    let (b, blocks, at) = (s.readers[j].b.to_u64(), s.readers[j].blocks(), c.tops_at)
     let top = 0.0f32
     if b < blocks {
-        let weight = points.weights[s.readers[j].word]
+        let weight = points.weights[s.readers[j].word.to_u64()]
         let (shortest, most) = (255u8, 0u8)
         while blocks > 1 {
             shortest = std.num.min(shortest, table.bounds[at + 2 * b])
@@ -170,7 +205,11 @@ priv fn Long.most(mut s: Long, part: sic.index.Segment, table: Table, scale: Sca
             b += 1
         }
         // The bounds of a single block aren't kept, and 255 stands for more than that.
-        if blocks == 1 && s.readers[j].docs[first_from(s.readers[j].docs, lo)] > hi { return 0.0 }
+        if blocks == 1 {
+            s.readers[j].load(part, j, mut s.held[j % HELD])
+            let d = s.held[j % HELD].docs[first_from(s.held[j % HELD].docs, lo)]
+            if d < lo || d > hi { return 0.0 }
+        }
         let value = if blocks == 1 || most == 255 { 1.0f32 } else { scale.value(shortest, most.to_u32()) * SLACK }
         top = weight * std.num.min(value, 1.0f32)
     }
@@ -196,22 +235,23 @@ priv fn Long.stretch(mut s: Long, part: sic.index.Segment, table: Table, scale: 
     let m = s.here.len()
     let first = ((lo - s.base) >> 6).to_u64()
     let work = 0u64
-    for j in s.here { work += s.readers[j].usual }
+    for c in s.here { work += c.usual }
     let i = 0u64
     while i < m {
-        let j = s.here[i]
-        if s.readers[j].usual >= WORTH || i % 16 == 0 {
+        let c = s.here[i]
+        if c.usual >= WORTH || i % 16 == 0 {
             let many = over(s.sums, need - s.left[i], s.open, first)
             if many == 0 { return }
             if many * (m - i) * LOOK < work { break }
         }
-        work -= s.readers[j].usual
-        s.readers[j].add(part, lo, hi, s.base, points.weights[s.readers[j].word], points.factors, s.norms, mut s.sums)
+        work -= c.usual
+        let j = c.reader
+        s.readers[j].add(part, j, mut s.held[j % HELD], lo, hi, s.base, points.weights[s.readers[j].word.to_u64()], points.factors, s.norms, mut s.sums)
         i += 1
     }
     s.gather(lo, need - s.left[i], first)
     while i < m && s.n > 0 {
-        let j = s.here[i]
+        let j = s.here[i].reader
         i += 1
         s.look_up(part, table, points, j, need - s.left[i], lo)
     }
@@ -257,12 +297,12 @@ priv fn Long.gather(mut s: Long, lo: u32, need: f32, first: u64) {
 /// Adds a list to the documents in the running, and keeps those that then have more than `need` points.
 priv fn Long.look_up(mut s: Long, part: sic.index.Segment, table: Table, points: Points, j: u64, need: f32, lo: u32) {
     s.readers[j].come(part, lo)
-    let weight = points.weights[s.readers[j].word]
+    let weight = points.weights[s.readers[j].word.to_u64()]
     let n = 0u64
     for i in 0..s.n {
         let (d, sum) = (s.docs[i], s.points[i])
-        if s.readers[j].place(part, d) is .Some(p) {
-            sum += weight * factor(points.factors, table.norms[d.to_u64()], s.readers[j].more[p])
+        if s.readers[j].place(part, j, mut s.held[j % HELD], d) is .Some(p) {
+            sum += weight * factor(points.factors, table.norms[d.to_u64()], s.held[j % HELD].more[p])
         }
         s.docs[n] = d
         s.points[n] = sum
@@ -285,14 +325,15 @@ priv fn Long.finish(mut s: Long, part: sic.index.Segment, table: Table, scale: S
         docs.sort_unstable()
         let scores = Vec.filled<i64>(docs.len(), 0)
         let counts = Vec.filled<u32>(docs.len(), 0)
-        for j in 0..s.readers.len() {
+        for k in 0..s.near.len() {
+            let j = s.near[k].to_u64()
             s.readers[j].come(part, lo)
-            for i in 0..docs.len() { if s.readers[j].place(part, docs[i]) is .Some(p) { counts[i] += s.readers[j].count(part, p) } }
+            for i in 0..docs.len() { if s.readers[j].place(part, j, mut s.held[j % HELD], docs[i]) is .Some(p) { counts[i] += s.readers[j].count(part, s.held[j % HELD], p) } }
             // A document with several spellings of a word scores once, for how often it has any of them.
             let word = s.readers[j].word
-            if j + 1 < s.readers.len() && s.readers[j + 1].word == word { continue }
+            if k + 1 < s.near.len() && s.readers[s.near[k + 1].to_u64()].word == word { continue }
             for i in 0..docs.len() {
-                if counts[i] > 0 { scores[i] += scale.points_of(points.weights[word], table.norms[docs[i].to_u64()], counts[i] - 1) }
+                if counts[i] > 0 { scores[i] += scale.points_of(points.weights[word.to_u64()], table.norms[docs[i].to_u64()], counts[i] - 1) }
                 counts[i] = 0
             }
         }
@@ -301,8 +342,12 @@ priv fn Long.finish(mut s: Long, part: sic.index.Segment, table: Table, scale: S
 }
 
 @inline
+priv fn Reader.blocks(r: Reader) -> u64 { (r.rows.len() + BLOCK - 1) / BLOCK }
+
+/// Where a list has one block only, nobody but the block itself knows its last document.
+@inline
 priv fn Reader.block_last(r: Reader, part: sic.index.Segment, b: u64) -> u32 {
-    if b >= r.blocks { END } else if r.blocks == 1 { r.docs[(r.n - 1) & 127] } else { r.rows.last(part, b) }
+    if r.rows.len() <= BLOCK || b >= r.blocks() { END } else { r.rows.last(part, b) }
 }
 
 /// Moves on to the first block that could hold `d`.
@@ -310,7 +355,7 @@ priv fn Reader.block_last(r: Reader, part: sic.index.Segment, b: u64) -> u32 {
 priv fn Reader.seek(mut r: Reader, part: sic.index.Segment, d: u32) {
     while r.last < d {
         r.b += 1
-        r.last = r.block_last(part, r.b)
+        r.last = r.block_last(part, r.b.to_u64())
     }
 }
 
@@ -318,7 +363,7 @@ priv fn Reader.seek(mut r: Reader, part: sic.index.Segment, d: u32) {
 priv fn Reader.come(mut r: Reader, part: sic.index.Segment, lo: u32) {
     if r.came == lo {
         r.b = r.start
-        r.last = r.block_last(part, r.b)
+        r.last = r.block_last(part, r.b.to_u64())
         return
     }
     r.seek(part, lo)
@@ -326,28 +371,35 @@ priv fn Reader.come(mut r: Reader, part: sic.index.Segment, lo: u32) {
     r.came = lo
 }
 
-priv fn Reader.load(mut r: Reader, part: sic.index.Segment) {
-    if r.loaded == r.b { return }
-    r.n = r.rows.skim(part, r.b, mut r.docs, mut r.more)
-    for i in r.n..128 { r.docs[i] = END }
-    r.loaded = r.b
+/// Unpacks the current block of the reader with this number, unless it's still there.
+@inline
+priv fn Reader.load(r: Reader, part: sic.index.Segment, number: u64, mut h: Held) {
+    if h.reader.to_u64() != number || h.b != r.b { r.unpack(part, number, mut h) }
+}
+
+@inline(never)
+priv fn Reader.unpack(r: Reader, part: sic.index.Segment, number: u64, mut h: Held) {
+    h.n = r.rows.skim(part, r.b.to_u64(), mut h.docs, mut h.more)
+    for i in h.n..128 { h.docs[i] = END }
+    h.reader = number.to_u32()
+    h.b = r.b
 }
 
 /// Where `d` is in its block, if the list has it. The documents asked for have to ascend.
 @inline
-priv fn Reader.place(mut r: Reader, part: sic.index.Segment, d: u32) -> Option<u64> {
+priv fn Reader.place(mut r: Reader, part: sic.index.Segment, number: u64, mut h: Held, d: u32) -> Option<u64> {
     r.seek(part, d)
-    if r.b >= r.blocks { return .None }
-    r.load(part)
-    let p = first_from(r.docs, d)
-    if r.docs[p] == d { .Some(p) } else { .None }
+    if r.b.to_u64() >= r.blocks() { return .None }
+    r.load(part, number, mut h)
+    let p = first_from(h.docs, d)
+    if h.docs[p] == d { .Some(p) } else { .None }
 }
 
 /// How often the document at `p` has the word.
-priv fn Reader.count(r: Reader, part: sic.index.Segment, p: u64) -> u32 {
-    if r.more[p] < sic.index.SKIMMED { return r.more[p].to_u32() + 1 }
+priv fn Reader.count(r: Reader, part: sic.index.Segment, h: Held, p: u64) -> u32 {
+    if h.more[p] < sic.index.SKIMMED { return h.more[p].to_u32() + 1 }
     let (docs, more) = ([0u32; 128], [0u32; 128])
-    let _ = r.rows.read(part, r.b, mut docs, mut more)
+    let _ = r.rows.read(part, r.b.to_u64(), mut docs, mut more)
     more[p] + 1
 }
 
@@ -366,16 +418,17 @@ priv fn first_from(docs: [u32; 128], d: u32) -> u64 {
 
 /// Adds the points of the list's documents in `lo..=hi` to `sums`, which starts with those of `base`. Returns a number that
 /// none of the documents after them is below.
-priv fn Reader.add(mut r: Reader, part: sic.index.Segment, lo: u32, hi: u32, base: u32, weight: f32, factors: [f32], norms: [u8], mut sums: [f32]) -> u32 {
+priv fn Reader.add(mut r: Reader, part: sic.index.Segment, number: u64, mut h: Held, lo: u32, hi: u32, base: u32, weight: f32, factors: [f32], norms: [u8], mut sums: [f32]) -> u32 {
     r.come(part, lo)
-    while r.b < r.blocks {
-        r.load(part)
-        let from = if r.docs[0] >= lo { 0u64 } else { first_from(r.docs, lo) }
-        let to = if r.last <= hi { r.n } else { first_from(r.docs, hi + 1) }
-        add_rows(r.docs, r.more, from, to, base, weight, factors, norms, mut sums)
-        if r.last > hi { return r.docs[to & 127] }
+    while r.b.to_u64() < r.blocks() {
+        r.load(part, number, mut h)
+        let last = h.docs[(h.n - 1) & 127]
+        let from = if h.docs[0] >= lo { 0u64 } else if last < lo { h.n } else { first_from(h.docs, lo) }
+        let to = if last <= hi { h.n } else { first_from(h.docs, hi + 1) }
+        add_rows(h.docs, h.more, from, to, base, weight, factors, norms, mut sums)
+        if last > hi { return h.docs[to & 127] }
         r.b += 1
-        r.last = r.block_last(part, r.b)
+        r.last = r.block_last(part, r.b.to_u64())
     }
     END
 }
