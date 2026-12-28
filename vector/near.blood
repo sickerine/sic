@@ -21,11 +21,14 @@ priv const LONGEST: u64 = 4096
 // Rows and rounds to learn a turn from.
 priv const TURN_SAMPLE: u64 = 16384
 priv const TURN_ROUNDS: u64 = 4
+// Pieces of 1,024 rows that are decoded together.
+priv const AT_ONCE: u64 = 32
 
 /// So many rows are read together quickly enough, so an index with no more has no lists.
 pub const LISTED: u64 = 65536
-/// How many rows a question about all documents reads of so many. Real questions need more in a larger index.
-pub fn near_rows(all: u64) -> u64 { std.num.max(524288, all / 5) }
+/// How many rows a question about all documents reads of so many. Real questions need more in a larger index, but not as
+/// many times more as it's larger: 1.6 million of 5 million, and 1.7 times as many of twice as many.
+pub fn near_rows(all: u64) -> u64 { std.num.max(524288, (1600000.0 * (all.to_f64() / 5000000.0).pow(0.78)).to_u64()) }
 /// How many of the rows it reads are compared by their floats.
 pub const NEAR_KEPT: u64 = 2400
 
@@ -90,17 +93,56 @@ pub fn Part.suits_lists(p: Part) -> bool { p.len() >= LEAST && p.format.dimensio
 // Turns a vector to unit length and into the space of the codes. Of longer ones the 384 directions are left
 // that tell the most about such vectors.
 fn turned(turn: [u8], row: [f32], mut bytes: std.bytes.Bytes, mut out: Vec<f32>) {
-    out.clear()
     if row.len() > WIDE {
+        out.clear()
         bytes.clear()
         let inverse = 1.0f32 / quantize(row, mut bytes).sqrt()
         for i in 0..WIDE { out.push(center_score(turn, i, bytes) * inverse) }
         return
     }
+    // Each number is written below, unless the vector is shorter.
+    if out.len() != WIDE || row.len() < WIDE {
+        out.clear()
+        for _ in 0..WIDE { out.push(0.0f32) }
+    }
     let inverse = 1.0f32 / squared(row).sqrt()
-    for x in row { out.push(x * inverse) }
-    while out.len() < WIDE { out.push(0.0f32) }
+    let times = std.simd.f32x8.splat(inverse)
+    let i = 0u64
+    while i + 8 <= row.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(row, i) * times, mut out, i)
+        i += 8
+    }
+    while i < row.len() { out[i] = row[i] * inverse; i += 1 }
     rotate(mut out)
+}
+
+// Adds a turned row in whole steps, a byte for each number.
+fn push_steps(row: [f32], mut out: std.bytes.Bytes) {
+    let firsts = std.simd.u8x32.from_array([0u8, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0..WIDE / 8 {
+        let x = std.simd.f32x8.clamp(std.simd.f32x8.load_slice(row, 8 * i) * std.simd.f32x8.splat(STEPS), -127.0f32, 127.0f32)
+        std.simd.i32x8.store(std.simd.f32x8.to_i32(std.simd.f32x8.select(x < zero, x - half, x + half)), mut bytes, 0)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes, 0), firsts), mut bytes, 0)
+        out.push_u32_le(std.bytes.load_u32_le(bytes, 0))
+        out.push_u32_le(std.bytes.load_u32_le(bytes, 16))
+    }
+}
+
+// What's left of such a row beside a center.
+fn leave(row: [u8], middle: [f32], mut left: [f32]) {
+    let bytes: [u8; 32] = [0u8; 32]
+    let steps = std.simd.f32x8.splat(STEPS)
+    for i in 0..WIDE / 16 {
+        std.simd.i16x16.store(std.simd.i16x16.widen_i8(std.simd.i8x16.load(row, 16 * i)), mut bytes, 0)
+        for k in 0..2 {
+            let x = std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load(bytes, 16 * k)))
+            let at = 16 * i + 8 * k
+            std.simd.f32x8.store_slice(x / steps - std.simd.f32x8.load_slice(middle, at), mut left, at)
+        }
+    }
 }
 
 // Adds a multiple of the row to `sum`.
@@ -198,21 +240,23 @@ pub fn write_near(p: Part, known: Option<Near>, mut out: std.bytes.Bytes, pendin
         }
     }
     if pending() { return false }
-    let starts: Vec<u64> = [i * 4096 for i in 0..(rows.len() + 4095) / 4096]
-    let some = std.tasks.par_map_dynamic(starts, 1) { from =>
-        let made = std.bytes.Bytes.new()
-        let bytes = std.bytes.Bytes.new()
-        let x: Vec<f32> = []
-        for i in from..std.num.min(from + 4096, rows.len()) {
-            turned(turn, p.values(rows[i]), mut bytes, mut x)
-            for v in x { made.push_byte(step(v).to_u8()) }
+    let starts: Vec<u64> = [i * 1024 for i in 0..(rows.len() + 1023) / 1024]
+    // One buffer of the right size, filled some pieces at a time, as nothing else here holds so much.
+    let plain = std.bytes.Bytes.with_capacity(rows.len() * WIDE)
+    for at in 0..(starts.len() + AT_ONCE - 1) / AT_ONCE {
+        let some = std.tasks.par_map_dynamic(starts[at * AT_ONCE..std.num.min((at + 1) * AT_ONCE, starts.len())], 1) { from =>
+            let made = std.bytes.Bytes.with_capacity(1024 * WIDE)
+            let bytes = std.bytes.Bytes.new()
+            let x: Vec<f32> = []
+            for i in from..std.num.min(from + 1024, rows.len()) {
+                turned(turn, p.values(rows[i]), mut bytes, mut x)
+                push_steps(x, mut made)
+            }
+            made
         }
-        made
+        for x in some { plain.push_bytes(x) }
+        if pending() { return false }
     }
-    let plain = std.bytes.Bytes.new()
-    for x in some { plain.push_bytes(x) }
-    some.clear()
-    if pending() { return false }
     let order: Vec<u64> = [i for i in 0..rows.len()]
     let (sizes, tail) = cut_lists(Inputs { plain }, mut order)?
     if pending() { return false }
@@ -230,7 +274,7 @@ pub fn write_near(p: Part, known: Option<Near>, mut out: std.bytes.Bytes, pendin
             let middle = middles[list * WIDE..(list + 1) * WIDE]
             for i in ends[list]..ends[list + 1] {
                 let row = bytes[order[i] * WIDE..(order[i] + 1) * WIDE]
-                for j in 0..WIDE { left[j] = row[j].to_i8().to_f32() / STEPS - middle[j] }
+                leave(row, middle, mut left)
                 block.add(p.doc(rows[order[i]]), left, middle, 0)
             }
             block.finish(mut some)
