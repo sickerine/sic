@@ -1,5 +1,11 @@
 namespace sic.index
 
+/// Does all that's done when nothing else is to do.
+priv fn settle(store: Store) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    while store.merge(1 << 26)? {}
+    while store.count({ _ => true }, { => false })? {}
+}
+
 test "the counts of a field go when its column is made anew, even if it looks the same" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = Store.open("db")?
@@ -12,7 +18,7 @@ test "the counts of a field go when its column is made anew, even if it looks th
             if step == 0 { for i in 0..300 { b.put("{\"id\":$i,\"t\":\"ab\",\"c\":${i % 7},\"a.b\":\"v${i % 5}\"}") } }
             let _ = store.write(b, 1 << 26)?
             for merged in [false, true] {
-                if merged { while store.merge(1 << 26)? {} }
+                if merged { settle(store)? }
                 let s = store.snapshot()?
                 defer Snapshot.close(move s)
                 assert s.segments() == 1
@@ -39,11 +45,11 @@ test "a file with counts that isn't as expected is made once more" (seed: u64) {
         b.settings = .Some(Settings { searchable: ["t"], filterable: ["c"] })
         for i in 0..200 { b.put("{\"id\":$i,\"t\":\"${["ab", "a b", "ac"][i % 3]}\",\"c\":${i % 9}}") }
         let _ = store.write(b, 1 << 26)?
-        while store.merge(1 << 26)? {}
+        settle(store)?
         let s = store.snapshot()?
         defer Snapshot.close(move s)
         let id = s.state.info.pieces[0].id
-        let (data, field) = (bytes_of(s.state.attachment(BEGINNINGS, .Some(id)) ?? []), s.field("c") ?? 99)
+        let (data, field) = (bytes_of(s.state.attachment(counts_name(id)) ?? []), s.field("c") ?? 99)
         let rows = s.segment(0).docs
         assert is_sound(data, rows)
         assert !is_sound(data, rows + 1)
@@ -62,4 +68,107 @@ test "a file with counts that isn't as expected is made once more" (seed: u64) {
         newer.set(0, 2)
         assert !is_sound(newer, rows)
     }
+}
+
+/// An index with one segment of 300 documents that has no counts yet.
+priv fn one_segment(dir: str) -> Store needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store = Store.open(dir)?
+    errdefer Store.close(move store)
+    store.count_from = 1
+    let b = Batch.new()
+    b.settings = .Some(Settings { searchable: ["t"], filterable: ["c", "d"] })
+    // One of the fields has several values in a row.
+    for i in 0..300 { b.put("{\"id\":$i,\"t\":\"${["ab a b", "a b", "ac", "zz"][i % 4]}\",\"c\":${i % 9},\"d\":[${i % 3},${3 + i % 5}]}") }
+    let _ = store.write(b, 1 << 26)?
+    while store.merge(1 << 26)? {}
+    move store
+}
+
+/// Whether the only segment has counts. If it has, they have to be right, and either way there has to be no file too many.
+priv fn is_counted(store: Store, dir: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let (c, d) = (s.field("c") ?? 99, s.field("d") ?? 99)
+    let files = std.sys.Fs.list(dir) catch { e => fail io(e) }
+    let parts = 0u64
+    for f in files { if f.name.ends_with(".part") || f.name.contains("tmp") { parts += 1 } }
+    let named = 0u64
+    for a in s.state.info.assets { if a.name is .Some(n) && counted_segment(n) is .Some(id) { named += 1; assert id == s.state.info.pieces[0].id } }
+    assert s.segments() == 1 && parts == s.state.info.assets.len() && named <= 1
+    let r = s.ready(0, "a", [c, d])
+    assert r.is_some() == s.has_counts() && r.is_some() == s.state.uncounted(1).is_none() && r.is_some() == (named == 1)
+    let .Some(r) = r else { return false }
+    let (cs, ds) = (Vec.filled<u32>(9, 0), Vec.filled<u32>(8, 0))
+    for i in 0..300u64 { if i % 4 != 3 { cs[i % 9] += 1; ds[i % 3] += 1; ds[3 + i % 5] += 1 } }
+    assert r.rows == 225 && r.fields == [(c, cs), (d, ds)]
+    assert s.ready(0, "ab", []) is .Some(both) && both.rows == 150
+    true
+}
+
+test "counting ends whenever something else comes, and leaves no trace" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = one_segment("db")?
+        defer Store.close(move store)
+        let before = store.marks()
+        let last = 0u64
+        loop {
+            // It's asked for the last time when the file is there.
+            let asked = 0u64
+            let done = store.count({ _ => true }) { =>
+                asked += 1
+                asked > last
+            }?
+            if done { break }
+            assert asked == last + 1 && store.marks() == before && !is_counted(store, "db")?
+            last += 1
+        }
+        assert last > 20 && is_counted(store, "db")?
+        assert !store.count({ _ => fail_to_ask() }) { => false }?
+        // Its file goes with the segment.
+        let b = Batch.new()
+        b.put("{\"id\":300,\"t\":\"zz\",\"c\":1}")
+        let _ = store.write(b, 1 << 26)?
+        while store.merge(1 << 26)? {}
+        assert !is_counted(store, "db")?
+    }
+}
+
+/// Nobody is asked for room when there's nothing to count.
+priv fn fail_to_ask() -> bool { assert false; false }
+
+test "a power cut or a kill while a segment is counted leaves all of its counts or none" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (edges, at) = (0u64, 0u64)
+    let seen = [false, false]
+    loop {
+        for killed in [false, true] {
+            provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+                let done = provide { std.sys.SimFs } {
+                    let store = one_segment("/db")?
+                    defer Store.close(move store)
+                    let _ = std.sim.Disk.run(.Cut { at: (at + 1) / 2, before: at % 2 == 1 })?
+                    (try store.count({ _ => true }) { => false }) is .Ok(true)
+                }
+                if at == 0 {
+                    assert done
+                    if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n }
+                }
+                // A process that's killed leaves what it wrote, and the power what was synced and some of the rest.
+                let _ = std.sim.Disk.run(if killed { .CutState } else { .CutCrash { seed: rng.next() } })?
+                provide { std.sys.SimFs } {
+                    let store = Store.open("/db")?
+                    defer Store.close(move store)
+                    store.count_from = 1
+                    let counted = is_counted(store, "/db")?
+                    assert counted || !done
+                    seen[if counted { 1u64 } else { 0 }] = true
+                    while store.count({ _ => true }, { => false })? {}
+                    assert is_counted(store, "/db")?
+                }
+            }
+        }
+        if at == edges * 2 { break }
+        at += 1
+    }
+    assert seen == [true, true]
 }
