@@ -259,6 +259,20 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 
 sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. **The times with nothing in memory are being measured again:** other programs had sic's files open, so some may have stayed in memory and sic's times may be too good. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
 
+**With other forms of the words** (`"wordForms": true`, so `trial` also finds `trials`) sic is faster in all seven kinds measured, on one core too. Elasticsearch was given the same forms, joined by OR. Its own `english` analyzer, which stores stems, wasn't measured. Files in memory, 4 cores, sic 66653138, 28 December 2026:
+
+| sic answers a typical search | on 4 cores | on one core |
+|---|---:|---:|
+| 2 to 4 words joined by AND | **2.5× faster** | **2.4× faster** |
+| groups of OR joined by AND | **2.9× faster** | **1.7× faster** |
+| two words with NEAR/3 | **3.1× faster** | **2.9× faster** |
+| search for a review, 5 to 19 terms | **1.7× faster** | **1.3× faster** |
+| search for a review, 20 to 183 terms | **2.6× faster** | **1.4× faster** |
+| the same, only counted | **2.5× faster** | **1.5× faster** |
+| the same, newest 100 | **1.7× faster** | **1.4× faster** |
+
+The time that 95 of 100 searches stay under is shorter as well, by 2.6 to 6.1 times and on one core by 1.2 to 2.6 times. One core falls behind the four most in NEAR/3, with 80 ms instead of 17. In both kinds of ranked searches for reviews its worst one takes longer than Elasticsearch's, 42 ms against 33 and 180 against 159. [All numbers](bench/boolean.md#with-other-forms-of-the-words).
+
 ### Meilisearch
 
 <!-- meilisearch -->
