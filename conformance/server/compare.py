@@ -98,6 +98,7 @@ def base():
     add("GET", "/indexes/films/search", {k: v if isinstance(v, str) else ",".join(v) if isinstance(v, list) else json.dumps(v) for k, v in SEARCH.items()})
     add("POST", "/multi-search", None, {"queries": [{"indexUid": "films", "q": "alien"}, {"indexUid": "plain", "q": "brazil", "limit": 1}]})
     add("POST", "/multi-search", None, {"federation": {"limit": 3, "offset": 0}, "queries": [{"indexUid": "films", "q": "alien"}, {"indexUid": "plain", "q": "brazil", "federationOptions": {"weight": 0.5}}]})
+    add("POST", "/multi-search", None, {"federation": {}, "queries": [{"indexUid": "films", "q": "alien", "sort": []}, {"indexUid": "films", "sort": ["year:desc"]}]})
     add("POST", "/indexes/films/facet-search", None, {"facetName": "genres", "facetQuery": "sci", "q": "alien", "filter": "year > 1970"})
     add("POST", "/indexes/films/similar", None, {"id": 1, "embedder": "default", "limit": 2})
     add("GET", "/indexes/films/similar", {"id": "1", "embedder": "default"})
