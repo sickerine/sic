@@ -52,6 +52,13 @@ Each failure is made as small as possible and written to a file, which `--replay
 
 [known.txt](known.txt) describes the differences that are known, most of them Meilisearch's own, by what the request, the ones before it and the differing places look like. `compare.py` makes such a case small too, and if what's left fits an entry it only counts it: `19  known: maps, Meilisearch's`. The rest is new, and only that makes it end with 1. An entry can hide a new fault that looks the same, so keep its lines narrow and take it out when its cause is gone; [filter/shapes.py](filter/shapes.py) checks the maps against the true answer.
 
+## On a machine of its own
+
+    CORES=8 MINUTES=60 ./batch.sh random 7001
+    CORES=8 MINUTES=60 ./batch.sh large 7001
+
+[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in five ways, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases.
+
 ## Whole lives
 
     ./lives.py MEILISEARCH BINARY --seconds 600
