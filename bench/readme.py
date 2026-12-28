@@ -7,7 +7,7 @@
 DATA is the folder that bench.py takes. A round loads and searches each set in a new database. A kind of search that an engine didn't
 finish in every round, because it took too long or refused one, has no times for any of them. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
-boolean.json is written by boolean/race.py and retrieval.json by retrieval.py.
+boolean.json is written by boolean/race.py, retrieval.json by retrieval.py and load.json by load.py.
 """
 import argparse, datetime, json, os, re, statistics, subprocess, sys, tempfile
 
@@ -74,6 +74,8 @@ def than(mine, other, words=("faster", "slower"), more=False):
     """How `mine` compares with `other`, as "2.7× faster", in bold if it's better or the same."""
     if mine is None or other is None:
         return "–"
+    if mine == 0 < other:
+        return bold("nothing")
     better = times(mine, other, more)
     by = max(better, 1 / better)
     text = "the same" if by < 1.05 else f"{by:,.0f}× {words[better < 1]}" if by >= 9.95 else f"{by:.1f}× {words[better < 1]}"
@@ -86,7 +88,7 @@ def bold(text, really=True):
 
 def ours(mine, others, more=False, unit=""):
     """A number of sic's, in bold if none of the others is better."""
-    return "–" if mine is None else bold(number(mine) + unit, all(o is None or times(mine, o, more) > 1 / 1.05 for o in others))
+    return "–" if mine is None else bold(number(mine) + unit, mine == 0 or all(o is None or times(mine, o, more) > 1 / 1.05 for o in others))
 
 
 def table(heads, rows):
@@ -232,8 +234,38 @@ def every():
         table(["weight of meaning", "engine", *all["sets"]], [[text, e, *(f"{x:g}" for x in r["weights"])] for text, e, r in rows if "weights" in r])])
 
 
+def load():
+    """Servers at rest, starting and with many clients: how sic compares, and all numbers."""
+    all = json.load(open(kept("load")))
+    names = ("meilisearch", "elasticsearch", "sic")
+    clients = [int(c) for c in all["typos"]]
+    # What a row is called, its numbers for each engine, their unit, how to say which is better, and whether more is.
+    faster = ("faster", "slower")
+    started = lambda e, how: None if all["rest"][e][how] is None else all["rest"][e][how] * 1000
+    shown = lambda x, unit: "–" if x is None else number(x) + unit
+    rows = [("memory at rest", lambda e: all["rest"][e]["own"] / 1e6, " MB", ("less", "more"), False),
+            ("memory at rest right after loading 1M records", lambda e: all["loaded"][e]["own"] / 1e6, " MB", ("less", "more"), False),
+            ("processor time at rest, a minute", lambda e: all["rest"][e]["ms a minute"], " ms", ("less", "more"), False),
+            ("size of the program", lambda e: all["rest"][e]["installed"] / 1e6, " MB", ("smaller", "bigger"), False),
+            ("start to first answer", lambda e: started(e, "files in memory"), " ms", faster, False),
+            ("the same, nothing in memory", lambda e: started(e, "nothing in memory"), " ms", faster, False),
+            ("4,000 silent connections", lambda e: (all["open"][e]["own"] + all["open"][e]["kernel"]) * 4000 / 1e6, " MB", ("less", "more"), False)]
+    asked = [(f"{c:,} client{'s' * (c > 1)}", lambda e, c=c: all["typos"][str(c)][e]["a second"], "", ("more", "less"), True) for c in clients]
+    asked += [(f"{c} clients, words as spelled", lambda e, c=c: all["exact"][c][e]["a second"], "", ("more", "less"), True) for c in all["exact"]]
+    waits = [(f"{c:,} client{'s' * (c > 1)}", lambda e, c=c: all["typos"][str(c)][e]["slow"], "", faster, False) for c in clients]
+
+    def compared(first, rows):
+        return table([first, *(f"than {ENGINES[e]}" for e in names[:-1])], [[name, *(than(get("sic"), get(e), words, more) for e in names[:-1])] for name, get, _, words, more in rows])
+
+    def numbers(first, rows):
+        return table([first, *(ENGINES[e] for e in names)],
+                     [[name, *(shown(get(e), unit) for e in names[:-1]), ours(get("sic"), [get(e) for e in names[:-1]], more, unit)] for name, get, unit, _, more in rows])
+    return "\n\n".join([compared("sic takes", rows), compared("sic answers a second", asked),
+                        folded("All numbers", numbers("", rows), numbers("answers a second", asked), numbers("a slow answer, ms", waits))])
+
+
 def write():
-    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "engines": engines, "retrieval": retrieval},
+    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "engines": engines, "retrieval": retrieval, "load": load},
               "retrieval.md": {"every": every}}
     for file, parts in blocks.items():
         text = open(os.path.join(HERE, file)).read()
