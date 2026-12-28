@@ -141,9 +141,15 @@ def race(a):
     if not groups:
         env["LOOSE"] = "1"
         if os.geteuid() == 0:
-            # Elasticsearch refuses to run as root, which is of no use here anyway: then nobody runs it all.
-            front = ["setpriv", "--reuid", "65534", "--regid", "65534", "--clear-groups", *front]
-            os.chown(stores, 65534, 65534)
+            # Elasticsearch refuses to run as root, which is of no use here anyway: then whoever owns the folder runs it all, or nobody.
+            of = os.stat(a.folder)
+            user, group = (of.st_uid, of.st_gid) if of.st_uid else (65534, 65534)
+            as_user = ["setpriv", "--reuid", str(user), "--regid", str(group), "--clear-groups"]
+            for path_ in (f"{HERE}/race.py", program, f"{a.folder}/shop"):
+                if subprocess.run([*as_user, "test", "-r", path_]).returncode:
+                    raise SystemExit(f"user {user}, who runs the engines, may not read {path_}: put it where everybody may, or don't start this as root")
+            front = [*as_user, *front]
+            os.chown(stores, user, group)
     elif subprocess.run(["id", "engines"], capture_output=True).returncode:
         subprocess.run(["useradd", "--system", "engines"], check=True)
     done = {(x["round"], x["name"]) for x in lines[1:]}
