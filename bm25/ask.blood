@@ -46,6 +46,15 @@ pub struct Answer {
     pub ceiling: f32 = 0.0
 }
 
+/// A filter for which at most one in so many entries has to be read is rare.
+priv const SCARCE: u64 = 8
+/// Looking up its rows in all lists pays up to one lookup for so many documents.
+priv const LOOKUPS: u64 = 256
+/// So few lookups in a window take less time than to go through the lists.
+priv const HANDFUL: u64 = 512
+/// After asking a filter about so many single documents of a window it's quicker to go through its columns there.
+priv const TRIES: u64 = 512
+
 /// Finds the best k live documents, even when segments overlap after updates.
 pub fn Cache.ask(c: Cache, s: sic.index.Snapshot, q: Question, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, mode: Mode = .Any) -> Answer needs { std.sys.Fs } {
     if q.words.is_empty() || maximum == 0 { return Answer {} }
@@ -59,7 +68,6 @@ pub fn Cache.ask(c: Cache, s: sic.index.Snapshot, q: Question, finder: Option<si
 
 fn Files.answer(c: Files, s: sic.index.Snapshot, held: Slots, roots: [str], times: [u32], groups: Groups, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, strategy: Mode = .Any) -> Answer {
     let mode = if groups.len() == 1 { Mode.Any } else { strategy }
-    let long = mode is .Any && groups.len() > LONG
     // With a filter or several spellings, going through all rows is quicker than merging lists and skipping, if the lists
     // are long enough to pay for it.
     let fit = if mode is .Any && groups.len() > 1 && (finder.is_some() || groups.words.len() > groups.len()) { WINDOW.to_u64() } else { std.u64.MAX }
@@ -72,6 +80,8 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, held: Slots, roots: [str], time
     }
     let a = Answer {}
     if filled == 0 { return a }
+    // The rows of a rare value are quickly found and looked up, however many have the words.
+    let long = mode is .Any && (groups.len() > LONG || (finder is .Some(f) && f.effort(s) <= filled / SCARCE))
     let terms = 0u64
     for n in times { terms += n.to_u64() }
     let scale = Scale.new(tokens, filled, terms)
@@ -150,6 +160,7 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, held: Slots, roots: [str], time
     let room = sic.filter.Room.new()
     let within: Vec<u8> = []
     let scratch: Vec<(u32, u32)> = []
+    let few: Vec<u32> = []
     for i in 0..c.files.len() {
         let part = s.segment(i)
         let table = c.files[i].table(s, i)
@@ -173,7 +184,9 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, held: Slots, roots: [str], time
             let n = if windows { std.num.min(WINDOW, part.docs - from) } else { part.docs }
             let end = from + n
             within.clear()
-            if whole && finder is .Some(f) {
+            // What has a word comes first, if that has to be counted anyway or is little.
+            let sifts = whole && mode is .Any && (a.total < maximum || asked <= (filled >> 16) * sic.filter.WHOLE)
+            if whole && !sifts && finder is .Some(f) {
                 f.rows(s, i, from, n, mut room, mut within)
                 for j in 0..std.num.min(dead.len(), (n.to_u64() + 63) / 64) {
                     let word = dead[(from.to_u64() >> 6) + j]
@@ -186,7 +199,13 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, held: Slots, roots: [str], time
             }
             let x = Index { from, docs: end, part, table, scale, lists }
             let left = maximum - a.total
-            if filter_first {
+            if sifts && finder is .Some(f) {
+                reset_bits(mut bits, n)
+                x.mark(from, end, mut bits)
+                let found = sift(f, s, i, from, n, mut bits, mut room, mut few, mut within)
+                a.total += std.num.min(found, left)
+                if found != 0 { let _ = local.search(x, 0, weights, mode, within, 0, .None) }
+            } else if filter_first {
                 a.total += local.filtered(x, weights, within, left)
             } else {
                 if mode is .Any && left > 0 { a.total += x.count(within, left, mut bits) }
@@ -208,7 +227,8 @@ priv fn Files.answer_long(c: Files, s: sic.index.Snapshot, groups: Groups, found
     let (total, best, local) = (known.total, Best { k }, Long {})
     let points = Points.new(scale, weights)
     let room = sic.filter.Room.new()
-    let (within, bits): (Vec<u8>, Vec<u64>) = ([], [])
+    let (within, bits, few): (Vec<u8>, Vec<u64>, Vec<u32>) = ([], [], [])
+    let sparing = true
     for i in 0..c.files.len() {
         let part = s.segment(i)
         let table = c.files[i].table(s, i)
@@ -218,18 +238,57 @@ priv fn Files.answer_long(c: Files, s: sic.index.Snapshot, groups: Groups, found
         local.ready(part, table, points)
         // A tie can displace an earlier segment's hit if the global number is smaller.
         local.best = Best { k, floor: best.floor / SLACK }
+        let (docs, lists, entries) = (part.docs.to_u64(), local.readers.len(), 0u64)
+        for r in local.readers { entries += r.rows.len() }
+        if finder is .Some(f) && lists != 0 {
+            if f.lead(s, i, docs / SCARCE) is .Some(rows) && rows.len() * lists <= docs / LOOKUPS {
+                total = std.num.min(maximum, total + local.among(part, table, scale, points, rows))
+                for hit in local.best.heap { best.offer(hit) }
+                continue
+            }
+        }
         let from = 0u32
         while from < part.docs {
             let n = part.docs
             if finder is .Some(f) {
                 n = std.num.min(WINDOW, part.docs - from)
+                // What has a word comes first, if that has to be counted anyway or is little.
+                if total < maximum || entries <= (docs >> 16) * sic.filter.WHOLE {
+                    reset_bits(mut bits, n)
+                    for r in local.readers { mark(part, r.rows, from, from + n, mut bits) }
+                    let count = sift(f, s, i, from, n, mut bits, mut room, mut few, mut within)
+                    total = std.num.min(maximum, total + count)
+                    if count * lists > HANDFUL { local.search(part, table, scale, points, from, from + n, within) { _ => } }
+                    else if count != 0 {
+                        few.clear()
+                        list_rows(bits, from, mut few)
+                        let _ = local.among(part, table, scale, points, few)
+                    }
+                    from += n
+                    continue
+                }
                 within.clear()
+                if sparing && total == maximum {
+                    // While the page is full of better ones, few documents could still get on it.
+                    let tries = 0u64
+                    local.search(part, table, scale, points, from, from + n, []) { mut docs =>
+                        tries += docs.len()
+                        if tries <= TRIES { f.keep_rows(s, i, mut docs) }
+                        else {
+                            if within.is_empty() { f.rows(s, i, from, n, mut room, mut within) }
+                            docs.retain { d => (within[((d - from) >> 3).to_u64()] >> ((d - from) & 7).to_u8()) & 1 == 1 }
+                        }
+                    }
+                    sparing = tries <= TRIES
+                    from += n
+                    continue
+                }
                 f.rows(s, i, from, n, mut room, mut within)
             }
             if total < maximum {
                 total += count_rows(part, from, from + n, within, maximum - total, mut bits) { start, end, mut seen => for r in local.readers { mark(part, r.rows, start, end, mut seen) } }
             }
-            local.search(part, table, scale, points, from, from + n, within)
+            local.search(part, table, scale, points, from, from + n, within) { _ => }
             from += n
         }
         for hit in local.best.heap { best.offer(hit) }
@@ -240,19 +299,48 @@ priv fn Files.answer_long(c: Files, s: sic.index.Snapshot, groups: Groups, found
 /// Stop as soon as the reported count has reached the pagination cap.
 fn Index.count(x: Index, within: [u8], limit: u64, mut seen: Vec<u64>) -> u64 {
     if within.is_empty() && x.lists.len() == 1 && x.part.removed().is_empty() { return std.num.min(limit, x.lists[0].len()) }
-    count_rows(x.part, x.from, x.docs, within, limit, mut seen) { from, end, mut seen =>
-        for r in x.lists {
-            if r.rows is .Some(list) { mark(x.part, list, from, end, mut seen) }
-            else {
-                for pair in r.combined {
-                    if pair.0 < from || !x.part.alive(pair.0) { continue }
-                    if pair.0 >= end { break }
-                    let row = (pair.0 - from).to_u64()
-                    seen[row >> 6] |= 1u64 << (row & 63)
-                }
+    count_rows(x.part, x.from, x.docs, within, limit, mut seen) { from, end, mut seen => x.mark(from, end, mut seen) }
+}
+
+/// Sets the bits of the rows between two numbers that have any of the words and aren't removed.
+priv fn Index.mark(x: Index, from: u32, end: u32, mut seen: Vec<u64>) {
+    for r in x.lists {
+        if r.rows is .Some(list) { mark(x.part, list, from, end, mut seen) }
+        else {
+            for pair in r.combined {
+                if pair.0 < from || !x.part.alive(pair.0) { continue }
+                if pair.0 >= end { break }
+                let row = (pair.0 - from).to_u64()
+                seen[row >> 6] |= 1u64 << (row & 63)
             }
         }
     }
+}
+
+/// Of the `n` rows from `from` on whose bits are set in `seen`, leaves those that the filter finds, sets the same in `within`, and
+/// returns how many these are.
+priv fn sift(f: sic.filter.Finder, s: sic.index.Snapshot, segment: u64, from: u32, n: u32, mut seen: Vec<u64>, mut room: sic.filter.Room, mut rows: Vec<u32>, mut within: Vec<u8>) -> u64 {
+    let count = 0u64
+    for word in seen { count += word.popcount() }
+    within.clear()
+    if count == 0 { return 0 }
+    if count < sic.filter.WHOLE {
+        rows.clear()
+        list_rows(seen, from, mut rows)
+        f.keep_rows(s, segment, mut rows)
+        for i in 0..seen.len() { seen[i] = 0 }
+        for r in rows { seen[((r - from) >> 6).to_u64()] |= 1u64 << ((r - from) & 63) }
+        for _ in 0..sic.index.run_size(n) { within.push(0) }
+    } else {
+        f.rows(s, segment, from, n, mut room, mut within)
+    }
+    let left = 0u64
+    for i in 0..seen.len() {
+        if count >= sic.filter.WHOLE { seen[i] &= std.bytes.load_u64_le(within, i * 8) }
+        left += seen[i].popcount()
+        std.bytes.store_u64_le_slice(mut within, 8 * i, seen[i])
+    }
+    left
 }
 
 /// Counts the rows `first..docs` whose bits `mark` sets, up to `limit`. It's asked for the rows between two numbers.
