@@ -22,6 +22,9 @@ pub struct Seen {
 /// A value and the segment where it was met.
 struct Met { segment: u64, value: Value }
 
+/// A value as it's looked for in [[Seen.names]], and as it is.
+struct Text { name: str, value: Value }
+
 /// The seen values in one segment.
 struct Marks {
     /// How many of the values have been looked for.
@@ -29,6 +32,9 @@ struct Marks {
     /// How many documents' values have been read since.
     reads: u64
     places: Set<u32>
+    /// The values that were read so far, and which one has a place.
+    texts: Vec<Text>
+    read: Map<u32, u64>
     ranges: Vec<(u32, u32)>
     /// Finds the documents that have any of the first ranges, as many as `chosen`, or with `bits` any value of that many hits.
     node: Node
@@ -39,7 +45,7 @@ struct Marks {
 pub fn Seen.new(s: sic.index.Snapshot, field: str) -> Seen {
     let x = Seen.none()
     x.field = s.field(field)
-    for _ in 0..s.segments() { x.parts.push(Marks { known: 0, reads: 0, places: Set.new<u32>(), ranges: [], node: .Nothing, chosen: 0 }) }
+    for _ in 0..s.segments() { x.parts.push(Marks { known: 0, reads: 0, places: Set.new<u32>(), texts: [], read: Map.new<u32, u64>(), ranges: [], node: .Nothing, chosen: 0 }) }
     x
 }
 
@@ -160,12 +166,20 @@ pub fn Seen.has(mut x: Seen, s: sic.index.Snapshot, doc: u32) -> bool {
     for e in from..to {
         let p = c.entry(e)
         if p >= c.values { break }
-        if x.names.contains(name(c.walk(p), p < c.numbers)) { x.parts[i].add(c.first(p), c.last(p)); return true }
+        let k = x.parts[i].learn(c, p)
+        if x.names.contains(x.parts[i].texts[k].name) { x.parts[i].add(c.first(p), c.last(p)); return true }
     }
     false
 }
 
-fn name(w: sic.index.Walk, number: bool) -> str { if number { "#${w.number.to_bits()}" } else { "=${w.key.view_of().to_str() ?? ""}" } }
+/// Reads a value unless it was read before. Which of the texts it is.
+fn Marks.learn(mut m: Marks, c: sic.index.Column, p: u32) -> u64 {
+    if m.read.get_cloned(p) is .Some(k) { return k }
+    let v = value_at(c, p, mut sic.index.Reached.new())
+    m.read.insert(p, m.texts.len())
+    m.texts.push(Text { name: if p < c.numbers { "#${v.number.to_bits()}" } else { "=${v.text.view_of().to_str() ?? ""}" }, value: v })
+    m.texts.len() - 1
+}
 
 /// Adds the values of a document. Whether it has any.
 pub fn Seen.add(mut x: Seen, s: sic.index.Snapshot, doc: u32) -> bool {
@@ -191,9 +205,9 @@ pub fn Seen.add(mut x: Seen, s: sic.index.Snapshot, doc: u32) -> bool {
             x.values.push(Met { segment: i, value: Value { kind: .Nothing, number: 0.0, text: std.bytes.Bytes.new() } })
             continue
         }
-        let w = c.walk(p)
-        let _ = x.names.insert(name(w, p < c.numbers))
-        x.values.push(Met { segment: i, value: if p < c.numbers { Value { kind: .Number, number: w.number, text: std.bytes.Bytes.new() } } else { Value { kind: .Text, number: 0.0, text: w.key } } })
+        let k = x.parts[i].learn(c, p)
+        let _ = x.names.insert(x.parts[i].texts[k].name.clone())
+        x.values.push(Met { segment: i, value: x.parts[i].texts[k].value.clone() })
     }
     if any { x.docs.push(doc) }
     // Asked again each time there are twice as many.
@@ -292,9 +306,15 @@ priv const PATIENCE: u64 = 64
 /// Goes through what's found in the order of numbers, from `first` on, and keeps every document that has no value of one before,
 /// until there are `most`.
 pub fn Seen.take(mut x: Seen, s: sic.index.Snapshot, found: Finder, first: u32, most: u64, mut kept: Vec<u32>) {
+    let _ = x.take_until(s, found, first, most, std.u64.MAX, mut kept)
+}
+
+/// The same, but from the moment `until` on, by `std.perf.now_ns`, it stops and says no.
+fn Seen.take_until(mut x: Seen, s: sic.index.Snapshot, found: Finder, first: u32, most: u64, until: u64, mut kept: Vec<u32>) -> bool {
     let (room, bits) = (Room.new(), Vec.new<u64>())
     for i in (first >> 16).to_u64()..s.windows() {
-        if kept.len() >= most { return }
+        if kept.len() >= most { return true }
+        if until != std.u64.MAX && std.perf.now_ns() >= until { return false }
         let w = sic.index.Window.new(i)
         if !found.find(s, w, mut room, mut bits) { continue }
         if first > w.start {
@@ -304,6 +324,7 @@ pub fn Seen.take(mut x: Seen, s: sic.index.Snapshot, found: Finder, first: u32, 
         }
         x.take_window(s, w, mut room, mut bits, most, mut kept)
     }
+    true
 }
 
 /// The same for the bits of one window.
@@ -343,14 +364,18 @@ fn Sort.unlike(x: Sort, s: sic.index.Snapshot, found: Finder, field: str, w: Pag
     let kept: Vec<u32> = []
     let end = offset.saturating_add(limit)
     let want = if w.in_order { s.len() } else { end }
-    if x.rules.is_empty() { seen.take(s, found, 0, want, mut kept) } else if want > 0 { x.take(s, found, want, most, mut seen, mut kept) }
-    let docs: Vec<u32> = if kept.len() <= offset { [] } else { kept.slice(offset, std.num.min(kept.len(), end)) }
-    if w.whole && !w.in_order && kept.len() < most {
-        let rest = seen.others(s, found).without(Finder.of(s, kept))
-        seen.take(s, rest, 0, most, mut kept)
+    let (all, over, cut) = (found.clone(), false, false)
+    if x.rules.is_empty() { seen.take(s, found, 0, want, mut kept) } else if want > 0 {
+        if x.take(s, mut all, want, most, w.until, mut seen, mut kept) is .Some(o) { over = o } else { cut = true }
     }
-    if w.whole || w.in_order || kept.len() >= most { return Listed { docs, nearest: [], total: kept.len(), found: .Some(Finder.of(s, kept)) } }
-    let left = seen.others(s, found)
+    let docs: Vec<u32> = if kept.len() <= offset { [] } else { kept.slice(offset, std.num.min(kept.len(), end)) }
+    if !cut && w.whole && !w.in_order && kept.len() < most {
+        let rest = seen.others(s, all).without(Finder.of(s, kept))
+        cut = !seen.take_until(s, rest, 0, most, w.until, mut kept)
+    }
+    // What time cut off isn't counted.
+    if w.whole || w.in_order || over || cut || kept.len() >= most { return Listed { docs, nearest: [], total: kept.len(), found: .Some(Finder.of(s, kept)), cut } }
+    let left = seen.others(s, all)
     // If all of them are wanted, as for facets, they'll be asked for again.
     if most >= s.len() { left = left.settled_here(s) }
     let total = seen.docs.len() + count_upto(s, left, most - seen.docs.len())
@@ -364,8 +389,9 @@ fn Sort.has_places(x: Sort) -> bool {
 }
 
 /// Keeps the first `want` documents in order that have nothing in common, and of those that come out equal to the last one all
-/// that have nothing in common, as long as there are fewer than `most`.
-fn Sort.take(x: Sort, s: sic.index.Snapshot, found: Finder, want: u64, most: u64, mut seen: Seen, mut kept: Vec<u32>) {
+/// that have nothing in common, as long as there are fewer than `most` and it isn't `until` yet. Whether nothing else is left,
+/// `.None` if that ended it.
+fn Sort.take(x: Sort, s: sic.index.Snapshot, mut found: Finder, want: u64, most: u64, until: u64, mut seen: Seen, mut kept: Vec<u32>) -> Option<bool> {
     // Those without a value, which aren't found out by it.
     let blank: Vec<u32> = []
     // If it's sorted by the same field and everything has one value there, each value has one hit.
@@ -373,7 +399,7 @@ fn Sort.take(x: Sort, s: sic.index.Snapshot, found: Finder, want: u64, most: u64
     let after: Option<(Value, bool)> = .None
     // If all are wanted, it goes through everything in any case.
     let every = want >= s.len()
-    let (step, misses, walked) = (want, 0u64, every)
+    let (step, misses, walks) = (want, 0u64, if every { 1u64 } else { 0u64 })
     while true {
         let climbs = x.climbs(s, found, after)
         if single && !every {
@@ -384,35 +410,48 @@ fn Sort.take(x: Sort, s: sic.index.Snapshot, found: Finder, want: u64, most: u64
                 let .Some(d) = Sort { rules: x.rules.slice(1, x.rules.len()), places: Map.new() }.first(s, found.with(s, f, places)) else { misses += 1; continue }
                 let _ = seen.add(s, d)
                 kept.push(d)
-                if kept.len() == want { return }
+                if kept.len() == want { return .Some(false) }
                 continue
             }
         }
         let left = seen.others(s, found).without_docs(s, blank)
         let some: Vec<u32> = []
         if x.climb_on(s, left, climbs, step, tries(s)) is .Some(piles) { some = x.finish(s, piles, left, .None, 0, step).0 } else {
+            // Every segment may have the same values.
+            let enough = (want - kept.len()).saturating_mul(s.segments())
             // Going through everything again and again takes longer than looking for the best document of each value left.
-            let each: Option<Vec<Pile>> = if walked && (every || x.field() != seen.field) && seen.field is .Some(f) { x.best_of_each(s, left, f, want - kept.len()) } else { .None }
+            let each: Option<Vec<Pile>> = if walks > 0 && (every || x.field() != seen.field) && seen.field is .Some(f) { x.best_of_each(s, left, f, enough) } else { .None }
             if each is .Some(piles) {
-                step = want - kept.len()
+                step = enough
                 some = x.finish(s, piles, left, .None, 0, step).0
-            } else { some = x.list_alone(s, left, 0, step) }
-            walked = true
+            } else {
+                // What the filter finds is asked for again and again, so it's kept once that has happened twice.
+                if walks > 1 {
+                    found = found.settled_here(s)
+                    left = seen.others(s, found).without_docs(s, blank)
+                }
+                some = x.list_alone(s, left, 0, step)
+            }
+            walks += 1
         }
-        for d in some {
+        for i in 0..some.len() {
+            let d = some[i]
+            // Where all are wanted the page may be full long before.
+            if i % 1024 == 0 && until != std.u64.MAX && every && std.perf.now_ns() >= until { return .None }
             if seen.has(s, d) { continue }
             if !seen.add(s, d) { blank.push(d) }
             kept.push(d)
             if kept.len() < want { continue }
-            if single { return }
-            seen.take(s, found.and(x.tied(s, d)).without_docs(s, blank), d + 1, most, mut kept)
-            return
+            if single { return .Some(false) }
+            let ended = !seen.take_until(s, found.and(x.tied(s, d)).without_docs(s, blank), d + 1, most, until, mut kept)
+            return if ended { .None } else { .Some(false) }
         }
-        if some.len() < step { return }
+        if some.len() < step { return .Some(true) }
         // What comes before the last one has been gone through.
         if row_of(s, some[some.len() - 1]) is .Some((i, row)) { after = .Some((x.rules[0].value(s.segment(i), row), single)) }
         step = step.saturating_mul(if step < s.len() / 256 { 4 } else { 2 })
     }
+    .Some(false)
 }
 
 /// Finds at least the documents that come before this one by one of the rules, given as in [[Sort.prepare]], and those with the same value too
