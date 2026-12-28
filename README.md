@@ -4,7 +4,7 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** There is no release, and the format of its files may still change. It can't read Meilisearch's data: give it a folder of its own and load a dump.
+**Don't use it for real work yet.** There is no release, and the format of its files may still change. So far a newer sic opens the folder of an older one, but an older one may refuse what a newer one wrote. It can't read Meilisearch's data: give it a folder of its own and load a dump.
 
 <!-- short -->
 | 100,000 papers | Meilisearch 1.60.1 | sic | sic is |
@@ -22,7 +22,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 ## Where it stands
 
-27 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
+27 and 28 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
 
 | The same as Meilisearch 1.60.1 | now | goal |
 |---|---:|---:|
@@ -47,7 +47,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s.
 
-¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 2 take a little longer than the limit of 1.5 s, and in 7 Meilisearch is the slow one, so that there's no whole answer to compare with. ³ 95 of 100 take less. These are searches asked for the first time, on one core. ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower, one word is 11% slower.
+¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors. ² Many features at once, on a million books. None is wrong: 2 take a little longer than the limit of 1.5 s, and in 7 Meilisearch is the slow one, so that there's no whole answer to compare with. ³ 95 of 100 take less. These are searches asked for the first time, on one core. ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. One word is 11% slower, and `/ask` is in the next row.
 
 ## What each can do
 
@@ -62,18 +62,18 @@ The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching the
 | A model for that inside the server | ✅ | ✅ | ✅ ¹ |
 | [Boolean search](boolean/README.md) with brackets, wildcards and distance | ✅ | ❌ | ✅ |
 | Boolean searches as they stand in Ovid, PubMed, Scopus and others | ✅ | ❌ | ❌ |
-| Runs as one program without anything else | ✅ | ✅ | ❌ |
+| Is a single file to install | ✅ | ✅ | ❌ |
 | Ranking by BM25, for questions | ✅ ² | ❌ | ✅ |
 | Finds other forms of an English word (*study*, *studies*) | ✅ ² | ❌ | ✅ |
 | The same in other languages | ❌ | ❌ | ✅ |
 | Counts and groups of any kind, beyond facets | ❌ | ❌ | ✅ |
 | Splits German compounds | ❌ | ✅ | ✅ ³ |
-| TLS in the server | ❌ | ✅ | ✅ |
-| A page to try searches in | ❌ | ✅ | ✅ ⁴ |
+| TLS in the server | ✅ ⁶ | ✅ | ✅ |
+| A page to try searches in | ✅ | ✅ | ✅ ⁴ |
 | Snapshots straight to S3 | ❌ | ✅ ⁵ | ✅ |
 | One index over several machines | ❌ | ✅ ⁵ | ✅ |
 
-Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ With a word list of your own. ⁴ Kibana, a program of its own. ⁵ Only in the Enterprise Edition.
+Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ With a word list of your own. ⁴ Kibana, a program of its own. ⁵ Only in the Enterprise Edition. ⁶ Only TLS 1.3, with a library that's unaudited and at an early stage, so [use a proxy](server/README.md#https) for anything that matters.
 
 ### Clients that work unchanged
 
@@ -97,15 +97,15 @@ The tests that Meilisearch's SDKs and integrations bring along, [run against bot
 | Laravel Scout | 17 | 17 | **17** |
 | Symfony | 500 | 500 | **500** |
 
-Those that fail with both need the Enterprise Edition or a feature that 1.60.1 doesn't have, and four in Go expect [another size of the database](conformance/not-tested.md#1-skipped-when-running).
+Those that fail with both need the Enterprise Edition or a feature that 1.60.1 doesn't have, and four in Go expect [another size of the database](conformance/not-tested.md#1-skipped-when-running). JavaScript's tests that need the Enterprise Edition or a paid service [aren't counted](conformance/js-left-out.txt) at all.
 
 ## How fast it is
 
-Five comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level. Every number is under the tables, in *All numbers*.
+Five comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level, which means at most 5% behind. Every number is under the tables, in *All numbers*.
 
 ### Elasticsearch, 10 million papers
 
-10,300,310 works of OpenAlex with abstracts, 200 searches of each kind on 8 cores with 8 GB of memory. sic 8839ace and Elasticsearch 9.5.5, 27 December 2026.
+10,300,310 works of OpenAlex with abstracts, 200 searches of each kind on 8 cores with 8 GB of memory. sic f4f8447a and Elasticsearch 9.5.5, 27 December 2026.
 
 <!-- elasticsearch -->
 | sic answers a typical search | files in memory | nothing in memory | 16 at once |
@@ -177,6 +177,8 @@ Five comparisons, measured again when sic changes enough to matter. *Typical* is
 
 </details>
 <!-- end -->
+
+The two rows about how many match a filter are from sic 5f951b95, later the same day, but for the times with nothing in memory. Where Elasticsearch failed it had 2 GB of heap. With 4 GB it gave 8 answers a second, and sic 26.
 
 *As people type them* isn't the same work: sic wants all words and then drops some from the end, Elasticsearch takes any of them. [bench/elasticsearch.md](bench/elasticsearch.md) has every kind of search, the settings and where the answers differ.
 
@@ -259,7 +261,7 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 
 sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. **The times with nothing in memory are being measured again:** other programs had sic's files open, so some may have stayed in memory and sic's times may be too good. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
 
-**With other forms of the words** (`"wordForms": true`, so `trial` also finds `trials`) sic is faster in all seven kinds measured, on one core too. Elasticsearch was given the same forms, joined by OR. Its own `english` analyzer, which stores stems, wasn't measured. Files in memory, 4 cores, sic 66653138, 28 December 2026:
+**With other forms of the words** (`"wordForms": true`, so `trial` also finds `trials`) sic is faster in all seven kinds measured, on one core too. Elasticsearch was given the same forms, joined by OR. Its own `english` analyzer, which stores stems, wasn't measured. Files in memory, sic 66653138, 28 December 2026. Elasticsearch had 4 cores in both columns:
 
 | sic answers a typical search | on 4 cores | on one core |
 |---|---:|---:|
@@ -390,7 +392,7 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 
 ### Other engines, 31,944 movies
 
-16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory. sic 9dda27a, 26 and 27 December 2026.
+16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory. sic b48bcbf8, 26 and 27 December 2026.
 
 <!-- engines -->
 | to load, sic is | ready to search | processor time | on disk |
@@ -453,14 +455,14 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 <!-- end -->
 
 - Tantivy is a library and was asked without HTTP, which the others weren't.
-- Elasticsearch had only just started when nothing was in memory, and Java is slow then.
-- sic and Meilisearch always look for misspellings, the others only under *misspelled*. A dash is what an engine can't do the way it was set up.
+- Elasticsearch had only just started when nothing was in memory, and Java is slow then. On 100,000 larger documents it needed about 20 ms instead of 190, so 56× says little.
+- sic and Meilisearch always look for misspellings, the others only under *misspelled*. A dash is what an engine can't do the way it was set up. Manticore has an option for misspelled words that wasn't.
 
 [bench/engines.md](bench/engines.md) has the other kinds of search, the settings and what isn't the same work.
 
 ### At rest and with many clients
 
-1,000,000 Hacker News records, the servers on 6 cores and the clients on 2 others, medians of 5 rounds in turns. sic SICHASH, DATE. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory.
+1,000,000 Hacker News records, the servers on 6 cores and the clients on 2 others, without a limit on memory, medians of 5 rounds in turns. sic SICHASH, DATE. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers above, which had 8 cores and 8 GB. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory.
 
 <!-- load -->
 <!-- end -->

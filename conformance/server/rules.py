@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Compares what dynamic search rules do to searches in Meilisearch and in our server, on random rules.
 
-    rules.py MEILISEARCH SIC [--rounds N] [--seed N] [--show N]
+    rules.py MEILISEARCH SIC [--rounds N] [--seed N] [--show N] [--limits]
 
 Each round makes new rules and sends the same searches to both: alone, in pages, by meaning, among the
 values of a facet, several at once, and as one list. The answers have to be equal, apart from times.
+With `--limits` both are started with low limits for what rules may cost, others for each seed.
 """
 
 import argparse
 import http.client
 import json
+import os
 import random
 import sys
 import tempfile
@@ -23,6 +25,8 @@ from engine import Engine  # noqa: E402
 WORDS = "red green blue small large old new house garden river stone".split()
 TAGS = ["a", "b", "c", "d"]
 FIELDS = ["tags", "year", "kind", "size.w"]
+# From none to more than what the rules and searches here need.
+LIMITS = {"MAX_COUNTED_WORDS": 4, "WORD_FUEL": 8, "MAX_ACTIVE_RULES": 4, "MAX_PIN_ACTIONS": 5, "MAX_SCALE_ACTIONS": 5, "SCALE_FUEL": 6, "FILTER_FUEL": 12, "FILTER_OR_FUEL": 7, "FILTER_AND_FUEL": 7, "FILTER_DEPTH_FUEL": 5}
 
 
 def ask(engine, method, path, body=None):
@@ -192,8 +196,13 @@ def main():
     parser.add_argument("--rounds", type=int, default=50)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--show", type=int, default=5)
+    parser.add_argument("--limits", action="store_true")
     o = parser.parse_args()
     r = random.Random(o.seed)
+    if o.limits:
+        low = {name: r.randint(0, most) for name, most in LIMITS.items() if r.random() < 0.4}
+        os.environ |= {f"MEILI_EXPERIMENTAL_DSR_FUEL_{name}": str(n) for name, n in low.items()}
+        print("limits:", low)
     with tempfile.TemporaryDirectory() as folder:
         engines = [Engine(o.meilisearch, f"{folder}/meilisearch"), Engine(o.sic, f"{folder}/sic")]
         settings = {"filterableAttributes": FIELDS, "sortableAttributes": ["year", "size.w"], "embedders": {"own": {"source": "userProvided", "dimensions": 3}}, "searchCutoffMs": 60000}
