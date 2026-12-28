@@ -512,7 +512,8 @@ def table(name):
         runs.setdefault(step, {}).setdefault(set, {})[engine] = json.load(open(path))
     out = {"sic": name, "idle": {}, "start": {}, "rested": {}, "open": {}, "many": {}, "mixed": {}}
     for set, engines in runs.get("idle", {}).items():
-        for state in ("empty", "loaded"):
+        # Without records it's the same server in each set.
+        for state in ("empty", "loaded") if set == "movies" else ("loaded",):
             rows = {e: {**{k: middle(rs, state, "memory", k) for k in ("private", "kernel", "files")}, **{k: middle(rs, state, k) for k in ("cpu_ms_a_minute", "wakeups_a_second")}}
                     for e, rs in engines.items() if middle(rs, state, "seconds")}
             if rows:

@@ -101,7 +101,7 @@ Those that fail with both need the Enterprise Edition or a feature that 1.60.1 d
 
 ## How fast it is
 
-Four comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level. Every number is under the tables, in *All numbers*.
+Five comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level. Every number is under the tables, in *All numbers*.
 
 ### Elasticsearch, 10 million papers
 
@@ -443,6 +443,17 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 - sic and Meilisearch always look for misspellings, the others only under *misspelled*. A dash is what an engine can't do the way it was set up.
 
 [bench/engines.md](bench/engines.md) has the other kinds of search, the settings and what isn't the same work.
+
+### At rest
+
+What each server takes while nobody asks, with the 31,944 movies loaded: memory a minute after a search, and processor time in each of the five minutes after that. Memory is what only the server has, without cached files. sic SICHASH, 27 December 2026, the others as above.
+
+<!-- idle -->
+<!-- end -->
+
+LOSES
+
+[bench/load.md](bench/load.md) says how it was measured.
 
 ## How good the answers are
 
