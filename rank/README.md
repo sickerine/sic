@@ -160,6 +160,13 @@ for searches that may drop words and whose first word as typed is in enough
 documents to reach the cap on total hits. Otherwise its spellings have to
 be counted anyway.
 
+With `all` and a filter the same way finds the matches of all the words.
+Ask the filter about the first list, without what the words looked up so
+far rule out, and follow only what it leaves, up to a quarter of the
+documents allowed above or 1,024 if that's more. The walk would ask it about
+every document, so that first list may be as many times longer as there
+are words. When every list is too long, start from what the filter finds.
+
 For sparse matches, start with the cheapest word that every winning path
 has to cover. Include each join that spans it and the rarer half of each
 split. Use the resulting sorted document numbers as the bits of the
