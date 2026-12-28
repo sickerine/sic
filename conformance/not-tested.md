@@ -70,6 +70,8 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - `documents/fetch` sorted by a field that's empty in some documents (`[]`, `{}`, `null`, `""`): Meilisearch leaves these out, though its `total` counts them;
 - `disableOnAttributes` with `proximity` before other rules, in a search with words that can be joined: Meilisearch counts a document that only has the joined word, in such a field, but doesn't show it. With `overview` switched off, `fool re-e` counts two documents and leaves out the one with `fool ree` there. With `words` or `typo` first it shows both;
 - `_geoRadius` with a radius of 0: Meilisearch misses the documents at exactly that place;
+- `documents/fetch` sorted by distance, beyond the first 1,000 documents: Meilisearch then begins again with the first ones. Asked for 3,000, it gives 1,002 different ones. sic gives each of them once;
+- a search sorted by distance where a rule that reads the places of words, such as `proximity`, comes before the sort: Meilisearch orders the documents that are equal so far by their exact distance if there are 1,000 or more, and otherwise by whole metres. sic estimates how many there are of those that these rules put first, and goes by whole metres for the others. So documents within about a metre of each other can change places, above all near 1,000 and among the others;
 - words that become stop words after they got synonyms: Meilisearch keeps the synonyms, but not when both are set together or the other way round. Then they stay off when the word stops being a stop word, until the synonyms are set again;
 - CSV, and the time it takes until a search gives up (`searchCutoffMs` is only set to long times). With `--large` it's the usual 1.5 seconds, and an answer that sic had to cut short counts as a difference, unless Meilisearch needed as long.
 
@@ -112,6 +114,8 @@ The tests named here count as failures in the scores.
 - `GET /documents` and `documents/fetch` sorted by a field in which a document has both numbers and texts, such as `[1, "x"]`: Meilisearch goes through the numbers and then through the texts, and lists that document in both, though it counts it once in `total`. Its search with the same `sort` shows it once. sic lists it once.
 - Deleting a document whose id is an empty string, which no document can have: Meilisearch's task fails with an internal error of its database, and deletes none of the others. sic's succeeds and deletes the others.
 - A number as the id of a document, such as `9e91`: the message that refuses it says `9.000000000000001e+91` in Meilisearch, which reads some numbers with a mistake in the last digit, and `9e+91` in sic.
+- An endless loop in a function that edits documents ends in both with `Too many operations`, but sic may name another position in it.
+- A template that writes out a whole object, such as `{{doc.meta}}`: Meilisearch puts its members in any order, another one each time, so the same document may get another embedding. sic keeps the document's order.
 - `/logs/stream` refuses `"mode": "profile"`, which is about the inside of Meilisearch, and has no lines about the parts of a batch.
 - While the service for personalization is down, Meilisearch asks it again for weeks, and the search has no answer. sic shows the hits as they are once `searchCutoffMs` is over, as Meilisearch means to.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
