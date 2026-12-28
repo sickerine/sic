@@ -253,6 +253,9 @@ in another field. Only check extensions for such a document when a tie or
 a whole-field match can still put it on the page. For a frequent short prefix,
 intersect the stored sets for membership, best field and position zero. The
 field and position may come from different occurrences.
+After enough matches to saturate the count and fill the page with literal
+starts, later windows only need the possible whole-field matches. Check
+their actual fields, positions and lengths before accepting them.
 
 For a broad pair, first try documents with both words in the best field
 and the first word near position zero. A full page with perfect proximity
