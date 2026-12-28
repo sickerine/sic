@@ -1,6 +1,7 @@
 # Vector comparisons
 
 For supplied vectors over HTTP at 10,000 to one million rows, see [the server comparison](supplied.md).
+For what the lists beside such vectors find, and how fast, see [lists beside the vectors of clients](clients.md).
 For clustered search on title and word embeddings, see [real vector measurements](scale.md).
 For the lists that the index uses for built-in models, see [lists of a segment's own](lists.md).
 For combined keyword and vector quality, see [judged retrieval](judged.md).

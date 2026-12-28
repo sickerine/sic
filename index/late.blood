@@ -8,6 +8,11 @@ namespace sic.index
 //   record   u64 generation, u32 length of the manifest, the manifest as JSON, then per segment
 //            and per file that belongs to one, u64 id, u32 length, its bytes
 //
+// A manifest has a bit for each row of each segment that has lost one, which is much more than a small commit has to say.
+// So if the highest bit of the length is set, the JSON is a `Delta` of the state before: that of the last record, or of
+// the manifest on disk if there's none. The first record after the index was opened or after a failure is whole, unless the
+// one before it is in the log for sure.
+//
 // A large commit has its files synced, and its record is only the manifest. So the log alone decides what a batch leaves
 // behind: what it wrote counts with its end in the log, and never was if that isn't there. The manifest on disk is only
 // written for a state that counts, which the owner tells with `Store.accept`.
@@ -15,11 +20,131 @@ namespace sic.index
 /// Up to how many bytes of segments and manifest a commit is small.
 priv const SMALL: u64 = 256 << 10
 
+/// Marks the length of a manifest that's a change.
+priv const CHANGED: u32 = 1 << 31
+
+/// What a commit changed. What's only sometimes different is there if it is.
+@derive(std.Json)
+struct Delta {
+    /// The generation it's a change of.
+    from: u64
+    next: u64
+    docs: u64
+    free: u64
+    trained_for: u64
+    training_rows: u64
+    mean_bytes: u64
+    primary: Option<str>
+    settings: Option<Settings> = .None
+    names: Option<Vec<str>> = .None
+    /// The places of the counts that changed, each followed by the count.
+    counts: Vec<u64>
+    /// The numbers of all segments and files, in order, and those that are new or changed.
+    pieces: Vec<u64>
+    new_pieces: Vec<Piece>
+    assets: Vec<u64>
+    new_assets: Vec<Asset>
+    /// Segments that lost only a few rows more, whose `dead` is left out.
+    lost: Vec<Lost>
+}
+
+@derive(std.Json)
+struct Lost { id: u64, rows: Vec<u32> }
+
+/// What `m` has that `old` doesn't.
+fn Manifest.since(m: Manifest, old: Manifest, from: u64) -> Delta {
+    let c = Delta {
+        from, next: m.next, docs: m.docs, free: m.free, trained_for: m.trained_for, training_rows: m.training_rows, mean_bytes: m.mean_bytes, primary: m.primary.clone()
+        settings: if m.settings == old.settings { .None } else { .Some(m.settings.clone()) }, names: if m.names == old.names { .None } else { .Some(m.names.clone()) }
+        counts: [], pieces: [p.id for p in m.pieces], new_pieces: [], assets: [a.id for a in m.assets], new_assets: [], lost: []
+    }
+    for i in 0..m.counts.len() { if i >= old.counts.len() || m.counts[i] != old.counts[i] { c.counts.push(i); c.counts.push(m.counts[i]) } }
+    // A file stays when its segment is written once more under another number, and then belongs to that.
+    for a in m.assets { if !old.assets.any({ x => x.id == a.id && x.owner == a.owner }) { c.new_assets.push(a.clone()) } }
+    for p in m.pieces {
+        let before = old.pieces.find_index({ x => x.id == p.id })
+        let rows: Vec<u32> = []
+        if before is .Some(k) {
+            let o = old.pieces[k]
+            if p.removed == o.removed && p.dead == o.dead && p.gone == o.gone && p.trained == o.trained && p.model == o.model { continue }
+            if !p.lost_since(o, mut rows) { before = .None }
+        }
+        if before is .None { c.new_pieces.push(p.clone()); continue }
+        c.new_pieces.push(Piece { id: p.id, bytes: p.bytes, docs: p.docs, first: p.first, last: p.last, removed: p.removed, dead: [], trained: p.trained, model: p.model, gone: p.gone })
+        c.lost.push(Lost { id: p.id, rows: move rows })
+    }
+    c
+}
+
+/// Lists the rows that were removed since. False if naming them takes more room than all the bits.
+priv fn Piece.lost_since(p: Piece, old: Piece, mut rows: Vec<u32>) -> bool {
+    if p.removed < old.removed || (p.removed - old.removed).to_u64() > 2 * p.dead.len() { return false }
+    for i in 0..p.dead.len() {
+        let was = if old.dead.is_empty() { 0u64 } else { old.dead[i] }
+        if was & ~p.dead[i] != 0 { return false }
+        let bits = p.dead[i] ^ was
+        while bits != 0 {
+            rows.push((i * 64 + bits.trailing_zeros()).to_u32())
+            bits &= bits - 1
+        }
+    }
+    true
+}
+
+/// Makes a change that `since` found.
+fn Manifest.apply(mut m: Manifest, move c: Delta, generation: u64) fails { Error } {
+    if c.from != m.generation || c.counts.len() % 2 != 0 { fail damaged("commit record, the one before it is missing") }
+    m.generation = generation
+    m.next = c.next
+    m.docs = c.docs
+    m.free = c.free
+    m.trained_for = c.trained_for
+    m.training_rows = c.training_rows
+    m.mean_bytes = c.mean_bytes
+    m.primary = c.primary.clone()
+    if c.settings is .Some(s) { m.settings = s.clone() }
+    if c.names is .Some(n) { m.names = n.clone() }
+    m.counts.truncate(m.names.len())
+    while m.counts.len() < m.names.len() { m.counts.push(0) }
+    for i in 0..c.counts.len() / 2 {
+        if c.counts[2 * i] >= m.counts.len() { fail damaged("commit record") }
+        m.counts[c.counts[2 * i]] = c.counts[2 * i + 1]
+    }
+    let (pieces, assets): (Vec<Piece>, Vec<Asset>) = ([], [])
+    for id in c.pieces {
+        let old = m.pieces.find_index({ p => p.id == id })
+        let .Some(k) = c.new_pieces.find_index({ p => p.id == id }) else {
+            let .Some(i) = old else { fail damaged("commit record") }
+            pieces.push(m.pieces[i].clone())
+            continue
+        }
+        let p = c.new_pieces[k].clone()
+        if c.lost.find_index({ x => x.id == id }) is .Some(n) {
+            let .Some(i) = old else { fail damaged("commit record") }
+            p.dead = m.pieces[i].dead.clone()
+            if p.dead.is_empty() { p.dead = Vec.filled<u64>((p.docs.to_u64() + 63) / 64, 0) }
+            for row in c.lost[n].rows {
+                if row >= p.docs { fail damaged("commit record") }
+                p.dead[row.to_u64() >> 6] |= 1u64 << (row & 63).to_u64()
+            }
+        }
+        pieces.push(p)
+    }
+    for id in c.assets {
+        if c.new_assets.find_index({ a => a.id == id }) is .Some(k) { assets.push(c.new_assets[k].clone()); continue }
+        let .Some(i) = m.assets.find_index({ a => a.id == id }) else { fail damaged("commit record") }
+        assets.push(m.assets[i].clone())
+    }
+    m.pieces = move pieces
+    m.assets = move assets
+}
+
 /// Opens an index as `Store.open` does, but leaves commits to the owner's log. `records` are those of
 /// `Store.records` that the log has, oldest first. It may have some that a later durable commit made needless. The names
 /// of the directories next to this one have to be safe already. `lost` is what `is_lost` said about the store before, and
-/// `after` its `marks`, if it was open in this process and had something that doesn't count.
-pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false, after: Option<(u64, u64)> = .None) -> Store needs { std.sys.Fs } fails { Error } {
+/// `after` its `marks`, if it was open in this process and had something that doesn't count. `brief` allows records that
+/// versions before 28 December 2026 can't read.
+pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false, after: Option<(u64, u64)> = .None, brief: bool = true) -> Store needs { std.sys.Fs } fails { Error } {
     let saved = try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.Fs.exists("$dir/manifest")?
@@ -28,12 +153,12 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
     let info = old.clone()
     clear_staged(dir)
     let behind = false
-    if records.len() > 0 {
-        let r = std.bytes.Reader.new(records[records.len() - 1])
-        if (r.u64_le() ?? 0) > info.generation {
-            info = manifest_of(mut r)?
-            behind = true
-        }
+    for i in last_whole(records)..records.len() {
+        let r = std.bytes.Reader.new(records[i])
+        let generation = r.u64_le() ?? 0
+        if generation <= info.generation { continue }
+        read_state(mut r, generation, mut info)?
+        behind = true
     }
     let unsynced: Vec<u64> = []
     let lost = lost || try { std.sys.Fs.exists(lost_mark(dir))? } catch { e => fail io(e) }
@@ -42,6 +167,8 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
     let large = behind && (info.pieces.any({ p => p.id >= old.next && !unsynced.contains(p.id) }) || info.assets.any({ a => a.id >= old.next && !unsynced.contains(a.id) }))
     // Files of a batch that doesn't count are in the way of the next ones, and readers may know them by their numbers.
     if !(lost && behind) { info.collect(dir, false, .Some(old)) }
+    // The manifest on disk may be one that a killed process didn't get to make safe, but what the log says it has.
+    let told: Option<u64> = if behind { .Some(info.generation) } else { .None }
     info.next = std.num.max(info.next, free_number(dir))
     if after is .Some((generation, next)) {
         info.generation = std.num.max(info.generation, generation + 1)
@@ -52,15 +179,30 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
     let idle: Vec<Generation> = []
     idle.push_linear(move state)
     Store {
-        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced, large })
-        writer: Shared.new_mutex(0u64), stops: Shared.new_atomic<u64>(0), logged: true
+        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked, behind: behind || !saved || lost, saved, named: saved && !lost, unsynced, large, told })
+        writer: Shared.new_mutex(0u64), stops: Shared.new_atomic<u64>(0), logged: true, brief
     }
 }
 
-priv fn manifest_of(mut r: std.bytes.Reader) -> Manifest fails { Error } {
-    let n = (r.u32_le() ?? 0).to_u64()
-    let .Some(json) = r.take(n) else { fail damaged("commit record") }
-    try { std.json.decode_bytes<Manifest>(json)? } catch { _ => fail damaged("commit record") }
+/// The last record with a whole manifest, for what's before it doesn't matter.
+priv fn last_whole(records: [std.bytes.Bytes]) -> u64 {
+    let i = records.len()
+    while i > 0 {
+        i -= 1
+        if records[i].len() >= 12 && std.bytes.load_u32_le(records[i], 8) & CHANGED == 0 { return i }
+    }
+    0
+}
+
+/// Brings a manifest to the state that a record tells.
+priv fn read_state(mut r: std.bytes.Reader, generation: u64, mut info: Manifest) fails { Error } {
+    let n = r.u32_le() ?? 0
+    let .Some(json) = r.take((n & ~CHANGED).to_u64()) else { fail damaged("commit record") }
+    if n & CHANGED == 0 {
+        info = try { std.json.decode_bytes<Manifest>(json)? } catch { _ => fail damaged("commit record") }
+    } else {
+        info.apply(try { std.json.decode_bytes<Delta>(json)? } catch { _ => fail damaged("commit record") }, generation)?
+    }
 }
 
 // Tells the next one that opens the index, which may be another process, that a sync failed: the files of small commits
@@ -83,8 +225,8 @@ fn Store.can_wait(s: Store) -> bool { s.logged && Shared.with_mutex(s.pool) { mu
 priv fn put_back(dir: str, info: Manifest, record: [u8], lost: bool, mut unsynced: Vec<u64>) needs { std.sys.Fs } fails { Error } {
     let r = std.bytes.Reader.new(record)
     let _ = r.skip(8)
-    let n = (r.u32_le() ?? 0).to_u64()
-    let _ = r.skip(n)
+    let n = (r.u32_le() ?? 0) & ~CHANGED
+    let _ = r.skip(n.to_u64())
     while r.remaining() > 0 {
         let id = r.u64_le() ?? 0
         let size = (r.u32_le() ?? 0).to_u64()
@@ -158,7 +300,8 @@ priv fn Store.hand_over(s: Store, move st: Generation) needs { std.sys.Fs } fail
         fail e
     }
     let record = std.bytes.Bytes.new()
-    push_manifest(mut record, st.info.generation, std.json.encode(st.info))
+    let (state, changed) = s.state_of(st)
+    push_state(mut record, st.info.generation, state, changed)
     st.unsynced.clear()
     s.publish(move st, .Some(move record), true)
     Shared.with_mutex(s.pool) { mut p =>
@@ -175,18 +318,23 @@ priv fn Store.sync_new(s: Store, st: Generation) needs { std.sys.Fs } fails { Er
     for dir in dirs { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io(e) } }
 }
 
-priv fn push_manifest(mut out: std.bytes.Bytes, generation: u64, manifest: str) {
+/// What a record says of a new state, and whether that's only the change.
+priv fn Store.state_of(s: Store, st: Generation) -> (str, bool) {
+    let change: Option<Delta> = Shared.with_mutex(s.pool) { mut p => if s.brief && p.told is .Some(from) { .Some(st.info.since(p.info, from)) } else { .None } }
+    if change is .Some(c) { (std.json.encode(c), true) } else { (std.json.encode(st.info), false) }
+}
+
+priv fn push_state(mut out: std.bytes.Bytes, generation: u64, state: str, changed: bool) {
     out.push_u64_le(generation)
-    out.push_u32_le(manifest.len().to_u32())
-    out.push_str(manifest)
+    out.push_u32_le(state.len().to_u32() | if changed { CHANGED } else { 0 })
+    out.push_str(state)
 }
 
 // The record of a small commit.
 priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
     if !st.late { return .None }
     let next = Shared.with_mutex(s.pool) { mut p => p.info.next }
-    let manifest = std.json.encode(st.info)
-    let size = manifest.len()
+    let size = 0u64
     for a in st.info.assets {
         if a.id < next { continue }
         if !st.unsynced.contains(a.id) { return .None }
@@ -198,8 +346,11 @@ priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
         size += p.bytes
     }
     if size > SMALL { return .None }
+    let (state, changed) = s.state_of(st)
+    size += state.len()
+    if size > SMALL { return .None }
     let out = std.bytes.Bytes.with_capacity(size + 64)
-    push_manifest(mut out, st.info.generation, manifest)
+    push_state(mut out, st.info.generation, state, changed)
     for i in 0..st.info.pieces.len() {
         if st.info.pieces[i].id < next { continue }
         out.push_u64_le(st.info.pieces[i].id)
@@ -236,6 +387,7 @@ priv fn Store.persist(s: Store, move st: Generation) -> Option<Error> needs { st
     Shared.with_mutex(s.pool) { mut p =>
         p.named = safe
         p.behind = !safe
+        p.told = if safe { .Some(committed.generation) } else { .None }
     }
     if !safe { s.mark_lost() }
     // Parallel writers leave free pages in several heaps. Give them back
@@ -269,7 +421,7 @@ priv fn sync_part(path: str) needs { std.sys.Fs } fails { Error } {
 // With a record the generation is only in memory and in the segments that it names.
 priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.bytes.Bytes>, batch: bool = false) {
     let late = record is .Some(_)
-    let next = Pool { info: state.info.clone(), idle: [], checked: state.checked() }
+    let next = Pool { info: state.info.clone(), idle: [], checked: state.checked(), told: if late { .Some(state.info.generation) } else { .None } }
     if late { next.unsynced.append_cloned(state.unsynced) }
     state.unsynced.clear()
     next.behind = late
@@ -280,6 +432,7 @@ priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.
         next.large = p.large && late
         next.uncounted = batch
         next.lost = p.lost
+        next.unjoined = std.mem.replace(mut p.unjoined, [])
         next.records = std.mem.replace(mut p.records, [])
         if std.mem.replace(mut record, .None) is .Some(bytes) {
             next.records.push(move bytes)
