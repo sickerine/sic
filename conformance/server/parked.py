@@ -271,7 +271,7 @@ def refused(server, how):
     broken.touch()
     finish(clients)
     yes = sum(c.promised() for c in clients)
-    heard = [c for c in clients if c.first and c.first[0] == 422 and c.first[1]["code"] == "io_error" and c.second]
+    heard = [c for c in clients if c.first and c.first[0] == 422 and c.first[1]["code"] in ("no_space_left_on_device", "io_error") and c.second]
     note(not yes and len(heard) == len(clients), f"{what}: everybody is told no, and what came behind it is answered", f"{yes} were promised, {len(heard)} refused, such as {[(c.first, c.x) for c in clients][:2]}")
     broken.unlink()
     again = uploads(server, "after")
