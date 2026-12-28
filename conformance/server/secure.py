@@ -3,8 +3,8 @@
 
     secure.py MEILISEARCH BINARY [--clients 40] [--seconds 10]
 
-First both programs get certificates and keys of every kind, good and bad: they have to start, answer and refuse alike,
-but for the cases in KNOWN. Then BINARY runs twice, with TLS and without, and gets the same requests both ways, cut in
+First both programs get certificates and keys of every kind, good and bad, and every option there is for TLS: they have to
+start, answer and refuse alike, but for the cases in KNOWN. The same goes for clients of every kind. Then BINARY runs twice, with TLS and without, and gets the same requests both ways, cut in
 random places, small and large, many at once: the answers have to be the same to the byte. In the end come clients that
 say nothing, speak plain HTTP, know only TLS 1.2, or vanish halfway, after which no socket may be left over.
 It needs the program `openssl`, 3.0 or later.
@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -35,8 +36,11 @@ o = o.parse_args()
 room = Path(tempfile.mkdtemp(prefix="secure-"))
 wrong = 0
 
-# What sic refuses though Meilisearch takes it: a self-signed certificate that says it's an authority, and TLS 1.2.
-KNOWN = {"an authority's own certificate", "TLS 1.2"}
+SUITES = ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
+# What sic refuses though Meilisearch takes it: a self-signed certificate that says it's an authority, certificates of
+# clients, TLS 1.2, and clients that agree on a key with P-384 alone. And it doesn't look for the OCSP answer,
+# which it can't send.
+KNOWN = {*(f"{suite} with P-384" for suite in SUITES), "an authority's own certificate", "certificates of clients", "certificates of clients, required", "certificates of clients, required without roots", "an OCSP answer that's missing", "TLS 1.2"}
 
 
 def note(good, what):
@@ -64,6 +68,29 @@ def make_certificates():
     (room / "back").write_text((room / "ca.pem").read_text() + (room / "p256.pem").read_text())
     (room / "both").write_text((room / "p256.key").read_text() + (room / "p256.full").read_text())
     (room / "text").write_text("hello")
+    (room / "empty").write_text("")
+    openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:4096", "-out", "large.key")
+    openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:1024", "-out", "small.key")
+    openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521", "-out", "p521.key")
+    for name in ("large", "small", "p521"):
+        openssl("req", "-new", "-key", f"{name}.key", "-subj", "/CN=localhost", "-out", "csr")
+        openssl("x509", "-req", "-in", "csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", 30, "-extfile", "ext", "-out", f"{name}.pem")
+    # An authority between, and a certificate that's over.
+    (room / "between.ext").write_text("basicConstraints=critical,CA:TRUE\nkeyUsage=keyCertSign\n")
+    openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "between.key")
+    openssl("req", "-new", "-key", "between.key", "-subj", "/CN=between", "-out", "csr")
+    openssl("x509", "-req", "-in", "csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", 30, "-extfile", "between.ext", "-out", "between.pem")
+    openssl("req", "-new", "-key", "p256.key", "-subj", "/CN=localhost", "-out", "csr")
+    openssl("x509", "-req", "-in", "csr", "-CA", "between.pem", "-CAkey", "between.key", "-CAcreateserial", "-days", 30, "-extfile", "ext", "-out", "leaf.pem")
+    (room / "three").write_text("".join((room / f).read_text() for f in ("leaf.pem", "between.pem", "ca.pem")))
+    (room / "two").write_text("".join((room / f).read_text() for f in ("leaf.pem", "between.pem")))
+    (room / "database").write_text("")
+    (room / "ca.conf").write_text("[ca]\ndefault_ca=c\n[c]\ndatabase=database\nnew_certs_dir=.\nserial=serial\ndefault_md=sha256\npolicy=p\n[p]\ncommonName=supplied\n")
+    openssl("ca", "-batch", "-config", "ca.conf", "-rand_serial", "-notext", "-cert", "ca.pem", "-keyfile", "ca.key", "-in", "csr", "-extfile", "ext", "-startdate", "20200101000000Z", "-enddate", "20200201000000Z", "-out", "over.pem")
+    (room / "windows").write_bytes((room / "p256.full").read_bytes().replace(b"\n", b"\r\n"))
+    (room / "talk").write_text("Subject: localhost\n" + (room / "p256.pem").read_text() + "\nIssuer: ca\n" + (room / "ca.pem").read_text())
+    openssl("ecparam", "-name", "prime256v1", "-out", "parameters")
+    (room / "parameters.key").write_text((room / "parameters").read_text() + (room / "p256.old").read_text())
 
 
 def client(roots="ca.pem", newest=None):
@@ -142,18 +169,152 @@ def healthy(server, context):
 
 
 def certificates():
-    cases = [("P-256", "p256.full", "p256.key"), ("P-384", "p384.full", "p384.key"), ("RSA", "rsa.full", "rsa.key"), ("Ed25519", "ed.full", "ed.key"), ("without the authority", "p256.pem", "p256.key"), ("an old RSA key", "rsa.full", "rsa.old"),
-             ("an old EC key", "p256.full", "p256.old"), ("one file for both", "both", "both"), ("an authority's own certificate", "self.pem", "self.key"), ("the chain in another order", "back", "p256.key"), ("another's key", "p256.full", "rsa.key"),
-             ("a key with a password", "p256.full", "p256.locked"), ("no certificate", "gone", "p256.key"), ("no key", "p256.full", "gone"), ("text", "text", "text")]
-    for name, chain, key in cases:
-        seen = []
+    papers = [("P-256", "p256.full", "p256.key"), ("P-384", "p384.full", "p384.key"), ("RSA", "rsa.full", "rsa.key"), ("Ed25519", "ed.full", "ed.key"), ("without the authority", "p256.pem", "p256.key"), ("an old RSA key", "rsa.full", "rsa.old"),
+              ("an old EC key", "p256.full", "p256.old"), ("one file for both", "both", "both"), ("an authority's own certificate", "self.pem", "self.key"), ("the chain in another order", "back", "p256.key"), ("another's key", "p256.full", "rsa.key"),
+              ("a key with a password", "p256.full", "p256.locked"), ("no certificate", "gone", "p256.key"), ("no key", "p256.full", "gone"), ("text", "text", "text"), ("RSA with 4,096 bits", "large.pem", "large.key"), ("RSA with 1,024 bits", "small.pem", "small.key"),
+              ("P-521", "p521.pem", "p521.key"), ("an authority between", "three", "p256.key"), ("an authority between, without the first", "two", "p256.key"), ("an authority between that's missing", "leaf.pem", "p256.key"), ("a certificate that's over", "over.pem", "p256.key"),
+              ("lines as in Windows", "windows", "p256.key"), ("words between the certificates", "talk", "p256.key"), ("the curve before the key", "p256.full", "parameters.key"), ("an empty certificate", "empty", "p256.key"), ("an empty key", "p256.full", "empty"),
+              ("a folder as certificate", ".", "p256.key"), ("a folder as key", "p256.full", ".")]
+    cases = [(name, ["--ssl-cert-path", room / chain, "--ssl-key-path", room / key], "self.pem" if chain == "self.pem" else "ca.pem") for name, chain, key in papers]
+    usual = ["--ssl-cert-path", room / "p256.full", "--ssl-key-path", room / "p256.key"]
+    for name, *more in [("resumption", "--ssl-resumption"), ("tickets", "--ssl-tickets"), ("resumption and tickets", "--ssl-resumption", "--ssl-tickets"), ("an OCSP answer", "--ssl-ocsp-path", room / "text"), ("an OCSP answer that's missing", "--ssl-ocsp-path", room / "gone"),
+                        ("certificates of clients", "--ssl-auth-path", room / "ca.pem"), ("certificates of clients, required", "--ssl-auth-path", room / "ca.pem", "--ssl-require-auth"), ("roots for clients that are missing", "--ssl-auth-path", room / "gone"),
+                        ("certificates of clients, required without roots", "--ssl-require-auth")]:
+        cases.append((name, usual + more, "ca.pem"))
+    cases += [("only a certificate", usual[:2], None), ("only a key", usual[2:], None)]
+
+    def seen(case):
+        _, args, roots = case
+        out = []
         for program in o.programs:
-            server = Server(program, "--ssl-cert-path", room / chain, "--ssl-key-path", room / key)
-            code = server.process.poll()
+            server = Server(program, *args)
             # A panic is a refusal too.
-            seen.append(healthy(server, client("self.pem" if chain == "self.pem" else "ca.pem")) if code is None else "refused")
+            out.append((healthy(server, client(roots)) if roots else unsafe(server)) if server.process.poll() is None else "refused")
             server.stop()
-        note((seen[0] == seen[1]) != (name in KNOWN), f"{name}: {seen[0]}" + (f" / {seen[1]}" if seen[0] != seen[1] else ""))
+        return out
+
+    with ThreadPoolExecutor(4) as pool:
+        for case, both in zip(cases, pool.map(seen, cases)):
+            compare(case[0], both)
+
+
+def compare(name, both):
+    note((both[0] == both[1]) != (name in KNOWN), f"{name}: {both[0]}" + (f" / {both[1]}" if both[0] != both[1] else ""))
+
+
+def unsafe(server):
+    """Whether it speaks plain HTTP."""
+    with server.plain(5) as s:
+        s.sendall(message("GET", "/health"))
+        return answer(s)[0][:15]
+
+
+def said(server, *args, before=b""):
+    """What `openssl` gets as a client: whether it's an answer. It says `before` to its own prompt first."""
+    p = subprocess.Popen(["openssl", "s_client", "-connect", f"127.0.0.1:{server.port}", "-CAfile", room / "ca.pem", "-verify_return_error", *map(str, args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        for piece in (before, message("GET", "/health")):
+            if piece:
+                time.sleep(0.3)
+                p.stdin.write(piece)
+                p.stdin.flush()
+        time.sleep(0.3)
+        return "answers" if b'"available"' in p.communicate(b"Q\n", timeout=10)[0] else "refuses"
+    except (BrokenPipeError, subprocess.TimeoutExpired):
+        return "refuses"
+    finally:
+        p.kill()
+        p.wait()
+
+
+def chosen(server):
+    """The protocol the server chooses for a client that offers HTTP/2 alone."""
+    context = client()
+    context.set_alpn_protocols(["h2"])
+    try:
+        with context.wrap_socket(server.plain(5), server_hostname="127.0.0.1") as s:
+            return str(s.selected_alpn_protocol())
+    except (OSError, ssl.SSLError):
+        return "refuses"
+
+
+def by_hand(server, size=None, change=lambda b: b, rude=False):
+    """A client whose bytes go through our hands: in pieces of `size`, or changed. A rude one hangs up without a word."""
+    come, go = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = client().wrap_bio(come, go, server_hostname="127.0.0.1")
+    out = bytearray()
+    with server.plain(5) as s:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+        def flush():
+            data = change(go.read())
+            for at in range(0, len(data), size or max(len(data), 1)):
+                s.sendall(data[at : at + (size or len(data))])
+
+        def until(step):
+            while True:
+                try:
+                    return step()
+                except ssl.SSLWantReadError:
+                    flush()
+                    piece = s.recv(65536)
+                    if not piece:
+                        raise ConnectionResetError from None
+                    come.write(piece)
+
+        try:
+            until(tls.do_handshake)
+            tls.write(message("GET", "/health"))
+            flush()
+            if rude:
+                return "gone"
+            while b"available" not in out:
+                out += until(lambda: tls.read(65536))
+            return "answers"
+        except (OSError, ssl.SSLError):
+            return "refuses"
+
+
+def raw(server, data):
+    with server.plain(10) as s:
+        try:
+            s.sendall(data)
+            while piece := s.recv(65536):
+                if piece.startswith(b"HTTP"):
+                    return "plain HTTP"
+            return "ends it"
+        except ConnectionResetError:
+            return "ends it"
+        except TimeoutError:
+            return "waits"
+
+
+def again(server):
+    """A client that comes back with what it kept of its last session."""
+    context, session = client(), None
+    for _ in range(3):
+        with context.wrap_socket(server.plain(5), server_hostname="127.0.0.1", session=session) as s:
+            s.sendall(message("GET", "/health"))
+            if b"available" not in answer(s)[1]:
+                return "refuses"
+            session = s.session
+    return "answers"
+
+
+def clients(servers):
+    cases = [(f"{suite} with {group}", lambda s, a=("-tls1_3", "-ciphersuites", suite, "-groups", group): said(s, *a)) for suite in SUITES for group in ("X25519", "P-256", "P-384")]
+    cases += [(f"a client that only knows {what}", lambda s, a=args: said(s, "-tls1_3", *a)) for what, args in {
+        "a curve we don't": ("-groups", "P-521"), "large primes": ("-groups", "ffdhe2048"), "HTTP/2 and 1.1": ("-alpn", "h2,http/1.1"), "HTTP/1.1": ("-alpn", "http/1.1"), "another protocol": ("-alpn", "smtp"),
+        "RSA signatures": ("-sigalgs", "rsa_pss_rsae_sha256")}.items()]
+    cases += [("a client that only knows HTTP/2", chosen), ("a client that guesses the wrong curve first", lambda s: said(s, "-tls1_3", "-groups", "P-521:X25519")), ("a client that names no server", lambda s: said(s, "-noservername")), ("a client that names another server", lambda s: said(s, "-servername", "other.example")),
+              ("a client with a certificate nobody asked for", lambda s: said(s, "-cert", room / "ed.pem", "-key", room / "ed.key")), ("a client that changes its keys", lambda s: said(s, "-tls1_3", before=b"k\n")), ("a client that wants ours changed too", lambda s: said(s, "-tls1_3", before=b"K\n")),
+              ("a client that comes back", again), ("a hello byte by byte", lambda s: by_hand(s, 1)), ("a hello in pieces of 100", lambda s: by_hand(s, 100)), ("a hello with a wrong byte", lambda s: by_hand(s, change=lambda b: b[:30] + b"\0" + b[31:-1] + bytes([b[-1] ^ 1]) if len(b) > 31 else b)),
+              ("a client that hangs up without a word", lambda s: by_hand(s, rude=True)), ("noise", lambda s: raw(s, random.Random(3).randbytes(5000))), ("a record that's too long", lambda s: raw(s, b"\x16\x03\x01\xff\xff" + bytes(70000))),
+              ("a record of nothing", lambda s: raw(s, b"\x16\x03\x01\x00\x00")), ("an alert first", lambda s: raw(s, b"\x15\x03\x03\x00\x02\x02\x28")), ("data before the hello", lambda s: raw(s, b"\x17\x03\x03\x00\x20" + bytes(32)))]
+    with ThreadPoolExecutor(4) as pool:
+        for (name, _), both in zip(cases, pool.map(lambda c: [c[1](s) for s in servers], cases)):
+            compare(name, both)
+    note(healthy(servers[1], client()) == ("TLSv1.3", "available"), "after all of them BINARY answers")
 
 
 def fill(server, context):
@@ -238,8 +399,8 @@ def main():
         except ConnectionResetError:
             got = b""
         note(not got.startswith(b"HTTP"), f"{name} says {got[:7]} to plain HTTP")
-    seen = [healthy(s, client(newest=ssl.TLSVersion.TLSv1_2)) for s in (theirs, secure)]
-    note((seen[0] == seen[1]) != ("TLS 1.2" in KNOWN), f"TLS 1.2: {seen[0]} / {seen[1]}")
+    compare("TLS 1.2", [healthy(s, client(newest=ssl.TLSVersion.TLSv1_2)) for s in (theirs, secure)])
+    clients((theirs, secure))
     theirs.stop()
 
     rng = random.Random(2)
