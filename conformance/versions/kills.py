@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Kills sic at chosen changes of files, and damages its files, on folders that an older version wrote.
 
-    kills.py OLD NEW WORK [--seeds 1-16] [--jobs N] [--seconds N] [--prepare]
+    kills.py OLD NEW WORK [--seeds 1-16] [--jobs N] [--seconds N] [--prepare | --fetch]
 
 For each seed OLD writes a folder of made-up documents. NEW starts on copies of it, adds and deletes documents and joins
 segments, and is killed before, after or in the middle of one of all the changes it makes to files. Started again, it
@@ -402,6 +402,10 @@ def main():
     p.add_argument("--seconds", type=int, default=600, help="how long each seed kills and damages, 600 if left out")
     args = p.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
+    if args.fetch:
+        for name in (args.old, args.new):
+            program(name, args.work, only_fetch=True)
+        return
     (old, about_old), (new, about_new) = (program(name, args.work) for name in (args.old, args.new))
     compiler = next(filter(shutil.which, ["cc", "clang", "gcc", "clang-19"]), "cc")
     run(compiler, "-O2", "-shared", "-fPIC", "-o", args.work / "kill.so", HERE.parent / "kill.c", "-ldl")
