@@ -20,7 +20,7 @@ without the hours that Elasticsearch takes, after `again` has shown that the mac
 KINDS in the environment has the kinds of questions to ask, with `;` between them. WORK, SIC and BOOLEAN there are the folder of engines/race.py, sic, and the program that sic.boolean.main builds.
 The rest is as in engines/race.py. Results go to WORK/boolean-results.json.
 """
-import datetime, hashlib, json, multiprocessing, os, random, statistics, subprocess, sys
+import datetime, hashlib, json, multiprocessing, os, random, statistics, subprocess, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../engines"))
 import machine, race
 from engines import Http
@@ -196,6 +196,17 @@ class Ours(race.Ours):
 
     def prepare(self):
         pass
+
+    def start(self):
+        """Waits until it has nothing left to do for itself, such as joining segments of an older load."""
+        super().start()
+        until = machine.now() + 60
+        while machine.now() < until:
+            before = self.group.cpu()
+            time.sleep(1)
+            if self.group.cpu() - before < 0.01 and not any(os.path.basename(f) == "joining" for f in machine.files(self.data)):
+                return
+        sys.exit("sic is still busy with its files")
 
     def state(self):
         files = [f for f in machine.files(self.data) if f.endswith(".seg")]
