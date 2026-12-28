@@ -192,7 +192,7 @@ test "a segment's file isn't taken for another's" {
     }
 }
 
-test "a write takes nothing from a damaged row" (seed: u64) {
+test "a write takes nothing from a damaged row, which can still be replaced or deleted" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
         let numeric = r.below(2) == 0
@@ -220,13 +220,16 @@ test "a write takes nothing from a damaged row" (seed: u64) {
             places.append_copy([(spans + local.to_u64(), spans + local.to_u64() + 1), (spans + rows.len() + local.to_u64() / 8, spans + rows.len() + local.to_u64() / 8 + 1)])
         }
         let name = "db/1.seg"
-        let whole = std.sys.Fs.read(name)?
+        let (whole, manifest) = (std.sys.Fs.read(name)?, std.sys.Fs.read("db/manifest")?)
         let doc = std.json.decode<Named>(rows[old])?
-        for place in places {
+        for k in 0..places.len() {
+            let place = places[k]
             for how in 0..5 {
                 let bad = whole.clone()
                 bad[r.range_u64(place.0, place.1)] ^= 1u8 << r.below(8).to_u8()
                 std.sys.Fs.write(name, bad)?
+                // What the write before did is taken back.
+                std.sys.Fs.write("db/manifest", manifest)?
                 // Some of a small segment is in the same blocks as its directories.
                 let store = match try Store.open("db") { .Ok(x) => move x, .Err(e) => { assert e.message.contains("segment 1 at byte"); continue } }
                 defer Store.close(move store)
@@ -239,9 +242,56 @@ test "a write takes nothing from a damaged row" (seed: u64) {
                     std.sys.Fs.write("new", std.bytes.of_str("$part\n"))?
                     b.load("new", how == 3)
                 }
-                assert (try store.write(b, 64 << 20)) is .Err(e) && e.message.contains("segment 1 at byte")
+                let written = try store.write(b, 64 << 20)
+                // The last three only have numbers of words, which no update takes over.
+                let update = how == 1 || how == 3
+                if update && k < 3 { assert written is .Err(e) && e.message.contains("segment 1 at byte"); continue }
+                assert written is .Ok(_)
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.len() == rows.len() - (if how == 2 { 1u64 } else { 0 })
+                match s.number(doc.id) {
+                    .Some(n) => assert how != 2 && (s.document(n)? == .Some(part)) != update && (s.document(n)? ?? "").contains("\"more\":\"of it\""),
+                    .None => assert how == 2,
+                }
             }
         }
+    }
+}
+
+test "damaged numbers of words of a row that an older version removed aren't counted" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let rows: Vec<str> = [row(mut r, i, false) for i in 0..3000]
+        let (old, spans, id) = (r.below(rows.len()), 0u64, 0u64)
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            for x in rows { b.put(x) }
+            let _ = store.write(b, 64 << 20)?
+            let c = Batch.new()
+            c.delete(std.json.decode<Named>(rows[old])?.id)
+            let _ = store.write(c, 64 << 20)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1 && s.segment(0).gone().filled == 1
+            spans = s.segment(0).layout.spans
+            id = s.state.info.pieces[0].id
+            assert spans != 0
+        }
+        let m = Manifest.read("db")?
+        m.pieces[0].gone = .None
+        let _ = m.save("db")?
+        let bad = std.sys.Fs.read("db/$id.seg")?
+        for i in 0..rows.len() { bad[spans + i] ^= 1u8 << r.below(8).to_u8() }
+        std.sys.Fs.write("db/$id.seg", bad)?
+        let store = match try Store.open("db") { .Ok(x) => move x, .Err(e) => { assert e.message.contains("segment $id at byte"); return } }
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.put("{\"id\":\"another\"}")
+        let _ = store.write(b, 64 << 20)?
+        assert Manifest.read("db")?.pieces[0].gone == .Some(Gone {})
     }
 }
 
@@ -251,9 +301,10 @@ test "a write finds no document through damaged keys" (seed: u64) {
         let numeric = r.below(2) == 0
         // Long keys, so that text ones aren't all compared when a file is opened, and numbers with gaps, so that they have a table.
         let long = "k".repeat(100)
-        let n = 4000u64
+        // Enough for some blocks with nothing but keys.
+        let n = if numeric { 20_000u64 } else { 4000 }
         let keys: Vec<str> = [if numeric { "${(i * 7919 + 13) % 100003}" } else { "$long${(i * 7919 + 13) % 100003}-" } for i in 0..n]
-        let (from, to) = (0u64, 0u64)
+        let (from, to, id) = (0u64, 0u64, 0u64)
         {
             let store = Store.open("db")?
             defer Store.close(move store)
@@ -265,13 +316,15 @@ test "a write finds no document through damaged keys" (seed: u64) {
             assert s.segments() == 1 && s.segment(0).numeric_keys().is_some() == numeric
             from = s.segment(0).key_start()
             to = s.segment(0).docs_start()
+            id = s.state.info.pieces[0].id
         }
-        let name = "db/1.seg"
+        let name = "db/$id.seg"
         let whole = std.sys.Fs.read(name)?
         for how in 0..5 {
             let bad = whole.clone()
             // All of a block of keys, so that every way of looking one up meets it somewhere.
             let at = r.range_u64((from + 1024) / SUMMED + 1, to / SUMMED) * SUMMED
+            assert at + SUMMED <= to
             for i in at..at + SUMMED { bad[i] ^= 1u8 << r.below(8).to_u8() }
             std.sys.Fs.write(name, bad)?
             let store = Store.open("db")?
@@ -289,7 +342,7 @@ test "a write finds no document through damaged keys" (seed: u64) {
                 std.sys.Fs.write("new", std.bytes.of_str(lines))?
                 b.load("new", how == 3)
             }
-            assert (try store.write(b, 64 << 20)) is .Err(e) && e.message.contains("segment 1 at byte $at")
+            assert (try store.write(b, 64 << 20)) is .Err(e) && e.message.contains("segment $id at byte $at")
         }
         std.sys.Fs.write(name, whole)?
         let store = Store.open("db")?
