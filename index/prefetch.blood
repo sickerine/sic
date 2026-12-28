@@ -18,22 +18,37 @@ priv fn Generation.slow(st: Generation) -> bool {
     std.perf.now_ns() - began > 8000
 }
 
-// Parts of small segments that a search is about to need are asked for as a whole, up to so many bytes of all segments. Reading them
-// takes less than waiting for one page to learn where the next one is.
+// Of a small index a search asks for whole parts at once, up to so many bytes. Reading them takes less than waiting for one page to learn
+// where the next one is. All segments are looked up together, so that only helps if a part is small in all of them.
 priv const SMALL_PARTS: u64 = 1 << 20
-priv const SMALL_PART: u64 = 256 << 10
 
-fn Read.small(r: Read) -> bool { r.end > r.start && r.end - r.start <= SMALL_PART }
+// What a search goes through step by step, the longest way first: the words, the places of the records, where fields end and how long
+// they are, and which words begin a field.
+priv fn Sections.steps(r: Sections, k: u64) -> (u64, u64) {
+    if k == 0 { (r.entries, r.end) } else if k == 1 { (r.table, r.columns) } else if k == 2 { (r.counts, r.lists) } else { (r.words, r.counts) }
+}
+
+// Which of these parts to ask for as a whole. Records are only shown where a page is asked for, and without positions nothing is ranked.
+priv fn Generation.small_parts(st: Generation, page: bool, ranks: bool) -> [bool; 4] {
+    let (small, budget) = ([false; 4], SMALL_PARTS)
+    for k in 0..4u64 {
+        if (k == 1 && !page) || (k > 1 && !ranks) { continue }
+        let total = 0u64
+        for f in st.files { let (start, end) = f.sections.steps(k); total += end - start }
+        if total <= budget { small[k] = true; budget -= total }
+    }
+    small
+}
 
 // Finds out whether pages are missing after one took long, at places that nobody has asked for yet. Meanwhile the disk reads what was.
-fn Generation.confirm(st: Generation, mut a: Ahead) needs { std.sys.Fs } {
+fn Generation.confirm(st: Generation, whole: bool, mut a: Ahead) needs { std.sys.Fs } {
     if !std.os.linux() || st.files.is_empty() { return }
     for _ in 1..ENOUGH {
         let now = std.perf.now_ns() >> 4
         let r = st.files[now % st.files.len()].sections
         let heads = st.files[now % st.files.len()].heads_size()
-        // The heads of a small segment were asked for as a whole.
-        let (from, size) = if heads > SMALL_PART { (r.heads, heads) } else { (r.lists, r.entries - r.lists) }
+        // The heads of a small index were asked for as a whole.
+        let (from, size) = if !whole { (r.heads, heads) } else { (r.lists, r.entries - r.lists) }
         if size == 0 { continue }
         if a.watch.sees(st.files[now % st.files.len()].file.view_of(), from + (now * 4096 + now) % size) { break }
     }
@@ -245,30 +260,22 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
     let st = s.state
     let reads: Vec<Read> = []
     let phrases = s.len() >= PAIR_MINIMUM && words.any({ term => term.follows })
-    // The segments whose spellings are asked for as a whole.
-    let whole = Vec.filled<bool>(s.segments(), false)
-    let budget = SMALL_PARTS
+    let small = st.small_parts(page != 0, positions)
     for stage in [Stage.Heads, Stage.Spellings, Stage.Lists] {
         for i in 0..s.segments() {
             let r = st.files[i].sections
             if stage is .Heads {
-                let own: Vec<Read> = [Read { piece: i, start: r.entries, end: r.end }]
-                // Records are only shown where a page is asked for.
-                if page != 0 { own.push(Read { piece: i, start: r.table, end: r.columns }) }
-                // Where the fields end, for ranking.
-                if positions && r.layout.columns != 0 { own.push(Read { piece: i, start: r.layout.spans, end: r.layout.rest }) }
-                for k in 0..own.len() {
-                    if !own[k].small() || own[k].end - own[k].start > budget { continue }
-                    budget -= own[k].end - own[k].start
-                    reads.push(own[k])
-                    if k == 0 { whole[i] = true }
-                    else if k == own.len() - 1 && positions { reads.push(s.segment(i).field_names(i)) }
+                for k in 0..4u64 {
+                    if !small[k] { continue }
+                    let (start, end) = r.steps(k)
+                    reads.push(Read { piece: i, start, end })
+                    if k == 2 && r.layout.columns != 0 { reads.push(s.segment(i).field_names(i)) }
                 }
-                if words.any({ t => t.word.len() <= 4 }) {
+                if !small[3] && words.any({ t => t.word.len() <= 4 }) {
                     reads.push(Read { piece: i, start: r.words, end: std.num.min(r.words + 8192, r.counts) })
                 }
                 let table = st.files[i].anchors.view_of()
-                if table.len() <= 16 || whole[i] { continue }
+                if table.len() <= 16 || small[0] { continue }
                 for term in words {
                     if term.word.is_empty() { continue }
                     let (from, to) = anchor_range(table, term.word, false)
@@ -308,7 +315,7 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                         let (from, to) = entry.range(d, r.counts - r.words)
                         reads.push(Read { piece: i, start: r.words + from, end: r.words + to })
                     }
-                    if whole[i] { continue }
+                    if small[0] { continue }
                     let (first, end) = d.blocks_for(term.word, term.prefix && starts is .None)
                     let at = d.offsets(first)[0]
                     reads.push(Read { piece: i, start: r.words + at, end: r.words + std.num.min(at + MOST_SPELLINGS, d.offsets(end)[0]) })
@@ -328,7 +335,7 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
             // One page took long, so most likely these are missing too. If not, asking for them takes microseconds.
             if !a.cold && a.watch.late == 1 {
                 st.request(mut reads, a.most, 4096)
-                st.confirm(mut a)
+                st.confirm(small[0], mut a)
                 if a.cold { reads.clear() }
             }
         }
