@@ -91,6 +91,24 @@ Milliseconds over HTTP: the middle, the 95th of 100 and the worst. 200 questions
 
 *Asked once*: a server that has just answered 300 other questions, whose files are then all taken out of memory. After that each question is asked a single time, so later ones find some of the files in memory that earlier ones read. This is closest to what a person sees, but each time is a single one, and those of the same kind measured again differed by up to 2.4 times in the middle (NEAR: 7.5 and 18.0 ms for sic, 19.1 and 13.9 for Elasticsearch). So don't read much into differences below that. *Nothing in memory*: all files taken out before each of 50 questions. *Files in memory*: for each question the middle of five rounds.
 
+## With other forms of the words
+
+The same three numbers, files in memory, for searches with `"wordForms": true`: words outside of quotes also find their other English forms. sic 66653138, 28 December 2026.
+
+| | searches | Elasticsearch | sic | sic, one core |
+|---|---:|---:|---:|---:|
+| 2 to 4 words joined by AND | 99 | 5.62 / 22.3 / 76.4 | 2.25 / 4.94 / 6.39 | 2.37 / 11.3 / 18.3 |
+| groups of OR joined by AND | 100 | 12.8 / 44.8 / 93.7 | 4.35 / 7.39 / 11.9 | 7.51 / 19.4 / 22.1 |
+| two words with NEAR/3 | 95 | 9.96 / 99.7 / 410 | 3.19 / 17.0 / 31.0 | 3.49 / 79.9 / 192 |
+| search for a review, 5 to 19 terms | 100 | 5.68 / 20.9 / 33.1 | 3.32 / 8.11 / 10.2 | 4.43 / 14.6 / 42.1 |
+| search for a review, 20 to 183 terms | 96 | 21.8 / 87.8 / 159 | 8.40 / 23.5 / 45.1 | 15.1 / 76.1 / 180 |
+| the same, only counted | 96 | 16.2 / 69.5 / 146 | 6.41 / 17.4 / 19.6 | 11.2 / 26.5 / 59.3 |
+| the same, newest 100 | 96 | 26.7 / 85.3 / 141 | 15.5 / 27.0 / 33.2 | 18.5 / 39.9 / 80.3 |
+
+- **Elasticsearch was given the same forms, joined by OR**: for each word a `bool` with a `term` for every form that sic found in the index, and `any_of` in NEAR. Phrases in quotes stay exact. So it doesn't look up the forms itself, which sic does within its time. Its `english` analyzer would store stems and need no OR. That's still to be measured.
+- **The number of papers is the same** for every search here. Four more searches for reviews were left out: they have a word that no paper has, and an empty list of forms finds everything in our query for Elasticsearch.
+- **On 4 cores** with 8 threads, for sic also on a single core. The sides ran one after the other instead of taking turns, and others were using the machine's other cores. Of each search the middle of five times counts. The other kinds of searches, asking once, nothing in memory and 16 clients weren't measured with forms.
+
 ## Room and memory
 
 | | Elasticsearch | sic |
