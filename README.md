@@ -4,7 +4,11 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** There is no release, and the format of its files may still change. It can't read Meilisearch's data: give it a folder of its own and load a dump.
+**Don't use it for real work yet.** There is no release, and the format of its files may still change.
+
+**Changing over from Meilisearch 1.60.1:** make a dump there with `POST /dumps`, and start sic with the same master key, a folder of its own and `--import-dump FILE`. It can't read Meilisearch's own files.
+Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](conformance/not-tested.md#4-where-sic-differs-on-purpose).
+A dump of 1 million papers took sic 25 s, 0.4 GB of memory of its own and at most 1.3 GB of disk, and Meilisearch 187 s, 5.3 GB and 24 GB (medians of three).
 
 <!-- short -->
 | 100,000 papers | Meilisearch 1.60.1 | sic | sic is |
@@ -221,6 +225,7 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 | the same with a filter | **3.4× faster** | **1.9× faster** | **2.2× faster** |
 | the same, newest 100 | **2.8× faster** | 1.1× slower | **2.7× faster** |
 | searches of other databases | **3.4× faster** | 1.7× slower | **3.2× faster** |
+| a phrase of two words, none stored as a pair | **2.6× faster** | – | – |
 
 | sic takes |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -246,6 +251,7 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 | the same with a filter | 5.32 | **1.58** | 18.7 | **5.88** |
 | the same, newest 100 | 13.5 | **4.9** | 47.7 | **12.9** |
 | searches of other databases | 7.54 | **2.19** | 91.7 | **10.4** |
+| a phrase of two words, none stored as a pair | 3.89 | **1.51** | 27.5 | **5.48** |
 
 | nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
@@ -282,7 +288,9 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 </details>
 <!-- end -->
 
-sic c9d9038f, 28 December 2026, both on 8 cores. Elasticsearch was measured in one segment and in the 14 that its load leaves, and the better time of the two counts here. Its memory and disk are those of one segment. sic spreads a warm search over up to 8 cores. On a single one it still wins every median against one segment, and 12 of 13 against the better time: phrases of common words take 124 ms there, in 14 segments 72.
+sic c9d9038f, 28 December 2026, both on 8 cores. Elasticsearch was measured in one segment and in the 14 that its load leaves, and the better time of the two counts here. Its memory and disk are those of one segment. sic spreads a warm search over up to 8 cores. On a single one it still wins every median against one segment, and 12 of 13 against the better time: phrases of common words take 124 ms there, in 14 segments 72. The slow time, which 95 of 100 searches stay under, is ahead of one segment in all 13 kinds as well, but behind the 14, which Elasticsearch searches on several cores, in six: words joined by AND (6.95 ms against 5.63), groups of OR (13.2 against 12.6), NEAR/3 (27.8 against 18.2) and long searches for a review, ranked (34.6 against 20.7), only counted (15.4 against 14.7) or with a filter (29.3 against 18.7).
+
+The last row isn't among these 13. sic stores which records have some pairs of very common words side by side, as in `of the`, and finds such phrases quicker. So we also drew 200 phrases of two words from titles at random, none of them stored that way, and asked them with files in memory, Elasticsearch in one segment only. On 8 cores sic is quicker with 199 of them. On one core it's quicker with 186, and typically takes 2.06 ms against 3.89, but its slow time is no better: 28.2 ms against 27.5, or 20.6 if Elasticsearch stops counting at 10,000 records.
 
 With nothing in memory Elasticsearch leads in 9 of 13 kinds, most in NEAR, where sic reads five times as much from the disk. Those times come from 50 searches a kind, and all of *phrases of common words* from 12. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](bench/boolean.md). There are also the worst times, the slowest phrases and how all this was measured.
 
