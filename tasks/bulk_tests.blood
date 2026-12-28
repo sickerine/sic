@@ -1,0 +1,97 @@
+namespace sic.tasks
+
+/// What a task's details say under a name.
+priv fn detail(e: Engine, uid: u32, name: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Error } {
+    let v: std.json.Value = std.json.Value.parse(e.task(uid, Access {})?) ?? .Null
+    value_of(value_of(v, "details") ?? .Null, name)
+}
+
+test "edits and deletions by filter leave what doing them one by one does, for few and many documents" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data", memory: [16u64 << 20, 256 << 20][r.below(2)] })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("filterableAttributes", texts(["y"]))]), reset: false, new_index: true }, .None)?
+        // Many are more than one packed piece.
+        let (count, filling): (u64, str) = if seed % 4 == 0 { (4000, "word ".repeat(120)) } else { (1 + r.below(300), "word") }
+        // The y and n of each document by its id.
+        let left: Map<u64, (u64, u64)> = Map.new()
+        let next: u64 = 0
+        let checks: Vec<(u32, str, u64)> = []
+        for round in 0..6 {
+            for _ in 0..1 + r.below(3) {
+                let y: u64 = r.below(10)
+                let uid: u32 = e.next_uid()
+                match if round == 0 { 0 } else { r.below(4) } {
+                    0 => {
+                        let lines: str = ""
+                        let some: u64 = if next == 0 { count } else { 1 + r.below(40) }
+                        for _ in 0..some {
+                            let id: u64 = if next > 0 && r.below(3) == 0 { r.below(next) } else { next += 1; next - 1 }
+                            let v: u64 = r.below(10)
+                            left.insert(id, (v, 0))
+                            lines.push("{\"id\":$id,\"y\":$v,\"n\":0,\"t\":\"$filling\"}\n")
+                        }
+                        let file: str = e.new_file()
+                        std.sys.Fs.write_atomic(file, std.bytes.of_str(lines)) catch { x => fail from_io(x) }
+                        let _ = e.enqueue(.Add { index: "films", file, count: some, primary: .None, partial: false, create: true, new_index: true }, .None)?
+                    },
+                    1 => {
+                        let n: u64 = left.len()
+                        left.retain { _, d => d.0 >= y }
+                        // Among additions a filter finds what was there before the batch, and counts that.
+                        while e.step()? { }
+                        checks.push((e.next_uid(), "deletedDocuments", n - left.len()))
+                        let _ = e.enqueue(.DeleteBy { index: "films", filter: text("y < $y") }, .None)?
+                    },
+                    2 => {
+                        let keys: Vec<str> = ["${r.below(next + 1)}", "${r.below(next + 1)}"]
+                        for k in keys { let _ = left.remove(std.num.parse_u64(k) ?? 0) }
+                        let _ = e.enqueue(.Delete { index: "films", keys }, .None)?
+                    },
+                    _ => {
+                        let least: u64 = r.below(10)
+                        let all: bool = r.below(2) == 0
+                        while e.step()? { }
+                        let n: u64 = 0
+                        for (id, d) in left.entries() {
+                            if !all && d.0 < least { continue }
+                            n += 1
+                            if d.0 == y { let _ = left.remove(id) } else if d.0 != 9 { left.insert(id, (d.0, d.1 + 1)) }
+                        }
+                        checks.push((e.next_uid(), "editedDocuments", n))
+                        let function: str = "if doc.y == $y { doc = () } else if doc.y != 9 { doc.n += 1 }"
+                        let _ = e.enqueue(.Edit { index: "films", filter: if all { .None } else { .Some(text("y >= $least")) }, context: .None, function }, .None)?
+                    },
+                }
+            }
+            while e.step()? { }
+            let want: Vec<(str, str)> = [("$id", "{\"id\":$id,\"n\":${d.1},\"t\":\"$filling\",\"y\":${d.0}}") for (id, d) in left.entries()]
+            want.sort_by { a, b => a.0.cmp(b.0) }
+            assert contents(e, "films")? == want
+        }
+        for (uid, name, n) in checks { assert detail(e, uid, name)? == .Some(number(n)) }
+        assert !is_there("/data/scratch")
+    }
+}
+
+test "an edit that makes one document wrong fails and leaves all as they were" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("filterableAttributes", texts(["_geo"]))]), reset: false, new_index: true }, .None)?
+        for id in 1..4u64 { send(e, "films", id, "word")? }
+        while e.step()? { }
+        let before = contents(e, "films")?
+        let uid: u32 = e.next_uid()
+        let _ = e.enqueue(.Edit { index: "films", filter: .None, context: .None, function: "if doc.id == 2 { doc._geo = \"nowhere\" } else if doc.id == 1 { doc = () } else { doc.text = \"other\" }" }, .None)?
+        while e.step()? { }
+        assert contents(e, "films")? == before
+        let task: std.json.Value = std.json.Value.parse(e.task(uid, Access {})?) ?? .Null
+        assert member_text(task, "status") == "failed"
+        let error: std.json.Value = value_of(task, "error") ?? .Null
+        assert member_text(error, "code") == "invalid_document_geo_field"
+        assert member_text(error, "message") == "Index `films`: The `_geo` field in the document with the id: `\"2\"` is not an object. Was expecting an object with the `_geo.lat` and `_geo.lng` fields but instead got `\"nowhere\"`."
+        assert !is_there("/data/scratch")
+    }
+}
