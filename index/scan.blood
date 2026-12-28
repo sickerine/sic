@@ -25,23 +25,25 @@ struct Extent {
     // The rows from the first that's wanted until before the limit.
     first: u32
     limit: u32
+    // The removed rows, which are left out. Without them they come too, for `strike` to take them out.
+    dead: [u64]
 }
 
 /// The rows of the documents from `start` until before `end`.
 fn Segment.extent(s: Segment, start: u32, end: u64) -> Extent {
     let limit = if end == END_DOC { s.docs } else { s.lower_bound(end.to_u32()) }
-    Extent { segment: s, words: s.words(), dense: s.dense(), first: s.lower_bound(start), limit }
+    Extent { segment: s, words: s.words(), dense: s.dense(), first: s.lower_bound(start), limit, dead: s.removed() }
 }
 
 @inline
 fn Extent.is_empty(x: Extent) -> bool { x.first >= x.limit }
 
-/// Which of the 64 rows from `row` on are in it and not among the removed ones.
+/// Which of the 64 rows from `row` on are in it and not left out.
 @inline
-fn Extent.rows(x: Extent, row: u64, dead: [u64]) -> u64 {
+fn Extent.rows(x: Extent, row: u64) -> u64 {
     let (first, limit) = (x.first.to_u64(), x.limit.to_u64())
     if row >= limit || row + 64 <= first { return 0 }
-    let some = ~removed_from(dead, row)
+    let some = ~removed_from(x.dead, row)
     if row < first { some &= std.u64.MAX << (first - row) }
     if row + 64 > limit { some &= std.u64.MAX >> (row + 64 - limit) }
     some
@@ -114,13 +116,13 @@ fn removed_from(dead: [u64], row: u64) -> u64 {
 // Neither the positions nor the occurrence counts are needed for a bitmap.
 // Where no document number is missing an on-disk bitmap can go straight into
 // the result, without the removed rows: another segment may have set the same bits.
-// The bits are the documents from `base` on. With `raw` the removed rows come too, for `Extent.strike` to take them out.
-fn List.bitmap(l: List, x: Extent, base: u64, mut result: [u64], whole: bool, raw: bool = false) {
+// The bits are the documents from `base` on.
+fn List.bitmap(l: List, x: Extent, base: u64, mut result: [u64], whole: bool) {
     let (s, b, first, limit, dense) = (x.segment, x.words, x.first, x.limit, x.dense)
     if l.single {
         let at = l.docs
         let row = read_var(b, mut at).to_u32()
-        if row >= first && row < limit && (raw || s.alive(row)) {
+        if row >= first && row < limit && (x.dead.is_empty() || s.alive(row)) {
             let bit = s.number(row, dense).to_u64() - base
             result[bit >> 6] |= 1u64 << (bit & 63)
         }
@@ -128,9 +130,6 @@ fn List.bitmap(l: List, x: Extent, base: u64, mut result: [u64], whole: bool, ra
     }
     let rows: [u32; 128] = [0; 128]
     let c = l.cursor(0)
-    // Where none was removed there's nothing to ask about either.
-    let raw = raw || !s.has_deletions()
-    let dead: [u64] = if raw { [] } else { s.removed() }
     for block in l.jump(b, 0, first)..l.blocks() {
         c.next = block * POSTING_BLOCK
         let bytes = c.block(b, false)
@@ -142,7 +141,7 @@ fn List.bitmap(l: List, x: Extent, base: u64, mut result: [u64], whole: bool, ra
             let at = c.at
             let offset = row.to_u64()
             while bytes != 0 && offset < limit.to_u64() {
-                let bits = chunk(b, mut at, mut bytes) & x.rows(offset, dead)
+                let bits = chunk(b, mut at, mut bytes) & x.rows(offset)
                 if offset >= first.to_u64() && offset + 64 <= limit.to_u64() && s.together(offset.to_u32(), offset.to_u32() + 63) {
                     mask_chunk(mut result, s.number(offset.to_u32(), dense).to_u64() - base, bits)
                 } else {
@@ -161,7 +160,7 @@ fn List.bitmap(l: List, x: Extent, base: u64, mut result: [u64], whole: bool, ra
             let last = std.num.min(limit.to_u64(), row.to_u64() + n)
             while k < last {
                 let count = std.num.min(64u64, last - k)
-                mask_chunk(mut result, s.global(k.to_u32()).to_u64() - base, (std.u64.MAX >> (64 - count)) & ~removed_from(dead, k))
+                mask_chunk(mut result, s.global(k.to_u32()).to_u64() - base, (std.u64.MAX >> (64 - count)) & ~removed_from(x.dead, k))
                 k += count
             }
             continue
@@ -171,7 +170,7 @@ fn List.bitmap(l: List, x: Extent, base: u64, mut result: [u64], whole: bool, ra
         // Where no document number is missing they're all as far from their rows as the first.
         if dense || s.together(rows[i], rows[end - 1]) {
             let ahead = s.number(rows[i], dense).to_u64() - rows[i].to_u64()
-            if raw {
+            if x.dead.is_empty() {
                 for row in rows[i..end] {
                     let bit = row.to_u64() + ahead - base
                     result[bit >> 6] |= 1u64 << (bit & 63)
@@ -185,7 +184,7 @@ fn List.bitmap(l: List, x: Extent, base: u64, mut result: [u64], whole: bool, ra
             continue
         }
         for row in rows[i..end] {
-            if raw || s.alive(row) {
+            if x.dead.is_empty() || s.alive(row) {
                 let bit = s.number(row, false).to_u64() - base
                 result[bit >> 6] |= 1u64 << (bit & 63)
             }
@@ -266,7 +265,7 @@ priv fn selection(bits: [u64], bit: u64) -> u64 {
 // Calls `hit` for each live row of the extent, or only for those in `bits`, which are the documents from `base` on.
 fn Cursor.scan(mut c: Cursor, x: Extent, base: u64, bits: [u64],
     mut rows: [u32; 128], exclude: u8 = 0, hit: (Cursor, Segment) -> ()) {
-    let (s, b, first, limit, dense, dead) = (x.segment, x.words, x.first, x.limit, x.dense, x.segment.removed())
+    let (s, b, first, limit, dense) = (x.segment, x.words, x.first, x.limit, x.dense)
     if c.list.single {
         let at = c.list.docs
         c.row = read_var(b, mut at).to_u32()
@@ -291,7 +290,7 @@ fn Cursor.scan(mut c: Cursor, x: Extent, base: u64, bits: [u64],
             while bytes != 0 {
                 if offset >= limit.to_u64() { return }
                 let word = chunk(b, mut at, mut bytes)
-                let keep = word & x.rows(offset, dead)
+                let keep = word & x.rows(offset)
                 if bits.len() != 0 && offset >= first.to_u64() && offset + 64 <= limit.to_u64() && s.together(offset.to_u32(), offset.to_u32() + 63) {
                     keep &= selection(bits, s.global(offset.to_u32()).to_u64() - base)
                 }
