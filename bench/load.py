@@ -20,10 +20,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, HERE + "/engines"]
-WORK = os.environ.setdefault("WORK", os.path.expanduser("~/.cache/sic/work/engines"))
+if "WORK" in os.environ:
+    os.environ.setdefault("ENGINES", os.environ["WORK"] + "/app")  # where setup.sh puts them
+from engines import APPS, ENGINES
+WORK = os.environ.setdefault("WORK", os.path.dirname(APPS))
 DATA = os.environ.get("DATA", WORK + "/data")
 import bench, flat, machine, same
-from engines import APPS, ENGINES
 
 SET, NAMES = "hackernews", ("meilisearch", "elasticsearch", "sic")
 # The files that Meilisearch's own measurements use.
