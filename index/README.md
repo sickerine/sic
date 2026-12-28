@@ -24,7 +24,7 @@ none of it. Searches borrow the snapshot. It remains valid across writes and eve
 store. A snapshot and its segment views must stay together with any cursors made from them.
 
 - `Store.open(dir: str) -> Store` and `store.snapshot() -> Snapshot` need `std.sys.Fs`, fail with `sic.index.Error`.
-- `Store.open_logged(dir: str, records: [std.bytes.Bytes]) -> Store` is for a caller with a log of its own, and spares
+- `Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false) -> Store` is for a caller with a log of its own, and spares
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
@@ -52,7 +52,9 @@ store. A snapshot and its segment views must stay together with any cursors made
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
   cancellation of the current write, which fails with `aborted` before publication.
 - Leave `b.primary` unset to keep the current key or infer it from the first object.
-  `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed.
+  `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed. If only columns are to come
+  or go, it writes each segment once more with the same keys, documents, words and vectors, and reads the documents
+  only for the new columns. See [recolumn.blood](recolumn.blood).
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
@@ -114,7 +116,7 @@ s.prefetch_model(all: bool = true)                    // The whole model for a l
 ```
 
 `prefetch_model` starts the reads for decoding hits while the search is still ranking them. `prefetch_documents` requests
-the records once their numbers are known. Both only ask the kernel and never change what a search finds. Where one read tells the place of the next,
+the records once their numbers are known. They only ask the kernel and never change what a search finds. Opening an index does the same for what it checks. Where one read tells the place of the next,
 they do one step for all words in all segments before the next step, and ask for at most 128 MB in one. `sic.rank.ahead` says which of the first
 three a search needs.
 
@@ -159,6 +161,7 @@ p.may_start(s: Snapshot, w: Window, field: u16) -> bool
 p.possible_whole(s: Snapshot, w: Window) -> Vec<u64>
 p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
 p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0) -> Vec<u64>
+p.might_fill(s: Snapshot, w: Window, field: Option<u16>, at: u64, count: u64, mut bits: Vec<u64>)
 p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool, bits: [u64] = [], last: u16 = 0) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
@@ -230,8 +233,10 @@ at position zero in any field. Two different occurrences can supply these,
 even when one is a prefix extension. `starts_in` checks both conditions
 exactly, optionally accepting positions up to and including `max`.
 `possible_whole` keeps blocks that may contain a match in a one-word
-field. Pass candidate sets to `counted` to check the fields and positions
-of the surviving rows.
+field. `might_fill` checks the offsets and first field span for the requested
+position, field length and optional field. A different occurrence can
+supply each one. It leaves the mask alone for several spellings in one
+piece. Pass the survivors to `counted` for their fields and positions.
 
 For lists of at least 128 documents, SEG8 uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
@@ -341,12 +346,14 @@ server, and a join copies the damage. Shared files and the manifest have one.
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
 A table cannot change while any lists depend on it. Each detail file belongs
-to one segment and is published in the same manifest with its checksum.
+to one segment and is published in the same manifest with its checksum, which
+covers those of its blocks. Opening it doesn't read the rest.
 A small commit leaves its syncs to the caller's log too, and room for a
 merge counts it. Segments with such lists start with SEV8 and NUV8, which
 older versions refuse to open; all others are as they were.
 Updates with unchanged text reuse both records. A merge drops removed
-rows in both files in the same order. For these vectors the document
+rows in both files in the same order, and gives a segment that outgrew the
+shared lists its own. For these vectors the document
 reader returns empty component lists internally. The server regenerates
 the actual values from the stored document only when requested.
 `s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
