@@ -343,7 +343,7 @@ class Ended(Exception):
 
 def signature(step, found, real):
     """What two failures share if they're likely to be the same."""
-    path = "/".join("*" if part in ("a", "b") else part for part in step["path"].split("/")[:5])
+    path = "/".join("*" if len(part) == 1 else part for part in step["path"].split("/")[:5])
     where = found[0][0]
     parts = [part.split("[")[0] for part in where.split(".")]
     if "hits" in parts:
@@ -358,7 +358,7 @@ def signature(step, found, real):
 
 
 def read_known(path=Path(__file__).resolve().parent / "known.txt"):
-    """The entries of known.txt: (name, where, asks, [before, ...]) each."""
+    """The entries of known.txt: (name, where, asks, [before, ...], [one, ...]) each."""
     entries = []
     for line in path.read_text().splitlines():
         if line.startswith("  "):
@@ -367,9 +367,9 @@ def read_known(path=Path(__file__).resolve().parent / "known.txt"):
         elif line.strip() and not line.startswith("#"):
             entries.append((line.split(":")[0], {}))
     for name, lines in entries:
-        if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before"} or len(lines["where"]) + len(lines["asks"]) != 2:
-            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before")
-    return [(name, lines["where"][0], lines["asks"][0], lines.get("before", [])) for name, lines in entries]
+        if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before", "one"} or len(lines["where"]) + len(lines["asks"]) != 2:
+            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before and one")
+    return [(name, lines["where"][0], lines["asks"][0], lines.get("before", []), lines.get("one", [])) for name, lines in entries]
 
 
 KNOWN = read_known()
@@ -379,7 +379,10 @@ def known(steps, found=()):
     """The name of the known difference that fits the last of some requests, if one does. Only what's left of a case
     that was made small tells for sure. Without `found` it tells whether the case may turn out to be a known one."""
     *earlier, last = [json.dumps(step, ensure_ascii=False) for step in steps]
-    for name, where, asks, before in KNOWN:
+    told = [f"{place}: {json.dumps(real)} -> {json.dumps(ours)}" for place, real, ours in found]
+    for name, where, asks, before, ones in KNOWN:
+        if found and not all(any(one.search(line) for line in told) for one in ones):
+            continue
         if asks.search(last) and all(where.search(place) for place, *_ in found) and all(any(one.search(step) for step in earlier) for one in before):
             return name
     return None
@@ -522,13 +525,16 @@ def everywhere(steps):
 
 def is_question(step):
     last = step["path"].rstrip("/").split("/")[-1]
-    return step["method"] == "GET" or last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
+    return step["method"] == "GET" or step["method"] == "POST" and last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
 
 
 def candidates(steps):
-    for at in range(len(steps) - 1):
-        yield steps[:at] + steps[at + 1 :]
     last = steps[-1]
+    size = len(steps) // 2
+    while size:
+        for at in range(0, len(steps) - 1, size):
+            yield [*steps[:at], *steps[at + size : -1], last]
+        size //= 2
     for name in ("body", "query"):
         if isinstance(last.get(name), dict):
             for key in last[name]:
@@ -558,7 +564,8 @@ def describe(steps, found, real, other, most=2000):
     for step in steps:
         query = "?" + urllib.parse.urlencode(step["query"]) if step.get("query") else ""
         body = short(step["body"], most) if "body" in step else short(step.get("text", ""), most)
-        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}")
+        more = "".join(f" {name}={short(value)}" for name, value in step.items() if name not in ("method", "path", "query", "body", "text", "type", "to"))
+        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}{more}")
     for path, expected, got in found[:8]:
         lines += [f"    {path}", f"      expected {short(expected)}", f"      got      {short(got)}"]
     if len(found) > 8:

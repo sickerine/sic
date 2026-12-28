@@ -149,6 +149,17 @@ must also reach the cap on total hits after filtering. With trailing
 drops the first word alone can reach that cap. With `all` it takes the
 intersection. A count with no page needs only the second check.
 
+Otherwise start at the word with the fewest documents and go through the
+others. Edits, joins and splits of a word are looked up only when one of
+the documents left lacks it as typed. When that doesn't fill the page,
+drop the last word and do it again. Once every word is looked up, all
+shorter paths that go through the same documents are found in one pass.
+With more than 256 documents per window or 32,768 in all to go through,
+look up the rest too and use the walk over all windows. All this is only
+for searches that may drop words and whose first word as typed is in enough
+documents to reach the cap on total hits. Otherwise its spellings have to
+be counted anyway.
+
 For sparse matches, start with the cheapest word that every winning path
 has to cover. Include each join that spans it and the rarer half of each
 split. Use the resulting sorted document numbers as the bits of the
@@ -202,6 +213,26 @@ in the words bucket until the typo rule. If each winner has the minimum
 edit cost, the spelling class of every term is fixed. For more expensive
 winners, the regular evaluator keeps the tie together for exactness.
 
+With joins, splits or quotes several paths can win, and reading each
+document for each rule took seconds. How many words a document lacks and
+how many typos it has only depends on its own words, so `levels.blood`
+finds both as sets, a window at a time: each document takes the first
+path of those that lack the fewest words, and the edits of its cheapest
+one. What's left is one group after the other in which all documents tie.
+Most have a single path, and then a scan keeps the page. The others go
+through one more rule at a time. Its costs split the group, and only
+the paths that win for some document count for the rules after that.
+For proximity the last six bits of the positions give the least a document
+can cost, so those that can't get on the page aren't scored.
+
+With distinct values the first look only takes hits whose rank is up to
+themselves. If that's not enough, `apart.blood` goes through the same
+groups from the best one down. Once a group is done, everything with a
+value of one of its hits is taken out of the groups after it, so the
+rules see only the paths of documents that are left. A sort takes the
+first ones from its column. It ends where the page is full and all that
+are equal to the last hit have shown their values, which the total needs.
+
 When the cheapest spellings leave the page short after dropping words,
 keep all paths that won the words rule. A frequency tie needs these
 paths from the start because they can omit different words. Exclude
@@ -228,6 +259,17 @@ For two words with a sort right after field rank, first read only the
 documents with both words in the best field. A full page of neighbours
 among them can't be beaten by the others. An eighth of the first 65,536
 rows shows whether it's likely to fill; if not, read all matches as usual.
+
+Common words often stand side by side in the first few rows already. So
+a pair that has had no such try reads the first 64 rows for each hit
+wanted, then four times as many, and so on, before whole windows. As soon
+as the page is full of neighbours, the filters for a full page apply to
+the rows that are left.
+
+A phrase on its own does the same. Its first word alone decides field and
+position, and every match counts up to the cap. After that, once the page
+is full of first words that are in the best field and at the start of any,
+only rows with such a first word are read.
 
 When only a whole field can improve the last hit, check the field
 lengths of the rarest literal. Every literal must occur in that field.

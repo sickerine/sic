@@ -115,6 +115,8 @@ enum Counts {
     Each { counts: Vec<u32> }
     /// Only those that are in any, in order.
     Some { places: Vec<u32>, counts: Vec<u32> }
+    /// Four bits for each place. 15 says that it's among the few with a count of their own.
+    Small { bits: Vec<u64>, places: Vec<u32>, counts: Vec<u32> }
     /// Those of all documents, which the column knows, but for some that have been removed.
     Whole { removed: Box<Counts> }
 }
@@ -127,12 +129,19 @@ fn Counts.at(x: Counts, c: sic.index.Column, p: u32, mut w: sic.index.Walk) -> u
             let i = lower_bound(places, p.to_u64())
             if i < places.len() && places[i] == p { counts[i] } else { 0 }
         }
+        .Small { bits, places, counts } => {
+            let n = small_at(bits, p)
+            if n < 15 { n } else { counts[lower_bound(places, p.to_u64())] }
+        }
         .Whole(removed) => {
             step_to(c, p, mut w)
             w.count - removed.view().at(c, p, mut w)
         }
     }
 }
+
+@inline
+fn small_at(bits: [u64], p: u32) -> u32 { ((bits[(p >> 4).to_u64()] >> ((p & 15) * 4)) & 15).to_u32() }
 
 /// Whether all documents with the value have been removed.
 fn is_gone(removed: Counts, c: sic.index.Column, p: u32) -> bool {
@@ -163,6 +172,15 @@ fn Counts.next(x: Counts, c: sic.index.Column, p: u32, end: u32) -> u32 {
             let i = lower_bound(places, p.to_u64())
             if i < places.len() && places[i] < end { places[i] } else { end }
         }
+        .Small { bits, .. } => {
+            let q = p
+            while q < end {
+                let x = bits[(q >> 4).to_u64()] >> ((q & 15) * 4)
+                if x != 0 { return std.num.min(end, q + (x.trailing_zeros() / 4).to_u32()) }
+                q = (q | 15) + 1
+            }
+            end
+        }
     }
 }
 
@@ -180,6 +198,11 @@ fn Counts.end(x: Counts, c: sic.index.Column, end: u32) -> u32 {
             q
         }
         .Some { places, .. } => places[lower_bound(places, end.to_u64()) - 1] + 1
+        .Small { bits, .. } => {
+            let q = end
+            while small_at(bits, q - 1) == 0 { q -= 1 }
+            q
+        }
     }
 }
 
@@ -273,8 +296,15 @@ fn Rule.touches(r: Rule, pattern: str) -> bool {
 /// Counts the values of the fields that `patterns` ask for in the documents that were found. They are asked for
 /// from several threads, and maybe twice.
 pub fn Rules.count<C: Documents + std.Shareable>(r: Rules, s: sic.index.Snapshot, faceting: Faceting, patterns: [str], found: C) -> Vec<Facet> needs { std.tasks.Tasks } fails { sic.index.Error } {
+    r.count_in(s, faceting, patterns, found, ROOMY)?
+}
+
+/// Tables of more values than this in all are made smaller, which takes about a tenth longer.
+priv const ROOMY: u64 = 32 << 20
+
+fn Rules.count_in<C: Documents + std.Shareable>(r: Rules, s: sic.index.Snapshot, faceting: Faceting, patterns: [str], found: C, roomy: u64) -> Vec<Facet> needs { std.tasks.Tasks } fails { sic.index.Error } {
     let wanted = r.wanted(s, faceting, patterns)?
-    let (counts, total) = counted(s, wanted, faceting.most, found)
+    let (counts, total) = counted(s, wanted, faceting.most, found, roomy)
     [facet(s, wanted[i], columns_of(s, wanted[i].field), counts[i], total, faceting.most, found) for i in 0..wanted.len()]
 }
 
@@ -287,7 +317,7 @@ fn columns_of(s: sic.index.Snapshot, field: u16) -> Vec<Open> {
 
 /// In how many documents that were found each value of each of the columns of some fields is, and how many were found. After the
 /// first `most` texts of a column others may be left out if only the first ones are wanted.
-fn counted<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted], most: u64, found: C) -> (Vec<Vec<Counts>>, u64) needs { std.tasks.Tasks } {
+fn counted<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted], most: u64, found: C, roomy: u64 = ROOMY) -> (Vec<Vec<Counts>>, u64) needs { std.tasks.Tasks } {
     let known = found.known(s)
     if known is .Few(all) {
         let rows: Vec<Vec<u32>> = [rows_of(s.segment(j), all) for j in 0..s.segments()]
@@ -307,9 +337,12 @@ fn counted<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted]
             let first = if wanted[i].order == .Alpha { enough_places(c, most, share) } else { 0u32 }
             // Reading a value of the dictionary takes as long as counting some twenty documents.
             let saved = (share * 2.0 - 1.0) * c.docs.to_f64()
-            parts.push(Part { wanted: i, segment: j, values: c.values, first, rest: first == 0 && saved > c.values.to_f64() * 20.0 })
+            parts.push(Part { wanted: i, segment: j, values: c.values, first, rest: first == 0 && saved > c.values.to_f64() * 20.0, tight: false })
         }
     }
+    let all = 0u64
+    for p in parts { all += p.values.to_u64() }
+    if all > roomy { for i in 0..parts.len() { parts[i].tight = true } }
     let done: Vec<Counts> = [.Each([]) for _ in parts]
     let (left, total) = ([i for i in 0..parts.len()], 0u64)
     while true {
@@ -319,9 +352,9 @@ fn counted<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted]
         for k in 0..left.len() {
             let i = left[k]
             let p = parts[i]
-            if p.first == 0 { done[i] = .Each(std.mem.take(mut t.counts[k])); continue }
+            if p.first == 0 { done[i] = std.mem.replace(mut t.counts[k], .Each([])); continue }
             let .Some(c) = open(s.segment(p.segment), wanted[p.wanted].field) else { continue }
-            if first_places(c, p.first, t.counts[k], most) is .Some(some) { done[i] = some; continue }
+            if t.counts[k] is .Each(all) { if first_places(c, p.first, all, most) is .Some(some) { done[i] = some; continue } }
             parts[i].first = if p.first.to_u64() * 32 > c.values.to_u64() { 0 } else { c.last(p.first * 4) }
             again.push(i)
         }
@@ -369,7 +402,7 @@ fn removed_rows(s: sic.index.Segment) -> Vec<u32> {
 /// A field's column in a segment, whether only places before `first` are counted, unless that's 0, and whether it's the other
 /// documents that are counted, to subtract them.
 @derive(Copy)
-struct Part { wanted: u64, segment: u64, values: u32, first: u32, rest: bool }
+struct Part { wanted: u64, segment: u64, values: u32, first: u32, rest: bool, tight: bool }
 
 fn Part.counts(p: Part, s: sic.index.Snapshot, wanted: [Wanted]) -> Vec<u32> {
     let n = p.values
@@ -378,9 +411,49 @@ fn Part.counts(p: Part, s: sic.index.Snapshot, wanted: [Wanted]) -> Vec<u32> {
     Vec.filled<u32>(n.to_u64() + 1, 0)
 }
 
+/// What's left of a table when all documents have been counted: only the values that were found, if they're few, and otherwise
+/// four bits for each of very many that are hardly ever found more than 14 times.
+fn Part.finish(p: Part, s: sic.index.Snapshot, wanted: [Wanted], move table: Vec<u32>) -> Counts {
+    if table.is_empty() {
+        if p.first == 0 && !p.rest { return .Some { places: [], counts: [] } }
+        table = p.counts(s, wanted)
+    }
+    if p.first > 0 { return .Each(move table) }
+    if p.rest && open(s.segment(p.segment), wanted[p.wanted].field) is .Some(c) { subtract(c, mut table) }
+    let (n, great) = (0u64, 0u64)
+    for x in table[..p.values.to_u64()] {
+        n += if x > 0 { 1u64 } else { 0u64 }
+        great += if x >= 15 { 1u64 } else { 0u64 }
+    }
+    if n * 16 >= p.values.to_u64() {
+        return if !p.tight || p.values < 16384 || great * 16 >= p.values.to_u64() { .Each(move table) } else { small(table[..p.values.to_u64()], great) }
+    }
+    let (places, counts) = (Vec.with_capacity<u32>(n), Vec.with_capacity<u32>(n))
+    for i in 0..p.values { if table[i.to_u64()] > 0 { places.push(i); counts.push(table[i.to_u64()]) } }
+    .Some { places, counts }
+}
+
+fn small(table: [u32], great: u64) -> Counts {
+    let bits = Vec.filled<u64>((table.len() + 15) / 16, 0)
+    let (places, counts) = (Vec.with_capacity<u32>(great), Vec.with_capacity<u32>(great))
+    for g in 0..bits.len() {
+        let (x, from) = (0u64, g * 16)
+        for i in from..std.num.min(from + 16, table.len()) {
+            let n = table[i]
+            if n >= 15 { places.push(i.to_u32()); counts.push(n); n = 15 }
+            x |= n.to_u64() << ((i - from) * 4).to_u32()
+        }
+        bits[g] = x
+    }
+    .Small { bits, places, counts }
+}
+
 struct Open { segment: u64, column: sic.index.Column }
 
-struct Tallies { found: u64, counts: Vec<Vec<u32>> }
+struct Tallies { found: u64, counts: Vec<Counts> }
+
+/// What a thread counted: a table for each part it met, and those that are finished because no other thread has their segment.
+struct Tables { found: u64, open: Vec<Vec<u32>>, done: Vec<Option<Counts>> }
 
 /// About which part of the documents was found, by a few windows.
 fn usual_share<C: Documents + std.Shareable>(s: sic.index.Snapshot, found: C) -> f64 {
@@ -402,32 +475,40 @@ fn ones(bits: [u64]) -> u64 {
 }
 
 fn tally_all<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted], parts: [Part], found: C) -> Tallies needs { std.tasks.Tasks } {
-    // More threads than this would spend their time on adding up.
-    let (entries, room) = (s.len(), 1u64)
+    // Two threads that share a segment add up their tables. More threads than this would spend their time on that.
+    let entries = s.len()
+    let sizes = Vec.filled<u64>(s.segments(), 1)
     for p in parts {
-        room += (if p.first > 0 { p.first } else { p.values }).to_u64()
+        sizes[p.segment] += (if p.first > 0 { p.first } else { p.values }).to_u64()
         if open(s.segment(p.segment), wanted[p.wanted].field) is .Some(c) { entries += c.entries }
     }
-    let n = std.num.min(std.num.min(std.tasks.Tasks.width(), s.windows()), entries / room + 1)
+    let largest = 1u64
+    for x in sizes { largest = std.num.max(largest, x) }
+    let n = std.num.min(std.num.min(std.tasks.Tasks.width(), s.windows()), entries / largest + 1)
     let threads: Vec<u64> = [i for i in 0..n]
-    let done = std.tasks.par_map(threads) { i => tally(s, wanted, parts, s.windows() * i / n, s.windows() * (i + 1) / n, found) }
-    let sum = Tallies { found: 0, counts: [p.counts(s, wanted) for p in parts] }
-    for t in done {
-        sum.found += t.found
-        for i in 0..parts.len() { for j in 0..t.counts[i].len() { sum.counts[i][j] += t.counts[i][j] } }
-    }
+    let all = std.tasks.par_map(threads) { i => tally(s, wanted, parts, s.windows() * i / n, s.windows() * (i + 1) / n, found) }
+    let sum = Tallies { found: 0, counts: [] }
+    for t in all { sum.found += t.found }
     for i in 0..parts.len() {
-        if !parts[i].rest { continue }
-        if open(s.segment(parts[i].segment), wanted[parts[i].wanted].field) is .Some(c) { subtract(c, mut sum.counts[i]) }
+        let (table, done): (Vec<u32>, Option<Counts>) = ([], .None)
+        for k in 0..all.len() {
+            if all[k].done[i] is .Some(_) { done = std.mem.take(mut all[k].done[i]); break }
+            let more = std.mem.take(mut all[k].open[i])
+            if table.is_empty() { table = move more; continue }
+            for j in 0..more.len() { table[j] += more[j] }
+        }
+        if move done is .Some(x) { sum.counts.push(move x) } else { sum.counts.push(parts[i].finish(s, wanted, move table)) }
     }
     sum
 }
 
-fn tally<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted], parts: [Part], from: u64, to: u64, found: C) -> Tallies {
-    let t = Tallies { found: 0, counts: [p.counts(s, wanted) for p in parts] }
+fn tally<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted], parts: [Part], from: u64, to: u64, found: C) -> Tables {
+    let t = Tables { found: 0, open: [[] for _ in parts], done: [.None for _ in parts] }
     let room = sic.index.Room.new()
     let (bits, run, others) = (Vec.new<u64>(), Vec.new<u8>(), Vec.new<u8>())
     let some: Vec<u8> = []
+    // Whether a segment has nothing before the first window.
+    let mine: Vec<bool> = [s.segment(j).lower_bound(sic.index.Window.new(from).start) == 0 for j in 0..s.segments()]
     for i in from..to {
         let w = sic.index.Window.new(i)
         let any = found.window(s, w, mut bits)
@@ -439,23 +520,30 @@ fn tally<C: Documents + std.Shareable>(s: sic.index.Snapshot, wanted: [Wanted], 
             let none = is_zero(run)
             others.clear()
             for k in 0..parts.len() {
-                if parts[k].segment != j || (none && !parts[k].rest) { continue }
-                let .Some(c) = open(segment, wanted[parts[k].wanted].field) else { continue }
-                if parts[k].first > 0 {
-                    some.clear()
-                    for _ in 0..run.len() { some.push(0) }
-                    c.mark(c.choose_before(parts[k].first), rows.from, rows.len(), mut room, mut some)
-                    for b in 0..run.len() { some[b] &= run[b] }
-                    if !is_zero(some) { c.tally(some, rows.from, rows.len(), mut room, mut t.counts[k]) }
-                    continue
-                }
-                if !parts[k].rest { c.tally(run, rows.from, rows.len(), mut room, mut t.counts[k]); continue }
-                if others.is_empty() { rows.others(run, mut others) }
-                if !is_zero(others) { c.tally(others, rows.from, rows.len(), mut room, mut t.counts[k]) }
+                if parts[k].segment != j { continue }
+                if !none || parts[k].rest { parts[k].count(s, wanted, segment, rows, run, mut others, mut some, mut room, mut t.open[k]) }
+                if mine[j] && rows.end == segment.docs { t.done[k] = .Some(parts[k].finish(s, wanted, std.mem.take(mut t.open[k]))) }
             }
         }
     }
     t
+}
+
+/// Counts the values of some rows, or of the others next to them.
+fn Part.count(p: Part, s: sic.index.Snapshot, wanted: [Wanted], segment: sic.index.Segment, rows: Rows, run: [u8], mut others: Vec<u8>, mut some: Vec<u8>, mut room: sic.index.Room, mut table: Vec<u32>) {
+    let .Some(c) = open(segment, wanted[p.wanted].field) else { return }
+    if table.is_empty() { table = p.counts(s, wanted) }
+    if p.first > 0 {
+        some.clear()
+        for _ in 0..run.len() { some.push(0) }
+        c.mark(c.choose_before(p.first), rows.from, rows.len(), mut room, mut some)
+        for b in 0..run.len() { some[b] &= run[b] }
+        if !is_zero(some) { c.tally(some, rows.from, rows.len(), mut room, mut table) }
+        return
+    }
+    if !p.rest { c.tally(run, rows.from, rows.len(), mut room, mut table); return }
+    if others.is_empty() { rows.others(run, mut others) }
+    if !is_zero(others) { c.tally(others, rows.from, rows.len(), mut room, mut table) }
 }
 
 // ---- values ----
@@ -582,17 +670,20 @@ fn gather_frequent(columns: [Open], counts: [Counts], numbers: bool, most: u64) 
 /// The texts of each column, by their first place and the one after the last, without which none of the `most` most frequent is
 /// missed. Nothing if there's nothing to gain.
 fn frequent_places(columns: [Open], counts: [Counts], most: u64) -> Option<Vec<(u64, u32, u32)>> {
+    // How many would be read otherwise.
     let texts = 0u64
-    for c in columns { texts += (c.column.values - c.column.numbers).to_u64() }
+    for i in 0..columns.len() {
+        texts += match counts[i] { .Some { places, .. } => places.len(), _ => (columns[i].column.values - columns[i].column.numbers).to_u64() }
+    }
     if columns.len() < 2 || most == 0 || most > texts / 64 { return .None }
     // As frequent as the last of them is in one column it is in all.
     let (least, total) = (0u64, 0.0f64)
     let shares: Vec<f64> = []
     for i in 0..columns.len() {
-        let .Each(n) = counts[i] else { return .None }
-        let (all, sum) = (Vec.new<u64>(), 0u64)
-        each_text(columns[i].column, n) { _, _, count => sum += count; all.push(count) }
-        least = std.num.max(least, least_of(all, most))
+        if counts[i] is .Whole(_) { return .None }
+        let (seen, sum) = (Frequencies.new(), 0u64)
+        each_text(columns[i].column, counts[i]) { _, _, count => sum += count; seen.add(count) }
+        least = std.num.max(least, seen.least(most))
         // With this split the fewest are to look up if the second is half as frequent as the first, the third a third, and so on.
         shares.push(sum.to_f64().sqrt())
         total += shares[i]
@@ -600,9 +691,8 @@ fn frequent_places(columns: [Open], counts: [Counts], most: u64) -> Option<Vec<(
     // A text with fewer than its part of `least` in every column has fewer than `least` in all.
     let some: Vec<(u64, u32, u32)> = []
     for i in 0..columns.len() {
-        let .Each(n) = counts[i] else { return .None }
         let part = std.num.max(1, (if total == 0.0 { 0.0 } else { least.to_f64() * shares[i] / total }).to_u64())
-        each_text(columns[i].column, n) { from, to, count => if count >= part { some.push((i, from, to)) } }
+        each_text(columns[i].column, counts[i]) { from, to, count => if count >= part { some.push((i, from, to)) } }
         // Looking one up takes as long as reading some sixteen.
         if some.len() * columns.len() * 16 > texts { return .None }
     }
@@ -610,30 +700,74 @@ fn frequent_places(columns: [Open], counts: [Counts], most: u64) -> Option<Vec<(
 }
 
 /// Goes through the texts of a column that are in any document: the places of the spellings, and in how many.
-fn each_text(c: sic.index.Column, counts: [u32], visit: (u32, u32, u64) -> ()) {
-    let p = c.numbers
-    while p < c.values {
-        let q = c.last(p)
-        let n = 0u64
-        for i in p..q { n += counts[i.to_u64()].to_u64() }
-        if n > 0 { visit(p, q, n) }
-        p = q
+fn each_text(c: sic.index.Column, counts: Counts, visit: (u32, u32, u64) -> ()) {
+    match counts {
+        .Each(counts) => {
+            let p = c.numbers
+            while p < c.values {
+                let q = c.last(p)
+                let n = 0u64
+                for i in p..q { n += counts[i.to_u64()].to_u64() }
+                if n > 0 { visit(p, q, n) }
+                p = q
+            }
+        },
+        .Some { places, counts } => {
+            let i = lower_bound(places, c.numbers.to_u64())
+            while i < places.len() {
+                let (p, q) = (c.first(places[i]), c.last(places[i]))
+                let n = 0u64
+                while i < places.len() && places[i] < q { n += counts[i].to_u64(); i += 1 }
+                visit(p, q, n)
+            }
+        },
+        .Small { bits, places, counts } => {
+            let (p, great) = (c.numbers, lower_bound(places, c.numbers.to_u64()))
+            // Where a text begins.
+            let from = p
+            while p < c.values {
+                let x = bits[(p >> 4).to_u64()] >> ((p & 15) * 4)
+                if x == 0 { p = (p | 15) + 1; continue }
+                p += (x.trailing_zeros() / 4).to_u32()
+                if p != from { from = c.first(p) }
+                let (to, n) = (c.last(p), 0u64)
+                while p < to {
+                    let k = small_at(bits, p)
+                    if k == 15 { k = counts[great]; great += 1 }
+                    n += k.to_u64()
+                    p += 1
+                }
+                visit(from, to, n)
+                from = to
+            }
+        },
+        .Whole(_) => (),
     }
 }
 
+/// How often there are how many. Nearly all are small, and of those it's enough to know how many there are of each.
+struct Frequencies { small: Vec<u64>, great: Vec<u64> }
+
+fn Frequencies.new() -> Frequencies { Frequencies { small: Vec.filled<u64>(4096, 0), great: [] } }
+
+fn Frequencies.add(mut x: Frequencies, count: u64) { if count < 4096 { x.small[count] += 1 } else { x.great.push(count) } }
+
 /// What a count must be to be one of the `most` greatest.
-fn least_of(counts: [u64], most: u64) -> u64 {
-    if counts.len() <= most { return 1 }
+fn Frequencies.least(mut x: Frequencies, most: u64) -> u64 {
     if most == 0 { return std.u64.MAX }
-    // Nearly all are small, and those needn't be sorted.
-    let small = Vec.filled<u64>(4096, 0)
-    for n in counts { small[std.num.min(n, 4095)] += 1 }
-    let (n, seen) = (4095u64, small[4095])
-    while seen < most { n -= 1; seen += small[n] }
-    if n < 4095 { return n }
-    let great = [n for n in counts if n >= 4095]
-    great.sort_u64()
-    great[great.len() - most]
+    if x.great.len() >= most {
+        x.great.sort_u64()
+        return x.great[x.great.len() - most]
+    }
+    let (n, seen) = (4096u64, x.great.len())
+    while seen < most && n > 1 { n -= 1; seen += x.small[n] }
+    n
+}
+
+fn least_of(counts: [u64], most: u64) -> u64 {
+    let all = Frequencies.new()
+    for n in counts { all.add(n) }
+    all.least(most)
 }
 
 /// The values of one field that were found.
