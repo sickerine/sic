@@ -24,6 +24,10 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from engine import free_port  # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("server")
@@ -36,9 +40,7 @@ port, wrong = 0, []
 
 def start():
     global port
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     server = subprocess.Popen([a.server, "--http-addr", f"127.0.0.1:{port}", "--db-path", f"{folder}/db", "--no-analytics"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(200):
         try:

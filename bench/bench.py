@@ -7,7 +7,10 @@ SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the fo
 The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
 --answers also puts what was found in FILE, with scores, to compare two servers. The sets of shapes.py have to be written first.
 """
-import argparse, collections, glob, gzip, hashlib, http.client, itertools, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
+import argparse, collections, glob, gzip, hashlib, http.client, itertools, json, os, random, re, resource, shutil, subprocess, sys, tempfile, time
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "conformance"))
+from engine import free_port
 
 SETS = {
     "movies": {
@@ -88,9 +91,7 @@ def create(client, settings):
 
 
 def start(server, folder, *options):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     began = clock()
     process = subprocess.Popen([server, "--db-path", folder + "/data", "--http-addr", f"127.0.0.1:{port}", "--no-analytics",
                                 "--http-payload-size-limit", "100GiB", *options], cwd=folder, stdout=subprocess.DEVNULL,
