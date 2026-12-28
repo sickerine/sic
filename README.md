@@ -101,7 +101,7 @@ Those that fail with both need the Enterprise Edition or a feature that 1.60.1 d
 
 ## How fast it is
 
-Four comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level. Every number is under the tables, in *All numbers*.
+Four comparisons, measured again when sic changes enough to matter. *Typical* is the middle one of all searches, and of 100 searches 95 take less than the *slow* time. **Bold** is where sic is better or level, which means at most 5% behind. Every number is under the tables, in *All numbers*.
 
 ### Elasticsearch, 10 million papers
 
