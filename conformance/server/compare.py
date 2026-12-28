@@ -80,6 +80,8 @@ def base():
     add("GET", "/indexes/films/documents/1", {"fields": "id,crew.director"})
     add("POST", "/indexes/films/documents/fetch", None, {"offset": 0, "limit": 2, "fields": ["title", "crew"], "filter": "genres = Horror", "ids": [1, "2"], "sort": ["year:asc"]})
     add("POST", "/indexes/films/documents/fetch", None, {"fields": ["*"]})
+    add("POST", "/indexes/films/documents/fetch", None, {"ids": [[]], "filter": "genres"})
+    add("POST", "/indexes/films/documents/fetch", None, {"ids": ["a b"], "sort": ["year"]})
     for name in SETTINGS:
         route = "/indexes/films/settings/" + re.sub("[A-Z]", lambda c: "-" + c[0].lower(), name)
         object_like = isinstance(SETTINGS[name], dict) and name != "synonyms"

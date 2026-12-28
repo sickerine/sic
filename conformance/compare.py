@@ -305,7 +305,8 @@ class Pair:
         if not found and slow > max(LONG_WAIT, fast * TIMES_LONGER):
             found = [("seconds", round(fast, 3), round(slow, 3))]
         if any("no answer" in str(answer["status"]) for answer in (real, other)) and not self.alive():
-            raise Ended(differences(real, other), real, other)
+            # Both may have ended, and then nothing differs.
+            raise Ended(differences(real, other) or [("ended", real["status"], other["status"])], real, other)
         return real, other, found
 
     def empty(self, steps):
