@@ -115,7 +115,9 @@ part of the symbol.
 
 The previous word can select a short alphabet for the next one (`pairs.blood`).
 On a miss, the writer can refer back to one of the last 64 less common
-dictionary words in the record (`known.blood`).
+dictionary words in the record (`known.blood`). Learning writes about 500 rows
+of the sample to see how often that happens, and leaves it out where it doesn't
+pay.
 
 A word that no alphabet has is spelled out. Each letter's odds depend on up to
 two before it (`letters.blood`). In older models they depend on the letter
