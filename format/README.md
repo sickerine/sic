@@ -5,7 +5,7 @@ Marks and crops what a search found, for `_formatted` and `_matchesPosition`, as
 ```blood
 let finder = Finder.new(terms)                                   // what the query looks for, from `rank`
 let f = Formatter.new(move finder, wish, names, displayed, retrieved)   // one per search
-f.document(splitter, doc, { name => languages of the field }, mut out)
+f.document(splitter, names, doc, { name => languages of the field }, mut out)
 ```
 
 - **`terms`** are the query's terms with everything that counts as finding them: single words, rows of words, and for the last word its beginnings. A term says which words of the query it covers. That's `Term` in `finder.blood`.
