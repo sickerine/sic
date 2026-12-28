@@ -60,9 +60,9 @@ def rules(r):
 def tenant(r, keys):
     k = r.choice(keys)
     now = int(time.time())
-    claims = {"searchRules": rules(r), "apiKeyUid": k["uid"], "exp": r.choice([None, now + 3600, now + 7200])}
+    claims = {"searchRules": rules(r), "apiKeyUid": r.choice([k["uid"]] * 8 + [k["uid"].replace("-", ""), "{" + k["uid"] + "}"]), "exp": r.choice([None, now + 3600, now + 7200])}
     if r.random() < 0.3:
-        claims.update(r.choice([{"exp": now - 100}, {"exp": now + 0.5}, {"exp": "soon"}, {"exp": -1}, {"exp": True}, {"apiKeyUid": "x"}, {"apiKeyUid": str(uuid.UUID(int=5))}, {"apiKeyUid": 1}, {"apiKeyUid": None}, {"more": 1}]))
+        claims.update(r.choice([{"exp": now - 100}, {"exp": now + 0.5}, {"exp": "soon"}, {"exp": -1}, {"exp": True}, {"apiKeyUid": "x"}, {"apiKeyUid": str(uuid.UUID(int=5))}, {"apiKeyUid": 1}, {"apiKeyUid": None}, {"more": 1}, {"aud": "x"}, {"aud": []}, {"aud": 5}, {"aud": None}]))
     if r.random() < 0.1:
         claims.pop(r.choice(list(claims)))
     items = list(claims.items())

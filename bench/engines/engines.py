@@ -3,10 +3,12 @@
 An engine starts with `start`, takes a file of flat.py with `load`, has everything searchable after `refresh` and nothing
 left to merge after `settle`. `ask` gives (keys, count or None, milliseconds or None for the caller to time).
 """
-import http.client, json, os, re, shutil, signal, socket, subprocess, threading, time, urllib.parse
+import http.client, json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from questions import SETS
 import machine
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from bench import to_merge
 
 APPS = os.environ.get("ENGINES", os.path.expanduser("~/.cache/sic/work/engines/app"))
 PORTS = int(os.environ.get("PORTS", 0))  # added to all ports but those of Vespa, to run beside others who use this
@@ -641,6 +643,18 @@ class Meilisearch(Engine):
 
 class Sic(Meilisearch):
     port, program = None, f"{APPS}/sic/sic"  # a free port, so that several can be measured at once
+
+    def settle(self, limit=600):
+        """Waits until the server has done next to nothing for two seconds, and returns the moment that began. It can pause before it
+        merges what is left, which its stats tell. Without room on the disk that never happens, so `limit` seconds of rest are the end."""
+        idle, before = machine.now(), self.group.cpu()
+        while True:
+            time.sleep(2)
+            if self.group.cpu() - before >= 0.02:
+                idle = machine.now()
+            elif machine.now() - idle > limit or not to_merge(self.http):
+                return idle
+            before = self.group.cpu()
 
 
 ENGINES = {c.__name__.lower(): c for c in (Elasticsearch, Tantivy, Quickwit, Typesense, Manticore, Vespa, Meilisearch, Sic)}

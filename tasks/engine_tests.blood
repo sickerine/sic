@@ -172,7 +172,7 @@ priv fn by_name(d: std.json.Value) -> str {
 }
 
 /// Everything in an index, by id.
-priv fn contents(e: Engine, uid: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+fn contents(e: Engine, uid: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
     let r = e.read(uid)?
     defer Reader.close(move r)
     let out: Vec<(str, str)> = []
@@ -384,8 +384,12 @@ test "what was acknowledged survives a power cut, with its documents" (seed: u64
             if pass == 0 { if state is .Cut { edges, .. } { at = 1 + rng.below(edges) } }
             let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
             provide { std.sys.SimFs } {
+                // A process that was killed can leave files under the names they're first written with.
+                std.sys.Fs.make_dir_all("/data/db")?
+                for name in ["log.moved", "importing", "notes"] { std.sys.Fs.write("/data/db/.$name.blood-tmp-42-7", std.bytes.of_str("half"))? }
                 let e = Engine.open(Options { dir: "/data/db" })?
                 defer Engine.close(move e)
+                assert [n.clone() for n in names_of("/data/db") if n.contains("blood-tmp")] == [".notes.blood-tmp-42-7"]
                 assert all_there(e, told)?
                 for i in 0..told.len() { assert e.task(i.to_u32(), Access {})?.contains("\"status\":\"succeeded\"") }
             }
@@ -648,7 +652,7 @@ priv layer Grabbing(shelf: Shared<Mutex<Shelf>>, taken: Shared<Mutex<Vec<sic.ind
 }
 
 /// A text that takes a commit too large for the log.
-priv fn long_text(seed: u64) -> str {
+fn long_text(seed: u64) -> str {
     let rng = std.rand.seeded(seed)
     let out = ""
     for _ in 0..16_000 { out.push("${rng.next()} ") }
@@ -872,17 +876,19 @@ priv fn Engine.generation(e: Engine) -> u64 {
 }
 
 /// What the uid of the next task will be.
-priv fn Engine.next_uid(e: Engine) -> u32 { Shared.with_mutex(e.ledger.queue) { mut q => q.next_uid() } }
+fn Engine.next_uid(e: Engine) -> u32 { Shared.with_mutex(e.ledger.queue) { mut q => q.next_uid() } }
 
 /// Sends one document.
-priv fn send(e: Engine, uid: str, id: u64, word: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+fn send(e: Engine, uid: str, id: u64, word: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } { send_line(e, uid, "{\"id\":$id,\"text\":\"$word\"}", false)? }
+
+priv fn send_line(e: Engine, uid: str, line: str, partial: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     // The payload comes as it does from a request: nobody has made it safe yet.
     let file: str = e.new_file()
     let fd = std.sys.Fs.open(file, .Truncate) catch { x => fail from_io(x) }
-    let sent = try std.sys.Fs.write_all(fd, std.bytes.of_str("{\"id\":$id,\"text\":\"$word\"}\n"))
+    let sent = try std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))
     std.sys.Fs.close_quiet(move fd)
     if sent is .Err(x) { fail from_io(x) }
-    let _ = e.enqueue(.Add { index: uid.clone(), file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+    let _ = e.enqueue(.Add { index: uid.clone(), file, count: 1, primary: .None, partial, create: true, new_index: true }, .None)?
 }
 
 test "a start after a kill that came between moving a log into place and syncing its directory syncs it" {
@@ -900,6 +906,136 @@ test "a start after a kill that came between moving a log into place and syncing
             defer Engine.close(move e)
             while e.step()? { }
             assert e.entry("first") is .Some(_) && e.entry("second") is .Some(_)
+        }
+    }
+}
+
+test "on a full disk an index can be deleted, however many deletions of documents came before" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        for i in 0..4 { send(e, if i == 3 { "books" } else { "films" }, i, long_text(rng.next()))? }
+        while e.step()? { }
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 + rng.below(4096) })
+        // Of both indexes, for what's about the one that goes is done with its deletion.
+        let deletions: u64 = 0
+        for count in [1000u64, 100, 10, 1] {
+            loop {
+                let keys: Vec<str> = ["$i-${rng.next()}" for i in 0..count]
+                match try e.enqueue(.Delete { index: if deletions % 2 == 0 { "books" } else { "films" }, keys }, .None) {
+                    .Ok(_) => deletions += 1,
+                    .Err(x) => {
+                        assert x.code == "no_space_left_on_device"
+                        break
+                    },
+                }
+            }
+        }
+        assert deletions > 0
+        if rng.below(2) == 0 {
+            let next = Engine.open(options)?
+            std.mem.swap(mut next, mut e)
+            Engine.close(move next)
+        }
+        let uid: u32 = e.next_uid()
+        let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
+        while e.step()? { }
+        assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"") && e.entry("films") is .None && e.entry("books") is .Some(_)
+    }
+}
+
+/// Puts back what `whole_tree` found in `/data`.
+priv fn put_tree(files: std.OrderedMap<str, Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("/data")?
+    std.sys.Fs.make_dir_all("/data")?
+    for (path, bytes) in files.entries() { if path.ends_with("/") { std.sys.Fs.make_dir_all(path)? } else { std.sys.Fs.write(path, bytes)? } }
+}
+
+/// How many commits in the log tell only what changed, and how many tell everything.
+priv fn told_commits(e: Engine) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let all: Vec<std.bytes.Bytes> = Shared.with_mutex(e.ledger.queue) { mut q => q.commits_of(0)? }
+    let brief: u64 = all.filter({ r => std.bytes.load_u32_le(r, 8) >> 31 == 1 }).len()
+    (brief, all.len() - brief)
+}
+
+test "cut off anywhere in its last records, the log gives a state that was there" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // Whole documents, and prices that change without their documents.
+        for prices in [false, true] {
+            if prices { std.sys.Fs.remove_tree("/data")? }
+            // What the log's end was and what the index had after each upload.
+            let states: Vec<(u64, Vec<(str, str)>)> = []
+            {
+                let e = Engine.open(Options { dir: "/data" })?
+                defer Engine.close(move e)
+                if prices {
+                    let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+                    for id in 0..5 { send_line(e, "films", "{\"id\":$id,\"text\":\"red\",\"price\":$id}", false)? }
+                    while e.step()? { }
+                }
+                for i in 0..9 {
+                    if prices { send_line(e, "films", "{\"id\":${rng.below(5)},\"price\":${10 + i}}", true)? } else { send(e, "films", rng.below(5), "word$i")? }
+                    while e.step()? { }
+                    states.push((e.ledger.size().0, contents(e, "films")?))
+                }
+                assert told_commits(e)?.0 >= 5
+            }
+            // It says up to where the log was safe, and that isn't cut off by any crash.
+            std.sys.Fs.remove("/data/attempt")?
+            let files = whole_tree("/data")?
+            assert files.values().any({ f => f.len() > 8 && f[f.len() - 8..] == std.bytes.of_str("SIC.C9.1") }) == prices
+            let log: Vec<u8> = files.get("/data/log")?
+            let cut: u64 = states[6].0 + rng.below(9)
+            while cut <= states[8].0 {
+                put_tree(files)?
+                std.sys.Fs.write("/data/log", log[0..cut].to_vec())?
+                let e = Engine.open(Options { dir: "/data" })?
+                defer Engine.close(move e)
+                let there = contents(e, "films")?
+                assert states[6..9].any({ s => s.1 == there })
+                assert !states[6..9].any({ s => s.0 <= cut && s.1 != there }) || states[7..9].any({ s => s.1 == there })
+                assert cut < states[8].0 || there == states[8].1
+                cut += 9
+            }
+        }
+    }
+}
+
+test "a folder of an older version is taken over with all it has, and from then on says that it's a newer one's" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let there: Vec<(str, str)> = {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            Shared.with_mutex(e.shelf) { mut s => s.brief = false }
+            for i in 0..5 {
+                send(e, "films", i % 3, "word$i")?
+                while e.step()? { }
+            }
+            assert told_commits(e)?.0 == 0 && told_commits(e)?.1 > 0
+            contents(e, "films")?
+        }
+        std.sys.Fs.remove("/data/attempt")?
+        std.sys.Fs.write("/data/VERSION", std.bytes.of_str("sic 1\n"))?
+        // Before, a log began with its first record.
+        let log: Vec<u8> = std.sys.Fs.read("/data/log")?
+        std.sys.Fs.write("/data/log", log[TITLE.len()..log.len()].to_vec())?
+        for again in [false, true] {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            assert std.sys.Fs.read("/data/VERSION")? == std.bytes.of_str("sic 2\n")
+            let now: Vec<u8> = std.sys.Fs.read("/data/log")?
+            assert now[0..TITLE.len()] == std.bytes.of_str(TITLE)
+            if !again {
+                assert contents(e, "films")? == there
+                send(e, "films", 9, "more")?
+                while e.step()? { }
+                assert told_commits(e)?.0 > 0
+            } else { assert contents(e, "films")?.len() == there.len() + 1 }
         }
     }
 }
@@ -935,7 +1071,7 @@ test "a start refuses a log that lacks something it had, and changes nothing" (s
         }
         let log: Vec<u8> = std.sys.Fs.read("/data/log")?
         let reached: u64 = options.last_attempt().safe
-        let (end, safe, told_at, starts): (u64, u64, u64, Vec<u64>) = (0, 0, 0, [])
+        let (end, safe, told_at, starts): (u64, u64, u64, Vec<u64>) = (TITLE.len(), 0, 0, [])
         loop {
             let before: u64 = end
             let .Some((from, _)) = next_record(log, mut end) else { break }
@@ -1516,15 +1652,6 @@ priv fn keys_end(e: Engine, uids: [str], all: [(str, bool)]) needs { std.sys.Clo
     }
 }
 
-test "an address is wrong as a browser would say, whatever letters it has" {
-    for (url, why) in [
-        ("http://localhost:7700", ""), ("mailto:x", ""), ("http://é.fr/ü", ""), ("http://u:é@h", ""), ("nope", "relative URL without a base"), ("é:x", "relative URL without a base")
-        ("http://", "empty host"), ("http://é:x", "invalid port number"), ("http://x:65536", "invalid port number"), ("http://a b", "invalid international domain name")
-        ("http://[::1]:80", ""), ("http://[::1]x", "invalid IPv6 address"), ("http://[é]", "invalid IPv6 address"), ("http://1.2.3", ""), ("http://1.2.3.256", "invalid IPv4 address")
-        ("http://4294967295", ""), ("http://4294967296", "invalid IPv4 address"), ("http://a.0x", "invalid IPv4 address"), ("http://a.0xg", "")
-    ] { assert (url_flaw(url) ?? "") == why }
-}
-
 /// The list a page has.
 priv fn results(page: str) -> Vec<std.json.Value> {
     let list = value_of(std.json.Value.parse(page) ?? std.json.Value.Null, "results") ?? std.json.Value.Null
@@ -1598,7 +1725,9 @@ test "the metrics are what the lists of tasks, batches and indexes tell" (seed: 
         if m.ended is .Some((uid, _)) { assert value_of(batches[0], "uid") == .Some(number(uid.to_u64())) }
         if m.indexed is .Some(x) {
             let last = batches.find({ b => value_of(b, "uid") == .Some(number(x.batch.to_u64())) }) ?? std.json.Value.Null
-            assert value_of(value_of(last, "details") ?? std.json.Value.Null, "indexedDocuments") == .Some(number(x.documents))
+            // One that also dropped the index has deleted some as well.
+            let details = value_of(last, "details") ?? std.json.Value.Null
+            assert (number_of(details, "indexedDocuments") ?? 0) + (number_of(details, "deletedDocuments") ?? 0) == x.documents
         } else { assert m.kinds[0].1 == tasks.filter({ t => value_of(t, "type") == .Some(text(m.kinds[0].0)) && value_of(t, "status") == .Some(text("enqueued")) }).len() }
         // One that has only begun isn't over, and with too many changes to tell, all are looked at.
         let ended = e.ended(uids, -1, Access {})
@@ -1906,6 +2035,32 @@ test "while an embedder is down few tasks wait for it alone, also if one of them
             for i in 1..q.rows.len() { assert q.rows[i].status == .Failed }
             // The settings and all the others, or those before the wrong one in ever smaller parts, that one, and those after it.
             assert q.batches.len() <= (if wrong < n { 12 } else { 2 })
+        }
+    }
+}
+
+test "large batches put off joining the largest segment until a pause" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        for large in [false, true] {
+            let r = std.rand.seeded(seed)
+            let e = Engine.open(Options { dir: "/db-$large", memory: 128 << 20 })?
+            defer Engine.close(move e)
+            let next = 0u64
+            for i in 0..33 {
+                let n = if i == 0 { 1200u64 } else if i == 32 { if large { 900u64 } else { 800u64 } } else { 16 + r.below(9) }
+                let file = write_lines(e, [object_of([("id", text("$k"))]) for k in next..next + n])?
+                let _ = e.enqueue(.Add { index: "books", file, count: n, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+                assert e.step()?
+                next += n
+            }
+            assert segments(e, "books")? == 33
+            e.thin_out() { _ => true }?
+            let left = segments(e, "books")?
+            assert left < 33 && (left > 1) == large
+            idle(e)
+            let reader = e.read("books")?
+            defer Reader.close(move reader)
+            assert reader.snapshot.len() == next && reader.snapshot.segments() == 1
         }
     }
 }

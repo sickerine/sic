@@ -1,16 +1,64 @@
 namespace sic.tasks
 
 // Webhooks are called when a batch is over, with its tasks as lines of JSON. The worker doesn't wait
-// for them: it leaves the calls in a queue for other threads.
+// for them: it leaves the calls to other threads.
+
+/// How many threads call webhooks.
+pub const CALLERS: u64 = 4
+
+/// How long a call may take, in milliseconds.
+priv const PATIENCE: u64 = 30_000
+/// A webhook whose last call took longer is slow, in nanoseconds.
+priv const SLOW: u64 = 1_000_000_000
+/// Up to how many bytes wait for a webhook before it isn't told of more.
+const MOST_WAITING: u64 = 16 * 1024 * 1024
 
 /// A webhook that's to be told about tasks.
 struct Notice { hook: Hook, lines: str }
 
-/// How long a call may take, in milliseconds.
-priv const PATIENCE: u64 = 30_000
+/// What webhooks are still to be told. Each is called by one thread at a time, which tells it all that came up meanwhile,
+/// and one thread is always left to those that aren't slow. So webhooks that don't answer keep no other waiting.
+struct Calls {
+    /// At most one for each webhook.
+    waiting: Vec<Notice> = []
+    calling: Vec<str> = []
+    slow: Vec<str> = []
+}
+
+/// Adds lines for a webhook. False if too much waits for it already.
+fn Calls.add(mut c: Calls, hook: Hook, lines: str) -> bool {
+    for n in mut c.waiting {
+        if n.hook.uid != hook.uid { continue }
+        if n.lines.len() >= MOST_WAITING { return false }
+        n.hook = hook.clone()
+        n.lines.push(lines)
+        return true
+    }
+    c.waiting.push(Notice { hook: hook.clone(), lines: lines.clone() })
+    true
+}
+
+/// The next call to make, if there's one that this thread may make.
+fn Calls.next(mut c: Calls) -> Option<Notice> {
+    let slow: u64 = c.calling.count({ u => c.slow.contains(u) })
+    for i in 0..c.waiting.len() {
+        let uid: str = c.waiting[i].hook.uid.clone()
+        if c.calling.contains(uid) || (slow + 1 >= CALLERS && c.slow.contains(uid)) { continue }
+        c.calling.push(uid)
+        return .Some(c.waiting.remove(i) ?? return .None)
+    }
+    .None
+}
+
+/// Notes that a call is over, and whether it took long.
+fn Calls.over(mut c: Calls, uid: str, slow: bool) {
+    c.calling.retain { u => u != uid }
+    c.slow.retain { u => u != uid }
+    if slow { c.slow.push(uid.clone()) }
+}
 
 /// Leaves word for the webhooks that tasks are over.
-fn Engine.notify(e: Engine, endings: [Ending]) needs { std.sys.Fs } fails { Error } {
+fn Engine.notify(e: Engine, endings: [Ending]) needs { std.sys.Fs, std.Log } fails { Error } {
     let hooks: Vec<Hook> = e.hooks()
     if hooks.len() == 0 || endings.is_empty() { return }
     let uids: Vec<u32> = [x.uid for x in endings]
@@ -19,15 +67,30 @@ fn Engine.notify(e: Engine, endings: [Ending]) needs { std.sys.Fs } fails { Erro
     Shared.with_mutex(e.ledger.queue) { mut q =>
         for u in uids { if q.find(u) is .Some(i) { lines.push("${q.show(q.rows[i])?}\n") } }
     }
-    for hook in hooks { e.notices.with { c => { let _ = c.send(Notice { hook: hook.clone(), lines: lines.clone() }) } } }
+    for hook in hooks {
+        let told: bool = Shared.with_mutex(e.calls) { mut c => c.add(hook, lines) }
+        if !told { std.Log.error("The webhook ${hook.uid} isn't told of ${uids.len()} tasks: it's too far behind.") }
+        // If there's no room, all threads are about to look anyway.
+        e.notices.with { c => { let _ = c.try_send(()) } }
+    }
 }
 
-/// Calls webhooks as there is something to tell, and never returns. Several threads can do that.
+/// Calls webhooks as there is something to tell, and never returns. That's for `CALLERS` threads.
 pub fn Engine.call_webhooks(e: Engine) needs { http.Client, std.Log } {
-    e.notices.with { c =>
+    e.notices.with { bell =>
         while true {
-            let n: Notice = c.recv() ?? return
-            if n.send() is .Some(why) { std.Log.error("While sending data to the webhook ${n.hook.uid}: $why") }
+            bell.recv() ?? return
+            let next: Option<Notice> = Shared.with_mutex(e.calls) { mut c => c.next() }
+            while next is .Some(n) {
+                let start: u64 = std.perf.now_ns()
+                if n.send() is .Some(why) { std.Log.error("While sending data to the webhook ${n.hook.uid}: $why") }
+                let slow: bool = std.perf.now_ns() - start > SLOW
+                // Whoever couldn't make a call because of this one has gone to sleep, so this thread looks again.
+                next = Shared.with_mutex(e.calls) { mut c =>
+                    c.over(n.hook.uid, slow)
+                    c.next()
+                }
+            }
         }
     }
 }
@@ -42,9 +105,12 @@ fn Notice.send(n: Notice) -> Option<str> needs { http.Client } {
 }
 
 priv fn Notice.request(n: Notice) -> http.ClientRequest fails { http.InvalidHeader } {
-    let out = http.ClientRequest.post(n.hook.url).with_timeout(http.ClientTimeout { total_ms: PATIENCE })
+    let out = sic.embedders.request_to(.Post, n.hook.url)?.with_timeout(http.ClientTimeout { total_ms: PATIENCE })
         .with_bytes_body(std.compress.gzip.compress(std.bytes.of_str(n.lines)))
         .with_header("Content-Encoding", "gzip")?.with_header("Content-Type", "application/x-ndjson")?.with_header("Accept-Encoding", "gzip")?
-    for (name, value) in move members(n.hook.headers) { out = out.with_added_header(name, value.as_str() ?? "")? }
+    for (name, value) in move members(n.hook.headers) {
+        let v: str = value.as_str() ?? ""
+        out = if name.lower() == "authorization" { out.with_header(name, v)? } else { out.with_added_header(name, v)? }
+    }
     out
 }

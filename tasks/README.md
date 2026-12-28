@@ -31,6 +31,9 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `e.enqueue(w: Work, metadata: Option<str>, documents: [u8] = []) -> str`: the body of the 202 answer. `documents` has
   what's in the file of `w` if that's little. When it returns, the
   task is on disk. Requests arriving at the same time share one sync.
+- `e.propose(w, metadata, documents) -> (Pledge, str)` and `e.confirm(p: Pledge)` are its two halves. Between them the task is
+  written down but may be lost, so the answer has to wait for `confirm`, which can come from another thread. It fails if the
+  disk refused this task, whatever became of others. A task that nobody confirms is done nevertheless if it isn't lost.
 - `e.new_file() -> str`: a path for a body of documents. Write one JSON object per line, then pass the
   path and the count in `Work.Add`; the file belongs to the engine from there on. Remove it if the
   request turns out bad. Leftovers go at the next start.
@@ -92,7 +95,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 
 | In the directory | |
 |---|---|
-| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood) |
+| `VERSION` | how the files are written, as `sic` and a number. A start refuses a higher one than it knows, and changes nothing |
+| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). One from before 28 December 2026 is written anew by the first start |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
 | `files/N` | the documents of a task that isn't done, as gzip in pieces if they came packed and are more than 128 KiB |
 | `models` | what `huggingFace` embedders run |
@@ -122,8 +126,8 @@ own sync failed may be done nevertheless.
 
 ## Webhooks and exports
 
-`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on threads of its own, each
-of which sends one request at a time. An export is a task like others, see [exports.blood](exports.blood).
+`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on `CALLERS` threads of its
+own, each of which sends one request at a time. One that doesn't answer keeps no other webhook waiting. An export is a task like others, see [exports.blood](exports.blood).
 
 ## Checks
 
@@ -136,6 +140,10 @@ They need a Meilisearch 1.60.1. Every one takes `--seed` and prints what differs
 - `conformance/tasks/full.py SIC FILE --disk FOLDER`: a small disk that runs full at every stage of the work, and what goes on when there's room again.
 - `conformance/tasks/crash_large.py SIC FILE...`: kills while a large index loads, learns, joins and changes.
 - `conformance/tasks/moving.py MEILISEARCH SIC FILE...`: moves a large Meilisearch over with a dump and compares everything.
+- `conformance/tasks/everything.py MEILISEARCH SIC`: moves a Meilisearch that uses every feature over and back again, and compares everything. `--searches` says how many.
+- `conformance/tasks/halfway.py MEILISEARCH SIC DUMP`: starts from a dump that's cut off or changed, on a disk that's too small (`--disk FOLDER`), and from the same dump twice.
 - `conformance/tasks/scripts.py MEILISEARCH SIC`: functions that edit documents.
 
 `bench/tasks.py SERVER...` measures tasks a second, how long one document takes, and starts.
+
+`bench/moving.py MEILISEARCH SIC DATA DUMP` measures how long a dump takes to load, beside sending the same documents.
