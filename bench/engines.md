@@ -1,6 +1,6 @@
 # sic and the other engines on a small set
 
-31,944 movies with title, overview, genres and release date, 16 MB of JSON. Each engine ran by itself on the same machine, 26 and 27 December 2026, sic at 9dda27a. The larger sets aren't measured for all engines yet; for 10 million documents see [elasticsearch.md](elasticsearch.md).
+31,944 movies with title, overview, genres and release date, 16 MB of JSON. Each engine ran by itself on the same machine, 26 and 27 December 2026, sic at 9dda27a, which is b48bcbf8 in today's history. The larger sets aren't measured for all engines yet; for 10 million documents see [elasticsearch.md](elasticsearch.md).
 
 **Among the engines asked over HTTP sic has the shortest middle time for nine of ten kinds of question** and ties with Typesense in the tenth, all words. It settles first and uses the least processor time for loading. It isn't first everywhere:
 
@@ -65,7 +65,7 @@ Milliseconds, half of 15 questions within. All files were out of the cache befor
 - **Any word**: sic and Meilisearch drop words from the end until they have enough records (`matchingStrategy: last`). The others take records with any of the words.
 - **Ranking**: BM25 in all but sic, Meilisearch and Typesense, which have rules of their own.
 - **Counting**: Elasticsearch, Tantivy, Quickwit and Manticore didn't have to count and may stop early. The others count anyway.
-- **A dash** is what an engine can't do on a field of text the way it was set up: Quickwit has no search for misspelled words; Vespa has that and beginnings of words only for its attributes; Manticore needs a request for other spellings first; Typesense can't search for any of several words.
+- **A dash** is what an engine can't do on a field of text the way it was set up: Quickwit has no search for misspelled words; Vespa has that and beginnings of words only for its attributes; Manticore has [an option for it](https://manual.manticoresearch.com/Searching/Spell_correction#Fuzzy-Search), which needs its helper Buddy and wasn't set up here; Typesense can't search for any of several words.
 
 ## Versions and settings
 
