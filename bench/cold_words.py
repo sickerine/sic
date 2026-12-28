@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
 """Compare two releases on cold and warm one-word searches. Linux, no root.
 
-    python3 bench/cold_words.py STORE WORK BEFORE AFTER
+    python3 bench/cold_words.py STORE WORK BEFORE AFTER [--questions FILE] [--turns N] [--random LIBRARY]
 
 STORE is the stopped OpenAlex database with the docs index. Run only while nobody
 else uses its files. WORK must be on the same disk. Both servers open private copies
 with immutable segments linked, so evict the files before *each* start. Record
 what opening the index brings in separately. Resume with the same arguments.
+
+With --random the system reads only the pages that a search asks for, not those around them: then the major
+faults are what it waited for, and the MB what it needed. LIBRARY is made of the lines in cold.py if it isn't there,
+which takes a C compiler.
 """
 import argparse, bisect, collections, hashlib, json, mmap, os, re, shutil, signal, statistics, struct, subprocess, tempfile, time
 from contextlib import ExitStack
 from pathlib import Path
 from bench import processes, start, stop
-from cold import Store, Watch, machine, resident, rounds
+from cold import SHIM, Store, Watch, machine, resident, rounds
 from count import opened
 from once import copy
 
-TURNS = 6
 PAGE = mmap.PAGESIZE
-QUERIES = Path(__file__).with_suffix(".json")
 BLOCK = ("block:block_rq_issue", "block:block_rq_complete")
 
 
@@ -142,13 +144,18 @@ def answer(reply):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def trial(store, work, program, q, available):
+def trial(store, work, program, q, available, library):
     with ExitStack() as stack:
         folder = stack.enter_context(tempfile.TemporaryDirectory(dir=work))
         shutil.copytree(store.folder, folder + "/data", copy_function=copy)
         cold = available["eviction"] and evict(store.starts)
         counter = counters(stack) if available["instructions"] else lambda: 0
-        process, client, _ = start(str(program), folder, "--log-level", "ERROR")
+        if library:
+            os.environ["LD_PRELOAD"] = str(library)
+        try:
+            process, client, _ = start(str(program), folder, "--log-level", "ERROR")
+        finally:
+            os.environ.pop("LD_PRELOAD", None)
         stack.callback(stop, process)
         docs = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
         pids = processes(process)
@@ -179,7 +186,7 @@ def trial(store, work, program, q, available):
         return dict(documents=docs, cold=cold, opened=before, pages=pages, first=first, warm=warm, best=min(clean, default=None))
 
 
-def finish(work, questions, runs, available):
+def finish(work, questions, runs, available, turns, library):
     def median(rows):
         values = list(rows)
         return statistics.median(values) if all(v is not None for v in values) else None
@@ -189,13 +196,13 @@ def finish(work, questions, runs, available):
     complete = all(r["cold"] for r in runs.values())
     opening = [median(sum(r["opened"].values()) * PAGE if r["cold"] else None for (_, _, side), r in runs.items() if side == i) for i in range(2)]
     missing = ", ".join(k for k, ok in available.items() if not ok)
-    lines = [f"{next(iter(runs.values()))['documents']:,} records. {TURNS} alternating pairs, full replies matched.",
+    lines = [f"{next(iter(runs.values()))['documents']:,} records. {turns} alternating pairs{', without reading around' if library else ''}, full replies matched.",
              f"Unavailable: {missing or 'none'}. Median MB on opening {show(opening, 1e6)}.",
              "Query, hits, then before/after MB, major faults, device rounds, first and warm M instructions."]
     lines.append(("Cold starts verified." if complete else "Not all starts were cold.") + " Missing or incomplete counts shown as -.")
     largest = (0, None)
     for j, q in enumerate(questions):
-        sides = [[runs[t, j, i] for t in range(TURNS)] for i in range(2)]
+        sides = [[runs[t, j, i] for t in range(turns)] for i in range(2)]
         first = [[row["first"] if row["cold"] else {} for row in side] for side in sides]
         fields = [show([median(r.get(k) for r in side) for side in first], divisor) for k, divisor in
                   (("read", 1e6), ("faults", 1), ("rounds", 1), ("instructions", 1e6))]
@@ -217,6 +224,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("store", "work", "before", "after"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--questions", type=Path, default=Path(__file__).with_suffix(".json"))
+    parser.add_argument("--turns", type=int, default=6), parser.add_argument("--random", type=Path)
     args = parser.parse_args()
     source, work = args.store.resolve(), args.work.resolve()
     if source == work or source in work.parents or not (source / "indexes/0").is_dir():
@@ -224,12 +233,15 @@ def main():
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     work.mkdir(parents=True, exist_ok=True)
     programs = args.before.resolve(), args.after.resolve()
-    questions = json.loads(QUERIES.read_text())
+    library = args.random and args.random.resolve()
+    if library and not library.exists():
+        subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-x", "c", "-o", library, "-"], input=SHIM, text=True, check=True)
+    questions = json.loads(args.questions.read_text())
     store = Store(str(source))
     store.starts = {p: v for p, v in store.starts.items() if p.endswith((".seg", ".part"))}
     if not store.starts or (source / "indexes/0/joining").exists():
         raise SystemExit("Expected a settled store.")
-    config = dict(programs=[hashlib.sha256(p.read_bytes()).hexdigest() for p in programs], questions=questions,
+    config = dict(programs=[hashlib.sha256(p.read_bytes()).hexdigest() for p in programs], questions=questions, random=bool(library),
                   files=[[os.path.relpath(p, source), os.path.getsize(p), os.stat(p).st_mtime_ns] for p in sorted(store.starts)])
     manifest = work / "inputs.json"
     if manifest.exists() and json.loads(manifest.read_text()) != config:
@@ -238,7 +250,7 @@ def main():
     available, areas = probe(work, store)
     save(work / "probe.json", json.dumps(available))
     runs, answers, documents = {}, {}, set()
-    for t in range(TURNS):
+    for t in range(args.turns):
         watch = None
         pending = []
         try:
@@ -253,7 +265,7 @@ def main():
                             raise SystemExit("Stopped at the time limit. Run again to resume.")
                         if available["device rounds"] and watch is None:
                             watch = Watch("-e", BLOCK[0], "-e", BLOCK[1])
-                        r = trial(store, work, programs[side], questions[j], available)
+                        r = trial(store, work, programs[side], questions[j], available, library)
                         save(path, json.dumps(r))
                         if watch:
                             pending.append((path, r["first"], r))
@@ -273,7 +285,7 @@ def main():
             if watch:
                 watch.close()
     save(work / "probe.json", json.dumps(available))
-    finish(work, questions, runs, available)
+    finish(work, questions, runs, available, args.turns, library)
 
 
 if __name__ == "__main__":
