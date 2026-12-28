@@ -90,6 +90,14 @@ test "rank shares separators and normalized synonym keys with the index" {
     assert std.text.join(synonym.words, " ") == "cafe"
     assert synonym.alternatives[0][0] == "ecole"
     assert synonym.alternatives.len() == 1
+    // They keep the order of the letters as they were written, so that a capital comes first. Of 60, 50 count, twice the same ones too.
+    let written: Vec<(str, Vec<str>)> = [("NYC", ["zoo", "Zoo York"]), ("nyc", ["\u{e9}cole", "ecole"])]
+    let all = Synonyms.read(splitter, written)
+    assert all.of(["nyc"])[0].alternatives == [["zoo", "york"], ["ecole"], ["zoo"]]
+    let many: Vec<str> = ["b"]
+    for i in 10..40 { many.push("A$i"); many.push("a$i") }
+    assert Synonym.new(splitter, "nyc", many).alternatives.len() == 30
+    assert Synonym.new(splitter, "new york", many).alternatives.len() == 31
     let p = parse(splitter, Query { q: "CAFÉ. море -ÉCOLE" }, settings)
     assert p.parts[1].start == 8 && p.negatives[0].words[0] == "ecole"
     assert edits("море", "моря", false) == 1
@@ -281,9 +289,9 @@ test "rank marks typos only for the words a search got to" {
     assert marked(s, settings, high, 1) == ["cherry"] && marked(s, settings, high, 3) == []
     q.strategy = "frequency"
     assert marked(s, settings, q, 3) == ["berry"]
-    // Of what's before the page only the second document is in the same group. It has the first two words, and the first one three.
+    // The groups before the page are ranked too, and the first one has a document with three words.
     let later = Query { q: "aple bery charry melon ", offset: 2 }
-    assert marked(s, settings, later, 2) == ["cherry"] && marked(s, settings, later, 3) == []
+    assert marked(s, settings, later, 2) == ["cherry"] && marked(s, settings, later, 3) == ["melan"]
     // The third document has all words, but only with the first two as one.
     assert marked(s, settings, Query { q: "xyzxyz aple melon " }, 1) == [] && marked(s, settings, Query { q: "xyzxyz aple melon " }, 2) == ["melan"]
     // Without any hit only what has to match was looked for.
@@ -610,7 +618,13 @@ test "rank finds the same hits with distinct values again and again as in one go
             let (slow, fast) = (Vec.new<u32>(), Vec.new<u32>())
             let want = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), 0).collect(s, settings, q, true) { _, ids => for id in ids { slow.push(id) } }
             let (got, found) = matching(s, settings, q) { _, ids => for id in ids { fast.push(id) } }
-            if found is .Some(f) { f.each(snapshot) { _, ids => for id in ids { fast.push(id) } } } else { assert q.strategy == "all" }
+            if found is .Some(f) { f.each(snapshot) { _, ids => for id in ids { fast.push(id) } } } else if q.strategy != "all" {
+                // Few documents are looked at one by one, unless their values run out before the page is full.
+                let page = Page.new(s, q, settings.maximum)
+                let plan = prepared(s, settings, parsed, Plan {}, true)
+                assert bucket_plan(s, snapshot, settings, q, move plan, rules(settings, q, false), 4096, 0).few(snapshot)
+                assert page.seen.largest(snapshot) >= page.offset + page.limit
+            }
             assert fast == slow
             assert std.json.encode(got.hits) == std.json.encode(want.hits)
             for answer in [got, search(s, settings, q)] {
@@ -918,7 +932,10 @@ fn placed(dir: str, records: [(str, str)], rules: str, exact: [str], q: str, fie
     let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
     let query = Query { q: q.clone(), strategy: "frequency" }
     if field is .Some(name) { query.fields = .Some([snapshot.field(name) ?? 0]) }
-    [(h.doc, [d.rank for d in h.details if d.rule != "words"]) for h in search(s, settings, query).hits]
+    let out = [(h.doc, [d.rank for d in h.details if d.rule != "words"]) for h in search(s, settings, query).hits]
+    // The same if they are too many to be read at once.
+    assert [(h.doc, [d.rank for d in h.details if d.rule != "words"]) for h in run(s, settings, query, 1).hits] == out
+    out
 }
 
 test "words that count in some fields only are near each other and placed as Meilisearch has it" {
@@ -932,6 +949,44 @@ test "words that count in some fields only are near each other and placed as Mei
         let records = [("red redmap", ""), ("red skysea", ""), ("skysea", "red map"), ("redmap reds", "")]
         let all = placed("all", records, "wordPosition attributeRank", ["body"], "skysea reds redmap", .None)?
         assert [r.0 for r in all] == [2, 1]
+    }
+}
+
+test "a word that's in none of the searched fields of the index counts where it's near the next one" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert [r.0 for r in placed("none", [("red map", "reds tea tea map"), ("maps", "reds tea map")], "words proximity", [], "red map", .Some("body"))?] == [0, 1]
+        // Once one has it there, the others have to have it there too.
+        assert [r.0 for r in placed("other", [("red map", "reds tea tea map"), ("maps", "reds tea map"), ("", "red")], "words proximity", [], "red map", .Some("body"))?] == [1, 0]
+        // But not if so many words begin with the next one that they're in a list of their own.
+        let many: Vec<(str, str)> = [("red mapa", "reds tea tea mapa"), ("mop mep", "reds tea mapa"), ("", "red")]
+        for i in 0..100 { many.push(("map$i", "")) }
+        assert [r.0 for r in placed("many", many, "words proximity", [], "red map", .Some("body"))?] == [0, 1]
+    }
+}
+
+test "how many typos there can be is up to all documents with as many words, not only those with as many typos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        batch.put(r#"{"id":0,"title":"extraordinarily m"}"#)
+        // This one only matches with the words joined, and then fewer typos would do.
+        batch.put(r#"{"id":1,"title":"extraordinarily"}"#)
+        let _ = store.write(batch, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        for strategy in ["last", "all"] {
+            for rules in ["attributeRank typo", "typo", "typo attributeRank"] {
+                settings.rules = rules.split(" ")
+                let q = Query { q: "extraordinarily m", strategy: strategy.clone() }
+                for answer in [search(s, settings, q), run(s, settings, q, 1)] {
+                    assert [(h.doc, [(d.rank, d.maximum) for d in h.details if d.rule == "typo"]) for h in answer.hits] == [(0, [(4, 4)]), (1, [(2, 4)])]
+                }
+            }
+        }
     }
 }
 
@@ -1575,7 +1630,7 @@ test "rank counts the documents of each slot once across splits joins and synony
             for i in 0..p.count {
                 for j in 0..p.terms.len() {
                     let term: view Term = p.terms[j]
-                    if term.first <= i && i < term.first + term.size && !d.matches[j].is_empty() {
+                    if term.first <= i && i < term.first + term.size && d.matches.any(j) {
                         expected[i] += 1
                         break
                     }
@@ -1696,7 +1751,15 @@ test "rank compares reordered rules with a full scan before and after typo narro
             let parsed = parse(s.tokenizer, q, settings)
             let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
             let fast = quick(s, settings, q, parsed, 4, settings.begin())
-            let .Some(page) = fast else { assert false; continue }
+            let .Some(page) = fast else {
+                // Only a page of hits with the fewest typos can do without the full scan.
+                let first = q.clone()
+                first.offset = 0
+                first.limit = q.offset + q.limit
+                let hits = with_previous(s, settings, first, 4096, Plan {}).evaluate_all(s, settings, first).hits
+                assert edits && hits.any({ h => h.details.any({ d => d.rule == "typo" && d.rank < d.maximum }) })
+                continue
+            }
             assert std.json.encode(page) == std.json.encode(expected)
         }
     }

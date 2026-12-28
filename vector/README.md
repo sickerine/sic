@@ -44,11 +44,8 @@ accepts both layouts and `copy_document` emits complete rows from either.
   `search.scan(part, first, end) { doc => live(doc) }?` with an exclusive u64
   end, or `search.list(part, docs)?` for a small set of unique live numbers.
   `search.results(distribution)` returns the ordered prefix of `Hit` values.
-- `enough(words, ratio, offset + limit)` tells rank when to skip semantic lookup.
-  `hybrid(words, vectors, ratio, offset, limit) { doc => accept(doc) }` merges
-  organic score prefixes. Pass only the relevant source at ratio zero or one.
-  Count hits with `semantic` on the returned page. Pin placement and comparisons
-  involving interleaved sort rules belong with the other rules in rank.
+- `enough(words, ratio, offset + limit)` tells whether the hits by words are so good that the server needn't look by
+  meaning. The server joins the two lists itself, since pins and sort rules take part in that.
 
 - Parse a supplied value with `Vectors.parse(external_id, name, raw, dimensions)?`.
   A present null opts out, an object without embeddings leaves `supplied`
@@ -253,14 +250,13 @@ The other file stores two more magnitude bits per coordinate and its own
 two bfloat16 factors. That adds 100 bytes per row. The first pass reads
 only the lists. Neither file holds the original vector.
 
-Use `blend` on two descending prefixes of unique documents. Each prefix
-is scaled to [0, 1] before weighting. For each segment, pass the rows of
-the `shortlist()` to `lists.details`. This also
-locates documents found only by words. Fetch each returned range from
-the second file, then call `lists.refine_read` and `Blend.finish` on the
-combined scores. The best 200 can change places. Later ranks stay put.
+Pass the rows of the best hits of a segment, `REFINEMENT` at most, to
+`lists.details`. Fetch each returned range from the second file, then call
+`lists.refine_read` on what was read. Documents found only by words can be
+among them. The best 200 can change places. Later ranks stay put.
 
 With one live physical row per document, the second file receives at
 most 200 100-byte reads. A record can straddle two pages, and a word-only
 hit can also fault in the upper bits from the primary lists. The server refines
-this way but joins the two lists with `hybrid`, as Meilisearch does.
+this way. The program in `embedders/cluster.blood` that measures it can also
+add up the scores of both lists, with `blend`.
