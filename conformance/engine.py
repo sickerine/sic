@@ -2,18 +2,46 @@
 
 import http.client
 import os
+import random
 import socket
 import subprocess
+import threading
 import time
 
 # The server ends when our end of the pipe closes, however we end.
 WATCHED = 'exec 3<&0; (exec >/dev/null 2>&1; read x <&3; kill -9 $$) & exec "$@" 3<&- </dev/null'
 
 
+# Ports below those that the system gives to connections, in blocks of a hundred. Each process holds one by its first port.
+BLOCKS, BLOCK = range(10_000, 32_000, 100), 100
+mine, taking = {}, threading.Lock()
+
+
 def free_port():
-    with socket.socket() as free:
-        free.bind(("127.0.0.1", 0))
-        return free.getsockname()[1]
+    """A port that nobody else takes before the server does, or after it was killed: other processes that ask here have other blocks."""
+    with taking:
+        if mine.get("process") != os.getpid():
+            for first in random.sample(BLOCKS, len(BLOCKS)):
+                held = socket.socket()
+                try:
+                    held.bind(("127.0.0.1", first))
+                    break
+                except OSError:
+                    held.close()
+            else:
+                raise SystemExit("no block of ports is free")
+            mine.update(process=os.getpid(), held=held, first=first, last=0)
+        for _ in range(1, BLOCK):
+            mine["last"] = mine["last"] % (BLOCK - 1) + 1
+            with socket.socket() as free:
+                # Connections of a server that has ended don't matter, one that listens does.
+                free.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    free.bind(("127.0.0.1", mine["first"] + mine["last"]))
+                    return free.getsockname()[1]
+                except OSError:
+                    pass
+        raise SystemExit("all ports of our block are taken")
 
 
 def spawn(command, **options):

@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -105,7 +106,9 @@ class Server(Engine):
     """A server that's asked over one connection."""
 
     def __init__(self, binary, folder, patience=60):
-        super().__init__(binary, str(folder), *OPTIONS)
+        # Only our own server knows this key, so another one that got its port can't be taken for it.
+        self.key = secrets.token_hex(16)
+        super().__init__(binary, str(folder), "--master-key", self.key, *OPTIONS)
         self.patience, self.link = patience, None
 
     def ask(self, method, path, body=None):
@@ -113,13 +116,15 @@ class Server(Engine):
         data = None if body is None else json.dumps(body).encode()
         self.link = self.link or http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.patience)
         try:
-            self.link.request(method, path, data, {"Content-Type": "application/json"} if data else {})
+            self.link.request(method, path, data, {"Authorization": f"Bearer {self.key}", **({"Content-Type": "application/json"} if data else {})})
             reply = self.link.getresponse()
             raw = reply.read()
         except BaseException:
             self.link.close()
             self.link = None
             raise
+        if reply.status == 403 and b'"invalid_api_key"' in raw:
+            raise SystemExit(f"another server answers on port {self.port}")
         try:
             return reply.status, json.loads(raw)
         except ValueError:
