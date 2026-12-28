@@ -145,8 +145,11 @@ of about 128 rows. They follow from its rows alone, not from how these arrived.
 Each row names the shared center its code belongs to, so it moves without
 being encoded again.
 
-Rows are decoded to signed bytes and k-means runs twice, first for the square
-root of the number of lists and then for the lists within each group.
+Rows are decoded to signed bytes and parted by k-means into at most 16 parts at a time, until
+a part has no more than 16 lists. That leaves many rows in the part they fell into first, though a list of another
+is nearer. So each row is moved once more, to the nearest list it can find: among the four nearest groups of lists,
+by a third of the numbers of each center, and the best eight of those in full. Every join does all of it anew.
+A question then finds as much in a fifth fewer rows.
 The centers of the lists are kept as a small file of four-bit lists themselves,
 with a byte for each that says how far its rows reach along it
 (see [own.blood](own.blood)).
