@@ -109,7 +109,9 @@ on the list takes a mark and then its place in the path's whole alphabet
 A number of four digits or more that no alphabet has is written as a symbol for
 the text around its digits, followed by the digits (`numbers.blood`). Where the
 first digits aren't evenly spread, as in ids and scores, learning makes them
-part of the symbol.
+part of the symbol. In a time like `2026-10-14T06:00:48` all digits count.
+Models learned before that was so don't have such symbols, and with them a time is
+written as it always was.
 
 The previous word can select a short alphabet for the next one (`pairs.blood`).
 On a miss, the writer can refer back to one of the last 64 less common

@@ -105,6 +105,9 @@ pages it's about to read, and at places in long lists. If one takes more than 20
 pages this thread has had to wait for. If that's two or more, all of the step's are requested, and those of all later steps.
 A page can also take long because another program had the core, which that number doesn't count. Where it can't be read, two
 pages that took long are enough. `s.prefetch(page, maximum) { words }` does this for the lists of the words as written.
+For one word it also requests field ends, except when ranking can use the starts of a common word in several fields.
+Then only the stored sample of starts can ask for records ahead of ranking. Pass zero for the page when a filter or
+another query decides which rows can win.
 It returns true if at least a third of what it had looked at was missing. Finding out what comes next takes as much work as the
 search itself, so these are for that case only:
 
@@ -170,7 +173,8 @@ p.possible_whole(s: Snapshot, w: Window) -> Vec<u64>
 p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
 p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0, bits: [u64] = [], length: u32 = 0) -> Vec<u64>
 p.first_two(s: Snapshot, w: Window, field: u16, bits: [u64], length: u32 = 0) -> Vec<u64>
-p.might_fill(s: Snapshot, w: Window, field: Option<u16>, at: u64, count: u64, mut bits: Vec<u64>)
+p.may_fill(s: Snapshot, w: Window, field: Option<u16>, at: u64, count: u64, mut bits: Vec<u64>)
+p.keep_whole(s: Snapshot, w: Window, field: Option<u16>, at: Option<u64>, count: u64, sized: bool, mut bits: Vec<u64>)
 p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool, bits: [u64] = [], last: u16 = 0) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
@@ -247,10 +251,12 @@ positions zero and one. With a length it also needs the word in a field
 of that many words. A different occurrence may supply each condition.
 With several spellings in one segment it can leave extra starts.
 `possible_whole` keeps blocks that may contain a match in a one-word
-field. `might_fill` checks the offsets and first field span for the requested
-position, field length and optional field. A different occurrence can
-supply each one. It leaves the mask alone for several spellings in one
-piece. Pass the survivors to `counted` for their fields and positions.
+field. `may_fill` tells from the first offset of a row and the span of its
+first field that the word can't be at the requested position, in a field of
+that length or in the optional field. It leaves the mask alone for several
+spellings in one piece. `keep_whole` keeps exactly the rows with all of
+these. A different occurrence can supply each one. With `sized` the caller
+says that every row has a field of that length.
 
 For lists of at least 128 documents, SEG8 uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.

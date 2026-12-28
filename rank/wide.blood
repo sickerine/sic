@@ -575,54 +575,26 @@ priv fn Graph.requires(g: Graph, p: Plan, word: u64) -> bool {
     false
 }
 
-priv struct Probe { word: u64, at: u64, field: Option<u16>, weak: u64 = 0 }
-priv struct ProbeOrder { order: Vec<Probe> = [], sampled: u64 = 0 }
-
-// Try the shortest list first. A position bucket beyond the first
-// sixteen stands for several positions and can't be tested as one.
-priv fn Literal.probes(literal: Literal, p: Plan, graph: Graph, settings: Settings, before: [str], shortest: u64) -> ProbeOrder {
-    let primary = false
-    for rule in before { if rule == "attributeRank" { primary = true } }
-    if settings.fields.is_empty() || settings.weight(0) != 0 { primary = false }
-    for i in 1..settings.fields.len() { if settings.weight(i) == 0 { primary = false } }
-    let checks = ProbeOrder {}
-    for pass in 0..2 {
-        for j in 0..literal.words.len() {
-            let word = literal.words[j]
-            if (word == shortest) != (pass == 0) || literal.positions[j] >= 16 { continue }
-            let field: Option<u16> = if primary && graph.requires(p, word) { .Some(settings.fields[0]) } else { .None }
-            checks.order.push(Probe { word, at: literal.positions[j], field })
-        }
-    }
-    checks
+// The field that a word has to be in for a page of the best to be tied, if there's one.
+priv fn Graph.best_field(g: Graph, p: Plan, settings: Settings, before: [str], word: u64) -> Option<u16> {
+    if !before.any({ rule => rule == "attributeRank" }) || settings.fields.is_empty() || settings.weight(0) != 0 { return .None }
+    for i in 1..settings.fields.len() { if settings.weight(i) == 0 { return .None } }
+    if g.requires(p, word) { .Some(settings.fields[0]) } else { .None }
 }
 
-// A word that ruled out a whole window often does so again, but it
-// may be cheap only after the shortest list has narrowed the choices.
-// The scorer still checks every word on the rows left.
-priv fn ProbeOrder.keep(mut checks: ProbeOrder, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, count: u64, again: bool, mut bits: Vec<u64>) -> bool {
-    let sample = !again && checks.sampled < 3
-    let before = if sample { row_count(bits) } else { 0 }
-    let kept = true
-    for i in 0..checks.order.len() {
-        let check = checks.order[i]
-        p.cursors[check.word].might_fill(disk, w, check.field, check.at, count, mut bits)
-        if !bits.any({ x => x != 0 }) {
-            if i > 1 { checks.order.swap(1, i) }
-            kept = false
-            break
-        }
-        if sample {
-            let after = row_count(bits)
-            if 20 * after > 19 * before { checks.order[i].weak += 1 }
-            before = after
-        }
-    }
-    if sample {
-        checks.sampled += 1
-        if checks.sampled == 3 { checks.order.retain({ c => c.weak < 3 }) }
-    }
-    kept
+/// The lengths of the fields of so many rows are read rather than going through another word's list.
+const FEW_FIELDS: u64 = 64
+
+/// What helps to find the fields that have the literal words and no others.
+struct WholeField {
+    /// The word that the fewest rows have, and the field it has to be in.
+    shortest: u64
+    field: Option<u16> = .None
+    /// Other words by their numbers in the literal, each with the field it has to be in. A first match can say quickly that most rows
+    /// don't have such a field. The word that ruled out the last goes first next time.
+    others: Vec<(u64, Option<u16>)> = []
+    /// The first window whose word counts the disk wasn't asked for yet.
+    asked: u64 = 0
 }
 
 // The second literal must be at its query position. Its field can
@@ -644,24 +616,27 @@ priv fn expect_lengths(word: sic.index.Postings, disk: sic.index.Snapshot, w: si
     if n + sic.index.WINDOWS_AHEAD / 2 >= asked { asked = word.expect_counts(disk, std.num.max(n, asked)) }
 }
 
-/// Leaves the rows that have a field as long as the literal words, of which `shortest` has the fewest rows.
-/// `asked` is the first window whose word counts the disk wasn't asked for yet.
-fn Literal.only_whole(literal: Literal, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, shortest: u64, mut asked: u64, mut bits: Vec<u64>) {
+/// Leaves the rows that have a field as long as the literal words, and in its place the one of them that the fewest rows have. The
+/// scorer still checks the others. They're `sized` if all rows are known to have a field of that length.
+fn Literal.only_whole(literal: Literal, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut x: WholeField, sized: bool, mut bits: Vec<u64>) {
+    if !literal.fills(literal.count.to_u32()) { bits = Vec.filled<u64>(bits.len(), 0); return }
     if literal.count == 1 {
-        let possible = p.cursors[shortest].possible_whole(disk, w)
+        let possible = p.cursors[x.shortest].possible_whole(disk, w)
         for j in 0..bits.len() { bits[j] &= possible[j] }
-        if !bits.any({ x => x != 0 }) { return }
-    } else {
-        expect_lengths(p.cursors[shortest], disk, w, mut asked)
     }
-    let possible = Vec.filled<u64>(bits.len(), 0)
-    p.cursors[shortest].counted(disk, w, bits) { id, _, _, _, count =>
-        if literal.fills(count) {
-            let row = (id - w.start).to_u64()
-            possible[row >> 6] |= 1u64 << (row & 63)
-        }
+    // A position bucket beyond the first sixteen stands for several positions.
+    let at: Option<u64> = .None
+    for j in 0..literal.words.len() { if literal.words[j] == x.shortest && literal.positions[j] < 16 { at = .Some(literal.positions[j]) } }
+    if !x.others.is_empty() && at is .Some(place) && row_count(bits) >= FEW_FIELDS { p.cursors[x.shortest].may_fill(disk, w, x.field, place, literal.count, mut bits) }
+    for i in 0..x.others.len() {
+        if row_count(bits) < FEW_FIELDS { break }
+        let (j, own) = x.others[i]
+        p.cursors[literal.words[j]].may_fill(disk, w, own, literal.positions[j], literal.count, mut bits)
+        if !bits.any({ x => x != 0 }) { x.others.swap(0, i); return }
     }
-    bits = move possible
+    // Of a common word it's many that are read. Half of them are asked for early, so that the next ones are there in time.
+    if literal.count > 1 && x.others.is_empty() { expect_lengths(p.cursors[x.shortest], disk, w, mut x.asked) }
+    p.cursors[x.shortest].keep_whole(disk, w, x.field, at, literal.count, sized, mut bits)
 }
 
 // A short prefix can span thousands of lists. Check the preceding
@@ -827,27 +802,30 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     }
     let shortest = GAP
     let test_start = false
-    let checks = ProbeOrder {}
+    let fields = WholeField { shortest: GAP }
     if whole != MOST_RULES {
         let frequency = GAP
         let largest = 0u64
         for word in literal.words {
             let docs = p.cursors[word].df()
-            if docs < frequency { frequency = docs; shortest = word }
             largest = std.num.max(largest, docs)
+            if docs < frequency { frequency = docs; shortest = word }
         }
-        // Reading the positions of a common word can cost more than
-        // the field lengths it would rule out.
-        if literal.count > 1 && largest <= disk.len() / 8 {
-            checks = literal.probes(p, graph, settings, job.order.slice(start, whole), shortest)
+        // Going through the list of a common word can cost more than the lengths of the fields that it rules out.
+        if largest <= disk.len() / 8 {
+            for j in 0..literal.words.len() {
+                let word = literal.words[j]
+                if word != shortest && literal.positions[j] < 16 { fields.others.push((j, graph.best_field(p, settings, job.order.slice(start, whole), word))) }
+            }
         }
+        fields.shortest = shortest
+        fields.field = graph.best_field(p, settings, job.order.slice(start, whole), shortest)
         // On a dense pair, restrict the first word before decoding
         // field lengths. The trial requires this field anyway.
         test_start = first && frequency > disk.len() / 8 && settings.fields.len() > 1 && p.terms[0].forms.len() == 1
     }
     let field_starts: Option<sic.index.FieldStarts> = if test_start { disk.field_starts(p.words[literal.words[0]]) } else { .None }
     let need_whole = false
-    let asked = 0u64
     let check_pair = simple && p.count == 2 && start < job.order.len() && job.order[start] == "proximity" &&
         p.terms[0].end == p.terms[1].start && !settings.by_attribute
     let consecutive = simple && start < job.order.len() && job.order[start] == "proximity" && !settings.by_attribute &&
@@ -885,10 +863,12 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     }
     let both = !sample.is_empty()
     let limit: u64 = if both { 1 } else { requested }
-    let defer_end = both || bound_position && known.is_empty() && (!first || limit == 1 && settings.fields.len() > 1) &&
+    // Whether the last word is a letter with what's stored about it. Reading its positions costs a record for each row.
+    let lettered = p.extension() != GAP && p.cursors[p.extension()].summarized()
+    let defer_end = both || bound_position && known.is_empty() && (!first || (limit == 1 || limit == 0 && lettered) && settings.fields.len() > 1) &&
         p.broad(disk, if selective { rarest } else { GAP })
     let begin = p.terms[p.terms.len() - 1].forms[0].words[0]
-    let stored = defer_end && p.cursors[p.extension()].summarized()
+    let stored = defer_end && lettered
     let filled = false
     let earlier = Graph {}
     if defer_end {
@@ -1020,15 +1000,14 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 }
                 let word: view sic.index.Postings = p.cursors[literal.words[0]]
                 let length = if need_whole { literal.count.to_u32() } else { 0u32 }
-                if repeated && need_whole { expect_lengths(word, disk, w, mut asked) }
+                if repeated && need_whole { expect_lengths(word, disk, w, mut fields.asked) }
                 let starts = if repeated { word.first_two(disk, w, settings.fields[0], bits, length) }
                     else { word.starts_in(disk, w, settings.fields[0], 0, bits, length) }
                 for j in 0..bits.len() { bits[j] &= starts[j] }
                 if !bits.any({ x => x != 0 }) { continue }
             }
             if need_whole && !repeated {
-                if !checks.order.is_empty() && !checks.keep(p, disk, w, literal.count, again, mut bits) { continue }
-                literal.only_whole(p, disk, w, shortest, mut asked, mut bits)
+                literal.only_whole(p, disk, w, mut fields, tested, mut bits)
                 if !bits.any({ x => x != 0 }) { continue }
             }
             if need_last && !repeated {
@@ -1086,7 +1065,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 }
                 // Both words must occur in the best field. A stored
                 // prefix set can answer without reading any positions.
-                let field = ranked || within || first && settings.fields.len() > 1 && !partial
+                let field = ranked || within || first && settings.fields.len() > 1 && (!partial || stored)
                 let union = t.candidates(p, disk, w, if field { .Some(settings.fields[0]) } else { .None }, if (first || within) && field { bits.view_of() } else { bits[..0] })
                 for j in 0..1024 { bits[j] &= union[j] }
                 if !bits.any({ x => x != 0 }) { break }
