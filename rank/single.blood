@@ -362,7 +362,7 @@ fn Single.starts<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
 
 fn Single.best<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, word: str, move cursor: sic.index.Postings, capped: bool = false, fields: Option<Vec<u16>> = .None) -> Top {
     if fields.is_some() { return x.range(job, s, settings, 0, disk.windows(), 0, [cursor], .None, fields) }
-    if x.k != 0 && x.k <= 64 && x.sort < x.position && cursor.df() >= x.k * 3072 {
+    if x.k != 0 && x.sort < x.position && cursor.df() >= x.k * 3072 {
         let top = x.head(job, s, disk, settings, word, cursor)
         if top.best.len() == x.k || settings.over(job.start) { return top }
     }
@@ -427,16 +427,27 @@ fn Single.summary<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.
         let w = sic.index.Window.new(n)
         let allow: Vec<u64> = []
         if !Source.allows(s, w, mut allow) { continue }
-        let hits = cursor.bitmap(disk, w)
+        // Only whole fields come before a page of others that start with the word itself, and nothing later before a page of those.
+        let only: Vec<u64> = []
+        if x.sort == MOST_RULES && x.exact < MOST_RULES && x.k != 0 && top.best.len() == x.k && top.count >= settings.maximum {
+            let worst = top.best[x.k - 1].costs[x.exact]
+            if worst == 0 { break }
+            if worst == 1 {
+                only = literal.possible_whole(disk, w)
+                if !allow.is_empty() { for i in 0..only.len() { only[i] &= allow[i] } }
+                if !only.any({ v => v != 0 }) { continue }
+            }
+        }
+        let hits = if only.is_empty() { cursor.bitmap(disk, w) } else { only.clone() }
         for i in 0..hits.len() {
             if !allow.is_empty() { hits[i] &= allow[i] }
             top.count += hits[i].popcount()
         }
         if !every {
-            let first = cursor.field_bitmap(disk, w, settings.fields[0])
+            let first = cursor.field_bitmap(disk, w, settings.fields[0], only)
             for i in 0..hits.len() { hits[i] &= first[i] }
         }
-        let starts = cursor.first_bitmap(disk, w, .None, false)
+        let starts = cursor.first_bitmap(disk, w, .None, false, only)
         for i in 0..hits.len() { hits[i] &= starts[i] }
         let exact = literal.bitmap(disk, w)
         let zero = Vec.filled<u64>(1024, 0)
@@ -465,7 +476,8 @@ fn Single.settled<S: ?Discard + Source>(x: Single, job: Search, s: S, top: Top, 
 }
 
 // With a common prefix, testing the top of the column can settle the
-// page before looking up the field and position of every match.
+// page before looking up the field and position of every match. If the
+// first few don't fill it, more are tested as long as that's cheaper.
 fn Single.head<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings,
     word: str, cursor: sic.index.Postings) -> Top {
     let w = sic.index.Window.new(0)
@@ -477,26 +489,58 @@ fn Single.head<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.ind
         count += if allow.is_empty() { hits[i].popcount() } else { (hits[i] & allow[i]).popcount() }
     }
     if count < settings.maximum || settings.over(job.start) { return Top {} }
-    let take = x.k * 6
-    let page = sic.filter.Page { rules: [job.order[x.sort].clone()], offset: 0, limit: take, most: take + 1 }
-    let .Some(list) = Source.sorted(s, page) else { return Top {} }
-    let ids = list.docs
-    if ids.len() < x.k || settings.over(job.start) { return Top {} }
-    let last = ids[ids.len() - 1]
-    ids.sort_unstable()
-    let top = x.replay(job, s, disk, settings, word, ids)
-    if top.best.len() < x.k || !x.settled(job, s, top, last) { return Top {} }
-    top.count = settings.maximum
-    top
+    // Without a match in the best field a document comes after all that have one, whatever the sort says. Reading that field alone
+    // takes much less than all of them.
+    let best: Vec<u16> = [settings.fields[i] for i in 0..settings.fields.len() if settings.weight(i) == 0]
+    let narrow = x.field < x.sort && !best.is_empty()
+    let (take, most) = (std.num.min(x.k * 6, x.k * 2 + 256), std.num.min(16384, cursor.df() / 512))
+    let (looked, found) = (0u64, Vec.new<u32>())
+    while !settings.over(job.start) {
+        let page = sic.filter.Page { rules: [job.order[x.sort].clone()], offset: 0, limit: take, most: take + 1 }
+        let .Some(list) = Source.sorted(s, page) else { return Top {} }
+        let ids = list.docs
+        if ids.len() < x.k || ids.len() <= looked || settings.over(job.start) { return Top {} }
+        let last = ids[ids.len() - 1]
+        let fresh = ids[looked..].to_vec()
+        looked = ids.len()
+        fresh.sort_unstable()
+        if narrow {
+            let ok = try disk.replay(fresh, word, job.plan.terms[0].prefix, 64 << 20, { id, _, field, _, _ =>
+                if best.contains(field) && (found.is_empty() || found[found.len() - 1] != id) { found.push(id) }
+            }, best)
+            if !(ok is .Ok(true)) { return Top {} }
+        } else { found = move fresh }
+        if found.len() >= x.k {
+            let ranks = Source.ranks(s, job.order[x.sort], found)
+            let sorted = ranks.clone()
+            sorted.sort_unstable()
+            // Those that the sort finds equal to the last one may come before it.
+            let some = if narrow { [found[i] for i in 0..found.len() if ranks[i] <= sorted[x.k - 1]] } else { found.clone() }
+            some.sort_unstable()
+            let top = Top {}
+            if !x.replay(job, s, disk, settings, word, some, mut top) { return Top {} }
+            if top.best.len() == x.k && x.settled(job, s, top, last) {
+                top.count = settings.maximum
+                return top
+            }
+            // More of them don't help if another rule before the sort tells them apart.
+            if top.best.len() == x.k && top.best[x.k - 1].costs[0..x.sort].any({ c => c != 0 }) { return Top {} }
+        }
+        // How many it takes is seen from how many of these have it there.
+        if !narrow || found.is_empty() { return Top {} }
+        take = std.num.max(take * 2, take * x.k * 3 / (found.len() * 2))
+        if take > most { return Top {} }
+    }
+    Top {}
 }
 
+// Adds these documents to a page. False if that takes the lists.
 fn Single.replay<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings,
-    word: str, ids: [u32]) -> Top {
+    word: str, ids: [u32], mut top: Top) -> bool {
     let weights = settings.by_field()
-    let top = Top {}
     let previous = ids[0]
     let row = Minimum {}
-    let ok = try disk.replay(ids, word, job.plan.terms[0].prefix, 4 << 20) { id, tag, field, at, count =>
+    let ok = try disk.replay(ids, word, job.plan.terms[0].prefix, std.num.max(4 << 20, ids.len() * 16384)) { id, tag, field, at, count =>
         if id != previous {
             x.finish(s, job.order, mut top, row, previous)
             previous = id
@@ -504,9 +548,9 @@ fn Single.replay<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
         }
         x.observe(s, settings, weights, mut row, id, tag == 0, field, at, .Some(count))
     }
-    if !(ok is .Ok(true)) { return Top {} }
+    if !(ok is .Ok(true)) { return false }
     x.finish(s, job.order, mut top, row, previous)
-    top
+    true
 }
 
 // Where fields are equal, a literal at position zero attains every
@@ -626,11 +670,15 @@ fn Single.early<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.in
             return x.second(job, s, disk, settings, word, literal, total)
         }
     }
-    if !complete || total < settings.maximum || sample.ids.len() < x.k || sample.too_many() || settings.over(job.start) { return Top {} }
-    let top = x.replay(job, s, disk, settings, word, sample.ids)
-    if top.best.len() < x.k { return Top {} }
+    if !complete || total < settings.maximum || sample.ids.len() < x.k || settings.over(job.start) { return Top {} }
+    // For a finished word the full scan ends early by itself and costs less than looking at so many.
+    if sample.too_many() && !job.plan.terms[0].prefix { return Top {} }
+    let top = Top {}
+    if !x.replay(job, s, disk, settings, word, sample.ids, mut top) || top.best.len() < x.k { return Top {} }
     let last = top.best[x.k - 1]
     if last.costs[x.field] != 0 || last.costs[x.exact] >= 2 { return Top {} }
+    // There are more whole fields than were taken. None of them can come before a page of others with smaller numbers.
+    if sample.too_many() && last.costs[x.exact] != 0 { return Top {} }
     // Whole-field candidates can include ordinary starts. If one of these
     // sets the cutoff, an earlier start omitted from the sample may tie it.
     if last.costs[x.exact] != 0 && last.doc > sample.ids[sample.sampled - 1] { return Top {} }
