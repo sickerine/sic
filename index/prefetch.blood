@@ -11,8 +11,36 @@ priv fn Generation.slow(st: Generation) -> bool {
     if !std.os.linux() || st.files.is_empty() { return false }
     let began = std.perf.now_ns()
     let i = (began >> 17) % st.files.len()
-    if !st.segment(i).dictionary().sample_head(began >> 9) { return false }
+    // Where the heads are is known without reading the end of the dictionary, which would be a second page to wait for.
+    let file = st.files[i].file.view_of()
+    let (from, to) = (st.files[i].sections.heads, st.files[i].sections.heads + st.files[i].heads_size())
+    if to > from { let _ = std.u8.black_box(file[from + (began >> 9) % (to - from)]) }
     std.perf.now_ns() - began > 8000
+}
+
+// Parts of small segments that a search is about to need are asked for as a whole, up to so many bytes of all segments. Reading them
+// takes less than waiting for one page to learn where the next one is.
+priv const SMALL_PARTS: u64 = 1 << 20
+priv const SMALL_PART: u64 = 256 << 10
+
+fn Read.small(r: Read) -> bool { r.end > r.start && r.end - r.start <= SMALL_PART }
+
+// Finds out whether pages are missing after one took long, at places that nobody has asked for yet. Meanwhile the disk reads what was.
+fn Generation.confirm(st: Generation, mut a: Ahead) needs { std.sys.Fs } {
+    if !std.os.linux() || st.files.is_empty() { return }
+    for _ in 1..ENOUGH {
+        let now = std.perf.now_ns() >> 4
+        let r = st.files[now % st.files.len()].sections
+        let heads = st.files[now % st.files.len()].heads_size()
+        // The heads of a small segment were asked for as a whole.
+        let (from, size) = if heads > SMALL_PART { (r.heads, heads) } else { (r.lists, r.entries - r.lists) }
+        if size == 0 { continue }
+        if a.watch.sees(st.files[now % st.files.len()].file.view_of(), from + (now * 4096 + now) % size) { break }
+    }
+    let missing = a.watch.missing()
+    if missing < 2 { return }
+    a.cold = true
+    a.empty = 3 * missing >= a.watch.looked
 }
 
 // A page that comes from the disk takes this long at least. One that's in memory takes less, even the first time it's mapped,
@@ -217,15 +245,30 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
     let st = s.state
     let reads: Vec<Read> = []
     let phrases = s.len() >= PAIR_MINIMUM && words.any({ term => term.follows })
+    // The segments whose spellings are asked for as a whole.
+    let whole = Vec.filled<bool>(s.segments(), false)
+    let budget = SMALL_PARTS
     for stage in [Stage.Heads, Stage.Spellings, Stage.Lists] {
         for i in 0..s.segments() {
             let r = st.files[i].sections
             if stage is .Heads {
+                let own: Vec<Read> = [Read { piece: i, start: r.entries, end: r.end }]
+                // Records are only shown where a page is asked for.
+                if page != 0 { own.push(Read { piece: i, start: r.table, end: r.columns }) }
+                // Where the fields end, for ranking.
+                if positions && r.layout.columns != 0 { own.push(Read { piece: i, start: r.layout.spans, end: r.layout.rest }) }
+                for k in 0..own.len() {
+                    if !own[k].small() || own[k].end - own[k].start > budget { continue }
+                    budget -= own[k].end - own[k].start
+                    reads.push(own[k])
+                    if k == 0 { whole[i] = true }
+                    else if k == own.len() - 1 && positions { reads.push(s.segment(i).field_names(i)) }
+                }
                 if words.any({ t => t.word.len() <= 4 }) {
                     reads.push(Read { piece: i, start: r.words, end: std.num.min(r.words + 8192, r.counts) })
                 }
                 let table = st.files[i].anchors.view_of()
-                if table.len() <= 16 { continue }
+                if table.len() <= 16 || whole[i] { continue }
                 for term in words {
                     if term.word.is_empty() { continue }
                     let (from, to) = anchor_range(table, term.word, false)
@@ -265,6 +308,7 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                         let (from, to) = entry.range(d, r.counts - r.words)
                         reads.push(Read { piece: i, start: r.words + from, end: r.words + to })
                     }
+                    if whole[i] { continue }
                     let (first, end) = d.blocks_for(term.word, term.prefix && starts is .None)
                     let at = d.offsets(first)[0]
                     reads.push(Read { piece: i, start: r.words + at, end: r.words + std.num.min(at + MOST_SPELLINGS, d.offsets(end)[0]) })
@@ -280,6 +324,12 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                 let end = st.files[i].sections.end
                 reads.push(Read { piece: i, start: st.info.pieces[i].bytes - TAIL, end: st.info.pieces[i].bytes })
                 reads.push(Read { piece: i, start: end - WORD_FOOTER, end })
+            }
+            // One page took long, so most likely these are missing too. If not, asking for them takes microseconds.
+            if !a.cold && a.watch.late == 1 {
+                st.request(mut reads, a.most, 4096)
+                st.confirm(mut a)
+                if a.cold { reads.clear() }
             }
         }
         st.step(mut reads, mut a, 4096)
