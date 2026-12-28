@@ -6,7 +6,7 @@
 
 ## Searches
 
-Milliseconds, over HTTP to both, 200 questions of 2 to 5 words taken from titles, 10 results with their titles. For each question the middle of five rounds, then the middle, the 95th of 100 and the worst over the questions. sic a97d925 is the one of the first comparison, 8839ace is from later the same day. It loaded the records again and was measured by itself, so Elasticsearch's numbers are those of the first comparison. No answer of sic was cut off at its limit of 1.5 s.
+Milliseconds, over HTTP to both, 200 questions of 2 to 5 words taken from titles, 10 results with their titles. For each question the middle of five rounds, then the middle, the 95th of 100 and the worst over the questions. sic a97d925 is the one of the first comparison, 8839ace is from later the same day. It loaded the records again and was measured by itself, so Elasticsearch's numbers are those of the first comparison. sic ends a search after 1.5 s with what it has, and no reply says so. With nothing in memory and with 16 clients every reply of 8839ace came sooner, the slowest after 1.03 s, so none was cut short. With everything in memory only the middle of each question's five rounds was kept, at most 0.23 s. a97d925 may have cut some short under *Counts, orders and groups*: all records by author took it 3 s, and of the searches with words there the slowest times weren't kept. In the other tables its slowest reply took 1.34 s.
 
 Commits have other names since then: a97d925 is 4e5bcca1 in today's history and 8839ace is f4f8447a, with the same files.
 
