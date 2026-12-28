@@ -253,6 +253,9 @@ in another field. Only check extensions for such a document when a tie or
 a whole-field match can still put it on the page. For a frequent short prefix,
 intersect the stored sets for membership, best field and position zero. The
 field and position may come from different occurrences.
+After enough matches to saturate the count and fill the page with literal
+starts, later windows only need the possible whole-field matches. Check
+their actual fields, positions and lengths before accepting them.
 
 For a broad pair, first try documents with both words in the best field
 and the first word near position zero. A full page with perfect proximity
@@ -261,6 +264,11 @@ higher than the initial allowance, repeat with the larger bound. Without
 that proof, consider every remaining match. If position is also perfect
 and only exactness remains, a later document needs the last word literally
 to win. It may still need an extension for proximity in another field.
+Once the last hit has a literal prefix and every other cost is zero,
+only a whole field can beat it. For a common pair, use the stored starts
+of the first word to narrow the shortest list before checking field
+lengths. The best field, the start and the right length can come from
+different fields.
 
 For two words with a sort right after field rank, first read only the
 documents with both words in the best field. A full page of neighbours
