@@ -217,7 +217,10 @@ def report(first, ours, again, since, name="sic"):
             print(f"{what}: only {name}")
         again_there = {where: y for where, _, y in differences(a, c)}
         for where, x, y in found[:5]:
-            print(f"    {where}\n      before {json.dumps(x)[:300]}\n      {name:6} {json.dumps(y)[:300]}\n      again  {json.dumps(again_there.get(where, x))[:300]}")
+            texts = [json.dumps(v) for v in (x, y, again_there.get(where, x))]
+            # Of long ones, from shortly before they part.
+            start = max(0, len(os.path.commonprefix(texts[:2])) - 100) if max(map(len, texts)) > 300 else 0
+            print(f"    {where}\n      before {texts[0][start:][:300]}\n      {name:6} {texts[1][start:][:300]}\n      again  {texts[2][start:][:300]}")
     print(f"{len(first)} answers compared, {count} differ, {shared} of them the same way in Meilisearch")
     return count - shared
 

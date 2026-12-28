@@ -348,16 +348,17 @@ def seen(s, seed, searches):
 def used(s, outside):
     """What the services are asked for when everything with a secret is used."""
     outside.told()
-    s.ask("POST", "/indexes/one/documents", [{"id": 1, "title": "changed", "deep": {"name": "x"}}, {"id": "new", "title": "new", "deep": {"name": "y"}}])
-    s.settle()
-    answers = [
-        ask_as(s, KEY, "POST", "/indexes/one/search", {"q": "changed", "hybrid": {"embedder": "served", "semanticRatio": 1}, "limit": 3}),
-        ask_as(s, KEY, "POST", "/multi-search", {"federation": {}, "queries": [{"indexUid": "one", "q": "red", "federationOptions": {"remote": "far"}}]}),
-    ]
+    # Before anything changes: which of several equally frequent values it's told is up to how the documents came in.
     c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=60)
     c.request("POST", "/chats/helper/chat/completions", json.dumps({"model": "m", "stream": True, "messages": [{"role": "user", "content": "Hello?"}]}), {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"})
     a = c.getresponse()
-    answers.append((a.status, a.read().decode()))
+    answers = [(a.status, a.read().decode())]
+    s.ask("POST", "/indexes/one/documents", [{"id": 1, "title": "changed", "deep": {"name": "x"}}, {"id": "new", "title": "new", "deep": {"name": "y"}}])
+    s.settle()
+    answers += [
+        ask_as(s, KEY, "POST", "/indexes/one/search", {"q": "changed", "hybrid": {"embedder": "served", "semanticRatio": 1}, "limit": 3}),
+        ask_as(s, KEY, "POST", "/multi-search", {"federation": {}, "queries": [{"indexUid": "one", "q": "red", "federationOptions": {"remote": "far"}}]}),
+    ]
     time.sleep(0.5)
     asked = {}
     for path, secrets, body in outside.told():
@@ -365,6 +366,9 @@ def used(s, outside):
             body = [{k: v for k, v in json.loads(x).items() if k in ("type", "status", "indexUid", "details", "error")} for x in body.splitlines()]
         elif path != "/embed":
             body = tidy(json.loads(body))
+            if path.endswith("search"):
+                # Meilisearch also names everything that is as by default.
+                body["queries"] = [{k: q.get(k) for k in ("indexUid", "q", "federationOptions")} for q in body["queries"]]
         asked[f"a request to {path}, {len([k for k in asked if path in k])}"] = [secrets, body]
     return {f"use {n}": x for n, x in enumerate(answers)} | asked
 
@@ -398,6 +402,8 @@ def main():
     def moved(path, since, first):
         """Both start from a dump, and are compared with `first`. Returns them, and what ours answers."""
         both = []
+        # What the last server tells its webhook about the dump may come late.
+        time.sleep(0.5)
         outside.told()
         for program, name in ((o.sic, "sic"), (o.meilisearch, "Meilisearch")):
             both.append(start(program, f"{name} from {path.stem}", "--import-dump", str(path)))
