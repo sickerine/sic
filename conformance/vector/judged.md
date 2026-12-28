@@ -145,8 +145,9 @@ The HTTP hybrid route follows Meilisearch's different scoring rule.
 
 The table had 4,096 lists. Building from precomputed vectors took
 123 seconds with four workers on the shared PC. The two files and
-table cost 172.16 bytes per vector. Positions add eight bytes in RAM
-per row. The build, scoring and retrieval commands are in the
+table cost 172.16 bytes per vector. These runs chose a number of lists.
+Segments of this size have lists of their own since, and a question chooses
+a number of rows. The build, scoring and retrieval commands are in the
 [reproduction notes](README.md#two-files-for-leaf-ir).
 
 Times are medians for 300 SciFact questions on one Zen 5 physical
