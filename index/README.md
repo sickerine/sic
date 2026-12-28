@@ -321,7 +321,8 @@ A beginning of one or two letters can be in half of all documents. So that a sea
 with facets needn't count them, `store.count` does it beforehand for each segment with
 at least 2,097,152 rows, once there's nothing left to join. For every such beginning in
 at least 1/64 of the rows, the file has the number of rows and how many of them have each
-value of each field with at most 1,024 values. Two letters also count as two words, one
+value of each field with at most 1,024 values. If a field has a value in several spellings, it also
+has the first row of each, since a value is called what its first document calls it. Two letters also count as two words, one
 directly after the other. The file has at most 2 MiB, or no beginnings at all.
 
 It's a shared file named `\0counts ` and the number of the segment. The manifest doesn't

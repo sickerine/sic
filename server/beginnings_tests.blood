@@ -1,0 +1,80 @@
+namespace sic.server
+
+/// Fills two indexes with the same documents and counts beforehand in `counted` only.
+priv fn two_indexes(docs: Vec<str>, settings: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, http.Client, std.tasks.Tasks, std.Log } fails { sic.tasks.Error, sic.index.Error } {
+    let dir = ""
+    {
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        for uid in ["plain", "counted"] {
+            let file = e.new_file()
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(docs, "\n"))) catch { _ => assert false }
+            let _ = e.enqueue(.Configure { index: uid.clone(), settings: std.json.Value.parse(settings) ?? .Null, reset: false, new_index: true }, .None)?
+            let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs.len(), primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        }
+        while e.step()? {}
+        let r = e.read("counted", .None)?
+        dir = r.snapshot.directory()
+        sic.tasks.Reader.close(move r)
+    }
+    let store = sic.index.Store.open(dir)?
+    defer sic.index.Store.close(move store)
+    store.count_from = 1
+    while store.merge(1 << 26)? {}
+    while store.count({ _ => true }, { => false })? {}
+}
+
+test "a search with facets takes what was counted beforehand, and looks for no page that nobody wants" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let docs: Vec<str> = []
+    for i in 0..200 + r.below(300) {
+        let text = std.text.join([["ab", "a", "b", "abc", "cd", "a b"][r.below(6)].clone() for _ in 0..1 + r.below(3)], " ")
+        docs.push("{\"id\":$i,\"t\":\"$text\",\"k\":\"${["red", "Red", "blue", "RED"][r.below(4)]}\",\"n\":${r.below(30)}}")
+    }
+    let order = ["alpha", "count"][r.below(2)]
+    let settings = "{\"searchableAttributes\":[\"t\"],\"filterableAttributes\":[\"k\",\"n\"],\"sortableAttributes\":[\"n\"],\"searchCutoffMs\":0,\"faceting\":{\"sortFacetValuesBy\":{\"*\":\"$order\"}}}"
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        two_indexes(docs, settings)?
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        for (uid, able) in [("plain", false), ("counted", true)] {
+            for q in ["a", "ab"] {
+                for limit in ["\"limit\":0", "\"hitsPerPage\":0", "\"page\":0", "\"limit\":5"] {
+                    let doc = std.json.Doc.parse("{\"q\":\"$q\",$limit}")?
+                    let w = Wish.read(doc.root(), uid)?
+                    let b = Blend { limit: w.limit ?? 20, page: w.page, per_page: w.per_page, facets: [(uid.clone(), .Some(["*"]))] }
+                    let s = app.open(e, uid)?
+                    defer app.done(move s)
+                    let some = Chosen {}
+                    let found = s.search(app, w, b, .Words, .Null, [], .None, Called {}, s.sort_of(w), true, true, true, mut some)?
+                    assert some.prepared.is_some() == able
+                    // There's no time for a search at all, which one that has nothing to look for doesn't notice.
+                    if able && limit != "\"limit\":5" { assert !found.answer.degraded }
+                    if limit == "\"limit\":5" { assert found.answer.degraded }
+                }
+            }
+        }
+        let _ = e.enqueue(.Configure { index: "plain", settings: std.json.Value.parse("{\"searchCutoffMs\":null}")?, reset: false, new_index: false }, .None)?
+        let _ = e.enqueue(.Configure { index: "counted", settings: std.json.Value.parse("{\"searchCutoffMs\":null}")?, reset: false, new_index: false }, .None)?
+        while e.step()? {}
+        for _ in 0..40 {
+            let asked: Vec<str> = ["\"q\":\"${["a", "ab", "b", "c", "ab ", "a b"][r.below(6)]}\"", "\"facets\":[${["\"*\"", "\"k\"", "\"n\""][r.below(3)]}]"]
+            asked.append_move(match r.below(3) {
+                0 => ["\"limit\":${r.below(4)}", "\"offset\":${[0u64, 1, 5, 999, 2000][r.below(5)]}"]
+                1 => ["\"hitsPerPage\":${r.below(4)}", "\"page\":${r.below(4)}"]
+                _ => []
+            })
+            if r.below(5) == 0 { asked.push("\"sort\":[\"n:desc\"]") }
+            if r.below(5) == 0 { asked.push("\"filter\":\"n > 9\"") }
+            if r.below(5) == 0 { asked.push("\"attributesToHighlight\":[\"t\"]") }
+            let body = "{${std.text.join(asked, ",")}}"
+            let want = answer_to(app, e, "/indexes/plain/search", body)
+            let got = answer_to(app, e, "/indexes/counted/search", body)
+            for name in ["hits", "estimatedTotalHits", "totalHits", "totalPages", "facetDistribution", "facetStats", "code"] {
+                assert "$body $name ${member(got, name).encode()}" == "$body $name ${member(want, name).encode()}"
+            }
+        }
+    }
+}
