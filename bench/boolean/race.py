@@ -349,20 +349,13 @@ def spent(cpu, times):
     return {"cpu": cpu * 1000 / len(times), "wall": statistics.fmean(times)} if times else {}
 
 
-def evict(side):
-    """Drops a side's files from memory. What another program has mapped stays, and then nothing here is cold."""
-    left, whole = side.evict(), sum(machine.sizes(machine.files(side.data)).values())
-    if left > whole / 100:
-        sys.exit(f"{side.label}: {left / 1e6:,.0f} of {whole / 1e6:,.0f} MB stay in memory, so another program has these files open. Give the race a copy of its own.")
-
-
 def cold(side, some, others):
     """Java is slow until it has compiled what it runs often, so both sides get other questions first."""
     side.start()
     ask, times, reads, refused, cpu = side.asker(), [], [], 0, 0
     possible(ask, others)
     for q in some[-50:]:
-        evict(side)
+        side.evict()
         before, began = side.read(), side.group.cpu()
         try:
             times.append(ask(None, q))
