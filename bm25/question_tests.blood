@@ -77,13 +77,15 @@ priv fn asked(words: [str], forms: bool) -> Question {
 
 // Count tokens in the original rows. Only the length codec is shared with the block search.
 priv fn plain(rows: [Vec<str>], words: [str], s: sic.index.Snapshot, allowed: bool, require_all: bool = false) -> Vec<Hit> {
+    let asked: Map<str, f64> = Map.new()
+    for w in words { asked.insert(w.clone(), (asked.lookup(w) ?? 0.0) + 1.0) }
     let (tokens, filled) = (0u64, 0u64)
-    let df = Vec.filled<u64>(words.len(), 0)
+    let df: Map<str, u64> = Map.new()
     for row in rows {
         if row.is_empty() { continue }
         filled += 1
         tokens += row.len()
-        for i in 0..words.len() { if row.contains(words[i]) { df[i] += 1 } }
+        for w in different(row) { if asked.contains(w) { df.insert(w.clone(), (df.lookup(w) ?? 0) + 1) } }
     }
     let all: Vec<Hit> = []
     for id in 0..rows.len() {
@@ -92,15 +94,22 @@ priv fn plain(rows: [Vec<str>], words: [str], s: sic.index.Snapshot, allowed: bo
         let length = norm_len(norm_of(rows[id].len().to_u32()).to_u32()).to_f64()
         let factor = 1.2 * (0.25 + 0.75 * length * filled.to_f64() / tokens.to_f64())
         let score = 0.0f64
-        for i in 0..words.len() {
+        for w in different(rows[id]) {
+            let .Some(times) = asked.lookup(w) else { continue }
             let tf = 0.0f64
-            for word in rows[id] { if word == words[i] { tf += 1.0 } }
-            score += 2.2 * ((filled.to_f64() + 1.0) / (df[i].to_f64() + 0.5)).ln() * tf / (tf + factor)
+            for word in rows[id] { if word == w { tf += 1.0 } }
+            score += times * 2.2 * ((filled.to_f64() + 1.0) / ((df.lookup(w) ?? 0).to_f64() + 0.5)).ln() * tf / (tf + factor)
         }
         if score > 0.0 { all.push(Hit { doc: s.number("$id") ?? 0xFFFF_FFFF, score: score.to_f32(), segment: 0 }) }
     }
     all.sort_by { a, b => if a.score > b.score { Ordering.Less } else if b.score > a.score { Ordering.Greater } else { a.doc.cmp(b.doc) } }
     all
+}
+
+priv fn different(row: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in row { if !out.contains(w) { out.push(w.clone()) } }
+    out
 }
 
 test "question block skips match a scan after uploads, replacements and removals" (seed: u64) {
@@ -322,6 +331,88 @@ test "a question of many words finds what a scan finds in a large segment" (seed
             assert got.total == expect.len()
             for j in 0..longer.hits.len() { assert (longer.hits[j].score - expect[j].score).abs() < 0.001 }
         }
+    }
+}
+
+test "a pasted text with more lists than have a block to themselves finds what a scan finds" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("pasted")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let vocab: Vec<str> = []
+        for a in ["b", "d", "f", "g", "k", "l", "m", "p", "t", "v"] {
+            for b in ["a", "o", "u"] { for c in ["b", "d", "g", "k", "m", "n", "p", "t"] { for d in ["ark", "elt", "olm", "und", "ist", "ock"] { vocab.push("$a$b$c$d") } } }
+        }
+        for w in vocab { assert stem(w) == w && stem("${w}s") == w }
+        let n = vocab.len()
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        let rows: Vec<Vec<str>> = []
+        // More than two areas. A few words are in many rows, and some spellings in one.
+        for id in 0..150_000 {
+            let row: Vec<str> = []
+            for _ in 0..1 + r.below(4) {
+                let x = r.below(1 << 16)
+                row.push(vocab[if r.below(8) == 0 { r.below(6) } else { (x * x >> 16) * n >> 16 }].clone())
+            }
+            b.put("{\"id\":$id,\"title\":\"${std.text.join([if r.below(3) == 0 { "${w}s" } else { w.clone() } for w in row], " ")}\"}")
+            rows.push(move row)
+        }
+        let _ = store.write(b, 64_000_000)?
+        while store.merge(256_000_000)? {}
+        let gone = sic.index.Batch.new()
+        for _ in 0..2000 { let id = r.below(rows.len()); if !rows[id].is_empty() { gone.delete("$id"); rows[id] = [] } }
+        let _ = store.write(gone, 64_000_000)?
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let docs: Vec<u32> = []
+        for id in 0..rows.len() { if id % 3 != 1 { if s.number("$id") is .Some(d) { docs.push(d) } } }
+        r.shuffle(mut vocab)
+        let q = asked(vocab, true)
+        let lists = 0u64
+        for g in cache.expand(s, q) { for w in g { if s.segment(0).rows(w) is .Some(_) { lists += 1 } } }
+        assert lists > 2 * HELD
+        for allowed in [false, true] {
+            let filter: Option<sic.filter.Finder> = if allowed { .Some(sic.filter.Finder.of(s, docs)) } else { .None }
+            let expect = plain(rows, vocab, s, allowed)
+            let got = cache.ask(s, q, filter, 20, 200_000)
+            let longer = cache.ask(s, q, filter, 3000, 200_000)
+            assert got.total == expect.len() && got.hits.len() == 20
+            for j in 0..20 {
+                assert got.hits[j].doc == longer.hits[j].doc
+                assert got.hits[j].score.to_bits() == longer.hits[j].score.to_bits()
+            }
+            for j in 0..longer.hits.len() { assert (longer.hits[j].score - expect[j].score).abs() < 0.001 }
+        }
+    }
+}
+
+test "a text of 20,000 different words asks for less than 12 MB in all" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("budget")?
+        defer sic.index.Store.close(move store)
+        let cache = Cache.new()
+        defer Cache.close(move cache)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        for id in 0..40_000 { b.put("{\"id\":$id,\"title\":\"w${id % 20_000} w${(id * 7) % 20_000} w0\"}") }
+        let _ = store.write(b, 64_000_000)?
+        while store.merge(256_000_000)? {}
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let text = std.text.join(["w$i" for i in 0..20_000], " ")
+        let splitter = sic.text.Splitter.new(sic.text.Settings {})
+        // The first question makes the statistics.
+        let _ = cache.ask(s, asked(["w1"], false), .None, 10, 1000)
+        let before = std.perf.heap_bytes()
+        let q = Question.new(text, splitter, sic.text.Languages.none(), false)
+        let found = cache.ask(s, q, .None, 10, 100_000)
+        let used = std.perf.heap_bytes() - before
+        assert found.total == 40_000 && s.segments() == 1
+        // Also counts what was given back on the way. An unpacked block for every list would take 13 MB more.
+        assert used < 12_000_000
     }
 }
 
