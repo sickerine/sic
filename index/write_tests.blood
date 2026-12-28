@@ -322,6 +322,187 @@ priv fn vectors_by_name(rows: [Pending]) -> Result<Vec<Option<str>>, Error> {
     .Ok(out)
 }
 
+// Every seventh has a vector, which is stored in full.
+priv fn with_vector(i: u64, version: u64, full: bool) -> str {
+    let vector = if i % 7 != 0 { "" } else if full { ",\"_vectors\":{\"e\":{\"embeddings\":[$i,$version],\"regenerate\":false}}" } else { ",\"_vectors\":{\"e\":[$i,$version]}" }
+    "{\"id\":$i,\"text\":\"version$version ${"of the same words ".repeat(12)}\"$vector}"
+}
+
+priv fn vectors_in_full(rows: [Pending]) -> Result<Vec<Option<str>>, Error> {
+    .Ok([{
+        let doc = std.json.Doc.parse(row.new) ?? return .Err(damaged("fixture"))
+        if doc.root().get("_vectors") is .Some(all) && all.get("e") is .Some(v) {
+            let raw = std.text.from_utf8_lossy(v.raw_bytes())
+            .Some(if v.is_array() { "{\"e\":{\"embeddings\":$raw,\"regenerate\":false}}" } else { "{\"e\":$raw}" })
+        } else { Option<str>.None }
+    } for row in rows])
+}
+
+test "documents of a file that changes most of them are stored as they are in the end" (seed: u64) {
+    provide { std.sys.MemFs, Disk, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let n = 16000u64
+        for version in 1..3u64 {
+            let text = ""
+            for i in 0..n { text.push("${with_vector(i, version, false)}\n") }
+            std.sys.write_text("file.$version", text)?
+        }
+        let first = Batch.new()
+        first.load("file.1", false)
+        let _ = store.write_with(first, 64 << 20, vectors_in_full)?
+
+        // Later operations name some documents, which wait for them while others are written: it's refused for having too many
+        // fields, or it says the same as the file.
+        let b = Batch.new()
+        b.load("file.2", false)
+        let expected: Vec<Option<str>> = [.None]
+        let operations = 2 + rng.below(4)
+        for k in 0..operations {
+            let i = 6000 + rng.below(n - 6000)
+            if k % 2 == 0 {
+                let wide = "{\"id\":$i"
+                for j in 0..65536 { wide.push(",\"$j\":0") }
+                b.put("$wide}")
+                expected.push(.Some("max_fields_limit_exceeded"))
+            } else {
+                b.put(with_vector(i, 2, false))
+                expected.push(.None)
+            }
+        }
+        // Several runs.
+        let change = store.write_with(b, 16 << 20, vectors_in_full)?
+        assert [if x.error is .Some(e) { Option<str>.Some(e.code.clone()) } else { Option<str>.None } for x in change.outcomes] == expected
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.len() == n && s.df("version1") == 0 && s.df("version2") == n
+        for i in 0..n { assert s.document(s.number("$i") ?? fail damaged("number"))? == .Some(with_vector(i, 2, true)) }
+    }
+}
+
+priv fn long_one(i: u64, version: u64) -> str { "{\"id\":$i,\"text\":\"${"version$version of $i ".repeat(300)}\"}" }
+
+test "documents compared before the index learned how to compress are stored as it does now" {
+    provide { std.sys.MemFs, Disk, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        // Too few to learn from, and then enough.
+        for (version, n) in [(1u64, 400u64), (2, 1200)] {
+            let text = ""
+            for i in 0..n { text.push("${long_one(i, version)}\n") }
+            std.sys.write_text("file", text)?
+            let b = Batch.new()
+            b.load("file", false)
+            assert store.write(b, 64 << 20)?.documents == n
+        }
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.len() == 1200 && s.state.writing_model() != 0
+        for i in 0..1200u64 { assert s.document(s.number("$i") ?? fail damaged("number"))? == .Some(long_one(i, 2)) }
+    }
+}
+
+priv fn a_document(mut rng: std.rand.Rng, i: u64, phrases: [str], length: u64) -> str {
+    let text = std.text.join([phrases[rng.below(phrases.len())].clone() for _ in 0..length], " ")
+    let fields: Vec<str> = ["\"id\":$i", "\"count\":${rng.below(1000)}", "\"text\":\"$text\""]
+    if rng.below(7) == 0 { fields.push("\"_vectors\":{\"e\":[$i,${rng.below(9)}]}") }
+    if rng.below(20) == 0 { fields.push("\"count\":1e2") }
+    if rng.below(20) == 0 { fields.reverse() }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn all_vectors_in_full(rows: [Pending]) -> Result<Vec<Option<str>>, Error> {
+    let out = match vectors_by_name(rows) { .Ok(all) => all, .Err(e) => return .Err(e.clone()) }
+    .Ok([if x is .Some(json) && json.contains("\"e\":[") {
+        .Some("${json.replace("\"e\":[", "\"e\":{\"regenerate\":false,\"embeddings\":[")}}")
+    } else { x.clone() } for x in out])
+}
+
+// Files that replace many documents are compared by writing them. The same documents one by one never are.
+test "files among other operations store what their documents do one by one" (seed: u64) {
+    provide { std.sys.MemFs, Disk, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let phrases = [std.text.join(["w${rng.below(400)}" for _ in 0..12], " ") for _ in 0..200]
+        // About 2 MB, too few documents to learn from or many.
+        let (n, length) = [(300u64, 80u64), (2500, 14), (9000, 3)][rng.below(3)]
+        let memory = [16u64, 20, 64][rng.below(3)] << 20
+        let files = Store.open("files")?
+        defer Store.close(move files)
+        let single = Store.open("single")?
+        defer Store.close(move single)
+        let last: Vec<str> = [a_document(mut rng, i, phrases, length) for i in 0..2 * n]
+        let embedded = rng.below(4) == 0
+        for round in 0..4 {
+            let (a, b) = (Batch.new(), Batch.new())
+            if round == 0 && embedded {
+                a.settings = .Some(Settings { embedders: r#"{"e":{"source":"userProvided","dimensions":2}}"# })
+                b.settings = a.settings.clone()
+            }
+            let refused: Vec<bool> = []
+            for k in 0..(if round == 0 { 1u64 } else { 1 + rng.below(5) }) {
+                let kind = if round == 0 { 0u64 } else if k == 0 { rng.below(5) } else { rng.below(10) }
+                if kind < 5 {
+                    // Whole documents, partial ones, or a file with a mistake in the end.
+                    let (partial, wrong) = (kind == 3, kind == 4)
+                    let changed = [10u64, 9, 6, 1][rng.below(4)]
+                    let end = if round == 0 || rng.below(2) == 0 { n } else { 2 * n }
+                    let text = ""
+                    let start = if rng.below(2) == 0 { 0 } else { rng.below(end) }
+                    let before = if wrong { last.clone() } else { [] }
+                    for at in 0..end + end / 20 {
+                        let i = if at < end { (start + at) % end } else { rng.below(end) }
+                        let line = if partial { "{\"id\":$i,\"more\":${rng.below(5)}}" } else {
+                            if rng.below(10) < changed { last[i] = a_document(mut rng, i, phrases, length) }
+                            last[i].clone()
+                        }
+                        text.push("$line\n")
+                        if wrong { continue }
+                        if partial { b.update(line) } else { b.put(line) }
+                    }
+                    if wrong { text.push("{\"id\":[]}\n"); last = move before }
+                    std.sys.write_text("file.$round.$k", text)?
+                    a.load("file.$round.$k", partial)
+                    refused.push(wrong)
+                } else if kind == 5 {
+                    let wide = "{\"id\":${rng.below(n)}"
+                    for j in 0..65536 { wide.push(",\"$j\":0") }
+                    a.put("$wide}")
+                    refused.push(true)
+                } else {
+                    for _ in 0..1 + rng.below(30) {
+                        let i = rng.below(n)
+                        if kind == 6 { a.delete("$i"); b.delete("$i") }
+                        else if kind == 7 { a.update("{\"id\":$i,\"more\":7}"); b.update("{\"id\":$i,\"more\":7}") }
+                        else {
+                            if kind == 8 { last[i] = a_document(mut rng, i, phrases, length) }
+                            a.put(last[i])
+                            b.put(last[i])
+                        }
+                        refused.push(false)
+                    }
+                }
+            }
+            let change = files.write_with(a, memory, all_vectors_in_full)?
+            assert [x.error.is_some() for x in change.outcomes] == refused
+            let _ = single.write_with(b, 256 << 20, all_vectors_in_full)?
+            if round == 3 { let _ = files.merge(64 << 20)? }
+            let x = files.snapshot()?
+            defer Snapshot.close(move x)
+            let y = single.snapshot()?
+            defer Snapshot.close(move y)
+            assert x.len() == y.len()
+            for i in 0..2 * n {
+                match (x.number("$i"), y.number("$i")) {
+                    (.Some(p), .Some(q)) => { expect(x.document(p)? == y.document(q)?, "round $round: document $i")? },
+                    (p, q) => assert p.is_none() == q.is_none(),
+                }
+            }
+            for word in ["w1", "w77", "7"] { assert x.df(word) == y.df(word) }
+        }
+    }
+}
+
 test "a file of partial documents leaves what they leave one by one" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let rng = std.rand.seeded(seed)
