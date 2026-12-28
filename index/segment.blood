@@ -232,7 +232,7 @@ fn Piece.encode(id: u64, rows: [Row], st: Generation, mut parts: Parts, mut out:
     let words = out.len()
     parts.words.finish(mut out)?
     let vectors = out.len()
-    let pairs = piece.word_pairs(out.view_range(words, vectors), { => false })
+    let pairs = piece.word_pairs(out.view_range(words, vectors))
     store_attachments(parts.vectors, mut parts.shapes, pairs, st, mut out, mut extra)?
     let sums = Sums {}
     sums.add(out)
@@ -260,24 +260,36 @@ struct Sections {
 
 linear struct MappedPiece {
     file: std.ReadMap
+    is: std.sys.Stat
     sections: Sections
     anchors: std.bytes.Bytes
     /// Which shared file that is.
     renewed: Option<u64> = .None
+    /// The hash of that file once it was compared as a whole.
+    renewed_compared: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0)
+    /// Which blocks were compared since the index was opened.
+    compared: Shared<Compared>
 }
 
-fn Piece.map(p: Piece, path: str) -> MappedPiece needs { std.sys.Fs } fails { Error } {
-    let file = map_file(path)?
+fn Piece.map(p: Piece, path: str, checked: [Checked]) -> MappedPiece needs { std.sys.Fs } fails { Error } {
+    let (file, is) = map_known(path)?
     errdefer unmap(move file)
     let sections = p.check(file.view_of())?
     let anchors = std.bytes.Bytes.new()
     let d = dictionary(file.view_of()[sections.words..sections.end])
     anchors.push_bytes(d.anchors)
-    MappedPiece { file: move file, sections, anchors }
+    let sums = if summed(std.bytes.load_u64_le(file.view_of(), file.len() - 8)) { body_end(file.view_of()) / SUMMED + 1 } else { 0 }
+    let compared = match compared_of(checked, p.id, is) {
+        .Some(c) => move c,
+        .None => Shared.new(Compared { blocks: Vec.zeroed_atomic_u64((sums + 63) / 64), keys: std.sync.Atomic.new(false) }),
+    }
+    MappedPiece { file: move file, is, sections, anchors, compared: move compared }
 }
 
 fn MappedPiece.close(move piece: MappedPiece) {
-    let MappedPiece { file, .. } = move piece
+    let MappedPiece { file, renewed_compared, compared, .. } = move piece
+    Shared.release_atomic(move renewed_compared)
+    Shared.release(move compared)
     unmap(move file)
 }
 
@@ -497,8 +509,12 @@ fn Segment.push_key(s: Segment, local: u32, mut out: std.bytes.Bytes) {
     if s.numeric_keys() is .Some(bytes) { push_numeric_key(bytes, s.docs, local, mut out) } else { out.push_bytes(s.key_bytes(local)) }
 }
 
+/// Where the file says where the text key of a row starts, and after that where it ends.
+@inline
+fn Segment.key_place(s: Segment, local: u32) -> u64 { s.docs_start() - (s.docs.to_u64() * 2 + 1 - local.to_u64()) * 4 }
+
 fn Segment.key_bytes(s: Segment, local: u32) -> [u8] {
-    let at: u64 = s.docs_start() - (s.docs.to_u64() * 2 + 1 - local.to_u64()) * 4
+    let at = s.key_place(local)
     let start = s.key_start()
     s.file[start + load32(s.file, at)..start + load32(s.file, at + 4)]
 }
@@ -520,17 +536,21 @@ fn Segment.sorted_key(s: Segment, rank: u32) -> [u8] { s.key_bytes(s.sorted_row(
 
 fn Segment.lookup(s: Segment, key: [u8], include_dead: bool = false) -> Option<u32> {
     let row = if s.numeric_keys() is .Some(bytes) { numeric_lookup(bytes, s.docs, key) }
-        else { s.string_row(key) }
+        else { s.string_row(key) { _, _ => true } }
     if row is .Some(i) && (include_dead || s.alive(i)) { return row }
     .None
 }
 
-priv fn Segment.string_row(s: Segment, key: [u8]) -> Option<u32> {
+/// Finds a text key. `sound` hears of the bytes `from..to` before they're used, and ends the search with false.
+fn Segment.string_row(s: Segment, key: [u8], sound: (u64, u64) -> bool) -> Option<u32> {
     let (lo, hi) = (0u64, s.docs.to_u64())
     let start = s.docs_start() - hi * 4
     while lo < hi {
         let mid = (lo + hi) / 2
+        if !sound(start + mid * 4, start + mid * 4 + 4) { return .None }
         let row = std.bytes.load_u32_le(s.file, start + mid * 4)
+        let at = s.key_place(row)
+        if !sound(at, at + 8) || !sound(s.key_start() + load32(s.file, at), s.key_start() + load32(s.file, at + 4)) { return .None }
         match std.bytes.cmp(s.key_bytes(row), key) {
             .Less => lo = mid + 1,
             .Greater => hi = mid,
@@ -538,6 +558,23 @@ priv fn Segment.string_row(s: Segment, key: [u8]) -> Option<u32> {
         }
     }
     .None
+}
+
+/// Tells `sound` which bytes of the file finding a key reads, each before it leads to the next ones, until that says false.
+fn Segment.sound_key(s: Segment, key: [u8], sound: (u64, u64) -> bool) {
+    let start = s.key_start()
+    if s.numeric_keys() is .Some(bytes) { let _ = sound_lookup(bytes, s.docs, key) { from, to => sound(start + from, start + to) } }
+    else { let _ = s.string_row(key, sound) }
+}
+
+/// The same for the key of a row.
+fn Segment.sound_key_of(s: Segment, local: u32, sound: (u64, u64) -> bool) {
+    let start = s.key_start()
+    if s.numeric_keys() is .Some(bytes) { let _ = sound_number(bytes, s.docs, local.to_u64()) { from, to => sound(start + from, start + to) } }
+    else {
+        let at = s.key_place(local)
+        if sound(at, at + 8) { let _ = sound(start + load32(s.file, at), start + load32(s.file, at + 4)) }
+    }
 }
 
 fn Segment.record_size(s: Segment) -> u64 { s.columns_start() - s.docs_start() }
@@ -606,11 +643,10 @@ fn Piece.view_words(p: Piece, words: [u8]) -> Option<Segment> {
     .Some(p.view(words, [], d.layout(0, p.docs, start)))
 }
 
-fn Piece.word_pairs(p: Piece, bytes: [u8], pending: || -> bool) -> std.bytes.Bytes {
-    let budget = pair_budget(p.docs.to_u64())
-    if budget == 0 { return std.bytes.Bytes.new() }
+fn Piece.word_pairs(p: Piece, bytes: [u8]) -> std.bytes.Bytes {
+    if p.docs.to_u64() < PAIR_MINIMUM { return std.bytes.Bytes.new() }
     let .Some(s) = p.view_words(bytes) else { return std.bytes.Bytes.new() }
-    pair_lists(s, PAIR_MINIMUM, budget - sums_size(budget) - 32, pending)
+    pair_lists(s, PAIR_MINIMUM, pair_room(p.docs.to_u64()))
 }
 
 fn Segment.has_deletions(s: Segment) -> bool { s.dead.len() != 0 }
