@@ -93,8 +93,9 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
         let counts = Counts {}
         let seen = Intersections {}
         let all = q.strategy == "all"
-        if settings.over(start) || q.fields.is_some() || (!all && q.strategy != "last") ||
-            !p.settled(s, disk, settings, k, start, mut counts, mut seen, capacity, all) {
+        let field: Option<u16> = if q.fields is .Some(some) && some.len() == 1 { .Some(some[0]) } else { .None }
+        if settings.over(start) || q.fields.is_some() && field.is_none() || (!all && q.strategy != "last") ||
+            !p.settled(s, disk, settings, k, start, mut counts, mut seen, capacity, all, field) {
             if settings.cutoff_ms.is_some() && !seen.full.ids.is_empty() { seen.known.push((0, std.mem.replace(mut seen.full.ids, []))) }
             // Every path starts with the first word. Unless that alone reaches the cap, all of its spellings
             // have to be counted, and then the walk below is faster. So it is where all words are needed without a filter.
@@ -283,6 +284,8 @@ struct Intersections {
     kept: Option<Filtered> = .None
     windows: u64 = 0
     full: Bucket = Bucket {}
+    // In a search of one field, the documents of these windows that have all words in it.
+    held: Vec<u64> = []
     unranked: Vec<u32> = []
     // The first of all that match, for when only some of them are looked for.
     others: Vec<u32> = []
@@ -354,7 +357,7 @@ fn Suffix.read(mut x: Suffix, p: Plan, slot: u64, disk: sic.index.Snapshot, w: s
 // each joined term allows at most one edit in addition to its join cost.
 // With trailing drops, the first word can fill the capped total on
 // its own. With every word required, only the intersection counts.
-fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut counts: Counts, mut seen: Intersections, capacity: u64, all: bool) -> bool {
+fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut counts: Counts, mut seen: Intersections, capacity: u64, all: bool, field: Option<u16> = .None) -> bool {
     let required = if all { settings.maximum } else { k }
     let words: Vec<u64> = []
     for i in 0..p.terms.len() {
@@ -373,6 +376,7 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         p.terms[i] = t
     }
     p.complete(disk)
+    if field is .Some(id) { return p.settled_in(s, disk, settings, k, required, start, mut seen, capacity, all, words, id) }
     if k != 0 && p.count > 1 {
         let drivers = p.drivers(disk, true)
         let pick = drivers.least[p.count - 1]
@@ -421,6 +425,49 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         if n >= 3 && total * disk.windows() / (n + 1) < settings.maximum / 4 { return false }
     }
     seen.windows != 0
+}
+
+// The same for one field. Telling which documents have a word there takes a look at each of its places, so many windows
+// are read at once, the rarest word first, and ranking goes on from what was found.
+priv fn Plan.settled_in<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, required: u64, start: u64, mut seen: Intersections, capacity: u64, all: bool, words: [u64], field: u16) -> bool {
+    let order = [(p.rows_of(i), i) for i in words]
+    order.sort_unstable()
+    let (total, next) = (0u64, 0u64)
+    while next < disk.windows() {
+        if settings.over(start) { return false }
+        let w = wider(sic.index.Window.new(next), disk)
+        let bits = p.together_in(disk, w, order, field)
+        allow_only(s, w, mut bits)
+        let count = row_count(bits)
+        // Every document with the first word counts, but those with all words are often enough.
+        if !all && order.len() > 1 && total + count < settings.maximum {
+            let some = p.together_in(disk, w, [(0, words[0])], field)
+            allow_only(s, w, mut some)
+            count = row_count(some)
+        }
+        total += count
+        for j in 0..bits.len() { if bits[j] != 0 { seen.full.add(bits[j], w.start + (j * 64).to_u32(), capacity) } }
+        if settings.cutoff_ms.is_some() { seen.remember(bits, w, k) }
+        seen.held.append_copy(bits)
+        next = w.end >> 16
+        if total >= settings.maximum && seen.full.count >= required {
+            seen.windows = next
+            if k == 0 || seen.full.count > capacity { return true }
+        }
+        // With few of them there won't be enough.
+        if total * 4 * disk.windows() < settings.maximum * next || seen.full.count * 4 * disk.windows() < required * next { return false }
+    }
+    seen.windows != 0
+}
+
+// Leaves the documents that the filter allows, in any number of windows.
+priv fn allow_only<S: ?Discard + Source>(s: S, w: sic.index.Window, mut bits: Vec<u64>) {
+    for n in 0..bits.len() / 1024 {
+        if !bits[n * 1024..(n + 1) * 1024].any({ x => x != 0 }) { continue }
+        let allow: Vec<u64> = []
+        let some = Source.allows(s, sic.index.Window.new((w.start >> 16).to_u64() + n), mut allow)
+        for j in 0..1024 { bits[n * 1024 + j] &= if !some { 0 } else if allow.is_empty() { std.u64.MAX } else { allow[j] } }
+    }
 }
 
 // Keep the window's first documents until there are k.
@@ -1117,7 +1164,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             // With some of the fields a word can have its position in another one, on a path that the document isn't on.
             let top = if dropped == 0 && unique.is_some() && q.fields.is_none() && !spellings[edits].paths.is_empty() && spellings[edits].paths.len() <= SPELLINGS {
                 job.edited(s, disk, settings, q, edits, max, selected, k - selected.len(), spellings[edits].paths)
-            } else { job.wide(s, disk, settings, q, dropped, edits, max, selected, k - selected.len(), known, unique, together) }
+            } else { job.wide(s, disk, settings, q, dropped, edits, max, selected, k - selected.len(), known, unique, together, false, if wide == 0 { seen.held.view_of() } else { seen.held[..0] }) }
             // Multiple paths put every edit cost in the same words
             // bucket. A later spelling or join may fill the page.
             let joined = q.strategy == "last" && q.fields.is_none() && graph.paths.len() > 1
