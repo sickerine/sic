@@ -368,7 +368,7 @@ def used(s, outside):
             body = tidy(json.loads(body))
             if path.endswith("search"):
                 # Meilisearch also names everything that is as by default.
-                body["queries"] = [{k: q.get(k) for k in ("indexUid", "q", "federationOptions")} for q in body["queries"]]
+                body["queries"] = [{k: q.get(k) for k in ("indexUid", "q")} for q in body["queries"]]
         asked[f"a request to {path}, {len([k for k in asked if path in k])}"] = [secrets, body]
     return {f"use {n}": x for n, x in enumerate(answers)} | asked
 
