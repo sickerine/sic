@@ -243,7 +243,6 @@ def add_costs(p, rests, table):
     rests.add("rare_rest", numbers(of[rare].tolist(), 2))
     rests.add("rests", numbers((values[np.argsort(number)] + (1 << 20)).tolist(), 3))
     p.add("row_least", numbers((table.min(axis=1) + (1 << 20)).tolist(), 3))
-    p.add("column_least", numbers((table.min(axis=0) + (1 << 20)).tolist(), 3))
     p.places["column_count"] = table.shape[1]
     p.places["many"] = many
     print(f"  costs {table.shape}, {rare.size / rest.size:.1%} left over, {rare.mean():.1%} of them rare")
