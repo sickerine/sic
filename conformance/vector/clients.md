@@ -42,22 +42,27 @@ never give a wrong score or document.
 
 ## Longer vectors, and more of them
 
-In memory, one core, without HTTP. The questions are real ones too. "Before" is the time until it's known which 2,400
-vectors to compare, which then takes 1 to 2 ms.
+In memory, one core, without HTTP, with other work going on. The questions are real ones too. "Before" is the time until it's known which 2,400
+vectors to compare, which then takes 1 to 2 ms. Bold is what a question reads.
 
 | vectors | numbers | segments | rows read | found | before |
 |---|---:|---:|---:|---:|---:|
-| 1M papers | 384 | 1 | 524,288 | 99.5% | 3.3 ms |
-| the same | 384 | 8 | 524,288 | 99.0% | 3.8 ms |
-| 1M passages of NQ, `embed-english-v3` | 1,024 | 1 | 524,288 | 99.8% | 3.8 ms |
-| 1M passages of MS MARCO, `text-embedding-ada-002` | 1,536 | 2 | 524,288 | 99.8% | 3.6 ms |
-| 1.25M passages of HotpotQA, `embed-english-v3` | 1,024 | 2 | 524,288 | 99.6% | 3.5 ms |
-| 2.5M | 1,024 | 4 | 524,288 | 98.8% | 4.2 ms |
-| | | | 786,432 | 99.4% | 5.2 ms |
-| | | | 1,048,576 | 99.6% | 6.7 ms |
-| 5M | 1,024 | 8 | 524,288 | 96.9% | 5.9 ms |
-| | | | 786,432 | 98.2% | 6.7 ms |
-| | | | 1,048,576 | 98.8% | 8.4 ms |
-| | | | 1,572,864 | 99.4% | 11.0 ms |
+| 1.25M papers and texts of five judged sets, `mdbr-leaf-ir` | 384 | 2 | **541,867** | 99.2% | 3.4 ms |
+| 2.5M | 384 | 4 | 524,288 | 97.5% | 5.3 ms |
+| | | | **931,778** | 99.0% | 7.9 ms |
+| 5M | 384 | 8 | 1,000,000 | 97.6% | 8.0 ms |
+| | | | **1,600,000** | 98.7% | 11.2 ms |
+| 10M | 384 | 8 | 1,545,417 | 97.3% | 11.9 ms |
+| | | | 2,097,152 | 98.1% | 15.7 ms |
+| | | | **2,747,409** | 98.7% | 19.3 ms |
+| | | | 3,000,000 | 98.9% | 19.9 ms |
+| 1.25M passages of HotpotQA, `embed-english-v3` | 1,024 | 2 | **541,867** | 99.7% | 3.9 ms |
+| 2.5M | 1,024 | 4 | **931,778** | 99.6% | 7.2 ms |
+| 5M | 1,024 | 8 | 900,000 | 98.9% | 7.9 ms |
+| | | | **1,600,000** | 99.6% | 13.1 ms |
 
-A question reads 524,288 rows, or a fifth of them in an index with more than 2.6 million, to find about as many there.
+One million need fewer. Before each row was moved to its nearest list, 524,288 rows found 99.0% of papers in 8 segments, 99.8% of
+passages of NQ (`embed-english-v3`, 1,024 numbers) and 99.8% of those of MS MARCO (`text-embedding-ada-002`, 1,536 numbers).
+
+So a question reads 1.6 million rows of 5 million, 1.7 times as many whenever there are twice as many vectors (their number to the power of 0.78), and
+at least 524,288. That is set for the papers, which need more than the passages. More than 10 million weren't measured.
