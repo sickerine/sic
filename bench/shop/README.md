@@ -31,7 +31,7 @@ They're asked at fixed times, and an answer's time counts from when the question
 Seven in ten are a new price, the others a new stock, which can sell out or come back. They're partial updates: `PUT /indexes/docs/documents`, and `update` in a `_bulk` request. Each sender has products of its own, so the last value sent is the one that has to be there. In the end 300 products and four counts by price and stock are compared with the script's own books.
 
 - **Visible:** from sending the change of one product until a search that filters by its number and the new price shows it, for all engines alike. An answer to the change itself doesn't count. The search is repeated without a pause.
-- **Held:** the rate at which the engine is never more than five seconds behind. Some gather changes for seconds and do them together, so give `--hold` a minute: in less, one that slowly falls behind isn't noticed.
+- **Held:** the rate at which the engine is never more than five seconds behind. Some gather changes for seconds and do them together, so give `--hold` a minute: in less, one that slowly falls behind isn't noticed. This rule was chosen after first results had been seen. The one before was at most one second behind at the end; by it Meilisearch held none of the rates tried on it, since it does many changes together. The result by that rule is given too, as `one second at the end`.
 - **Processor time and bytes** are those of the whole server until it's at rest, joins included.
 
 ## The same promises
@@ -47,6 +47,15 @@ Elasticsearch refreshes every second by itself. With 100 ms it's as quick as the
 Differences that remain: Elasticsearch looks for typos with `fuzziness: AUTO:5,9`, the word lengths of the others, but ranks by BM25 and doesn't compare in the same way. It stores the whole documents, as they do.
 
 ## Running it
+
+All of it, with one command and one summary, once on a machine with the network and then wherever it's measured:
+
+    whole.py fetch FOLDER
+    whole.py race FOLDER
+
+It takes 500,000 products and three rounds of six runs: each engine with the four texts, sic and Meilisearch also with all fields searched, and Elasticsearch with both ways to refresh. `FOLDER/summary.md` is written anew after each run, and the same command goes on after a stop. It needs Linux on x86-64, Python 3.11 and Blood, but no git and no root. Without root or control groups nothing limits an engine's memory, and the summary says so. Give it a machine of its own, 16 cores, 32 GB of memory, 60 GB on a local SSD and four hours.
+
+One engine at a time:
 
     prepare.py FOLDER 100000
     race.py load ENGINE STORE FOLDER 100000

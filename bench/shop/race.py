@@ -4,7 +4,8 @@
     race.py load ENGINE STORE FOLDER PRODUCTS
     race.py run ENGINE STORE FOLDER PRODUCTS [options]     prints one JSON object; STORE is changed
 
-Linux, as root, for the control groups of ../engines/machine.py. SIC, MEILISEARCH name the programs.
+Linux, as root, for the control groups of ../engines/machine.py. With LOOSE=1 it needs neither, but then nothing limits the memory.
+SIC and MEILISEARCH name the programs.
 """
 import argparse, concurrent.futures, json, multiprocessing as mp, os, queue, random, signal, sys, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../engines"))
@@ -170,10 +171,75 @@ def cores():
     return set(all[:-n] or all), set(all[-n:])
 
 
+class Loose:
+    """Does what machine.Group does where control groups can't be made: a session of its own, whose processes are looked up. No limits."""
+
+    def __init__(self, name):
+        self.born, self.tell = os.pipe()
+        self.session, self.peak, self.over, self.one = None, 0, False, threading.Lock()
+        threading.Thread(target=self.follow, daemon=True).start()
+
+    def enter(self):
+        os.setsid()
+        os.write(self.tell, b"%d" % os.getpid())
+
+    def stats(self):
+        """What /proc says of each process: its number, state, session, and time with that of the children it waited for."""
+        with self.one:
+            if self.session is None:
+                self.session = int(os.read(self.born, 20))
+                os.close(self.born), os.close(self.tell)
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                x = open(f"/proc/{pid}/stat").read().rpartition(")")[2].split()
+            except OSError:
+                continue
+            if int(x[3]) == self.session and x[0] not in "ZX":
+                yield int(pid), sum(map(int, x[11:15])) / os.sysconf("SC_CLK_TCK")
+
+    def processes(self):
+        return [pid for pid, _ in self.stats()]
+
+    def cpu(self):
+        return sum(t for _, t in self.stats())
+
+    def look(self):
+        now_ = 0
+        for pid in self.processes():
+            try:
+                now_ += sum(int(line.split()[1]) << 10 for line in open(f"/proc/{pid}/status") if line.startswith(("RssAnon", "RssShmem")))
+            except OSError:
+                pass
+        self.peak = max(self.peak, now_)
+
+    def follow(self):
+        # The process is started right after this, and nobody else reads the pipe before it is.
+        time.sleep(1)
+        while not self.over:
+            self.look()
+            time.sleep(0.5)
+
+    def result(self):
+        self.look()
+        return {"cpu": self.cpu(), "peak": self.peak, "resident": self.peak}
+
+    def close(self):
+        self.over = True
+        while left := self.processes():
+            for pid in left:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.01)
+
+
+if os.environ.get("LOOSE"):
+    machine.Group = Loose
+
+
 def make(name, folder):
-    kind = ENGINES[name]
-    kind.port += int(os.environ.get("SHIFT", 700))
-    return kind("shop", os.path.abspath(folder))
+    return ENGINES[name]("shop", os.path.abspath(folder))
 
 
 def start(engine):
@@ -190,6 +256,8 @@ def written(engine):
         try:
             x = dict(line.split(": ") for line in open(f"/proc/{pid}/io").read().splitlines())
             total += int(x["write_bytes"]) - int(x["cancelled_write_bytes"])
+        except PermissionError:
+            raise SystemExit("may not read what the engine writes: run as root with all rights, or as the same user as the engine")
         except OSError:
             pass
     return total
@@ -328,6 +396,7 @@ def prober(engine, a, table, begin, seconds, out):
 
 
 # An engine keeps up when it's never more than so many seconds behind. Some gather changes for seconds and do them together.
+# The rule before was at most one second behind at the end. What came of that is told too.
 LATE = 5
 
 
@@ -365,6 +434,7 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
     if updates:
         result["changes"], result["seconds until done"] = sent.value, round(now() - begin, 2)
         result["behind"], result["most behind"] = behind[:: max(1, len(behind) // 20)], max(behind)
+        result["behind at the end"] = behind[-1]
         result["answered"] = shares([x for _, late in got["u"] for x in late])
         for last, _ in got["u"]:
             table.update(last)
@@ -472,8 +542,9 @@ def run(a):
             for part in (0.9, 0.7, 0.5, 0.3):
                 x = go(seconds=a.hold, rate=rate * part)
                 held = x["most behind"] <= rate * part * LATE
-                result.setdefault("held", []).append({"a second": round(rate * part), "held": held, **x})
-                if held:
+                strictly = x["behind at the end"] <= rate * part and x["seconds until done"] <= a.hold + 1.5
+                result.setdefault("held", []).append({"a second": round(rate * part), "held": held, "one second at the end": strictly, **x})
+                if held and strictly:
                     break
         if "both" in a.parts:
             for rate in a.rates:
