@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Leads Meilisearch and sic through the same random life and compares every answer and everything there is.
 
-    lives.py MEILISEARCH SIC [--lives N | --seconds N] [--seed TEXT] [--jobs N]
+    lives.py MEILISEARCH SIC [--lives N | --seconds N] [--seed TEXT] [--jobs N] [--long DOCUMENTS]
     lives.py MEILISEARCH SIC --life NUMBER --seed TEXT
     lives.py MEILISEARCH SIC --replay FAILURE.json
     lives.py MEILISEARCH SIC --guides [PART OF A NAME ...]
@@ -11,6 +11,9 @@ come as JSON, lines and CSV, some of it broken, and are updated, edited by funct
 settings change before, between and after them; keys and tenant tokens ask for things; tasks wait in a queue
 and are done together; both servers start again, sic is killed while it works, and both go on from a dump or
 a snapshot. After every write everything there is has to be the same, and in between all kinds of searches.
+
+With --long a life has one index with about so many documents, which 300 changes come to, one after the other. After
+each the servers get some of the questions they had before, and some new ones.
 
 A difference is made small and written to a file that --replay runs again. Then both servers start from a
 dump of their own and are asked once more, to see whether one of them contradicts itself.
@@ -87,8 +90,8 @@ FAR = 4102444800
 class Home(cases.Maker):
     """What an index is likely to hold by now. For cases.py every index is called `a`."""
 
-    def __init__(self, seed):
-        super().__init__(seed, skip=("_geojson",))
+    def __init__(self, seed, large=0):
+        super().__init__(seed, skip=("_geojson",), large=large)
         # sic doesn't have the words that Meilisearch splits German ones with.
         self.locales = [name for name in self.locales if name != "deu"]
         self.prepare()
@@ -177,6 +180,11 @@ class Home(cases.Maker):
             step = super().change()
             if not step["path"].startswith("/indexes/a/"):
                 continue
+            if self.large and step["method"] == "DELETE" and step["path"] in ("/indexes/a/documents", "/indexes/a/settings") and self.chance(0.9):
+                continue
+            if self.large and step["path"].endswith("/documents/delete") and "filter" in (step.get("body") or {}) and self.chance(0.7):
+                # Else there'd soon be next to nothing left.
+                step["body"] = {"filter": [self.expression(1) for _ in range(3)]}
             if step["method"] == "DELETE" and step["path"].endswith("/settings"):
                 self.current, self.dimensions = {}, {}
             return self.reform(step) if step["path"].endswith("/documents") else step
@@ -184,7 +192,9 @@ class Home(cases.Maker):
     def begin(self):
         """The first settings and documents, in either order."""
         settings = {"method": "PATCH", "path": "/indexes/a/settings", "body": self.settings()}
-        adds = [self.reform(self.add(self.pick(1, 5, 20, 60, 300))) for _ in range(self.pick(1, 1, 2))]
+        adds = [self.reform(self.add(self.large // 3 or self.pick(1, 5, 20, 60, 300))) for _ in range(3 if self.large else self.pick(1, 1, 2))]
+        if self.large:
+            settings["body"]["searchCutoffMs"] = self.set("searchCutoffMs")
         self.begun = True
         if self.chance(0.3):
             settings["body"].get("typoTolerance", {}).pop("disableOnNumbers", None)
@@ -214,8 +224,8 @@ def called(step, uid):
 class Life:
     """Makes the requests of one life."""
 
-    def __init__(self, seed, events):
-        self.random = random.Random(seed)
+    def __init__(self, seed, events, documents=0):
+        self.random, self.documents = random.Random(seed), documents
         self.homes, self.keys, self.steps = {}, [], []
         self.events, self.held, self.loaded = events, False, False
 
@@ -229,17 +239,40 @@ class Life:
         self.steps.append({"method": method, "path": path, **({} if body is None else {"body": body}), **more})
 
     def home(self, uid):
-        self.homes[uid] = Home(self.random.getrandbits(64))
+        self.homes[uid] = Home(self.random.getrandbits(64), self.documents)
         return self.homes[uid]
 
     def make(self):
         self.say("PATCH", "/experimental-features", {"containsFilter": True, "editDocumentsByFunction": True})
+        if self.documents:
+            return self.long()
         for uid in UIDS[: self.pick(1, 1, 2, 3)]:
             self.begin(uid)
         self.questions(12)
         for _ in range(self.events):
             self.event()
             self.questions(self.pick(0, 2, 6, 12))
+        return self.steps
+
+    def long(self):
+        """One index that changes again and again."""
+        self.begin("a")
+        asked = []
+        for _ in range(self.events):
+            if self.chance(0.03):
+                self.say("RESTART", "/", **self.pick({}, {"kill": 0}))
+            elif self.chance(0.02):
+                self.say("POST", "/indexes/a/compact")
+            else:
+                self.write()
+                if "/settings" in self.steps[-1]["path"] and self.homes["a"].current.get("prefixSearch") != "disabled":
+                    # See Maker.renew_prefixes.
+                    for value in ("disabled", "indexingTime"):
+                        self.say("PUT", "/indexes/a/settings/prefix-search", value)
+            self.steps += self.random.sample(asked, min(len(asked), 5))
+            before = len(self.steps)
+            self.questions(5)
+            asked = (asked + [step for step in self.steps[before:] if is_question(step)])[-60:]
         return self.steps
 
     def begin(self, uid):
@@ -510,7 +543,7 @@ class Side(both.Server):
         indexes = out["/indexes"].get("body")
         for uid in [index["uid"] for index in indexes["results"]] if isinstance(indexes, dict) and "results" in indexes else []:
             out[f"/indexes/{uid}/settings"] = self.get(f"/indexes/{uid}/settings")
-            out[f"/indexes/{uid}/documents"] = self.get(f"/indexes/{uid}/documents", limit=1000, retrieveVectors="true")
+            out[f"/indexes/{uid}/documents"] = self.get(f"/indexes/{uid}/documents", limit=100000, retrieveVectors="true")
         return {path: self.view(answer, path) for path, answer in out.items()}
 
     def act(self, step, looks=True):
@@ -745,7 +778,7 @@ class Search:
 
     def one(self, pair, life):
         seed = f"{self.options.seed}:{life}"
-        steps = Life(seed, random.Random(seed).choice([8, 20, 50])).make()
+        steps = Life(seed, 300 if self.options.long else random.Random(seed).choice([8, 20, 50]), self.options.long).make()
         new, differed = [], False
         for place, found, real, ours in pair.run(steps):
             differed = True
@@ -832,6 +865,7 @@ def main():
     parser.add_argument("--seed", default=str(int(time.time())), help="the same seed gives the same lives")
     parser.add_argument("--seconds", type=float, default=300, help="when to stop starting new lives")
     parser.add_argument("--lives", type=int, help="how many lives, instead of a time")
+    parser.add_argument("--long", type=int, default=0, metavar="DOCUMENTS", help="one index with about so many documents, and 300 changes")
     parser.add_argument("--life", type=int, help="only the life of this number")
     parser.add_argument("--failures", type=int, default=20, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=1, help="report at most so many that look the same")
