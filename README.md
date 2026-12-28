@@ -93,7 +93,7 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
 | data of an older sic | opens as it is, see below |
 | data of a newer sic | refused if its files are written differently. Nothing is changed then |
-| checksums | of each 16 KB of the files with documents and words, compared when they're joined, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. Not of the lists that find your own vectors |
+| checksums | of each 16 KB of the files with documents and words, compared when they're joined and before a document in them is changed, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. Not of the lists that find your own vectors |
 | after a crash | starts again, open requests are lost |
 
 **A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it. Some of them say that there's something in it that isn't sic's, which then means that a newer version wrote it. So **copy the folder before you start a newer version** if you may want to go back.
@@ -144,6 +144,8 @@ Five comparisons, measured again when sic changes enough to matter. *Typical* is
 | how many match a filter asked before | **13× faster** | – | **1.7× faster** |
 | how many match a new filter | **3.7× faster** | **1.2× faster** | **1.2× faster** |
 | all records by author | **5.3× faster** | **2.9× faster** | **Elasticsearch failed** |
+
+Elasticsearch wasn't fully warm in two rows, which flatters sic. *As people type them* is rather 3.4× slower with files in memory and about 4.5× with 16 at once, *a new filter* rather 2.7× faster with files in memory and level with 16 at once. [What we checked of the other rows](bench/elasticsearch.md#how-long-elasticsearch-takes-to-get-warm) moves by about a tenth at most. *Nothing in memory* wasn't checked.
 
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
