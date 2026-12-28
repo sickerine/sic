@@ -102,6 +102,7 @@ fn Settings.by_field(settings: Settings, fields: Option<Vec<u16>> = .None) -> Ve
     weights
 }
 
+@inline(always)
 fn Single.observe<S: ?Discard + Source>(x: Single, s: S, settings: Settings, weights: [u32], mut row: Minimum, id: u32, original: bool, field: u16, at: u16, count: Option<u32> = .None) {
     let weight = if field.to_u64() < weights.len { weights[field.to_u64()] } else { std.u32.MAX }
     let cost = if at <= 1 { at.to_u8() } else { penalty(bucket(at.to_u64())).to_u8() }
@@ -429,8 +430,9 @@ fn Single.best<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.ind
         let literal = disk.postings(word)
         if literal.df() >= (if capped { x.k } else { settings.maximum }) {
             let top = x.starts(job, s, disk, settings, literal, cursor)
-            if settings.over(job.start) || ((capped || top.count >= settings.maximum) && top.best.len() == x.k) { return top }
-            before = move top.best
+            if settings.over(job.start) { x.recall(job, s, mut top, before); return top }
+            if (capped || top.count >= settings.maximum) && top.best.len() == x.k { return top }
+            before.append_move(move top.best)
         }
     }
     let exact: Option<sic.index.Postings> = .None
@@ -440,13 +442,17 @@ fn Single.best<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.ind
         if literal.df() * 8 < cursor.df() { exact = .Some(move literal) }
     }
     let top = x.range(job, s, settings, 0, disk.windows(), 0, [cursor], exact)
-    if settings.over(job.start) {
-        let seen = Set.new<u32>()
-        for c in top.best { let _ = seen.insert(c.doc) }
-        before.retain { c => !seen.contains(c.doc) }
-        offer_all(s, job.order, x.sort, mut top.best, x.k, mut before)
-    }
+    if settings.over(job.start) { x.recall(job, s, mut top, before) }
     top
+}
+
+// Time ran out in one way of ranking. What another one had ranked before counts as well.
+fn Single.recall<S: ?Discard + Source>(x: Single, job: Search, s: S, mut top: Top, before: [Candidate]) {
+    let seen = Set.new<u32>()
+    for c in top.best { let _ = seen.insert(c.doc) }
+    let others: Vec<Candidate> = []
+    for c in before { if seen.insert(c.doc) { others.push(c) } }
+    offer_all(s, job.order, x.sort, mut top.best, x.k, mut others)
 }
 
 fn Single.collect<S: ?Discard + Source>(x: Single, job: Search, s: S, mut top: Top, start: u32,
@@ -748,29 +754,51 @@ struct Literals {
     perfect: u64 = 0
 }
 
+// Adds the chosen documents of a part of the store.
+priv fn Literals.add(mut o: Literals, disk: sic.index.Snapshot, literal: sic.index.Postings, field: Option<u16>, part: sic.index.Window, chosen: [u64]) {
+    let first = Vec.filled<u64>(chosen.len, 0)
+    let seen = literal_starts(disk, literal, part, chosen) { f, i, bit => if field.is_none() || field == .Some(f) { first[i] |= bit } }
+    for i in 0..chosen.len {
+        let bits = seen.zero[i]
+        if bits == 0 { continue }
+        while bits != 0 {
+            let bit = bits & (~bits + 1)
+            let id = part.start.to_u64() + 64 * i + bits.trailing_zeros()
+            o.found.push(Opener { key: if seen.alone[i] & bit != 0 { id } else { id | 1u64 << 32 }, best: first[i] & bit != 0 })
+            bits &= bits - 1
+        }
+        o.known += (seen.zero[i] & first[i]).popcount()
+        o.perfect += (seen.whole(i) & first[i]).popcount()
+    }
+}
+
 // Those of one window, given where the word starts and may be a whole field if that's stored. False if no more are needed.
 fn Single.take<S: ?Discard + Source>(x: Single, mut o: Literals, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, literal: sic.index.Postings,
     field: Option<u16>, w: sic.index.Window, starts: Option<[u64]> = .None, whole: Option<[u64]> = .None) -> bool {
     if settings.over(job.start) { return false }
     let allow: Vec<u64> = []
     if !Source.allows(s, w, mut allow) { return true }
-    // Once a page of them is known only whole fields can come before.
-    let chosen = if o.known >= x.k { if whole is .Some(b) { b.to_vec() } else { literal.possible_whole(disk, w) } }
-                 else if starts is .Some(b) { b.to_vec() } else { literal.first_bitmap(disk, w, .None, false, allow) }
-    if !allow.is_empty() { for i in 0..chosen.len() { chosen[i] &= allow[i] } }
-    if !chosen.any({ b => b != 0 }) { return true }
-    let first = Vec.filled<u64>(1024, 0)
-    let seen = literal_starts(disk, literal, w, chosen) { f, i, bit => if field.is_none() || field == .Some(f) { first[i] |= bit } }
-    for i in 0..1024 {
-        let bits = seen.zero[i]
-        while bits != 0 {
-            let bit = bits & (~bits + 1)
-            let id = w.start.to_u64() + 64 * i + bits.trailing_zeros()
-            o.found.push(Opener { key: if seen.alone[i] & bit != 0 { id } else { id | 1u64 << 32 }, best: first[i] & bit != 0 })
-            bits &= bits - 1
+    let bits: Vec<u64> = []
+    // The first ones soon fill a page, so the window is looked at in parts that grow. Where it isn't stored which may be whole fields, finding
+    // them takes longer than looking at all.
+    let (at, some, filled) = (0u64, 4 * x.k, false)
+    while at < 1024 && !filled {
+        filled = o.known >= x.k
+        // Once a page of them is known only whole fields can come before.
+        if filled || at == 0 {
+            bits = if filled { if whole is .Some(b) { b.to_vec() } else { literal.possible_whole(disk, w) } }
+                   else if starts is .Some(b) { b.to_vec() } else { literal.first_bitmap(disk, w, .None, false, allow) }
+            if !allow.is_empty() { for i in at..bits.len() { bits[i] &= allow[i] } }
+            if !bits.any({ b => b != 0 }) { break }
         }
-        o.known += (seen.zero[i] & first[i]).popcount()
-        o.perfect += (seen.whole(i) & first[i]).popcount()
+        let (end, count) = (1024u64, 0u64)
+        if !filled && whole.is_some() {
+            end = at
+            while end < 1024 && count < some { count += bits[end].popcount(); end += 1 }
+        }
+        o.add(disk, literal, field, sic.index.Window { start: w.start + (64 * at).to_u32(), end: w.start.to_u64() + 64 * end }, bits[at..end])
+        at = end
+        some = some.saturating_mul(4)
     }
     o.perfect < x.k
 }
@@ -934,17 +962,17 @@ fn Single.opening<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.
     let only: Option<u16> = if every { .None } else { .Some(field) }
     let b = Beginning.new(disk, word, literal, only)
     if b.rare(disk) { return Top {} }
-    let o = Literals {}
+    let (o, short) = (Literals {}, false)
     if !disk.starts(word, { w, starts, whole => x.take(mut o, job, s, disk, settings, literal, only, w, .Some(starts), .Some(whole)) }) {
         for n in 0..disk.windows() {
             // If too few start with it so far, only longer words could fill the page.
-            if n != 0 && n % (disk.windows() / 8 + 1) == 0 && o.known * disk.windows() < x.k * n && b.alone(disk) { return Top {} }
+            if n != 0 && n % (disk.windows() / 8 + 1) == 0 && o.known * disk.windows() < x.k * n && b.alone(disk) { short = true; break }
             if !x.take(mut o, job, s, disk, settings, literal, only, sic.index.Window.new(n)) { break }
         }
     }
     let found = move o.found
     found.sort_unstable_by { a, b => a.key.cmp(b.key) }
-    if settings.over(job.start) { return x.opened(found) }
+    if short || settings.over(job.start) { return x.opened(found) }
     // A longer word can be in the best field where the word itself isn't. Those before the end of the page are looked at, some at a time.
     let (sure, end, some) = (0u64, 0u64, 64u64)
     while end < found.len() && sure < x.k {
@@ -957,7 +985,7 @@ fn Single.opening<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.
         }
         if ask.is_empty() { continue }
         ask.sort_unstable()
-        let .Some(titled) = b.having(disk, move ask) else { return Top {} }
+        let .Some(titled) = b.having(disk, move ask) else { return x.opened(found[..from]) }
         for i in from..end { if !found[i].best && has(titled, found[i].id()) { found[i].best = true; sure += 1 } }
         // About as many as it takes if as many of the next ones have it there.
         some = std.num.clamp(x.k.saturating_sub(sure) * end / std.num.max(1, sure), 16, 4 * some)

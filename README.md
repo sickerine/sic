@@ -145,6 +145,8 @@ Five comparisons, measured again when sic changes enough to matter. *Typical* is
 | how many match a new filter | **3.7× faster** | **1.2× faster** | **1.2× faster** |
 | all records by author | **5.3× faster** | **2.9× faster** | **Elasticsearch failed** |
 
+Elasticsearch wasn't fully warm in two rows, which flatters sic. *As people type them* is rather 3.4× slower with files in memory and about 4.5× with 16 at once, *a new filter* rather 2.7× faster with files in memory and level with 16 at once. [What we checked of the other rows](bench/elasticsearch.md#how-long-elasticsearch-takes-to-get-warm) moves by about a tenth at most. *Nothing in memory* wasn't checked.
+
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
 | ready to search | **1.4× faster** | 456 s | 332 s |
@@ -225,6 +227,7 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 | the same with a filter | **3.4× faster** | **1.9× faster** | **2.2× faster** |
 | the same, newest 100 | **2.8× faster** | 1.1× slower | **2.7× faster** |
 | searches of other databases | **3.4× faster** | 1.7× slower | **3.2× faster** |
+| a phrase of two words, none stored as a pair | **2.6× faster** | – | – |
 
 | sic takes |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -250,6 +253,7 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 | the same with a filter | 5.32 | **1.58** | 18.7 | **5.88** |
 | the same, newest 100 | 13.5 | **4.9** | 47.7 | **12.9** |
 | searches of other databases | 7.54 | **2.19** | 91.7 | **10.4** |
+| a phrase of two words, none stored as a pair | 3.89 | **1.51** | 27.5 | **5.48** |
 
 | nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
@@ -287,6 +291,8 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 <!-- end -->
 
 sic c9d9038f, 28 December 2026, both on 8 cores. Elasticsearch was measured in one segment and in the 14 that its load leaves, and the better time of the two counts here. Its memory and disk are those of one segment. sic spreads a warm search over up to 8 cores. On a single one it still wins every median against one segment, and 12 of 13 against the better time: phrases of common words take 124 ms there, in 14 segments 72. The slow time, which 95 of 100 searches stay under, is ahead of one segment in all 13 kinds as well, but behind the 14, which Elasticsearch searches on several cores, in six: words joined by AND (6.95 ms against 5.63), groups of OR (13.2 against 12.6), NEAR/3 (27.8 against 18.2) and long searches for a review, ranked (34.6 against 20.7), only counted (15.4 against 14.7) or with a filter (29.3 against 18.7).
+
+The last row isn't among these 13. sic stores which records have some pairs of very common words side by side, as in `of the`, and finds such phrases quicker. So we also drew 200 phrases of two words from titles at random, none of them stored that way, and asked them with files in memory, Elasticsearch in one segment only. On 8 cores sic is quicker with 199 of them. On one core it's quicker with 186, and typically takes 2.06 ms against 3.89, but its slow time is no better: 28.2 ms against 27.5, or 20.6 if Elasticsearch stops counting at 10,000 records.
 
 With nothing in memory Elasticsearch leads in 9 of 13 kinds, most in NEAR, where sic reads five times as much from the disk. Those times come from 50 searches a kind, and all of *phrases of common words* from 12. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](bench/boolean.md). There are also the worst times, the slowest phrases and how all this was measured.
 
@@ -564,8 +570,8 @@ Public sets of questions with documents that people judged, asked of the real se
 |---|---:|---:|---:|
 | words, with the defaults | 17.5 | 17.5 | 41.0 |
 | words, set up for questions | **43.2** | 22.3 | 42.6 |
-| by meaning | **52.4** | 52.3 | 51.7 |
-| words and meaning | **53.2** | 52.3 | 52.2 |
+| by meaning | **52.4** | 52.3 | 52.1 |
+| words and meaning | **53.2** | 52.3 | 52.9 |
 
 <details>
 <summary>Every set</summary>
@@ -594,25 +600,25 @@ Public sets of questions with documents that people judged, asked of the real se
 
 | by meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| scifact | **70.6** | 70.6 | 70.0 |
+| scifact | **70.6** | 70.6 | 70.4 |
 | nfcorpus | **36.6** | 36.6 | 36.6 |
-| scidocs | **19.8** | 19.8 | 19.7 |
-| litsearch | **50.3** | 50.2 | 48.2 |
-| trec-covid | **82.0** | 81.8 | 81.6 |
-| fiqa | **39.2** | 39.0 | 38.6 |
-| arguana | **59.8** | 59.8 | 59.7 |
-| cqadupstack-gaming | **60.7** | 60.6 | 59.1 |
+| scidocs | **19.8** | 19.8 | 19.8 |
+| litsearch | **50.3** | 50.2 | 50.0 |
+| trec-covid | **82.0** | 82.0 | 82.1 |
+| fiqa | **39.2** | 38.8 | 38.0 |
+| arguana | **59.8** | 59.8 | 59.8 |
+| cqadupstack-gaming | **60.7** | 60.6 | 60.3 |
 
 | words and meaning | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| scifact | **72.1** | 70.6 | 72.3 |
-| nfcorpus | **37.5** | 36.6 | 37.7 |
+| scifact | **72.1** | 70.6 | 72.7 |
+| nfcorpus | **37.5** | 36.6 | 37.8 |
 | scidocs | **19.8** | 19.8 | 19.9 |
-| litsearch | **52.1** | 50.2 | 48.5 |
-| trec-covid | **83.9** | 81.8 | 83.5 |
-| fiqa | **39.3** | 39.0 | 39.3 |
-| arguana | **60.1** | 59.8 | 55.9 |
-| cqadupstack-gaming | **60.4** | 60.6 | 60.1 |
+| litsearch | **52.1** | 50.2 | 52.3 |
+| trec-covid | **83.9** | 82.0 | 83.8 |
+| fiqa | **39.3** | 38.8 | 39.1 |
+| arguana | **60.1** | 59.8 | 56.1 |
+| cqadupstack-gaming | **60.4** | 60.6 | 61.3 |
 
 </details>
 <!-- end -->
@@ -621,7 +627,7 @@ Public sets of questions with documents that people judged, asked of the real se
 - `/ask` is made for questions. It's experimental and off by default, and stands behind sic's numbers for *set up for questions* and for *words and meaning*.
 - With words set up for questions sic loses one set, cqadupstack-gaming, questions of a forum for players, by 1.4 points.
 - With its [own model](#search-by-meaning-without-a-service) instead of vectors made outside, sic gets 51.3 by meaning and 52.2 mixed, about a point less.
-- All three got the same vectors. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
+- All three got the same vectors, turned by chance so that Elasticsearch's one-bit codes can do their best. That changes no distance. Elasticsearch's own way of joining two rankings needs a paid licence, so its scores are added.
 
 [bench/retrieval.md](bench/retrieval.md) has Quickwit and Typesense too, the settings, how the weights were chosen and more numbers.
 

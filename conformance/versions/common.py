@@ -37,17 +37,33 @@ def options(description, epilog=None):
     p.add_argument("work", type=Path, help="a folder for programs, stores and the summary; what's there already is used again")
     p.add_argument("--seeds", type=seeds, default=seeds("1-16"), help="FIRST-LAST, 1-16 if left out")
     p.add_argument("--jobs", type=int, default=max(1, len(os.sched_getaffinity(0)) // 2), help="how many seeds at a time, half the cores if left out")
-    p.add_argument("--prepare", action="store_true", help="only does what needs the network, and ends")
+    p.add_argument("--prepare", action="store_true", help="only does what needs git or the network, builds, and ends")
+    p.add_argument("--fetch", action="store_true", help="the same without building, for a machine that isn't the one to build on")
     return p
 
 
-def run(*command, cwd=None):
+def run(*command, cwd=None, **env):
     print("$", *command, flush=True)
-    subprocess.run([str(c) for c in command], cwd=cwd, check=True, env={**os.environ, "BLOOD_TOOLCHAIN_AUTO": "1"})
+    subprocess.run([str(c) for c in command], cwd=cwd, check=True, env={**os.environ, "BLOOD_TOOLCHAIN_AUTO": "1", **env})
 
 
-def program(name, work):
-    """The server built from a commit, or the one at a path. Returns its path and what the summary says of it."""
+def fetched(work, commit):
+    """Blood's cache with all that this commit is built with, if it was fetched before."""
+    cache = work.resolve() / "blood"
+    if not (cache / f"has-{commit}").exists():
+        return None
+    if cache.stat().st_uid != os.geteuid():
+        # Blood takes no cache that belongs to somebody else, as it may in a container.
+        own = cache.with_name("blood-own")
+        if not (own / f"has-{commit}").exists():
+            shutil.copytree(cache, own, symlinks=True, dirs_exist_ok=True)
+        cache = own
+    return cache
+
+
+def program(name, work, only_fetch=False):
+    """The server built from a commit, or the one at a path. Returns its path and what the summary says of it. With `only_fetch` it isn't
+    built yet, but everything is put into WORK/blood that needs git or the network, and nothing is returned."""
     if os.path.isfile(name):
         path = Path(name).resolve()
         commit = path.name if re.fullmatch("[0-9a-f]{40}", path.name) else None
@@ -59,19 +75,29 @@ def program(name, work):
         if not re.fullmatch("[0-9a-f]{40}", commit):
             raise SystemExit(f"{name} is on a branch: check out a commit there")
         path = work.resolve() / "programs" / commit
-        if not path.exists():
+        if not path.exists() and not (only_fetch and fetched(work, commit)):
             source = folder or work.resolve() / "source" / commit
             if not folder:
                 shutil.rmtree(source, ignore_errors=True)
                 source.mkdir(parents=True)
                 archive = subprocess.run(["git", "archive", commit], cwd=SIC, check=True, capture_output=True).stdout
                 subprocess.run(["tar", "-x"], cwd=source, input=archive, check=True)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            run("blood", "pkg", "fetch", cwd=source)
-            run("blood", "build", "--release", "sic.server.main", "-o", f"{path}.new", cwd=source)
-            os.replace(f"{path}.new", path)
+            cache = work.resolve() / "blood" if only_fetch else fetched(work, commit)
+            env = {"BLOOD_CACHE_DIR": str(cache)} if cache else {}
+            if only_fetch:
+                cache.mkdir(parents=True, exist_ok=True)
+            if only_fetch or not cache:
+                run("blood", "pkg", "fetch", cwd=source, **env)
+            if only_fetch:
+                (cache / f"has-{commit}").touch()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                run("blood", "build", "--release", "sic.server.main", "-o", f"{path}.new", cwd=source, **env)
+                os.replace(f"{path}.new", path)
             if not folder:
                 shutil.rmtree(source)
+    if only_fetch:
+        return None
     return str(path), {"commit": commit, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 

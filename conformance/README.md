@@ -134,7 +134,7 @@ Eight clients search in every way while records come and go, settings change, in
     versions/searches.py OLD NEW WORK --seeds 1-16
     versions/kills.py OLD NEW WORK --seeds 1-16
 
-`OLD` and `NEW` are commits, which they build, folders with a commit checked out, which they build without git, or paths of programs. They need Blood as [CONTRIBUTING.md](../CONTRIBUTING.md) installs it, git and Python 3.9, `kills.py` a C compiler too. Everything goes into the folder `WORK`. With `--prepare` they only fetch and build, for computers that have no network later on.
+`OLD` and `NEW` are commits, which they build, folders with a commit checked out, or paths of programs. They need Blood as [CONTRIBUTING.md](../CONTRIBUTING.md) installs it, with Clang 16 or newer and lld, git and Python 3.9, `kills.py` a C compiler too. Everything goes into the folder `WORK`. Blood fetches sic's libraries with git and the network. Where one of them is missing, give folders for `OLD` and `NEW` and do that part before, with the same `WORK`: `--fetch` only fetches, `--prepare` builds too. After that the same command without them needs neither.
 
 `searches.py` puts papers from [OpenAlex](https://openalex.org) into three folders with the old version, starts both on them and compares the answers to the same random searches. `kills.py` has the new version go on with folders that the old one wrote, kills it at a chosen change of a file, before, after or in the middle of it, and looks for documents or answers that changed. Then it damages bytes of files: no document may come back changed without an error.
 
