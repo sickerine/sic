@@ -67,14 +67,23 @@ fn levelled<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
     // There's a shorter way for a single phrase.
     if parsed.parts.is_empty() || !parsed.negatives.is_empty() || (parsed.parts.len() == 1 && parsed.parts[0].quoted && !apart) { return .None }
     let order = rules(settings, q, false)
-    if settings.by_attribute || !words_first(settings, q, order) || order.any({ rule => rule.starts_with("_geoPoint(") }) || settings.over(start) { return .None }
+    if !by_sets(settings, q, order) || order.any({ rule => rule.starts_with("_geoPoint(") }) || settings.over(start) { return .None }
     let tells = q.tells_typos_apart(settings, order, parsed.parts.len())
     let p = if !tells && known is .Some(same) { same.clone() } else { prepared(s, settings, parsed, Plan {}, true, tells) }
     bucket_plan(s, disk, settings, q, move p, order, capacity, start).by_level(s, disk, settings, q, Suffix {}, apart)
 }
 
+/// Whether documents are told apart by missing words and typos first, and by field also by nearness right after that. Pairs of words are given
+/// away by the buckets of that rule, so none may come in between.
+priv fn by_sets(settings: Settings, q: Query, order: [str]) -> bool {
+    if !words_first(settings, q, order) { return false }
+    if !settings.by_attribute { return true }
+    let next = if q.strategy == "all" { 1u64 } else { 2 }
+    !settings.limits(q) && (!order.any({ rule => rule == "proximity" }) || order[next] == "proximity")
+}
+
 fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, move read: Suffix, apart: bool = false) -> Option<Answer> {
-    if settings.by_attribute || !words_first(settings, q, job.order) || job.plan.terms.is_empty() || job.few(disk) { return .None }
+    if !by_sets(settings, q, job.order) || job.plan.terms.is_empty() || job.few(disk) { return .None }
     let at: u64 = if q.strategy == "all" { 0 } else { 1 }
     let page = Page.new(s, q, settings.maximum)
     page.start = job.start
@@ -99,6 +108,7 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
         total = std.num.max(total, count)
     }
     page.answer.total = std.num.min(total, settings.maximum)
+    let first: Option<u64> = .None
     for level in mut levels {
         if page.full(q) || settings.over(job.start) { break }
         // A rule can lose documents, and then there weren't enough before.
@@ -115,6 +125,9 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
             if page.full(q) { break }
             if group.count == 0 { continue }
             if apart && group.ways.len() > 1 { return .None }
+            // By field a bucket that doesn't fill the page gives pairs of words away.
+            if settings.by_attribute && (first.is_some() || group.count < k - page.visited) && job.order.any({ rule => rule == "proximity" }) { return .None }
+            first = .Some(group.count)
             let details: Vec<Detail> = []
             if at == 1 { details.push(Detail { rule: "words", rank: job.initial.words - level.dropped, maximum: job.initial.words }) }
             details.push(Detail { rule: "typo", rank: most - group.typos, maximum: most })
@@ -154,7 +167,8 @@ fn Search.cut_levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
 
 // Ranks a group by the rules that are left. False if there's no time for it.
 fn Search.descend<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, mut page: Page, mut details: Vec<Detail>, k: u64) -> bool {
-    if group.ways.len() == 1 && job.nearest(s, disk, settings, q, group, details, k - page.visited) is .Some(top) {
+    let shares = settings.by_attribute && details.len() < job.order.len() && job.order[details.len()] == "proximity"
+    if group.ways.len() == 1 && !shares && job.nearest(s, disk, settings, q, group, details, k - page.visited) is .Some(top) {
         for c in top.best { page.take(s, q, c.doc, c.hit(job.order).details) }
         return !settings.over(job.start)
     }
@@ -173,6 +187,8 @@ fn Search.descend<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         rest.large(s, settings, q, rest.initial, mut page, mut cuts, mut details)
         return !page.interrupted && !settings.over(job.start)
     }
+    // Which joins were looked up isn't known here, and phrases go by that.
+    if shares && q.strategy == "last" && rest.plan.primed.entries().any({ e => e.1 & 1 == 0 }) && rest.plan.terms.any({ t => t.forms.any({ f => f.phrase }) }) { return false }
     let maximum = rest.initial.maximum(rest.plan, settings, job.order[at])
     let late = false
     let some = rest.parted(s, disk, settings, q, group, job.order[at], maximum, k - page.visited)
@@ -200,6 +216,13 @@ fn Search.parted<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
     let near = rule == "proximity"
     let pairs = Pairs { used: Set.new<u64>() }
     if near && p.needs_visible(settings, q) { let _ = pairs.see(s, p, settings, q, p.visible(disk, settings, q, whole ?? group, job.start), job.start) }
+    let shared: Option<Sharing> = .None
+    if near && p.together is .Some(fields) {
+        pairs.used = job.used.clone()
+        if q.strategy != "last" { pairs.probed = std.u64.MAX }
+        pairs.start(p, job.initial)
+        shared = .Some(job.sharing(fields, pairs))
+    }
     let literal = if rule == "exactness" { job.initial.literal(p) } else { Literal {} }
     let out: Vec<Group> = [Group.new(0, 0, disk) for _ in 0..maximum]
     let steps = 0u64
@@ -210,11 +233,22 @@ fn Search.parted<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
     for (n, bits) in move parts {
         if expired || settings.over(job.start) { break }
         let w = sic.index.Window { start: (n << 16).to_u32(), end: (n << 16) + bits.len() * 64 }
-        if !rows.read(p, disk, w, bits, near, GAP, { => settings.over(job.start) }) { break }
-        let nearer: Vec<Vec<u64>> = if near { rows.nearer(p, job.initial.paths, bits) } else { [bits.clone()] }
+        let nearer: Vec<Vec<u64>> = if shared is .Some(some) { some.nearer(p, disk, w, bits) } else {
+            if !rows.read(p, disk, w, bits, near, GAP, { => settings.over(job.start) }) { break }
+            if near { rows.nearer(p, job.initial.paths, bits) } else { [bits.clone()] }
+        }
         for least in 0..nearer.len() {
             if least >= out.len() { break }
             if nearer[least].is_empty() { continue }
+            if shared is .Some(some) {
+                if some.exact {
+                    for j in 0..nearer[least].len() { if nearer[least][j] != 0 { out[least].add(n + j / 1024, j % 1024, nearer[least][j]) } }
+                    if out[least].ways.is_empty() { out[least].ways = [Winner { path: job.initial.paths[0] }] }
+                    enough(mut out, most)
+                    continue
+                }
+                if !rows.read(p, disk, w, nearer[least], near, GAP, { => settings.over(job.start) }) { expired = true; break }
+            }
             rows.each(p, disk, w, nearer[least], near) { mut d =>
                 if expired || settings.due(s, job.start, mut steps) { expired = true; return }
                 d.match_terms(p, settings, q)
@@ -224,16 +258,21 @@ fn Search.parted<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
                 out[win.cost].add(n + (bit >> 16).to_u64(), ((bit & 65535) >> 6).to_u64(), 1u64 << (bit & 63))
                 if rule != "exactness" { collect(mut out[win.cost].ways, win) }
             }
-            let count = 0u64
-            for cost in 0..out.len() {
-                count += out[cost].count
-                if count >= most { out.truncate(cost + 1); break }
-            }
+            enough(mut out, most)
         }
     }
     rows.leave(disk)
     if rule == "exactness" { for part in mut out { part.ways = [Winner { index: i, path: job.initial.paths[i] } for i in 0..job.initial.paths.len()] } }
     out
+}
+
+// Leaves out what costs more than the first `most`.
+priv fn enough(mut parts: Vec<Group>, most: u64) {
+    let count = 0u64
+    for cost in 0..parts.len() {
+        count += parts[cost].count
+        if count >= most { parts.truncate(cost + 1); return }
+    }
 }
 
 // Whether there are so few that they're best read right away. That looks up every spelling again in each window, so it doesn't pay
@@ -456,7 +495,7 @@ fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     let near = p.terms.len() > 1 && start < job.order.len() && job.order[start] == "proximity"
     let pairs = Pairs { used: Set.new<u64>() }
     if p.sees_late(settings, q, job.order, start) { return .None }
-    if p.needs_visible(settings, q) { let _ = pairs.see(s, p, settings, q, p.visible(disk, settings, q, whole ?? group, job.start), job.start) }
+    if job.order[start..].any({ rule => rule == "proximity" }) && p.needs_visible(settings, q) { let _ = pairs.see(s, p, settings, q, p.visible(disk, settings, q, whole ?? group, job.start), job.start) }
     let literal = graph.literal(p)
     let top = Top {}
     let sorted: Vec<Candidate> = []
