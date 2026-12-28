@@ -7,7 +7,7 @@ The papers are a sample of OpenAlex's free snapshot. OLD writes three stores of 
 stop words, and one where every field is searched. Each ends with a small new segment and has deletions. Both versions then
 get a copy and the same searches, which mix typos, unfinished and very common words, phrases, Boolean searches, filters,
 sort, distinct, facets, thresholds and deep pages, under twelve sets of ranking rules. IDs, their order, scores with
-their details, totals and facets have to be the same. WORK/searches.json has what wasn't, and which searches were slow.
+their details, totals and facets have to be the same. WORK/searches-OLD-NEW.json has what wasn't, and which searches were slow.
 """
 
 import collections
@@ -21,7 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from common import SIC, Server, copy, options, program, run, small, work_through
+from common import SIC, Server, copy, options, program, run, short, small, work_through
 
 DOCS = "/indexes/docs"
 USUAL = ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]
@@ -90,9 +90,9 @@ def papers(work):
             yield from map(slim, lines)
 
 
-def make(work, name, old, records):
+def make(papers_of, work, name, old, records):
     """One store, written by the older version, and a sample of its papers to make searches from."""
-    store = work / "stores" / name.replace(" ", "-")
+    store = work / name.replace(" ", "-")
     if (store / "sample.json").exists():
         return
     shutil.rmtree(store, ignore_errors=True)
@@ -103,7 +103,7 @@ def make(work, name, old, records):
         server.do("PATCH", DOCS + "/settings", {**STORES[name], "filterableAttributes": list(FIELDS), "sortableAttributes": ["cited_by_count", "publication_year"]})
         # Every field of a paper is five times the words, so it's a fifth of the papers.
         most, part = records // (5 if name == "every field" else 1), []
-        for paper in papers(work):
+        for paper in papers(papers_of):
             if count == most:
                 last.append(paper)
                 if len(last) == 500:
@@ -304,10 +304,10 @@ def shown(answer, other):
     return {**{k: small(v) for k, v in rest.items()}, "hits": len(hits), f"hits from {at}": hits[at:at + 3]}
 
 
-def one(seed, name, work, programs, count, limit):
+def one(seed, name, work, stores, programs, count, limit):
     """All searches of one seed on one store."""
-    store, counts, faults, notes = Path(work) / "stores" / name.replace(" ", "-"), collections.Counter(), [], []
-    folders = [Path(work) / "run" / f"{name.replace(' ', '-')}-{seed}-{side}" for side in ("old", "new")]
+    store, counts, faults, notes = Path(stores) / name.replace(" ", "-"), collections.Counter(), [], []
+    folders = [Path(work) / "run" / f"{Path(stores).name}-{name.replace(' ', '-')}-{seed}-{side}" for side in ("old", "new")]
     asker, servers = Asker(f"{seed} {name}", json.loads((store / "sample.json").read_text())), []
     try:
         for binary, folder in zip(programs, folders):
@@ -388,11 +388,13 @@ def main():
         part.rename(args.work / "papers")
     if args.prepare:
         return
-    (args.work / "stores").mkdir(exist_ok=True)
+    # Each older version writes stores of its own.
+    stores = args.work.resolve() / "stores" / f"{short(about_old)}-{args.records}"
+    stores.mkdir(parents=True, exist_ok=True)
     for name in STORES:
-        make(args.work, name, old, args.records)
-    tasks = [(seed, name, str(args.work.resolve()), (old, new), args.searches, args.limit) for seed in args.seeds for name in STORES]
-    work_through(args, "searches", {"old": about_old, "new": about_new, "records": args.records}, tasks, one)
+        make(args.work, stores, name, old, args.records)
+    tasks = [(seed, name, str(args.work.resolve()), str(stores), (old, new), args.searches, args.limit) for seed in args.seeds for name in STORES]
+    work_through(args, "searches", {"old": about_old, "new": about_new, "records": args.records, "searches a round": args.searches, "limit": args.limit}, tasks, one)
 
 
 if __name__ == "__main__":

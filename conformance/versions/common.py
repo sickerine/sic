@@ -1,6 +1,7 @@
 """What both jobs share: building programs, asking a server, and one summary that's always up to date."""
 
 import argparse
+import collections
 import concurrent.futures
 import hashlib
 import http.client
@@ -30,7 +31,7 @@ def seeds(text):
 
 def options(description, epilog=None):
     p = argparse.ArgumentParser(description=description, epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("old", help="a commit of this repository, or the path of a server program")
+    p.add_argument("old", help="a commit of this repository, a folder with a commit checked out, or the path of a server program")
     p.add_argument("new", help="the same for the version that's looked at")
     p.add_argument("work", type=Path, help="a folder for programs, stores and the summary; what's there already is used again")
     p.add_argument("--seeds", type=seeds, default=seeds("1-16"), help="FIRST-LAST, 1-16 if left out")
@@ -49,20 +50,32 @@ def program(name, work):
     if os.path.isfile(name):
         path, commit = Path(name).resolve(), None
     else:
-        commit = subprocess.run(["git", "rev-parse", "--verify", name + "^{commit}"], cwd=SIC, check=True, capture_output=True, text=True).stdout.strip()
+        # A folder is built as it is, which needs no git.
+        folder = Path(name).resolve() if os.path.isdir(name) else None
+        commit = ((folder / ".git/HEAD").read_text() if folder else
+                  subprocess.run(["git", "rev-parse", "--verify", name + "^{commit}"], cwd=SIC, check=True, capture_output=True, text=True).stdout).strip()
+        if not re.fullmatch("[0-9a-f]{40}", commit):
+            raise SystemExit(f"{name} is on a branch: check out a commit there")
         path = work.resolve() / "programs" / commit
         if not path.exists():
-            source = work.resolve() / "source" / commit
-            shutil.rmtree(source, ignore_errors=True)
-            source.mkdir(parents=True)
-            path.parent.mkdir(exist_ok=True)
-            archive = subprocess.run(["git", "archive", commit], cwd=SIC, check=True, capture_output=True).stdout
-            subprocess.run(["tar", "-x"], cwd=source, input=archive, check=True)
+            source = folder or work.resolve() / "source" / commit
+            if not folder:
+                shutil.rmtree(source, ignore_errors=True)
+                source.mkdir(parents=True)
+                archive = subprocess.run(["git", "archive", commit], cwd=SIC, check=True, capture_output=True).stdout
+                subprocess.run(["tar", "-x"], cwd=source, input=archive, check=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             run("blood", "pkg", "fetch", cwd=source)
             run("blood", "build", "--release", "sic.server.main", "-o", f"{path}.new", cwd=source)
             os.replace(f"{path}.new", path)
-            shutil.rmtree(source)
+            if not folder:
+                shutil.rmtree(source)
     return str(path), {"commit": commit, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def short(about):
+    """A version's name in names of files."""
+    return (about["commit"] or about["sha256"])[:8]
 
 
 def copy(store, to):
@@ -111,13 +124,15 @@ class Server(Engine):
 
     def works(self):
         """The processes of the server: the one we started and all below it."""
-        found = [self.process.pid]
-        for pid in found:
+        below = collections.defaultdict(list)
+        for stat in Path("/proc").glob("[0-9]*/stat"):
             try:
-                for thread in os.listdir(f"/proc/{pid}/task"):
-                    found += map(int, Path(f"/proc/{pid}/task/{thread}/children").read_text().split())
+                below[int(stat.read_text().rpartition(")")[2].split()[1])].append(int(stat.parent.name))
             except OSError:
                 pass
+        found = [self.process.pid]
+        for pid in found:
+            found += below[pid]
         return found
 
     def memory(self):
@@ -147,34 +162,61 @@ def small(value, most=600):
     return text if len(text) <= most else f"{text[:most]}… ({len(text):,} characters)"
 
 
+def told(summary):
+    """The summary in less than 6,000 characters: what was counted, and each kind of fault with its first example."""
+    kinds = collections.defaultdict(list)
+    for fault in summary["faults"]:
+        # Boolean searches, distinct and thresholds go ways of their own.
+        ways = [k for k in ("boolean", "distinct", "rankingScoreThreshold") if k in fault.get("search", {})]
+        kinds[", ".join([*([fault["what"]] if isinstance(fault["what"], str) else fault["what"]), *(f"with {k}" for k in ways)])].append(fault)
+    lines = [f"{part}: {small(summary[part], 200)}" for part in summary if part not in ("counts", "faults", "notes", "rounds")]
+    lines += [f"{n:>9,}  {what}" for what, n in sorted(summary["counts"].items())]
+    lines.append(f"{len(summary['faults'])} FAULTS" if summary["faults"] else "no faults")
+    for what, faults in sorted(kinds.items(), key=lambda kind: -len(kind[1])):
+        lines.append(f"{len(faults):>9,}  {what[:200]}\n           {small({k: v for k, v in faults[0].items() if k not in ('what', 'settings')}, 500)}")
+    text = "\n".join(lines)
+    return text if len(text) < 5900 else text[:5850] + "\n… the rest is in the .json"
+
+
 def work_through(args, name, head, tasks, one):
-    """Runs one(*task) for all, some at a time, and writes WORK/NAME.json anew after each, so that a job which is cut short leaves
-    what it has. A result has `counts`, `faults` and `notes`."""
-    out, began = args.work / f"{name}.json", time.time()
-    summary = {**head, "machine": {"system": platform.platform(), "cores": len(os.sched_getaffinity(0)), "jobs": args.jobs},
-               "seeds": f"{args.seeds[0]}-{args.seeds[-1]}", "done": f"0 of {len(tasks)}", "seconds": 0, "counts": {}, "faults": [], "notes": []}
+    """Runs one(*task) for all, some at a time, and writes WORK/NAME-OLD-NEW.json and the same as a short .txt anew after each, so that a
+    job which is cut short leaves what it has, and goes on there when it's started again. A result has `counts`, `faults` and `notes`."""
+    out, began = args.work / f"{name}-{short(head['old'])}-{short(head['new'])}", time.time()
+    summary = {**head, "rounds": [], "done": "", "seconds": 0, "counts": {}, "faults": [], "notes": []}
+    if Path(f"{out}.json").exists():
+        was = json.loads(Path(f"{out}.json").read_text())
+        if any(was.get(k) != v for k, v in head.items()):
+            raise SystemExit(f"{out}.json is of a run with other options: move it away first")
+        summary, began = was, began - was["seconds"]
+    summary["machine"] = {"system": platform.platform(), "cores": len(os.sched_getaffinity(0)), "jobs": args.jobs}
+
+    def label(task):
+        return " ".join(str(part) for part in task if isinstance(part, (int, str)) and "/" not in str(part))
 
     def write():
-        Path(f"{out}.new").write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n")
-        os.replace(f"{out}.new", out)
+        summary["done"], summary["seconds"] = f"{len(summary['rounds'])} rounds", round(time.time() - began)
+        for end, text in (("json", json.dumps(summary, ensure_ascii=False, indent=1)), ("txt", told(summary))):
+            Path(f"{out}.new").write_text(text + "\n")
+            os.replace(f"{out}.new", f"{out}.{end}")
 
     write()
+    left = [task for task in tasks if label(task) not in summary["rounds"]]
     with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
-        waits = {pool.submit(one, *task): task for task in tasks}
+        waits = {pool.submit(one, *task): label(task) for task in left}
         for n, job in enumerate(concurrent.futures.as_completed(waits), 1):
-            label = " ".join(str(part) for part in waits[job] if isinstance(part, (int, str)) and "/" not in str(part))
             try:
                 got = job.result()
             except (Exception, SystemExit) as error:
                 # The job's own mistakes are told too, or a round that never ran would look like one without faults.
-                got = {"counts": {"rounds that broke off": 1}, "faults": [{"round": label, "what": "broke off", "error": small(repr(error), 3000)}], "notes": []}
+                got = {"counts": {"rounds that broke off": 1}, "faults": [{"round": waits[job], "what": "broke off", "error": small(repr(error), 3000)}], "notes": []}
             for key, value in got["counts"].items():
                 most = key.startswith("most ")
                 summary["counts"][key] = max(summary["counts"].get(key, 0), value) if most else summary["counts"].get(key, 0) + value
             summary["faults"] += got["faults"]
             summary["notes"] += got["notes"]
-            summary["done"], summary["seconds"] = f"{n} of {len(tasks)}", round(time.time() - began)
+            summary["rounds"].append(waits[job])
             write()
-            print(f"{n} of {len(tasks)}: {label}, {len(got['faults'])} faults", flush=True)
-    print(f"{len(summary['faults'])} faults, {len(summary['notes'])} notes: {out}")
+            print(f"{n} of {len(left)}: {waits[job]}, {len(got['faults'])} faults", flush=True)
+    print(told(summary))
+    print(f"{out}.json")
     sys.exit(bool(summary["faults"]))

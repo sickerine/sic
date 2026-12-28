@@ -11,7 +11,7 @@ Then bytes of single files are changed in a folder of NEW's. It may refuse to st
 back changed without an error, no index may vanish, and it has to go on taking documents. What it may do is counted, with
 an example of each: a client's own vectors have no checksum that's looked at before the next join, and searches can go wrong.
 
-It needs a C compiler. WORK/kills.json has every fault, and folders to look at are kept in WORK/faults.
+It needs a C compiler. WORK/kills-OLD-NEW.json has every fault, and folders to look at are kept in WORK/faults.
 """
 
 import collections
@@ -398,11 +398,12 @@ def main():
     args = p.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     (old, about_old), (new, about_new) = (program(name, args.work) for name in (args.old, args.new))
-    run("cc", "-O2", "-shared", "-fPIC", "-o", args.work / "kill.so", HERE.parent / "kill.c", "-ldl")
+    compiler = next(filter(shutil.which, ["cc", "clang", "gcc", "clang-19"]), "cc")
+    run(compiler, "-O2", "-shared", "-fPIC", "-o", args.work / "kill.so", HERE.parent / "kill.c", "-ldl")
     if args.prepare:
         return
     work = args.work.resolve()
-    work_through(args, "kills", {"old": about_old, "new": about_new}, [(seed, str(work), old, new, args.seconds) for seed in args.seeds], one)
+    work_through(args, "kills", {"old": about_old, "new": about_new, "seconds a round": args.seconds}, [(seed, str(work), old, new, args.seconds) for seed in args.seeds], one)
 
 
 if __name__ == "__main__":
