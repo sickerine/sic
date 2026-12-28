@@ -1,14 +1,15 @@
 # Conformance
 
-Three ways to find out how close a program is to Meilisearch 1.60.1. All take the path of a server program that understands Meilisearch's command line, and start it themselves, with folders and ports of their own. [not-tested.md](not-tested.md) says what they don't check.
+Four ways to find out how close a program is to Meilisearch 1.60.1. All take the path of a server program that understands Meilisearch's command line, and start it themselves, with folders and ports of their own. [not-tested.md](not-tested.md) says what they don't check.
 
 | Command | What it does | Meilisearch itself |
 |---|---|---|
 | `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1179 of 1179, 2 minutes |
 | `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
+| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#what-each-can-do), an hour |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no new differences |
 
-They need Python 3.9, git, and `cargo` (for `run.sh`) or Node and `pnpm` (for `js.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
+They need Python 3.9, git, and `cargo` (for `run.sh`), Node and `pnpm` (for `js.py`) or Docker Desktop (for `clients.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
 
 | Variable | For |
 |---|---|
@@ -31,6 +32,13 @@ Nothing leaves the machine but downloads of models from Hugging Face: `js.py` re
 
 How it works: [official/prepare.py](official/prepare.py) takes a checkout of Meilisearch, applies [a patch](official/meilisearch.patch) and adds [app.rs](official/app.rs) and [external.rs](official/external.rs), which send to a process what the tests used to send to a library. The folder [official/milli](official/milli) is a stand-in for Meilisearch's search library that does its work over HTTP, and milli's tests are translated to it.
 
+## Other clients
+
+    ./clients.py BINARY
+    ./clients.py BINARY php laravel
+
+Each client's tests run in a container, at the commit and with the command and settings that [clients.py](clients.py) lists, which are those of the client's own checks on GitHub. The server gets port 7700, because some tests have it send documents to itself there. Ruby's client waits only a second for an answer, so its failed tests run again, twice at most, for every server alike. It prints how many passed; what the tests said is in the folder it names. Some fail against Meilisearch too: their authors test with the Enterprise Edition. `docker volume ls -q -f name=sic-clients-` lists what it leaves in Docker besides images.
+
 ## Random comparison
 
     ./compare.py BINARY --seconds 60
@@ -44,17 +52,42 @@ Each failure is made as small as possible and written to a file, which `--replay
 
 [known.txt](known.txt) describes the differences that are known, most of them Meilisearch's own, by what the request, the ones before it and the differing places look like. `compare.py` makes such a case small too, and if what's left fits an entry it only counts it: `19  known: maps, Meilisearch's`. The rest is new, and only that makes it end with 1. An entry can hide a new fault that looks the same, so keep its lines narrow and take it out when its cause is gone; [filter/shapes.py](filter/shapes.py) checks the maps against the true answer.
 
+## Whole lives
+
+    ./lives.py MEILISEARCH BINARY --seconds 600
+    ./lives.py MEILISEARCH BINARY --replay FAILURE.json
+
+`compare.py` tries every kind of search on one or two indexes. `lives.py` tries what happens to a server over time: both start empty and get the same long list of requests, with up to four indexes that are swapped, renamed and deleted, documents as JSON, lines and CSV, edits by function, settings before, between and after them, keys and tenant tokens, tasks that wait and are done together, restarts, `kill -9` while sic works, and starts from dumps and snapshots, also from each other's dumps. After each write it compares everything there is, with the numbers of tasks and batches, and in between whole answers. What it leaves out is listed at its top. It makes failures small as `compare.py` does, and says whether one of the two answers otherwise after a start from its own dump, which tells a fault of sic from a Meilisearch that contradicts itself.
+
 ## Many clients at once
 
     server/held.py BINARY --held 200
 
 It holds that many uploads open that send a little at a time, and answers that aren't read, with searches, uploads and changes of settings in between that have to stay quick. It ends with clients that hang up and a server that's killed, which may leave no files behind.
 
+    server/overload.py BINARY --clients 200 --waiting 5
+
+It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same. When they come and how many there are differs, see not-tested.md.
+
 ## Folders that aren't its own
 
     server/folders.py MEILISEARCH BINARY
 
 It starts sic on Meilisearch's data, on a folder of something else, on data that has lost its log and on data that another server is using, plainly and with every kind of import, and compares each file before and after. It also imports files that break off, and starts again after `kill -9`.
+
+## Every way to start
+
+    server/start.py MEILISEARCH BINARY
+    server/start.py MEILISEARCH BINARY --only dump --show
+
+It starts both programs some 480 times, with each option, variable and entry of the configuration file, good and bad, on data, dumps and folders of every kind, and ends them with each signal. It compares whether they run, what they end with, what they answer and which files they leave, and prints where that isn't the same. [not-tested.md](not-tested.md) says where it isn't to be.
+
+## Heads of requests and the log
+
+    server/heads.py MEILISEARCH BINARY
+    server/logs.py MEILISEARCH BINARY
+
+The first sends some 1,500 heads that are unusual or wrong, with every byte in each place, two hosts or two lengths, and compares the status and whether the connection ends. The second compares what `/logs/stream` tells of the same requests in both forms and for many targets.
 
 ## An hour of use
 

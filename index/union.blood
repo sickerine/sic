@@ -3,11 +3,21 @@ namespace sic.index
 /// The rows of a segment that have any of some words. It's asked about one stretch of up to 65,536 rows after another,
 /// about the same one as often as needed.
 pub struct Union {
-    priv long: Vec<RowReader> = []
+    long: Vec<RowReader> = []
+    /// The rarer ones of many long lists, whose rows are gathered for eight stretches at once.
+    rare: Vec<RowReader> = []
+    priv gathered: Gathered = Gathered {}
     // Lists of up to 128 rows are laid out by stretch once and for all, however many there are.
     priv open: Opened = Opened { piece: 0, prefix: "" }
     priv size: u64 = 0
 }
+
+/// How often the rare lists' words are in each row of some stretches from `from` on, where 255 is that or more.
+priv struct Gathered { from: u32 = std.u32.MAX, counts: Vec<u8> = [], asked: u32 = std.u32.MAX }
+
+/// With so many long lists, it pays to go through the rare ones only once.
+priv const MANY_LISTS: u64 = 8
+priv const GATHERED: u32 = 8 * STRETCH
 
 pub fn Union.new() -> Union { Union {} }
 
@@ -22,25 +32,72 @@ pub fn Union.add(mut u: Union, r: Rows) {
 
 /// Call this after the last word and before asking for rows.
 pub fn Union.ready(mut u: Union, s: Segment) {
+    if u.long.len() >= MANY_LISTS {
+        let long: Vec<RowReader> = []
+        for r in u.long { if r.list.df < s.docs.to_u64() / 32 { u.rare.push(r) } else { long.push(r) } }
+        u.long = move long
+    }
     if u.open.short.is_empty() { return }
     let gaps: [u32; 128] = [0; 128]
     u.open.lay_out(s, mut gaps)
 }
 
+/// How many lists there are.
+pub fn Union.lists(u: Union) -> u64 { u.long.len() + u.rare.len() + u.open.short.len() }
+
+/// Visits every list.
+pub fn Union.each_list(u: Union, emit: (Rows) -> ()) {
+    for r in u.long { emit(Rows { list: r.list }) }
+    for r in u.rare { emit(Rows { list: r.list }) }
+    for list in u.open.short { emit(Rows { list }) }
+}
+
+/// Goes back to the first stretch.
+pub fn Union.rewind(mut u: Union) {
+    for r in mut u.long { r = Rows { list: r.list }.reader() }
+    for r in mut u.rare { r = Rows { list: r.list }.reader() }
+    u.gathered.from = std.u32.MAX
+}
+
 /// The number of rows, where those with several of the words count for each. Removed ones count too.
 pub fn Union.len(u: Union) -> u64 { u.size }
 
-priv fn Union.uses(u: Union, from: u32) -> [u64] from { u } {
+fn Union.uses(u: Union, from: u32) -> [u64] from { u } {
     if u.open.short.is_empty() { return u.open.uses }
     let page = (from >> 16).to_u64()
     u.open.uses[if page == 0 { 0 } else { u.open.ends[page - 1] }..u.open.ends[page]]
+}
+
+/// Makes sure that the counts of the rare lists are there for the stretch from `from`, and returns where it begins in them.
+priv fn Union.gather(mut u: Union, s: Segment, from: u32) -> u64 {
+    let start = from - from % GATHERED
+    if u.gathered.from != start {
+        u.gathered.from = start
+        if u.gathered.counts.is_empty() { u.gathered.counts = Vec.filled<u8>(GATHERED.to_u64(), 0) }
+        else { std.slice.fill(mut u.gathered.counts, 0) }
+        for i in 0..u.rare.len() { u.rare[i].tally(s, start, [], mut u.gathered.counts) }
+    }
+    (from - start).to_u64()
+}
+
+/// Whether the rare lists' counts are worth gathering for a few rows from `from` on. The first time it's quicker to look into each
+/// list, but not if the stretches around are asked about too.
+priv fn Union.gathers(mut u: Union, from: u32) -> bool {
+    let start = from - from % GATHERED
+    let again = u.gathered.asked == start || u.gathered.from == start
+    u.gathered.asked = start
+    again
 }
 
 /// Sets the bits of the rows in the stretch that begins with `from`. If there are bits in `among`, others may be left out.
 pub fn Union.mark(mut u: Union, s: Segment, from: u32, among: [u64], mut bits: [u64])
     requires from % STRETCH == 0 && bits.len() == 1024 && (among.len() == 0 || among.len() == 1024)
 {
-    for i in 0..u.long.len() { u.long[i].mark(s, from, among, mut bits, { _ => true }) }
+    for i in 0..u.long.len() { u.long[i].mark(s, from, among, mut bits) }
+    if !u.rare.is_empty() {
+        let at = u.gather(s, from)
+        for i in 0..1024 { bits[i] |= filled(u.gathered.counts, at + 64 * i) }
+    }
     for use in u.uses(from) {
         let bit = (use >> 32) & 65535
         bits[bit >> 6] |= 1u64 << (bit & 63)
@@ -51,24 +108,37 @@ pub fn Union.mark(mut u: Union, s: Segment, from: u32, among: [u64], mut bits: [
 pub fn Union.pick(mut u: Union, s: Segment, from: u32, among: [u64], mut rows: Vec<u32>)
     requires from % STRETCH == 0 && among.len() == 1024
 {
-    let first = rows.len()
-    for i in 0..u.long.len() { u.long[i].pick(s, from, among, mut rows) }
     let uses = u.uses(from)
-    for use in uses {
-        let row = (use >> 32).to_u32()
-        if has_row(among, row) { rows.push(row) }
+    if u.rare.is_empty() && u.long.len() + uses.len < 2 {
+        for use in uses {
+            let row = (use >> 32).to_u32()
+            if has_row(among, row) { rows.push(row) }
+        }
+        for i in 0..u.long.len() { u.long[i].pick(s, from, among, mut rows) }
+        return
     }
-    if u.long.len() < 2 && uses.len == 0 || rows.len() == first { return }
-    // `rows` only has something in it already if the caller wants more than one union.
-    rows.sort_unstable()
-    rows.dedup()
+    let bits: [u64; 1024] = [0; 1024]
+    u.mark(s, from, among, mut bits)
+    for i in 0..1024 {
+        let word = bits[i] & among[i]
+        while word != 0 {
+            rows.push(from + (64 * i + word.trailing_zeros()).to_u32())
+            word &= word - 1
+        }
+    }
 }
+
+/// Which of the 64 counts at `at` aren't 0.
+@inline
+priv fn filled(counts: [u8], at: u64) -> u64 { std.simd.u8x64.in_range(std.simd.u8x64.load_slice(counts, at), 1, 255).bitmask() }
 
 @inline
 priv fn has_row(bits: [u64], row: u32) -> bool requires bits.len() == 1024 { bits[((row & 65535) >> 6).to_u64()] & (1u64 << (row & 63).to_u64()) != 0 }
 
 /// A row from `from` on that isn't past the next one with any of the words, or none if there are no more.
 pub fn Union.next(mut u: Union, s: Segment, from: u32) -> Option<u32> {
+    // So many lists have something nearly everywhere.
+    if !u.rare.is_empty() { return .Some(from) }
     let best: Option<u32> = .None
     for i in 0..u.long.len() {
         if u.long[i].next(s, from) is .Some(row) { best = .Some(std.num.min(row, best ?? row)) }
@@ -87,7 +157,12 @@ pub fn Union.next(mut u: Union, s: Segment, from: u32) -> Option<u32> {
 pub fn Union.keep(mut u: Union, s: Segment, from: u32, mut rows: Vec<u32>) {
     if rows.is_empty() { return }
     let found = Vec.filled<u64>((rows.len() + 63) >> 6, 0)
-    u.meet(s, from, rows, false) { i, _ => found[i >> 6] |= 1u64 << (i & 63) }
+    let gathered = !u.rare.is_empty() && u.gathers(from)
+    if gathered {
+        let at = u.gather(s, from)
+        for i in 0..rows.len() { if u.gathered.counts[at + (rows[i] - from).to_u64()] != 0 { found[i >> 6] |= 1u64 << (i & 63) } }
+    }
+    u.meet(s, from, rows, false, true, !gathered) { i, _ => found[i >> 6] |= 1u64 << (i & 63) }
     let n = 0u64
     for i in 0..rows.len() {
         rows[n] = rows[i]
@@ -96,50 +171,70 @@ pub fn Union.keep(mut u: Union, s: Segment, from: u32, mut rows: Vec<u32>) {
     rows.truncate(n)
 }
 
-/// Adds to each row's count how often the words are in it.
-pub fn Union.count(mut u: Union, s: Segment, from: u32, rows: [u32], mut counts: [u32]) requires rows.len() == counts.len() {
-    u.meet(s, from, rows, true) { i, c => counts[i] += (c.end - c.first).to_u32() }
-}
-
-/// Adds where the words are in these rows, as the row above the place, in order. Places go through a row's fields as if they were one.
-pub fn Union.places(mut u: Union, s: Segment, from: u32, rows: [u32], mut out: Vec<u64>) {
-    let first = out.len()
-    let steps = Steps {}
-    u.meet(s, from, rows, true) { i, c => steps.combined(c, s) { at => out.push((rows[i].to_u64() << 32) | at.to_u64()) } }
-    if u.long.len() + u.uses(from).len > 1 && out.len() > first {
-        out.sort_unstable()
-        out.dedup()
+/// Adds how often the words are in each row of the stretch to its count, up to 255 for that or more. Only the counts of the rows
+/// with a bit in `among` are right.
+pub fn Union.tally(mut u: Union, s: Segment, from: u32, among: [u64], mut counts: [u8])
+    requires from % STRETCH == 0 && among.len() == 1024 && counts.len() == 65536
+{
+    for i in 0..u.long.len() { u.long[i].tally(s, from, among, mut counts) }
+    if !u.rare.is_empty() {
+        let at = u.gather(s, from)
+        for i in 0..1024 {
+            if among[i] == 0 { continue }
+            let rare = std.simd.u8x64.load_slice(u.gathered.counts, at + 64 * i)
+            std.simd.u8x64.store_slice(std.simd.u8x64.sat_add(std.simd.u8x64.load_slice(counts, 64 * i), rare), mut counts, 64 * i)
+        }
+    }
+    for use in u.uses(from) {
+        let row = (use >> 32).to_u32()
+        if has_row(among, row) { add_to(mut counts, (row - from).to_u64(), u.at_use(s, use).times()) }
     }
 }
 
-/// Visits each of the rows that a list has, with a cursor that's at its occurrences if `places` are wanted.
-@inline
-priv fn Union.meet(mut u: Union, s: Segment, from: u32, rows: [u32], places: bool, hit: (u64, Cursor) -> ()) {
+/// Adds to each row's count how often the words are in it.
+pub fn Union.count(mut u: Union, s: Segment, from: u32, rows: [u32], mut counts: [u32]) requires rows.len() == counts.len() {
     if rows.is_empty() { return }
-    for i in 0..u.long.len() { u.long[i].meet(s, from, rows, places, hit) }
-    let b = s.words()
+    let gathered = !u.rare.is_empty() && u.gathers(from)
+    if gathered {
+        let at = u.gather(s, from)
+        gathered = !rows.any({ row => u.gathered.counts[at + (row - from).to_u64()] == 255 })
+        if gathered { for i in 0..rows.len() { counts[i] += u.gathered.counts[at + (rows[i] - from).to_u64()].to_u32() } }
+    }
+    u.meet(s, from, rows, true, true, !gathered) { i, c => counts[i] += c.times() }
+}
+
+/// Visits each of the rows that a list has, with a cursor that's at its occurrences if `places` are wanted. The short lists always
+/// count, the others only if asked for.
+@inline
+fn Union.meet(mut u: Union, s: Segment, from: u32, rows: [u32], places: bool, long: bool, rare: bool, hit: (u64, Cursor) -> ()) {
+    if rows.is_empty() { return }
+    if long { for i in 0..u.long.len() { u.long[i].meet(s, from, rows, places, hit) } }
+    if rare && !u.rare.is_empty() {
+        let asked = Asked.new(rows)
+        for i in 0..u.rare.len() { u.rare[i].visit(s, from, rows, asked, places, hit) }
+    }
     for use in u.uses(from) {
         let row = (use >> 32).to_u32()
         let i = rows.partition_point({ r => r < row })
         if i == rows.len() || rows[i] != row { continue }
-        let c = u.open.short[(use & 0xffff_ffff) >> 7].cursor(0)
-        if places {
-            if c.list.single { c.end = 1 }
-            else {
-                let _ = c.block(b)
-                c.select(b, use & 127)
-            }
-            c.row = row
-        }
-        hit(i, c)
+        hit(i, if places { u.at_use(s, use) } else { u.open.short[(use & 0xffff_ffff) >> 7].cursor(0) })
     }
 }
 
-/// Like `mark` for the `only` list, and may leave out blocks that aren't `wanted` too.
-pub fn Union.mark_some(mut u: Union, s: Segment, from: u32, among: [u64], mut bits: [u64], wanted: (u64) -> bool)
-    requires u.long.len() == 1 && bits.len() == 1024 && among.len() == 1024 { u.long[0].mark(s, from, among, mut bits, wanted) }
+/// A cursor at the occurrences in a row of a short list.
+priv fn Union.at_use(u: Union, s: Segment, use: u64) -> Cursor {
+    let c = u.open.short[(use & 0xffff_ffff) >> 7].cursor(0)
+    if c.list.single { c.end = 1 }
+    else {
+        let b = s.words()
+        let _ = c.block(b)
+        c.select(b, use & 127)
+    }
+    c.row = (use >> 32).to_u32()
+    c
+}
 
 /// The list, if it's the only one and has more than one block.
 pub fn Union.only(u: Union) -> Option<Rows> {
-    if u.long.len() == 1 && u.open.short.is_empty() && !u.long[0].list.single && u.long[0].list.width != 0 { .Some(Rows { list: u.long[0].list }) } else { .None }
+    if u.long.len() == 1 && u.rare.is_empty() && u.open.short.is_empty() && !u.long[0].list.single && u.long[0].list.width != 0 { .Some(Rows { list: u.long[0].list }) } else { .None }
 }

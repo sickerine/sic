@@ -1,11 +1,11 @@
 # How good the answers are
 
-Public sets of questions with documents that people judged, asked of each engine's own server over HTTP. sic eb6c1df, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 December 2026.
+Public sets of questions with documents that people judged, asked of each engine's own server over HTTP. sic 3d6367af, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 and 28 December 2026.
 
-- **With the defaults sic's `/search` is as weak on questions as Meilisearch, because it ranks the same.** It wants the words to be there, all if it can, which suits a few words typed into a box and not a sentence. Every question got the same documents in the same order from both.
-- **With words alone Elasticsearch is a little ahead of sic's `/ask`.** All of that comes from arguana, where sic loses by far: its questions are whole arguments, and Elasticsearch counts a word as often as the question has it, sic only once. In the other sets the two are within a point.
-- **By meaning all three find about the same**, since they were given the same vectors. sic and Meilisearch keep them whole here, Elasticsearch looks at short codes first.
-- **Mixing adds a point or so in scifact and nfcorpus and next to nothing in scidocs, and in arguana it does harm.** With Meilisearch's way of mixing, the best weight leaves nearly nothing to the words.
+- **With the defaults sic's `/search` is as weak on questions as Meilisearch, because it ranks the same.** It wants the words to be there, all if it can, which suits a few words typed into a box and not a sentence. Asked by words, every question got the same documents in the same order from both.
+- **With words alone sic's `/ask` and Elasticsearch are level.** The mean difference is smaller than what chance can do. sic is ahead in trec-covid and litsearch, Elasticsearch in cqadupstack-gaming.
+- **By meaning all three find about the same**, since they were given the same vectors. sic and Meilisearch keep them whole here. Elasticsearch looks at short codes first, which costs it a point or two in litsearch and cqadupstack-gaming.
+- **Mixing adds little to meaning alone**: about a point for sic, half a point for Elasticsearch and nothing for Meilisearch, whose best weight leaves nearly nothing to the words.
 
 <!-- every -->
 | set | documents | questions |
@@ -13,48 +13,52 @@ Public sets of questions with documents that people judged, asked of each engine
 | scifact | 5,183 | 300 |
 | nfcorpus | 3,633 | 323 |
 | scidocs | 25,657 | 1,000 |
+| litsearch | 64,183 | 597 |
+| trec-covid | 171,332 | 50 |
+| fiqa | 57,638 | 648 |
 | arguana | 8,674 | 1,401 |
+| cqadupstack-gaming | 45,301 | 1,595 |
 
 | mean over the sets | engine | nDCG@10 | against sic | Recall@100 | MRR@10 |
 |---|---:|---:|---:|---:|---:|
-| words, the engine's own rules | sic | 20.8 |  | 31.5 | 25.2 |
-| words, the engine's own rules | Meilisearch | 20.8 | +0.0 ±0.0 | 31.5 | 25.2 |
-| words as spelled, BM25 | sic | 38.1 |  | 59.6 | 43.4 |
-| words as spelled, BM25 | Elasticsearch | 39.4 | +1.2 ±0.3 | 60.4 | 44.6 |
-| words, set up for questions | sic | 39.4 |  | 60.8 | 44.6 |
-| words, set up for questions | Meilisearch | 25.4 | -14.0 ±1.3 | 33.6 | 30.3 |
-| words, set up for questions | Elasticsearch | 41.0 | +1.6 ±0.4 | 62.4 | 45.7 |
-| meaning | sic | 46.7 |  | 66.9 | 52.1 |
-| meaning | Meilisearch | 46.7 | -0.0 ±0.0 | 67.0 | 52.1 |
-| meaning | Elasticsearch | 46.5 | -0.2 ±0.2 | 66.0 | 52.1 |
-| words and meaning | sic | 47.1 |  | 66.9 | 52.8 |
-| words and meaning | Meilisearch | 46.7 | -0.4 ±0.3 | 67.0 | 52.1 |
-| words and meaning | Elasticsearch | 45.5 | -1.6 ±0.5 | 66.0 | 51.1 |
-| the same with `/search` | sic | 46.7 |  | 67.0 | 52.1 |
+| words, the engine's own rules | sic | 17.5 |  | 22.7 | 22.6 |
+| words, the engine's own rules | Meilisearch | 17.5 | +0.0 ±0.0 | 22.7 | 22.6 |
+| words as spelled, BM25 | sic | 41.0 |  | 56.2 | 46.5 |
+| words as spelled, BM25 | Elasticsearch | 41.0 | -0.1 ±0.1 | 56.0 | 46.5 |
+| words, set up for questions | sic | 43.2 |  | 59.1 | 48.8 |
+| words, set up for questions | Meilisearch | 22.3 | -20.9 ±1.4 | 30.3 | 27.6 |
+| words, set up for questions | Elasticsearch | 42.6 | -0.5 ±0.6 | 58.7 | 48.5 |
+| meaning | sic | 52.4 |  | 66.0 | 56.9 |
+| meaning | Meilisearch | 52.3 | -0.1 ±0.1 | 65.9 | 56.8 |
+| meaning | Elasticsearch | 51.7 | -0.7 ±0.2 | 64.1 | 56.4 |
+| words and meaning | sic | 53.2 |  | 66.0 | 57.9 |
+| words and meaning | Meilisearch | 52.3 | -0.9 ±0.3 | 65.9 | 56.8 |
+| words and meaning | Elasticsearch | 52.2 | -1.0 ±0.4 | 63.9 | 56.9 |
+| the same with `/search` | sic | 52.4 |  | 66.0 | 56.9 |
 
-| nDCG@10 | engine | scifact | nfcorpus | scidocs | arguana |
-|---|---:|---:|---:|---:|---:|
-| words, the engine's own rules | sic | 37.7 | 25.7 | 4.7 | 15.1 |
-| words, the engine's own rules | Meilisearch | 37.7 | 25.7 | 4.7 | 15.1 |
-| words as spelled, BM25 | sic | 66.1 | 30.7 | 15.1 | 40.7 |
-| words as spelled, BM25 | Elasticsearch | 66.1 | 30.7 | 14.9 | 45.8 |
-| words, set up for questions | sic | 69.0 | 32.5 | 15.6 | 40.7 |
-| words, set up for questions | Meilisearch | 46.7 | 26.9 | 8.6 | 19.6 |
-| words, set up for questions | Elasticsearch | 68.3 | 32.2 | 15.5 | 48.3 |
-| meaning | sic | 70.6 | 36.6 | 19.8 | 59.8 |
-| meaning | Meilisearch | 70.6 | 36.6 | 19.8 | 59.8 |
-| meaning | Elasticsearch | 70.0 | 36.6 | 19.7 | 59.7 |
-| words and meaning | sic | 72.1 | 37.5 | 19.8 | 59.2 |
-| words and meaning | Meilisearch | 70.6 | 36.6 | 19.8 | 59.8 |
-| words and meaning | Elasticsearch | 71.6 | 37.4 | 20.0 | 52.9 |
-| the same with `/search` | sic | 70.6 | 36.6 | 19.8 | 59.8 |
+| nDCG@10 | engine | scifact | nfcorpus | scidocs | litsearch | trec-covid | fiqa | arguana | cqadupstack-gaming |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| words, the engine's own rules | sic | 37.7 | 25.7 | 4.7 | 1.1 | 18.8 | 6.3 | 15.1 | 30.3 |
+| words, the engine's own rules | Meilisearch | 37.7 | 25.7 | 4.7 | 1.1 | 18.8 | 6.3 | 15.1 | 30.3 |
+| words as spelled, BM25 | sic | 66.2 | 30.6 | 14.9 | 40.3 | 59.0 | 23.7 | 45.9 | 47.6 |
+| words as spelled, BM25 | Elasticsearch | 66.1 | 30.7 | 14.9 | 39.9 | 59.4 | 23.9 | 45.8 | 47.1 |
+| words, set up for questions | sic | 68.8 | 32.4 | 15.5 | 42.4 | 65.5 | 25.2 | 47.8 | 47.7 |
+| words, set up for questions | Meilisearch | 46.7 | 26.9 | 8.6 | 3.7 | 23.6 | 11.6 | 19.6 | 37.6 |
+| words, set up for questions | Elasticsearch | 68.3 | 32.2 | 15.5 | 41.1 | 61.4 | 25.4 | 48.3 | 49.1 |
+| meaning | sic | 70.6 | 36.6 | 19.8 | 50.3 | 82.0 | 39.2 | 59.8 | 60.7 |
+| meaning | Meilisearch | 70.6 | 36.6 | 19.8 | 50.2 | 81.8 | 39.0 | 59.8 | 60.6 |
+| meaning | Elasticsearch | 70.0 | 36.6 | 19.7 | 48.2 | 81.6 | 38.6 | 59.7 | 59.1 |
+| words and meaning | sic | 72.1 | 37.5 | 19.8 | 52.1 | 83.9 | 39.3 | 60.1 | 60.4 |
+| words and meaning | Meilisearch | 70.6 | 36.6 | 19.8 | 50.2 | 81.8 | 39.0 | 59.8 | 60.6 |
+| words and meaning | Elasticsearch | 72.3 | 37.7 | 19.9 | 48.5 | 83.5 | 39.3 | 55.9 | 60.1 |
+| the same with `/search` | sic | 70.6 | 36.6 | 19.8 | 50.3 | 82.0 | 39.2 | 59.8 | 60.7 |
 
-| weight of meaning | engine | scifact | nfcorpus | scidocs | arguana |
-|---|---:|---:|---:|---:|---:|
-| words and meaning | sic | 0.9 | 0.9 | 0.9 | 0.9 |
-| words and meaning | Meilisearch | 0.6 | 0.6 | 0.6 | 0.6 |
-| words and meaning | Elasticsearch | 1000 | 1000 | 1000 | 200 |
-| the same with `/search` | sic | 0.6 | 0.6 | 0.6 | 0.6 |
+| weight of meaning | engine | scifact | nfcorpus | scidocs | litsearch | trec-covid | fiqa | arguana | cqadupstack-gaming |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| words and meaning | sic | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 | 0.9 |
+| words and meaning | Meilisearch | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 |
+| words and meaning | Elasticsearch | 500 | 500 | 500 | 1000 | 500 | 500 | 500 | 500 |
+| the same with `/search` | sic | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 |
 <!-- end -->
 
 nDCG@10 goes from 0 to 100 and is 100 if the best documents come first. Recall@100 is how many of the right documents are among the first hundred, and MRR@10 is 100 if the first document is a right one, 50 if the second is, and so on. A mean counts every set the same. *Against sic* is the difference in nDCG@10 to sic in the same row of ways, ± what it has to exceed to mean something (95%, the same questions compared in pairs).
