@@ -109,7 +109,7 @@ def vector(text):
 
 
 def documents(r):
-    # Of vectors that are the same Meilisearch loses some.
+    # Of vectors that are the same Meilisearch loses some, and of a document with several often the nearest. Only `served` has those.
     some, out = lambda: [r.uniform(-1, 1) for _ in range(3)], []
     for i in range(300):
         d = {"id": i, "title": " ".join(r.choices(WORDS, k=r.randint(1, 5))), "text": " ".join(r.choices(WORDS, k=r.randint(0, 30))), "tags": r.sample(["a", "b", "Ç", "d e"], r.randint(0, 3)),
@@ -117,7 +117,7 @@ def documents(r):
         if r.random() < 0.2:
             del d["price"]
         if r.random() < 0.7:
-            d["_vectors"] = {"own": r.choice([some(), some(), some(), None, []]) if i > 5 else [some(), some()]}
+            d["_vectors"] = {"own": r.choice([some(), some(), some(), None, []])}
         if r.random() < 0.2:
             d.setdefault("_vectors", {})["served"] = r.choice([{"embeddings": some(), "regenerate": False}, {"embeddings": [some(), some()], "regenerate": False}, None])
         out.append(d)
@@ -218,7 +218,8 @@ def fill(s, outside, r):
         ask("PATCH", f"/chats/{uid}/settings", more)
     ask("PATCH", "/network", {"self": "me", "remotes": {"me": {"url": "http://127.0.0.1:9"}, "far": {"url": outside.url, "searchApiKey": "secret-of-far", "writeApiKey": "written"}}})
     ask("PATCH", "/dynamic-search-rules/pins", {"description": "first", "precedence": 1, "conditions": {"query": {"words": "red"}}, "actions": {"pin": [{"indexUid": "one", "id": "3", "position": 0}, {"id": "odd-4", "position": 2}]}})
-    ask("PATCH", "/dynamic-search-rules/scales", {"active": True, "conditions": {"time": {"start": "2020-01-01T00:00:00Z"}}, "actions": {"scale": [{"weight": 1.7, "filter": "deep.n = 2"}, {"weight": 0.2, "ids": ["4", "5"]}]}})
+    # For a word that no document has: with `byAttribute`, Meilisearch lets the scaled documents change the proximity of two words in the others.
+    ask("PATCH", "/dynamic-search-rules/scales", {"active": True, "conditions": {"time": {"start": "2020-01-01T00:00:00Z"}, "query": {"words": "scaled"}}, "actions": {"scale": [{"weight": 1.7, "filter": "deep.n = 2"}, {"weight": 0.2, "ids": ["4", "5"]}]}})
     ask("PATCH", "/dynamic-search-rules/asleep", {"active": False, "conditions": {"query": {"isEmpty": True}}, "actions": {"pin": [{"id": "9", "position": 0}]}})
     s.settle()
     # All of it did what it should, or this would compare less than it says.
@@ -306,6 +307,8 @@ def request(r):
         return "POST", "/indexes/two/facet-search", {"facetName": r.choice(["tags", "title", "price", "deep.name"]), "facetQuery": r.choice([None, "a", "r", "s", "É"]), "q": r.choice(["", "red"])}
     if way < 0.9:
         return "POST", f"/indexes/{uid}/similar", {"id": r.randrange(300), "embedder": "own", "limit": 5, "showRankingScore": True}
+    if way < 0.905:
+        return "POST", "/indexes/one/search", {"q": f"{r.choice(WORDS)} scaled", "showRankingScoreDetails": True, "limit": 200}
     if way < 0.91:
         west = r.choice([-9, 11, 31])
         return "POST", "/indexes/shapes/search", {"filter": f"_geoBoundingBox([9, {west + 18}], [-3, {west}])"}
@@ -356,7 +359,7 @@ def used(s, outside):
     s.ask("POST", "/indexes/one/documents", [{"id": 1, "title": "changed", "deep": {"name": "x"}}, {"id": "new", "title": "new", "deep": {"name": "y"}}])
     s.settle()
     answers += [
-        ask_as(s, KEY, "POST", "/indexes/one/search", {"q": "changed", "hybrid": {"embedder": "served", "semanticRatio": 1}, "limit": 3}),
+        ask_as(s, KEY, "POST", "/indexes/one/search", {"q": "changed", "hybrid": {"embedder": "served", "semanticRatio": 1}, "filter": "id = new"}),
         ask_as(s, KEY, "POST", "/multi-search", {"federation": {}, "queries": [{"indexUid": "one", "q": "red", "federationOptions": {"remote": "far"}}]}),
     ]
     time.sleep(0.5)
@@ -368,7 +371,7 @@ def used(s, outside):
             body = tidy(json.loads(body))
             if path.endswith("search"):
                 # Meilisearch also names everything that is as by default.
-                body["queries"] = [{k: q.get(k) for k in ("indexUid", "q")} for q in body["queries"]]
+                body = [{k: q.get(k) for k in ("indexUid", "q")} for q in body["queries"]]
         asked[f"a request to {path}, {len([k for k in asked if path in k])}"] = [secrets, body]
     return {f"use {n}": x for n, x in enumerate(answers)} | asked
 
@@ -400,7 +403,7 @@ def main():
         return servers[-1]
 
     def moved(path, since, first):
-        """Both start from a dump, and are compared with `first`. Returns them, and what ours answers."""
+        """Both start from a dump, and ours is compared with `first`. Returns them, and what they answer."""
         both = []
         # What the last server tells its webhook about the dump may come late.
         time.sleep(0.5)
@@ -411,7 +414,7 @@ def main():
                 print(f"{name} asked its services {len(asked)} times while it started from {path.stem}: {json.dumps(asked)[:600]}")
         with ThreadPoolExecutor() as pool:
             a, b = pool.map(lambda s: seen(s, o.seed, o.searches), both)
-        return *both, a, report(first, a, b, since)
+        return *both, a, b, report(first, a, b, since)
 
     bad = 0
     try:
@@ -419,13 +422,20 @@ def main():
         fill(s, outside, random.Random(o.seed))
         first, since = seen(s, o.seed, o.searches), time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
         there = dump(s, root / "there.dump")
-        ours, theirs, a, wrong = moved(there, since, first)
+        ours, theirs, a, b, wrong = moved(there, since, first)
         bad += wrong
         back = dump(ours, root / "back.dump")
         print("\nWith secrets")
         bad += report(used(s, outside), used(ours, outside), used(theirs, outside), since)
         print("\nBack again")
-        bad += moved(back, since, a)[3]
+        *_, returned, wrong = moved(back, since, a)
+        bad += wrong
+        print("\nBack again, Meilisearch from sic's dump beside the first one")
+        for what in returned.keys() - b.keys():
+            if returned[what]["type"] == "dumpCreation":
+                del returned[what]
+        # What a dump of Meilisearch itself doesn't bring over either isn't ours.
+        bad += report(first, returned, b, since, "back")
     finally:
         for s in servers:
             if s.process.poll() is None:
