@@ -440,7 +440,7 @@ def tables(commit, state):
     """`state` is the NAME of the Elasticsearch that goes by that name alone; others keep theirs too."""
     all = kept()
     names = {side: "elasticsearch" if side == "elastic, " + state else side.replace("elastic", "elasticsearch") for side in all if side != "check"}
-    searches, memory, worst, dates, cpu, faults = {}, {}, {}, {}, {}, {}
+    searches, memory, worst, dates, cpu, faults, read = {}, {}, {}, {}, {}, {}, {}
     for side, name in names.items():
         for step, kinds in all[side].items():
             how = "clients" if step == "many" else step
@@ -454,6 +454,9 @@ def tables(commit, state):
                         cpu.setdefault(text, {}).setdefault(name, {})[how] = [round(x["cpu"], 2), round(x["wall"], 2)]
                     if "disk" in x:
                         faults.setdefault(text, {})[name] = x["disk"]
+                    if step == "cold":
+                        # Megabytes and reads for a question on average.
+                        read.setdefault(text, {})[name] = [round(x["read"] / 1e6, 2), round(x["reads"])]
                     # Megabytes besides cached files.
                     most = memory.setdefault("16 clients" if step == "many" else "one client", {})
                     most[name] = max(most.get(name, 0), round(x["used"]["peak"] / 1e6))
@@ -461,7 +464,7 @@ def tables(commit, state):
     folders = {"sic": f"{WORK}/sic/data", "elasticsearch": f"{WORK}/elastic/data"}
     disk = {name: round(sum(machine.sizes(machine.files(os.path.realpath(folder))).values()) / 1e9, 2) for name, folder in folders.items()}
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../boolean.json"), "w") as f:
-        json.dump({"sic": commit, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "cpu": cpu, "disk": faults, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
+        json.dump({"sic": commit, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "cpu": cpu, "disk": faults, "read": read, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
     print("memory", memory, "disk", disk)
     for how in ("warm", "cold", "clients"):
         print(f"\n{how}\n\n| | " + " | ".join(names.values()) + " |\n|---|" + "---:|" * len(names))
