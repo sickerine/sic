@@ -53,7 +53,7 @@ All of it, with one command and one summary, once on a machine with the network 
     whole.py fetch FOLDER
     whole.py race FOLDER
 
-It takes 500,000 products and three rounds of six runs: each engine with the four texts, sic and Meilisearch also with all fields searched, and Elasticsearch with both ways to refresh. `FOLDER/summary.md` is written anew after each run, and the same command goes on after a stop. It needs Linux on x86-64, Python 3.11 and Blood, but no git and no root. Without root or control groups nothing limits an engine's memory, and the summary says so. Give it a machine of its own, 16 cores, 32 GB of memory, 60 GB on a local SSD and four hours.
+It takes 500,000 products and three rounds of six runs: each engine with the four texts, sic and Meilisearch also with all fields searched, and Elasticsearch with both ways to refresh. `FOLDER/summary.md` is written anew after each run, and the same command goes on after a stop. It needs Linux on x86-64, Python 3.11 and Blood. `fetch` needs git and the network, `race` neither of them, nor root. Without root or control groups nothing limits an engine's memory, and the summary says so. Give it a machine of its own, 16 cores, 32 GB of memory, 60 GB on a local SSD and four hours.
 
 One engine at a time:
 
