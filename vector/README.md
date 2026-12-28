@@ -131,6 +131,10 @@ together until they have so many rows. A list whose rows lie far apart comes bef
 dense one whose center is as near, because its best rows may be nearer. `budget(among, all)` says how many a question
 should read when it's about `among` of `all` documents.
 
+Files that earlier versions wrote (`SCL2`) can still be read. Their rows don't name
+their shared center and their second file has neither places nor checksums. Keep
+`lists.old_places()` for such a segment and look rows up there. A join writes them anew.
+
 The index keeps user-supplied vectors, remote results, binary values
 and failed rows in ordinary parts. It separates those rows even when
 they arrive with local results in the same batch. Check `clustered`
