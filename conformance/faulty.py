@@ -76,7 +76,9 @@ def main():
                 response = connection.getresponse()
                 answer = response.read()
             except OSError:
-                self.send_error(502)
+                self.send_response_only(502)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
             finally:
                 connection.close()

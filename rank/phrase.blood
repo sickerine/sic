@@ -1,108 +1,241 @@
 namespace sic.rank
 
-// One quoted phrase has a single path with no edits. The same path wins
-// every tie. Intersect the lists from rarest to most common, then decode
-// only the shared rows, reusing one position buffer per word.
+// One quoted phrase has a single path with no edits, which wins every tie. Its first word alone decides the best field and
+// position, so once the matches are counted and the page is full of phrases that begin a document's best field, few rows are left.
 fn Search.phrase<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, disk: sic.index.Snapshot) -> Answer {
     let page = Page.new(s, q, settings.maximum)
     let k = page.offset + page.limit
-    // As in an unquoted pair, try only first words at a field start
-    // when the list is long. An earlier sort or exactness rule could
-    // put a later position ahead of these documents.
-    let (field, position) = (MOST_RULES, MOST_RULES)
-    for i in 0..job.order.len() {
-        if job.order[i].contains(":") || job.order[i] == "exactness" { break }
-        if job.order[i] == "attributeRank" { field = i }
-        if job.order[i] == "wordPosition" { position = i }
-    }
     let t: view Term = job.plan.terms[0]
     let first = t.forms[0].words[0]
-    let cursors = [disk.postings(w) for w in job.plan.words]
-    if field < MOST_RULES && position < MOST_RULES && first != GAP && t.start == 0 &&
-        try_starts(settings, cursors[first].df(), k) {
-        let .Some(top) = job.phrase_hits(s, settings, q, disk, cursors.clone(), k, true) else { return Answer { degraded: true } }
-        if top.best.len() == k && top.best[k - 1].costs[field] == 0 && top.best[k - 1].costs[position] == 0 {
-            return top.answer(job, settings, page)
-        }
+    let p = Plan { words: job.plan.words.clone(), cursors: [disk.postings(w) for w in job.plan.words] }
+    let best: Option<(u64, u64)> = if first != GAP && t.start == 0 { beginning(settings, job.order) } else { .None }
+    if best.is_some() && try_starts(settings, p.cursors[first].df(), k) {
+        let .Some(top) = job.phrase_hits(s, settings, q, disk, p, k, best, true) else { return Answer { degraded: true } }
+        if top.begins(k, best) { return top.answer(job, settings, page) }
     }
-    let .Some(top) = job.phrase_hits(s, settings, q, disk, move cursors, k, false) else { return Answer { degraded: true } }
+    let .Some(top) = job.phrase_hits(s, settings, q, disk, p, k, best, false) else { return Answer { degraded: true } }
     top.answer(job, settings, page)
 }
 
+/// The two rules that cost nothing only if the first word begins the best field, if none before them could put others ahead.
+fn beginning(settings: Settings, order: [str]) -> Option<(u64, u64)> {
+    let (field, position) = (MOST_RULES, MOST_RULES)
+    for i in 0..order.len {
+        if order[i].contains(":") || order[i] == "exactness" || order[i] == "exactWords" { break }
+        if order[i] == "attributeRank" { field = i }
+        if order[i] == "wordPosition" { position = i }
+    }
+    if field == MOST_RULES || position == MOST_RULES || settings.fields.is_empty() || settings.weight(0) != 0 ||
+        settings.fields.len() > 1 && settings.weight(1) == 0 { return .None }
+    .Some((field, position))
+}
+
+/// The number of matches, up to the cap, and the best `k`. With `trial` only those among them whose first word is in the best
+/// field and at the start of any. `best` are the rules that tell so.
 fn Search.phrase_hits<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, disk: sic.index.Snapshot,
-    move cursors: Vec<sic.index.Postings>, k: u64, trial: bool) -> Option<Top> {
-    let words = job.plan.terms[0].forms[0].words.clone()
-    let pair = words.len() == 2 && !words.contains(GAP)
-    let scratch: Vec<u32> = []
+    p: Plan, k: u64, best: Option<(u64, u64)>, trial: bool) -> Option<Top> {
+    let form: view Form = job.plan.terms[0].forms[0]
     let top = Top {}
     let steps = 0u64
     let base = Candidate { doc: 0 }
-    let sort: u64 = MOST_RULES
+    let (sort, exact) = (MOST_RULES, MOST_RULES)
     for i in 0..job.order.len() {
         base.maxima[i] = job.initial.maximum(job.plan, settings, job.order[i]).to_u32()
         if job.order[i].contains(":") { sort = std.num.min(sort, i) }
+        if job.order[i] == "exactness" { exact = i }
     }
     let literal = job.initial.literal(job.plan)
-    let order: Vec<u64> = []
-    for i in 0..cursors.len() { order.push(i) }
-    order.sort_by { i, j => cursors[i].df().cmp(cursors[j].df()) }
-    let d = Document { id: 0, positions: Vec.filled<Vec<sic.index.Position>>(order.len(), []), matches: [[0]] }
+    if sort != MOST_RULES || literal.words.is_empty() || !settings.position { exact = MOST_RULES }
+    let order = [i for i in 0..p.cursors.len()]
+    order.sort_by { i, j => p.cursors[i].df().cmp(p.cursors[j].df()) }
+    let first = 64 * std.num.max(k, 16)
+    let stretch = std.num.max(first, settings.maximum + settings.maximum / 4)
+    let seen = 0u64
+    let pair = form.words.len() == 2 && !form.words.contains(GAP)
+    let d = Document { id: 0, positions: Vec.filled<Vec<sic.index.Position>>(p.words.len(), []), matches: [[0]] }
+    let spots = Spots { lists: [[] for _ in p.words], at: Vec.filled<u64>(p.words.len(), 0) }
     for n in 0..disk.windows() {
         if settings.over(job.start) { return .None }
         let w = sic.index.Window.new(n)
         let bits: Vec<u64> = []
         if !Source.allows(s, w, mut bits) { continue }
-        let any = true
         for i in order {
-            let mask = cursors[i].bitmap(disk, w)
-            if bits.is_empty() { bits = mask }
-            else {
-                any = false
-                for j in 0..bits.len() {
-                    bits[j] &= mask[j]
-                    if bits[j] != 0 { any = true }
-                }
-                if !any { break }
-            }
+            let mask = p.cursors[i].bitmap(disk, w)
+            if bits.is_empty() { bits = move mask; continue }
+            for j in 0..bits.len() { bits[j] &= mask[j] }
+            if !bits.any({ x => x != 0 }) { break }
         }
-        if !any { continue }
-        // Keep counting every match up to the cap. Thereafter
-        // only a document that can still get on the page matters.
-        let starts: Vec<u64> = if trial { cursors[words[0]].starts_in(disk, w, settings.fields[0]) } else { [] }
-        for j in 0..bits.len() {
-            let mask = bits[j]
-            if trial && top.count >= settings.maximum { mask &= starts[j] }
-            while mask != 0 {
-                if settings.due(s, job.start, mut steps) { return .None }
-                let bit = mask.trailing_zeros()
-                d.id = w.start + (64 * j + bit).to_u32()
-                mask &= mask - 1
-                for i in order { let _ = cursors[i].seek(disk, d.id) }
-                let done = k == 0 || sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == base.costs
-                let skip = done || trial && (starts[j] & (1u64 << bit)) == 0
-                if pair && skip {
-                    if !cursors[words[0]].followed_by(disk, cursors[words[1]], mut scratch) { continue }
-                } else {
-                    for i in order { cursors[i].positions(disk, mut d.positions[i]) }
-                    if !d.contains(job.plan, job.plan.terms[0].forms[0], settings, q, false) { continue }
+        let narrowed = false
+        while bits.any({ x => x != 0 }) {
+            // Every match counts up to the cap. After that only rows that can still get on the page matter.
+            if top.count >= settings.maximum {
+                if k == 0 { return .Some(top) }
+                if !narrowed && (trial || top.begins(k, best)) {
+                    let starts = p.cursors[form.words[0]].starts_in(disk, w, settings.fields[0])
+                    for j in 0..bits.len() { bits[j] &= starts[j] }
+                    narrowed = true
+                    stretch = first
                 }
-                top.count += 1
-                if skip {
-                    if done && top.count >= settings.maximum { return .Some(top) }
-                    continue
-                }
-                let c = base
-                c.doc = d.id
-                for i in 0..job.order.len() {
-                    let rule = job.order[i].clone()
-                    if rule == "exactness" { c.costs[i] = exact_cost(s, d, literal, settings, q).to_u32() }
-                    if rule == "attributeRank" || rule == "wordPosition" {
-                        c.costs[i] = d.term_cost(job.plan.terms[0], 0, 0, settings, q, rule).to_u32()
-                    }
-                }
-                offer(s, job.order, sort, mut top.best, k, c)
+                if sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == base.costs { return .Some(top) }
             }
+            let rest: Vec<u64> = []
+            if stretch < 65536 { rest = part(mut bits, stretch) }
+            for mask in bits { seen += mask.popcount() }
+            if top.count >= settings.maximum && top.best.len() == k && top.best[k - 1].needs_whole(0, exact, job.order.len()) {
+                literal.only_whole(p, disk, w, order[0], mut bits)
+            }
+            spots.read(p, disk, w, bits)
+            spots.follow(form.words, w, mut bits)
+            for j in 0..bits.len() {
+                let mask = bits[j]
+                while mask != 0 {
+                    if settings.due(s, job.start, mut steps) { return .None }
+                    let bit = mask.trailing_zeros()
+                    mask &= mask - 1
+                    let id = w.start + (64 * j + bit).to_u32()
+                    // Most rows only count: they come after a full page of the best, or don't begin the best field when only these get on it.
+                    let full = k == 0 || sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == base.costs
+                    if !full && (trial || top.begins(k, best)) { full = !spots.begin(form.words[0], disk, id, settings.fields[0]) }
+                    if full && pair {
+                        if spots.together(disk, id) { top.count += 1 }
+                        continue
+                    }
+                    spots.fill(disk, id, mut d)
+                    if !d.contains(job.plan, form, settings, q, false) { continue }
+                    top.count += 1
+                    if full { continue }
+                    let c = base
+                    c.doc = id
+                    for i in 0..job.order.len() {
+                        if job.order[i] == "exactness" { c.costs[i] = exact_cost(s, d, literal, settings, q).to_u32() }
+                        if job.order[i] == "attributeRank" || job.order[i] == "wordPosition" {
+                            c.costs[i] = d.term_cost(job.plan, 0, 0, settings, q, job.order[i]).to_u32()
+                        }
+                    }
+                    offer(s, job.order, sort, mut top.best, k, c)
+                }
+            }
+            bits = move rest
+            // As many rows as it takes to count to the cap, if the next ones are like those before.
+            stretch = if top.count >= settings.maximum { std.num.min(stretch, 65536) * 4 }
+                else { std.num.max(first, (settings.maximum - top.count).saturating_mul(seen) / (top.count + 1) / 4 * 5) }
         }
     }
     .Some(top)
+}
+
+/// Whether the page is full of rows whose first word begins the best field, by the two rules that tell so.
+fn Top.begins(top: Top, k: u64, best: Option<(u64, u64)>) -> bool {
+    let .Some((field, position)) = best else { return false }
+    top.best.len() == k && top.best[k - 1].costs[field] == 0 && top.best[k - 1].costs[position] == 0
+}
+
+// Where the words of a phrase are in some rows.
+priv struct Spots {
+    // For each word in order, the document above the place within all its fields.
+    lists: Vec<Vec<u64>>
+    // The first of them that belongs to the document asked for last, or to a later one.
+    at: Vec<u64>
+    // Those of the first word that have the second right behind them, for the pair compared last.
+    pairs: Vec<u64> = []
+    next: u64 = 0
+}
+
+priv fn Spots.read(mut x: Spots, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64]) {
+    x.next = 0
+    let i = 0u64
+    for list in mut x.lists {
+        x.at[i] = 0
+        spots_of(p.cursors[i], disk, w, bits, mut list)
+        i += 1
+    }
+}
+
+/// Where a word is in some rows, in order: the document above the place within all its fields.
+fn spots_of(cursor: sic.index.Postings, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], mut out: Vec<u64>) {
+    out.clear()
+    let (last, sorted) = (0u64, true)
+    cursor.combined(disk, w, bits) { id, at =>
+        let spot = (id.to_u64() << 32) | at.to_u64()
+        if spot < last { sorted = false }
+        last = spot
+        out.push(spot)
+    }
+    // Document numbers of different segments can alternate.
+    if !sorted { out.sort_unstable() }
+}
+
+/// Leaves the rows where each word comes right after the one before, maybe in the next field.
+priv fn Spots.follow(mut x: Spots, words: [u64], w: sic.index.Window, mut bits: Vec<u64>) {
+    for i in 1..words.len {
+        if words[i - 1] == GAP || words[i] == GAP { continue }
+        followed(x.lists[words[i - 1]], x.lists[words[i]], 1, mut x.pairs)
+        let near = Vec.filled<u64>(bits.len(), 0)
+        for spot in x.pairs {
+            let row = (spot >> 32) - w.start.to_u64()
+            near[row >> 6] |= 1u64 << (row & 63)
+        }
+        for j in 0..bits.len() { bits[j] &= near[j] }
+    }
+}
+
+/// Those of `a` with one of `b` so far behind them, maybe in the next field.
+fn followed(a: [u64], b: [u64], distance: u64, mut out: Vec<u64>) {
+    out.clear()
+    let (i, j) = (0u64, 0u64)
+    while i < a.len && j < b.len {
+        let (left, right) = (a[i] + distance, b[j])
+        if left == right { out.push(a[i]) }
+        i += if left <= right { 1 } else { 0 }
+        j += if right <= left { 1 } else { 0 }
+    }
+}
+
+/// Whether the place so far behind this one is still in its field.
+fn in_one_field(disk: sic.index.Snapshot, spot: u64, distance: u64) -> bool {
+    let at = (spot & 0xffff_ffff).to_u32()
+    let (field, same): (Option<u16>, bool) = (.None, false)
+    disk.resolve((spot >> 32).to_u32(), [at, at + distance.to_u32()]) { _, f, _ => same = field == .Some(f); field = .Some(f) }
+    same
+}
+
+/// Whether the pair compared last stands in one field of this document. Documents are asked for in order.
+priv fn Spots.together(mut x: Spots, disk: sic.index.Snapshot, id: u32) -> bool {
+    while x.next < x.pairs.len() && (x.pairs[x.next] >> 32).to_u32() < id { x.next += 1 }
+    for i in x.next..x.pairs.len() {
+        if (x.pairs[i] >> 32).to_u32() != id { return false }
+        if in_one_field(disk, x.pairs[i], 1) { return true }
+    }
+    false
+}
+
+/// The places of a word in this document. Documents are asked for in order.
+priv fn Spots.places(mut x: Spots, word: u64, id: u32) -> Vec<u32> {
+    let list: view Vec<u64> = x.lists[word]
+    while x.at[word] < list.len() && (list[x.at[word]] >> 32).to_u32() < id { x.at[word] += 1 }
+    let out: Vec<u32> = []
+    for n in x.at[word]..list.len() {
+        if (list[n] >> 32).to_u32() != id { break }
+        out.push((list[n] & 0xffff_ffff).to_u32())
+    }
+    out
+}
+
+/// Whether the word is in this field and at the start of any, maybe at two places.
+priv fn Spots.begin(mut x: Spots, word: u64, disk: sic.index.Snapshot, id: u32, field: u16) -> bool {
+    let (inside, first) = (false, false)
+    disk.resolve(id, x.places(word, id)) { _, f, at =>
+        if f == field { inside = true }
+        if at == 0 { first = true }
+    }
+    inside && first
+}
+
+/// Sets where each word is in this document. Documents are asked for in order.
+priv fn Spots.fill(mut x: Spots, disk: sic.index.Snapshot, id: u32, mut d: Document) {
+    d.id = id
+    for i in 0..x.lists.len() {
+        d.positions[i].clear()
+        disk.resolve(id, x.places(i, id)) { _, field, at => d.positions[i].push(sic.index.Position { field, at }) }
+    }
 }

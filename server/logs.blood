@@ -1,30 +1,46 @@
 namespace sic.server
 
-// The logs for whoever asks for them: a line for each request, for each error one is answered with, and for each batch
-// of tasks that's done, as Meilisearch writes them. Nothing is written while nobody asks.
+// The log: a line for each request, for each error one is answered with, and for each batch of tasks that's done, as
+// Meilisearch writes them. It goes to the standard error output, and to whoever asks for it at `/logs/stream`.
 
-/// Somebody who's sent the logs.
+/// What somebody wants to hear: up to which level of each part of the program, and in which form.
+@derive(Copy, Eq)
+struct Ears { json: bool = false, requests: u8 = 0, faults: u8 = 0, batches: u8 = 0 }
+
+/// Somebody who's sent the log.
 struct Listener {
     /// Which one it is since the start, from 1.
     number: u64
-    /// Whether each line is JSON, or for people.
-    json: bool
-    /// The parts of the program with the level up to which each is heard, the longest name first.
-    targets: Vec<(str, u8)>
+    ears: Ears
     access: sic.tasks.Access
 }
 
-/// Who listens, if anybody, and the lines that weren't sent yet.
+/// Who listens, if anybody, and the lines that weren't sent and written yet.
 struct Logs {
     count: u64 = 0
     now: Option<Listener> = .None
     lines: std.bytes.Bytes
+    /// What's written to the standard error output, and whether some of it is being written right now.
+    own: Ears
+    unwritten: std.bytes.Bytes
+    writing: bool = false
+}
+
+/// What a thread keeps to make lines with.
+struct Scribe {
+    priv line: std.bytes.Bytes
+    /// The request the line is about, in the same form.
+    priv about: std.bytes.Bytes
+    /// The time of the line, and how it begins in this second.
+    priv time: std.bytes.Bytes
+    priv second: i64 = -1
+    priv begin: str = ""
 }
 
 /// The levels of what's logged.
 priv const ERROR: u8 = 1
 priv const WARN: u8 = 2
-priv const INFO: u8 = 3
+const INFO: u8 = 3
 
 /// How the levels are written, and in which colour.
 priv const LEVELS: [(str, str); 4] = [("", ""), ("ERROR", "31"), ("WARN", "33"), ("INFO", "32")]
@@ -34,12 +50,16 @@ priv const REQUESTS: str = "meilisearch"
 priv const FAULTS: str = "tracing_actix_web::middleware"
 priv const BATCHES: str = "index_scheduler::scheduler"
 
-/// How often lines are sent.
+/// How long lines are gathered before they're sent or written, in milliseconds.
 priv const PAUSE: i64 = 50
 /// How many pauses a client has for reading the last lines.
 priv const PAUSES: u64 = 100
-/// How many bytes may wait for a client that doesn't read before it's given up.
+/// How many bytes may wait for somebody who doesn't read. Then a client is given up, and what isn't written is lost.
 priv const MOST: u64 = 67_108_864
+/// How much memory the thread that writes keeps for the next lines.
+priv const SPARE: u64 = 1_048_576
+/// Longer than anybody waits, in milliseconds.
+priv const FOR_EVER: u64 = 1_000_000_000
 
 /// Begins or ends the stream of logs, or changes what's logged elsewhere.
 fn Call.logs(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) fails { sic.tasks.Error } {
@@ -50,24 +70,30 @@ fn Call.logs(c: Call, app: App, e: sic.tasks.Engine, mut a: Answer) fails { sic.
             let doc = asked ?? return
             let mode = text_in(doc.root(), "mode") ?? "human"
             if mode == "profile" { fail sic.tasks.Error.new("bad_request", "The mode `profile` isn't there: it's about the inside of Meilisearch. Use `human` or `json`.") }
-            let targets = read_targets(text_in(doc.root(), "target") ?? "info")
+            let ears = Ears.of(read_targets(text_in(doc.root(), "target") ?? "info"), mode == "json")
             let l = app.logs.with({ mut all =>
-                let new: Option<Listener> = if all.now is .Some(_) { .None } else { .Some(Listener { number: all.count + 1, json: mode == "json", targets, access: c.access.clone() }) }
+                let new: Option<Listener> = if all.now is .Some(_) { .None } else { .Some(Listener { number: all.count + 1, ears, access: c.access.clone() }) }
                 if new is .Some(l) {
                     all.count = l.number
                     all.now = .Some(l.clone())
                     all.lines.clear()
+                    app.listen(all)
                 }
                 new
             })
             a.listener = .Some(l ?? fail sic.tasks.Error.new("bad_request", "The `/logs/stream` route is currently in use by someone else."))
-            app.heard.store(true, .Relaxed)
             a.kind = "application/octet-stream"
             a.lines = "x-accel-buffering: no\r\n"
         }
         .LogStreamStop => { app.hush(.None); a.empty(204) }
-        // Nothing is logged elsewhere, whatever the level.
-        _ => a.empty(204)
+        _ => {
+            let targets = match asked { .Some(doc) => read_targets(text_in(doc.root(), "target") ?? "info"), .None => [] }
+            app.logs.with({ mut all =>
+                all.own = Ears.of(targets, all.own.json)
+                app.listen(all)
+            })
+            a.empty(204)
+        }
     }
 }
 
@@ -77,7 +103,7 @@ priv fn App.hush(app: App, number: Option<u64>) {
         let .Some(now) = all.now else { return }
         if number == .None || number == .Some(now.number) {
             all.now = .None
-            app.heard.store(false, .Relaxed)
+            app.listen(all)
         }
     })
 }
@@ -96,115 +122,277 @@ fn read_targets(s: str) -> Vec<(str, u8)> {
     out
 }
 
-/// Whether somebody is sent the lines of a part of the program.
-fn Listener.hears(l: Listener, from: str, level: u8) -> bool {
-    for t in l.targets { if from.starts_with(t.0) { return level <= t.1 } }
-    false
+/// What the targets come to, for the parts that say something. The first whose name begins that of the part decides.
+fn Ears.of(targets: [(str, u8)], json: bool) -> Ears {
+    Ears { json, requests: level_for(targets, REQUESTS), faults: level_for(targets, FAULTS), batches: level_for(targets, BATCHES) }
 }
 
-/// Adds the lines about a request that took some nanoseconds.
-fn App.log_request(app: App, r: Request, a: Answer, took: u64) needs { std.sys.Clock } {
-    let l = app.logs.with({ all => all.now.clone() }) ?? return
-    let lines = l.about_request(r, a, took, std.sys.Clock.wall().ns)
-    app.logs.with({ mut all =>
-        if all.now is .Some(now) && now.number == l.number { all.lines.push_str(lines) }
-    })
-    if app.logs.with({ all => all.lines.len() > MOST }) {
-        app.hush(.Some(l.number))
-        app.logs.with({ mut all => all.lines = std.bytes.Bytes.new() })
-    }
+priv fn level_for(targets: [(str, u8)], from: str) -> u8 {
+    for t in targets { if from.starts_with(t.0) { return t.1 } }
+    0
 }
 
-/// The lines about a request answered at a time.
-fn Listener.about_request(l: Listener, r: Request, a: Answer, took: u64, at: i64) -> str {
+/// What a request needs to know of who wants to hear about it, in one number: 0 if nobody does.
+priv fn Ears.number(e: Ears) -> u64 {
+    let (close, fault): (u64, u64) = (if e.requests >= INFO { 1 } else { 0 }, if e.faults >= WARN { 2 } else { 0 })
+    if close + fault > 0 && e.json { close + fault + 4 } else { close + fault }
+}
+
+/// Lets requests know who wants to hear about them.
+fn App.listen(app: App, all: Logs) {
+    let asked: u64 = match all.now { .Some(l) => l.ears.number(), .None => 0 }
+    app.heard.store(all.own.number() * 8 + asked, .Relaxed)
+}
+
+fn Scribe.new() -> Scribe { Scribe { line: std.bytes.Bytes.new(), about: std.bytes.Bytes.new(), time: std.bytes.Bytes.new() } }
+
+/// Adds the lines about a request that took some nanoseconds, for those who wanted to hear about it when it began.
+fn App.log_request(app: App, heard: u64, r: Request, a: Answer, took: u64, mut s: Scribe) needs { std.sys.Clock } {
+    if a.status < 400 && heard & 9 == 0 { return }
     let error: std.json.Value = if a.status >= 400 { std.json.Value.parse_bytes(a.body.view_of()) ?? .Null } else { .Null }
-    let known = l.hears(REQUESTS, INFO)
-    let request: Vec<(str, str)> = [
-        ("method", r.head.method.name()), ("host", words_of(header(r.lines, "host"))), ("route", std.text.from_utf8_lossy(r.path)), ("query_parameters", std.text.from_utf8_lossy(r.query))
-        ("user_agent", words_of(header(r.lines, "user-agent"))), ("status_code", "${a.status}")
-    ]
-    if member(error, "message").as_str() is .Some(m) { request.push(("error", m)) }
-    let out = ""
-    if !error.is_null() && l.hears(FAULTS, WARN) {
+    s.set_time(std.sys.Clock.wall().ns)
+    s.tell_request(heard / 8, r, a.status, error, took, false)
+    if !s.line.is_empty() { app.put_down(s.line.view_of()) }
+    if heard & 7 == 0 { return }
+    s.tell_request(heard & 7, r, a.status, error, took, true)
+    app.logs.with({ mut all =>
+        if all.now is .Some(_) { all.lines.push_bytes(s.line) }
+        if all.lines.len() > MOST {
+            all.now = .None
+            all.lines = std.bytes.Bytes.new()
+            app.listen(all)
+        }
+    })
+}
+
+/// Has lines written to the standard error output soon.
+priv fn App.put_down(app: App, lines: [u8]) {
+    let first = app.logs.with({ mut all =>
+        let first = all.unwritten.is_empty()
+        if all.unwritten.len() < MOST { all.unwritten.push_bytes(lines) }
+        first
+    })
+    if first { let _ = app.unwritten.try_send(()) }
+}
+
+/// Makes the lines about a request, for somebody who hears what the number says.
+fn Scribe.tell_request(mut s: Scribe, heard: u64, r: Request, status: u16, error: std.json.Value, took: u64, twice: bool) {
+    s.line.clear()
+    s.about.clear()
+    if heard == 0 { return }
+    let (known, json) = (heard & 1 != 0, heard & 4 != 0)
+    if known { if json { push_json_request(mut s.about, r, status, error) } else { push_request(mut s.about, r, status, error, twice) } }
+    if !error.is_null() && heard & 2 != 0 {
         let parts: Vec<str> = [rust_quoted(member(error, name).as_str() ?? "") for name in ["message", "code", "type", "link"]]
-        let message = "Error encountered while processing the incoming HTTP request: ResponseError { code: ${a.status}, message: ${parts[0]}, error_code: ${parts[1]}, error_type: ${parts[2]}, error_link: ${parts[3]} }"
-        out.push(l.line(Line { at, level: WARN, from: FAULTS, message, request: if known { .Some(request.clone()) } else { .None }, inside: true }))
+        let message = "Error encountered while processing the incoming HTTP request: ResponseError { code: $status, message: ${parts[0]}, error_code: ${parts[1]}, error_type: ${parts[2]}, error_link: ${parts[3]} }"
+        s.push_line(json, Line { level: WARN, from: FAULTS, message, inside: true })
     }
-    // The threads never put a request aside, so that they're always busy with it.
-    if known { out.push(l.line(Line { at, from: REQUESTS, message: "close", times: [("time.busy", span_text(took)), ("time.idle", span_text(0))], request: .Some(request) })) }
+    if known { s.push_line(json, Line { from: REQUESTS, message: "close", took: .Some(took) }) }
+}
+
+/// How a line for people says what it's about. In the stream Meilisearch tells the outcome twice.
+priv fn push_request(mut out: std.bytes.Bytes, r: Request, status: u16, error: std.json.Value, twice: bool) {
+    let host = header(r.lines, "host") ?? ""
+    out.push_str("\u{1b}[1mHTTP request\u{1b}[0m\u{1b}[1m{\u{1b}[0m\u{1b}[3mmethod\u{1b}[0m\u{1b}[2m=\u{1b}[0m")
+    out.push_str(r.head.method.name())
+    out.push_str(HOST)
+    if PLAIN.find_first_not(host, 0) is .Some(_) || host.any({ c => c == '"' || c == '\\' }) { out.push_str(rust_quoted(std.text.from_utf8_lossy(host))) } else {
+        out.push_byte('"')
+        out.push_bytes(host)
+        out.push_byte('"')
+    }
+    out.push_str(ROUTE)
+    push_text(mut out, r.path)
+    out.push_str(QUERY)
+    push_text(mut out, r.query)
+    out.push_str(AGENT)
+    push_text(mut out, header(r.lines, "user-agent") ?? "")
+    let times: u64 = if twice { 2 } else { 1 }
+    for _ in 0..times {
+        out.push_str(STATUS)
+        out.push_u64(status.to_u64())
+    }
+    if member(error, "message").as_str() is .Some(m) {
+        for _ in 0..times {
+            out.push_str(ERROR_TEXT)
+            push_lines(mut out, m)
+        }
+    }
+    out.push_str("\u{1b}[1m}\u{1b}[0m\u{1b}[2m:\u{1b}[0m ")
+}
+
+/// The same for a line of JSON.
+priv fn push_json_request(mut out: std.bytes.Bytes, r: Request, status: u16, error: std.json.Value) {
+    out.push_str("{")
+    if member(error, "message").as_str() is .Some(m) { say(mut out, "\"error\":", json_of(std.bytes.of_str(m)), ",") }
+    say(mut out, "\"host\":", json_of(header(r.lines, "host") ?? ""), ",\"method\":\"")
+    say(mut out, r.head.method.name(), "\",\"query_parameters\":", json_of(r.query))
+    say(mut out, ",\"route\":", json_of(r.path), ",\"status_code\":")
+    out.push_u64(status.to_u64())
+    say(mut out, ",\"user_agent\":", json_of(header(r.lines, "user-agent") ?? ""), ",\"name\":\"HTTP request\"}")
+}
+
+/// Text that a client sent, as JSON that a terminal shows as it is.
+priv fn json_of(x: [u8]) -> str {
+    let text = std.json.encode<str>(std.text.from_utf8_lossy(x))
+    // The others are escapes by now. In UTF-8 these begin with 0xc2.
+    if std.bytes.find_byte2(text, 0, text.len(), 0x7f, 0xc2) == text.len() { return text }
+    let out = ""
+    for c in text.chars() { if is_control(c) { out.push("\\u00${hex(c)}") } else { out.push_char(c) } }
     out
 }
 
-priv fn words_of(s: Option<[u8]>) -> str { match s { .Some(x) => std.text.from_utf8_lossy(x), .None => "" } }
+/// What a terminal shows as it is.
+priv const PLAIN: std.bytes.ByteSet = std.bytes.ByteSet.range(32, 126)
+
+priv fn is_control(c: u32) -> bool { c < 32 || c >= 127 && c < 160 }
+
+priv fn hex(c: u32) -> str { "${HEX[(c / 16).to_u64()..(c / 16 + 1).to_u64()]}${HEX[(c % 16).to_u64()..(c % 16 + 1).to_u64()]}" }
+
+priv const HEX: str = "0123456789abcdef"
+
+/// Adds text that a client sent, which may be anything. Control characters are written as escapes, for whoever reads the
+/// log may do so in a terminal that would obey them.
+priv fn push_text(mut out: std.bytes.Bytes, x: [u8]) {
+    if PLAIN.find_first_not(x, 0) is .None { out.push_bytes(x) } else { for c in std.text.from_utf8_lossy(x).chars() { push_shown(mut out, c) } }
+}
+
+/// The same for a message, which may have several lines.
+priv fn push_lines(mut out: std.bytes.Bytes, x: str) {
+    if PLAIN.find_first_not(x, 0) is .None { out.push_str(x) } else {
+        for c in x.chars() { if c == '\n' || c == '\t' { out.push_byte(c.to_u8()) } else { push_shown(mut out, c) } }
+    }
+}
+
+priv fn push_shown(mut out: std.bytes.Bytes, c: u32) {
+    match c {
+        '\t' => out.push_str("\\t")
+        '\n' => out.push_str("\\n")
+        '\r' => out.push_str("\\r")
+        _ => if c >= 128 && is_control(c) { say(mut out, "\\u{", hex(c), "}") } else if is_control(c) { say(mut out, "\\x", hex(c), "") } else { let _ = out.push_scalar(c) }
+    }
+}
 
 /// What a line tells.
 priv struct Line {
-    at: i64
     level: u8 = INFO
     from: str
     message: str
-    times: Vec<(str, str)> = []
-    /// The request it's about, and whether that was still being answered.
-    request: Option<Vec<(str, str)>> = .None
+    /// How long it took, for the end of a request.
+    took: Option<u64> = .None
+    /// Whether the request it's about was still being answered.
     inside: bool = false
 }
 
-priv fn Listener.line(l: Listener, x: Line) -> str {
-    let time = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: x.at }), "%Y-%m-%dT%H:%M:%S")
-    time = "$time.${"${1_000_000 + x.at / 1000 % 1_000_000}"[1..7]}Z"
-    if l.json { json_line(x, time) } else { plain_line(x, time) }
+/// Sets the time of the next lines.
+fn Scribe.set_time(mut s: Scribe, ns: i64) {
+    let second = ns / 1_000_000_000
+    if second != s.second {
+        let at = std.time.utc(std.time.Timestamp { ns })
+        s.second = second
+        s.begin = ""
+        std.time.push_date(mut s.begin, at.date)
+        s.begin.push("T")
+        std.time.push_time(mut s.begin, at.time)
+        s.begin.push(".")
+    }
+    s.time.clear()
+    s.time.push_str(s.begin)
+    push_digits(mut s.time, (ns / 1000 % 1_000_000).to_u64(), 100_000)
+    s.time.push_byte('Z')
 }
+
+priv fn Scribe.push_line(mut s: Scribe, json: bool, x: Line) { if json { s.push_json(x) } else { s.push_plain(x) } }
 
 /// A line for people, with colours for a terminal.
-priv fn plain_line(x: Line, time: str) -> str {
+priv fn Scribe.push_plain(mut s: Scribe, x: Line) {
     let (level, colour) = LEVELS[x.level.to_u64()]
-    let out = "\u{1b}[2m$time\u{1b}[0m \u{1b}[$colour${if level.len() < 5 { "m " } else { "m" }}$level\u{1b}[0m "
-    if x.request is .Some(all) {
-        let shown: Vec<str> = []
-        // Meilisearch tells the outcome twice.
-        for f in all {
-            let one = plain_field(f.0, if f.0 == "host" { rust_quoted(f.1) } else { f.1.clone() })
-            if f.0 == "status_code" || f.0 == "error" { shown.push(one.clone()) }
-            shown.push(one)
-        }
-        out.push("\u{1b}[1mHTTP request\u{1b}[0m\u{1b}[1m{\u{1b}[0m${std.text.join(shown, " ")}\u{1b}[1m}\u{1b}[0m\u{1b}[2m:\u{1b}[0m ")
+    s.line.push_str("\u{1b}[2m")
+    s.line.push_bytes(s.time)
+    say(mut s.line, "\u{1b}[0m \u{1b}[", colour, if level.len() < 5 { "m " } else { "m" })
+    say(mut s.line, level, "\u{1b}[0m ", "")
+    s.line.push_bytes(s.about)
+    say(mut s.line, "\u{1b}[2m", x.from, "\u{1b}[0m\u{1b}[2m:\u{1b}[0m ")
+    push_lines(mut s.line, x.message)
+    if x.took is .Some(ns) {
+        s.line.push_str(BUSY)
+        push_span(mut s.line, ns)
+        s.line.push_str(REST)
+        s.line.push_str(IDLE)
     }
-    out.push("\u{1b}[2m${x.from}\u{1b}[0m\u{1b}[2m:\u{1b}[0m ${x.message}")
-    for f in x.times { out.push(" ${plain_field(f.0, f.1)}") }
-    "$out\n"
+    s.line.push_byte('\n')
 }
 
-priv fn plain_field(name: str, value: str) -> str { "\u{1b}[3m$name\u{1b}[0m\u{1b}[2m=\u{1b}[0m$value" }
+/// The names of what a line for people says, with their colours.
+priv const HOST: str = named("host")
+priv const ROUTE: str = named("route")
+priv const QUERY: str = named("query_parameters")
+priv const AGENT: str = named("user_agent")
+priv const STATUS: str = named("status_code")
+priv const ERROR_TEXT: str = named("error")
+priv const BUSY: str = named("time.busy")
+priv const REST: str = named("time.idle")
 
-priv fn json_line(x: Line, time: str) -> str {
-    let fields = std.json.object()
-    fields.push("message", .Str { value: x.message.clone() })
-    for f in x.times { fields.push(f.0, .Str { value: f.1.clone() }) }
-    let out = "{\"timestamp\":\"$time\",\"level\":\"${LEVELS[x.level.to_u64()].0}\",\"fields\":${std.json.ObjectBuilder.finish(move fields).encode()},\"target\":\"${x.from}\""
-    if x.request is .Some(all) {
-        let sorted = all.clone()
-        sorted.sort_by { a, b => a.0.cmp(b.0) }
-        let shown: Vec<str> = ["\"${f.0}\":${if f.0 == "status_code" { f.1.clone() } else { std.json.encode<str>(f.1) }}" for f in sorted]
-        let span = "{${std.text.join(shown, ",")},\"name\":\"HTTP request\"}"
-        out.push(",\"span\":$span,\"spans\":[${if x.inside { span } else { "" }}]")
-    }
-    "$out}\n"
+priv fn named(name: str) -> str { " \u{1b}[3m$name\u{1b}[0m\u{1b}[2m=\u{1b}[0m" }
+
+priv fn say(mut out: std.bytes.Bytes, a: str, b: str, c: str) {
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
 }
 
-/// A length of time in three digits, such as `8.10ms`.
-fn span_text(ns: u64) -> str {
+priv fn Scribe.push_json(mut s: Scribe, x: Line) {
+    s.line.push_str("{\"timestamp\":\"")
+    s.line.push_bytes(s.time)
+    say(mut s.line, "\",\"level\":\"", LEVELS[x.level.to_u64()].0, "\",\"fields\":{\"message\":")
+    s.line.push_str(json_of(std.bytes.of_str(x.message)))
+    if x.took is .Some(ns) {
+        s.line.push_str(",\"time.busy\":\"")
+        push_span(mut s.line, ns)
+        say(mut s.line, "\",\"time.idle\":\"", IDLE, "\"")
+    }
+    say(mut s.line, "},\"target\":\"", x.from, "\"")
+    if !s.about.is_empty() {
+        s.line.push_str(",\"span\":")
+        s.line.push_bytes(s.about)
+        s.line.push_str(",\"spans\":[")
+        if x.inside { s.line.push_bytes(s.about) }
+        s.line.push_str("]")
+    }
+    s.line.push_str("}\n")
+}
+
+/// The threads never put a request aside, so that they're always busy with it.
+priv const IDLE: str = "0.00ns"
+
+/// Adds a length of time in three digits, such as `8.10ms`.
+fn push_span(mut out: std.bytes.Bytes, ns: u64) {
     let one: u64 = 1
     for unit in ["ns", "µs", "ms"] {
         for (whole, parts) in [(10u64, 100u64), (100, 10), (1000, 1)] {
             if ns >= whole * one { continue }
             let n = (ns * parts + one / 2) / one
-            if parts == 1 { return "$n$unit" }
-            let rest = "${parts + n % parts}"
-            return "${n / parts}.${rest[1..rest.len()]}$unit"
+            out.push_u64(n / parts)
+            if parts > 1 {
+                out.push_byte('.')
+                push_digits(mut out, n % parts, parts / 10)
+            }
+            out.push_str(unit)
+            return
         }
         one *= 1000
     }
-    "${(ns + one / 2) / one}s"
+    out.push_u64((ns + one / 2) / one)
+    out.push_byte('s')
+}
+
+/// Adds a number with as many digits as `one` has.
+priv fn push_digits(mut out: std.bytes.Bytes, n: u64, one: u64) {
+    let left = one
+    while left > 0 {
+        out.push_byte('0' + (n / left % 10).to_u8())
+        left /= 10
+    }
 }
 
 /// Sends the logs to a connection until it ends or somebody stops that. False if the connection is gone.
@@ -212,6 +400,7 @@ fn App.send_logs(app: App, e: sic.tasks.Engine, l: Listener, fd: std.os.Fd, plai
     defer app.hush(.Some(l.number))
     std.sys.Net.set_nonblocking(fd, true) ?? return false
     let out = std.bytes.Bytes.new()
+    let s = Scribe.new()
     let at = e.changes(std.u64.MAX, 0).at
     let last: i64 = -1
     let on = true
@@ -230,7 +419,7 @@ fn App.send_logs(app: App, e: sic.tasks.Engine, l: Listener, fd: std.os.Fd, plai
             // Whoever listens next has begun with none.
             if on || all.count == l.number { std.mem.replace(mut all.lines, move std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
         })
-        if news.uids.len() > 0 && l.hears(BATCHES, ERROR) { lines.push_str(l.about_batches(e, news.uids, mut last)) }
+        if news.uids.len() > 0 { lines.push_bytes(s.tell_batches(l.ears, e, news.uids, mut last, l.access)) }
         if lines.len() > 0 { push_piece(mut out, lines.view_of(), plain) }
         if !on && !plain { out.push_str("0\r\n\r\n") }
     }
@@ -238,28 +427,77 @@ fn App.send_logs(app: App, e: sic.tasks.Engine, l: Listener, fd: std.os.Fd, plai
 }
 
 /// The lines about batches of these tasks that are done and later than `last`.
-priv fn Listener.about_batches(l: Listener, e: sic.tasks.Engine, tasks: Vec<u32>, mut last: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let page = e.batches(sic.tasks.Query { uids: .Some(tasks.clone()), limit: .Some(std.u32.MAX), reverse: true }, l.access) ?? return ""
-    let out = ""
-    for b in items_of(member(std.json.Value.parse(page) ?? .Null, "results")) {
-        let at = parse_date(member(b, "finishedAt").as_str() ?? continue) ?? continue
-        let uid = member(b, "uid").as_i64() ?? continue
-        if uid <= last { continue }
-        last = uid
-        let of = member(b, "stats")
-        let (good, bad) = (member(member(of, "status"), "succeeded").as_u64() ?? 0, member(member(of, "status"), "failed").as_u64() ?? 0)
+priv fn Scribe.tell_batches(mut s: Scribe, l: Ears, e: sic.tasks.Engine, tasks: Vec<u32>, mut last: i64, access: sic.tasks.Access) -> [u8] from { s } needs { std.sys.Fs, std.sys.Clock } {
+    s.line.clear()
+    if l.batches < ERROR { return s.line.view_of() }
+    for b in e.ended(tasks, last, access) {
+        last = b.uid.to_i64()
+        s.set_time(b.finished)
         // Only documents fail one by one in Meilisearch, other tasks take their batch with them.
-        let whole = bad > 0
-        if member(of, "types") is .Object { keys, .. } { for i in 0..keys.len() { if keys[i].starts_with("document") { whole = false } } }
+        let whole = b.failed > 0 && !b.documents
         if whole {
-            let failed = e.tasks(sic.tasks.Query { batches: .Some([uid.to_u32()]), statuses: .Some([.Failed]), limit: .Some(std.u32.MAX), reverse: true }, l.access) ?? continue
+            let failed = e.tasks(sic.tasks.Query { batches: .Some([b.uid]), statuses: .Some([.Failed]), limit: .Some(std.u32.MAX), reverse: true }, access) ?? continue
             for t in items_of(member(std.json.Value.parse(failed) ?? .Null, "results")) {
-                out.push(l.line(Line { at, level: ERROR, from: BATCHES, message: "Batch failed ${member(member(t, "error"), "message").as_str() ?? ""}" }))
+                s.push_line(l.json, Line { level: ERROR, from: BATCHES, message: "Batch failed ${member(member(t, "error"), "message").as_str() ?? ""}" })
             }
         }
-        if (good > 0 || !whole) && l.hears(BATCHES, INFO) {
-            out.push(l.line(Line { at, from: BATCHES, message: "A batch of tasks was successfully completed with $good successful tasks and $bad failed tasks." }))
+        if (b.succeeded > 0 || !whole) && l.batches >= INFO {
+            s.push_line(l.json, Line { from: BATCHES, message: "A batch of tasks was successfully completed with ${b.succeeded} successful tasks and ${b.failed} failed tasks." })
         }
     }
-    out
+    s.line.view_of()
+}
+
+/// A thread's work: writes the log to the standard error output. It doesn't return.
+fn App.write_log(app: App) needs { std.sys.Clock, std.os.Libc } {
+    let lines = std.bytes.Bytes.new()
+    while true {
+        app.unwritten.recv() ?? return
+        std.sys.Clock.sleep(std.time.millis(PAUSE))
+        app.logs.with({ mut all =>
+            all.writing = true
+            std.mem.swap(mut all.unwritten, mut lines)
+        })
+        std.os.write_stderr(lines)
+        app.logs.with({ mut all => all.writing = false })
+        if lines.len() > SPARE { lines = std.bytes.Bytes.new() } else { lines.clear() }
+    }
+}
+
+/// How far the log tells of batches: up to which change of the tasks, and the last batch.
+struct Told { at: u64 = 0, last: i64 = -1 }
+
+/// A thread's work: puts the batches of tasks in the log. It doesn't return.
+fn App.log_batches(app: App, e: sic.tasks.Engine) needs { std.sys.Fs, std.sys.Clock } {
+    let s = Scribe.new()
+    let at = e.changes(std.u64.MAX, 0).at
+    app.told.with({ mut t => t.at = at })
+    while true {
+        let _ = e.changes(at, FOR_EVER)
+        // Tasks that come one after the other wake the thread once.
+        std.sys.Clock.sleep(std.time.millis(PAUSE))
+        at = app.log_ended(e, mut s)
+    }
+}
+
+/// Puts the batches in the log that are done since the last time, and says up to which change that is.
+priv fn App.log_ended(app: App, e: sic.tasks.Engine, mut s: Scribe) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    app.told.with({ mut t =>
+        let news = e.changes(t.at, 0)
+        t.at = news.at
+        if news.uids.len() > 0 {
+            let lines = s.tell_batches(app.logs.with({ all => all.own }), e, news.uids, mut t.last, sic.tasks.Access.all())
+            if lines.len > 0 { app.put_down(lines) }
+        }
+        t.at
+    })
+}
+
+/// Waits until the log is written, but not for long.
+fn App.finish_log(app: App, e: sic.tasks.Engine) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = app.log_ended(e, mut Scribe.new())
+    for _ in 0..PAUSES {
+        if app.logs.with({ all => all.unwritten.is_empty() && !all.writing }) { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
 }

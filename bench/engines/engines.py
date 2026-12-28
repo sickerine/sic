@@ -72,9 +72,11 @@ class Engine:
             if s.connect_ex(("127.0.0.1", self.port)) == 0:
                 raise SystemExit(f"something else answers at port {self.port}")
         log = open(self.folder + "/log", "a")
+        self.http = Http(self.port, self.headers)
+        if self.up():
+            raise SystemExit(f"something else answers on port {self.port}")
         began = machine.now()
         self.process = self.run(self.command, stdout=log, stderr=log)
-        self.http = Http(self.port, self.headers)
         while not self.up():
             if self.process.poll() is not None:
                 raise SystemExit(open(self.folder + "/log").read()[-3000:])
