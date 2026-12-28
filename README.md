@@ -39,7 +39,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 | 16 clients at once | 733 a second | 5,000 a second | 6.8× more |
 | processor time to load them | 1,541 s | 700 s | 2.2× less |
 | a typical search after deleting 1.7%⁴ | the same | 10% slower at most | reached |
-| a question to `/ask` after deleting 1.7% | 10% slower | 10% slower at most | reached |
+| a question to `/ask` after deleting 1.7%⁴ | 14% slower | 10% slower at most | 1.04× faster |
 
 | All of OpenAlex on a small machine | now | goal | still to go |
 |---|---:|---:|---:|
@@ -52,7 +52,7 @@ All of OpenAlex, with all fields, would take about 375 GB. That's an estimate fr
 - ¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors.
 - ² Many features at once, on a million books. None is wrong: 3 take longer than the limit of 1.5 s, and in 10 Meilisearch is the slow one, so that there's no whole answer to compare with.
 - ³ 95 of 100 take less. These are searches asked for the first time, on one core.
-- ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. One word is 11% slower, and `/ask` is in the next row.
+- ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. One word is 11% slower. For `/ask` 648 questions were asked once each, of a server started anew for every hundred or so.
 
 ## What each can do
 
