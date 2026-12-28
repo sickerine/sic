@@ -7,7 +7,7 @@ SERVERs take Meilisearch's command line. Each question is asked five times in tu
 says how many questions the servers answer differently, by the documents, their scores and the total.
 """
 import argparse, glob, json, os, re, statistics, tempfile
-from bench import SETS, clock, questions, start, stop
+from bench import SETS, clock, create, questions, start, stop
 
 USUAL = ["words", "typo", "proximity", "attribute", "sort", "exactness"]
 
@@ -46,8 +46,7 @@ def main():
             os.makedirs(f"{folder}/{name}")
             process, client, _ = start(os.path.abspath(path), f"{folder}/{name}")
             running[name] = process, client
-            client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
-            client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(plan["settings"]))["taskUid"])
+            create(client, plan["settings"])
             for file in files:
                 with open(file, "rb") as body:
                     last = client.ask("POST", "/indexes/docs/documents" + ("/delete-batch" if file.endswith(".delete.json") else ""), body,

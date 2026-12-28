@@ -28,7 +28,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 |---|---:|---:|
 | Meilisearch's own tests¹ | 1,172 of 1,179 | all but the [differences on purpose](conformance/not-tested.md) |
 | tests of its JavaScript SDK | 1,763 of 1,765 | the same |
-| random hard searches, right and in time² | 1,079 of 1,128 | 1,128 |
+| random hard searches, right and in time² | 1,119 of 1,128 | 1,128 |
 
 | Small and fast, 10.3 million papers | now | goal | still to go |
 |---|---:|---:|---:|
@@ -47,7 +47,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s.
 
-¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 44 take longer than the limit of 1.5 s, one didn't end within 30 s, and in 4 Meilisearch is the slow one. ³ 95 of 100 take less. These are searches asked for the first time, on one core. ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower, one word is 11% slower.
+¹ The other 22 can't run against another server. ² Many features at once, on a million books. None is wrong: 2 take a little longer than the limit of 1.5 s, and in 7 Meilisearch is the slow one, so that there's no whole answer to compare with. ³ 95 of 100 take less. These are searches asked for the first time, on one core. ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower, one word is 11% slower.
 
 ## What each can do
 
@@ -386,7 +386,7 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 </details>
 <!-- end -->
 
-These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 44 took longer than sic's limit of 1.5 s, where Meilisearch takes about 0.01 s.
+These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.37 s, against 0.09 s in Meilisearch, and 2 passed sic's limit of 1.5 s.
 
 ### Other engines, 31,944 movies
 
@@ -565,7 +565,7 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 | 1,000 abstracts on eight cores | 0.11 s | 8.2 s (77×) | 5.4 s (51×) |
 | a question | 1.0 ms | 8.4 ms (8×) | 5.5 ms (6×) |
 | a question, nothing in memory yet | 6.9 ms | 47 ms (7×) | 76 ms (11×) |
-| more on disk per document | | 195 bytes | 195 bytes |
+| more on disk per document | | 200 bytes | 200 bytes |
 | nDCG@10, words alone | 17.3 | | |
 | nDCG@10, `semanticRatio` 0.5 | | 41.9 (2.4×) | 40.5 (2.3×) |
 | nDCG@10, by meaning alone | | 44.0 (2.5×) | 41.9 (2.4×) |
@@ -574,10 +574,10 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 - [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts take 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight.
 - The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens takes 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
 - `documentTemplateMaxBytes` is 400 unless you set it, as in Meilisearch: about 100 tokens, so a third of the time, and most of an abstract isn't read. `english` reads at most 512 tokens and `multilingual` 8,192.
-- Of the 195 bytes, 72 are read to find documents and 100 more for the best 200 of them. The rest is overhead.
+- Of the 200 bytes, 72 are read to find documents and 100 more for the best 200 of them. The rest is overhead.
 - nDCG@10 goes from 0 to 100 and is the mean over four public sets of questions with judged papers. The words are ranked by Meilisearch's rules, which want most words of a question to be there. [embed/quality.md](embed/quality.md) has every set, other languages and larger collections.
 - In other languages than English use `multilingual`: `english` finds next to nothing in many of them.
-- The lists that let a search skip most vectors are laid out from the first documents an index gets. If those are few, every search reads all vectors, 72 MB for a million. What's found stays the same.
+- A search reads the 196,608 vectors that promise most, wherever they are in the index, 20 to 30 MB. With fewer documents it reads all of them.
 
 ## Licence
 
