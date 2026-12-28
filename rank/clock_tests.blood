@@ -39,6 +39,8 @@ impl Columns for Late {
     fn distance(c: Self, s: sic.index.Snapshot, rule: str, doc: u32) -> Option<f64> { Columns.distance(c.all, s, rule, doc) }
     fn order(c: Self, s: sic.index.Snapshot, rule: str, a: u32, b: u32) -> Ordering { Columns.order(c.all, s, rule, a, b) }
     fn ranks(c: Self, s: sic.index.Snapshot, rule: str, docs: [u32]) -> Vec<u64> { Columns.ranks(c.all, s, rule, docs) }
+    fn behind(c: Self, s: sic.index.Snapshot, rule: str, docs: [u32], last: u32) -> Vec<bool> { Columns.behind(c.all, s, rule, docs, last) }
+    fn no_later(c: Self, s: sic.index.Snapshot, rule: str, doc: u32, ties: bool) -> Option<sic.filter.Finder> { Columns.no_later(c.all, s, rule, doc, ties) }
     fn sorted(c: Self, s: sic.index.Snapshot, wanted: sic.filter.Page) -> Option<sic.filter.Listed> { Columns.sorted(c.all, s, wanted) }
 }
 
@@ -114,6 +116,56 @@ test "a search with distinct whose time has run out goes through the documents o
             // What wasn't ranked to the end isn't known to reach the threshold.
             if q.threshold is .Some(least) { assert some.hits.all({ h => h.score >= least }) }
         }
+    }
+}
+
+test "with a threshold everything ranked before time ran out counts, also what comes before the page" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        // Five have both words. More have one than can be ranked at once, so what falls short is known by a rule and not by its number.
+        // The clock is looked at after every sixteen, so with just one in the last window its time can run out there without being noticed.
+        for i in 0..70_000 {
+            let one = i % 1000 == 7 && i < 65_000 || i == 69_007
+            batch.put("{\"id\":$i,\"title\":\"${if i % 14_000 == 5 { "red tea" } else if one { "red" } else { "other" }}\"}")
+        }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() == 2
+        let settings = Settings.of(snapshot)
+        let q = Query { q: "red tea ", threshold: .Some(0.9), offset: 2, limit: 20 }
+        let table = Table { sort: sic.filter.Sort.prepare(snapshot, []) }
+        let tokenizer = settings.splitter()
+        let some_ms = 20u64
+        let asked = 0u64
+        let late = 0u64
+        let turn = 0u64
+        // The first time nothing runs out, then time does at each question.
+        while turn <= asked {
+            settings.cutoff_ms = if turn == 0 { .None } else { .Some(some_ms) }
+            let start = std.perf.now_ns()
+            let heard = Heard.new()
+            defer Heard.close(move heard)
+            let s: Reader<Late> = Reader { snapshot, tokenizer, columns: Late { all: table, settings, start, at: if turn == 0 { std.u64.MAX } else { turn - 1 }, heard } }
+            let job = from_plan(s, settings, q, 8, prepared(s, settings, parse(tokenizer, q, settings), Plan {}), start)
+            let ids: Vec<u32> = []
+            let page = job.collect(s, settings, q, true) { w, some => for id in some { ids.push(id) } }
+            ids.sort_unstable()
+            let told = "question $turn of $asked: ${page.hits.len()} hits of ${page.total}, $ids"
+            if turn == 0 {
+                asked = heard.all().0
+                if page.degraded || page.total != 5 || page.hits.len() != 3 { std.test.fail_msg(told.clone()) }
+            }
+            // The facets count the same documents, among them those on the page.
+            if ids.len() != page.total || page.total > 5 || page.hits.any({ h => !ids.contains(h.doc) }) { std.test.fail_msg(told.clone()) }
+            if !page.hits.is_empty() && page.total != q.offset + page.hits.len() { std.test.fail_msg(told.clone()) }
+            if page.degraded && page.total == 5 { late += 1 }
+            turn += 1
+        }
+        assert late != 0
     }
 }
 
@@ -212,11 +264,12 @@ test "a search cut short shows what it has ranked, and the longer it had the bet
                 if page.hits.len() != full.hits.len() { std.test.fail_msg("$told: ${page.hits.len()} hits of ${full.hits.len()}") }
                 let seen = Set.new<u32>()
                 let last = 2.0
+                let above = Hit { doc: 0, score: 2.0, details: [] }
                 for h in page.hits {
                     assert seen.insert(h.doc)
                     let place = places.get(h.doc) ?? std.u64.MAX
                     if place == std.u64.MAX { std.test.fail_msg("$told: ${h.doc} doesn't match") }
-                    if q.sort.is_empty() { if h.score > last { std.test.fail_msg("$told: ${std.json.encode(page.hits)}") }; last = h.score }
+                    if q.sort.is_empty() { if h.score > last { std.test.fail_msg("$told, rules ${settings.rules}, at most ${settings.maximum}: ${std.json.encode(above)} before ${std.json.encode(h)}, right ${std.json.encode(right[place])}") }; last = h.score; above = h.clone() }
                     let known = depth(h)
                     if known == h.details.len() && known != right[place].details.len() { std.test.fail_msg(told.clone()) }
                     for i in 0..known {
@@ -233,6 +286,64 @@ test "a search cut short shows what it has ranked, and the longer it had the bet
                     if lost != "" { std.test.fail_msg("$told: $lost") }
                 }
                 before = .Some(page.hits.clone())
+            }
+        }
+    }
+}
+
+// Some rules split the matches by field or place. What was moved to one of the parts is still owed to the page.
+test "a search whose time runs out while its matches are being split still fills its page" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        // With 1 the word is in no other field, so the first part gets all.
+        let fields = 1 + r.below(2)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], sortable: ["n"] })
+        for id in 0..90_000 {
+            let texts: Vec<str> = ["other", "other"]
+            if r.below(8) == 0 { texts[r.below(fields)] = "${["", "x ", "x y "][r.below(3)]}river${["", " z"][r.below(2)]}" }
+            batch.put("{\"id\":$id,\"title\":\"${texts[0]}\",\"body\":\"${texts[1]}\",\"n\":${r.below(50)}}")
+        }
+        let _ = store.write(batch, 64 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.maximum = 20_000
+        let table = Table { sort: sic.filter.Sort.prepare(snapshot, ["n:asc"]) }
+        let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: table }
+        for turn in 0..4 {
+            // Any order of rules, and first one that splits by place before anything else.
+            let order: Vec<str> = ["words", "wordPosition", "typo", "exactness"]
+            if turn != 0 {
+                order = ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]
+                for i in 1..order.len() { order.swap(i, r.below(i + 1)) }
+                order.truncate(3 + r.below(5))
+            }
+            settings.rules = order.clone()
+            for limit in [20u64, 1000, 5000, 20_000] {
+                let q = Query { q: ["river", "river "][r.below(2)].clone(), limit, sort: if r.below(3) == 0 { [] } else { ["n:asc"] } }
+                settings.cutoff_ms = .None
+                let took = std.u64.MAX
+                let whole = Answer {}
+                for _ in 0..3 {
+                    let begun = std.perf.now_ns()
+                    whole = search(s, settings, q)
+                    took = std.num.min(took, std.perf.now_ns() - begun)
+                }
+                // More than the whole search took, so that none starts in the future.
+                let ms = 300 + 2 * took / 1_000_000
+                settings.cutoff_ms = .Some(ms)
+                for i in 0..50 {
+                    q.started = .Some(std.perf.now_ns() + took * i / 45 - ms * 1_000_000)
+                    let page = search(s, settings, q)
+                    let seen = Set.new<u32>()
+                    for h in page.hits { assert seen.insert(h.doc) }
+                    if page.total != whole.total || page.hits.len() != whole.hits.len() {
+                        std.test.fail_msg("${std.json.encode(q)} rules ${std.json.encode(order)} in $fields fields, moment $i: ${page.hits.len()} of ${page.total} for ${whole.hits.len()} of ${whole.total}")
+                    }
+                }
             }
         }
     }
@@ -327,9 +438,10 @@ test "documents that weren't ranked when time ran out come by the words they lac
             q.limit = 1 + r.below(40)
             let parsed = parse(s.tokenizer, q, settings)
             let job = bucket_plan(s, snapshot, settings, q, prepared(s, settings, parsed, Plan {}, true, true), rules(settings, q, false), 1, 0)
-            let (levels, _) = job.levels(s, snapshot, settings, q, q.limit)
+            let looked_up = job.slots()
+            let (levels, _) = job.levels(s, snapshot, settings, q, q.limit, mut looked_up)
             for level in mut levels {
-                if level.groups.is_empty() && level.whole.count != 0 { level.groups = job.typos(snapshot, settings, q, Graph { words: job.initial.words, paths: [job.initial.paths[i] for i in level.paths] }, level.whole) }
+                if level.groups.is_empty() && level.whole.count != 0 { level.groups = job.typos(snapshot, settings, q, Graph { words: job.initial.words, paths: [job.initial.paths[i] for i in level.paths] }, level.whole, mut looked_up) }
             }
             let .Some(page) = job.cut_levels(s, snapshot, settings, q, Page.new(s, q, settings.maximum), levels) else { fail std.NotFound {} }
             assert page.degraded

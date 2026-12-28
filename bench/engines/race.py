@@ -473,9 +473,16 @@ def warm(side, asked):
 
 
 def cold(side, asked):
+    """Files out of memory, but after other questions of the same row: Java is slow until it has compiled what it runs often. Rows
+    that are the same request for every question have no others."""
     def measure(row):
-        times, reads, left = [], [], 0
-        for q in asked[-50:] if "any" in row or "filter" in row else asked[:10]:
+        times, reads, left, differ = [], [], 0, "any" in row or "filter" in row
+        some = asked[-50:] if differ else asked[:10]
+        others, until = [q for q in asked if q not in some] if differ else [], machine.now() + 3
+        while others and machine.now() < until:
+            for q in others:
+                ask(row, q)
+        for q in some:
             left = max(left, side.evict())
             before = side.read()
             times.append(ask(row, q))
