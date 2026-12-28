@@ -3,7 +3,7 @@
 compares what comes back: the other has no such index, doesn't know the key, has networks switched off, answers with an
 error or something else, takes too long, or isn't there. It also gives the network itself every wrong part.
 
-It doesn't ask `/network/control`, which only the Enterprise Edition uses: sic refuses it before it looks at the body.
+A `message` for `/network/control` that's a list isn't asked: Meilisearch takes `["exportNoIndexForRemote", "r"]` for an object, and sic doesn't.
 
     network.py MEILISEARCH SIC [--show]
 """
@@ -101,6 +101,11 @@ def play(program, folder, addresses):
                        {"self": "nobody"}, {"self": None}, {"self": 5}, {"self": "me"}, {"previousRemotes": {}}, {"previousShards": {}}, {"remotes": 5}, {"remotes": {"x": {}}}, {"remotes": {"x": {"url": 5}}}, {"remotes": {"x": {"url": "x"}}}, {"nope": 1}):
             network(**change)
             questions("after it")
+        origin, message = {"remoteName": "r", "taskUid": 1}, {"type": "importFinishedForRemote", "remote": "r", "successful": True}
+        origins = (None, {}, ["r", 1], ["r", 1, None], {**origin, "taskUid": "1"}, {**origin, "taskUid": -1}, {**origin, "networkVersion": None}, {**origin, "networkVersion": "x"})
+        messages = (None, {}, {"type": "x"}, {"type": "exportNoIndexForRemote"}, {**message, "successful": 1}, {**message, "type": "statusChangeForRemote", "status": "x"}, {**message, "type": "statusChangeForRemote", "status": "available"})
+        for body in ({}, [], 5, {"origin": origin}, {"origin": origin, "message": message}, *({"origin": x, "message": message} for x in origins), *({"origin": origin, "message": x} for x in messages)):
+            note(f"control {json.dumps(body)}", "POST", "/network/control", body)
         other(there, "wrong")
         questions("wrong key")
         other(there, None)
