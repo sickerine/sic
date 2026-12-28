@@ -52,8 +52,15 @@ def encoder():
     return encode
 
 
+def turn():
+    """A turn of 384 numbers by chance, always the same one."""
+    return np.linalg.qr(np.random.default_rng(1).normal(size=(384, 384)))[0].astype("f4")
+
+
 def vectors(names):
-    """The encoder's vectors in the 384 directions that its 768 numbers nearly all lie in. They're found in the first documents.
+    """The encoder's vectors in the 384 directions that its 768 numbers nearly all lie in, found in the first documents. Those come
+    in the order of how much of the length lies in them. Engines that store a bit for each number suffer from that, and few
+    models give such vectors. So they are turned, which leaves every distance as it is.
     A run that was ended goes on after the last 8,192 texts it finished."""
     encode = encoder() if names else None
     os.makedirs(VECTORS, exist_ok=True)
@@ -66,7 +73,7 @@ def vectors(names):
                 if not os.path.exists(part):
                     full = encode(texts[i * 8192:(i + 1) * 8192], **how)
                     if not os.path.exists(kept):
-                        np.save(kept, np.linalg.eigh((full.T @ full).astype("f8"))[1][:, :-385:-1].astype("f4"))
+                        np.save(kept, np.linalg.eigh((full.T @ full).astype("f8"))[1][:, :-385:-1].astype("f4") @ turn())
                     np.save(part, full @ np.load(kept))
             made = np.concatenate([np.load(p) for p in parts])
             sizes = np.linalg.norm(made, axis=1, keepdims=True)
