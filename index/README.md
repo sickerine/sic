@@ -52,7 +52,9 @@ store. A snapshot and its segment views must stay together with any cursors made
   document rejects its whole file. The rest commit together. `store.stop()` on any handle requests
   cancellation of the current write, which fails with `aborted` before publication.
 - Leave `b.primary` unset to keep the current key or infer it from the first object.
-  `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed.
+  `b.settings` replaces all indexing settings if supplied. The writer reindexes as needed. If only columns are to come
+  or go, it writes each segment once more with the same keys, documents, words and vectors, and reads the documents
+  only for the new columns. See [recolumn.blood](recolumn.blood).
   `filterable` has legacy field names, `patterns` has attribute patterns from rules.
   Other settings and validation of settings belong to the caller.
 
