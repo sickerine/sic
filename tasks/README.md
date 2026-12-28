@@ -31,6 +31,9 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `e.enqueue(w: Work, metadata: Option<str>, documents: [u8] = []) -> str`: the body of the 202 answer. `documents` has
   what's in the file of `w` if that's little. When it returns, the
   task is on disk. Requests arriving at the same time share one sync.
+- `e.propose(w, metadata, documents) -> (Pledge, str)` and `e.confirm(p: Pledge)` are its two halves. Between them the task is
+  written down but may be lost, so the answer has to wait for `confirm`, which can come from another thread. It fails if the
+  disk refused this task, whatever became of others. A task that nobody confirms is done nevertheless if it isn't lost.
 - `e.new_file() -> str`: a path for a body of documents. Write one JSON object per line, then pass the
   path and the count in `Work.Add`; the file belongs to the engine from there on. Remove it if the
   request turns out bad. Leftovers go at the next start.
@@ -123,8 +126,8 @@ own sync failed may be done nevertheless.
 
 ## Webhooks and exports
 
-`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on threads of its own, each
-of which sends one request at a time. An export is a task like others, see [exports.blood](exports.blood).
+`e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on `CALLERS` threads of its
+own, each of which sends one request at a time. One that doesn't answer keeps no other webhook waiting. An export is a task like others, see [exports.blood](exports.blood).
 
 ## Checks
 

@@ -45,6 +45,8 @@ linear struct Writer {
     now: u64 = 0
     begun: bool = false
     later: Option<Later> = .None
+    // Which rows were removed before the batch, by piece, if an operation goes by their numbers.
+    dead: Vec<Vec<u64>> = []
 }
 
 fn Store.check(s: Store, stops: u64) fails { Error } {
@@ -296,7 +298,7 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
     first
 }
 
-priv fn Writer.delete(mut w: Writer, mut st: Generation, key: str, hint: Hint) -> u64 fails { Error } {
+priv fn Writer.delete(mut w: Writer, mut st: Generation, key: str, hint: Hint, last: bool = false) -> u64 fails { Error } {
     // A key that no document has takes a number too, but not before there's a field for keys, as in Meilisearch.
     if st.info.primary is .None { return 0 }
     let a = w.assign(mut st, key, hint)?
@@ -307,9 +309,46 @@ priv fn Writer.delete(mut w: Writer, mut st: Generation, key: str, hint: Hint) -
         }
         st.info.docs -= 1
     }
+    // Nothing comes that could take the number.
+    if last && a.pending is .None {
+        w.hole = std.num.min(w.hole, a.number.to_u64())
+        return if a.live { 1 } else { 0 }
+    }
     w.remember(a, key.clone(), "")
     if a.pending is .Some(i) { w.pending.rows[i].previous = .None }
     if a.live { 1 } else { 0 }
+}
+
+// Where a document was before the batch. What a clear has taken away isn't there anymore.
+priv fn Writer.place_before(w: Writer, st: Generation, number: u32) -> Option<Place> {
+    for piece in 0..std.num.min(w.origin, w.dead.len()) {
+        let .Some(local) = st.segment(piece).local(number, true) else { continue }
+        if w.dead[piece].is_empty() || w.dead[piece][local.to_u64() >> 6] & (1u64 << (local & 63).to_u64()) == 0 { return .Some(Place { piece, local }) }
+    }
+    .None
+}
+
+priv fn Writer.remove(mut w: Writer, mut st: Generation, store: Store, numbers: Picked, ops: [Operation],
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> u64 needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let count = 0u64
+    let last = w.now + 1 == ops.len()
+    let bits: Vec<u64> = []
+    for i in 0..numbers.parts() {
+        store.check(w.stops)?
+        let window = numbers.part(i, mut bits)
+        for j in 0..bits.len() {
+            let left = bits[j]
+            while left != 0 {
+                let number = window.start + (j * 64 + left.trailing_zeros()).to_u32()
+                left &= left - 1
+                let .Some(p) = w.place_before(st, number) else { continue }
+                let key = st.segment(p.piece).key(p.local)
+                count += w.delete(mut st, key, Hint { checked: w.origin, found: .Some(p) }, last)?
+                if w.full() { w.flush(mut st, store, ops, complete)? }
+            }
+        }
+    }
+    count
 }
 
 priv fn Generation.truncate(mut st: Generation, pieces: u64) {
@@ -377,6 +416,19 @@ priv fn Writer.foresee(mut w: Writer, store: Store, st: Generation, ops: [Operat
                     if fatal(e) || (i == w.now && w.begun) { fail e }
                     later.refused.insert(i, e)
                 },
+            },
+            .Remove { numbers } => {
+                let bits: Vec<u64> = []
+                for part in 0..numbers.parts() {
+                    let window = numbers.part(part, mut bits)
+                    for j in 0..bits.len() {
+                        let left = bits[j]
+                        while left != 0 {
+                            if w.place_before(st, window.start + (j * 64 + left.trailing_zeros()).to_u32()) is .Some(p) { later.last.insert(st.segment(p.piece).key(p.local), i) }
+                            left &= left - 1
+                        }
+                    }
+                }
             },
             .Clear => (),
         }
@@ -1060,6 +1112,7 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, 
     if !w.fill { w.validators = st.info.settings.vector_writers()? }
     w.origin = st.info.pieces.len()
     for p in st.info.pieces { w.limit = std.num.max(w.limit, p.last.to_u64() + 1) }
+    if b.operations.any({ op => op is .Remove { .. } }) { w.dead = [p.dead.clone() for p in st.info.pieces] }
     let accepted = b.keeps_primary || b.operations.is_empty()
     let places: Vec<Option<Place>> = []
     let start = 0u64
@@ -1078,6 +1131,7 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, 
         let hint = if i < start + places.len() { Hint { checked, found: places[i - start] } } else { Hint {} }
         let outcome = match (op, conflict) {
             (.Delete { key }, _) => counted(w.delete(mut st, key, hint)?),
+            (.Remove { numbers }, _) => counted(w.remove(mut st, store, numbers, b.operations, complete)?),
             (.Clear, _) => {
                 let count: u64 = removed ?? w.clear(mut st)
                 removed = .None

@@ -39,7 +39,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 | 16 clients at once | 733 a second | 5,000 a second | 6.8× more |
 | processor time to load them | 1,541 s | 700 s | 2.2× less |
 | a typical search after deleting 1.7%⁴ | the same | 10% slower at most | reached |
-| a question to `/ask` after deleting 1.7% | 36% slower | 10% slower at most | 1.2× faster |
+| a question to `/ask` after deleting 1.7% | 10% slower | 10% slower at most | reached |
 
 | All of OpenAlex on a small machine | now | goal | still to go |
 |---|---:|---:|---:|
@@ -87,10 +87,12 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | systems | Linux and macOS |
 | processors | Arm, or x86-64 with AVX2 |
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
-| data of an older sic | opens as it is |
-| data of a newer sic | may be refused |
-| checksums | compared when files are joined, not when they're searched, and not for the lists that find your own vectors |
+| data of an older sic | opens as it is, see below |
+| data of a newer sic | refused if its files are written differently. Nothing is changed then |
+| checksums | of each 16 KB of the files with documents and words, compared when they're joined, not when they're searched. Not of the lists that find your own vectors |
 | after a crash | starts again, open requests are lost |
+
+**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it, so **copy the folder before you start a newer version** if you may want to go back.
 
 ### Clients that work unchanged
 
