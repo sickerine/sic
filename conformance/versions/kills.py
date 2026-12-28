@@ -11,7 +11,7 @@ Then bytes of single files are changed in a folder of NEW's. It may refuse to st
 back changed without an error, no index may vanish, and it has to go on taking documents. What it may do is counted, with
 an example of each: a client's own vectors have no checksum that's looked at before the next join, and searches can go wrong.
 
-It needs a C compiler. WORK/kills.json has every fault, and folders to look at are kept in WORK/faults.
+It needs a C compiler. WORK/kills-OLD-NEW.json has every fault, and folders to look at are kept in WORK/faults.
 """
 
 import collections
@@ -21,11 +21,10 @@ import os
 import random
 import shutil
 import struct
-import subprocess
 import time
 from pathlib import Path
 
-from common import HERE, Server, copy, options, program, run, small, work_through
+from common import HERE, Server, copy, gone, options, program, run, small, work_through
 
 DOCS = "/indexes/a"
 WAYS = {1: "before", 2: "after", 3: "in the middle of"}
@@ -175,11 +174,16 @@ class Control:
             self.map = mmap.mmap(f.fileno(), 4096)
 
     def arm(self, at=0, how=0):
-        self.map[:32] = struct.pack("4Q", 0, at, how, 0)
+        self.map[:40] = struct.pack("5Q", 0, at, how, 0, 0)
 
     def read(self):
-        count, _, _, what = struct.unpack("4Q", self.map[:32])
+        count, _, _, what, _ = struct.unpack("5Q", self.map[:40])
         return count, chr(what) if what else None
+
+    def wait(self):
+        """Until the server that was killed has ended. Its parent, which we started, can be gone before it."""
+        pid, = struct.unpack("Q", self.map[32:40])
+        gone([pid] if pid else [])
 
     def start(self, binary, folder):
         os.environ.update(LD_PRELOAD=str(self.library), KILL_AT=str(self.path))
@@ -249,6 +253,7 @@ def kills(seed, work, here, old, new, seconds, counts, faults):
         kind = control.read()[1]
         if server:
             server.kill()
+        control.wait()
         control.arm()
         counts["kills"] += kind is not None
         # Only a write can be left half done.
@@ -398,11 +403,12 @@ def main():
     args = p.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     (old, about_old), (new, about_new) = (program(name, args.work) for name in (args.old, args.new))
-    run("cc", "-O2", "-shared", "-fPIC", "-o", args.work / "kill.so", HERE.parent / "kill.c", "-ldl")
+    compiler = next(filter(shutil.which, ["cc", "clang", "gcc", "clang-19"]), "cc")
+    run(compiler, "-O2", "-shared", "-fPIC", "-o", args.work / "kill.so", HERE.parent / "kill.c", "-ldl")
     if args.prepare:
         return
     work = args.work.resolve()
-    work_through(args, "kills", {"old": about_old, "new": about_new}, [(seed, str(work), old, new, args.seconds) for seed in args.seeds], one)
+    work_through(args, "kills", {"old": about_old, "new": about_new, "seconds a round": args.seconds}, [(seed, str(work), old, new, args.seconds) for seed in args.seeds], one)
 
 
 if __name__ == "__main__":
