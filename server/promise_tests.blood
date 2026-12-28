@@ -1,0 +1,134 @@
+namespace sic.server
+
+// Answers to requests that made a task, which wait until that's safe.
+
+/// Lets syncs begin, but holds them until it's open, and makes some fail.
+priv struct Gate { begun: u64 = 0, open: bool = false, fails: u64 = 0, most: u64 = 0, row: u64 = 0, dice: u64 = 1 }
+
+priv layer Gated(gate: std.sync.Shared<Mutex<Gate>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let bad = std.sync.Shared.with_mutex(gate) { mut g =>
+            g.begun += 1
+            g.dice ^= g.dice << 13
+            g.dice ^= g.dice >> 7
+            g.dice ^= g.dice << 17
+            let bad: bool = g.fails > 0 && g.row < g.most && (g.dice >> 9) % g.fails == 0
+            g.row = if bad { g.row + 1 } else { 0 }
+            bad
+        }
+        while std.sync.Shared.with_mutex(gate, { mut g => !g.open }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        if bad { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv linear struct Helper { app: std.sync.Shared<App>, engine: sic.tasks.Engine, gate: std.sync.Shared<Mutex<Gate>>, jobs: std.sync.Receiver<Job>, patient: std.sync.Sink<Job> }
+
+/// Does a patient thread's work until there are no more jobs.
+priv fn Helper.run(move h: Helper) needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+    let Helper { app, engine, gate, jobs, patient } = move h
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Gated(gate) } {
+        std.sync.Shared.with(app) { a => a.attend(engine, jobs, patient) }
+    }
+    std.sync.Shared.release_with(move app) { move a => App.close(move a) }
+    sic.tasks.Engine.close(move engine)
+    std.sync.Shared.release_mutex(move gate)
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move patient)
+}
+
+/// Waits until something is so, and tells whether it came to that within ten seconds.
+priv fn comes(so: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..10_000 {
+        if so() { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "many wait for one sync without a thread for each, and each hears of its own task once that's safe, or that it was refused" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for most in [0u64, 2, 3] {
+        let gate: std.sync.Shared<Mutex<Gate>> = std.sync.Shared.new_mutex(Gate { open: true, dice: rng.next() | 1 })
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } { provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let shared = std.sync.Shared.new(move App.new(Options {})?)
+            defer std.sync.Shared.release_with(move shared) { move a => App.close(move a) }
+            let e = sic.tasks.Engine.open(sic.tasks.Options { dir: dir.join("db")? })?
+            defer sic.tasks.Engine.close(move e)
+            let access = e.authorize(.None, "tasks.get", .None)?
+            let jobs = std.sync.Channel.unbounded<Job>()
+            // What the threads would put off themselves goes nowhere, so that they end when there are no more jobs.
+            let others = std.sync.Channel.unbounded<Job>()
+            defer { let _ = std.sync.Channel.into_vec(move others) }
+            let patient = others.sink()
+            defer std.sync.Sink.release(move patient)
+            let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+            defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+            defer std.sync.Channel.release(move jobs)
+            defer std.sync.Shared.with_mutex(gate) { mut g => g.open = true }
+            let before = std.sync.Shared.with_mutex(gate) { mut g => { g.open = false; g.fails = if most > 0 { 2 } else { 0 }; g.most = most; g.begun } }
+            for _ in 0..2 {
+                let h = Helper { app: shared.share(), engine: e.share(), gate: gate.share(), jobs: jobs.with_receiver({ r => r.share() }), patient: others.sink() }
+                match move std.sys.Thread.spawn(move h, std.sys.Thread.Options {}, { move h => Helper.run(move h) }) {
+                    .Ok(t) => threads.push_linear(move t)
+                    .Err(x) => { let std.sys.Thread.SpawnError { arg, .. } = move x; Helper.run(move arg) }
+                }
+            }
+            let clients: Vec<std.os.Fd> = Vec.new_linear()
+            defer Vec.drain_with(move clients) { move c => std.sys.Net.close_quiet(move c) }
+            let gone: Vec<i32> = []
+            let n = 24u64
+            for i in 0..n {
+                let (client, served) = std.os.unix_pair_nonblocking()?
+                let body = "[{\"id\":$i}]"
+                let rx = std.bytes.Bytes.new()
+                // Each asks for something else in the same breath.
+                rx.push_str(match rng.below(3) {
+                    0 => "DELETE /indexes/books/documents/$i?customMetadata=task-$i- HTTP/1.1\r\nhost: a\r\n\r\n"
+                    _ => "POST /indexes/books/documents?customMetadata=task-$i- HTTP/1.1\r\nhost: a\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body"
+                })
+                rx.push_str("GET /version HTTP/1.1\r\nhost: a\r\n\r\n")
+                std.sync.Shared.with(shared) { app => let _ = app.open.fetch_add(1, .Relaxed) }
+                let _ = jobs.send(move Job { socket: std.os.into_raw(move served), rx: move rx })
+                if i % 4 == 3 { gone.push(std.os.into_raw(move client)) } else { clients.push_linear(move client) }
+            }
+            // Two threads take them all in although no sync ends, and tell nobody anything yet.
+            assert comes({ => (try e.task((n - 1).to_u32(), access)) is .Ok(_) })
+            std.sys.Clock.sleep(std.time.millis(20))
+            for i in 0..clients.len() { assert !has_more(clients[i].borrow().raw_fd()) }
+            for socket in gone { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
+            std.sync.Shared.with_mutex(gate) { mut g => g.open = true }
+            let (safe, refused) = (0u64, 0u64)
+            for i in 0..clients.len() {
+                let name = "task-${i + i / 3}-"
+                let got = std.bytes.Bytes.new()
+                assert comes({ =>
+                    std.sync.Shared.with(shared) { app => app.work_off(e, patient) }
+                    let _ = try std.sys.Net.recv_upto(clients[i], mut got, 5000)
+                    std.text.from_utf8_lossy(got).split("HTTP/1.1 ").len() == 3 && std.text.from_utf8_lossy(got).contains("pkgVersion")
+                })
+                let text: str = std.text.from_utf8_lossy(got)
+                let parts = text.split("HTTP/1.1 ")
+                assert parts[2].starts_with("200")
+                if parts[1].starts_with("202") {
+                    let from = parts[1].find("\"taskUid\":")? + 10
+                    let uid = std.num.parse_u64(parts[1][from..parts[1].find_from(",", from)?])?
+                    assert e.task(uid.to_u32(), access)?.contains(name)
+                    safe += 1
+                } else {
+                    assert parts[1].starts_with("422") && parts[1].contains("io_error")
+                    for uid in 0..n.to_u32() { if (try e.task(uid, access)) is .Ok(t) { assert !t.contains(name) } }
+                    refused += 1
+                }
+            }
+            assert refused == 0 || most > 1
+            // Those that hung up are forgotten, and nobody waits for them.
+            assert comes({ => std.sync.Shared.with(shared) { app => app.open.load(.Relaxed) == clients.len() && app.promised.with({ mut p => p.waiting.is_empty() && !p.kept }) } })
+            if most == 0 { assert std.sync.Shared.with_mutex(gate) { mut g => g.begun <= before + 2 } }
+        } }
+    }
+}

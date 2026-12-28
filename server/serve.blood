@@ -28,6 +28,8 @@ struct App {
     priv parked: Mutex<Parking>
     /// Requests whose bodies are there and can only be unpacked whole, and how many are being unpacked.
     priv packed: Mutex<Packed>
+    /// Answers that wait until their tasks are safe.
+    priv promised: Mutex<Promised>
     questions: sic.bm25.Cache
     /// How many documents filters found.
     counted: sic.filter.Counted
@@ -71,6 +73,24 @@ priv struct Parking {
 }
 
 priv struct Packed { waiting: Vec<Job> = [], busy: u64 = 0 }
+
+/// `kept` tells whether a thread is seeing to them.
+priv struct Promised { waiting: Vec<Promise> = [], kept: bool = false }
+
+/// The answer to a request that made a task, and the connection it's for. Nobody watches that until it's sent.
+priv struct Promise {
+    socket: i32
+    pledge: sic.tasks.Pledge
+    answer: Answer
+    head: Head
+    lines: std.bytes.Bytes
+    begun: Begun
+    /// The file with the documents, if the request brought some.
+    file: str
+    /// What has been read of the next requests.
+    rx: std.bytes.Bytes
+    close: bool
+}
 
 /// How many bodies are unpacked whole at once at most, however many processors there are. Each may take twice the largest size of a body.
 priv const UNPACKED: u64 = 4
@@ -119,6 +139,8 @@ struct Arrival {
     /// The body, or the documents in it.
     body: std.bytes.Bytes
     intake: Option<Intake> = .None
+    /// The file with the documents, once there's a task for them.
+    file: str = ""
     mistake: Option<sic.tasks.Error> = .None
 }
 
@@ -148,7 +170,7 @@ pub fn App.new(move options: Options, processors: u64 = 1) -> App needs { std.os
     let own = options.log
     let recent = Recent.new(options.vectors) ?? fail std.sys.IoError { path: "", kind: .Invalid }
     let app = App {
-        options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Parking { all: Map.new() }), packed: Mutex.new(Packed {})
+        options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Parking { all: Map.new() }), packed: Mutex.new(Packed {}), promised: Mutex.new(Promised {})
         questions: sic.bm25.Cache.new(), counted: sic.filter.Counted.new(), numbered: sic.filter.Numberings.new(), recent: move recent, tuned: Mutex.new([]), steering: Mutex.new(Steering {}), tally: Mutex.new(move tally), logs: Mutex.new(Logs { unsent: Pile.new(), own, unwritten: Pile.new() }), heard: std.sync.Atomic.new(0u64), unwritten: std.sync.Channel.new(1), told: Mutex.new(Told {})
         searches: std.sync.Atomic.new(0u64), waiting: std.sync.Atomic.new(0u64), room, line: Mutex.new(Crowd {}), standing: std.sync.Atomic.new(0u64)
         quick: std.num.max(QUICK, processors), busy: std.sync.Atomic.new(0u64), open: std.sync.Atomic.new(0u64), bell: std.sync.Channel.new(1), dozing: std.sync.Atomic.new(0u64)
@@ -163,6 +185,7 @@ pub fn App.close(move app: App) {
     let _ = Mutex.into_inner(move app.talking)
     let _ = Mutex.into_inner(move app.parked)
     let _ = Mutex.into_inner(move app.packed)
+    let _ = Mutex.into_inner(move app.promised)
     sic.bm25.Cache.close(move app.questions)
     sic.filter.Counted.close(move app.counted)
     sic.filter.Numberings.close(move app.numbered)
@@ -487,14 +510,66 @@ pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>, p
             .Some(a) => desk.attend(app, e, fd, job.socket, move a, mut out)
             .None => match arrival_of(app, e, move job.rx) { .Some(a) => { a.since = since; desk.attend(app, e, fd, job.socket, move a, mut out) }, .None => .Close }
         }
-        match next {
-            .Wait { watch } => { let _ = std.os.into_raw(move fd); app.queue.watch(watch) }
-            .Elsewhere => { let _ = std.os.into_raw(move fd) }
-            .Close => app.hang_up(move fd)
-        }
+        let elsewhere = next is .Elsewhere
+        app.leave(move fd, next)
         if unpacks { app.packed.with({ mut p => p.busy -= 1 }) }
         app.unpack_next(patient)
+        if elsewhere { desk.keep_promises(app, e) }
     }
+}
+
+/// Does with a connection what's to become of it.
+priv fn App.leave(app: App, move fd: std.os.Fd, next: Next) needs { std.sys.Net, std.os.KqueueSys, std.os.EpollSys } {
+    match next {
+        .Wait { watch } => { let _ = std.os.into_raw(move fd); app.queue.watch(watch) }
+        .Elsewhere => { let _ = std.os.into_raw(move fd) }
+        .Close => app.hang_up(move fd)
+    }
+}
+
+/// Sends the answers that wait for their tasks to be safe, until there are none. One thread at a time does this, so the others can take
+/// further requests, whose tasks are then made safe together. Whoever adds an answer comes here after that, so none is left behind.
+priv fn Desk.keep_promises(mut d: Desk, app: App, e: sic.tasks.Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
+    if app.promised.with({ mut p => std.mem.replace(mut p.kept, true) }) { return }
+    while true {
+        let some: Vec<Promise> = app.promised.with({ mut p =>
+            if p.waiting.is_empty() { p.kept = false }
+            std.mem.replace(mut p.waiting, [])
+        })
+        if some.is_empty() { return }
+        for p in move some {
+            let fd = std.os.from_raw(p.socket)
+            let next = d.keep(app, e, fd, move p)
+            app.leave(move fd, next)
+        }
+    }
+}
+
+/// Waits until a task is safe and sends its answer.
+priv fn Desk.keep(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, move p: Promise) -> Next needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    d.answer = move p.answer
+    d.confirm(app, e, p.pledge, p.file, request_of(app, p.head, p.lines.view_of(), [], true), p.begun, mut out)
+    let rx = move p.rx
+    app.reply(fd, p.socket, mut rx, mut out, p.close)
+}
+
+/// Waits until the task of the answer is safe and writes the answer, or that there's no such task.
+priv fn Desk.confirm(mut d: Desk, app: App, e: sic.tasks.Engine, p: sic.tasks.Pledge, file: str, r: Request, begun: Begun, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock } {
+    if (try e.confirm(p)) is .Err(x) {
+        if file != "" { let _ = try std.sys.Fs.remove(file) }
+        d.answer.clear()
+        d.answer.refuse(x)
+    }
+    d.write(app, r, begun, mut out)
+}
+
+/// Sends an answer, and goes on with what was read after its request.
+priv fn App.reply(app: App, fd: std.os.Fd, socket: i32, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, close: bool) -> Next needs { std.sys.Net } {
+    let sent: u64 = 0
+    if !send_on(fd, mut out, mut sent) { return .Close }
+    let ready = rx.len() > 0
+    app.settle(socket, mut rx, mut out, close, ready, .None, sent)
 }
 
 /// Goes on with requests that waited to be unpacked, as many as there may be at once.
@@ -547,9 +622,10 @@ priv fn Desk.write(mut d: Desk, app: App, r: Request, begun: Begun, mut out: std
 /// Answers a request that's all there.
 priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, r: Request, begun: Begun, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     d.answer.clear()
+    d.answer.keeps = d.patient
     app.answer(e, r, mut d.answer)
-    // The thread that takes it over begins anew.
-    if d.answer.elsewhere { return }
+    // The thread that takes it over begins anew. An answer with a pledge is written once that's kept.
+    if d.answer.elsewhere || d.answer.pledge is .Some(_) { return }
     d.write(app, r, begun, mut out)
 }
 
@@ -579,12 +655,20 @@ fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket
     }
     let goes_on = try { a.source.skip(fd)? } catch {
         Stalled { .. } => {
+            if d.answer.pledge.take() is .Some(p) { d.confirm(app, e, p, a.file, request_of(app, a.head, a.lines.view_of(), [], true), a.begun, mut out) }
             if !send(fd, mut out) || out.len() > 0 { return .Close }
             return app.set_aside(socket, move a)
         }
     }
     let close = a.head.close || !goes_on
     let rx = a.source.rest()
+    if d.answer.pledge.take() is .Some(pledge) {
+        let p = Promise {
+            socket, pledge, answer: std.mem.replace(mut d.answer, move Answer.new()), head: a.head, lines: move a.lines, begun: a.begun, file: a.file.clone(), rx: move rx, close
+        }
+        app.promised.with({ mut all => all.waiting.push(move p) })
+        return .Elsewhere
+    }
     let listener = d.answer.listener.take()
     let talk = d.answer.talk.take()
     if listener is .Some(_) || talk is .Some(_) {
@@ -601,10 +685,7 @@ fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket
         let _ = app.talks.send(move t)
         return .Elsewhere
     }
-    let sent: u64 = 0
-    if !send_on(fd, mut out, mut sent) { return .Close }
-    let ready = rx.len() > 0
-    app.settle(socket, mut rx, mut out, close, ready, .None, sent)
+    app.reply(fd, socket, mut rx, mut out, close)
 }
 
 /// Keeps a request until its socket has more of it.
@@ -658,13 +739,16 @@ priv fn Desk.take(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, mut
     if a.intake is .Some(in) {
         let asked = request_of(app, a.head, a.lines.view_of(), [], true)
         d.answer.clear()
+        d.answer.keeps = true
         // The key may have been deleted meanwhile.
         match app.enter(e, asked) {
             .Page { call } => call.add_documents(e, in, mut d.answer)?
             .Refused { error } => fail error.clone()
             _ => {}
         }
+        a.file = in.path.clone()
         a.intake = .None
+        if d.answer.pledge is .Some(_) { return }
         return d.write(app, asked, a.begun, mut out)
     }
     let r = request_of(app, a.head, a.lines.view_of(), a.body.view_of(), true)
