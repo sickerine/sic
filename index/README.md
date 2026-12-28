@@ -24,7 +24,7 @@ none of it. Searches borrow the snapshot. It remains valid across writes and eve
 store. A snapshot and its segment views must stay together with any cursors made from them.
 
 - `Store.open(dir: str) -> Store` and `store.snapshot() -> Snapshot` need `std.sys.Fs`, fail with `sic.index.Error`.
-- `Store.open_logged(dir: str, records: [std.bytes.Bytes]) -> Store` is for a caller with a log of its own, and spares
+- `Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false) -> Store` is for a caller with a log of its own, and spares
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
@@ -114,7 +114,7 @@ s.prefetch_model(all: bool = true)                    // The whole model for a l
 ```
 
 `prefetch_model` starts the reads for decoding hits while the search is still ranking them. `prefetch_documents` requests
-the records once their numbers are known. Both only ask the kernel and never change what a search finds. Where one read tells the place of the next,
+the records once their numbers are known. They only ask the kernel and never change what a search finds. Opening an index does the same for what it checks. Where one read tells the place of the next,
 they do one step for all words in all segments before the next step, and ask for at most 128 MB in one. `sic.rank.ahead` says which of the first
 three a search needs.
 
@@ -159,6 +159,7 @@ p.may_start(s: Snapshot, w: Window, field: u16) -> bool
 p.possible_whole(s: Snapshot, w: Window) -> Vec<u64>
 p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
 p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0) -> Vec<u64>
+p.might_fill(s: Snapshot, w: Window, field: Option<u16>, at: u64, count: u64, mut bits: Vec<u64>)
 p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool, bits: [u64] = [], last: u16 = 0) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
@@ -230,8 +231,10 @@ at position zero in any field. Two different occurrences can supply these,
 even when one is a prefix extension. `starts_in` checks both conditions
 exactly, optionally accepting positions up to and including `max`.
 `possible_whole` keeps blocks that may contain a match in a one-word
-field. Pass candidate sets to `counted` to check the fields and positions
-of the surviving rows.
+field. `might_fill` checks the offsets and first field span for the requested
+position, field length and optional field. A different occurrence can
+supply each one. It leaves the mask alone for several spellings in one
+piece. Pass the survivors to `counted` for their fields and positions.
 
 For lists of at least 128 documents, SEG8 uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
