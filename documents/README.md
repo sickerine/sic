@@ -154,4 +154,5 @@ sample if that's smaller.
 An index learns from its first large write, and again after ninefold growth if
 the new sample has at least four times as many rows. After a sample of more
 than 50,000 rows it never does. So if a large collection arrives sorted, send
-documents from all over it first, more than a million, and let the merges finish.
+documents from all over it first and let the merges finish: at least 1.2 million,
+of which 125,000 in the first write, as its size decides when it learns again.
