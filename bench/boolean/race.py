@@ -280,17 +280,37 @@ def possible(ask, some):
     return out
 
 
+def disk(side):
+    """Faults that went to the disk, and reads of it."""
+    return side.group.faults() + side.read()[1]
+
+
 def warm(side, some, others):
+    """Five rounds in which next to nothing comes from the disk. If something else took the memory, it starts over."""
     side.start()
     ask = side.asker()
     asked = possible(ask, some)
-    until = machine.now() + 5
-    while machine.now() < until and asked:
-        for q in asked:
-            ask(None, q)
-    before = side.group.cpu()
-    rounds = [[ask(None, q) for q in asked] for _ in range(5)]
-    return [statistics.median(t) for t in zip(*rounds)], len(some) - len(asked), spent(side.group.cpu() - before, sum(rounds, []))
+    if not asked:
+        return [], len(some), {}
+    for _ in range(4):
+        # Until all that they need is in memory, and for five seconds at least, so that Java has compiled it.
+        began, last = machine.now(), 0
+        while machine.now() < began + 5 or last > len(asked) / 100 and machine.now() < began + 60:
+            before = disk(side)
+            for q in asked:
+                ask(None, q)
+            last = disk(side) - before
+        cpu, before = side.group.cpu(), disk(side)
+        rounds = [[ask(None, q) for q in asked] for _ in range(5)]
+        cpu, read = side.group.cpu() - cpu, disk(side) - before
+        if read <= 5 * len(asked) / 100:
+            return [statistics.median(t) for t in zip(*rounds)], len(some) - len(asked), {"disk": read, **spent(cpu, sum(rounds, []))}
+        print(f"{side.label}: {read} times to the disk in {5 * len(asked)} questions, once more", flush=True)
+    raise Cold()
+
+
+class Cold(Exception):
+    """What was to be measured warm wasn't."""
 
 
 def spent(cpu, times):
@@ -356,7 +376,7 @@ def measured(side, step, kind, some):
     side.name = side.label + (f", {NAME}" if NAME and side.kind == "elastic" else "")
     side.of = hashlib.sha1(json.dumps([side.state(), [side.request(None, q)[2] for q in some]]).encode()).hexdigest()
     x = kept().get(side.name, {}).get(step, {}).get(kind, {})
-    return x if x.get("of") == side.of else {}
+    return x if x.get("of") == side.of and (step != "warm" or "disk" in x) else {}
 
 
 def one_round(side, step, some, others):
@@ -370,20 +390,27 @@ def one_round(side, step, some, others):
 
 
 def told(kind, name, out):
-    print(f"{kind:20} {name:32} {out['p50']:9.2f} {out['p95']:9.2f} {out['worst']:9.2f} ms", *(f"{k} {out[k]:.0f}" for k in ("read", "reads", "a_second", "busy") if k in out), *(f"{k} {out[k]:.2f}" for k in ("cpu", "wall") if k in out), f"refused {out['refused']}" * (out["refused"] > 0), flush=True)
+    print(f"{kind:20} {name:32} {out['p50']:9.2f} {out['p95']:9.2f} {out['worst']:9.2f} ms", *(f"{k} {out[k]:.0f}" for k in ("disk", "read", "reads", "a_second", "busy") if k in out), *(f"{k} {out[k]:.2f}" for k in ("cpu", "wall") if k in out), f"refused {out['refused']}" * (out["refused"] > 0), flush=True)
 
 
 def turn(sides, step, kind, some, others):
-    """Measures the sides that need it, one after the other."""
+    """Measures the sides that need it, one after the other. Returns whether it could."""
+    done = True
     for side in sides:
         if measured(side, step, kind, some):
             continue
-        out = one_round(side, step, some, others)
+        try:
+            out = one_round(side, step, some, others)
+        except Cold:
+            print(f"{kind:20} {side.name:32} never warm", flush=True)
+            done = False
+            continue
         if not out:
             print(f"{kind:20} {side.name:32} refused all", flush=True)
             continue
         keep(side.name, step, {kind: {**out, "of": side.of}})
         told(kind, side.name, out)
+    return done
 
 
 def again(side, step, kind, some, others):
@@ -449,7 +476,7 @@ def main():
     repeat = step == "again"
     if repeat:
         step, *rest = rest
-    sides, same = [SIDES[name]() for name in rest], True
+    sides, same, done = [SIDES[name]() for name in rest], True, True
     print("==", step, *rest, NAME, flush=True)
     for kind in kinds:
         # All published searches are counted, and as many timed as of the other kinds.
@@ -459,9 +486,11 @@ def main():
         if repeat:
             same = again(sides[0], step, kind, some, others) and same
         else:
-            turn(sides, step, kind, some, others)
+            done = turn(sides, step, kind, some, others) and done
     if not same:
         sys.exit("The machine isn't as it was")
+    if not done:
+        sys.exit("Something else needed the memory")
 
 
 if __name__ == "__main__":
