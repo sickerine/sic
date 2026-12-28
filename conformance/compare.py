@@ -359,7 +359,7 @@ def signature(step, found, real):
 
 
 def read_known(path=Path(__file__).resolve().parent / "known.txt"):
-    """The entries of known.txt: (name, where, asks, [before, ...], [one, ...]) each."""
+    """The entries of known.txt: (name, where, asks, [before, ...], [then, ...], [one, ...]) each."""
     entries = []
     for line in path.read_text().splitlines():
         if line.startswith("  "):
@@ -368,12 +368,18 @@ def read_known(path=Path(__file__).resolve().parent / "known.txt"):
         elif line.strip() and not line.startswith("#"):
             entries.append((line.split(":")[0], {}))
     for name, lines in entries:
-        if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before", "one"} or len(lines["where"]) + len(lines["asks"]) != 2:
-            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before and one")
-    return [(name, lines["where"][0], lines["asks"][0], lines.get("before", []), lines.get("one", [])) for name, lines in entries]
+        if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before", "then", "one"} or len(lines["where"]) + len(lines["asks"]) != 2 or "then" in lines and "before" not in lines:
+            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before, then (only with before) and one")
+    return [(name, lines["where"][0], lines["asks"][0], lines.get("before", []), lines.get("then", []), lines.get("one", [])) for name, lines in entries]
 
 
 KNOWN = read_known()
+
+
+def came_before(earlier, before, then):
+    """Whether some of the requests fit each line of `before`, and one after these each line of `then`."""
+    first = [next((at for at, step in enumerate(earlier) if one.search(step)), None) for one in before]
+    return None not in first and all(any(one.search(step) for step in earlier[max(first) + 1 :]) for one in then)
 
 
 def known(steps, found=(), once=False):
@@ -382,10 +388,10 @@ def known(steps, found=(), once=False):
     seen only `once` can't be made small, so only entries that say what the difference looks like fit it."""
     *earlier, last = [json.dumps(step, ensure_ascii=False) for step in steps]
     told = [f"{place}: {json.dumps(real)} -> {json.dumps(ours)}" for place, real, ours in found]
-    for name, where, asks, before, ones in KNOWN:
+    for name, where, asks, before, then, ones in KNOWN:
         if once and not ones or found and not all(any(one.search(line) for line in told) for one in ones):
             continue
-        if asks.search(last) and all(where.search(place) for place, *_ in found) and all(any(one.search(step) for step in earlier) for one in before):
+        if asks.search(last) and all(where.search(place) for place, *_ in found) and came_before(earlier, before, then):
             return name
     return None
 
