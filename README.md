@@ -97,7 +97,7 @@ The tests that Meilisearch's SDKs and integrations bring along, [run against bot
 | Laravel Scout | 17 | 17 | **17** |
 | Symfony | 500 | 500 | **500** |
 
-Those that fail with both need the Enterprise Edition or a feature that 1.60.1 doesn't have, and four in Go expect [another size of the database](conformance/not-tested.md#1-skipped-when-running).
+Those that fail with both need the Enterprise Edition or a feature that 1.60.1 doesn't have, and four in Go expect [another size of the database](conformance/not-tested.md#1-skipped-when-running). JavaScript's tests that need the Enterprise Edition or a paid service [aren't counted](conformance/js-left-out.txt) at all.
 
 ## How fast it is
 
