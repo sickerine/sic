@@ -1,0 +1,193 @@
+namespace sic.index
+
+test "sums find the block with a changed byte however the bytes came" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let size = [0u64, 1, 16383, 16384, 16385, r.range_u64(1, 100_000)][r.below(6)]
+    let body = std.bytes.Bytes.new()
+    for _ in 0..size { body.push_byte(r.below(256).to_u8()) }
+    let sums = Sums {}
+    let at = 0u64
+    while at < size {
+        let n = std.num.min(size - at, if r.below(2) == 0 { r.below(100) } else { r.below(40_000) })
+        sums.add(body.view_range(at, at + n))
+        at += n
+    }
+    let out = std.bytes.Bytes.new()
+    sums.finish(mut out)
+    assert out.len() == sums_size(size)
+    assert first_damaged(body, out, 0, size) is .None
+    if size == 0 { return }
+    let at = r.below(size)
+    let bad = body.clone()
+    bad.set(at, bad.byte(at) ^ (1u8 << r.below(8).to_u8()))
+    assert first_damaged(bad, out, 0, size) == .Some(at / 16384 * 16384)
+    assert first_damaged(bad, out, at, at + 1) == .Some(at / 16384 * 16384)
+    assert first_damaged(bad, out, 0, at / 16384 * 16384) is .None
+    assert first_damaged(bad, out, std.num.min(size, block_end(at + 1)), size) is .None
+}
+
+/// The file with sums that fit what's in it, as if it had been written like that.
+fn summed_anew(file: std.bytes.Bytes) -> std.bytes.Bytes {
+    let end = body_end(file)
+    let out = std.bytes.Bytes.new()
+    let sums = Sums {}
+    sums.add(file.view_range(0, end))
+    out.push_bytes(file.view_range(0, end))
+    sums.finish(mut out)
+    out.push_bytes(file.view_range(file.len() - TAIL, file.len()))
+    out.put_u64_le(out.len() - FOOTER - 8, tail_hash(out.view_range(end, out.len())))
+    out
+}
+
+priv fn some(mut r: std.rand.Rng, words: u64, between: str) -> str {
+    let text = std.bytes.Bytes.new()
+    for _ in 0..words { text.push_str("w${r.below(4000)}$between") }
+    std.text.from_utf8_lossy(text)
+}
+
+// Keys and tags are long, so that both fill blocks of their own.
+priv fn row(mut r: std.rand.Rng, id: u64, numeric: bool) -> str {
+    let key = if numeric { "$id" } else { "$id-${some(mut r, 12, "-")}" }
+    let words = r.range_u64(20, 60)
+    "{\"id\":\"$key\",\"text\":\"${some(mut r, words, " ")}\",\"tag\":\"${some(mut r, 50, "-")}\",\"_vectors\":{\"e\":[1,$id]}}"
+}
+
+test "a join takes nothing from a damaged segment" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let numeric = r.below(2) == 0
+        // A join looks at a small segment as a whole.
+        let few = r.below(2) == 0
+        // With little memory the lists go through files of their own.
+        let memory = if r.below(2) == 0 { 6u64 << 20 } else { 64u64 << 20 }
+        let rows: Vec<str> = []
+        let starts: Vec<u64> = [0]
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            for part in 0..2 {
+                let b = Batch.new()
+                if part == 0 { b.settings = .Some(Settings { filterable: ["tag"], embedders: r#"{"e":{"source":"userProvided","dimensions":2}}"# }) }
+                for _ in 0..if few { r.range_u64(150, 200) } else { r.range_u64(500, 700) } {
+                    rows.push(row(mut r, rows.len(), numeric))
+                    b.put(rows[rows.len() - 1])
+                }
+                let _ = store.write(b, 64 << 20)?
+            }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 2
+            let at = s.state.files[0].sections
+            assert at.words - at.columns > 2 * 16384 && (few || numeric || at.records > 16384)
+            assert (body_end(s.state.files[0].file.view_of()) <= FEW_BLOCKS) == few
+            starts.append_copy([at.records, at.table, at.columns, at.words, at.counts, at.lists, at.words + s.segment(0).dictionary().positions, at.entries, at.heads, at.end])
+        }
+        let name = "db/1.seg"
+        let whole = std.sys.Fs.read(name)?
+        starts.push(std.bytes.load_u64_le(whole, whole.len() - TAIL + 16))
+        starts.push(whole.len())
+        for i in 0..starts.len() - 1 {
+            assert starts[i] < starts[i + 1]
+            let at = r.range_u64(starts[i], starts[i + 1])
+            let bad = whole.clone()
+            bad[at] ^= 1u8 << r.below(8).to_u8()
+            std.sys.Fs.write(name, bad)?
+            let .Ok(store) = try Store.open("db") else { continue }
+            defer Store.close(move store)
+            let joined = try store.merge(memory)
+            assert joined is .Err(e) && e.message.contains("segment 1 at byte")
+        }
+        std.sys.Fs.write(name, whole)?
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            assert store.merge(memory)?
+        }
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1 && s.len() == rows.len()
+        s.state.compare(0, 0, s.state.files[0].sections.end)?
+        for i in 0..rows.len() { assert s.document(i.to_u32())? is .Some(d) && d == rows[i] }
+    }
+}
+
+priv fn write_more(s: Store, mut r: std.rand.Rng, n: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    for i in n..n + 200 { b.put(row(mut r, i, true)) }
+    let _ = s.write(b, 64 << 20)?
+    n + 200
+}
+
+test "a damaged segment makes one join fail, and all others are joined" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let bad = r.range_u64(1, 7)
+        let n = 0u64
+        let records = 0u64
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            for _ in 0..6 { n = write_more(store, mut r, n)? }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 6
+            records = s.state.files[bad - 1].sections.records
+        }
+        let file = std.sys.Fs.read("db/$bad.seg")?
+        file[records + 16384 + r.below(16384)] ^= 1u8 << r.below(8).to_u8()
+        std.sys.Fs.write("db/$bad.seg", file)?
+        for _ in 0..2 {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let failed = 0u64
+            for _ in 0..3 {
+                // More tries than there's something to join.
+                for _ in 0..10 {
+                    if (try store.merge(64 << 20)) is .Err(e) {
+                        assert e.message.contains("segment $bad at byte")
+                        failed += 1
+                    }
+                }
+                n = write_more(store, mut r, n)?
+            }
+            assert failed == 1
+            // Of the first segments at most one is left on each side of it.
+            let now = segments_of(store)
+            now.retain { id => id <= 6 }
+            assert now.contains(bad) && now.len() <= 3
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.len() == n
+        }
+    }
+}
+
+test "a segment's file isn't taken for another's" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            for id in 1..3 {
+                let b = Batch.new()
+                b.put("{\"id\":$id,\"text\":\"cobalt\"}")
+                let _ = store.write(b, 1 << 20)?
+            }
+        }
+        let (one, two) = (std.sys.Fs.read("db/1.seg")?, std.sys.Fs.read("db/2.seg")?)
+        assert one.len() == two.len()
+        std.sys.Fs.write("db/1.seg", two)?
+        let refused = match try Store.open("db") {
+            .Err(e) => e.message.contains("another one's"),
+            .Ok(store) => {
+                Store.close(move store)
+                false
+            },
+        }
+        assert refused
+        std.sys.Fs.write("db/1.seg", one)?
+        let store = Store.open("db")?
+        Store.close(move store)
+    }
+}
