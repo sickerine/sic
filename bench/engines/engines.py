@@ -47,6 +47,12 @@ def batches(file, size):
             yield part
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Engine:
     command, port, ready, able = None, 7900, "/", set()
     headers = {}
@@ -55,7 +61,8 @@ class Engine:
     def __init__(self, name, folder):
         self.set, self.plan, self.folder, self.data = name, SETS.get(name), folder, folder + "/data"
         self.process = self.group = None
-        self.port += PORTS
+        if self.port:
+            self.port += PORTS
 
     def run(self, command, **how):
         """Starts a process in a group of its own."""
@@ -592,6 +599,7 @@ class Meilisearch(Engine):
 
     def __init__(self, *a):
         super().__init__(*a)
+        self.port = self.port or free_port()
         self.command = [self.program, "--db-path", self.data, "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--http-payload-size-limit", "100GiB"]
 
     def field(self, f):
@@ -628,7 +636,7 @@ class Meilisearch(Engine):
 
 
 class Sic(Meilisearch):
-    port, program = 7907, f"{APPS}/sic/sic"
+    port, program = None, f"{APPS}/sic/sic"  # a free port, so that several can be measured at once
 
 
 ENGINES = {c.__name__.lower(): c for c in (Elasticsearch, Tantivy, Quickwit, Typesense, Manticore, Vespa, Meilisearch, Sic)}
