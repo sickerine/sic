@@ -187,7 +187,7 @@ class Elasticsearch(Engine):
             shutil.copytree(self.home + "/config", config)
             open(config + "/jvm.options.d/heap.options", "w").write("-Xms2g\n-Xmx2g\n")
             open(config + "/elasticsearch.yml", "w").write(
-                f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: {self.port + 50}\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
+                f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: {self.port + 12000}-{self.port + 12049}\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
                 "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
                 "cluster.routing.allocation.disk.threshold_enabled: false\nhttp.max_content_length: 200mb\n")
         os.makedirs(self.data, exist_ok=True)

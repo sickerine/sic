@@ -1,0 +1,176 @@
+namespace sic.rank
+
+/// Documents with a number, a text, both or neither to sort by, some at a place, in as many segments as there are counts.
+fn mixed(store: sic.index.Store, mut r: std.rand.Rng, counts: [u64], words: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { sic.index.Error } {
+    let made = 0u64
+    for count in counts {
+        let b = sic.index.Batch.new()
+        if made == 0 { b.settings = .Some(sic.index.Settings { searchable: ["title", "body"], filterable: ["g"], sortable: ["n", "m", "_geo"] }) }
+        for _ in 0..count {
+            let n = match r.below(13) {
+                0 => ""
+                12 => ",\"n\":${["0", "-0", "0.0"][r.below(3)]}"
+                1 => ",\"n\":\"${["a", "b", "ba"][r.below(3)]}\""
+                2 => ",\"n\":[${r.below(3000)},\"b\",${r.below(3000)}]"
+                _ => ",\"n\":${r.below(3000)}"
+            }
+            let place = if r.below(4) == 0 { ",\"_geo\":{\"lat\":${r.below(50)},\"lng\":${r.below(50)}}" } else { "" }
+            b.put("{\"id\":$made,\"title\":\"${words[r.below(words.len)]}\",\"body\":\"${words[r.below(words.len)]}\",\"m\":${r.below(3)},\"g\":${r.below(3)}$n$place}")
+            made += 1
+        }
+        let _ = store.write(b, 100_000_000)?
+    }
+}
+
+test "what a sort finds up to a document are those that come before it, with or without those of the same value" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        mixed(store, mut r, [400, 60, 130], ["red"])?
+        let b = sic.index.Batch.new()
+        for _ in 0..20 { b.delete("${r.below(590)}") }
+        let _ = store.write(b, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let docs = snapshot.documents(sic.index.Window.new(0))
+        for rule in ["n:asc", "n:desc", "m:asc", "_geoPoint(7, 9):asc", "_geoPoint(7, 9):desc", "none:asc"] {
+            let sort = sic.filter.Sort.prepare(snapshot, [rule.clone()])
+            for _ in 0..12 {
+                let last = docs[r.below(docs.len())]
+                let ties = r.below(2) == 0
+                // Of two at the same distance the later one can come first.
+                let after = [if ties { sort.order(snapshot, rule, d, last) == .Greater } else { sort.order(snapshot, rule, d, last) != .Less } for d in docs]
+                let .Some(f) = sort.no_later(snapshot, rule, last, ties) else {
+                    // Only then nothing can be left out by its value.
+                    assert ties && (rule.starts_with("_geo") || !after.any({ x => x }))
+                    continue
+                }
+                let (room, bits) = (sic.filter.Room.new(), Vec.new<u64>())
+                let _ = f.find(snapshot, sic.index.Window.new(0), mut room, mut bits)
+                for i in 0..docs.len() {
+                    let d = docs[i].to_u64()
+                    let found = bits[d >> 6] >> (d & 63) & 1 == 1
+                    assert found || after[i]
+                    if !rule.starts_with("_geo") { assert found != after[i] }
+                }
+            }
+        }
+    }
+}
+
+test "a sorted page is right when later windows are only looked through for better values" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let words = ["red apple", "red apples", "apple red", "red", "a red blue apple", "small"]
+        mixed(store, mut r, [66_000, 9000, 65_000], words)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() == 3
+        let settings = Settings.of(snapshot)
+        let rules: Vec<Vec<str>> = [
+            ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"],
+            ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"],
+            ["words", "attributeRank", "sort", "proximity"],
+            ["sort", "words", "proximity"]
+        ]
+        settings.rules = [rule.clone() for rule in rules[r.below(rules.len())]]
+        let tokenizer = settings.splitter()
+        for text in ["red", "red apple", "red ap"] {
+            let by: Vec<str> = [rule.clone() for rule in ["n:asc", "n:desc", "m:asc;n:desc", "_geoPoint(7, 9):asc", "_geoPoint(7, 9):desc;n:asc"][r.below(5)].split(";")]
+            let q = Query { q: text.clone(), sort: by.clone(), offset: [0u64, 7][r.below(2)], limit: r.below(20) + 1 }
+            q.strategy = ["last", "all"][r.below(2)].clone()
+            let filter: Option<sic.filter.Finder> = .None
+            if r.below(3) == 0 {
+                let .Some(f) = sic.filter.Filter.read("\"g != 1\"", sic.filter.Features {})? else { assert false; continue }
+                filter = .Some(f.prepare(snapshot, sic.filter.Rules.read("[\"g\"]")?)?)
+            }
+            let s: Reader<Table> = Reader { snapshot, tokenizer, columns: Table { sort: sic.filter.Sort.prepare(snapshot, by), filter } }
+            let want = with_previous(s, settings, q, 8192, Plan {}).evaluate_all(s, settings, q)
+            let got = search(s, settings, q)
+            assert told(s, got) == told(s, want)
+            assert std.num.min(got.total, settings.maximum) == std.num.min(want.total, settings.maximum)
+        }
+    }
+}
+
+test "a document that is better by a rule before the sort is found among later ones with worse values" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // What the first documents have, whose values are better, and the later ones, which cost one less by the first rule given.
+        let cases: Vec<(str, str, str)> = [
+            ("\"title\":\"red small apple\"", "\"title\":\"red apple\"", "proximity"),
+            ("\"title\":\"small\",\"body\":\"red apple\"", "\"title\":\"red apple\"", "attributeRank")
+        ]
+        for (first, later, rule) in cases {
+            let store = sic.index.Store.open(rule)?
+            defer sic.index.Store.close(move store)
+            let b = sic.index.Batch.new()
+            b.settings = .Some(sic.index.Settings { searchable: ["title", "body"], sortable: ["n"] })
+            for i in 0..70_000 { b.put(if i < 66_000 { "{\"id\":$i,\"n\":${i % 1000},$first}" } else { "{\"id\":$i,\"n\":$i,$later}" }) }
+            let _ = store.write(b, 100_000_000)?
+            let snapshot = store.snapshot()?
+            defer sic.index.Snapshot.close(move snapshot)
+            let settings = Settings.of(snapshot)
+            settings.rules = [rule.clone(), "sort"]
+            for by in ["n:asc", "n:desc"] {
+                let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, [by.clone()]) } }
+                let answer = search(s, settings, Query { q: "red apple", sort: [by.clone()], limit: 5 })
+                assert [h.doc for h in answer.hits] == (if by == "n:asc" { [66_000, 66_001, 66_002, 66_003, 66_004] } else { [69_999, 69_998, 69_997, 69_996, 69_995] })
+            }
+        }
+    }
+}
+
+test "a later document with the value of the last hit is found if it costs less by a rule after the sort" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title", "body"], sortable: ["n"] })
+        // Every second one comes first by the sort, but has the words apart. So the others are found by their words first.
+        for i in 0..70_000 {
+            b.put(if i % 2 == 1 { "{\"id\":$i,\"n\":0,\"title\":\"red small small apple\",\"body\":\"small\"}" }
+                  else { "{\"id\":$i,\"n\":${1 + i % 1000},\"title\":\"${if i == 66_000 { "" } else { "small " }}red apple\"}" })
+        }
+        let _ = store.write(b, 100_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.rules = ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]
+        let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, ["n:asc"]) } }
+        for text in ["red apple", "red apple "] {
+            let answer = search(s, settings, Query { q: text.clone(), sort: ["n:asc"], limit: 5 })
+            assert [h.doc for h in answer.hits] == [66_000, 0, 1000, 2000, 3000]
+        }
+    }
+}
+
+test "what the first of many windows have leaves out none of the later ones that belong on the page" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["title", "body"], sortable: ["n"] })
+        // Every twentieth has the words, with its number as the value. The last ones have values between those of the first.
+        for i in 0..460_000 {
+            if i >= 459_990 { b.put("{\"id\":$i,\"title\":\"red apple\",\"n\":${215 + (i - 459_990) * 20}}") }
+            else if i % 20 == 0 { b.put("{\"id\":$i,\"title\":\"red apple\",\"n\":$i}") }
+            else { b.put("{\"id\":$i,\"title\":\"small\",\"body\":\"small\"}") }
+        }
+        let _ = store.write(b, 1_000_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert often_sorted(snapshot, 23_000)
+        let settings = Settings.of(snapshot)
+        settings.rules = ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]
+        let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, ["n:asc"]) } }
+        let want: Vec<u32> = [i.to_u32() * 20 for i in 0..11]
+        for i in 0..5 { want.push(459_990 + i.to_u32()); want.push(220 + i.to_u32() * 20) }
+        for text in ["red", "red apple"] {
+            let answer = search(s, settings, Query { q: text.clone(), sort: ["n:asc"], limit: 21 })
+            assert [h.doc for h in answer.hits] == want
+        }
+    }
+}
