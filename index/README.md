@@ -426,6 +426,9 @@ The largest segment in a group must cost at most four times the rest of the grou
 together. A few edits can therefore merge with one another while leaving a large
 segment alone. A bulk load that fits can settle in one pass even with dozens of runs.
 
+Segments also stay apart if a joined one would need more than 32 bits for some of its numbers: 4 GB of keys as text or of
+counts per field, or 4,294,967,295 values in a column ([together.blood](together.blood)). They're searched together as they are.
+
 ## Dictionaries
 
 In each group of 32 spellings the lengths come first, then the letters, then the list headers, as
