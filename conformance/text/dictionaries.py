@@ -217,6 +217,17 @@ def costs(text):
     return table, classes[0], classes[1]
 
 
+def check_costs(language, table):
+    """Stops when text/lattice.blood couldn't tell two costs apart that it keeps: it has 13 bits for each class
+    of a word and 16 for a cost."""
+    for classes, where in zip(table.shape, ("after", "before")):
+        if classes > 1 << 13:
+            sys.exit(f"{language}: words have {classes} classes {where} others, more than the 8192 that text/lattice.blood can tell apart")
+    low, high = table.min(), table.max()
+    if low < -1 << 15 or high >= 1 << 15:
+        sys.exit(f"{language}: costs go from {low} to {high}, and text/lattice.blood can only keep those from -32768 to 32767")
+
+
 def add_costs(p, rests, table):
     """Adds the table as a sum: one of 127 rows for each row, one of 127 columns for each column, and
     what is left over where that isn't it."""
@@ -243,7 +254,6 @@ def add_costs(p, rests, table):
     rests.add("rare_rest", numbers(of[rare].tolist(), 2))
     rests.add("rests", numbers((values[np.argsort(number)] + (1 << 20)).tolist(), 3))
     p.add("row_least", numbers((table.min(axis=1) + (1 << 20)).tolist(), 3))
-    p.add("column_least", numbers((table.min(axis=0) + (1 << 20)).tolist(), 3))
     p.places["column_count"] = table.shape[1]
     p.places["many"] = many
     print(f"  costs {table.shape}, {rare.size / rest.size:.1%} left over, {rare.mean():.1%} of them rare")
@@ -254,6 +264,7 @@ def words_with_costs(folder, archive, language, foreign):
     charabia never puts next to those of the language."""
     of = files(folder, archive)
     table, left_class, right_class = costs(of["matrix.def"])
+    check_costs(language, table)
     rows = []
     for name in sorted(of):
         if name.endswith(".csv"):

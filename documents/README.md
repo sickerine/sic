@@ -143,6 +143,11 @@ each chunk of JSON strings. Read the same rows in the same order again with
 have exactly n rows. The caller is responsible for replaying the same data.
 Discard the trainer on error.
 
+The learner chooses its rules by about the first thousand rows it gets. If the
+sample is sorted, those are all alike, so give it row `turns.row(i)` as the `i`th
+in both passes, with `let turns = Turns.new(rows, mean_bytes)`: some from all over
+the sample first, then the others. `learn` and `learn_for` do that themselves.
+
 When reading back records from a model, pass the decoded bytes directly to
 `trainer.add_clean(bytes)?` and `trainer.replay_clean(bytes)?`, one object
 per call. Both expect validated objects with duplicate keys resolved. Reuse

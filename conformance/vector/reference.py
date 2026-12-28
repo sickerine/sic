@@ -2,20 +2,21 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
-import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 import urllib.error
 
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from engine import free_port  # noqa: E402
+
 
 @contextmanager
 def server(binary, work, *, allow_loopback=False):
     with tempfile.TemporaryDirectory(dir=work) as tmp:
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            addr = "127.0.0.1:%d" % sock.getsockname()[1]
+        addr = "127.0.0.1:%d" % free_port()
         with open(Path(tmp)/"log", "w") as log:
             proc = subprocess.Popen([binary, "--http-addr", addr, "--no-analytics",
                                      "--db-path", "db", "--max-indexing-threads", "4",
