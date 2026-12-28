@@ -134,7 +134,7 @@ fn Segment.beginnings(s: Segment, fields: [u16], bell: std.sync.WaitFlag) -> Opt
     let letters = s.letters()
     letters.retain { x => x.uses >= least }
     if bell.is_set() { return .None }
-    let work = Counting { fields: fields.to_vec(), least, splits: s.splits(letters, least, bell), joint: s.join_fields(fields, bell), apart: [] }
+    let work = Counting { fields: fields.to_vec(), least, splits: s.splits(letters, least, bell), joint: s.join_fields(fields), apart: [] }
     for k in 0..fields.len { if !work.joint.any({ j => j.parts.any({ p => p.0 == k }) }) { work.apart.push(k) } }
     if bell.is_set() { return .None }
     let done = std.tasks.par_map_dynamic(letters, 1, { x => s.count_letter(x, work, bell) })
@@ -158,12 +158,18 @@ priv struct Counting {
 
 /// The values of several fields as one number for each row, so that a row is looked at once for all of them. Each part is a field, how
 /// many numbers it has, one of them for rows without a value, and what they are multiplied by.
-priv struct Joint { parts: Vec<(u64, u64, u64)>, size: u64, codes: Vec<u16> }
+priv struct Joint {
+    parts: Vec<(u64, u64, u64)>
+    size: u64
+    codes: Vec<u16>
+    /// How many rows have each number.
+    whole: Vec<u32>
+}
 
 /// Counting by so many numbers stays in the processor's cache.
-priv const JOINT: u64 = 32768
+priv const JOINT: u64 = 65536
 
-priv fn Segment.join_fields(s: Segment, fields: [u16], bell: std.sync.WaitFlag) -> Vec<Joint> needs { std.tasks.Tasks } {
+priv fn Segment.join_fields(s: Segment, fields: [u16]) -> Vec<Joint> needs { std.tasks.Tasks } {
     let out: Vec<Joint> = []
     for k in 0..fields.len {
         let .Some(bytes) = s.column_bytes(fields[k]) else { continue }
@@ -171,25 +177,22 @@ priv fn Segment.join_fields(s: Segment, fields: [u16], bell: std.sync.WaitFlag) 
         if c.several() { continue }
         let n = c.values.to_u64() + 1
         let i = out.find_index({ j => j.size * n <= JOINT }) ?? out.len()
-        if i == out.len() { out.push(Joint { parts: [], size: 1, codes: [] }) }
+        if i == out.len() { out.push(Joint { parts: [], size: 1, codes: [], whole: [] }) }
         out[i].parts.push((k, n, out[i].size))
         out[i].size *= n
     }
-    let codes = std.tasks.par_map_dynamic(out, 1, { j =>
-        let codes = Vec.filled<u16>(s.docs.to_u64(), 0)
+    let done = std.tasks.par_map_dynamic(out, 1, { j =>
+        // A field's last number is for rows without a value, and all rows start with those.
+        let codes = Vec.filled<u16>(s.docs.to_u64(), (j.size - 1).to_u16())
         for (k, n, by) in j.parts {
             let .Some(bytes) = s.column_bytes(fields[k]) else { continue }
-            let c = Column.open(bytes)
-            for row in 0..s.docs {
-                if row % 65536 == 0 && bell.is_set() { return codes }
-                let (from, to) = c.of(row)
-                let p = if from < to { std.num.min(c.entry(from).to_u64(), n - 1) } else { n - 1 }
-                codes[row.to_u64()] += (p * by).to_u16()
-            }
+            Column.open(bytes).each_one() { row, p => if p.to_u64() < n { codes[row.to_u64()] -= ((n - 1 - p.to_u64()) * by).to_u16() } }
         }
-        codes
+        let whole = Vec.filled<u32>(j.size, 0)
+        for x in codes { whole[x.to_u64()] += 1 }
+        (codes, whole)
     })
-    for i in 0..out.len() { out[i].codes = std.mem.take(mut codes[i]) }
+    for i in 0..out.len() { out[i].codes = std.mem.take(mut done[i].0); out[i].whole = std.mem.take(mut done[i].1) }
     out
 }
 
@@ -230,32 +233,60 @@ priv fn Segment.splits(s: Segment, letters: [Letter], least: u64, bell: std.sync
 
 /// In a stretch of 65,536 rows, where one of these words directly follows another: the numbers of both words and the row.
 priv fn Segment.neighbours(s: Segment, lists: [List], from: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // Most rows have only one of them once, so their places aren't read. Then the places of each row are put next to each other.
+    let ends = Vec.filled<u32>(65537, 0)
+    for list in lists { s.each_use(list, from, { _ => true }) { row, c => ends[(row - from).to_u64() + 1] += (c.end - c.first).to_u32() } }
+    for n in mut ends { if n == 1 { n = 0 } }
+    let several = [n > 0 for n in ends]
+    for i in 1..ends.len() { ends[i] += ends[i - 1] }
+    let spots = Vec.filled<u64>(ends[65536].to_u64(), 0)
     let src = s.words()
-    let end = from.to_u64() + 65536
-    // Row, place and word.
-    let spots: Vec<u64> = []
     for k in 0..lists.len {
-        let x = BlockRows { c: lists[k].cursor(0) }
-        while x.seek(src, from) {
-            let row = x.ids[x.index]
-            if row.to_u64() >= end { break }
-            x.pick(src)
-            x.c.combined(src) { at => spots.push(((row - from).to_u64() << 48) | (at.to_u64() << 16) | k) }
-            x.index += 1
+        s.each_use(lists[k], from, { row => several[(row - from).to_u64() + 1] }) { row, c =>
+            let i = (row - from).to_u64()
+            c.combined(src) { at => spots[ends[i].to_u64()] = (at.to_u64() << 16) | k; ends[i] += 1 }
         }
     }
-    spots.sort_unstable()
-    let out: Vec<u64> = []
-    let (last, p) = (std.u64.MAX, FieldPosition {})
-    for i in 1..std.num.max(spots.len(), 1) {
-        let (x, before) = (spots[i], spots[i - 1])
-        if x >> 48 != before >> 48 || (x >> 16) != (before >> 16) + 1 { continue }
-        let row = from + (x >> 48).to_u32()
-        if x >> 48 != last { p = FieldPosition {}; last = x >> 48 }
-        // The first word of a field follows none.
-        if p.locate(s, row, ((x >> 16) & 0xffff_ffff).to_u32(), false) != 0 { out.push((before & 0xffff) << 48 | (x & 0xffff) << 32 | row.to_u64()) }
+    let (start, some) = (0u64, Vec.new<u64>())
+    for i in 0..65536u64 {
+        let end = ends[i].to_u64()
+        if end == start { continue }
+        some.clear()
+        for x in spots.view_of()[start..end] { some.push(x) }
+        start = end
+        put_in_order(mut some)
+        let p = FieldPosition {}
+        for j in 1..some.len() {
+            let (before, x) = (some[j - 1], some[j])
+            if x >> 16 != (before >> 16) + 1 { continue }
+            // The first word of a field follows none.
+            if p.locate(s, from + i.to_u32(), (x >> 16).to_u32(), false) != 0 { out.push((before & 0xffff) << 48 | (x & 0xffff) << 32 | (from.to_u64() + i)) }
+        }
     }
     out
+}
+
+/// Usually there are two or three.
+priv fn put_in_order(mut all: Vec<u64>) {
+    if all.len() > 16 { all.sort_unstable(); return }
+    for i in 1..all.len() {
+        let (x, j) = (all[i], i)
+        while j > 0 && all[j - 1] > x { all[j] = all[j - 1]; j -= 1 }
+        all[j] = x
+    }
+}
+
+/// The rows of a list that are `wanted`, in a stretch of 65,536 of them, with the cursor at each.
+priv fn Segment.each_use(s: Segment, list: List, from: u32, wanted: (u32) -> bool, visit: (u32, Cursor) -> ()) {
+    let (src, end) = (s.words(), from.to_u64() + 65536)
+    let x = BlockRows { c: list.cursor(0) }
+    while x.seek(src, from) {
+        let row = x.ids[x.index]
+        if row.to_u64() >= end { return }
+        if wanted(row) { x.pick(src); visit(row, x.c) }
+        x.index += 1
+    }
 }
 
 /// The counts of a letter and of the letter with each other one after it, in order.
@@ -269,14 +300,16 @@ priv fn Segment.count_letter(s: Segment, x: Letter, work: Counting, bell: std.sy
     if alone is .Some(list) { s.mark_rows(list, mut all) }
     for (key, uses) in x.pairs {
         if bell.is_set() { return [] }
-        if !s.may_count(alone, d.find(key.view_of()[x.key.len()..]), uses, work.least) {
+        let split = work.splits.find_index({ y => std.bytes.eq(y.0, key) })
+        let more = if split is .Some(i) { work.splits[i].1.len() } else { 0 }
+        if uses + more < work.least {
             d.prefix_lists(key) { list, _ => s.mark_rows(list, mut all) }
             continue
         }
         for i in 0..size { some[i] = 0 }
         d.prefix_lists(key) { list, _ => s.mark_rows(list, mut some) }
         for i in 0..size { all[i] |= some[i] }
-        for (split, rows) in work.splits { if std.bytes.eq(split, key) { for row in rows { some[(row >> 6).to_u64()] |= 1u64 << (row & 63) } } }
+        if split is .Some(i) { for row in work.splits[i].1 { some[(row >> 6).to_u64()] |= 1u64 << (row & 63) } }
         if ones_in(some) >= work.least { pairs.push(s.count_rows(key, some, work)) }
     }
     if ones_in(all) >= work.least { out.push(s.count_rows(x.key, all, work)) }
@@ -344,17 +377,21 @@ priv fn Segment.count_rows(s: Segment, key: [u8], bits: [u64], work: Counting) -
     for k in work.apart { out.counts[k] = s.count_column(work.fields[k], bits) }
     let tables: Vec<Vec<u32>> = [Vec.filled<u32>(j.size, 0) for j in work.joint]
     let rows: Vec<u32> = Vec.with_capacity<u32>(4096)
+    // If most rows have it, those without it are counted and taken off.
+    let most = out.rows > s.docs.to_u64() / 2
+    let (flip, last) = (if most { std.u64.MAX } else { 0u64 }, std.u64.MAX >> ((64 - (s.docs & 63)) & 63))
     let i = 0u64
     while i < bits.len {
         rows.clear()
         for k in i..std.num.min(i + 64, bits.len) {
-            let x = bits[k]
+            let x = (bits[k] ^ flip) & (if k + 1 == bits.len { last } else { std.u64.MAX })
             while x != 0 { rows.push((k * 64 + x.trailing_zeros()).to_u32()); x &= x - 1 }
         }
         for j in 0..tables.len() { count_codes(work.joint[j].codes, rows, mut tables[j]) }
         i += 64
     }
     for j in 0..tables.len() {
+        if most { for code in 0..tables[j].len() { tables[j][code] = work.joint[j].whole[code] - tables[j][code] } }
         for (k, n, by) in work.joint[j].parts {
             // The last number is for rows without a value.
             let counts = Vec.filled<u32>(n, 0)
