@@ -13,8 +13,9 @@ namespace sic.tasks
 ///
 /// Whoever holds one of the locks may take only those after it, also in what's called meanwhile, or two threads may wait
 /// for each other for good: what an index is written with, what its batch reads, busy, turn, shelf, catalog, flusher,
-/// queue, crew, asked. An index's own locks for readers come last, and the server's come before all of these. The tests
-/// run with `BLOOD_RT_LOCKDEP`, which fails one as soon as two locks were taken in both orders, even if nobody had to wait.
+/// queue, crew, asked, calls. An index's own locks for readers come last, and the server's come before all of these. The
+/// tests run with `BLOOD_RT_LOCKDEP`, which fails one as soon as two locks were taken in both orders, even if nobody had to
+/// wait.
 pub linear struct Engine {
     priv options: Options
     ledger: Ledger
@@ -23,8 +24,9 @@ pub linear struct Engine {
     busy: Shared<Mutex<Busy>>
     /// What the embedders have been asked for the current batch.
     asked: Shared<Mutex<sic.embedders.Tally>>
-    /// What webhooks are still to be told.
-    notices: Shared<std.sync.Channel<Notice>>
+    /// What webhooks are still to be told, and what wakes the threads that do it.
+    calls: Shared<Mutex<Calls>>
+    notices: Shared<std.sync.Channel<()>>
     /// What searches are about to read.
     hints: Shared<std.sync.Channel<sic.index.Upcoming>>
     /// Numbers the files of documents.
@@ -63,8 +65,9 @@ pub fn Engine.open(options: Options) -> Engine needs { std.sys.Fs, http.Client, 
     let indexes: str = "${options.dir}/indexes"
     // A manifest is only written for what the log has said. Without either, the index was never part of anything.
     let folders: Vec<(u32, bool)> = folders_in(indexes).map({ n => (n, is_there("$indexes/$n/known") || is_there("$indexes/$n/manifest")) })
-    mark_folder(options.dir)
     let ledger = Ledger.open("${options.dir}/log", folders, options.last_attempt().safe)?
+    // Not if it was refused, for then nothing was changed.
+    mark_folder(options.dir)
     let e = assembled(options, move ledger)
     errdefer Engine.close(move e)
     // Nothing is written to a new log before it's settled.
@@ -88,21 +91,22 @@ priv fn assembled(options: Options, move ledger: Ledger) -> Engine needs { std.s
     let hints = std.sync.Channel.new<sic.index.Upcoming>(16)
     Engine {
         options: options.clone(), ledger: move ledger, shelf: Shared.new_mutex(Shelf.new("${options.dir}/indexes", hints.sink())), busy: Shared.new_mutex(Busy {})
-        asked: Shared.new_mutex(sic.embedders.Tally.new()), notices: Shared.new(std.sync.Channel.unbounded<Notice>()), hints: Shared.new(move hints)
+        asked: Shared.new_mutex(sic.embedders.Tally.new()), calls: Shared.new_mutex(Calls {}), notices: Shared.new(std.sync.Channel.new<()>(CALLERS)), hints: Shared.new(move hints)
         files: Shared.new_atomic<u64>(0)
     }
 }
 
 pub fn Engine.share(e: Engine) -> Engine {
-    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), asked: e.asked.share(), notices: e.notices.share(), hints: e.hints.share(), files: e.files.share() }
+    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), asked: e.asked.share(), calls: e.calls.share(), notices: e.notices.share(), hints: e.hints.share(), files: e.files.share() }
 }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
-    let Engine { ledger, shelf, busy, asked, notices, hints, files, .. } = move e
+    let Engine { ledger, shelf, busy, asked, calls, notices, hints, files, .. } = move e
     Ledger.close(move ledger)
     Shared.release_mutex_with(move shelf) { move s => Shelf.close(move s) }
     Shared.release_mutex_with(move busy) { move _ => () }
     Shared.release_mutex_with(move asked) { move _ => () }
+    Shared.release_mutex_with(move calls) { move _ => () }
     Shared.release_with(move notices) { move c => std.sync.Channel.release(move c) }
     Shared.release_with(move hints) { move c => std.sync.Channel.release(move c) }
     Shared.release(move files)
@@ -232,6 +236,20 @@ priv fn summary(uid: u32, at: i64, job: Job, metadata: Option<str>) -> str {
 /// Makes a task of a request, and gives the body of the answer. The documents to add are in the file that `w` names, or are
 /// given if they're at most `IN_LOG` bytes and not packed.
 pub fn Engine.enqueue(e: Engine, w: Work, metadata: Option<str>, documents: [u8] = []) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let (pledge, answer) = e.propose(w, metadata, documents)?
+    e.confirm(pledge)?
+    answer
+}
+
+/// A task that's written down but may not be safe yet.
+@derive(Copy)
+pub struct Pledge { uid: u32, record: u64 }
+
+/// Waits until a task is safe. If this fails, the task isn't there and won't be, whatever became of others.
+pub fn Engine.confirm(e: Engine, p: Pledge) needs { std.sys.Fs } fails { Error } { e.ledger.confirm(p.uid, p.record)? }
+
+/// Does all of [[Engine.enqueue]] but the wait. The answer may only be given after [[Engine.confirm]].
+pub fn Engine.propose(e: Engine, w: Work, metadata: Option<str>, documents: [u8] = []) -> (Pledge, str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let work: Work = match w {
         .Add { index, file, count, primary, partial, create, new_index } => .Add {
             index: index.clone(), file: std.path.file_name(file) ?? "", count, primary: primary.clone(), partial, create, new_index
@@ -256,9 +274,10 @@ pub fn Engine.enqueue(e: Engine, w: Work, metadata: Option<str>, documents: [u8]
             sync_dir(path)?
         }
     }
-    let (uid, at, job) = e.ledger.add(metadata, body) { _, _ => Job.Do { work: work.clone() } }?
+    let (uid, record, at, job) = e.ledger.propose(metadata, body) { _, _ => Job.Do { work: work.clone() } }?
+    // The task has its documents with it now, or isn't there.
     if body.len() > 0 && documents.is_empty() { if job.file() is .Some(f) { let _ = try std.sys.Fs.remove(e.file_path(f)) } }
-    summary(uid, at, job, metadata)
+    (Pledge { uid, record }, summary(uid, at, job, metadata))
 }
 
 /// An index may be named once in a swap.

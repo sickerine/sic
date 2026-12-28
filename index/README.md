@@ -282,6 +282,39 @@ positions, `window` to get a whole union with positions at once. For a stream of
 (document, field, position) use `visit`. For distinct input words, `tagged` streams
 (document, input word index, field, position) in document order. Both advance as for `window`.
 
+### Counts of adjacent words
+
+A segment with at least 200,000 rows may have a `\0pairs` attachment after the
+word section. A missing pair says nothing. A listed pair with no rows rules out
+that order of those words. Search can always fall back to positions. Each hit
+counts places where the second word follows the first by one in the same
+field. Positions already include the gaps between array entries. Repeated words,
+fields specified by the query, alternative spellings and gaps still use positions.
+
+The writer considers distinct words in decreasing order of the product of their
+row counts. It keeps both orders for up to 14 pairs whose product divided by
+the segment's row count is at least 200,000. It stops before the first pair that
+would take more than one byte per row or 64 MiB in all. A join chooses and counts
+again on the rows that survive it. A final join has at most 7/8 of 4 GiB and
+needs at least 39 bytes per input row. At that upper bound of about 96 million
+rows, the 64 MiB limit is the tighter one. Later deletions leave the list and
+its row count alone. Readers apply the snapshot's mask of live rows.
+
+All numbers are little-endian. The first two u32s are version 1 and the number
+of ordered pairs. Unknown versions mean no lists. Each 32-byte directory entry
+has two u64 word list offsets (`docs` from the start of the word section),
+a u64 offset from the start of the attachment, then the list length in bytes
+and the number of matching rows as u32s. Entries are sorted by the two word
+offsets. The length is zero exactly when the count is zero.
+
+Each nonempty list begins with a u32 byte offset from the list and a u32 hit
+count per 65,536 local rows. Each stretch ends at the next offset or the list
+end. An empty stretch occupies no bytes. Below 4,096 hits, sorted u16 offsets
+identify the rows within the stretch. Otherwise 1,024 u64s hold their bits,
+with zeros past the last row. Then come u64s of unary counts, low bit first,
+one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
+are set. The segment's block checksums cover the whole attachment.
+
 ## Columns
 
 ```blood
@@ -375,8 +408,11 @@ the segment's number and the damaged place, so damage never gets into a new segm
 damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
 one compares its end, the checksums themselves and the starts of its directories, not the rest:
 that would mean reading the whole index. Searches don't compare anything, so a damaged segment
-can still give wrong answers or end the server. Segments written before SIC.S9.2 have no
+can still give wrong answers or end the server. Segments of SIC.SEG8 and before have no
 checksums, and a join copies what's damaged in them. Shared files and the manifest have one each.
+The lists beside exact vectors (near.blood) end with one too, but it only shows that the file belongs
+to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
+change a score, because those come from the vectors in the segment, and a join makes the lists anew.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
@@ -414,8 +450,13 @@ segment alone. A bulk load that fits can settle in one pass even with dozens of 
 ## Dictionaries
 
 In each group of 32 spellings the lengths come first, then the letters, then the list headers, as
-[dictionary.blood](dictionary.blood) describes bit by bit. In segments before SIC.S9.2 each spelling's lengths,
+[dictionary.blood](dictionary.blood) describes bit by bit. In SIC.SEG8 and before, each spelling's lengths,
 letters and list header are together. They stay readable next to new ones, and joining always writes the new layout.
+
+Lists of more than 128 rows start with skips. Each skip holds the last row, the ends of the two
+blocks and a byte bounding the word's BM25 score, as described in [lists.blood](lists.blood).
+The rounded lengths and segment totals come just before the count table, as described in
+[word_stats.blood](word_stats.blood).
 
 Damage inside a group shows only when it's read or joined: if its lengths can't be right, a search finds no more
 words in that segment.

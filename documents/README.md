@@ -77,16 +77,20 @@ Checksums detect accidental damage. They do not authenticate files.
 
 ## Record layout
 
-The model signature selects the record layout. SICDOCD is written today.
-Records of SICDOCB and SICDOCC models can only be read, and
-`prepared.writes()` says so. Without a model the first four bytes give the
-uncompressed size, as with SICDOCB. In the later layouts two bytes do, and a
-value of 65,535 introduces the full four-byte size. A body as long as the
-uncompressed size stores the original JSON. Each record ends with an
-eight-byte checksum, unless it was written through `model.unsummed()`. Such
-records need a checksum kept by the caller and the same `unsummed()` to read
-them. Damage then gives an error or wrong bytes, never more than the record's
-size says.
+The model signature selects the record layout. SICDOCE is written today.
+Records of the models SICDOCB to SICDOCD can only be read, and
+`prepared.writes()` says so. Each record ends with a checksum, the lowest two
+bytes of a hash of the others. With older models and without one it's the whole
+hash of eight bytes.
+
+Nothing says how long the JSON is until it has been read. The coder begins with
+the lowest 16 bits of the length in its state, so the reader has to end up with
+them. JSON that wouldn't get shorter is stored as it is, with a zero byte after
+it, which no compressed body ends with.
+
+Without a model the first four bytes give the uncompressed size, as with
+SICDOCB. With SICDOCC and SICDOCD two bytes do, and a value of 65,535
+introduces the full four-byte size. A body as long as that size is the JSON.
 
 The compressed body ends with a four-byte rANS state, whose high byte is
 dropped when zero. The rest of the stream consists of two-byte words, so odd
@@ -96,7 +100,8 @@ One symbol can stand for a whole object. A template has the text of an object
 that comes up often, with holes for the values that vary, which follow as
 symbols of their own. An object or list that's equal to an earlier one in the
 record is written as a copy of it. `templates.blood` describes a template's
-spelling. SICDOCB models have neither.
+spelling. A list that comes up often can have a symbol of its own too.
+SICDOCB models have none of these.
 
 Most symbols depend on what came before. Learning picks for each path the one
 path, itself or another, whose last symbol says most about the next, and keeps
@@ -109,7 +114,11 @@ the text around its digits, followed by the digits (`numbers.blood`). Where the
 first digits aren't evenly spread, as in ids and scores, learning makes them
 part of the symbol.
 
-A word that no alphabet has is spelled out. Each letter's odds depend on the
+The previous word can select a short alphabet for the next one (`pairs.blood`).
+On a miss, the writer can refer back to one of the last 64 less common
+dictionary words in the record (`known.blood`).
+
+A word that no alphabet has is spelled out. Each letter's odds depend on up to
 two before it (`letters.blood`). In older models they depend on the letter
 before, and the word's length comes first (`older.blood`).
 
@@ -140,5 +149,5 @@ the decode buffer between calls.
 
 When the sample already fits in memory, `learn_for` handles both passes. It
 takes `rows_to_learn(expected_rows)` rows evenly from the sample: 5% of the
-expected collection, but at least 5,000 and at most 200,000, or the whole
+expected collection, but at least 5,000 and at most 100,000, or the whole
 sample if that's smaller.

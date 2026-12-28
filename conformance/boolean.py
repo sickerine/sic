@@ -155,25 +155,21 @@ def check(binary, folder):
         c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "text", "notes"], "filterableAttributes": ["year", "group"], "sortableAttributes": ["year"],
                                                  "pagination": {"maxTotalHits": 100}})
         c.write("POST", path + "/documents", records)
-        # Neither counting nor sorting needs the lengths of texts.
         c.call("POST", path + "/search", dict(top, limit=0))
         c.call("POST", path + "/search", dict(top, sort=["year:asc"]))
-        assert not lengths(folder)
         c.call("POST", path + "/search", top)
-        assert lengths(folder)
         combinations(c, path, records)
         mistakes(c, path)
         pasted(c, path)
-        # Once they were made, new texts get theirs before anyone asks.
         shown(c, path)
-        before = set(lengths(folder))
         c.write("POST", path + "/documents", [dict(d, title=d["title"] + " trial") for d in records[:50]])
-        assert set(lengths(folder)) - before
         records = [dict(d, title=d["title"] + " trial") for d in records[:50]] + records[50:]
         combinations(c, path, records)
         first = c.call("POST", path + "/search", top)["hits"]
         c.write("POST", path + "/compact", {})
         assert c.call("POST", path + "/search", top)["hits"] == first
+        # The segments hold the lengths of texts, so nothing is written beside them.
+        assert not lengths(folder)
     finally:
         engine.stop()
     engine = Engine(binary, folder, "--experimental-ask")

@@ -67,6 +67,10 @@ No thread waits for a client. A connection whose request hasn't all arrived, or 
 answer, is set aside until its socket is ready again. The head of a request has 5 seconds to arrive,
 then the answer is 408. Bodies and idle connections have all the time they need.
 
+A request that makes a task is answered only once the task is safe on disk, but its thread doesn't wait for that. It
+sets the answer aside and takes the next request, while one thread at a time waits for the disk and sends all
+answers whose tasks are safe by then. So any number of uploads share a sync. If the disk refuses, the answer says so.
+
 Chats have a thread each, up to 64 at once, since they wait for a model.
 
 While all quick threads are busy, requests wait in their sockets. `--experimental-search-queue-size` limits how

@@ -107,7 +107,7 @@ priv fn Generation.full_group(st: Generation, memory: u64, broken: Vec<u64>) -> 
             let rows = m.pieces[i].docs.to_u64()
             size += rows
             largest = std.num.max(largest, rows)
-            if largest * FULL <= size { stop = i + 1 }
+            if full_enough(largest, size) { stop = i + 1 }
         }
         if stop > start { return .Some((start, stop)) }
     }
@@ -120,14 +120,20 @@ pub fn Snapshot.unmerged(s: Snapshot, memory: u64, broke_down: bool = false) -> 
     let st: view Generation = s.state
     let broken = if broke_down { broken_segments(st.dir) } else { [] }
     if st.info.sample(memory) > 0 && broken.is_empty() { return s.stored() }
-    let .Some((start, end)) = st.group(memory, broken, true) else { return 0 }
+    let .Some((start, end)) = st.group(memory, broken, true) else {
+        return if st.unlisted(memory, broken) is .Some((i, _)) { st.info.pieces[i].docs.to_u64() * 64 } else { 0 }
+    }
     let bytes = 0u64
     for i in start..end { bytes += st.info.pieces[i].bytes }
     bytes
 }
 
-/// How many segments of the same size are joined once more.
+/// How many segments of about the same size are joined once more.
 priv const FULL: u64 = 5
+
+// Allow half an input of slack so five needn't be exactly equal.
+// Each record is still copied about once per fivefold increase in size.
+priv fn full_enough(largest: u64, size: u64) -> bool { largest * (2 * FULL - 1) <= size * 2 }
 
 // The counts, their lengths and the row map stay for the whole join.
 // Keys and their sort, the largest column and the field bounds take turns.
@@ -155,7 +161,7 @@ pub fn Store.merge(s: Store, memory: u64, bell: std.sync.WaitFlag = std.sync.Wai
 /// writing. Returning false postpones the work and leaves the index unchanged.
 /// If the last process `broke_down` while it joined segments, those are left alone,
 /// and the first call fails to tell so.
-/// Joining full segments once more takes minutes and is left out without `full`.
+/// Joining full segments once more, or giving lists to those that have none, takes minutes and is left out without `full`.
 pub fn Store.merge_with_room(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, broke_down: bool = false, full: bool = true) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     s.merge_if(memory, bell, room, { => false }, broke_down, full)?
@@ -196,6 +202,10 @@ priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u
                 joining.save(s.dir)
                 try st.combine(s, start, end, memory, bell, pending)
             } else { Result<bool, Error>.Ok(false) }
+        } else if full && st.unlisted(memory, joining.broken) is .Some((i, name)) {
+            joining.now = [st.info.pieces[i].id]
+            joining.save(s.dir)
+            try st.add_lists(s.dir, i, name, room, pending)
         } else { Result<bool, Error>.Ok(false) }
     let joined = std.mem.replace(mut joining.now, [])
     if !joined.is_empty() { joining.save(s.dir) }
@@ -245,14 +255,16 @@ fn Generation.additional(st: Generation, output: u64, during_spill: u64 = 0) -> 
 // The three spools contain lists, positions and dictionary entries. They
 // disappear before vectors and the new manifest are written.
 priv fn Generation.peak(st: Generation, start: u64, end: u64, memory: u64) -> u64 needs { std.sys.Fs } {
-    let (total, words, prefix, extra) = (0u64, 0u64, 0u64, 0u64)
+    let (total, words, prefix, extra, rows) = (0u64, 0u64, 0u64, 0u64, 0u64)
     for i in start..end {
         let bounds = st.files[i].sections
         total += st.info.pieces[i].bytes + st.info.detail_bytes(st.info.pieces[i].id)
         words += bounds.end - bounds.words
         prefix += bounds.end
         extra += bounds.heads - bounds.lists
+        rows += st.info.pieces[i].docs.to_u64()
     }
+    total += pair_budget(rows)
     st.additional(total, if spill_words(words, memory) { prefix + extra } else { 0 })
 }
 
@@ -423,10 +435,15 @@ priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
     let words = columns + all
     let .Some(written) = st.combine_words(start, numbers, disjoint, mut writer, memory, bell, pending, path, mut out)? else { return .None }
     let vectors = words + written
-    if !writers.is_empty() {
-        let shapes = sic.geo.Writer.new()
-        store_attachments(writers, mut shapes, st, mut bytes, mut extra)?
+    let pairs = std.bytes.Bytes.new()
+    if live >= PAIR_MINIMUM {
+        let file = std.sys.Fs.mmap_ro_os(out.file.temp_path()) catch { e => fail io(e) }
+        defer unmap(move file)
+        pairs = piece.word_pairs(file.view_of()[words..vectors], pending)
+        if pending() { return .None }
     }
+    let shapes = sic.geo.Writer.new()
+    store_attachments(writers, mut shapes, pairs, st, mut bytes, mut extra)?
     out.write(bytes)?
     bytes.clear()
     piece.finish(mut out.sums, documents, columns, words, vectors, format, mut bytes)
@@ -441,6 +458,16 @@ fn Generation.compare(st: Generation, i: u64, from: u64, to: u64) fails { Error 
 /// Compares what a join is about to copy, unless `stream` has compared the whole input.
 fn Generation.compare_part(st: Generation, i: u64, from: u64, to: u64) fails { Error } {
     if body_end(st.files[i].file.view_of()) > FEW_BLOCKS { st.compare(i, from, to)? }
+}
+
+/// How many of the first columns with these costs can be joined at the same time. At least one.
+fn as_many(costs: [u64], memory: u64) -> u64 {
+    let (n, left) = (0u64, join_limit(memory) / 2)
+    while n < costs.len && (n == 0 || costs[n] <= left) {
+        left = left.saturating_sub(costs[n])
+        n += 1
+    }
+    n
 }
 
 // Writes the columns in the order of their fields, as many at a time as there's memory for, and returns their size.
@@ -458,14 +485,9 @@ priv fn Generation.combine_columns(st: Generation, start: u64, end: u64, runs: [
     let list = ColumnList {}
     let next = 0u64
     while next < fields.len() {
-        let some: Vec<u16> = []
-        let left = join_limit(memory) / 2
-        while next < fields.len() && (some.is_empty() || fields[next].1 <= left) {
-            some.push(fields[next].0)
-            left = left.saturating_sub(fields[next].1)
-            next += 1
-        }
-        let columns = st.join_columns(start, end, runs, some, bell)
+        let n = as_many([f.1 for f in fields.slice(next, fields.len())], memory)
+        let columns = st.join_columns(start, end, runs, [f.0 for f in fields.slice(next, next + n)], bell)
+        next += n
         if pending() { return .None }
         for c in columns {
             list.add(c.field, c.bytes.len())
@@ -528,6 +550,7 @@ priv fn Generation.combine_words(st: Generation, start: u64, numbers: [NewRows],
             writer.append(mut range)
         }
         if pending() { return .None }
+        writer.take_stats(mut plan)
         writer.finish(mut buf)
         if pending() { return .None }
         out.write(buf)?
@@ -570,6 +593,7 @@ priv fn Generation.combine_words(st: Generation, start: u64, numbers: [NewRows],
             released = rows + places
         }
     }
+    writer.take_stats(mut plan)
     let lengths = writer.finish_counts(mut buf)
     let lists = buf.len()
     out.write(buf)?
