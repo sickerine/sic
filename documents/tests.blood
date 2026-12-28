@@ -166,7 +166,8 @@ test "names and equality of a record agree with its text" (seed: u64) {
             while it.next(root) is .Some(k) { expected.push(k.key_str()) }
             assert names == expected
             for other in rows { assert m.holds(data, other)? == (json == other) }
-            let at = rng.below(data.len())
+            // Two bytes of checksum miss some damage elsewhere.
+            let at = data.len() - 1 - rng.below(2)
             data.set(at, data.byte(at) ^ 4)
             assert (try m.names(data) { _ => () }) is .Err(_)
             assert (try m.holds(data, json)) is .Err(_)
@@ -191,20 +192,49 @@ test "large objects compare escaped keys and a reader rejects cuts with fresh ch
     model.decode(data, mut out)?
     assert out.view_of().eq(rows[seed % rows.len()])
 
-    // Recompute the outer checksum so the decoder sees the damaged body.
-    let hash = std.bytes.load_u64_le(bytes, 8)
-    let end = data.len() - 8
-    let n = 4 + seed % (end - 4)
-    let sum = std.hash.wyhash(data.view_range(0, n), hash)
-    data.truncate(n)
-    data.push_u64_le(sum)
-    assert (try model.decode(data, mut out)) is .Err(_)
+    // Recompute the outer checksum so the decoder sees the damaged body. One that ends with a zero is taken for JSON.
+    data.truncate(4 + seed % (data.len() - 6))
+    let json = data.byte(data.len() - 1) == 0
+    model.seal(0, mut data)
+    assert (try model.decode(data, mut out)) is .Err(_) || json
 
     let len = 16 + seed % (bytes.len() - 16)
     bytes.truncate(len)
     let damaged = std.hash.wyhash(bytes.view_range(16, len), FORMAT)
     bytes.put_u64_le(8, damaged)
     assert (try Model.open(bytes)) is .Err(_)
+}
+
+// Check the contents of the model independently of its outer checksum.
+priv fn rejected(mut book: std.bytes.Bytes) -> bool {
+    let hash = std.hash.wyhash(book.view_range(16, book.len()), FORMAT)
+    book.put_u64_le(8, hash)
+    (try Prepared.read(book)) is .Err(.Model)
+}
+
+test "unknown word history flags are rejected" (seed: u64) {
+    let book = learn(["{\"a\":\"one two\"}"])?
+    for bit in 1..16 {
+        book.put_u16_le(16 + directory(WORD) + 26, ((1u64 << bit) | (seed & 1)).to_u16())
+        assert rejected(mut book)
+    }
+}
+
+test "a word is found again at its last place among the last ones" (seed: u64) {
+    let random = seed
+    let known = 1 + next(mut random, 400)
+    let h = Repeats {}
+    let all: Vec<u64> = []
+    for _ in 0..2000 {
+        if next(mut random, 200) == 0 { h.start(); all.clear() }
+        let word = TEXT + 7 * next(mut random, known)
+        let expected: u64 = 0
+        for back in 1..std.num.min(HISTORY, all.len()) + 1 {
+            if all[all.len() - back] == word { expected = AGAIN + back - 1; break }
+        }
+        assert h.find(word) == expected
+        all.push(word)
+    }
 }
 
 test "the first occurrence orders a key and the last supplies its value" (seed: u64) {
@@ -676,6 +706,7 @@ test "more words than the first alphabet has read back, and prepared symbols fin
     let rows: Vec<str> = []
     for i in 0..5000 {
         let row: str = "{\"id\":$i,\"text\":\""
+        let tail: str = ""
         for _ in 0..8 {
             // A few words are often followed by one of three, and the others come some three times each.
             let first = next(mut random, 300)
@@ -683,13 +714,28 @@ test "more words than the first alphabet has read back, and prepared symbols fin
             row.push(" ")
             spell((first * 31 + next(mut random, 3)) % 300, mut row)
             row.push(" ")
-            spell(300 + next(mut random, 12000), mut row)
+            spell((first * 53 + next(mut random, 2)) % 300, mut row)
+            row.push(" ")
+            let rare = 300 + next(mut random, 12000)
+            spell(rare, mut row)
+            spell(rare, mut tail)
+            tail.push(" ")
             row.push(". ")
         }
-        row.push("\"}")
+        // Ends in a word that often has the same ones behind it, which has to be forgotten in the next text.
+        row.push("\",\"last\":\"")
+        for i in 0..3 {
+            let first = next(mut random, 300)
+            if i > 0 { row.push(" ") }
+            spell(first, mut row)
+            row.push(" ")
+            spell((first * 31 + next(mut random, 3)) % 300, mut row)
+        }
+        row.push("\",\"again\":\"$tail\"}")
         rows.push(move row)
     }
-    let m = Model.open(learn_for(rows.view_of()[..4900], 1000000)?)?
+    let book = learn_for(rows.view_of()[..4900], 1000000)?
+    let m = Model.open(book)?
     let symbols = Symbols.new()
     symbols.prepare(m, 1 << 40)
     let writer = Encoder.new()
@@ -704,7 +750,15 @@ test "more words than the first alphabet has read back, and prepared symbols fin
         assert record.view_of().eq(expected)
         m.decode(record, mut out)?
         assert out.view_of().eq(row)
+        // The skipped text can hold words the selected field refers to.
+        assert m.field(record, "again", mut out)?
+        assert out.view_of().eq(std.json.Cursor.new(row).field("again")?.raw()?)
     }
+    // The words that say how far back another one is mean nothing without the flag for them.
+    let flags = 16 + directory(WORD) + 26
+    assert word16(book, flags) == REPEATS
+    book.put_u16_le(flags, 0)
+    assert rejected(mut book)
 }
 
 // An object that says the same whenever its id comes up, but for its score, a note and the name of the row it's in.
@@ -788,6 +842,66 @@ test "objects that repeat can be read back whole and field by field" (seed: u64)
     assert size * 10 < whole
 }
 
+priv fn names(what: str, from: u64, step: u64, n: u64) -> str {
+    let out = "["
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push("\"$what ${from + i * step}\"")
+    }
+    out.push("]")
+    out
+}
+
+// Two lists that mostly come from a dozen, a value from inside the first, and often the second once more. Then pairs of
+// such lists where each value of the second goes with one of the first.
+priv fn listed(i: u64, mut random: u64) -> str {
+    let k = next(mut random, if next(mut random, 5) == 0 { 1000 } else { 12 })
+    let tags = next(mut random, if next(mut random, 5) == 0 { 1000 } else { 12 })
+    let second = names("The name", tags, 1 + tags % 5, 2 + tags % 6)
+    let again: str = if next(mut random, 3) == 0 { "[]" } else { second.clone() }
+    let pairs: str = ""
+    for j in 0..1 + next(mut random, 4) {
+        let p = 5000 + next(mut random, if next(mut random, 3) == 0 { 1000 } else { 12 })
+        if j > 0 { pairs.push(",") }
+        pairs.push("{\"places\":${names("A place", p, 1 + p % 7, 2 + p % 6)},\"signs\":${names("Sign", p, 1 + p % 7, 2 + p % 6)}}")
+    }
+    "{\"kinds\":${names("The name", 2000 + k, 1 + k % 7, 2 + k % 6)},\"first\":\"The name ${2000 + k}\",\"tags\":$second,\"again\":$again,\"pairs\":[$pairs],\"end\":$i}"
+}
+
+test "lists that come up often read back whole and field by field" (seed: u64) {
+    let random = seed
+    let sample: Vec<str> = []
+    for i in 0..600 { sample.push(listed(i, mut random)) }
+    let m = Model.open(learn_for(sample, 1000000)?)?
+    // There are no objects that a template could stand for.
+    let flags: u64 = 0
+    for path in PATHS..word32(m.bytes, 0) { flags |= word16(m.bytes, directory(path) + 18) }
+    assert flags & TEMPLATES != 0
+    let symbols = Symbols.new()
+    symbols.prepare(m, 1000000)
+    let writer = Encoder.new()
+    let record = std.bytes.Bytes.new()
+    let expected = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for i in 0..100 {
+        let row = listed(i, mut random)
+        record.clear()
+        expected.clear()
+        writer.encode(m, symbols, row, mut record)?
+        m.encode_clean(row, mut expected)?
+        assert record.view_of().eq(expected)
+        m.decode(record, mut out)?
+        assert out.view_of().eq(row)
+        for key in ["kinds", "first", "tags", "again", "pairs", "end"] {
+            let value = std.json.Cursor.new(row).field(key)?.raw()?
+            assert m.field(record, key, mut out)? && out.view_of().eq(value)
+            let pick = Selection.new([key.clone()])
+            m.fields(record, mut pick, mut out)?
+            assert out.view_of().eq("{\"$key\":${value.to_str() ?? ""}}")
+        }
+    }
+}
+
 test "records either side of the short length limit keep their fields" (seed: u64) {
     let bytes = learn(["{\"s\":\"short\"}", "{\"s\":\"longer\"}"])?
     let record = std.bytes.Bytes.new()
@@ -831,7 +945,21 @@ test "a model learns from the whole sample when it's longer than needed" (seed: 
     assert record.len() < phrase.len()
 }
 
-test "a damaged record without a checksum gives an error or something no longer than it says" (seed: u64) {
+test "a record that says another length than it has is refused" (seed: u64) {
+    let row = "{\"s\":\"some $seed words and ${seed * 7} more\"}"
+    let m = Model.open(learn([row.clone(), "{\"s\":\"words\"}"])?)?
+    let encoder = Encoder.new()
+    let record = std.bytes.Bytes.new()
+    encoder.encode(m, Symbols.new(), row, mut record)?
+    for more in [0u64, 1, 256] {
+        let same = std.bytes.Bytes.new()
+        Writer { codes: encoder.codes.clone() }.finish(row.len() + more, mut same)
+        m.seal(0, mut same)
+        assert (try m.decode(same, mut record)) is .Ok(_) == (more == 0)
+    }
+}
+
+test "a damaged record with a fresh checksum gives an error or other bytes" (seed: u64) {
     let random = seed
     let rows: Vec<str> = []
     for i in 0..200 {
@@ -845,7 +973,7 @@ test "a damaged record without a checksum gives an error or something no longer 
         rows.push(move row)
     }
     let bytes = learn_for(rows, 1000000)?
-    let m = Model.open(bytes)?.unsummed()
+    let m = Model.open(bytes)?
     let record = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
     let pick = Selection.new(["last", "many", "number"])
@@ -856,17 +984,16 @@ test "a damaged record without a checksum gives an error or something no longer 
         assert out.view_of().eq(row)
         for _ in 0..30 {
             let damaged = std.bytes.Bytes.new()
-            damaged.push_bytes(record)
+            damaged.push_bytes(record.view_range(0, record.len() - 2))
             for _ in 0..1 + next(mut random, 4) {
                 let at = next(mut random, damaged.len())
                 damaged.set(at, next(mut random, 256).to_u8())
             }
             if next(mut random, 4) == 0 { damaged.truncate(next(mut random, damaged.len() + 1)) }
-            let most = record.len() + if damaged.len() < 2 { 0u64 } else { word16(damaged, 0) }
-            if damaged.len() >= 6 && word16(damaged, 0) == 65535 { most += word32(damaged, 2) }
-            if (try m.decode(damaged, mut out)) is .Ok(_) { assert out.len() <= most }
-            if (try m.field(damaged, "again", mut out)) is .Ok(_) { assert out.len() <= most }
-            if (try m.fields(damaged, mut pick, mut out)) is .Ok(_) { assert out.len() <= most + 32 }
+            m.seal(0, mut damaged)
+            if (try m.decode(damaged, mut out)) is .Ok(_) { assert out.len() <= LIMIT }
+            if (try m.field(damaged, "again", mut out)) is .Ok(_) { assert out.len() <= LIMIT }
+            if (try m.fields(damaged, mut pick, mut out)) is .Ok(_) { assert out.len() <= LIMIT }
         }
     }
 }
@@ -891,7 +1018,7 @@ test "any word can be spelled out and read back" (seed: u64) {
     let w = Writer { codes: [] }
     for word in words { w.spell(b, word) }
     let data = std.bytes.Bytes.new()
-    w.finish(mut data)
+    w.finish(0, mut data)
     let r = reader(data, 0)?
     let out = std.bytes.Bytes.new()
     for word in words {

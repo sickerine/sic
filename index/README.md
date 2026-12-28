@@ -27,7 +27,8 @@ store. A snapshot and its segment views must stay together with any cursors made
 - `Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false) -> Store` is for a caller with a log of its own, and spares
   small commits their four syncs. After each write and each `merge` that did something, `store.records()` returns what
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
-  records needless. Give all others back in order when you open the index again. `store.settle()` makes it safe
+  records needless. Give all others back in order when you open the index again, for most only say what changed since
+  the one before. `store.settle()` makes it safe
   without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
   close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
