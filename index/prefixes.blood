@@ -12,26 +12,22 @@ namespace sic.index
 // An odd one points to a u32 end index per 65,536 rows, then the low 16 bits
 // of the matching rows. Only read the pages which overlap the window.
 
-priv struct Bounds {
-    low: u32 = 0
-    high: u32 = 0
-    second: u32 = 0
-    rest: u32 = 0
-}
-
 struct PrefixPlan {
     stats: WordStats = WordStats {}
     impact: Impact = Impact.new(0)
     field: u16 = 0
     groups: u64 = 0
+    /// A bit for each of a row's fields that has only one word. The last bit stands for the eighth and all later fields. The
+    /// reader checks the actual word counts on the selected documents before ranking.
     singles: Vec<u8> = []
     letters: Vec<u32> = []
-    bounds: Vec<Bounds> = []
-    starts: Vec<u32> = []
+    /// Whether several fields are searchable, and then where they start in each row.
+    several: bool = false
+    fields: RowFields = RowFields {}
 }
 
 fn PrefixPlan.same_fields(plan: PrefixPlan, field: u16, single: bool) -> bool {
-    field == plan.field && single == plan.bounds.is_empty()
+    field == plan.field && single != plan.several
 }
 
 // Every field takes at least one byte in the counts stream. The merge
@@ -87,12 +83,9 @@ fn WordWriter.plan_rows(mut w: WordWriter, settings: Settings, names: [str], row
     }
     let letters = !fields.is_empty() && rows >= 128 && n != 0
     if letters { plan.choose(rows, w.prefixes.planes, n, sample) }
-    // Combined positions lay the fields end to end. Keep the common
-    // two-field case inline and use a zero-terminated run for the others.
     if letters {
         plan.singles = Vec.with_capacity<u8>(rows)
-        plan.starts.push(0)
-        if fields.len() > 1 { plan.bounds = Vec.with_capacity<Bounds>(rows) }
+        plan.several = fields.len() > 1
     }
     let row: Vec<Count> = []
     for i in 0..rows {
@@ -101,8 +94,9 @@ fn WordWriter.plan_rows(mut w: WordWriter, settings: Settings, names: [str], row
         for c in row { words += c.words }
         plan.stats.add(words)
         w.order.add(row)
-        if letters { plan.add(row, fields.len() > 1) }
+        if letters { plan.add(row) }
     }
+    plan.fields.close()
     plan.prepare_impact()
     plan
 }
@@ -131,29 +125,15 @@ priv fn PrefixPlan.choose(mut plan: PrefixPlan, rows: u64, planes: u64, n: u64, 
     plan.letters.sort()
 }
 
-/// Notes where the fields of the next row start.
-priv fn PrefixPlan.add(mut plan: PrefixPlan, row: [Count], several: bool) {
-    let bounds = Bounds {}
-    let start: u32 = 0
+priv fn PrefixPlan.add(mut plan: PrefixPlan, row: [Count]) {
     let singles: u8 = 0
     let mask: u8 = 1
     for c in row {
         if c.words == 1 { singles |= mask }
         if mask < 128 { mask <<= 1 }
-        if c.field == plan.field { bounds.low = start; bounds.high = start + c.span }
-        if start != 0 {
-            if bounds.second == 0 {
-                bounds.second = start
-            } else {
-                if bounds.rest == 0 { bounds.rest = plan.starts.len().to_u32() }
-                plan.starts.push(start)
-            }
-        }
-        start += c.span
     }
-    if bounds.rest != 0 { plan.starts.push(0) }
     plan.singles.push(singles)
-    if several { plan.bounds.push(bounds) }
+    if plan.several { plan.fields.add(row, plan.field) }
 }
 
 priv const PREFIX_HITS: u64 = 128
@@ -196,30 +176,8 @@ struct Prefixes {
 }
 
 @inline
-priv fn PrefixPlan.starts_here(plan: PrefixPlan, b: Bounds, pos: u32) -> bool {
-    if pos == 0 || pos == b.second { return true }
-    let j = b.rest.to_u64()
-    if j != 0 {
-        while plan.starts[j] != 0 && plan.starts[j] < pos { j += 1 }
-        return plan.starts[j] == pos
-    }
-    false
-}
-
-// The last bit represents the eighth and all later fields. The reader
-// checks the actual word counts on the selected documents before ranking.
-priv fn PrefixPlan.single(plan: PrefixPlan, row: u64, pos: u32) -> bool {
-    let singles = plan.singles[row]
-    if singles == 0 || plan.bounds.is_empty() { return singles != 0 }
-    let b = plan.bounds[row]
-    if b.second == 0 || pos < b.second { return singles & 1 != 0 }
-    let mask = 2u8
-    let j = b.rest.to_u64()
-    while j != 0 && mask < 128 && plan.starts[j] != 0 && plan.starts[j] <= pos {
-        mask <<= 1
-        j += 1
-    }
-    singles & mask != 0
+priv fn PrefixPlan.single(plan: PrefixPlan, row: u64, index: u32) -> bool {
+    plan.singles[row] & (1u8 << std.num.min(index, 7).to_u8()) != 0
 }
 
 // A whole field may have its only indexed word at a nonzero position.
@@ -228,9 +186,9 @@ priv fn PrefixPlan.single(plan: PrefixPlan, row: u64, pos: u32) -> bool {
 fn Prefixes.exclusions(mut p: Prefixes, plan: PrefixPlan, word: [u8], known: u8, base: u64,
     gaps: [u32], ends: [u64], steps: [u32]) -> u8 {
     let key = if p.covered { 0u32 } else { literal_key(word) }
-    let flags = if plan.bounds.is_empty() { NO_FIRST } else { NO_WHOLE | NO_FIRST }
+    let flags = if !plan.several { NO_FIRST } else { NO_WHOLE | NO_FIRST }
     if known == flags && key == 0 { return flags }
-    if plan.bounds.is_empty() && key == 0 {
+    if !plan.several && key == 0 {
         let first: u64 = 0
         for end in ends {
             if steps[first] == 0 { return 0 }
@@ -246,26 +204,27 @@ fn Prefixes.exclusions(mut p: Prefixes, plan: PrefixPlan, word: [u8], known: u8,
         let pos = steps[i]
         let zero = false
         let only = false
-        if plan.bounds.is_empty() {
+        if !plan.several {
             zero = pos == 0
             only = plan.singles[row] != 0
             if zero { flags &= ~NO_FIRST }
             i = ends[j]
         } else if i + 1 == ends[j] {
-            let b = plan.bounds[row]
-            if pos == b.low && pos < b.high { flags &= ~NO_FIRST }
-            only = plan.single(row, pos)
-            if key != 0 { zero = plan.starts_here(b, pos) }
+            let at = plan.fields.find(row, pos)
+            zero = pos == at.start
+            if zero && at.main { flags &= ~NO_FIRST }
+            only = plan.single(row, at.index)
             i += 1
         } else {
-            let b = plan.bounds[row]
             let first = false
+            let at = Found {}
             pos = 0
             while i < ends[j] {
                 pos += steps[i]
-                if pos >= b.low && pos < b.high { first = true }
-                if plan.starts_here(b, pos) { zero = true }
-                if plan.single(row, pos) { only = true }
+                if pos >= at.end { at = plan.fields.find(row, pos) }
+                if at.main { first = true }
+                if pos == at.start { zero = true }
+                if plan.single(row, at.index) { only = true }
                 i += 1
             }
             if first && zero { flags &= ~NO_FIRST }
@@ -352,7 +311,7 @@ fn Prefixes.add(mut p: Prefixes, plan: PrefixPlan, word: [u8], uses: [u64]) {
     let key = plan.letters[p.next]
     let groups = plan.groups
     if p.entries.is_empty() || p.entries[p.entries.len() - 1].letter != key {
-        let planes = if plan.bounds.is_empty() { 2u64 } else { 3u64 }
+        let planes = if plan.several { 3u64 } else { 2u64 }
         p.entries.push(Prefix { letter: key, bits: Vec.filled<u64>(groups * planes, 0) })
     }
     let last = p.entries.len() - 1
@@ -363,13 +322,11 @@ fn Prefixes.add(mut p: Prefixes, plan: PrefixPlan, word: [u8], uses: [u64]) {
         let slot = row >> 6
         let bit = 1u64 << (row & 63)
         p.entries[last].bits[slot] |= bit
-        if plan.bounds.is_empty() {
-            if pos == 0 { p.entries[last].bits[groups + slot] |= bit }
-        } else {
-            let b = plan.bounds[row]
-            if plan.starts_here(b, pos) { p.entries[last].bits[groups + slot] |= bit }
-            if pos >= b.low && pos < b.high { p.entries[last].bits[2 * groups + slot] |= bit }
-        }
+        if plan.several {
+            let at = plan.fields.find(row, pos)
+            if pos == at.start { p.entries[last].bits[groups + slot] |= bit }
+            if at.main { p.entries[last].bits[2 * groups + slot] |= bit }
+        } else if pos == 0 { p.entries[last].bits[groups + slot] |= bit }
     }
 }
 
