@@ -1,0 +1,107 @@
+#!/bin/bash
+# Compares sic with Meilisearch 1.60.1 on a machine of its own, such as a node of a cluster, and only counts what's right and wrong.
+#
+#   batch.sh random [SEED]    random settings, documents and searches: everything, marks, federated, chosen fields, stop words
+#   batch.sh large [SEED]     sorts, distinct values and changes of settings in indexes of 200,000 documents
+#
+# Goes on with SEED, SEED + 1, … until $MINUTES are over (60), prints a summary and ends with 1 if something new differs. The same
+# command again goes on where the last one stopped, and once the time is over it only takes the summary from what's there.
+#
+#   RESULTS                       where the programs and the results stay, a few files: ~/.cache/sic-conformance/batch
+#   TMPDIR                        for databases, which are gone afterwards: a disk of the machine itself
+#   CORES                         how many cores to use, otherwise all. Each needs 1 to 2 GB of memory
+#   CASES                         how many cases a round of `random` has, 100. Fewer end sooner, for a trial
+#   MEILISEARCH_BINARY, SIC_BINARY    programs to take. Otherwise it downloads Meilisearch, and builds sic
+#   COMMIT                        which one this is, if there's neither git nor a commit that's checked out by its number
+#
+# Needs x86-64 with AVX2, Python 3.9, curl and a glibc that Meilisearch's program starts with, which is 2.39. Building sic takes the Blood
+# in the PATH if it's the version that sic is built with, and otherwise downloads it.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+job=${1:-help} seed=${2:-1} began=$SECONDS
+case $job in random) kinds="everything marks federated fields stop-words";; large) kinds="sorts distinct";; *) sed -n '2,19p' "$0"; exit 2;; esac
+results=${RESULTS:-~/.cache/sic-conformance/batch}; mkdir -p "$results"; results=$(cd "$results" && pwd)
+commit=${COMMIT:-$(git rev-parse HEAD 2>/dev/null || grep -xE '[0-9a-f]{40}' .git/HEAD)} || { echo "say with COMMIT which commit this is" >&2; exit 2; }
+real=${MEILISEARCH_BINARY:-$results/meilisearch-1.60.1} sic=${SIC_BINARY:-$results/sic-$commit}
+cores=${CORES:-$(nproc)} out=$results/$job-$seed-${commit:0:12}
+mkdir -p "$out/new"; touch "$out/done" "$out/known"
+TMPDIR=$(mktemp -d); trap 'rm -rf "$TMPDIR"' EXIT; trap 'exit 143' INT TERM
+# Neither program should take all threads and most of the memory of a large machine.
+export TMPDIR SIC_CONFORMANCE_DIR=$TMPDIR PYTHONDONTWRITEBYTECODE=1 MEILI_MAX_INDEXING_THREADS=2 MEILI_MAX_INDEXING_MEMORY=1GiB sic real out
+
+if [ ! -x "$real" ]; then
+  curl -fsSL --retry 3 -o "$TMPDIR/real" https://github.com/meilisearch/meilisearch/releases/download/v1.60.1/meilisearch-linux-amd64
+  chmod +x "$TMPDIR/real"; mv "$TMPDIR/real" "$real"
+fi
+[ "$("$real" --version)" = "meilisearch 1.60.1" ] || { echo "$real isn't a Meilisearch 1.60.1 that starts here" >&2; exit 2; }
+if [ ! -x "$sic" ]; then
+  version=$(grep -oP 'toolchain: "\K[^"]+' workspace.blood)
+  if [[ $(blood --version 2>/dev/null) != "blood $version"* ]]; then
+    curl -fsSL --retry 3 -o "$TMPDIR/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
+    # The checksum that the checks on GitHub use.
+    echo "$(grep -oP "BLOOD_SHA256:.*\|\| '\K[0-9a-f]{64}" .github/workflows/checks.yml)  $TMPDIR/blood.tar.gz" | sha256sum -c >&2
+    mkdir "$TMPDIR/blood"; tar -C "$TMPDIR/blood" -xzf "$TMPDIR/blood.tar.gz"; PATH=$TMPDIR/blood:$PATH
+  fi
+  { BLOOD_CACHE_DIR=$TMPDIR/cache blood pkg fetch && BLOOD_CACHE_DIR=$TMPDIR/cache blood build --release sic.server.main -o "$TMPDIR/sic"; } >&2
+  mv "$TMPDIR/sic" "$sic"; rm -rf "$TMPDIR/cache"
+fi
+
+"$sic" --version > /dev/null || { echo "$sic doesn't start here" >&2; exit 2; }
+
+# One comparison, such as marks-7. It's one line of `done` in the end, and leaves files only if something new differs.
+compare() {
+  local kind=${1%-*} number=${1##*-} far=german,chinese,japanese,korean,thai,arabic,hebrew more=() log=$TMPDIR/$1.txt found=$TMPDIR/$1.found code=0 asked new
+  grep -q "^$1 " "$out/done" && return
+  case $kind in
+    everything) more=(--skip german);;
+    marks) more=(--often attributesToHighlight,attributesToCrop,showMatchesPosition --skip german,_geojson);;
+    federated) more=(--often federation,facetsByIndex,rankingScoreThreshold --skip $far);;
+    fields) more=(--often attributesToSearchOn,matchingStrategy --skip $far);;
+    stop-words) more=(--often stopWords,separatorTokens,nonSeparatorTokens,dictionary --skip $far);;
+  esac
+  mkdir "$found"
+  case $kind in
+    sorts) python3 conformance/large.py "$sic" "$real" --seed "$number" --out "$found/differences.json";;
+    distinct) python3 conformance/filter/distinct.py "$sic" "$real" 1 200000 300 "$number";;
+    *) python3 conformance/compare.py "$sic" --real "$real" --seed "$1" --cases "${CASES:-100}" --jobs 2 --each 99 --failures 99 --any-time --out "$found" "${more[@]}";;
+  esac > "$log" 2>&1 || code=$?
+  # How many were asked and how many differ in a new way, from the last lines of each program.
+  case $kind in
+    sorts) read -r asked new <<< "$(sed -nE 's/^seed [0-9]+: ([0-9]+) searches.* hits, ([0-9]+) differ;.*/\1 \2/p' "$log")";;
+    distinct) read -r asked new <<< "$(sed -nE 's/^([0-9]+) questions on .*, ([0-9]+) differ$/\1 \2/p' "$log")";;
+    *) asked=$(sed -nE 's/^seed .* cases with ([0-9]+) requests .*/\1/p' "$log"); new=$(sed -nE 's/^ *([0-9]+)  new$/\1/p' "$log")
+       sed -nE "s/^ *([0-9]+)  known: /\1 $kind /p" "$log" >> "$out/known";;
+  esac
+  if [ -z "$asked" ] || [ -z "$new" ]; then asked=0 new=broken; fi
+  if [ $new != 0 ]; then mkdir -p "$out/new/$1"; cp -r "$log" "$found/." "$out/new/$1"; fi
+  echo "$1 $asked $new" >> "$out/done"; rm -rf "$log" "$found"
+}
+export -f compare
+
+# One of `random` keeps less than a core busy, and one of `large` about two while it loads.
+at_once=$cores; [ $job = random ] || at_once=$((cores > 3 ? cores / 2 : 1))
+# A comparison that's cut off starts again next time.
+left=$((${MINUTES:-60} * 60 - (SECONDS - began)))
+[ $left -lt 1 ] || for ((i = seed; i < seed + 10000; i++)); do for kind in $kinds; do echo "$kind-$i"; done; done |
+  timeout -k 20 $left xargs -P $at_once -I{} bash -c 'compare {}' 2>> "$TMPDIR/stopped" || true
+
+{
+  echo "$job from seed $seed: sic $commit, $("$real" --version), $cores cores"
+  echo
+  awk -v kinds="$kinds" '{ k = $1; sub(/-[0-9]+$/, "", k); runs[k]++; asked[k] += $2; if ($3 == "broken") broken[k]++; else new[k] += $3 }
+    FILENAME == ARGV[1] { next }
+    END { printf "%-12s %8s %12s %6s %12s\n", "kind", "rounds", "replies", "new", "did not run"; n = split(kinds, order, " ")
+      for (i = 1; i <= n; i++) { k = order[i]; printf "%-12s %8d %12d %6d %12d\n", k, runs[k], asked[k], new[k], broken[k] } }' /dev/null "$out/done"
+  if [ -s "$out/known" ]; then
+    printf '\nKnown differences, which are no failures:\n'
+    awk '{ n = $1; $1 = $2 = ""; sub(/^ +/, ""); known[$0] += n } END { for (k in known) printf "%6d  %s\n", known[k], substr(k, 1, 110) }' "$out/known" | sort -rn | head -n 15
+  fi
+  if grep -qv ' 0$' "$out/done"; then
+    printf '\nWhat differs in a new way, all of it in %s:\n' "$out/new"
+    for one in $(grep -v ' 0$' "$out/done" | cut -d ' ' -f 1 | head -n 8); do echo "== $one"; head -n 12 "$out/new/$one/$one.txt" | cut -c 1-240; done
+  fi
+} > "$out/summary.txt"
+head -c 5600 "$out/summary.txt"
+failed=$(awk '$3 != 0' "$out/done" | wc -l)
+[ -s "$out/done" ] || { echo "NOTHING RAN"; exit 2; }
+if [ "$failed" = 0 ]; then echo; echo "RIGHT: nothing new differs"; else echo; echo "WRONG: $failed rounds have something new or did not run"; exit 1; fi
