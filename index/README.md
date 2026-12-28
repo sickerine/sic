@@ -346,12 +346,14 @@ server, and a join copies the damage. Shared files and the manifest have one.
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
 A table cannot change while any lists depend on it. Each detail file belongs
-to one segment and is published in the same manifest with its checksum.
+to one segment and is published in the same manifest with its checksum, which
+covers those of its blocks. Opening it doesn't read the rest.
 A small commit leaves its syncs to the caller's log too, and room for a
 merge counts it. Segments with such lists start with SEV8 and NUV8, which
 older versions refuse to open; all others are as they were.
 Updates with unchanged text reuse both records. A merge drops removed
-rows in both files in the same order. For these vectors the document
+rows in both files in the same order, and gives a segment that outgrew the
+shared lists its own. For these vectors the document
 reader returns empty component lists internally. The server regenerates
 the actual values from the stored document only when requested.
 `s.attachment(name)` on the snapshot borrows the shared table. Its bytes and
