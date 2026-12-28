@@ -425,6 +425,20 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.40 s, against 0.09 s in Meilisearch, and 3 passed sic's limit of 1.5 s.
 
+<!-- facet_search -->
+Looking for values of a field with `/facet-search`, here for authors by what's typed of a name. sic f09f530d and Meilisearch 1.60.1, 2026-12-28, files in memory, on 16 threads, one search at a time in turns. Median in milliseconds. Both give the same replies.
+
+| typed | 40,000 papers, Meilisearch | 40,000 papers, sic | 0.3M papers, Meilisearch | 0.3M papers, sic |
+|---|---:|---:|---:|---:|
+| `smith` | 0.98 | **0.77** | 1.91 | **1.52** |
+| `smith j` | 1.05 | **0.81** | 1.76 | **1.27** |
+| `jonhson` | 1.04 | **0.86** | 1.8 | **1.39** |
+| `christopher` | 1.86 | 2.13 | 5.84 | **4.09** |
+| `wang` | 0.96 | **0.5** | 2.29 | **1.64** |
+| `s` | 8.91 | **4.02** | 68.5 | **20.4** |
+| nothing | 43.4 | **18.7** | 453 | **35.9** |
+<!-- end -->
+
 ### Other engines, 31,944 movies
 
 16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory. sic b48bcbf8, 26 and 27 December 2026.
