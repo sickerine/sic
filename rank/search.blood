@@ -2,6 +2,8 @@ namespace sic.rank
 
 struct Page {
     interrupted: bool = false
+    /// Time ran out for a search with `distinct`, after which what's on the page is right as far as it goes.
+    late: bool = false
     replay: bool = false
     removed: Set<u32> = Set.new<u32>()
     rejected: Vec<Vec<Cut>> = []
@@ -422,12 +424,13 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
 }
 
 /// The columns alone can answer a placeholder or sort an intersection of
-/// quoted words. With `all` also return what finds the documents that count.
-fn listed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64, all: bool) -> Option<(Answer, Option<sic.filter.Finder>)> {
+/// quoted words. With `all` also return what finds the documents that count. With `any` whatever the words are, and without a sort too.
+fn listed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64, all: bool, any: bool = false) -> Option<(Answer, Option<sic.filter.Finder>)> {
     let placeholder = parsed.parts.is_empty()
     if placeholder {
-        if !parsed.negatives.is_empty() || !plain_order(settings, q) { return .None }
-    } else if !parsed.required_words(settings, q) { return .None }
+        // Without words it doesn't matter which fields they'd be looked for in, or where they'd have to be typed right.
+        if !parsed.negatives.is_empty() || q.threshold.is_some() { return .None }
+    } else if !any && !parsed.required_words(settings, q) { return .None }
     let order = rules(settings, q, placeholder)
     let places: u64 = 0
     for rule in order {
@@ -438,7 +441,7 @@ fn listed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
     let page = Page.new(s, q, settings.maximum)
     let among: Option<Vec<Vec<u64>>> = .None
     if !placeholder {
-        if order.is_empty() || places != 0 || page.limit == 0 { return .None }
+        if (order.is_empty() && !any) || places != 0 || page.limit == 0 { return .None }
         let .Some(disk) = Source.disk(s) else { return .None }
         among = .Some(found(s, disk, settings, q, parsed, start, true))
     }
@@ -472,6 +475,7 @@ fn from_plan<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity:
     let order = rules(settings, q, plan.count == 0)
     let words = anchors(s, plan, graph)
     if plan.words.len() > 8 && !settings.by_attribute && !q.tells_typos_apart(settings, order, plan.count) { plan.compact() }
+    plan.list_uses()
     Search { start, anchors: words, plan, initial: graph, order, capacity }
 }
 
@@ -507,6 +511,7 @@ fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parse
             plain.threshold = .None
             let (same, found) = matching_kept(s, settings, plain, parsed, start, emit)
             answer.total = same.total
+            answer.degraded = same.degraded
             return (answer, found)
         }
     }
@@ -596,6 +601,9 @@ fn Search.fallback<S: ?Discard + Source>(job: Search, s: S, settings: Settings, 
         let answer = job.direct(s, settings, q, Page.new(s, q, settings.maximum))
         if !settings.over(job.start) { return answer }
     }
+    // If no rule is about words, it's enough to know what matches.
+    if only_sorts(job.order) && q.threshold.is_none() && q.distinct.is_none() &&
+        listed(s, settings, q, parse(Source.splitter(s), q, settings), job.start, false, true) is .Some((answer, _)) { return answer }
     job.evaluate_all(s, settings, q)
 }
 
@@ -619,7 +627,7 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
     // Otherwise we still owe the capped count and every facet member.
     let stop_after = if settings.cutoff_ms.is_none() || job.order.is_empty() { std.u64.MAX }
         else if (q.threshold ?? 0.0) > 0.0 { 0u64 }
-        else if q.distinct.is_some() { capacity + 1 }
+        else if q.distinct.is_some() { if Source.disk(s).is_some() { 0 } else { capacity + 1 } }
         else if facets { std.u64.MAX }
         else { settings.maximum }
     let steps = 0u64
@@ -649,6 +657,10 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
     }
     // A clock check inside an unfinished pass must never expose its
     // partial order. Finish any remaining membership in document order.
+    if (page.late || page.interrupted) && q.distinct.is_some() && Source.disk(s) is .Some(disk) {
+        if page.interrupted { page = Page.new(s, q, settings.maximum) }
+        return job.cut_short(s, disk, settings, q, move page, facets, emit)
+    }
     if page.interrupted {
         page = Page.new(s, q, settings.maximum)
         page.start = job.start
@@ -671,6 +683,11 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
         let (total, finder) = rest(disk, mut page.seen, move all, distinct_tail, facets, most)
         page.answer.total = total
         if finder is .Some(f) && facets { f.each(disk) { w, some => emit(w, some) } }
+    } else if page.replay && settings.over(job.start) && Source.disk(s) is .Some(disk) {
+        // No time to read everything again, so only the page counts.
+        page.answer.degraded = true
+        page.answer.total = page.answer.hits.len()
+        if facets { sic.filter.Finder.of(disk, [h.doc for h in page.answer.hits]).each(disk) { w, some => emit(w, some) } }
     } else if page.replay {
         // What counts is every hit, and every document without a value of one. After the last ranked bucket, an exhaustive search resolves remaining
         // distinct keys in internal number order, without ranking those documents.
@@ -680,6 +697,7 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
         for w in 0..Source.windows(s) {
             // Whoever asked may still take some off the total, but no more than there are on the page.
             if !facets && page.answer.total >= settings.maximum + page.offset + page.limit { break }
+            if settings.over(job.start) && Source.disk(s).is_some() { page.answer.degraded = true; break }
             ids.clear()
             let block = job.block(s, w)
             for id in block.ids {
@@ -703,6 +721,35 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
     }
     // With distinct values whoever asked still leaves out blank ones that come again.
     if q.distinct.is_none() { page.answer.total = std.num.min(page.answer.total, settings.maximum) }
+    page.answer
+}
+
+// The answer with `distinct` when time is up: after what's ranked, the page goes on in the order of numbers. Reading every document
+// again to see which are left would take far longer than there was. With a threshold only what's ranked counts.
+fn Search.cut_short<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, move page: Page, facets: bool, emit: (sic.index.Window, [u32]) -> ()) -> Answer {
+    let page = page
+    page.answer.degraded = true
+    let finder = sic.filter.Finder.of(disk, page.seen.docs)
+    page.answer.total = page.seen.docs.len()
+    if (q.threshold ?? 0.0) <= 0.0 {
+        let all = found(s, disk, settings, q, parse(Source.splitter(s), q, settings), job.start)
+        let _ = strike_out(mut all, [id for id in page.removed.items_view()])
+        let want = page.offset + page.limit
+        // What's skipped is one tie, in which every value counts once.
+        let once = page.exhaustive || page.visited < want
+        if page.visited < want {
+            // Those without a value may come again otherwise.
+            let left = all.clone()
+            let _ = strike_out(mut left, page.seen.docs)
+            let more: Vec<u32> = []
+            page.seen.take(disk, sic.filter.Finder.among(disk, left), 0, want - page.visited, mut more)
+            for id in more { page.put(Hit { doc: id, score: 0.0, details: [skipped_rule()] }) }
+        }
+        let (total, some) = rest(disk, mut page.seen, move all, once, facets, if facets { std.u64.MAX } else { settings.maximum + want })
+        page.answer.total = total
+        if some is .Some(f) { finder = f }
+    }
+    if facets { finder.each(disk) { w, some => emit(w, some) } }
     page.answer
 }
 
@@ -754,6 +801,15 @@ fn Page.interrupt<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings
         page.answer.degraded = true
     }
     page.interrupted
+}
+
+// The same for a pass over all windows, which can take long without finding anything.
+fn Page.halt<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: Query, mut steps: u64, window: bool = false) -> bool {
+    if if window { settings.over(page.start) } else { settings.due(s, page.start, mut steps) } {
+        if q.distinct.is_some() && Source.disk(s).is_some() { page.late = true } else { page.interrupted = true }
+        page.answer.degraded = true
+    }
+    page.interrupted || page.late
 }
 
 // A skipped remainder contributes rank zero.
