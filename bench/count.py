@@ -44,6 +44,7 @@ def more(plan, year, asked, chance):
         "distinct": [{"q": q, "distinct": year} for q in typed],
         "marks": [{"q": q, "attributesToHighlight": ["*"], "attributesToCrop": [text]} for q in typed],
         "page": [{"q": q, "offset": 200} for q in typed],
+        **{f"threshold_{n}": [{"q": " ".join(q.split()[:n]), "attributesToSearchOn": [text], "rankingScoreThreshold": (.3, .6, .8)[i % 3]} for i, q in enumerate(words)] for n in (1, 3)},
         "boolean": [{"boolean": f"({' OR '.join(q.split()[:-1])}) NOT {q.split()[-1]}"} for q in words],
         "ask": [{"q": q} for q in words],
         "ask_filter": [{"q": q, "filter": f} for q, f in zip(words, since)],
