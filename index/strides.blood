@@ -1,0 +1,176 @@
+namespace sic.index
+
+// Looking for texts that are like another passes over most of a column's. What that needs of a text is how many bytes of its key are
+// those of the one before, and how many bits it takes: then many are passed over at once without being read. Both are worked out when
+// a search gets to a group of texts where another was before it, and stay as long as the segment does.
+
+/// What searches share of a column: first a bit for each group of texts, which says whether a search went through it. If more than one
+/// asked, the [[GroupSteps]] of each group follows, which takes [[STEP_WORDS]] words.
+pub linear struct Strides { priv room: Shared<StridesRoom>, priv only_marks: bool }
+
+/// Those words, and what [[Column.hurry]] makes unless there are only marks.
+priv struct StridesRoom { words: Vec<std.sync.Atomic<u64>>, quick: Vec<u16> }
+
+const STEP_WORDS: u64 = 9
+
+/// Where the texts of a group are.
+@derive(Copy, Eq)
+struct GroupSteps {
+    /// Two bytes for each: how many bytes of its key are those of the one before in the highest 5 bits, and in the others the lowest bits of
+    /// how many bits it takes.
+    own: [u8; 64]
+    /// The bit [[KNOWN]], so that it's never 0, and what the lengths of up to four long texts have above those bits, with which ones they
+    /// are. If there are more it's [[MORE_LONG]].
+    long: u64
+}
+
+/// If a stride says that much is shared it's that or more.
+const MOST_SHARED: u64 = 31
+priv const LENGTH_BITS: u64 = 11
+const LOW_LENGTH: u64 = 2047
+priv const KNOWN: u64 = 1
+priv const MORE_LONG: u64 = 2
+priv const LONG_TEXT: u64 = (1 << 15) - 1
+
+/// How many words the marks of that many groups take.
+@inline
+fn mark_words(groups: u64) -> u64 { groups / 64 + 1 }
+
+@inline
+fn stride(shared: u64, bits: u64) -> u16 { ((shared << 11) | bits).to_u16() }
+
+@inline
+fn shared_of(own: [u8; 64], i: u64) -> u64 { (own[i * 2 + 1] >> 3).to_u64() }
+
+/// Nothing known of any text.
+fn GroupSteps.start() -> GroupSteps { GroupSteps { own: [0u8; 64], long: KNOWN } }
+
+/// Adds the text `i`, which has `shared` bytes in common with the one before and takes that many bits.
+fn GroupSteps.add(mut x: GroupSteps, i: u64, shared: u64, bits: u64) {
+    std.bytes.store_u16_le_slice(mut x.own, i * 2, stride(std.num.min(shared, MOST_SHARED), bits & LOW_LENGTH))
+    let high = bits >> LENGTH_BITS
+    if high == 0 { return }
+    let text = (high << 5) | i
+    if text <= LONG_TEXT {
+        for k in 0..4 { if (x.long >> (2 + k * 15)) & LONG_TEXT == 0 { x.long |= text << (2 + k * 15); return } }
+    }
+    x.long |= MORE_LONG
+}
+
+/// How many bits the first `i` texts take, or none if that's not known.
+@inline
+fn GroupSteps.before(x: GroupSteps, i: u64) -> Option<u64> {
+    if x.long & MORE_LONG != 0 { return .None }
+    let (long, out) = (x.long >> 2, 0u64)
+    while long != 0 {
+        if long & 31 < i { out += ((long & LONG_TEXT) >> 5) << LENGTH_BITS }
+        long >>= 15
+    }
+    // Four at a time.
+    for k in 0..(i + 3) / 4 {
+        let some: u64 = std.bytes.load_u64_le(x.own, k * 8)
+        let n: u64 = i - k * 4
+        if n < 4 { some &= (1u64 << (n * 16)) - 1 }
+        out += sum_of_lengths(some)
+    }
+    .Some(out)
+}
+
+/// What the lengths of four strides add up to.
+@inline @overflow(wrap)
+fn sum_of_lengths(x: u64) -> u64 { ((x & 0x07ff_07ff_07ff_07ff) * 0x0001_0001_0001_0001) >> 48 }
+
+/// Those of a column with its [[Snapshot.column_id]].
+linear struct Kept { column: u64, field: u16, strides: Strides }
+
+/// Whether a segment still has the file that a column with this number is in.
+priv fn Manifest.has_file(m: Manifest, id: u64) -> bool { m.pieces.any({ p => p.id == id }) || m.assets.any({ a => a.id == id }) }
+
+/// StridesRoom for the marks of a column, or for all with these marks.
+fn new_strides(c: Column, marks: Option<[std.sync.Atomic<u64>]> = .None) -> Vec<std.sync.Atomic<u64>> {
+    let n = c.text_groups()
+    let .Some(marks) = marks else { return Vec.zeroed_atomic_u64(mark_words(n)) }
+    let all = Vec.zeroed_atomic_u64(mark_words(n) + n * STEP_WORDS)
+    for i in 0..mark_words(n) { all[i].store(marks[i].load(.Relaxed), .Relaxed) }
+    all
+}
+
+fn Strides.share(s: Strides) -> Strides { Strides { room: s.room.share(), only_marks: s.only_marks } }
+
+pub fn Strides.release(move s: Strides) {
+    let Strides { room, .. } = move s
+    Shared.release(move room)
+}
+
+/// Lends them to `f`, and what [[Column.hurry]] takes.
+pub fn Strides.with<R>(s: Strides, f: ([std.sync.Atomic<u64>], [u16]) -> R) -> R { Shared.with(s.room) { r => f(r.words, r.quick) } }
+
+/// What's known of a group whose words start at `at`, if anything is.
+@inline
+fn known_strides(all: [std.sync.Atomic<u64>], at: u64) -> Option<GroupSteps> {
+    if at >= all.len() { return .None }
+    let first = all[at].load(.Acquire)
+    if first == 0 { return .None }
+    let out = GroupSteps { own: [0u8; 64], long: first }
+    for i in 0..8 { std.bytes.store_u64_le_slice(mut out.own, i * 8, all[at + 1 + i].load(.Relaxed)) }
+    .Some(out)
+}
+
+/// Marks the group `g` as one that a search went through, and says whether one had before.
+@inline
+fn were_seen(all: [std.sync.Atomic<u64>], g: u64) -> bool { all[g / 64].fetch_or(1u64 << (g % 64), .Relaxed) >> (g % 64) & 1 == 1 }
+
+/// Keeps what a group whose words start at `at` is like. Another search may do the same at the same time, which changes nothing.
+fn keep_strides(all: [std.sync.Atomic<u64>], at: u64, x: GroupSteps) {
+    for i in 0..8 { all[at + 1 + i].store(std.bytes.load_u64_le(x.own, i * 8), .Relaxed) }
+    all[at].store(x.long, .Release)
+}
+
+/// What's known of the texts of a field in the segment `i`. All searches that want it get the same, but the first only marks where it was:
+/// most of the time to make room for more would be the system's, and there may be no other.
+pub fn Snapshot.strides(s: Snapshot, i: u64, field: u16, c: Column) -> Strides {
+    let id = s.column_id(i, field)
+    let words = match move (Shared.with_mutex(s.pool) { mut p => find_strides(p.kept, id, field) }) {
+        .Some(x) => {
+            if !x.only_marks { return move x }
+            let all = x.with { marks, _ => new_strides(c, .Some(marks)) }
+            Strides.release(move x)
+            move all
+        },
+        .None => new_strides(c),
+    }
+    let only_marks = words.len() == mark_words(c.text_groups())
+    let quick: Vec<u16> = if only_marks { [] } else { c.letters.quick().codes }
+    let own = Strides { room: Shared.new(StridesRoom { words: move words, quick: move quick }), only_marks }
+    match move (Shared.with_mutex(s.pool) { mut p => p.keep_strides(id, field, own) }) {
+        .Some(x) => { Strides.release(move own); move x },
+        .None => move own,
+    }
+}
+
+/// Lets others have these, unless there are some already that say as much. Then it gives those.
+fn Pool.keep_strides(mut p: Pool, column: u64, field: u16, own: Strides) -> Option<Strides> {
+    for i in 0..p.kept.len() {
+        if p.kept[i].column != column || p.kept[i].field != field { continue }
+        if own.only_marks || !p.kept[i].strides.only_marks { return .Some(p.kept[i].strides.share()) }
+        Strides.release(std.mem.replace(mut p.kept[i].strides, own.share()))
+        return .None
+    }
+    // A search in an older state of the index has them to itself.
+    if p.info.has_file(column) { p.kept.push_linear(Kept { column, field, strides: own.share() }) }
+    .None
+}
+
+priv fn find_strides(all: [Kept], column: u64, field: u16) -> Option<Strides> {
+    for i in 0..all.len() { if all[i].column == column && all[i].field == field { return .Some(all[i].strides.share()) } }
+    .None
+}
+
+/// Moves those of the files that are still there to `kept`, and gives the others.
+fn sort_strides(mut all: Vec<Kept>, mut kept: Vec<Kept>, info: Manifest) -> Vec<Kept> {
+    let gone: Vec<Kept> = []
+    while (try all.pop_linear()) is .Ok(x) { if info.has_file(x.column) { kept.push_linear(move x) } else { gone.push_linear(move x) } }
+    gone
+}
+
+fn drop_strides(move all: Vec<Kept>) { all.drain_with { move x => let Kept { strides, .. } = move x; Strides.release(move strides) } }
