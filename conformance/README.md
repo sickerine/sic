@@ -131,7 +131,7 @@ Eight clients search in every way while records come and go, settings change, in
 
 `searches.py` puts papers from [OpenAlex](https://openalex.org) into three folders with the old version, starts both on them and compares the answers to the same random searches. `kills.py` has the new version go on with folders that the old one wrote, kills it at a chosen change of a file, before, after or in the middle of it, and looks for documents or answers that changed. Then it damages bytes of files: no document may come back changed without an error.
 
-After each round they write `searches-OLD-NEW.json` or `kills-OLD-NEW.json`, with every fault and what's needed to see it again, and a short `.txt` of it. Started again with the same `WORK`, they go on after the last round. They end with 1 if there's a fault.
+After each round they write `searches-OLD-NEW.json` or `kills-OLD-NEW.json`, with every fault and what's needed to see it again, and a short `.txt` of it. The `.jsonl` of `searches.py` has the time of each search with both versions. Started again with the same `WORK`, they go on after the last round. They end with 1 if there's a fault.
 
 ## Checking the checks
 
