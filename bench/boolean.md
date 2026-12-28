@@ -11,6 +11,8 @@
 
 **sic's slow questions are slower.** The time that 95 of 100 stay under is longer than Elasticsearch's in 11 of 12 kinds, by 1.1 to 3.4 times without the phrases of common words.
 
+**The columns for asked once and nothing in memory are being measured again.** Other programs had the files of sic's index open, which keeps them in memory, so sic's times there may be too good. Elasticsearch's aren't affected.
+
 **With nothing in memory Elasticsearch leads** for words, groups, NOT, NEAR and beginnings, by 1.5 to 1.9 times. sic leads when long searches are counted, filtered or sorted by year.
 
 **With 16 clients sic answers more** in nine kinds, 1.2 to 3.8 times as many, and fewer with phrases (0.9), NEAR (0.7) and phrases of common words (0.4).
@@ -121,7 +123,7 @@ The searches for reviews come from the [collection of seed studies](https://gith
 
 As in [elasticsearch.md](elasticsearch.md), on 8 cores with 16 threads. In addition:
 
-- **The same words.** Elasticsearch got its text already split by sic, one word for each of sic's places. So it has the same phrases, and the numbers have to be equal. This also saves it the work of splitting a question.
+- **The same words.** Elasticsearch got its text already split by sic, one word for each of sic's places. So it has the same phrases, and the numbers have to be equal. That includes sic's gaps: we gave it empty places where sic leaves seven, after a comma, a semicolon or the end of a sentence and between two values, such as the names of two authors. Left to itself it would leave none and a hundred there. None of the questions has a NEAR/7 or above, which could reach across such a gap. This also saves it the work of splitting a question.
 - **Its questions** are what somebody who knows it would write: `bool` with `term`, `prefix`, `wildcard`, `match_phrase`, and `intervals` for NEAR and for phrases with a `*`. What needn't count for the score is in `filter`. Its own cache of whole answers is off, its cache of filters on. It counts exactly with `track_total_hits`. `intervals` take a phrase or a NEAR as one term for the score and sic does too, but not with the same numbers, so only counts were compared here, not the order.
 - **sic's order** is checked elsewhere, [record by record](../boolean/README.md#how-its-checked): 200 searches over 10.1 million of these records, with others deleted and changed, by the version after f66bc12, and none was answered wrongly.
 - **Turns.** Both sides took turns, kind by kind. Others were using the machine's other cores. The last three kinds with 16 clients were measured an hour after the rest.

@@ -36,6 +36,7 @@ priv struct ListBlock {
     next: u64 = 0
     start: u64 = 0
     offset: u64 = 0
+    ruled_out: u8 = 0
 }
 
 struct WordWriter {
@@ -77,11 +78,12 @@ priv fn ListBlock.gap_block(mut p: ListBlock, n: u64, flags: u8) {
     }
 }
 
-priv fn ListBlock.block(mut p: ListBlock, n: u64, plan: PrefixPlan, mut positions: std.bytes.Bytes) {
+priv fn ListBlock.block(mut p: ListBlock, n: u64, word: [u8], plan: PrefixPlan,
+    mut positions: std.bytes.Bytes, mut prefixes: Prefixes) {
     p.skips.push(Skip { last: (p.next - 1).to_u32(), docs: p.docs.len(), positions: positions.len() - p.offset })
     let flags = if p.steps.len() == n { 0u8 } else { REPEATS }
     if p.df >= POSTING_BLOCK && !plan.singles.is_empty() {
-        flags |= plan.exclusions(p.start, p.gaps[..n], p.ends[..n], p.steps)
+        flags |= prefixes.exclusions(plan, word, p.ruled_out, p.start, p.gaps[..n], p.ends[..n], p.steps)
     }
     p.gap_block(n, flags)
     if p.steps.len() > n {
@@ -131,13 +133,10 @@ priv fn ListBlock.write_skips(p: ListBlock, positions: u64, mut out: std.bytes.B
 }
 
 // Runs can change within a word, but a row is always delivered whole.
-priv fn WordWriter.push(mut w: WordWriter, uses: [u64], plan: PrefixPlan) {
+priv fn WordWriter.push(mut w: WordWriter, word: [u8], uses: [u64], plan: PrefixPlan) {
     let i: u64 = 0
     while i < uses.len() {
         let row = uses[i] >> 32
-        let j = w.list.df % POSTING_BLOCK
-        w.list.gaps[j] = (row - w.list.next).to_u32()
-        w.list.next = row + 1
         let previous: u32 = 0
         while i < uses.len() && uses[i] >> 32 == row {
             let position = (uses[i] & 0xffff_ffff).to_u32()
@@ -145,15 +144,13 @@ priv fn WordWriter.push(mut w: WordWriter, uses: [u64], plan: PrefixPlan) {
             previous = position
             i += 1
         }
-        w.list.ends[j] = w.list.steps.len()
-        w.list.df += 1
-        if j + 1 == POSTING_BLOCK { w.list.block(POSTING_BLOCK, plan, mut w.positions) }
+        w.end_doc(row, word, plan)
     }
 }
 
 fn WordWriter.add(mut w: WordWriter, word: [u8], uses: [u64], plan: PrefixPlan, last: bool = true) {
     w.prefixes.add(plan, word, uses)
-    if !last { w.push(uses, plan); w.prefixes.literal(plan, word, uses, w.list.df, false); return }
+    if !last { w.push(word, uses, plan); return }
     let docs = w.docs.len()
     let places = w.list.offset
     if w.list.df == 0 && uses.len() == 1 {
@@ -163,22 +160,29 @@ fn WordWriter.add(mut w: WordWriter, word: [u8], uses: [u64], plan: PrefixPlan, 
         w.list.offset = w.positions.len()
         return
     }
-    w.push(uses, plan)
+    w.push(word, uses, plan)
+    w.end_word(word, plan)
+}
+
+priv fn WordWriter.end_word(mut w: WordWriter, word: [u8], plan: PrefixPlan) {
+    let docs = w.docs.len()
+    let places = w.list.offset
     let df = w.list.df
-    w.prefixes.literal(plan, word, uses, df, true)
-    if df == 0 { return }
+    if df == 0 { w.list.ruled_out = 0; return }
     let single = df == 1 && w.list.steps.len() == 1
     if single {
         push_var(mut w.docs, w.list.next - 1)
         push_var(mut w.positions, w.list.steps[0].to_u64())
         w.list.steps.clear()
     } else {
-        if df % POSTING_BLOCK != 0 { w.list.block(df % POSTING_BLOCK, plan, mut w.positions) }
+        if df % POSTING_BLOCK != 0 { w.list.block(df % POSTING_BLOCK, word, plan, mut w.positions, mut w.prefixes) }
+        w.prefixes.literal(plan, word, df)
         if df > POSTING_BLOCK { w.list.write_skips(w.positions.len() - places, mut w.docs) }
         w.docs.push_bytes(w.list.docs)
     }
     w.lexicon.add(word, docs, places, df, w.docs.len() - docs, w.positions.len() - places, single)
     w.list.df = 0
+    w.list.ruled_out = 0
     w.list.next = 0
     w.list.start = 0
     w.list.offset = w.positions.len()
@@ -202,4 +206,119 @@ fn WordWriter.finish(mut w: WordWriter, mut out: std.bytes.Bytes) {
     let positions = out.len()
     out.push_bytes(w.positions)
     w.lexicon.finish(start, lengths, docs, positions, mut out)
+}
+
+// In a clean join a local row just acquires a base. When this is a
+// complete, short list, the positions and row ends never change.
+priv fn WordWriter.short_list(mut w: WordWriter, word: [u8], list: List, b: [u8],
+    docs: u64, places: u64, base: u64) {
+    let at = w.docs.len()
+    if list.single {
+        let src = list.docs
+        push_var(mut w.docs, base + read_var(b, mut src))
+    } else if base == 0 {
+        w.docs.push_bytes(b[list.docs..docs])
+    } else {
+        let c = list.cursor(0)
+        let next = 0u64
+        let n = c.read_rows(b, 0, mut w.list.gaps)
+        for i in 0..n {
+            let row = base + w.list.gaps[i].to_u64()
+            w.list.gaps[i] = (row - next).to_u32()
+            next = row + 1
+        }
+        w.list.next = next
+        w.list.gap_block(n, if c.ends == 0 { 0u8 } else { REPEATS })
+        w.docs.push_bytes(w.list.docs)
+        if c.ends != 0 {
+            let size = c.block(b, false)
+            w.docs.push_bytes(b[c.at + size..docs])
+        }
+        w.list.docs.clear()
+        w.list.next = 0
+    }
+    w.positions.push_bytes(b[list.places..places])
+    w.lexicon.add(word, at, w.list.offset, list.df, w.docs.len() - at, places - list.places, list.single)
+    w.list.offset = w.positions.len()
+}
+
+@inline
+priv fn WordWriter.end_doc(mut w: WordWriter, row: u64, word: [u8], plan: PrefixPlan) {
+    let j = w.list.df % POSTING_BLOCK
+    w.list.gaps[j] = (row - w.list.next).to_u32()
+    w.list.next = row + 1
+    w.list.ends[j] = w.list.steps.len()
+    w.list.df += 1
+    if j + 1 == POSTING_BLOCK { w.list.block(POSTING_BLOCK, word, plan, mut w.positions, mut w.prefixes) }
+}
+
+// The live check comes once per row, even when its positions span blocks.
+@inline
+priv fn WordWriter.join_row(mut w: WordWriter, s: Segment, map: NewRows, local: u32, word: [u8], plan: PrefixPlan) {
+    if !map.starts.is_empty() && !s.alive(local) {
+        let j = w.list.df % POSTING_BLOCK
+        w.list.steps.truncate(if j == 0 { 0u64 } else { w.list.ends[j - 1] })
+    } else {
+        w.end_doc(map.number(s, local), word, plan)
+    }
+}
+
+// Keep position gaps as they are, even when rows straddle two blocks.
+fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: List, s: Segment,
+    docs: u64, places: u64, map: NewRows, last: bool, bell: std.sync.WaitFlag) -> bool {
+    let b = s.words()
+    if last && w.list.df == 0 && list.df < POSTING_BLOCK && map.starts.is_empty() {
+        w.short_list(word, list, b, docs, places, map.base)
+        return true
+    }
+    if list.single {
+        let at = list.docs
+        let pos = list.places
+        w.list.ruled_out = 0
+        w.list.steps.push(read_var(b, mut pos).to_u32())
+        w.join_row(s, map, read_var(b, mut at).to_u32(), word, plan)
+    } else {
+        let rows: [u32; 128] = [0; 128]
+        let steps: [u32; 128] = [0; 128]
+        let c = list.cursor(0)
+        let same = plan.same_fields(s.layout.field, s.layout.single)
+        for block in 0..list.blocks() {
+            if block % 32 == 31 && bell.is_set() { return false }
+            let n = c.read_rows(b, block, mut rows)
+            // A cut or deletion preserves a negative answer. Where two
+            // blocks meet, both must rule out the same match.
+            let known = if same { c.excludes } else { 0u8 }
+            let before = w.list.df
+            w.list.ruled_out = if before % POSTING_BLOCK == 0 { known } else { w.list.ruled_out & known }
+            if c.ends == 0 {
+                read_range(b, c.positions, n, 0, n, mut steps)
+                for i in 0..n {
+                    w.list.steps.push(steps[i])
+                    w.join_row(s, map, rows[i], word, plan)
+                }
+            } else {
+                let at = c.positions
+                let row = 0u64
+                let first = 0u64
+                while first < c.steps {
+                    if first % 4096 == 0 && first != 0 && bell.is_set() { return false }
+                    let k = std.num.min(POSTING_BLOCK, c.steps - first)
+                    read_range(b, at, k, 0, k, mut steps)
+                    for i in 0..k {
+                        w.list.steps.push(steps[i])
+                        let j = first + i
+                        if b[c.ends + (j >> 3)] & (1u8 << (j & 7).to_u8()) != 0 {
+                            w.join_row(s, map, rows[row], word, plan)
+                            row += 1
+                        }
+                    }
+                    skip_steps(b, mut at, k)
+                    first += k
+                }
+            }
+            if before / POSTING_BLOCK != w.list.df / POSTING_BLOCK { w.list.ruled_out = known }
+        }
+    }
+    if last { w.end_word(word, plan) }
+    true
 }

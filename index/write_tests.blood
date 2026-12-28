@@ -88,6 +88,211 @@ test "a failed file rolls back its own runs while other files commit together" (
     }
 }
 
+test "small files give what large ones do, all in one segment" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let setup = Batch.new()
+        setup.settings = .Some(Settings { embedders: r#"{"e":{"source":"userProvided","dimensions":2}}"# })
+        for i in 0..6 { setup.put("{\"id\":$i,\"first\":$i,\"_vectors\":{\"e\":[1,$i]}}") }
+        let (small, large) = (Batch.new(), Batch.new())
+        for i in 0..40 {
+            let key = "${rng.below(12)}"
+            if rng.below(6) == 0 { small.delete(key); large.delete(key); continue }
+            let text = ""
+            for _ in 0..rng.below(4) + 1 {
+                let fields: Vec<str> = ["\"id\":${rng.below(12)}", "\"f${rng.below(9)}\":$i"]
+                if rng.below(3) == 0 { fields.push("\"_vectors\":{\"e\":${if rng.below(8) == 0 { "[1]" } else { "[$i,2]" }}}") }
+                if rng.below(20) == 0 { let _ = fields.remove(0)? }
+                if rng.below(2) == 0 { fields.reverse() }
+                text.push("{${std.text.join(fields, ",")}${if rng.below(20) == 0 { "" } else { "}" }}\n")
+            }
+            let (partial, create) = (rng.below(2) == 0, rng.below(3) != 0)
+            std.sys.write_text("small.$i", text)?
+            std.sys.write_text("large.$i", "$text${"\n".repeat(FEW)}")?
+            small.load("small.$i", partial, create)
+            large.load("large.$i", partial, create)
+        }
+        let a = Store.open("small")?
+        defer Store.close(move a)
+        let b = Store.open("large")?
+        defer Store.close(move b)
+        assert a.write(setup, 1 << 20)? == b.write(setup, 1 << 20)?
+        assert a.write(small, 1 << 20)? == b.write(large, 1 << 20)?
+        let x = a.snapshot()?
+        defer Snapshot.close(move x)
+        let y = b.snapshot()?
+        defer Snapshot.close(move y)
+        assert x.distribution() == y.distribution()
+        for i in 0..12 {
+            assert x.number("$i") == y.number("$i")
+            if x.number("$i") is .Some(n) { assert x.document(n)? == y.document(n)? }
+        }
+        assert std.sys.Fs.list("small")?.filter({ f => f.name.ends_with(".seg") }).len() <= 2
+    }
+}
+
+priv fn resent(i: u64, version: u64, new: bool, plain: bool) -> str {
+    // Versions can be of the same length.
+    let more = if new { ",\"new\":1" } else { "" }
+    if !plain && i % 7 == 0 { more.push(",\"x.y\":$i,\"x\":{\"y\":3}") }
+    if !plain && i % 11 == 0 { more.push(",\"_vectors\":{\"e\":[$i]}") }
+    "{\"id\":$i,\"text\":\"same words $version for number $i\"$more,\"pad\":\"${"far ".repeat(30)}\"}"
+}
+
+test "documents that come again as they were stay where they are, and all give what new ones do" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let n = [20u64, 6000][rng.below(2)]
+        let plain = rng.below(2) == 0
+        let memory = [1u64 << 19, 4 << 20, 32 << 20][rng.below(3)]
+        let again = Store.open("again")?
+        defer Store.close(move again)
+        let input = ""
+        for i in 0..n { input.push("${resent(i, 1, false, plain)}\n") }
+        std.sys.write_text("first", input)?
+        let first = Batch.new()
+        first.load("first", false)
+        assert again.write(first, memory)?.outcomes == [counted(n)]
+        let files = std.sys.Fs.list("again")?.filter({ f => f.name.ends_with(".seg") }).len()
+
+        let last: Map<u64, (u64, bool)> = Map.new()
+        let batch = Batch.new()
+        let expected: Vec<Outcome> = []
+        // Nothing changes in the first round.
+        let rounds = rng.below(4)
+        for round in 0..rounds + 1 {
+            let text = ""
+            let sent: Map<u64, bool> = Map.new()
+            let partial = rng.below(3) == 0
+            for _ in 0..n {
+                let i = rng.below(n)
+                let version = if round == 0 { 1u64 } else { rng.below(4) }
+                let had = if last.get_cloned(i) is .Some(x) { x.1 } else { false }
+                last.insert(i, (version, version == 2 || (partial && had)))
+                sent.insert(i, true)
+                text.push("${resent(i, version, version == 2, plain)}\n")
+            }
+            std.sys.write_text("round.$round", text)?
+            batch.load("round.$round", partial)
+            expected.push(counted(sent.len()))
+        }
+        assert again.write(batch, memory)?.outcomes == expected
+        if rounds == 0 && plain { assert std.sys.Fs.list("again")?.filter({ f => f.name.ends_with(".seg") }).len() == files }
+
+        let fresh = Store.open("fresh")?
+        defer Store.close(move fresh)
+        let all = Batch.new()
+        // The fields have to be found in the same order.
+        for i in 0..12 { all.put(resent(i, 1, false, plain)) }
+        for i in 0..n {
+            let (version, new) = last.get_cloned(i) ?? (1, false)
+            all.put(resent(i, version, new, plain))
+        }
+        assert fresh.write(all, 32 << 20)?.documents == n
+        let x = again.snapshot()?
+        defer Snapshot.close(move x)
+        let y = fresh.snapshot()?
+        defer Snapshot.close(move y)
+        assert x.len() == n
+        assert x.distribution() == y.distribution()
+        for i in 0..n {
+            let at = x.number("$i") ?? fail damaged("number")
+            assert x.document(at)? == y.document(y.number("$i") ?? fail damaged("number"))?
+        }
+        for word in ["same", "0", "2", "3", "19"] { assert x.df(word) == y.df(word) }
+    }
+}
+
+// Vectors by name: what came with a document, over what a partial one leaves of the stored ones.
+priv fn vectors_by_name(rows: [Pending]) -> Result<Vec<Option<str>>, Error> {
+    let out: Vec<Option<str>> = []
+    for row in rows {
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        for json in [if row.partial { row.old.clone() ?? "{}" } else { "{}" }, row.new.clone()] {
+            let doc = std.json.Doc.parse(json) ?? return .Err(damaged("fixture"))
+            if doc.root().get("_vectors") is .Some(vectors) {
+                let cursor = vectors.fields()
+                while cursor.next(vectors) is .Some(field) { all.insert(std.text.from_utf8_lossy(field.key()), std.text.from_utf8_lossy(field.value.raw_bytes())) }
+            }
+        }
+        let parts: Vec<str> = []
+        for (name, raw) in all.entries() { parts.push("${std.json.encode(name)}:$raw") }
+        out.push(if parts.is_empty() { .None } else { .Some("{${std.text.join(parts, ",")}}") })
+    }
+    .Ok(out)
+}
+
+test "a file of partial documents leaves what they leave one by one" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let n = [40u64, 4000][rng.below(2)]
+        let memory = [1u64 << 19, 4 << 20, 32 << 20][rng.below(3)]
+        let plain = rng.below(2) == 0
+        let create = rng.below(3) != 0
+        // Without embedders, vectors are only kept, those of each name for itself.
+        let named = rng.below(2) == 0
+        let first = ""
+        for i in 0..n { first.push("${resent(i, 1, false, plain)}\n") }
+        // Names of documents that are left out still count, so here they have to be there before.
+        if !create { first.push("{\"id\":100000,\"note\":1,\"new0\":1,\"new1\":1,\"new2\":1,\"x\":1,\"_vectors\":{\"e\":[1]}}\n") }
+        std.sys.write_text("first", first)?
+        let there: Map<u64, bool> = Map.new()
+        for i in 0..n { there.insert(i, true) }
+        let (whole, single) = (Batch.new(), Batch.new())
+        for _ in 0..rng.below(20) {
+            let i = rng.below(n)
+            whole.delete("$i")
+            single.delete("$i")
+            let _ = there.remove(i)
+        }
+        let (text, sent, vectors): (str, Map<u64, bool>, Map<u64, bool>) = ("", Map.new(), Map.new())
+        for _ in 0..n * 2 {
+            let i = rng.below(n + 50)
+            // Of vectors that one batch sends twice for a document, which ones stay depends on what's written by then.
+            let kind = rng.below(6)
+            if kind == 4 && vectors.contains(i) { kind = 5 }
+            if kind == 4 { vectors.insert(i, true) }
+            let json = match kind {
+                0 => "{\"id\":$i,\"text\":\"same words 1 for number $i\"}",
+                1 => "{\"note\":\"note ${rng.below(5)}\",\"id\":$i}",
+                2 => "{\"id\":$i,\"new${rng.below(3)}\":[$i]}",
+                3 => "{\"pad\":null,\"id\":$i,\"text\":\"other ${rng.below(9)}\"}",
+                4 => "{\"id\":$i,\"_vectors\":{\"${["e", "f"][rng.below(2)]}\":[${rng.below(9)}]}}",
+                _ => "{\"id\":$i,\"x\":{\"z\":${rng.below(9)}}}",
+            }
+            text.push("$json\n")
+            sent.insert(i, true)
+            if !create && !there.contains(i) { continue }
+            there.insert(i, true)
+            single.update(json)
+        }
+        std.sys.write_text("partial", text)?
+        whole.load("partial", true, create)
+        let a = Store.open("whole")?
+        defer Store.close(move a)
+        let b = Store.open("single")?
+        defer Store.close(move b)
+        let (first_a, first_b) = (Batch.new(), Batch.new())
+        first_a.load("first", rng.below(2) == 0)
+        first_b.load("first", false)
+        let _ = a.write(first_a, memory)?
+        let _ = b.write(first_b, memory)?
+        let outcomes = (if named { provide { Disk } { a.write_with(whole, memory) { rows => vectors_by_name(rows) }? } } else { a.write(whole, memory)? }).outcomes
+        assert outcomes[outcomes.len() - 1] == counted(sent.len())
+        let _ = if named { provide { Disk } { b.write_with(single, memory) { rows => vectors_by_name(rows) }? } } else { b.write(single, memory)? }
+        let x = a.snapshot()?
+        defer Snapshot.close(move x)
+        let y = b.snapshot()?
+        defer Snapshot.close(move y)
+        assert x.len() == y.len() && x.distribution() == y.distribution()
+        for i in 0..n + 50 {
+            assert x.number("$i").is_some() == there.contains(i)
+            if x.number("$i") is .Some(at) { assert x.document(at)? == y.document(y.number("$i") ?? fail damaged("number"))? }
+        }
+        for word in ["same", "other", "note", "3", "far"] { assert x.df(word) == y.df(word) }
+    }
+}
+
 test "a file can split inside a long row and end without a newline" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -229,7 +434,7 @@ test "documents that only come once, in pieces, make the same files" (seed: u64)
         std.sys.write_text("input", input)?
         let load = Batch.new()
         if r.below(2) == 0 { load.primary = .Some("id") }
-        load.load("input", false)
+        load.load("input", r.below(2) == 0)
         let there = Store.open("disk")?
         defer Store.close(move there)
         assert there.write(load, memory)?.outcomes == [counted(last.len())]
@@ -261,19 +466,29 @@ test "fresh runs and updates in the same file give the same index with space bef
         let indented = ""
         let tail = ""
         let spaced = ""
+        let short = ""
+        let offset = ""
         let repeated = 1760 + rng.below(100)
+        let unused = rng.below(2) == 0
         for i in 0..3600 {
             let key = if i > 2500 && i < 3200 && rng.below(5) == 0 { rng.below(i) } else { i }
-            let more = if i == repeated { ",\"\\u006e\":7" }
+            let more = if i == repeated && !unused { ",\"\\u006e\":7" }
                 else if i >= 600 { ",\"k${rng.below(8)}\":$i" } else { "" }
             // A nested name can occur before a new top-level one in
             // the same run. Later rows can put the new name anywhere.
             if i >= 3200 { more.push(",\"last\":$i") }
             let extra = if i >= 3240 && rng.below(7) == 0 { "\"flag\":true," } else { "" }
             let end_field = if i == 3599 { ",\"late\":42" } else { "" }
-            let row = "{\"id\":$key,${extra}\"name\":\"word ${rng.below(60)}\",\"tags\":[{\"n\":$i$more}],\"text\":\"$padding\"$end_field}"
+            // Nothing in this one is searched or filtered.
+            let again = if i == repeated && unused { ",\"\\u0070${rng.below(9)}\":7" } else { "" }
+            let aside = ["\"p$n\":$i" for n in 0..9 if again != "" || rng.below(3) != 0]
+            if rng.below(2) == 0 { aside.reverse() }
+            let row = "{\"id\":$key,${extra}\"name\":\"word ${rng.below(60)}\",\"tags\":[{\"n\":$i$more}],\"text\":\"$padding\",\"unused\":[[{${std.text.join(aside, ",")}$again}]]$end_field}"
             if i < 600 {
                 setup.put(row)
+            } else if i >= 3200 && i < 3360 {
+                short.push("$row\n")
+                offset.push(" $row\n")
             } else if i >= 3200 {
                 let end = if i == 3599 { "" } else { "\n" }
                 tail.push("$row$end")
@@ -285,6 +500,8 @@ test "fresh runs and updates in the same file give the same index with space bef
         }
         std.sys.write_text("input", data)?
         std.sys.write_text("spaced", indented)?
+        std.sys.write_text("input.short", short)?
+        std.sys.write_text("spaced.short", offset)?
         std.sys.write_text("input.end", tail)?
         std.sys.write_text("spaced.end", spaced)?
         for path in ["input", "spaced"] {
@@ -293,14 +510,95 @@ test "fresh runs and updates in the same file give the same index with space bef
             assert store.write(setup, 16 << 20)?.documents == 600
             let batch = Batch.new()
             batch.load(path, false)
+            batch.load("$path.short", false)
+            // A later operation can still replace the last row in place.
+            batch.put(r#"{"id":3359,"name":"replaced"}"#)
             batch.load("$path.end", false)
             let result = store.write(batch, 8 << 20)?
             assert result.outcomes[0].error is .None
-            assert result.outcomes[1] == counted(400)
+            assert result.outcomes[1] == counted(160)
+            assert result.outcomes[2] == counted(1)
+            assert result.outcomes[3] == counted(240)
         }
         assert std.sys.Fs.list("input.db")?.len() == std.sys.Fs.list("spaced.db")?.len()
         for f in std.sys.Fs.list("input.db")? {
             assert std.sys.Fs.read("input.db/${f.name}")? == std.sys.Fs.read("spaced.db/${f.name}")?
         }
+    }
+}
+
+test "a value that can't be read fails the whole write, unless another takes its place" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let bad = ["\t\"\\ud800\"", "{\"c\":\t1e999,\"c\":1}", "{\"b\":[\t1e999]}", "{\t\"\\udc00\":2}"][rng.below(4)]
+        let budget = 1 + rng.below(2) * 100_000
+        let rest: str = ""
+        for i in 0u64..[2u64, 4000][rng.below(2)] { rest.push("{\"id\":${i + 10},\"text\":\"some words\"}\n") }
+        std.sys.write_text("bad", "$rest{\"id\":2,\"a\":$bad,\"b\":3}\n")?
+        std.sys.write_text("mended", "{\"id\":2,\"a\":$bad,\"b\":3}\n{\"id\":2,\"a\":1}\n{\"id\":3,\"a\":$bad,\"a\":7}\n$rest")?
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let batch = Batch.new()
+        batch.put(r#"{"id":1,"a":"one"}"#)
+        let _ = store.write(batch, 100_000)?
+        batch = Batch.new()
+        batch.put(r#"{"id":4}"#)
+        batch.load("bad", rng.below(2) == 0)
+        assert (try store.write(batch, budget)) is .Err(e) && e.code == "internal" && e.message.starts_with("internal: ")
+        // Where documents are put together, a tab before a value of theirs doesn't come along by itself.
+        batch = Batch.new()
+        batch.update("{\"id\":1,\"b\":$bad}")
+        assert (try store.write(batch, budget)) is .Err(e) && e.code == "internal"
+        batch = Batch.new()
+        batch.put("{\"id\":5,\"b\":1,\"a\":$bad,\"b\":2}")
+        assert (try store.write(batch, budget)) is .Err(e) && e.code == "internal"
+        batch = Batch.new()
+        batch.update("{\"id\":1,\"b\":$bad}")
+        batch.update(r#"{"id":1,"b":{"c":"fine"}}"#)
+        batch.load("mended", false)
+        // A budget that's used up at once writes the first row before the second replaces it.
+        let _ = store.write(batch, 100_000)?
+        let now = store.snapshot()?
+        defer Snapshot.close(move now)
+        for (key, json) in [("1", r#"{"id":1,"a":"one","b":{"c":"fine"}}"#), ("2", r#"{"id":2,"a":1}"#), ("3", r#"{"id":3,"a":7}"#)] {
+            assert now.document(now.number(key) ?? 0)? == .Some(json.clone())
+        }
+        assert now.number("4") is .None
+    }
+}
+
+test "a file with several mistakes is refused for the first wrong key" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let first = Batch.new()
+        first.settings = .Some(Settings { filterable: ["_geo"] })
+        first.put("{\"id\":0}")
+        let _ = store.write(first, 1_000_000)?
+        // Small files and large ones are read in different ways.
+        let filler = std.text.repeat("word ", [1u64, 2000][r.below(2)])
+        let lines: Vec<str> = []
+        let (key, place): (Option<str>, bool) = (.None, false)
+        for i in 1..40 {
+            let kind = r.below(30)
+            if kind == 0 {
+                lines.push("{\"name\":$i}")
+                if key is .None { key = .Some("missing_document_id") }
+            } else if kind == 1 {
+                lines.push("{\"id\":\"a b\"}")
+                if key is .None { key = .Some("invalid_document_id") }
+            } else if kind < 4 {
+                lines.push("{\"id\":$i,\"_geo\":{\"lat\":500}}")
+                place = true
+            } else { lines.push("{\"id\":$i,\"text\":\"$filler\"}") }
+        }
+        std.sys.write_text("input", std.text.join(lines, "\n"))?
+        let batch = Batch.new()
+        batch.load("input", false, true)
+        let outcome = store.write(batch, 1_000_000)?.outcomes[0].clone()
+        let expected: Option<str> = if key.is_some() { key } else if place { .Some("invalid_document_geo_field") } else { .None }
+        let got: Option<str> = if outcome.error is .Some(e) { .Some(e.code.clone()) } else { .None }
+        assert got == expected
     }
 }

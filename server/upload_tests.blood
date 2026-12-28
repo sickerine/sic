@@ -1,22 +1,21 @@
 namespace sic.server
 
 /// What comes of a body that's sent in these pieces: the documents, or the mistake.
-priv fn taken_in(shape: Shape, head: Head, line: str, body: [u8], ends: [u64], path: str) -> str
+priv fn taken_in(shape: Shape, head: Head, line: [u8], body: [u8], ends: [u64], path: str) -> str
     needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, sic.tasks.Error, std.os.Errno }
 {
     let (client, fd) = std.os.unix_pair_nonblocking()?
     defer std.sys.Net.close_quiet(move client)
     defer std.sys.Net.close_quiet(move fd)
-    let source = Source.new(move std.bytes.Bytes.from_vec([b for b in std.bytes.of_str(line)]), head, 8 << 20, true, "$path.packed")
-    let in = Intake.new(shape, ',', path)
+    let source = Source.new(move std.bytes.Bytes.from_vec(line.to_vec()), head, 8 << 20, true, "$path.packed")
+    let in = Intake.new(shape, ',', path, head.packed)
     let tx = std.bytes.Bytes.new()
     let sent: u64 = 0
     for end in ends {
-        tx.clear()
-        tx.push_bytes(body[0..end])
+        tx.push_bytes(body[tx.len()..end])
         // A long piece takes several turns, for only some of it fits between the sockets.
-        while sent < end {
-            sent += std.sys.Net.send_from(client, tx, sent) catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
+        while true {
+            if sent < end { sent += std.sys.Net.send_from(client, tx, sent) catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? } }
             source.resume()
             let over = false
             while true {
@@ -27,8 +26,13 @@ priv fn taken_in(shape: Shape, head: Head, line: str, body: [u8], ends: [u64], p
                 }
                 break
             }
-            if over { return "${in.count}\n${std.text.from_utf8_lossy(std.sys.Fs.read(path)?)}" }
+            if over {
+                // A few aren't in a file.
+                let all = if std.sys.Fs.exists(path)? { sic.tasks.stored_documents(path)? } else { in.out }
+                return "${in.count}\n${std.text.from_utf8_lossy(all)}"
+            }
             in.rest()?
+            if sent == end { break }
         }
     }
     "It never ended."
@@ -98,12 +102,104 @@ test "documents are the same however slowly they arrive"(seed: u64) {
         ends.sort()
         ends.dedup()
         let (whole, pieces) = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } {
-            (taken_in(shape, head, line, body, [body.len()], "whole")?, taken_in(shape, head, line, body, ends, "pieces")?)
+            (taken_in(shape, head, std.bytes.of_str(line), body, [body.len()], "whole")?, taken_in(shape, head, std.bytes.of_str(line), body, ends, "pieces")?)
         }
         // With two mistakes, it depends on what comes first. The server goes on after one in the documents and then finds the other.
         assert pieces == whole || hurt && pieces.starts_with("The ") && whole.starts_with("The ")
         if harm < 3 { assert pieces.starts_with("The ") }
-        if !hurt { assert pieces == provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(shape, plain_head, plain_line, plain, [plain.len()], "plain")? } }
+        if !hurt { assert pieces == provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(shape, plain_head, std.bytes.of_str(plain_line), plain, [plain.len()], "plain")? } }
+    }
+}
+
+test "none, a few or many documents get to their task, and leave no file once it's done" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.Net.Live, std.os.Libc } {
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let access = e.authorize(.None, "documents.add", .None)?
+        let uid: u32 = 0
+        for n in [0u64, 1 + rng.below(9), 3000 + rng.below(3000)] {
+            let text: str = ""
+            for i in 0..n { text.push("{\"id\":$i,\"text\":\"some words, among them w$i\"}\n") }
+            let body = std.bytes.of_str(if n == 0 { "[]" } else { text })
+            let kind = if n == 0 { "json" } else { "x-ndjson" }
+            let (line, head) = posted("content-type: application/$kind\r\ncontent-length: ${body.len()}")?
+            let lines = std.bytes.of_str(line)
+            let c = Call { r: Request { head, lines, path: [], way: .None, query: [], body: [], patient: true }, page: .DocumentsPut, setting: "", names: ["books", ""], access: access.clone() }
+            let rx = std.bytes.Bytes.new()
+            rx.push_str(line)
+            rx.push_bytes(body)
+            let source = Source.new(move rx, head, 8 << 20, true, "")
+            let in = c.begin_documents(e, rng.below(2) == 0)?
+            {
+                let (client, fd) = std.os.unix_pair_nonblocking()?
+                defer std.sys.Net.close_quiet(move client)
+                defer std.sys.Net.close_quiet(move fd)
+                in.read_all(mut source, fd)?
+            }
+            let a = Answer.new()
+            c.add_documents(e, in, mut a)?
+            assert a.status == 202 && std.text.from_utf8_lossy(e.task_documents(uid, access)?.view_of()) == text
+            while e.step()? {}
+            let task = std.json.Value.parse(e.task(uid, access)?)?
+            assert member(task, "status").as_str() == .Some("succeeded")
+            assert member(member(task, "details"), "indexedDocuments").as_u64() == .Some(n)
+            assert (std.sys.Fs.list("/db/files") ?? []).is_empty()
+            uid += 1
+        }
+    }
+}
+
+test "a large upload of JSON lines is taken in pieces as it is one by one" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..4 {
+        let text: str = ""
+        let rows = 3000 + rng.below(9000)
+        for i in 0..rows { text.push("{\"id\":$i,\"text\":\"${"é word \\n ".repeat(1 + rng.below(12))}\",\"list\":[1.5,-7,{\"a\":null}]}\n") }
+        let neat = text.clone()
+        let line = rng.below(rows)
+        let odd = ["", "{ \"id\" : 1E2, \"text\": \"\\u0061\\/\" }", "{\"id\":-0}\r", "\n", "{\"id\":1}{\"id\":2}", "{\"half\":\"\\ud83d\"}", "{\"\\ud83d\":1}", "[1,2]", "7 8", "{\"id\":01}", "{\"id\":1,}", "{\"id\":\"\t\"}", "{\"id\":", "nul"][rng.below(14)]
+        if odd != "" {
+            // In the place of one line.
+            let bytes = std.bytes.of_str(text)
+            let from: u64 = 0
+            for _ in 0..line { from = std.bytes.find_byte(bytes, from, bytes.len(), '\n') + 1 }
+            let to = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+            text = "${text[0..from]}$odd${text[to..text.len()]}"
+        } else if rng.below(2) == 0 { text = text[0..text.len() - 1].clone() }
+        let body = std.bytes.of_str(text)
+        let (first, head) = posted("content-length: ${body.len()}")?
+        // Only what's there at once is looked at in pieces, and a socket holds too little. So a part comes with the head.
+        let part = body.len() / 4 + rng.below(body.len())
+        if part > body.len() { part = body.len() }
+        let early = std.bytes.Bytes.new()
+        early.push_str(first)
+        early.push_bytes(body[0..part])
+        let ends = [std.num.min(body.len(), (i + 1) * 50_000) for i in 0..(body.len() + 49_999) / 50_000]
+        let (whole, slow) = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } {
+            (taken_in(.Lines, head, early.view_of(), body[part..body.len()], [0, body.len() - part], "whole")?, taken_in(.Lines, head, std.bytes.of_str(first), body, ends, "slow")?)
+        }
+        assert whole == slow
+        if odd == "" { assert whole == "$rows\n$neat" }
+    }
+}
+
+test "documents that come packed wait packed, and are the same, also when there are many"(seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let text = ""
+    while text.len() < 1 << 22 { text.push("{\"id\":${rng.below(1 << 40)},\"text\":\"${"some words ${rng.below(1000)} ".repeat(rng.below(3000))}\"}\n") }
+    // The first piece may shrink to one line and wait for the next.
+    let space = if rng.below(2) == 0 { " \n".repeat(600_000) } else { "" }
+    let body: Vec<u8> = std.compress.gzip.compress(std.bytes.of_str("{ \"id\" : 0 }\n$space$text"))
+    text = "{\"id\":0}\n$text"
+    let (line, head) = posted("content-encoding: gzip\r\ncontent-length: ${body.len()}")?
+    let ends: Vec<u64> = [1 + rng.below(body.len()) for _ in 0..rng.below(4)]
+    ends.push(body.len())
+    ends.sort()
+    ends.dedup()
+    provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } {
+        assert taken_in(.Lines, head, std.bytes.of_str(line), body, ends, "packed")? == "${std.bytes.count_byte(std.bytes.of_str(text), '\n')}\n$text"
+        assert std.sys.Fs.read("packed")?.len() * 4 < text.len()
     }
 }
 
@@ -112,6 +208,20 @@ priv fn plain_block(mut out: Vec<u8>, part: str) {
     let n = part.len().to_u8()
     out.append_copy([0, n, 0, 255 - n, 255])
     out.append_copy(std.bytes.of_str(part))
+}
+
+test "broken UTF-8 in a document is told at its end, after other mistakes" {
+    // Measured on Meilisearch 1.60.1.
+    let cases = [("\"}]", "invalid unicode code point at line 1 column 18"), ("\",}]", "key must be a string at line 1 column 19"), ("\",\"b\":[1]}]", "invalid unicode code point at line 1 column 26")]
+    for (after, said) in cases {
+        let body = std.bytes.Bytes.new()
+        body.push_str("[{\"id\":1,\"a\":\"x")
+        body.push_byte(255)
+        body.push_str(after)
+        let (line, head) = posted("content-length: ${body.len()}")?
+        let got = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(.Json, head, std.bytes.of_str(line), body.view_of(), [body.len()], "file")? }
+        assert got.contains("`Couldn't serialize document value: $said`.")
+    }
 }
 
 test "deflate that was flushed is taken without its end, and not when it stops elsewhere" {
@@ -123,7 +233,7 @@ test "deflate that was flushed is taken without its end, and not when it stops e
     plain_block(mut packed, "")
     for n in 3..=packed.len() {
         let (line, head) = posted("content-encoding: deflate\r\ncontent-length: $n")?
-        let taken = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(.Lines, head, line, packed[0..n], [n], "cut $n")? }
+        let taken = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(.Lines, head, std.bytes.of_str(line), packed[0..n], [n], "cut $n")? }
         assert taken.starts_with("The ") == (n != flushed && n != packed.len())
     }
 }

@@ -252,8 +252,10 @@ test "filters, counts and sorted lists are what looking at every document gives"
                     }
                     assert rows == live
                 }
-                if s.windows() <= 8 { assert one.estimate(s) == total }
-                if total > 5 { assert one.estimate(s, 5) > 5 }
+                let about = one.estimate(s)
+                if one.few.is_some() || one.many is .Some((_, true)) { assert about == total }
+                // The values don't depend on where a row is.
+                if total > 1000 && total * 10 > s.len() { assert about < total * 3 && total < about * 3 }
             }
 
             for order in [Order.Alpha, Order.Count] {
@@ -322,6 +324,116 @@ test "filters, counts and sorted lists are what looking at every document gives"
     }
 }
 
+/// A field with one value, several or none, and one with few values.
+priv struct Mixed { numbers: Vec<f64>, texts: Vec<str>, few: Option<u64>, share: u64 }
+
+priv fn some_mixed(mut r: std.rand.Rng, many: u64) -> Mixed {
+    let x = Mixed { numbers: [], texts: [], few: if r.below(9) == 0 { .None } else { .Some(r.below(4)) }, share: r.below(100) }
+    match r.below(10) {
+        0 | 1 => {}
+        2 | 3 => x.texts.push("k${100000 + r.below(many)}")
+        4 => { for _ in 0..3 { x.numbers.push(r.below(many).to_f64()) } }
+        5 => {
+            x.texts.push("k${100000 + r.below(many)}")
+            x.numbers.push(r.below(many).to_f64() / 2.0)
+        }
+        _ => x.numbers.push(r.below(many).to_f64())
+    }
+    x
+}
+
+priv fn Mixed.kind(x: Mixed) -> u64 { if !x.numbers.is_empty() { 0 } else if !x.texts.is_empty() { 1 } else { 2 } }
+
+/// Numbers come before texts both ways.
+priv fn compare_mixed(a: Mixed, b: Mixed, down: bool) -> Ordering {
+    if a.kind() != b.kind() { return a.kind().cmp(b.kind()) }
+    if a.kind() == 0 {
+        let (x, y) = (a.numbers[0], b.numbers[0])
+        for n in a.numbers { if (n < x) != down && n != x { x = n } }
+        for n in b.numbers { if (n < y) != down && n != y { y = n } }
+        return if x == y { .Equal } else if (x < y) != down { .Less } else { .Greater }
+    }
+    if a.kind() == 2 { .Equal } else if down { b.texts[0].cmp(a.texts[0]) } else { a.texts[0].cmp(b.texts[0]) }
+}
+
+test "the first of a long sorted list are right, whether the best values are looked up or everything is gone through" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let many = [40u64, 4000, 40000][r.below(3)]
+        let (all, gone): (Vec<Mixed>, Vec<bool>) = ([], [])
+        let without = false
+        for part in 0..3 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { filterable: ["share"], sortable: ["v", "few"], searchable: ["none"] }) }
+            let text = ""
+            let bare = part > 0 && r.below(4) == 0
+            without = without || bare
+            let before = all.len()
+            for _ in 0..[30000u64, 60000, 5000][(part + seed) % 3] {
+                let x = some_mixed(mut r, many)
+                if bare { x.numbers.clear(); x.texts.clear() }
+                let v: Vec<str> = ["${n.to_i64()}${if n == n.floor() { "" } else { ".5" }}" for n in x.numbers]
+                for t in x.texts { v.push("\"$t\"") }
+                text.push("{\"id\":${all.len()},\"share\":${x.share}")
+                if !v.is_empty() || r.below(2) == 0 { text.push(",\"v\":${if v.is_empty() { "null" } else { "[${std.text.join(v, ",")}]" }}") }
+                if x.few is .Some(k) { text.push(",\"few\":$k") }
+                text.push("}\n")
+                all.push(move x)
+                gone.push(false)
+            }
+            if part == 2 {
+                for _ in 0..r.below(20000) {
+                    let i = r.below(before)
+                    if !gone[i] { batch.delete("$i"); gone[i] = true }
+                }
+            }
+            std.sys.write_text("part$part", text)?
+            batch.load("part$part", false)
+            for x in store.write(batch, 1 << 28)?.outcomes { assert x.error == .None }
+        }
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let numbers: Vec<u32> = [if gone[i] { std.u32.MAX } else { s.number("$i") ?? 0 } for i in 0..all.len()]
+        let rules = Rules.read("[\"share\"]")?
+        let looked = 0u64
+        for _ in 0..40 {
+            let (share, down, then) = ([100u64, 60, 20, 2, 0][r.below(5)], r.below(2) == 0, r.below(3))
+            let keys: Vec<str> = ["v:${if down { "desc" } else { "asc" }}"]
+            if then > 0 { keys.push("few:${if then == 1 { "desc" } else { "asc" }}") }
+            let .Some(f) = Filter.read(std.json.encode<str>("share < $share"), Features {})? else { continue }
+            let found = f.prepare(s, rules)?
+            if r.below(2) == 0 { found = found.settled(s) }
+            // As a Boolean search that finds nothing says it.
+            if share == 0 { found = Finder.marked([Vec.filled<u64>(s.segment(i).docs.to_u64() / 64 + 3, 0) for i in 0..s.segments()]) }
+            let order: Vec<u64> = [i for i in 0..all.len() if !gone[i] && all[i].share < share]
+            order.sort_unstable_by { a, b =>
+                let how = compare_mixed(all[a], all[b], down)
+                if how == .Equal && then > 0 {
+                    how = match (all[a].few, all[b].few) {
+                        (.Some(x), .Some(y)) => if then == 1 { y.cmp(x) } else { x.cmp(y) }
+                        (x, y) => x.is_none().cmp(y.is_none())
+                    }
+                }
+                if how == .Equal { numbers[a].cmp(numbers[b]) } else { how }
+            }
+            let (offset, limit) = (r.below(10), r.below(25) + 1)
+            let page = found.list(s, Page { rules: keys.clone(), offset, limit })
+            assert page.docs == [numbers[i] for i in order[std.num.min(offset, order.len())..std.num.min(offset + limit, order.len())]]
+            assert page.total == order.len()
+            let sort = Sort.prepare(s, keys)
+            let most = std.num.min(offset + limit, s.len())
+            for tries in [tries(s), s.len()] {
+                let .Some(piles) = sort.climb(s, found, most, tries) else { continue }
+                looked += 1
+                assert sort.finish(s, piles, offset, most).0 == page.docs
+            }
+        }
+        assert many == 40 || without || looked > 0
+    }
+}
+
 test "the first of very many texts are right, however few of the first ones were found" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -373,8 +485,8 @@ test "the most frequent of very many texts are right, however they are spread ov
             if part == 0 { batch.settings = .Some(sic.index.Settings { filterable: ["s"], searchable: ["none"] }) }
             let lines = ""
             // Some are frequent everywhere, some in one part only.
-            for _ in 0..[20000u64, 8000, 500][part] {
-                let k = match r.below(3) { 0 => r.below(20000), 1 => r.below(r.below(r.below(400) + 1) + 1), _ => 500 + part * 100 + r.below(r.below(60) + 1) }
+            for _ in 0..[50000u64, 90000, 500][part] {
+                let k = match r.below(3) { 0 => r.below(20000), 1 => r.below(r.below(r.below(400) + 1) + 1), _ => 500 + (part * 100 + r.below(r.below(60) + 1)) * 37 }
                 let s = "${if r.below(4) == 0 { "K" } else { "k" }}${100000 + k}"
                 lines.push("{\"id\":${texts.len()},\"s\":\"$s\"}\n")
                 texts.push(s)
@@ -389,7 +501,7 @@ test "the most frequent of very many texts are right, however they are spread ov
         let order: Vec<u64> = [i for i in 0..texts.len()]
         order.sort_unstable_by { a, b => numbers[a].cmp(numbers[b]) }
         let rules = Rules.read("[{\"attributePatterns\":[\"s\"],\"features\":{\"facetSearch\":true,\"filter\":{\"equality\":true,\"comparison\":false}}}]")?
-        for one_in in [1u64, 2, 20] {
+        for one_in in [1u64, 2, 5, 20, 200] {
             let fits: Vec<bool> = [r.below(one_in) == 0 for _ in texts]
             // Spelled like in the first document.
             let (names, counts) = (std.Map.new<str, str>(), std.Map.new<str, u64>())
@@ -404,7 +516,86 @@ test "the most frequent of very many texts are right, however they are spread ov
             let most = r.below(200) + 1
             keys.truncate(most)
             let want: Vec<(str, u64)> = [(names.get_cloned(k) ?? "", counts.get_cloned(k) ?? 0) for k in keys]
-            assert rules.count(s, Faceting { most, orders: [("*", .Count)] }, ["s"], picked(s, numbers, fits))?[0].values == want
+            for roomy in [0u64, 1 << 32] { assert rules.count_in(s, Faceting { most, orders: [("*", .Count)] }, ["s"], picked(s, numbers, fits), roomy)?[0].values == want }
+        }
+    }
+}
+
+/// The numbers in the documents, or the texts, as they're listed by count: first by how many of the documents that fit have them, then by
+/// the lowest of the levels of groups of 4, 16 and so on in which others of these have one of the group's, and then from the last on.
+priv fn by_groups(rows: [Vec<u64>], fits: [bool], numbers: bool, most: u64) -> Vec<(u64, u64)> {
+    let values: Vec<u64> = []
+    for x in rows { for v in x { values.push(v) } }
+    values.sort()
+    values.dedup()
+    let ranks: std.Map<u64, u64> = std.Map.new()
+    for i in 0..values.len() { ranks.insert(values[i], i) }
+    let (levels, size) = (if values.len() >= 20 { 1u64 } else { 0 }, (values.len() + 3) / 4)
+    while values.len() >= 1000 && (if numbers { (size + 3) / 4 } else { size / 4 }) >= 5 { levels += 1; size = (size + 3) / 4 }
+    let counts: Vec<Vec<u64>> = [Vec.filled<u64>(values.len() + 1, 0) for _ in 0..levels + 1]
+    for i in 0..rows.len() {
+        if !fits[i] { continue }
+        for level in 0..levels + 1 {
+            let own: Vec<u64> = [(ranks.get_cloned(v) ?? 0) >> (level * 2) for v in rows[i]]
+            own.sort()
+            own.dedup()
+            for g in own { counts[level][g] += 1 }
+        }
+    }
+    let list: Vec<(u64, u64, u64)> = []
+    for i in 0..values.len() {
+        let level = 0u64
+        while level < levels && counts[level + 1][i >> ((level + 1) * 2)] == counts[0][i] { level += 1 }
+        if counts[0][i] > 0 { list.push((counts[0][i], level, values[i])) }
+    }
+    list.sort_unstable_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { b.2.cmp(a.2) } }
+    list.truncate(most)
+    [(x.2, x.0) for x in list]
+}
+
+test "values that are as frequent as others come in the order of their groups" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let (several, many) = (r.below(4) > 0, [15u64, 60, 3000, 9000][r.below(4)])
+        let (rows, parts): (Vec<Vec<u64>>, u64) = ([], 1 + r.below(3))
+        for part in 0..parts {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { filterable: ["s", "n"], sortable: ["s"], searchable: ["none"] }) }
+            let (text, before) = ("", rows.len())
+            for _ in 0..r.below(12000) + 1 {
+                // Neighbours are often together.
+                let (first, own) = (r.below(many), Vec.new<u64>())
+                if r.below(9) > 0 { for i in 0..(if several { 1 + r.below(r.below(9) + 1) } else { 1 }) { own.push(if r.below(5) == 0 { r.below(many) } else { first + i }) } }
+                own.sort()
+                own.dedup()
+                text.push("{\"id\":${rows.len()},\"s\":[${std.text.join([ "\"k${100000 + v}\"" for v in own], ",")}],\"n\":[${std.text.join([ "$v" for v in own], ",")}]}\n")
+                rows.push(move own)
+            }
+            if part > 0 && r.below(2) == 0 { for _ in 0..r.below(3000) { let i = r.below(before); batch.delete("$i"); rows[i].clear() } }
+            std.sys.write_text("part$part", text)?
+            batch.load("part$part", false)
+            for x in store.write(batch, 1 << 28)?.outcomes { assert x.error == .None }
+        }
+        if r.below(2) == 0 {
+            let batch = sic.index.Batch.new()
+            for _ in 0..r.below(rows.len()) { let i = r.below(rows.len()); batch.delete("$i"); rows[i].clear() }
+            for x in store.write(batch, 1 << 28)?.outcomes { assert x.error == .None }
+        }
+        let s = store.snapshot()?
+        defer sic.index.Snapshot.close(move s)
+        let numbers: Vec<u32> = [s.number("$i") ?? std.u32.MAX for i in 0..rows.len()]
+        let rules = Rules.read("[\"s\",\"n\"]")?
+        for one_in in [1u64, 3, 50, 700, 4000] {
+            let fits: Vec<bool> = [numbers[i] != std.u32.MAX && r.below(one_in) == 0 for i in 0..rows.len()]
+            let most = [1 + r.below(30), 1 + r.below(3000), 100000][r.below(3)]
+            let few: Vec<u32> = [numbers[i] for i in 0..rows.len() if fits[i]]
+            few.sort()
+            let faceting = Faceting { most, orders: [("*", .Count)] }
+            let got = if few.len() <= few_of(s) && r.below(2) == 0 { rules.count(s, faceting, ["s", "n"], Finder.of(s, few).settled(s))? } else { rules.count(s, faceting, ["s", "n"], picked(s, numbers, fits))? }
+            assert got[0].values == [("${x.0}", x.1) for x in by_groups(rows, fits, true, most)]
+            assert got[1].values == [("k${100000 + x.0}", x.1) for x in by_groups(rows, fits, false, most)]
         }
     }
 }

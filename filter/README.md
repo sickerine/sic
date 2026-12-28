@@ -30,15 +30,17 @@ let found = f.prepare(snapshot, rules)?                               // checked
 found.find(snapshot, window, mut room, mut bits)                      // one window of 65,536 documents as bits
 ```
 
-No step needs a bitmap of the whole index. `found.settled(snapshot)` looks for the documents once and keeps their numbers if
-they're few; use it if a finder is asked several times. `Finder.of`, `among`, `and`, `or` and `without` make new ones.
+Asking a window needs no bitmap of the whole index. `found.settled(snapshot)` looks for the documents once and keeps their numbers
+if they're few, or a bit for each row; use it if a finder is asked several times. `Finder.of`, `among`, `and`, `or` and `without` make new ones.
 
 Conditions on other indexes (`_foreign`) are asked first: `Filter.joins` says what to ask, `with_joins` puts in what was found.
 
 ## Lists
 
 `found.list(snapshot, Page { rules, distinct, offset, limit, .. })` gives a page of what's found, how many there are and a
-finder for them. Each segment keeps its best rows and passes over whole windows that have nothing better.
+finder for them. If many are found it looks up the rows with the best values and asks the filter about those alone, then about
+the next best ones. When that takes too long, as with a filter that none of the best fit, it goes through everything: each segment
+keeps its best rows and passes over whole windows that have nothing better.
 
 - Rules are written `price:asc` or `_geoPoint(1, 2):desc`. Documents without a value come last either way.
 - As in Meilisearch, places count as equally far up to a metre from the first of them, and at most a thousand at a time.
@@ -53,6 +55,14 @@ each segment. Ranking uses it for searches with words.
 
 `rules.count(snapshot, faceting, patterns, found)` counts the values of the documents found, and `find_values` looks for values
 by their beginning, with typos. Both ask the windows from several threads.
+
+- Values are counted by place. Names are read last, only for the values that are answered, and in the order of the column, so that
+  no group of values is read twice.
+- Values that are just as frequent come in the order in which Meilisearch's tree gives them. How many documents a group of its tree has
+  is counted in one pass over the places, and only for the groups that can matter.
+- `find_values` walks the sorted texts of each column, long ones in parts at once. Once the beginning of a text is too far from the
+  query, it goes on with the next letter that could still fit, or after a whole block of characters, such as all Chinese ones.
+- By count it leaves out values too rare to be listed before it puts together what the columns have.
 
 ## Comparing with Meilisearch
 

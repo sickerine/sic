@@ -1,7 +1,7 @@
 namespace sic.tasks
 
 /// The queue and the catalog with the log behind both. What a function here has changed is safe when
-/// it returns. Take the locks in the order turn, catalog, flusher, queue.
+/// it returns. The locks are taken in the order that [[Engine]] tells.
 linear struct Ledger {
     path: str
     /// Held by whoever looks at the catalog to change it, so that readers don't have to wait for the disk.
@@ -11,11 +11,12 @@ linear struct Ledger {
     queue: Shared<Mutex<Queue>>
 }
 
-/// Opens the log, or starts one.
-fn Ledger.open(path: str) -> Ledger needs { std.sys.Fs } fails { Error } {
+/// Opens the log, or starts one. `folders` are the numbers of the indexes that are there, and whether they're `known`, and
+/// `safe` is up to where the log was safe once. If the log can't be all that was written, this fails and changes nothing.
+fn Ledger.open(path: str, folders: [(u32, bool)] = [], safe: u64 = 0) -> Ledger needs { std.sys.Fs } fails { Error } {
     let flusher = Flusher.open(path)?
     errdefer Flusher.close(move flusher)
-    let (q, c) = replay(path)?
+    let (q, c) = replay(path, folders, safe)?
     Ledger { path: path.clone(), turn: Shared.new_mutex(true), catalog: Shared.new_mutex(move c), flusher: Shared.new_mutex(move flusher), queue: Shared.new_mutex(move q) }
 }
 
@@ -31,8 +32,8 @@ fn Ledger.close(move l: Ledger) needs { std.sys.Fs } {
     Shared.release_mutex_with(move queue) { move q => Queue.close(move q) }
 }
 
-/// Everything a log says.
-fn replay(path: str) -> (Queue, Catalog) needs { std.sys.Fs } fails { Error } {
+/// Everything a log says. It has to know the `folders` and be whole up to `safe`.
+fn replay(path: str, folders: [(u32, bool)] = [], safe: u64 = 0) -> (Queue, Catalog) needs { std.sys.Fs } fails { Error } {
     let q = Queue.new(Log.open(path)?)
     errdefer Queue.close(move q)
     q.log.keep()
@@ -40,7 +41,10 @@ fn replay(path: str) -> (Queue, Catalog) needs { std.sys.Fs } fails { Error } {
     let log = Log.open(path)?
     defer Log.close(move log)
     let last: u64 = 0
+    let vouched: Option<u64> = .None
     let end: u64 = log.each(log.end) { record, at =>
+        vouched = if record[0] == SAFE { .Some(at - HEAD) } else { .None }
+        if record[0] == SAFE || record[0] == VOID { return }
         last = at
         // What a batch committed counts only with the batch.
         if record[0] == BATCH { q.commits.accept() } else { q.commits.awaiting.clear() }
@@ -51,9 +55,23 @@ fn replay(path: str) -> (Queue, Catalog) needs { std.sys.Fs } fails { Error } {
             _ => q.take_task(record, at),
         }
     }?
+    if end < safe && log.end < safe {
+        fail internal("The file `$path` ends at byte $end, but was written and synced up to byte $safe once, so it was cut short or is an old copy. Nothing was changed. Put back the last one, or remove the file `attempt` beside it to go on without what's missing.")
+    }
+    if end < safe || log.is_damaged(end)? {
+        fail internal("The file `$path` is damaged at byte $end: what was written there and synced can't be read any more. Nothing was changed. Put back a snapshot or a copy of the whole folder.")
+    }
+    for (n, known) in folders {
+        if c.has_given(n, known) { continue }
+        fail internal("The file `$path` doesn't know the index in the folder `indexes/$n`, so it's empty, cut short or older than that. Its last whole record ends at byte $end. Nothing was changed. Put back the log that belongs to the indexes, or move the folder away if you don't need it.")
+    }
     // Without its batch it must not be there for the next one.
-    if q.commits.awaiting.len() > 0 { end = last - HEAD }
+    if q.commits.awaiting.len() > 0 {
+        end = last - HEAD
+        q.commits.awaiting.clear()
+    }
     q.log.go_on_from(end)?
+    if vouched is .Some(at) && at < end { q.log.know(at)? }
     q.reopen()
     (move q, c)
 }
@@ -70,7 +88,8 @@ priv fn Ledger.check(l: Ledger) needs { std.sys.Fs } fails { Error } {
 }
 
 /// Adds a task and tells its uid and when it was enqueued. `make` is given the uid and the queue, to
-/// refuse the task or to finish what it's about. `body` has its documents if they're to be in the log.
+/// refuse the task or to finish what it's about. `body` has its documents if they're to be in the log. If this fails, the task
+/// isn't there and won't be.
 fn Ledger.add(l: Ledger, metadata: Option<str>, body: [u8], make: |Queue, u32| -> Job fails E) -> (u32, i64, Job) needs { std.sys.Fs, std.sys.Clock } fails { Error, E } {
     l.check()?
     let (uid, at, job, n) = Shared.with_mutex(l.queue) { mut q =>
@@ -80,8 +99,15 @@ fn Ledger.add(l: Ledger, metadata: Option<str>, body: [u8], make: |Queue, u32| -
         q.add(uid, job, metadata, at, body)?
         (uid, at, job, q.written)
     }
-    l.settle(n)?
+    l.confirm(uid, n)?
     (uid, at, job)
+}
+
+/// Waits until a task is safe, which was the last one of `n` records.
+fn Ledger.confirm(l: Ledger, uid: u32, n: u64) needs { std.sys.Fs } fails { Error } {
+    l.settle(n)?
+    // A sync that failed for somebody else may have taken it along, and a later one that didn't fail says nothing about it.
+    if (Shared.with_mutex(l.queue) { mut q => q.refused.contains(uid) }) { fail Error.new("io_error", "The disk refused to make the task safe.") }
 }
 
 /// Changes the catalog right away. `make` looks at it and tells what is to be changed, and the answer. If the disk fails
@@ -116,17 +142,22 @@ fn Ledger.note(l: Ledger, make: |Catalog| -> Vec<Change>) needs { std.sys.Fs } f
     }
 }
 
-/// Ends the batch that's being processed. If the disk fails, the same call goes on with what's written already. A rewrite
-/// must not come between writing and publishing.
+/// Ends the batch that's being processed. If the disk fails, the same call goes on with what's written already, unless it
+/// has refused a task of the batch, which then never was: that fails with "aborted". A rewrite must not come between writing
+/// and publishing.
 fn Ledger.finish(l: Ledger, endings: [Ending], effects: Effects, finished: i64, stats: std.json.Value) needs { std.sys.Fs } fails { Error } {
     Shared.with_mutex(l.turn) { mut _ =>
         let n: u64 = Shared.with_mutex(l.queue) { mut q =>
+            if q.has_refused() { fail aborted() }
             if q.ended is .None { q.ended = .Some(q.finish(endings, effects, finished, stats)?) }
             q.written
         }
         l.settle(n)?
         Shared.with_mutex(l.catalog) { mut c =>
-            Shared.with_mutex(l.queue) { mut q => if std.mem.take(mut q.ended) is .Some((record, at)) { c.apply_all(q.publish(record, at)) } }
+            Shared.with_mutex(l.queue) { mut q =>
+                let .Some((record, at)) = std.mem.take(mut q.ended) else { fail aborted() }
+                c.apply_all(q.publish(record, at))
+            }
         }
     }
 }
@@ -142,7 +173,7 @@ fn Ledger.rewrite(l: Ledger) needs { std.sys.Fs } fails { Error } {
             Shared.with_mutex(l.flusher) { mut f =>
                 // Only what's safe can be relied on to be read as it was written.
                 f.reach(Shared.with_mutex(l.queue) { mut q => q.written }, l.queue)?
-                Shared.with_mutex(l.queue) { mut q =>
+                let end: u64 = Shared.with_mutex(l.queue) { mut q =>
                     if q.ended is .Some(_) { fail internal("A batch is just ending.") }
                     write_anew(next, q, c)?
                     let (fresh, _) = replay(next)?
@@ -150,10 +181,10 @@ fn Ledger.rewrite(l: Ledger) needs { std.sys.Fs } fails { Error } {
                     let again = Flusher.open(next)?
                     errdefer Flusher.close(move again)
                     put_log(next, l.path)?
+                    fresh.refused = q.refused.clone()
                     fresh.resume(q)
                     fresh.changes = q.changes
                     fresh.written = q.written
-                    fresh.log.synced(fresh.log.end)
                     again.safe = q.written
                     again.path = l.path.clone()
                     again.moved = true
@@ -164,9 +195,12 @@ fn Ledger.rewrite(l: Ledger) needs { std.sys.Fs } fails { Error } {
                     std.mem.swap(mut again, mut f)
                     Queue.close(move fresh)
                     Flusher.close(move again)
+                    q.log.end
                 }
+                // Until then a power cut can bring back the old log, which may end before that.
                 settle(l.path)?
                 f.moved = false
+                Shared.with_mutex(l.queue) { mut q => q.log.synced(end) }
             }
         }
     }
@@ -180,5 +214,7 @@ fn write_anew(path: str, q: Queue, c: Catalog) needs { std.sys.Fs } fails { Erro
     for x in c.changes() { let _ = log.append(change_record(x))? }
     for x in c.indexes.values() { q.copy_commits(x.dir, mut log)? }
     q.write_to(mut log)?
+    // It's true once the file is used.
+    log.vouch(log.end)
     log.sync()?
 }

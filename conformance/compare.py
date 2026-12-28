@@ -8,7 +8,7 @@ $MEILISEARCH_BINARY (or --real) is the Meilisearch 1.60.1 to compare with. Each 
 or two with random settings and documents, asks random questions, changes something and asks again.
 A case that differs is made as small as it gets and written to a file that --replay runs again.
 With --documents, a JSON or NDJSON file such as movies.json, cases use a few hundred of its
-documents, or with --whole all of them.
+documents, or with --whole all of them. Differences that known.txt describes are only counted.
 """
 
 import argparse
@@ -343,7 +343,7 @@ class Ended(Exception):
 
 def signature(step, found, real):
     """What two failures share if they're likely to be the same."""
-    path = "/".join("*" if part in ("a", "b") else part for part in step["path"].split("/")[:5])
+    path = "/".join("*" if len(part) == 1 else part for part in step["path"].split("/")[:5])
     where = found[0][0]
     parts = [part.split("[")[0] for part in where.split(".")]
     if "hits" in parts:
@@ -352,6 +352,40 @@ def signature(step, found, real):
             parts.pop()
     code = real["body"].get("code") if isinstance(real.get("body"), dict) else None
     return f"{step['method']} {path}: {'.'.join(parts[:4])}" + (f" ({code})" if code else "")
+
+
+# Differences that are known
+
+
+def read_known(path=Path(__file__).resolve().parent / "known.txt"):
+    """The entries of known.txt: (name, where, asks, [before, ...], [one, ...]) each."""
+    entries = []
+    for line in path.read_text().splitlines():
+        if line.startswith("  "):
+            what, pattern = line.split(maxsplit=1)
+            entries[-1][1].setdefault(what, []).append(re.compile(pattern))
+        elif line.strip() and not line.startswith("#"):
+            entries.append((line.split(":")[0], {}))
+    for name, lines in entries:
+        if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before", "one"} or len(lines["where"]) + len(lines["asks"]) != 2:
+            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before and one")
+    return [(name, lines["where"][0], lines["asks"][0], lines.get("before", []), lines.get("one", [])) for name, lines in entries]
+
+
+KNOWN = read_known()
+
+
+def known(steps, found=()):
+    """The name of the known difference that fits the last of some requests, if one does. Only what's left of a case
+    that was made small tells for sure. Without `found` it tells whether the case may turn out to be a known one."""
+    *earlier, last = [json.dumps(step, ensure_ascii=False) for step in steps]
+    told = [f"{place}: {json.dumps(real)} -> {json.dumps(ours)}" for place, real, ours in found]
+    for name, where, asks, before, ones in KNOWN:
+        if found and not all(any(one.search(line) for line in told) for one in ones):
+            continue
+        if asks.search(last) and all(where.search(place) for place, *_ in found) and all(any(one.search(step) for step in earlier) for one in before):
+            return name
+    return None
 
 
 # Making a case small
@@ -491,13 +525,16 @@ def everywhere(steps):
 
 def is_question(step):
     last = step["path"].rstrip("/").split("/")[-1]
-    return step["method"] == "GET" or last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
+    return step["method"] == "GET" or step["method"] == "POST" and last in ("search", "multi-search", "facet-search", "similar", "fetch", "fields")
 
 
 def candidates(steps):
-    for at in range(len(steps) - 1):
-        yield steps[:at] + steps[at + 1 :]
     last = steps[-1]
+    size = len(steps) // 2
+    while size:
+        for at in range(0, len(steps) - 1, size):
+            yield [*steps[:at], *steps[at + size : -1], last]
+        size //= 2
     for name in ("body", "query"):
         if isinstance(last.get(name), dict):
             for key in last[name]:
@@ -527,7 +564,8 @@ def describe(steps, found, real, other, most=2000):
     for step in steps:
         query = "?" + urllib.parse.urlencode(step["query"]) if step.get("query") else ""
         body = short(step["body"], most) if "body" in step else short(step.get("text", ""), most)
-        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}")
+        more = "".join(f" {name}={short(value)}" for name, value in step.items() if name not in ("method", "path", "query", "body", "text", "type", "to"))
+        lines.append(f"  {'far: ' if step.get('to') == 'far' else ''}{step['method']} {step['path']}{query} {body}{more}")
     for path, expected, got in found[:8]:
         lines += [f"    {path}", f"      expected {short(expected)}", f"      got      {short(got)}"]
     if len(found) > 8:
@@ -543,7 +581,8 @@ class Search:
         self.lock = threading.Lock()
         self.until = time.monotonic() + options.seconds
         self.next = self.asked = self.differing = self.taken = 0
-        self.seen, self.failures, self.panics = {}, 0, 0
+        # How many differences of each kind are new, and how many of each entry of known.txt there were.
+        self.seen, self.known, self.failures, self.panics = {}, {}, 0, 0
         # Too many documents to load them again and again.
         self.big = options.large > 20000
 
@@ -579,24 +618,23 @@ class Search:
             differed += 1
             step = steps[place]
             kind = signature(step, found, real)
-            with self.lock:
-                self.seen[kind] = self.seen.get(kind, 0) + 1
-                wanted = self.seen[kind] <= self.options.each and self.taken < self.options.failures
-                self.taken += wanted
-            if wanted:
+            maybe = known(steps[: place + 1])
+            taken = not maybe and self.wants(kind)
+            if maybe or taken:
                 if is_question(step) and pair.alive():
                     step = ask_less(pair, step, kind, self.options.shrink / 3)
                     real, other, found = pair.ask(step)
-                new.append((kind, [*steps[:place], step], found, real, other))
+                new.append((kind, taken, [*steps[:place], step], found, real, other))
             if not is_question(step):
                 # From here on they may hold different things.
                 break
         with self.lock:
             self.asked += len(steps)
             self.differing += bool(differed)
-        for kind, asked, *first in new:
+        for kind, taken, asked, *first in new:
             if self.big:
-                self.report(case, kind, [step for step in asked[:-1] if "/settings" in step["path"]] + asked[-1:], first, first)
+                if not self.excused(asked, first[0], kind, taken) and (taken or self.wants(kind)):
+                    self.report(case, kind, [step for step in asked[:-1] if "/settings" in step["path"]] + asked[-1:], first, first)
                 continue
             pair.fresh()
             small, sure = shrink(pair, asked, len(asked) - 1, kind, self.options.shrink)
@@ -604,9 +642,31 @@ class Search:
             last = None
             for _, *last in pair.run(small):
                 pass
-            self.report(case, kind, small, first, last if sure else None)
+            if not (sure and last and self.excused(small, last[0], kind, taken)) and (taken or self.wants(kind)):
+                self.report(case, kind, small, first, last if sure else None)
         if differed:
             pair.fresh()
+
+    def wants(self, kind):
+        """Counts a new difference, and says whether to report it."""
+        with self.lock:
+            self.seen[kind] = self.seen.get(kind, 0) + 1
+            wanted = self.seen[kind] <= self.options.each and self.taken < self.options.failures
+            self.taken += wanted
+            return wanted
+
+    def excused(self, steps, found, kind, taken):
+        """Counts a known difference, if it is one, and no longer as a new one that was taken for reporting."""
+        name = known(steps, found)
+        if name:
+            with self.lock:
+                self.known[name] = self.known.get(name, 0) + 1
+                if taken:
+                    self.taken -= 1
+                    self.seen[kind] -= 1
+                    if not self.seen[kind]:
+                        del self.seen[kind]
+        return name
 
     def report(self, case, kind, steps, first, last):
         with self.lock:
@@ -677,7 +737,8 @@ def main():
             try:
                 for place, found, real, other in pair.run(steps):
                     differed += 1
-                    print(describe([steps[place]], found, real, other))
+                    name = known(steps[: place + 1], found)
+                    print(describe([steps[place]], found, real, other) + (f"\n  known: {name}" if name else ""))
                     print(f"  all expected {json.dumps(real, ensure_ascii=False)}\n  all got      {json.dumps(other, ensure_ascii=False)}")
             finally:
                 pair.stop()
@@ -695,6 +756,9 @@ def main():
     print(f"\nseed {options.seed}: {search.next} cases with {search.asked} requests in {seconds:.0f} seconds, {search.differing} differ")
     if search.panics:
         print(f"{search.panics} requests made Meilisearch panic, and don't count")
+    for name, times in sorted(search.known.items(), key=lambda item: -item[1]):
+        print(f"{times:6}  known: {name}")
+    print(f"{sum(search.seen.values()):6}  new")
     for kind, times in sorted(search.seen.items(), key=lambda item: -item[1])[:30]:
         print(f"{times:6}  {kind}")
     sys.exit(1 if search.seen else 0)

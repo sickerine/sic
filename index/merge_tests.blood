@@ -83,6 +83,74 @@ test "merging a wide vocabulary preserves complete lists and random access" (see
     }
 }
 
+test "joining unequal runs keeps every spelling and its positions" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let replace = r.below(3)
+        let removed = 0u64
+        let n = 0u64
+        for part in 0..3 + r.below(5) {
+            let batch = Batch.new()
+            if part == 0 { batch.settings = .Some(Settings { searchable: ["title", "body"] }) }
+            for i in 0..181 + r.below(170) {
+                let a = "alpineobservations${i % 73}"
+                let extra = if part == 0 { "bravo${i % 71} azimuth$i" }
+                    else { "arch$n alpine${i % 93}x$part alpine${i % 93}x$part" }
+                let body = if i % 79 == 0 { "zephyr ".repeat(157) } else { "$a $a" }
+                if replace == 1 && part == 1 && i % 5 == 0 {
+                    batch.put("{\"id\":$i,\"title\":\"$a\"}")
+                }
+                batch.put("{\"id\":$n,\"title\":\"$a $extra zephyr\",\"body\":\"$body\"}")
+                n += 1
+            }
+            let _ = store.write(batch, 16 << 20)?
+        }
+        // Two later segments can be in order with each other but reach
+        // back past all the intervening ones into the first segment.
+        if replace == 2 {
+            for first in [10u64, 100u64] {
+                let batch = Batch.new()
+                for id in first..first + 8 + r.below(64) {
+                    batch.put("{\"id\":$id,\"title\":\"azimuth$id alpine new\"}")
+                }
+                let _ = store.write(batch, 16 << 20)?
+            }
+        }
+        if r.below(2) == 0 {
+            let changes = Batch.new()
+            for i in 0..n {
+                if r.below(9) == 0 {
+                    changes.delete("$i")
+                    removed += 1
+                }
+            }
+            let _ = store.write(changes, 16 << 20)?
+        }
+        let before = store.snapshot()?
+        defer Snapshot.close(move before)
+        assert store.merge(16 << 20)?
+        let after = store.snapshot()?
+        defer Snapshot.close(move after)
+        assert after.segments() == 1 && after.len() == n - removed
+        for i in 0..n { assert after.document(i.to_u32())? == before.document(i.to_u32())? }
+        let window = Window { start: 0, end: n }
+        for prefix in ["a", "b", "z"] {
+            let words = before.prefix(prefix)
+            assert after.prefix(prefix) == words
+            for word in words {
+                let parts = before.postings(word)
+                let joined = after.postings(word)
+                let want = parts.window(before, window)
+                let got = joined.window(after, window)
+                assert got.docs == want.docs
+                for i in 0..want.docs.len() { assert got.positions(i) == want.positions(i) }
+            }
+        }
+    }
+}
+
 test "compaction keeps the last version in number order across overlapping runs" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -199,5 +267,87 @@ test "the remainder of a partial merge can join the next write" (seed: u64) {
             let new = n - 1 - r.below(small)
             assert s.document(new.to_u32())? == .Some("{\"id\":$new,\"text\":\"new\"}")
         }
+    }
+}
+
+test "full segments are joined once more, and come out as from one large join" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let (rows, parts, gone) = (2200 + r.below(300), 5 + r.below(3), r.below(3))
+        let made: Vec<std.bytes.Bytes> = []
+        // Two segments don't fit in the first one's memory by the rule for small ones.
+        for memory in [1300000u64, 1u64 << 30] {
+            let x = std.rand.seeded(seed)
+            let store = Store.open("db$memory")?
+            defer Store.close(move store)
+            for part in 0..parts {
+                let b = Batch.new()
+                if part == 0 { b.settings = .Some(Settings { filterable: ["rank", "tags", "rare"] }) }
+                for i in 0..rows {
+                    let rare = if x.below(50) == 0 { ",\"rare\":${x.below(9)}" } else { "" }
+                    b.put("{\"id\":\"W${(part * rows + i) * 7919 % 1000003}\",\"text\":\"oak tree${x.below(3000)}\",\"rank\":${x.below(400)},\"tags\":[\"a${x.below(2000)}\",\"b${x.below(3)}\"]$rare}")
+                }
+                let _ = store.write(b, 1 << 30)?
+            }
+            if gone > 0 {
+                let b = Batch.new()
+                for _ in 0..gone * 700 { b.delete("W${x.below(parts * rows) * 7919 % 1000003}") }
+                let _ = store.write(b, 1 << 30)?
+            }
+            let before = store.snapshot()?
+            defer Snapshot.close(move before)
+            assert before.segments() == parts
+            if memory < 1 << 30 {
+                // Neither side of the third has enough without it.
+                Joining { broken: [segments_of(store)[2]] }.save("db$memory")
+                assert !store.merge_with_room(memory, std.sync.WaitFlag.new(), { _ => true }, true)?
+            }
+            assert before.unmerged(memory) == before.stored()
+            assert before.unmerged(memory, true) == if memory < 1 << 30 { 0 } else { before.stored() }
+            assert store.merge(memory)?
+            let after = store.snapshot()?
+            defer Snapshot.close(move after)
+            assert after.unmerged(memory) == 0
+            assert after.segments() == 1 && after.len() == before.len() && after.df("oak") == before.df("oak")
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(after.segment(0).file)
+            made.push(move out)
+        }
+        assert made[0].view_of().eq(made[1])
+    }
+}
+
+test "what's left to join is told until there's nothing" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        // So many records in writes too small to learn a model from leave that for later, if there's memory.
+        let large = r.below(2) == 0
+        let memory = if large { 256u64 << 20 } else { [1u64, 4, 32][r.below(3)] << 20 }
+        for stage in 0..2 + r.below(12) {
+            let b = Batch.new()
+            if large && stage < 2 { for id in stage * 10_000..stage * 10_000 + 10_000 { b.put("{\"id\":$id,\"text\":\"word${r.below(500)}\"}") } }
+            for _ in 0..1 + r.below(200) { b.put("{\"id\":${r.below(2000)},\"text\":\"word${r.below(500)} word${r.below(50)}\"}") }
+            let _ = store.write(b, memory)?
+        }
+        // Then only the model is left.
+        if large && r.below(2) == 0 { while store.merge(32 << 20)? {} }
+        let learned = false
+        loop {
+            let s = store.snapshot()?
+            let (left, all) = (s.unmerged(memory), s.stored())
+            let before = [(p.id, p.bytes) for p in s.state.info.pieces]
+            Snapshot.close(move s)
+            assert store.merge(memory)? == (left > 0)
+            if left == 0 { break }
+            let kept = segments_of(store)
+            let gone = 0u64
+            for (id, bytes) in before { if !kept.contains(id) { gone += bytes } }
+            // A new model leaves the segments as they are.
+            learned = learned || gone == 0
+            assert left == if gone == 0 { all } else { gone }
+        }
+        assert learned == large
     }
 }
