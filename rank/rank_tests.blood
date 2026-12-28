@@ -217,6 +217,10 @@ test "rank leaves out what's below the threshold when more tie after the last ru
         assert all.total == 10 && all.hits[5].score < 0.9
         let some = run(m, settings, Query { q: "flower ", threshold: .Some(0.9) }, capacity)
         assert some.total == 5 && [h.doc for h in some.hits] == [1u32, 3, 5, 7, 9]
+        // What's just at the threshold stays.
+        for (at, left) in [(all.hits[0].score, 5u64), (all.hits[5].score, 10)] {
+            assert run(m, settings, Query { q: "flower ", threshold: .Some(at) }, capacity).hits.len() == left
+        }
     }
 }
 
@@ -228,6 +232,15 @@ test "rank goes by the spellings of the documents that are still tied when it re
     let m = Memory.new(records, settings)
     let q = Query { q: "melon cherry ", fields: .Some([0]) }
     for capacity in [1u64, 2, 3, 4096] { assert [h.doc for h in run(m, settings, q, capacity).hits] == [1u32, 0, 2, 3] }
+}
+
+test "rank goes on after a document that repeats a value in a tie of more than are read at once" {
+    let settings = Settings { fields: [0, 1], rules: ["words", "proximity"] }
+    let records: Vec<Record> = [Record { title: "red blue", body: "", group: "a" }, Record { title: "red one blue", body: "", group: "a" },
+        Record { title: "red one blue", body: "", group: "b" }, Record { title: "red one two blue", body: "", group: "a" }, Record { title: "red one two three blue", body: "", group: "c" }]
+    let m = Memory.new(records, settings)
+    let q = Query { q: "red blue ", fields: .Some([0]), distinct: .Some("group") }
+    for capacity in [1u64, 2, 4096] { assert [h.doc for h in run(m, settings, q, capacity).hits] == [0u32, 2, 4] }
 }
 
 test "rank goes on after a document that a rule loses in a tie of more than are read at once" {
@@ -268,10 +281,14 @@ test "rank reads points next to each other a thousand at a time in the same orde
     }
     let s = Memory.new(records, settings)
     for way in ["asc", "desc"] {
-        let q = Query { sort: ["_geoPoint(0, 0):$way", "price:asc"], offset: r.below(3) * 600, limit: 1500 }
-        let (some, all) = (run(s, settings, q, 1), run(s, settings, q, 4096))
-        assert [h.doc for h in some.hits] == [h.doc for h in all.hits]
-        assert std.json.encode(some) == std.json.encode(all)
+        let q = Query { sort: ["_geoPoint(0, 0):$way", "price:asc"], offset: r.below(3) * 600, limit: 2500 }
+        let all = run(s, settings, q, 4096)
+        // The second reads more at once than the thousand that can tie.
+        for capacity in [1u64, 2100] {
+            let some = run(s, settings, q, capacity)
+            assert [h.doc for h in some.hits] == [h.doc for h in all.hits]
+            assert std.json.encode(some) == std.json.encode(all)
+        }
     }
 }
 
@@ -323,7 +340,7 @@ test "rank keeps every winning occurrence when a spelling class crosses the page
         let fast = search(s, settings, q)
         let plan = prepare(s, settings, q, Plan {})
         let graph = initial(s, plan, settings, q)
-        let original = Search { start: 0, anchors: anchors(s, plan, graph), plan, initial: graph, order: rules(settings, q, false), capacity: 100 }
+        let original = Search { start: 0, anchors: anchors(s, plan, graph) { => false }, plan, initial: graph, order: rules(settings, q, false), capacity: 100 }
         let full = original.collect(s, settings, q, false) { w, ids => () }
         assert std.json.encode(fast) == std.json.encode(full)
     }
@@ -1680,6 +1697,19 @@ test "rank restricts attribute phrases and synonyms but takes word positions fro
     }
 }
 
+test "rank tells which words are in one field the same in large ties as in small ones" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let orders = ["words typo proximity", "words typo proximity attributeRank exactness", "wordPosition words proximity", "price:asc typo words proximity"]
+    for _ in 0..12 {
+        let settings = Settings { fields: [0, 1], by_attribute: true, one: 3, rules: orders[r.below(4)].split(" ") }
+        let records: Vec<Record> = [Record { title: some_words(mut r, r.below(5)), body: some_words(mut r, r.below(5)), price: r.below(2).to_f64() } for _ in 0..24]
+        let m = Memory.new(records, settings)
+        let q = Query { q: "${some_words(mut r, 2 + r.below(2))} ", limit: 24, strategy: ["last", "all", "frequency"][r.below(3)].clone() }
+        let all = run(m, settings, q, 4096)
+        for capacity in [1u64, 3] { assert std.json.encode(run(m, settings, q, capacity)) == std.json.encode(all) }
+    }
+}
+
 test "rank counts the documents of each slot once across splits joins and synonyms" (seed: u64) {
     let settings = Settings { fields: [0, 1], by_attribute: seed % 2 == 0, exact: [1],
         synonyms: Synonyms.new([Synonym { words: ["sky"], alternatives: [["red", "blue"], ["sun"]] }]) }
@@ -2036,5 +2066,41 @@ test "groups within more groups than the stack has room for aren't ranked any fu
         page.refine(m, settings, q, job.plan, job.order, job.initial, pool.docs, pool.rows, mut [])
         assert [h.doc for h in page.answer.hits] == [2, 0, 1]
         assert page.answer.degraded == degraded && page.nested == nested
+    }
+}
+
+test "once time is up no spelling is looked up to read documents that won't be read" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { filterable: ["g"] })
+        for i in 0..900 { b.put("{\"id\":$i,\"title\":\"red a${i}x\",\"g\":${i % 7}}") }
+        let _ = store.write(b, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let tokenizer = settings.splitter()
+        let s: Reader<Plain> = Reader { snapshot, tokenizer, columns: Plain {} }
+        for turn in 0..3 {
+            let q = Query { q: "red a", limit: 5 }
+            if turn == 1 { q.distinct = .Some("g") }
+            if turn == 2 { q.threshold = .Some(0.5) }
+            let parsed = parse(tokenizer, q, settings)
+            settings.cutoff_ms = .Some(60_000)
+            let start = settings.begin()
+            let slow = last_resort(s, settings, q, parsed, 4096, start)
+            assert !slow.plan.words.is_empty() && !slow.anchors.is_empty()
+            settings.cutoff_ms = .Some(0)
+            // Also if it ends while they're looked up.
+            let late = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start, true)
+            assert late.anchors.is_empty()
+            let quick = last_resort(s, settings, q, parsed, 4096, start)
+            assert quick.plan.words.is_empty() && quick.anchors.is_empty()
+            // The same as from a search that did look them up.
+            let (a, b) = (quick.execute(s, settings, q), slow.execute(s, settings, q))
+            assert std.json.encode(a) == std.json.encode(b)
+            assert a.degraded && (turn == 2 || a.hits.len() == 5)
+        }
     }
 }
