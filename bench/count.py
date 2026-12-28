@@ -40,6 +40,8 @@ def more(plan, year, asked, chance):
     return {
         "filter_sort": [{"q": "", "filter": f, "sort": [plan["sort"]]} for f in since],
         "filter_sort_last": [{"q": "", "filter": f, "sort": [plan["sort"]]} for f in last],
+        "filter_all": [{"q": q, "filter": f, "matchingStrategy": "all"} for q, f in zip(words, since)],
+        "filter_all_last": [{"q": q, "filter": f, "matchingStrategy": "all"} for q, f in zip(words, last)],
         "count": [{"q": "", "filter": f, "limit": 0} for f in since],
         "distinct": [{"q": q, "distinct": year} for q in typed],
         "marks": [{"q": q, "attributesToHighlight": ["*"], "attributesToCrop": [text]} for q in typed],
