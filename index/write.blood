@@ -32,6 +32,8 @@ priv linear struct Writer {
     origin: u64 = 0
     limit: u64 = 0
     hole: u64 = END_DOC
+    // Numbers whose documents came again as they were, and stay where they are.
+    kept: Map<u32, bool> = Map.new()
     fill: bool = false
     // Without embedders, only documents that have vectors are completed.
     sparse: bool = false
@@ -85,6 +87,7 @@ priv struct Assignment {
     pending: Option<u64>
     disk: Option<Place>
     live: bool
+    same: Option<bool> = .None
 }
 
 // Earlier mentions of the same key may have replaced the row since the
@@ -93,6 +96,8 @@ priv struct Assignment {
 priv struct Hint {
     checked: u64 = 0
     found: Option<Place> = .None
+    // Whether what was found is already the new document, if that's known.
+    same: Option<bool> = .None
 }
 
 priv fn Writer.assign(w: Writer, mut st: Generation, key: str, hint: Hint) -> Assignment fails { Error } {
@@ -101,10 +106,11 @@ priv fn Writer.assign(w: Writer, mut st: Generation, key: str, hint: Hint) -> As
         return Assignment { number: row.number, pending: .Some(i), disk: .None, live: !row.json.is_empty() }
     }
     let disk = st.lookup(key, w.origin, hint.checked)
+    let same = if disk is .None { hint.same } else { Option<bool>.None }
     if disk is .None { disk = hint.found }
     if disk is .Some(p) {
         let segment = st.segment(p.piece)
-        return Assignment { number: segment.global(p.local), pending: .None, disk: .Some(p), live: segment.alive(p.local) }
+        return Assignment { number: segment.global(p.local), pending: .None, disk: .Some(p), live: segment.alive(p.local), same }
     }
     let n = st.info.free
     while n < w.limit {
@@ -136,17 +142,36 @@ priv fn Writer.remember(mut w: Writer, a: Assignment, move key: str, move json: 
     w.pending.rows.push(Row { number: a.number, key, json, order, op: w.now })
 }
 
-priv fn Generation.retire(mut st: Generation, p: Place, fields: Fields) -> str fails { Error } {
-    let before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)?
-    let doc = std.json.Doc.new()
-    parse_object(mut doc, before)?
-    fields.retire(mut st.info, doc.root())?
+// What the outer names of a stored document say about it.
+priv struct Outer { ids: Vec<u16>, vectors: bool, dotted: bool }
+
+priv fn Generation.names(st: Generation, p: Place, fields: Fields) -> Outer fails { Error } {
+    let (model, record) = st.segment(p.piece).stored(p.local, st.model_for(p.piece)?)?
+    let found = Outer { ids: [], vectors: false, dotted: false }
+    let known = true
+    try {
+        model.names(record) { name =>
+            if fields.ids.lookup_bytes(name) is .Some(id) { found.ids.push(id) } else { known = false }
+            if name.eq("_vectors") { found.vectors = true }
+            if name.find_byte(0, name.len(), '.') < name.len() { found.dotted = true }
+        }?
+    } catch { _ => fail damaged("document record") }
+    if !known { fail damaged("field name") }
+    found
+}
+
+priv fn Generation.holds(st: Generation, p: Place, json: str) -> bool fails { Error } {
+    let (model, record) = st.segment(p.piece).stored(p.local, st.model_for(p.piece)?)?
+    try { model.holds(record, json)? } catch { _ => fail damaged("document record") }
+}
+
+priv fn Generation.retire(mut st: Generation, p: Place, names: Outer) {
+    for id in names.ids { st.info.counts[id.to_u64()] -= 1 }
     let s = st.segment(p.piece)
     let gone = s.gone()
     gone.add(s.words_of(p.local))
     st.info.pieces[p.piece].gone = .Some(gone)
     st.info.pieces[p.piece].remove(p.local)
-    before
 }
 
 // Guessing a primary key also registers the first object's fields in their
@@ -197,7 +222,7 @@ priv fn Writer.take(mut w: Writer, mut st: Generation, a: Assignment, move key: 
     create: bool, first_piece: u64) -> bool fails { Error } {
     if a.live || create { return w.accept(mut st, a, move key, move value, first_piece)? }
     let first = w.first(a, first_piece)
-    if first && a.pending is .None { w.remember(a, move key, "") }
+    if first { w.remember(a, move key, "") }
     first
 }
 
@@ -210,7 +235,11 @@ priv fn Writer.awaits(w: Writer, json: str) -> bool { w.fill || (w.sparse && jso
 
 // Whether an operation hasn't named the document before.
 priv fn Writer.first(w: Writer, a: Assignment, first_piece: u64) -> bool {
-    match (a.disk, a.pending) { (.Some(p), _) => p.piece < first_piece, (_, .Some(i)) => w.pending.rows[i].op != w.now, _ => true }
+    match (a.disk, a.pending) {
+        (.Some(p), _) => p.piece < first_piece && !w.kept.contains(a.number),
+        (_, .Some(i)) => w.pending.rows[i].op != w.now,
+        _ => true,
+    }
 }
 
 priv enum Incoming {
@@ -224,11 +253,14 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
     let tracked = false
     let first = w.first(a, first_piece)
     let updates = match value { .Object { partial, .. } => partial, .Ready { .. } => false }
+    let old: Option<Outer> = .None
     if !a.live {
         st.info.docs += 1
     } else if a.disk is .Some(p) {
-        before = st.retire(p, w.fields)?
-        tracked = w.awaits(before)
+        let names = st.names(p, w.fields)?
+        tracked = w.fill || (w.sparse && names.vectors)
+        if updates || tracked { before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)? }
+        old = .Some(move names)
     }
     let (text, order) = match move value {
         .Ready { json, order } => (move json, move order),
@@ -240,6 +272,15 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
             }
             w.fields.object(st.info, doc, ordered, if partial { before } else { "" }, tracked, earlier)?
         },
+    }
+    if old is .Some(names) && a.disk is .Some(p) {
+        // An embedder may make other vectors, and words of dotted names go by the order in which they were sent.
+        if st.info.settings.embedders == "{}" && !names.dotted &&
+            (if updates { text == before } else { a.same ?? st.holds(p, text)? }) {
+            w.kept.insert(a.number, true)
+            return first
+        }
+        st.retire(p, names)
     }
     w.remember(a, move key, move text, move order)
     if a.pending is .Some(i) { if !updates { w.pending.rows[i].partial = false } }
@@ -258,7 +299,10 @@ priv fn Writer.delete(mut w: Writer, mut st: Generation, key: str, hint: Hint) -
     if st.info.primary is .None { return 0 }
     let a = w.assign(mut st, key, hint)?
     if a.live {
-        if a.disk is .Some(p) { let _ = st.retire(p, w.fields)? }
+        if a.disk is .Some(p) {
+            let names = st.names(p, w.fields)?
+            st.retire(p, names)
+        }
         st.info.docs -= 1
     }
     w.remember(a, key.clone(), "")
@@ -350,7 +394,9 @@ priv fn keys_in(store: Store, st: Generation, path: str, budget: u64, stops: u64
     while input.read(budget)? {
         store.check(stops)?
         let src = input.lines()
-        let blocks = std.tasks.par_map_dynamic(ranges_in(src, 0), 1, { r => try {
+        let start: u64 = 0
+        let ranges = ranges_in(src, mut start, std.num.max(65536u64, src.len() / std.tasks.Tasks.width()), std.u64.MAX)
+        let blocks = std.tasks.par_map_dynamic(ranges, 1, { r => try {
             let doc = std.json.Doc.new()
             let keys: Vec<str> = []
             let at: u64 = 0
@@ -672,22 +718,35 @@ priv struct Prepared {
     keys: Vec<str>
     lines: Vec<(u64, str, Vec<u16>)>
     places: Vec<Option<Place>>
+    same: Vec<Option<bool>>
 }
 
 // Return unfamiliar fields and invalid input to the writer. It discovers
 // names and reports the first error in file order, even across a spill.
-priv fn prepare(fields: Fields, st: Generation, mut doc: std.json.Doc, line: [u8], replace: bool)
+priv fn prepare(fields: Fields, st: Generation, mut doc: std.json.Doc, line: [u8], direct: bool)
     -> (str, str, Vec<u16>) fails { Error } {
     input_object(mut doc, line)?
     let key = st.info.key(doc.root())?
-    if replace && fields.order(doc.root()) is .Some(ordered) {
+    if direct && fields.order(doc.root()) is .Some(ordered) {
         let (json, order) = fields.object(st.info, doc.root(), ordered, "")?
         return (move key, move json, move order)
     }
     (move key, "", [])
 }
 
-priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, replace: bool)
+// What a partial document makes of the stored one, and whether that's the same. Nothing if the writer has to look.
+priv fn merged(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, line: [u8])
+    -> Option<(str, Vec<u16>, bool)> fails { Error } {
+    input_object(mut doc, line)?
+    let ordered = fields.order(doc.root())?
+    let before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)?
+    let (json, order) = fields.object(st.info, doc.root(), ordered, before)?
+    let same = json == before
+    .Some((move json, move order, same))
+}
+
+// Partial documents are merged into the stored ones until the results fill the `room`.
+priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, direct: bool, partial: bool, room: u64)
     -> Prepared {
     let doc = std.json.Doc.new()
     let keys: Vec<str> = []
@@ -697,20 +756,39 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
         let from = at
         let .Some(line) = next_line(src, mut at) else { break }
         let unread: (str, str, Vec<u16>) = ("", "", [])
-        let (key, json, order) = prepare(fields, st, mut doc, line, replace) catch { _ => move unread }
+        let (key, json, order) = prepare(fields, st, mut doc, line, direct) catch { _ => move unread }
         keys.push(move key)
         lines.push((start + from, move json, move order))
     }
     let places = st.lookup_many(keys, origin)
-    Prepared { keys, lines, places }
+    let same: Vec<Option<bool>> = []
+    let used: u64 = 0
+    for i in 0..lines.len() {
+        if partial && places[i] is .Some(p) {
+            let from = lines[i].0 - start
+            let found: Option<(str, Vec<u16>, bool)> = .None
+            if used < room && next_line(src, mut from) is .Some(line) {
+                found = merged(fields, st, p, mut doc, line) catch { _ => .None }
+            }
+            if move found is .Some(x) {
+                let (json, order, equal) = move x
+                used += json.len()
+                lines[i].1 = move json
+                lines[i].2 = move order
+                same.push(.Some(equal))
+            } else { same.push(.None) }
+            continue
+        }
+        // The writer meets the same error if a record can't be read.
+        same.push(if places[i] is .Some(p) && !lines[i].1.is_empty() { (try st.holds(p, lines[i].1)).ok() } else { .None })
+    }
+    Prepared { keys, lines, places, same }
 }
 
-// Whole lines from there on, in parts for the workers.
-priv fn ranges_in(src: [u8], from: u64) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+// Whole lines from there on, in at most so many parts of about a `step` for the workers.
+priv fn ranges_in(src: [u8], mut at: u64, step: u64, most: u64) -> Vec<(u64, u64)> {
     let ranges: Vec<(u64, u64)> = []
-    let at = from
-    let step = std.num.max(65536u64, src.len() / std.tasks.Tasks.width())
-    while at < src.len() {
+    while at < src.len() && ranges.len() < most {
         let cut = std.num.min(src.len(), at + step)
         let end = std.num.min(src.len(), src.find_byte(cut, src.len(), '\n') + 1)
         ranges.push((at, end))
@@ -723,45 +801,61 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input:
     complete: [Pending] -> Result<Vec<Option<str>>, Error>)
     -> u64 needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let first_piece = st.info.pieces.len()
+    w.kept.clear()
     let doc = std.json.Doc.new()
     let count: u64 = 0
     let workers = std.tasks.Tasks.width()
-    let replace = create && !partial && !w.fill && w.validators.is_empty()
-    if replace { count = w.append_runs(mut st, store, mut input)? }
+    // Whether a document that isn't there yet is kept as it's sent.
+    let direct = create && !w.fill && w.validators.is_empty()
+    if direct { count = w.append_runs(mut st, store, mut input)? }
+    // A short partial line can make a long document, so they're taken in rounds of a few.
+    let (least, share) = if partial { (32768u64, 32768u64) } else { (262144u64, 65536u64) }
     loop {
         let at: u64 = 0
         let src = input.lines()
-        let bulk = (workers > 1 && replace) || !st.info.pieces.is_empty()
-        while !bulk || count < 16 || at + 262144 > src.len() {
+        let bulk = (workers > 1 && direct) || !st.info.pieces.is_empty()
+        while !bulk || count < 16 || at + least > src.len() {
             let .Some(line) = next_line(src, mut at) else { break }
             store.check(w.stops)?
             input_object(mut doc, line)?
             if w.put(mut st, doc.root(), partial, create, first_piece)? { count += 1 }
             if w.full() { w.flush(mut st, store, ops, complete)? }
         }
-        let checked = st.info.pieces.len()
-        let blocks = std.tasks.par_map_dynamic(ranges_in(src, at), 1, { r =>
-            prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, replace)
-        })
-        for block in move blocks {
-            store.check(w.stops)?
-            let Prepared { keys, lines, places } = move block
-            let i = 0u64
-            for item in move lines {
-                let (from, json, order) = move item
-                let hint = Hint { checked, found: places[i] }
-                if !json.is_empty() {
-                    let key = std.mem.replace(mut keys[i], "")
-                    let a = w.assign(mut st, key, hint)?
-                    if w.accept(mut st, a, move key, .Ready { json, order }, first_piece)? { count += 1 }
-                } else {
-                    let pos = from
-                    let line = next_line(src, mut pos) ?? fail damaged("line")
-                    input_object(mut doc, line)?
-                    if w.put(mut st, doc.root(), partial, create, first_piece, if keys[i].is_empty() { Hint {} } else { hint })? { count += 1 }
+        while at < src.len() {
+            let merges = partial && !w.fill && w.validators.is_empty() && !(w.sparse && st.info.names.contains("_vectors"))
+            let room = if merges { w.budget / workers } else { 0u64 }
+            let step = if partial { share } else { std.num.max(share, src.len() / workers) }
+            let ranges = ranges_in(src, mut at, step, if partial { workers } else { std.u64.MAX })
+            let checked = st.info.pieces.len()
+            let blocks = std.tasks.par_map_dynamic(ranges, 1, { r =>
+                prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, direct, partial, room)
+            })
+            for block in move blocks {
+                store.check(w.stops)?
+                let Prepared { keys, lines, places, same } = move block
+                let i = 0u64
+                for item in move lines {
+                    let (from, json, order) = move item
+                    let hint = Hint { checked, found: places[i], same: same[i] }
+                    let ready = !json.is_empty()
+                    if ready {
+                        let a = w.assign(mut st, keys[i], hint)?
+                        // An earlier line may have changed what this one was merged into.
+                        ready = !partial || a.same.is_some() || (a.pending is .None && a.disk is .None)
+                        if ready {
+                            let key = std.mem.replace(mut keys[i], "")
+                            if w.accept(mut st, a, move key, .Ready { json, order }, first_piece)? { count += 1 }
+                        }
+                    }
+                    if !ready {
+                        let pos = from
+                        let line = next_line(src, mut pos) ?? fail damaged("line")
+                        input_object(mut doc, line)?
+                        if w.put(mut st, doc.root(), partial, create, first_piece, if keys[i].is_empty() { Hint {} } else { hint })? { count += 1 }
+                    }
+                    i += 1
+                    if w.full() { w.flush(mut st, store, ops, complete)? }
                 }
-                i += 1
-                if w.full() { w.flush(mut st, store, ops, complete)? }
             }
         }
         if !input.read(w.budget)? { break }
@@ -793,7 +887,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     }
     let saved = st.info.clone()
     let hole = w.hole
-    if create && !partial && !w.fill && st.info.latest_model() == 0 {
+    if create && !w.fill && st.info.latest_model() == 0 {
         st.train_file(store, path, w.budget, w.source, w.stops)?
     }
     match try w.lines(mut st, store, mut input, partial, create, ops, complete) {
@@ -950,8 +1044,8 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch,
         // What a template makes of a document by default follows the searchable fields.
         w.fill = filling && (st.info.settings.embedders != settings.embedders || settings.embedders != "{}" && st.info.settings.searchable != settings.searchable)
         retired = other_models(st.info.settings.embedders, settings.embedders)
+        if !settings.fits(st.info.settings) { reindex = true }
         st.info.settings = settings.clone()
-        reindex = true
     }
     if reindex && st.info.docs != 0 {
         w.rebuild(mut st, store, retired, complete)?

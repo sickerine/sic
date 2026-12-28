@@ -63,9 +63,11 @@ class Engine:
 
     def start(self):
         log = open(self.folder + "/log", "a")
+        self.http = Http(self.port, self.headers)
+        if self.up():
+            raise SystemExit(f"something else answers on port {self.port}")
         began = machine.now()
         self.process = self.run(self.command, stdout=log, stderr=log)
-        self.http = Http(self.port, self.headers)
         while not self.up():
             if self.process.poll() is not None:
                 raise SystemExit(open(self.folder + "/log").read()[-3000:])

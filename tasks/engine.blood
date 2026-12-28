@@ -12,9 +12,9 @@ namespace sic.tasks
 /// Everything between the routes and the indexes. Each thread has its own handle.
 ///
 /// Whoever holds one of the locks may take only those after it, also in what's called meanwhile, or two threads may wait
-/// for each other for good: what an index is written with, busy, turn, shelf, catalog, flusher, queue, asked. An index's own
-/// locks for readers come last, and the server's come before all of these. The tests run with `BLOOD_RT_LOCKDEP`, which
-/// fails one as soon as two locks were taken in both orders, even if nobody had to wait.
+/// for each other for good: what an index is written with, what its batch reads, busy, turn, shelf, catalog, flusher,
+/// queue, asked. An index's own locks for readers come last, and the server's come before all of these. The tests run
+/// with `BLOOD_RT_LOCKDEP`, which fails one as soon as two locks were taken in both orders, even if nobody had to wait.
 pub linear struct Engine {
     priv options: Options
     ledger: Ledger
@@ -25,10 +25,10 @@ pub linear struct Engine {
     asked: Shared<Mutex<sic.embedders.Tally>>
     /// What webhooks are still to be told.
     notices: Shared<std.sync.Channel<Notice>>
+    /// What searches are about to read.
+    hints: Shared<std.sync.Channel<sic.index.Upcoming>>
     /// Numbers the files of documents.
     priv files: Shared<std.sync.Atomic<u64>>
-    /// Files with lower numbers are from before the start.
-    priv old_files: u64 = 0
 }
 
 /// What the engine is at.
@@ -80,25 +80,42 @@ pub fn Engine.open(options: Options) -> Engine needs { std.sys.Fs, http.Client, 
 }
 
 priv fn assembled(options: Options, move ledger: Ledger) -> Engine needs { std.sys.Env } {
+    let hints = std.sync.Channel.new<sic.index.Upcoming>(16)
     Engine {
-        options: options.clone(), ledger: move ledger, shelf: Shared.new_mutex(Shelf.new("${options.dir}/indexes")), busy: Shared.new_mutex(Busy {})
-        asked: Shared.new_mutex(sic.embedders.Tally.new()), notices: Shared.new(std.sync.Channel.unbounded<Notice>())
+        options: options.clone(), ledger: move ledger, shelf: Shared.new_mutex(Shelf.new("${options.dir}/indexes", hints.sink())), busy: Shared.new_mutex(Busy {})
+        asked: Shared.new_mutex(sic.embedders.Tally.new()), notices: Shared.new(std.sync.Channel.unbounded<Notice>()), hints: Shared.new(move hints)
         files: Shared.new_atomic<u64>(0)
     }
 }
 
 pub fn Engine.share(e: Engine) -> Engine {
-    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), asked: e.asked.share(), notices: e.notices.share(), files: e.files.share(), old_files: e.old_files }
+    Engine { options: e.options.clone(), ledger: e.ledger.share(), shelf: e.shelf.share(), busy: e.busy.share(), asked: e.asked.share(), notices: e.notices.share(), hints: e.hints.share(), files: e.files.share() }
 }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
-    let Engine { ledger, shelf, busy, asked, notices, files, .. } = move e
+    let Engine { ledger, shelf, busy, asked, notices, hints, files, .. } = move e
     Ledger.close(move ledger)
     Shared.release_mutex_with(move shelf) { move s => Shelf.close(move s) }
     Shared.release_mutex_with(move busy) { move _ => () }
     Shared.release_mutex_with(move asked) { move _ => () }
     Shared.release_with(move notices) { move c => std.sync.Channel.release(move c) }
+    Shared.release_with(move hints) { move c => std.sync.Channel.release(move c) }
     Shared.release(move files)
+}
+
+/// Asks the disk for what searches say they're about to read, and never returns. Several threads can do that.
+pub fn Engine.read_ahead(e: Engine) needs { std.sys.Fs } {
+    e.hints.with { c =>
+        let useless = 0u64
+        while true {
+            let h: sic.index.Upcoming = c.recv() ?? return
+            if move (Shared.with_mutex(e.shelf) { mut s => s.store_in(h.dir) }) is .Some(store) {
+                // The search reads the pages itself if this fails, and says what's wrong with them.
+                let _ = try store.follow(h, mut useless)
+                sic.index.Store.close(move store)
+            }
+        }
+    }
 }
 
 /// Lets `work` return. The batch it's at is done again after the next start.
@@ -130,19 +147,21 @@ priv fn Engine.sweep(mut e: Engine) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree("${e.options.dir}/scratch")
     let used: Map<str, bool> = Map.new()
     let sure: bool = true
+    let next: u64 = 0
     Shared.with_mutex(e.ledger.queue) { mut q =>
         for u in q.open {
             let .Some(i) = q.find(u) else { continue }
             match try q.load(q.rows[i]) {
-                .Ok((job, _)) => if job.file() is .Some(f) { used.insert(f, true) },
+                .Ok((job, _)) => if job.file() is .Some(f) {
+                    next = std.num.max(next, (std.num.parse_u64(f) ?? 0) + 1)
+                    if q.rows[i].body == 0 { used.insert(f, true) }
+                },
                 .Err(_) => sure = false,
             }
         }
     }
     let files: str = "${e.options.dir}/files"
     if sure { for x in std.sys.Fs.list(files) ?? [] { if !used.contains(x.name) { let _ = try std.sys.Fs.remove("$files/${x.name}") } } }
-    for name in used.keys() { e.old_files = std.num.max(e.old_files, (std.num.parse_u64(name) ?? 0) + 1) }
-    let next: u64 = e.old_files
     e.files.with { a => a.store(next, .Relaxed) }
     // The log knows them all, so what isn't in the catalog was dropped or never finished.
     let dirs: Map<u32, bool> = Map.new()
@@ -179,26 +198,17 @@ fn Options.models(o: Options) -> str { "${o.dir}/models" }
 
 fn Engine.file_path(e: Engine, name: str) -> str { "${e.options.dir}/files/$name" }
 
-/// The path of a task's documents. A file whose documents are in the log as well was never synced, so after a start
-/// it's written again.
-fn Engine.documents(e: Engine, uid: u32, name: str) -> str needs { std.sys.Fs } fails { Error } {
-    let path: str = e.file_path(name)
-    if (std.num.parse_u64(name) ?? 0) < e.old_files {
-        let body: std.bytes.Bytes = Shared.with_mutex(e.ledger.queue) { mut q => match q.find(uid) { .Some(i) => q.body(q.rows[i])?, .None => std.bytes.Bytes.new() } }
-        if body.len() > 0 {
-            // The current batch may be reading the one that's there.
-            let fresh: str = e.new_file()
-            errdefer { let _ = try std.sys.Fs.remove(fresh) }
-            write_quickly(fresh, body)?
-            move_file(fresh, path)?
-        }
-    }
-    path
+/// The documents that the log has with a task. None if they're in a file.
+fn Engine.logged_documents(e: Engine, uid: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    Shared.with_mutex(e.ledger.queue) { mut q => match q.find(uid) { .Some(i) => q.body(q.rows[i])?, .None => std.bytes.Bytes.new() } }
 }
 
-/// Up to how many bytes of documents go into the log with their task. They're written twice then, but one sync
-/// makes all safe that arrives at the same time, where a file takes two of its own.
-priv const IN_LOG: u64 = 128 << 10
+/// How many bytes they are.
+fn Engine.logged_size(e: Engine, uid: u32) -> u64 { Shared.with_mutex(e.ledger.queue) { mut q => match q.find(uid) { .Some(i) => q.rows[i].body.to_u64(), .None => 0 } } }
+
+/// Up to how many bytes of documents go into the log with their task, and stay there. One sync makes all safe that arrives
+/// at the same time, where a file takes two of its own.
+pub const IN_LOG: u64 = 128 << 10
 
 /// A path for the documents of a request, one JSON object a line.
 pub fn Engine.new_file(e: Engine) -> str {
@@ -214,8 +224,9 @@ priv fn summary(uid: u32, at: i64, job: Job, metadata: Option<str>) -> str {
     out
 }
 
-/// Makes a task of a request, and gives the body of the answer.
-pub fn Engine.enqueue(e: Engine, w: Work, metadata: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+/// Makes a task of a request, and gives the body of the answer. The documents to add are in the file that `w` names, or are
+/// given if they're at most `IN_LOG` bytes and not packed.
+pub fn Engine.enqueue(e: Engine, w: Work, metadata: Option<str>, documents: [u8] = []) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let work: Work = match w {
         .Add { index, file, count, primary, partial, create, new_index } => .Add {
             index: index.clone(), file: std.path.file_name(file) ?? "", count, primary: primary.clone(), partial, create, new_index
@@ -228,8 +239,8 @@ pub fn Engine.enqueue(e: Engine, w: Work, metadata: Option<str>) -> str needs { 
         _ => w.clone(),
     }
     // The documents have to be there after a crash if the task is, and so does the name of their file.
-    let body: Vec<u8> = []
-    if work is .Add { file, .. } {
+    let body: Vec<u8> = documents.to_vec()
+    if work is .Add { file, .. } && body.is_empty() {
         let path: str = e.file_path(file)
         let size: u64 = (std.sys.Fs.stat(path) catch { x => fail from_io(x) }).len
         if size > 0 && size <= IN_LOG { body = std.sys.Fs.read(path) catch { x => fail from_io(x) } }
@@ -241,6 +252,7 @@ pub fn Engine.enqueue(e: Engine, w: Work, metadata: Option<str>) -> str needs { 
         }
     }
     let (uid, at, job) = e.ledger.add(metadata, body) { _, _ => Job.Do { work: work.clone() } }?
+    if body.len() > 0 && documents.is_empty() { if job.file() is .Some(f) { let _ = try std.sys.Fs.remove(e.file_path(f)) } }
     summary(uid, at, job, metadata)
 }
 
@@ -306,8 +318,7 @@ pub fn Engine.tasks(e: Engine, query: Query, a: Access) -> str needs { std.sys.F
 
 /// The task with a uid, if the request may see it.
 priv fn Queue.the_task(q: Queue, uid: u32, a: Access) -> Row fails { Error } {
-    let one = Query { uids: .Some([uid]) }
-    if q.find(uid) is .Some(i) { if q.find_tasks_in(one, a, i, i + 1).uids.len() == 1 { return q.rows[i] } }
+    if q.find(uid) is .Some(i) { if q.find_tasks(Query { uids: .Some([uid]) }, a).uids.len() == 1 { return q.rows[i] } }
     fail Error.new("task_not_found", "Task `$uid` not found.")
 }
 
@@ -365,7 +376,9 @@ pub fn Engine.task_documents(e: Engine, uid: u32, a: Access) -> std.bytes.Bytes 
         if r.is_over() { .None } else { q.load(r)?.0.file() }
     }
     // It may have been done meanwhile.
-    match name { .Some(n) => stored_documents(e.documents(uid, n)?) ?? std.bytes.Bytes.new(), .None => fail missing }
+    let .Some(n) = name else { fail missing }
+    let logged: std.bytes.Bytes = e.logged_documents(uid)?
+    if logged.len() > 0 { logged } else { stored_documents(e.file_path(n)) ?? std.bytes.Bytes.new() }
 }
 
 /// The tasks whose status changed after a point, waiting up to `wait` milliseconds for the first.

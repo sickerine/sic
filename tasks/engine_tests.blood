@@ -476,6 +476,40 @@ test "an import that fails or is cut off leaves nothing, and does all of it the 
     }
 }
 
+/// The documents of an index as they are, in their order.
+priv fn all_texts(e: Engine, uid: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let r = e.read(uid)?
+    defer Reader.close(move r)
+    let out: Vec<str> = []
+    for w in 0..r.snapshot.windows() {
+        for d in r.snapshot.documents(sic.index.Window.new(w)) { out.push((r.snapshot.document(d) catch { x => fail Error.new(x.code, x.message) }) ?? "") }
+    }
+    out
+}
+
+test "a dump has all documents that are left, in their order" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let want: Vec<str> = []
+        {
+            let e = Engine.open(Options { dir: "/from", dumps: "/dumps" })?
+            defer Engine.close(move e)
+            let n: u64 = 1 + rng.below(1500)
+            let file: str = write_lines(e, [object_of([("id", number(i)), ("text", text("word$i"))]) for i in 0..n])?
+            let _ = e.enqueue(.Add { index: "films", file, count: n, primary: .None, partial: false, create: true, new_index: true }, .None)?
+            let _ = e.enqueue(.Delete { index: "films", keys: ["${rng.below(n)}" for _ in 0..rng.below(20)] }, .None)?
+            while e.step()? { }
+            want = all_texts(e, "films")?
+            let _ = e.enqueue(.Dump, .None)?
+            while e.step()? { }
+        }
+        let dumps = std.sys.Fs.list("/dumps")?
+        let e = Engine.open(Options { dir: "/to", dump: .Some("/dumps/${dumps[0].name}") })?
+        defer Engine.close(move e)
+        assert all_texts(e, "films")? == want
+    }
+}
+
 /// Sends tasks as `send_some` does, but goes on when the disk fails, as the server does.
 priv fn keep_sending(options: Options, rng_seed: u64, mut told: Vec<str>, mut uids: Vec<u32>) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     let rng = std.rand.seeded(rng_seed)
@@ -682,6 +716,48 @@ test "a task that the disk refused isn't done, not even by the next start or if 
             assert unlike_told(e, sent, [])? == ""
             let rows: u64 = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.len() }
             assert rows == 2
+        }
+    }
+}
+
+test "a task that the disk refuses while its batch is about to read its documents ends the batch, and the others are done" {
+    for way in 0..4 {
+        let (begun, first): (bool, bool) = (way & 1 != 0, way & 2 != 0)
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            if !first { send(e, "films", 1, "word")? }
+            let work: Work = .Add { index: "films", file: "77", count: 1, primary: .None, partial: false, create: true, new_index: true }
+            let other: u32 = Shared.with_mutex(e.ledger.queue) { mut q =>
+                let uid: u32 = q.next_uid()
+                q.add(uid, .Do { work }, .None, 1, std.bytes.of_str("{\"id\":2,\"text\":\"word\"}\n"))?
+                uid
+            }
+            let g = e.next_group()? ?? fail internal("no group")
+            assert g.uids.contains(other) && g.uids.len() == (if first { 1 } else { 2 })
+            if begun {
+                let (read, queue) = (Shared.new_mutex(Stored {}), e.ledger.queue.share())
+                defer Shared.release_mutex_with(move read) { move _ => () }
+                defer Shared.release_mutex_with(move queue) { move q => Queue.close(move q) }
+                let logged: Map<str, u32> = Map.new()
+                logged.insert("77", other)
+                provide { StoredFiles(read, read, queue, logged) } {
+                    assert sic.index.Files.size("77")? > 0
+                    Shared.with_mutex(e.ledger.queue) { mut q => q.refuse_unsafe() }
+                    let out = std.bytes.Bytes.new()
+                    assert sic.index.Files.read("77", 0, 100, mut out)? == 0
+                }
+            } else { Shared.with_mutex(e.ledger.queue) { mut q => q.refuse_unsafe() } }
+            if e.outcome(g) is .Some(d) { Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) } }
+            while e.step()? { }
+            Shared.with_mutex(e.ledger.queue) { mut q =>
+                assert q.open.is_empty() && q.find(other) is .None
+                assert !q.rows.any({ r => r.status != .Succeeded })
+            }
+            if !first {
+                let all: Vec<str> = all_texts(e, "films")?
+                assert all.len() == 1 && all[0].contains("\"id\":1")
+            } else { assert (try e.index("films")) is .Err(_) }
         }
     }
 }
@@ -947,29 +1023,38 @@ test "what a power cut has garbled of an attempt tells nothing" (seed: u64) {
     }
 }
 
-test "a batch can go on reading its documents while somebody asks for them and the disk fails" {
-    let failed: u64 = 0
-    for at in 1..60 {
-        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.SimFs } {
-            {
-                let e = Engine.open(Options { dir: "/data/db" })?
-                defer Engine.close(move e)
-                send(e, "books", 0, "word")?
-            }
-            let e = Engine.open(Options { dir: "/data/db" })?
+test "documents that the log has need no file, also when their batch is given up, the log written anew and the server started again" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let sent: Vec<str> = []
+        for _ in 0..4 {
+            let e = Engine.open(options)?
             defer Engine.close(move e)
-            let _ = e.task_documents(0, Access {})?
-            let path: str = "/data/db/files/${names_of("/data/db/files")[0]}"
-            let whole: Vec<u8> = std.sys.Fs.read(path)?
-            assert whole.len() > 0
-            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
-            if (try e.task_documents(0, Access {})) is .Err(_) {
-                failed += 1
-                assert std.sys.Fs.read(path)? == whole && names_of("/data/db/files").len() == 1
+            assert names_of("/data/files").is_empty()
+            for _ in 0..rng.below(4) {
+                let id: u64 = sent.len()
+                send(e, "books", id, "word$id")?
+                sent.push(std.text.from_utf8_lossy(e.task_documents(id.to_u32(), Access {})?))
+                assert sent[id].contains("word$id") && names_of("/data/files").is_empty()
             }
+            if rng.below(2) == 0 {
+                Shared.with_mutex(e.busy) { mut b => b.called_off = true }
+                assert e.step()? == !sent.is_empty()
+                Shared.with_mutex(e.busy) { mut b => b.called_off = false }
+            }
+            if rng.below(2) == 0 { e.rewrite_log()? }
+            for id in 0..sent.len() { assert std.text.from_utf8_lossy(e.task_documents(id.to_u32(), Access {})?) == sent[id] }
+            // An older version leaves such files, which nobody needs any more.
+            for id in 0..sent.len() { std.sys.Fs.write("/data/files/$id", [])? }
         }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        while e.step()? {}
+        let all: Vec<str> = if sent.is_empty() { [] } else { all_texts(e, "books")? }
+        assert all.len() == sent.len() && names_of("/data/files").is_empty()
+        for id in 0..sent.len() { assert all[id].contains("word$id") }
     }
-    assert failed > 0
 }
 
 test "a start takes a log that was written anew, whatever failed on the way" {
@@ -1338,7 +1423,8 @@ test "vectors that documents brought outlive other lengths of their embedder, du
                     vectors += want[id].1.len()
                     if want[id].1.len() > 0 { documents += 1 }
                 } }
-                assert count_vectors(r.snapshot) == (vectors, documents)
+                let counted: Vec<Counted> = []
+                assert count_vectors(r.snapshot, mut counted) == (vectors, documents)
                 for (_, json) in contents(e, "books")? {
                     let id: u64 = number_of(parsed(json), "id") ?? 0
                     let seen = value_of(value_of(parsed(portable(json, embedders_of(r.snapshot.settings().to_owned()))), "_vectors") ?? .Null, "own") ?? .Null
@@ -1388,6 +1474,12 @@ test "the network is the same after a restart, a new log, and a dump" (seed: u64
         defer Engine.close(move e)
         assert e.network() == want
     }
+}
+
+test "only a key for everything may edit documents by a function" {
+    assert includes("*", "documents.*")
+    for has in ["documents.*", "*.get", "documents.add"] { assert !includes(has, "documents.*") }
+    for action in ["documents.add", "documents.get", "documents.delete"] { assert includes("documents.*", action) }
 }
 
 test "a key ends when it was told to, also after a restart and a dump, and shows it as it was told" {
@@ -1736,6 +1828,40 @@ test "each task of a batch ends as if it had come alone, and nothing is done twi
     // Something can only be asked for twice if the embedder gave a wrong answer in the same batch. What the batch deletes isn't asked for.
     assert told[1].2 <= (if refusals == 0 { 1 } else { 2 }) * told[0].2
     assert told[1].3 <= told[0].3
+}
+
+test "after a batch failed through one of its uploads the others are done from the log, also by the next start" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let n: u64 = 2 + rng.below(6)
+        let wrong: u64 = rng.below(n)
+        let want: Vec<str> = [if i == wrong { "Failed" } else { "Succeeded" } for i in 0..n]
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let _ = e.enqueue(.Configure { index: "books", settings: parsed(r#"{"embedders":{"own":{"source":"userProvided","dimensions":2}}}"#), reset: false, new_index: true }, .None)?
+            assert e.step()?
+            for i in 0..n {
+                let doc = parsed("{\"id\":$i,\"text\":\"word$i\",\"_vectors\":{\"own\":${if i == wrong { "[1]" } else { "[1,2]" }}}}")
+                let _ = e.enqueue(.Add { index: "books", file: write_lines(e, [doc])?, count: 1, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            }
+            assert names_of("/data/files").is_empty()
+            assert e.step()?
+            // Nothing is done yet, for one of them made all fail.
+            Shared.with_mutex(e.ledger.queue) { mut q => assert q.open.len() == n }
+            for _ in 0..rng.below(n) { assert e.step()? }
+            if rng.below(2) == 0 { e.rewrite_log()? }
+        }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        while e.step()? { }
+        let ends: Vec<str> = Shared.with_mutex(e.ledger.queue) { mut q => [if r.status == .Succeeded { "Succeeded" } else { "Failed" } for r in q.rows if r.uid > 0] }
+        assert ends == want
+        let all: Vec<str> = all_texts(e, "books")?
+        assert all.len() == n - 1
+        for i in 0..n { assert all.any({ d => d.contains("\"word$i\"") }) == (i != wrong) }
+    }
 }
 
 test "while an embedder is down few tasks wait for it alone, also if one of them has a mistake" (seed: u64) {

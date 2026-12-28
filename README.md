@@ -445,7 +445,7 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 
 ## How good the answers are
 
-Public sets of questions with documents that people judged, asked of the real servers. nDCG@10 goes from 0 to 100 and is 100 if the best documents come first. **Bold** is where no other is more than a point better. sic 25d372a2, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 December 2026.
+Public sets of questions with documents that people judged, asked of the real servers. nDCG@10 goes from 0 to 100 and is 100 if the best documents come first. **Bold** is where no other is more than a point better. sic 3d6367af, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 27 and 28 December 2026.
 
 <!-- retrieval -->
 | nDCG@10, mean of 8 sets | sic | Meilisearch | Elasticsearch |
@@ -475,7 +475,7 @@ Public sets of questions with documents that people judged, asked of the real se
 | nfcorpus | **32.4** | 26.9 | 32.2 |
 | scidocs | **15.5** | 8.6 | 15.5 |
 | litsearch | **42.4** | 3.7 | 41.1 |
-| trec-covid | **65.4** | 23.6 | 61.4 |
+| trec-covid | **65.5** | 23.6 | 61.4 |
 | fiqa | **25.2** | 11.6 | 25.4 |
 | arguana | **47.8** | 19.6 | 48.3 |
 | cqadupstack-gaming | 47.7 | 37.6 | 49.1 |
