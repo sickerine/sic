@@ -178,6 +178,8 @@ Four comparisons, measured again when sic changes enough to matter. *Typical* is
 </details>
 <!-- end -->
 
+The two rows about how many match a filter are from sic 5f951b95, later the same day, but for the times with nothing in memory. Where Elasticsearch failed it had 2 GB of heap. With 4 GB it gave 8 answers a second, and sic 26.
+
 *As people type them* isn't the same work: sic wants all words and then drops some from the end, Elasticsearch takes any of them. [bench/elasticsearch.md](bench/elasticsearch.md) has every kind of search, the settings and where the answers differ.
 
 ### Boolean search, 10 million papers
