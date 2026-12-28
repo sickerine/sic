@@ -7,7 +7,8 @@ The papers are a sample of OpenAlex's free snapshot. OLD writes three stores of 
 stop words, and one where every field is searched. Each ends with a small new segment and has deletions. Both versions then
 get a copy and the same searches, which mix typos, unfinished and very common words, phrases, Boolean searches, filters,
 sort, distinct, facets, thresholds and deep pages, under twelve sets of ranking rules. IDs, their order, scores with
-their details, totals and facets have to be the same. WORK/searches-OLD-NEW.json has what wasn't, and which searches were slow.
+their details, totals and facets have to be the same. WORK/searches-OLD-NEW.json has what wasn't, which searches were slow and
+how long each kind took, and the .jsonl beside it how many milliseconds each search took with both.
 """
 
 import collections
@@ -55,6 +56,8 @@ KEPT = "id title display_name abstract publication_year type language cited_by_c
 STOP = "the of in and a an for on with to from by at de la et des les der die und von".split()
 COMMON = """the of and in for de to a on with from by an at is la et der using data study analysis based effect model system new
 science research health""".split()
+# Parts of a search whose times are added up by themselves.
+KINDS = ["q", "boolean", "distinct", "sort", "rankingScoreThreshold", "filter", "facets", "page", "offset", "attributesToSearchOn"]
 STORES = {
     "library": {"searchableAttributes": ["title", "abstract", "authorships.author.display_name"]},
     "stop words": {"searchableAttributes": ["title", "abstract", "authorships.author.display_name"], "stopWords": STOP},
@@ -306,7 +309,7 @@ def shown(answer, other):
 
 def one(seed, name, work, stores, programs, count, limit):
     """All searches of one seed on one store."""
-    store, counts, faults, notes = Path(stores) / name.replace(" ", "-"), collections.Counter(), [], []
+    store, counts, faults, notes, lines = Path(stores) / name.replace(" ", "-"), collections.Counter(), [], [], []
     folders = [Path(work) / "run" / f"{Path(stores).name}-{name.replace(' ', '-')}-{seed}-{side}" for side in ("old", "new")]
     asker, servers = Asker(f"{seed} {name}", json.loads((store / "sample.json").read_text())), []
     try:
@@ -355,6 +358,12 @@ def one(seed, name, work, stores, programs, count, limit):
                         counts["left out at the time limit"] += 1
                         continue
                     counts["compared"] += 1
+                    # Both were asked at the same moment, so whatever else the machine did slowed both down.
+                    before, after = (round(x[0] * 1000, 1) for x in (old, new))
+                    lines.append({"store": name, "seed": seed, "rules": number, "old": before, "new": after, "search": q})
+                    for kind in ("all", *(k for k in KINDS if k in q)):
+                        counts[f"ms of the old version, {kind}"] += round(before)
+                        counts[f"ms of the new version, {kind}"] += round(after)
                     counts["with hits"] += old[1] == 200 and bool(old[2]["hits"])
                     what = differences(old[1:], new[1:])
                     if what:
@@ -369,7 +378,7 @@ def one(seed, name, work, stores, programs, count, limit):
             server.stop()
         for folder in folders:
             shutil.rmtree(folder, ignore_errors=True)
-    return {"counts": counts, "faults": faults, "notes": notes}
+    return {"counts": counts, "faults": faults, "notes": notes, "lines": lines}
 
 
 def main():
