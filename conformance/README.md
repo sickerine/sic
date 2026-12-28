@@ -84,6 +84,12 @@ It asks for more searches at once than may run and wait, and counts who is refus
 
 It holds up the disk while many more uploads wait for it than there are threads, plainly and with TLS. Nobody may hear of a task before it's safe, and everything else has to be answered meanwhile. Then some clients hang up, the disk refuses or is full, or the server is killed or stopped, after which everyone has to have heard of their own task and every task that was promised has to be there. It runs on Linux and needs `cc`, `openssl`, `unshare` and `nsenter`.
 
+## Searches while the index changes
+
+    filter/beside.py BINARY --seconds 60 --seed 1
+
+Six clients search with `distinct` while values move between documents, documents come and go, and two indexes change places or are made again. Every change leaves the same values in the index, so each has to come exactly once, whatever state a search sees. It finds a search that uses what was kept for another state. It needs nothing but the program, and works for Meilisearch too.
+
 ## Memory for joins
 
     server/joins.py BINARY
