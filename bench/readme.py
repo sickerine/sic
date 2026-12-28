@@ -150,8 +150,14 @@ def elasticsearch():
 
 def boolean():
     all = json.load(open(kept("boolean")))
-    compared, numbers = against(all["searches"])
-    space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory, {who}", "MB", "most memory", all["memory_mb"][who]) for who in ("one client", "16 clients") if who in all["memory_mb"])]
+    # Elasticsearch is quicker in one segment with some searches and as its load leaves it, in 14, with others. The better number counts.
+    states = ("elasticsearch", "elasticsearch, 14 segments")
+
+    def best(row, way):
+        typical, slow = zip(*(row[s][way] for s in states if way in row.get(s, {})))
+        return [max(typical), None] if way == "clients" else [min(typical), min(slow)]
+    compared, numbers = against({name: {**row, "elasticsearch": {way: best(row, way) for way in row["sic"]}} for name, row in all["searches"].items()})
+    space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory besides cached files, {who}, Elasticsearch with {heap} GB of heap", "MB", "most memory", all["memory_mb"][who]) for who, heap in (("one client", 2), ("16 clients", 4)) if who in all["memory_mb"])]
     return "\n\n".join([
         compared,
         table(["sic takes", "", "Elasticsearch", "sic"],
