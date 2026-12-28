@@ -22,7 +22,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 ## Where it stands
 
-27 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
+27 and 28 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
 
 | The same as Meilisearch 1.60.1 | now | goal |
 |---|---:|---:|
