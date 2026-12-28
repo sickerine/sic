@@ -39,7 +39,8 @@ The first file has the server's certificate and then those of its issuers, each 
 can be Ed25519, P-256, P-384 or RSA with 2,048 to 4,096 bits. Both files are read once, at the start.
 
 Blood's TLS, which sic uses, is early pre-alpha and unaudited. Use a proxy that speaks TLS, such as nginx or Caddy, for
-anything that matters. Clients need TLS 1.3, which came in 2018. HTTP/2 isn't there.
+anything that matters. Clients need TLS 1.3, which came in 2018, and X25519 or P-256 to agree on a key. As in
+Meilisearch, there's no HTTP/2.
 
 Four threads for each address take the connections, and hand the server the same bytes that would come without TLS
 ([secure.blood](secure.blood)). Plain HTTP doesn't pass there.
