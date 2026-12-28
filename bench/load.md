@@ -26,6 +26,8 @@ $WORK/env/bin/python bench/readme.py write
 
 Each server starts twice in a round. The first time neither its program nor its data is in memory. The second time what it needs still is. The clock runs from starting the process to the first search that gives records.
 
+sic may not have anything left to join (`segmentsToMerge` in its statistics), or the run stops: that goes for every step.
+
 Then all three are left alone. After 25 seconds their memory is noted and their processor time counted for a minute. *Memory* is heap, stacks and shared memory. Files that the system keeps in memory aren't in it, since it can take them back at any time.
 
 *Right after loading* is measured apart, five times for each: a server takes in all records in an empty folder, has nothing to do for 25 seconds, answers one search, and its memory is noted 5 seconds later.

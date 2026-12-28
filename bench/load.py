@@ -110,10 +110,27 @@ def fill(a):
         e.stop()
 
 
+def unjoined(engine):
+    """How many bytes sic still has to join. It can pause before it does, and looks as if it had nothing to do."""
+    if type(engine).__name__ != "Sic":
+        return 0
+    return engine.http.ask("GET", "/indexes/docs/stats?showInternalDatabaseSizes=true")["internalDatabaseSizes"]["segmentsToMerge"]
+
+
+def settled(engine, patience=0):
+    until = time.time() + patience
+    while left := unjoined(engine):
+        if time.time() > until:
+            raise SystemExit(f"sic still has {left} bytes to join: nothing measured now counts")
+        time.sleep(1)
+
+
 def calm(engine, seconds):
-    """Waits until a server has had next to nothing to do for so long."""
-    used, quiet = engine.group.cpu(), 0
-    while quiet < seconds:
+    """Waits until a server has had next to nothing to do for so long, and nothing is left to join."""
+    used, quiet, until = engine.group.cpu(), 0, time.time() + 1800
+    while quiet < seconds or unjoined(engine):
+        if time.time() > until:
+            raise SystemExit("still at work after half an hour")
         time.sleep(1)
         before, used = used, engine.group.cpu()
         quiet = quiet + 1 if used - before < 0.05 else 0
@@ -133,7 +150,9 @@ def loaded(a):
             if (count := found(engine.http.ask(*request(engine, "typos", asked(40)[0])))[1]) == 0:
                 raise SystemExit(f"{name} finds nothing")
             time.sleep(5)
-            return {**memory(engine), "found": count}
+            row = {**memory(engine), "found": count}
+            settled(engine)
+            return row
         finally:
             engine.stop()
             shutil.rmtree(engine.folder, ignore_errors=True)
@@ -196,6 +215,7 @@ def rest(a):
                 row[name] |= {**memory(e), "ms a minute": cpu * 60 / took, "read back": back}
                 if found(e.http.ask(*request(e, "typos", asked(40)[0])))[0] != row[name].pop("answer"):
                     raise SystemExit(f"{name} gave another answer at first")
+                settled(e)
         finally:
             [e.stop() for e in all.values()]
         print(json.dumps(row), flush=True)
@@ -326,6 +346,7 @@ def many(a):
         for way, levels in LEVELS.items():
             for e in all.values():
                 arrange(e, way)
+                settled(e, 300)
             requests = {name: [request(e, way, q) for q in qs] for name, e in all.items()}
             wires = {name: [wire(*r) for r in rs] for name, rs in requests.items()}
             answers = {name: [found(e.http.ask(*r)) for r in requests[name][:300]] for name, e in all.items()}
@@ -342,6 +363,7 @@ def many(a):
                         row.setdefault(str(count), {})[name] = got = crowd(e, wires[name], count, 2 if count > 1000 else 1, a.seconds or (5 if count > 1000 else 3))
                         print(f"{way} {count:5} {name:14}", json.dumps(got), flush=True)
                 keep("many", row)
+        [settled(e) for e in all.values()]
         # What the clients can do at most: a request that's no work.
         keep("limit", crowd(all["sic"], [wire("GET", "/health")], 256, 1, 3))
         for e in all.values():
@@ -371,6 +393,7 @@ def open_(a):
         e = all[name]
         e.start()
         try:
+            settled(e)
             crowd(e, wires[name], 16, 1, 5)
             time.sleep(5)
             before, socks = memory(e), []
