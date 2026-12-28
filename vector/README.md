@@ -161,6 +161,12 @@ their shared center and their second file has neither places nor checksums. Keep
 `lists.old_places()` for such a segment and look rows up there. A question
 reads their nearest 128 lists, as those versions did. A join writes them anew.
 
+A join also cuts all lists anew, those beside exact vectors too. It could keep the lists of its largest input if that has
+half of the rows or more, and only find places for the others. That was estimated, not built. With a million vectors in 100
+uploads each one is cut 3.4 to 6.9 times, depending on how joins and uploads fall together, and 28 to 66% of that would go.
+A load whose joins all come at its end saves nothing. Lists grow with each such join, so they need a new cut at
+twice their size, which these numbers leave out. And making lists beside exact vectors is 6 to 7% of the instructions of such a load.
+
 The index keeps user-supplied vectors, remote results, binary values
 and failed rows in ordinary parts. It separates those rows even when
 they arrive with local results in the same batch. Check `clustered`
