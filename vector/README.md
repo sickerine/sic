@@ -133,7 +133,8 @@ should read when it's about `among` of `all` documents.
 
 Files that earlier versions wrote (`SCL2`) can still be read. Their rows don't name
 their shared center and their second file has neither places nor checksums. Keep
-`lists.old_places()` for such a segment and look rows up there. A join writes them anew.
+`lists.old_places()` for such a segment and look rows up there. A question
+reads their nearest 128 lists, as those versions did. A join writes them anew.
 
 The index keeps user-supplied vectors, remote results, binary values
 and failed rows in ordinary parts. It separates those rows even when
