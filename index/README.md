@@ -29,7 +29,7 @@ store. A snapshot and its segment views must stay together with any cursors made
   the log must have before the change counts as safe, or nothing if the index is safe by itself, which makes older
   records needless. Give all others back in order when you open the index again, for most only say what changed since
   the one before. `store.settle()` makes it safe
-  without them. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
+  without them. While `store.is_large()`, call it before `merge`: files that a large commit made aren't in the records. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
   close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
@@ -149,6 +149,8 @@ s.union(words: [str]) -> Postings
 s.prefix_postings(word: str, numbers: bool = true) -> Postings
 s.positions(word: str, doc: u32) -> Vec<Position>
 s.starts(word: str, visit: (Window, [u64], [u64]) -> bool) -> bool
+s.field_starts(word: str) -> Option<FieldStarts>
+FieldStarts.bitmap(s: Snapshot, w: Window, whole: bool = false) -> Vec<u64>
 s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16, u16, u32) -> ()) -> bool
 
 p.is_empty() -> bool
@@ -215,7 +217,8 @@ end to end. It preserves every gap within a field. Check the fields before
 treating any close pair as a match.
 `field_bitmap` restricts matches to one field and, with a mask, to selected rows.
 `first_bitmap` checks for position zero in
-one field or any field (`.None`). With `single`, the same field must contain only one word.
+one field or any field (`.None`). With `single`, that field must contain only one word. For any field
+that can be another one with the same spelling, where a stop word comes before it.
 `may_start` can rule out a start in a given field across the whole window.
 A positive answer still needs checking. `first_in` visits the first occurrence
 of each matching spelling in that field. With a selection of rows it can
@@ -264,6 +267,9 @@ For some common short words, `starts` gives the documents where the literal occu
 position zero in any field. A second bitmap narrows these to possible whole-field matches.
 Check the field and word count before ranking. Return false from the callback to stop early.
 If a segment with the word lacks the maps, `starts` returns false without calling the visitor.
+For individual windows, `field_starts` checks coverage once and returns the
+list or none. On the same snapshot, `list.bitmap(s, w)` reads starts and
+`list.bitmap(s, w, true)` reads the possible whole-field matches.
 A join can concatenate these sets in row order, skipping deleted rows, when
 every input with the word has both maps and enough documents remain.
 
@@ -331,6 +337,32 @@ bound is the first row at or after a global number, including deleted rows, or `
 `segment.live` returns 1,024 words of bits **local** to this segment starting at `w.start`, low
 bit first. The other window methods use global numbers. A document is live in at most one segment.
 The [column reader](../filter/README.md) takes a field's bytes directly.
+
+### Numbers that change
+
+A price or a stock can change without its document being written again. An update takes this way if it only changes fields
+that are filterable or sortable but not searchable, and if each has exactly one value before and after, a number, `true`
+or `false`, written as sic writes it. Fields within objects and an index with embedders are left out, and so is every field
+as long as `searchable` has `*`. All other updates write the document again, also in the same batch.
+
+- **Files:** the segment stays as it is. All its fields that changed have a new column in one file next to it, which the next
+  change replaces. Each batch writes these columns whole, so its cost grows with the segment's rows and hardly with the
+  number of changes. [renewed.blood](renewed.blood) describes the file.
+- **Reading:** `segment.column_bytes` gives the new column if there is one. The columns' rows are those of the segment.
+  A document that's shown gets its changed values from the columns, wherever it's read.
+- **Log:** a commit record has only the row and the number of each change. The file isn't synced for it. A start makes the
+  columns again from the records if the file isn't the one the manifest names.
+- **Joins and settings:** a join writes the changed values into the documents and drops the file. If a field stops having a
+  column, or becomes searchable, the documents get its values too.
+- **Damage:** the file has a checksum of each 16 KB and its format's version. Its end, directory and names are compared when
+  the index is opened, and all of it before anything is computed from it or copied. An index with a version it doesn't know
+  isn't opened. If a segment's own column is damaged while the log still has numbers for it, the index can't be opened either.
+
+After a start the first changes need the table of keys and the columns of their fields. Both are requested at once then, and
+not before, so a server without changes doesn't read them.
+
+A search holds a mapping of all files. Of the mappings that nobody holds anymore one is closed after each small commit, so that
+a commit doesn't have to wait for all of them.
 
 Merging follows the same order of surviving documents as the stored records and
 embeddings. A segment can omit a field. When a segment contains deletions, only
