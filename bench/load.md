@@ -26,6 +26,8 @@ $WORK/env/bin/python bench/readme.py write
 
 Each server starts twice in a round. The first time neither its program nor its data is in memory. The second time what it needs still is. The clock runs from starting the process to the first search that gives records.
 
+Elasticsearch is told not to ask Amazon's cloud where it runs (`AWS_EC2_METADATA_DISABLED`). Outside that cloud it otherwise waits about seven seconds for an answer at every start.
+
 sic may not have anything left to join (`segmentsToMerge` in its statistics), or the run stops: that goes for every step.
 
 Then all three are left alone. After 25 seconds their memory is noted and their processor time counted for a minute. *Memory* is heap, stacks and shared memory. Files that the system keeps in memory aren't in it, since it can take them back at any time.
@@ -43,6 +45,6 @@ Each client has a connection of its own and asks the next question when it has t
 - **Typos and an unfinished last word** are allowed, which is what sic and Meilisearch do without being told. Elasticsearch is asked for the same.
 - **Words as spelled** is what Elasticsearch does without being told. In sic and Meilisearch typos and unfinished words are switched off for it.
 
-sic and Meilisearch have to give the same records and totals for the first 300 questions, or the run stops. A refused client waits a second and asks again; refusals aren't answers. REFUSED
+sic and Meilisearch have to give the same records and totals for the first 300 questions, or the run stops. They found something for 297 of these, Elasticsearch for all 300. A refused client waits a second and asks again; refusals aren't answers. In the rounds of 28 December 2026 nobody was refused.
 
-**The clients aren't the limit.** Asked for something that's no work, sic gives them LIMIT answers a second.
+**The clients aren't the limit.** Asked for something that's no work, sic gives them 497,000 answers a second.
