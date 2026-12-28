@@ -39,7 +39,10 @@ pub fn Segment.words_of(s: Segment, row: u32) -> u32 {
 pub fn Rows.len(r: Rows) -> u64 { r.list.df }
 
 /// Number of rows without the removed ones.
-pub fn Rows.live(r: Rows, s: Segment) -> u64 { if s.has_deletions() { r.list.df - r.list.gone(s) } else { r.list.df } }
+pub fn Rows.live(r: Rows, s: Segment) -> u64 { r.list.df - s.lost(r.list) }
+
+/// Whether a row has the word, removed or not.
+pub fn Rows.has(r: Rows, s: Segment, row: u32) -> bool { r.list.has(s.words(), row) }
 
 /// Identifies a posting list within this segment, in dictionary order.
 pub fn Rows.place(r: Rows) -> u64 { r.list.docs }
@@ -189,7 +192,12 @@ pub fn Rows.first_block(r: Rows, s: Segment, row: u32) -> u64 {
 pub fn Rows.mark_contiguous(r: Rows, s: Segment, from: u32, end: u32, mut bits: Vec<u64>) -> bool {
     if !s.dense() { return false }
     let start = s.global(from)
-    r.list.bitmap(s.extent(start, s.global(end - 1).to_u64() + 1), start.to_u64(), mut bits, false)
+    let x = s.extent(start, s.global(end - 1).to_u64() + 1)
+    // Whatever else has set bits was in this segment too, and not removed.
+    let raw = r.list.df >= x.plenty()
+    if raw { x.dead = [] }
+    r.list.bitmap(x, start.to_u64(), mut bits, false)
+    if raw { x.strike(start.to_u64(), mut bits) }
     true
 }
 
@@ -252,6 +260,22 @@ priv fn any_between(bits: [u64], lo: u64, hi: u64) -> bool requires bits.len() =
     if bits[i] & first != 0 || bits[j] & last != 0 { return true }
     for k in i + 1..j { if bits[k] != 0 { return true } }
     false
+}
+
+/// Notes the blocks that `mark` is going to read for these rows of the stretch, as far as the skips tell.
+fn RowReader.want_rows(mut w: RowReader, s: Segment, from: u32, among: [u64], mut wanted: Wanted) requires among.len() == 0 || among.len() == 1024 {
+    let b = s.words()
+    if !w.seek(b, from) { return }
+    let (start, end, blocks) = (from.to_u64(), from.to_u64() + 65536, w.list.blocks())
+    for block in w.block..blocks {
+        let first = if block == 0 { 0u64 } else { w.last(b, block - 1).to_u64() + 1 }
+        if first >= end { return }
+        let last = std.num.min(w.last(b, block).to_u64(), end - 1)
+        if !among.is_empty() && !any_between(among, std.num.max(first, start) - start, last - start) { continue }
+        let at = w.list.offsets(b, block).0
+        // The last block's end isn't known here.
+        wanted.add(at, if block + 1 < blocks { w.list.offsets(b, block + 1).0 } else { at + 1 })
+    }
 }
 
 /// Sets the bits of the list's rows in the stretch that begins with `from`, removed ones too. If there are bits in `among`,
@@ -343,10 +367,14 @@ fn RowReader.pick(mut w: RowReader, s: Segment, from: u32, among: [u64], mut out
     }
 }
 
+/// What to find out about the word in each row: only that it's there, also how often, or also where.
+@derive(Copy, Eq)
+enum Detail { Rows, Times, Places }
+
 /// Visits those of the rows, which are in order and in the stretch, that the list has, by their place in `rows`. The cursor
-/// spans how often the word is in the row if `places` are asked for.
+/// spans how often the word is in the row if that's asked for.
 @inline
-fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], places: bool, hit: (u64, Cursor) -> ()) {
+fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], detail: Detail, hit: (u64, Cursor) -> ()) {
     let b = s.words()
     if !w.seek(b, from) { return }
     let r = w
@@ -357,7 +385,7 @@ fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], places: 
         let last = r.last(b, r.block)
         let c = r.list.cursor(0)
         c.next = r.block * POSTING_BLOCK
-        let size = if c.list.single { 0 } else { c.block(b, places) }
+        let size = if c.list.single { 0 } else { c.block(b, detail != .Rows) }
         // A common word's bits tell without unpacking them. Behind them come those of another word.
         let dense = c.width == DENSE
         let rest = r.list.cursor(0)
@@ -381,7 +409,7 @@ fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], places: 
                 index = j
             }
             if there {
-                if c.list.single { c.end = 1 } else if places { c.select(b, index) }
+                if c.list.single { c.end = 1 } else if detail != .Rows { c.select(b, index, detail == .Places) }
                 c.row = row
                 hit(i, c)
             }
@@ -403,7 +431,7 @@ fn Asked.new(rows: [u32]) -> Asked {
 
 /// Does what `meet` does by going through the list's rows and not through those asked for, which suits a list with fewer.
 @inline
-fn RowReader.visit(mut w: RowReader, s: Segment, from: u32, rows: [u32], asked: Asked, places: bool, hit: (u64, Cursor) -> ()) {
+fn RowReader.visit(mut w: RowReader, s: Segment, from: u32, rows: [u32], asked: Asked, detail: Detail, hit: (u64, Cursor) -> ()) {
     let b = s.words()
     let own: [u32; 128] = [0; 128]
     let i = 0u64
@@ -418,7 +446,7 @@ fn RowReader.visit(mut w: RowReader, s: Segment, from: u32, rows: [u32], asked: 
             if row - from >= STRETCH { return }
             let (at, one) = (((row - from) >> 6).to_u64(), 1u64 << (row & 63).to_u64())
             if asked.bits[at] & one == 0 { continue }
-            if c.list.single { c.end = 1 } else if places { c.select(b, j) }
+            if c.list.single { c.end = 1 } else if detail != .Rows { c.select(b, j, detail == .Places) }
             c.row = row
             hit(asked.before[at].to_u64() + (asked.bits[at] & (one - 1)).popcount(), c)
         }

@@ -349,8 +349,6 @@ def ask(kind, plan, name):
     folder = f"{WORK}/run/{kind}-{plan}-{name}"
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
-    if ENGINES[kind].port:
-        ENGINES[kind].port += int(os.environ.get("PORTS", 0))  # so that others can run the same engine
     engine = ENGINES[kind](plan, folder)
     try:
         measure(engine, kind, plan, name)

@@ -11,16 +11,15 @@ whose questions it asks. All files leave the cache before each question. It goes
 - As it normally runs. Milliseconds, KB and number of reads, and `rounds`: how many of them came one after another. A
   read that is asked for after another has come back begins a new round, so reads asked for together count as one.
 
-Linux, as root, with perf, a C compiler and numpy. CGROUP names a control group to run under, as in engines/machine.py.
+Linux, as root, with perf and a C compiler. CGROUP names a control group to run under, as in engines/machine.py.
 The parts follow the format that index/segment.blood, lists.blood and dictionary.blood describe.
 """
-import argparse, bisect, collections, ctypes, glob, http.client, json, mmap, os, random, re, signal, statistics, struct, subprocess, sys, tempfile, time
-import numpy as np
+import argparse, bisect, collections, ctypes, glob, http.client, json, mmap, os, random, re, signal, statistics, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "engines"))
 import machine
 from bench import SETS, clock, questions
+from parts import parts
 
-FORMATS = {b"SIC.S6.1", b"SIC.N6.1", b"SIC.SEG7", b"SIC.NUM7", b"SIC.SEG8", b"SIC.NUM8", b"SIC.SEV8", b"SIC.NUV8", b"SIC.S9.5", b"SIC.N9.5"}
 SHIM = """
 #define _GNU_SOURCE
 #include <sys/mman.h>
@@ -35,43 +34,17 @@ void *mmap64(void *at, size_t size, int protection, int flags, int fd, off_t fro
 """
 
 
-def parts(path):
-    """Where each part of a segment starts, in order."""
+def resident(path):
+    """One byte per page, zero or one. The private mapping lets ctypes take its address without touching the pages."""
     size = os.path.getsize(path)
-    with open(path, "rb") as f:
-        def u64s(at, n):
-            f.seek(at)
-            return struct.unpack(f"<{n}Q", f.read(8 * n))
-        f.seek(size - 8)
-        magic = f.read(8)
-        if magic not in FORMATS:
-            raise SystemExit(f"{path}: another format than this script knows")
-        documents, columns, words, vectors, _ = u64s(size - 40, 5)
-        table = u64s(columns - 8, 1)[0]
-        inside = [words + x for x in u64s(vectors - 56, 6)]
-        header = u64s(inside[0], 1)[0]
-        rows = header & ((1 << 63) - 1)
-        prefix = u64s(inside[0] + 8, 1)[0] if rows else 0
-        if header >> 63:
-            prefix >>= 30
-        spans = 0
-        start, zero, ends, rest = u64s(inside[0] + 8, 4) if inside[1] - inside[0] >= 48 else (0, 1, 0, 0)
-        columns_of_counts = zero == 0
-        if columns_of_counts:
-            prefix, spans = ends, ends - start
-        elif prefix and not magic.endswith(b"6.1"):
-            f.seek(words + 2)
-            if struct.unpack("<H", f.read(2))[0] == 3:
-                spans = rows + (rows + 7) // 8
-        ranking = [(inside[0] - rows - 17, "ranking")] if magic.endswith(b"9.5") else []
-        if spans > prefix or words + prefix > (ranking[0][0] if ranking else inside[0]):
-            raise SystemExit(f"{path}: invalid start of word counts")
-        sums = u64s(size - 56, 1)[0] if magic.endswith(b"9.5") else size - 40
-    names = ["count table", "lists", "positions", "spellings", "heads", "directory"]
-    return [(0, "keys"), (documents, "records"), (documents + table, "record table"), (columns, "columns"),
-            (words, "prefixes"), (words + prefix - spans, "field spans"),
-            *([(words + ends, "field ends"), (words + rest, "word counts")] if columns_of_counts else [(words + prefix, "word counts")]),
-            *ranking, *zip(inside, names), (vectors, "vectors"), (sums, "sums, footer")]
+    if not size:
+        return b""
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), size, access=mmap.ACCESS_COPY) as m:
+        seen = ctypes.create_string_buffer((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE)
+        at = ctypes.addressof(ctypes.c_char.from_buffer(m))
+        if machine.libc.mincore(ctypes.c_void_p(at), ctypes.c_size_t(size), seen) != 0:
+            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()), path)
+        return seen.raw.translate(bytes(i & 1 for i in range(256)))
 
 
 class Store:
@@ -90,16 +63,12 @@ class Store:
     def cached(self):
         """Pages in the cache by part. One that belongs to two parts counts for the first."""
         out = collections.Counter()
-        for path in self.starts:
-            if size := os.path.getsize(path):
-                with open(path, "rb") as f, mmap.mmap(f.fileno(), size, prot=mmap.PROT_READ) as m:
-                    view = np.frombuffer(m, np.uint8)
-                    seen = np.zeros((size + 4095) // 4096, np.uint8)
-                    machine.libc.mincore(ctypes.c_void_p(view.ctypes.data), ctypes.c_size_t(size), ctypes.c_void_p(seen.ctypes.data))
-                    del view
-                for page in np.flatnonzero(seen & 1):
-                    out[self.part(path, int(page) * 4096)] += 1
-        return out
+        for path, (starts, names) in self.starts.items():
+            seen = resident(path)
+            pages = [(i + mmap.PAGESIZE - 1) // mmap.PAGESIZE for i in starts] + [len(seen)]
+            for name, a, b in zip(names, pages, pages[1:]):
+                out[name] += seen.count(1, a, b)
+        return +out
 
 
 class Server:
@@ -157,6 +126,16 @@ class Watch:
         self.close()
         said = subprocess.run([*self.perf, "script", "-i", self.folder.name + "/events", "-F", fields], capture_output=True, text=True, check=True).stdout
         return [line.split() for line in said.splitlines() if line.strip()]
+
+    def reads(self):
+        """Block reads and completions in the order used by rounds."""
+        events = []
+        for w in self.events("pid,time,event,trace"):
+            # 812 1234.567890: block:block_bio_queue: 8,48 RA 123456 + 256 [sic]
+            if w[4].startswith("R"):
+                plus = w.index("+")
+                events.append((float(w[1].rstrip(":")), int(w[0]), "complete" in w[2], w[3], int(w[plus - 1]), int(w[plus + 1])))
+        return sorted(events)
 
     def close(self):
         if self.process.poll() is None:
@@ -225,16 +204,10 @@ def together(program, store, index, asked):
                 server.search(index, body)
                 took, ended = clock() - start, time.monotonic()
                 log.append((kind, began, ended, took * 1000, *(b - a for a, b in zip(before, server.group.read()))))
-        events = []
-        for w in watch.events("pid,time,event,trace"):
-            # 812 1234.567890: block:block_bio_queue: 8,48 RA 123456 + 256 [sic]
-            if w[4].startswith("R"):
-                plus = w.index("+")
-                events.append((float(w[1].rstrip(":")), int(w[0]), "complete" in w[2], w[3], int(w[plus - 1]), int(w[plus + 1])))
+        events = watch.reads()
     finally:
         watch.close()
         server.close()
-    events.sort()
     times, out = [e[0] for e in events], {}
     for kind, began, ended, ms, size, reads in log:
         out.setdefault(kind, []).append((ms, size, reads, rounds(events[bisect.bisect(times, began):bisect.bisect(times, ended)], ours)))
@@ -269,4 +242,5 @@ def main():
         json.dump({"segments": segments, "single": {k: [[dict(x) for x in r] for r in rows] for k, rows in single.items()}, "normal": normal}, open(a.out, "w"), indent=1)
 
 
-main()
+if __name__ == "__main__":
+    main()

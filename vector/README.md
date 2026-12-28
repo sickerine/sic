@@ -66,7 +66,8 @@ each score is as exact as without it, but one of the nearest may be missed, as i
 With at most 65,536 documents that may be found, all are compared as before.
 
 - `write_near(part, known, mut out) { => pending() }?` makes the file from the exact part, when a
-  segment is written and anew when segments are joined. `known` is any other such file of the
+  segment is written and anew when segments are joined. The vectors themselves then pass from file to file, a megabyte at a
+  time ([joined.blood](joined.blood)), so a join needs memory for the lists but not for them. `known` is any other such file of the
   index. It writes nothing if a document has several vectors or fragments, if they're
   binary, shorter than 32 or longer than 4,096 numbers, or if more than one in 17 is so short, long or infinite that
   its direction is uncertain. `write_none` notes that, so that nobody looks again. Such segments are always
@@ -79,8 +80,9 @@ With at most 65,536 documents that may be found, all are compared as before.
   one instruction looks at all of them.
 - `read_near(files, query, rows)?` picks the most promising lists of all segments together, until they
   have so many rows. Then `reading.scan(files, kept) { part, doc => live(part, doc) }` names the documents to compare
-  with `Search.list`. A question about all documents reads 524,288 rows, or a fifth of them if that's more, and compares 2,400 vectors, or ten
-  times as many as it wants. With a filter it reads and compares more, see `budget`.
+  with `Search.list`. A question about all documents reads at least 131,072 rows. From 375,000 vectors on it's more, 1.35 million of
+  5 million and 1.87 times as many whenever there are twice as many vectors, because the nearest 20 lie in more lists of a larger index
+  ([measured](../conformance/vector/clients.md#longer-vectors-and-more-of-them)). It compares 2,400 vectors, or ten times as many as it wants. With a filter it reads and compares more, see `budget`.
 
 No score comes from this file, so damage to it can only hide a vector, and the next join writes it anew.
 Opening it checks where its lists are, and `check()?` all of them.
@@ -147,9 +149,10 @@ being encoded again.
 
 Rows are decoded to signed bytes and parted by k-means into at most 16 parts at a time, until
 a part has no more than 16 lists. That leaves many rows in the part they fell into first, though a list of another
-is nearer. So each row is moved once more, to the nearest list it can find: among the four nearest groups of lists,
-by a third of the numbers of each center, and the best eight of those in full. Every join does all of it anew.
-A question then finds as much in a fifth fewer rows.
+is nearer. So each row is moved to the nearest list it can find: among the four nearest groups of lists,
+by a third of the numbers of each center, and the best eight of those in full. Then the lists get new centers from the rows they hold,
+and each row is moved once more. Every join does all of it anew. The first move lets a question find as much in a fifth fewer rows,
+the second in a sixth fewer again. A third gained nothing with 1.25 million papers.
 The centers of the lists are kept as a small file of four-bit lists themselves,
 with a byte for each that says how far its rows reach along it
 (see [own.blood](own.blood)).
