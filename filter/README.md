@@ -40,7 +40,7 @@ Conditions on other indexes (`_foreign`) are asked first: `Filter.joins` says wh
 `found.list(snapshot, Page { rules, distinct, offset, limit, .. })` gives a page of what's found, how many there are and a
 finder for them. If many are found it looks up the rows with the best values and asks the filter about those alone, then about
 the next best ones. If the filter is about the value sorted by, it begins with the best one the filter allows, and if more have that
-one than it would look up, the other rules choose among them. When it takes too long, as with a filter that none of the best fit,
+one than it would look up, the other rules choose among them. The same goes for such a value that comes after some rare ones. When it takes too long, as with a filter that none of the best fit,
 it goes through everything: each segment keeps its best rows and passes over whole windows that have nothing better.
 
 - Rules are written `price:asc` or `_geoPoint(1, 2):desc`. Documents without a value come last either way.
