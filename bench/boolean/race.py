@@ -170,7 +170,8 @@ class Elastic(race.Elastic):
     label, exact = "elastic", True
 
     def state(self):
-        files = [f for f in machine.files(self.data) if os.path.basename(f).startswith("_")]
+        # Those of its indexes. What it notes about itself in _state is new after every start.
+        files = [f for f in machine.files(self.data) if os.path.basename(f).startswith("_") and os.path.basename(os.path.dirname(f)) == "index"]
         return [self.home, race.HEAP, sorted((os.path.basename(f), n) for f, n in machine.sizes(files).items())]
 
     def request(self, row, q, tell=False):
