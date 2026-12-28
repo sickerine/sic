@@ -564,7 +564,7 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 - Of the 200 bytes, 72 are read to find documents and 100 more for the best 200 of them. The rest is overhead.
 - nDCG@10 goes from 0 to 100 and is the mean over four public sets of questions with judged papers. The words are ranked by Meilisearch's rules, which want most words of a question to be there. [embed/quality.md](embed/quality.md) has every set, other languages and larger collections.
 - In other languages than English use `multilingual`: `english` finds next to nothing in many of them.
-- A search reads the 196,608 vectors that promise most, wherever they are in the index, some 20 MB. With fewer documents it reads all of them.
+- A search reads the 196,608 vectors that promise most, wherever they are in the index, 20 to 30 MB. With fewer documents it reads all of them.
 
 ## Licence
 
