@@ -31,6 +31,9 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `e.enqueue(w: Work, metadata: Option<str>, documents: [u8] = []) -> str`: the body of the 202 answer. `documents` has
   what's in the file of `w` if that's little. When it returns, the
   task is on disk. Requests arriving at the same time share one sync.
+- `e.propose(w, metadata, documents) -> (Pledge, str)` and `e.confirm(p: Pledge)` are its two halves. Between them the task is
+  written down but may be lost, so the answer has to wait for `confirm`, which can come from another thread. It fails if the
+  disk refused this task, whatever became of others. A task that nobody confirms is done nevertheless if it isn't lost.
 - `e.new_file() -> str`: a path for a body of documents. Write one JSON object per line, then pass the
   path and the count in `Work.Add`; the file belongs to the engine from there on. Remove it if the
   request turns out bad. Leftovers go at the next start.
@@ -92,7 +95,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 
 | In the directory | |
 |---|---|
-| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood) |
+| `VERSION` | how the files are written, as `sic` and a number. A start refuses a higher one than it knows, and changes nothing |
+| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). One from before 28 December 2026 is written anew by the first start |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
 | `files/N` | the documents of a task that isn't done, as gzip in pieces if they came packed and are more than 128 KiB |
 | `models` | what `huggingFace` embedders run |

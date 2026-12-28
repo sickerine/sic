@@ -56,8 +56,12 @@ Each failure is made as small as possible and written to a file, which `--replay
 
     ./lives.py MEILISEARCH BINARY --seconds 600
     ./lives.py MEILISEARCH BINARY --replay FAILURE.json
+    ./lives.py MEILISEARCH BINARY --guides
+    ./lives.py MEILISEARCH BINARY --guides tenant_token settings
 
 `compare.py` tries every kind of search on one or two indexes. `lives.py` tries what happens to a server over time: both start empty and get the same long list of requests, with up to four indexes that are swapped, renamed and deleted, documents as JSON, lines and CSV, edits by function, settings before, between and after them, keys and tenant tokens, tasks that wait and are done together, restarts, `kill -9` while sic works, and starts from dumps and snapshots, also from each other's dumps. After each write it compares everything there is, with the numbers of tasks and batches, and in between whole answers. What it leaves out is listed at its top. It makes failures small as `compare.py` does, and says whether one of the two answers otherwise after a start from its own dump, which tells a fault of sic from a Meilisearch that contradicts itself.
+
+With `--guides` it goes through [guides.json](guides.json) instead, which isn't random: what Meilisearch's documentation tells people to do, with every value it names, the wrong ones too, and also twice, halfway, before something it needs, or with the names of older versions. `pages/` has the settings and searches that the pages show, the others are written for what the pages say in words. A guide is a list of steps as `--replay` takes them, so what's found elsewhere can be put there. What needs somebody else's server stays out: embedders that are asked for vectors, chats, exports and pages about Meilisearch Cloud.
 
 ## Many clients at once
 
@@ -68,6 +72,10 @@ It holds that many uploads open that send a little at a time, and answers that a
     server/overload.py BINARY --clients 200 --waiting 5
 
 It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same. When they come and how many there are differs, see not-tested.md.
+
+    server/parked.py BINARY
+
+It holds up the disk while many more uploads wait for it than there are threads, plainly and with TLS. Nobody may hear of a task before it's safe, and everything else has to be answered meanwhile. Then some clients hang up, the disk refuses or is full, or the server is killed or stopped, after which everyone has to have heard of their own task and every task that was promised has to be there. It runs on Linux and needs `cc`, `openssl`, `unshare` and `nsenter`.
 
 ## HTTPS
 

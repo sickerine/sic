@@ -48,6 +48,9 @@ it goes through everything: each segment keeps its best rows and passes over who
 - `distinct` keeps the first document of each value and goes on to the end of the last tie. The count is what's left
   when everything that has a value of a kept document is taken out. `whole` does this for all that's found, as pages with
   `hitsPerPage` need it.
+  It asks for a few of the best rows, leaves out what has a value of a kept document, and goes on from the last value it met,
+  for more rows each time. If it's sorted by the same field, each common value gives its one best document directly.
+  If the page still isn't full after everything was gone through once, the best document of each value left is found in one pass.
 
 `Seen` holds the values that were met. A segment knows them by their places, so a value's text is looked for at most once in
 each segment. Ranking uses it for searches with words.
