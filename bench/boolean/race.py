@@ -37,10 +37,15 @@ HARD = ['"quality of life" OR "standard of care" OR "point of care" OR "end of l
         '"on the other hand" OR "in addition to" OR "as well as" OR "in order to"', '"the results of the study" OR "results of this study"',
         '"the development of the" OR "the analysis of the" OR "the structure of the"', '(the OR of) NEAR/2 (and OR in)', '"of the"']
 
+# sic stores the rows of up to 14 pairs of neighbours, each in both orders, all from the 15 words that most records have.
+# These are the 20 that most of the 10 million have, so a phrase that isn't made of them alone has no stored pair.
+FREQUENT = "of the and a in for to is on by with 1 this from s as that an are be".split()
+
 NAMES = {"words": "2 to 4 words joined by AND", "groups": "groups of OR joined by AND", "not a common word": "NOT a common word", "phrases": "a phrase",
          "near": "two words with NEAR/3", "beginnings": "a beginning of a word and a word", "hard phrases": "phrases of common words",
          "small reviews": "search for a review, 5 to 19 terms", "reviews": "search for a review, 20 to 183 terms", "reviews, count": "the same, only counted",
-         "reviews, filter": "the same with a filter", "reviews, sort": "the same, newest 100", "published": "searches of other databases"}
+         "reviews, filter": "the same with a filter", "reviews, sort": "the same, newest 100", "published": "searches of other databases",
+         "two words": "a phrase of two words, none stored as a pair"}
 
 
 def leaves(t):
@@ -75,6 +80,17 @@ def trees(texts, how="trees", names=race.SEARCHABLE):
     return [json.loads(l) for l in out.splitlines()]
 
 
+def pairs(asked):
+    """Two neighbours from anywhere in each of these pieces of titles, unless sic may have stored their rows as a pair."""
+    chance, out = random.Random(5), []
+    for q in asked:
+        at = chance.randrange(len(q["words"]) - 1)
+        two = q["words"][at:at + 2]
+        if not set(two) <= set(FREQUENT):
+            out.append('"' + " ".join(two) + '"')
+    return out
+
+
 def make_questions(raw, published):
     chance, raw, out = random.Random(3), json.load(open(raw)), {}
     asked = raw["titles"]
@@ -90,6 +106,7 @@ def make_questions(raw, published):
         "near": [f"{q['words'][0]} NEAR/3 {q['words'][1]}" for q in asked],
         "beginnings": [f"{w[:chance.randint(4, len(w) - 1)]}* AND {min(q['words'], key=len)}" for q in asked if len(w := max(q["words"], key=len)) > 5],
         "hard phrases": HARD,
+        "two words": pairs(asked[200:]),
     }
     reviews = [r["text"] for r in raw["reviews"]]
     # What sic takes for another database's it reads by that one's rules, and Elasticsearch would get another question.

@@ -25,15 +25,15 @@ fn eligible(settings: Settings, q: Query, parsed: Parsed, synonyms: bool = false
 
 fn fast_order(settings: Settings, q: Query, parsed: Parsed, synonyms: bool = false, field_sets: bool = false) -> Vec<str> {
     let order = eligible(settings, q, parsed, synonyms, field_sets)
-    if words_first(settings, q, order) { order } else { [] }
+    if words_first(settings, q, order, parsed.parts.len()) { order } else { [] }
 }
 
 // Whether documents are told apart by missing words and then by typos before anything else.
-fn words_first(settings: Settings, q: Query, order: [str]) -> bool {
+fn words_first(settings: Settings, q: Query, order: [str], words: u64) -> bool {
     let at: u64 = if q.strategy == "all" { 0 } else { 1 }
     if !basic(settings, q, true) || order.len <= at || order.len > MOST_RULES || order[at] != "typo" || (at == 1 && order[0] != "words") { return false }
-    // With only some fields, which spellings are near is up to the documents that the rules before proximity leave.
-    q.fields.is_none() || at + 1 == order.len || order[at + 1] == "proximity" || !order.any({ rule => rule == "proximity" })
+    // With only some fields, which spellings are near is up to the documents that the rules before proximity leave. A single word is near nothing.
+    words == 1 || q.fields.is_none() || at + 1 == order.len || order[at + 1] == "proximity" || !order.any({ rule => rule == "proximity" })
 }
 
 /// How many hits it's enough to look for if `maxTotalHits` is far more than a page. The ways that rank few of the documents with one
@@ -138,6 +138,9 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
     // What was ranked by the ways that weren't enough.
     let before: Vec<Top> = []
     if q.fields.is_none() && enough {
+        let first = x.opening(job, s, disk, settings, word, settings.maximum)
+        if first.best.len() == x.k && first.count >= settings.maximum { return .Some(first.answer(job, settings, page)) }
+        if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move first, before) }
         let top = x.early(job, s, disk, settings, word)
         if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move top, before) }
         if top.best.len() == x.k { return .Some(top.answer(job, settings, page)) }
@@ -165,6 +168,12 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
     }
     let only = word.len() == 1 && allowed == 0
     if !settings.over(start) && (upper >= settings.maximum || capped || only) {
+        if q.fields.is_none() && !enough {
+            let first = x.opening(job, s, disk, settings, word, if capped { 0 } else { settings.maximum })
+            if capped { first.count = settings.maximum }
+            if first.best.len() == x.k && (first.count >= settings.maximum || only) { return .Some(first.answer(job, settings, page)) }
+            if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move first, before) }
+        }
         let top = x.best(job, s, disk, settings, word, move cursor, capped, q.fields)
         if capped && top.best.len() == x.k { top.count = settings.maximum }
         if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move top, before) }
@@ -285,6 +294,9 @@ struct Suffix {
     slot: u64 = GAP
     first: u64 = 0
     bits: Vec<u64> = []
+    // How many windows are read next, and whether it's four times as many each time.
+    windows: u64 = BATCH
+    grows: bool = false
     /// Whether the windows are gone through more than once, and then what was read so far, by its place.
     keeps: bool = false
     kept: Vec<Vec<u64>> = []
@@ -292,20 +304,22 @@ struct Suffix {
 
 // Only the trailing word has a private prefix cursor. Frequency can
 // reach it after dropping earlier words, even if no full path matches.
-// A single word only needs it if all windows are read, for facets.
+// For facets all windows are read, also for one word.
 fn Plan.suffix(p: Plan, q: Query, facets: bool) -> Suffix {
-    if (p.count < 2 && !facets) || p.terms.is_empty() || q.strategy == "frequency" { return Suffix {} }
+    if (p.count == 0 && !facets) || p.terms.is_empty() || q.strategy == "frequency" { return Suffix {} }
+    // Otherwise the first window often has enough for one word. If it goes on, all documents are likely to be counted.
+    if p.count < 2 { return Suffix { slot: p.extension(), windows: if facets { BATCH } else { 1 }, grows: true } }
     Suffix { slot: p.extension() }
 }
 
 priv const BATCH: u64 = 16
 
-priv fn wider(w: sic.index.Window, disk: sic.index.Snapshot, windows: u64 = BATCH) -> sic.index.Window {
+fn wider(w: sic.index.Window, disk: sic.index.Snapshot, windows: u64 = BATCH) -> sic.index.Window {
     sic.index.Window { start: w.start, end: std.num.min(w.start.to_u64() + (windows << 16), disk.windows() << 16) }
 }
 
 fn Suffix.read(mut x: Suffix, p: Plan, slot: u64, disk: sic.index.Snapshot, w: sic.index.Window, stop: () -> bool) -> Vec<u64> {
-    if slot != x.slot || !p.cursors[slot].many() { return p.cursors[slot].bitmap(disk, w) }
+    if slot != x.slot || !p.cursors[slot].many(if x.grows { 64 } else { 1024 }) { return p.cursors[slot].bitmap(disk, w) }
     let at = w.start.to_u64() >> 6
     if x.keeps {
         let (n, row) = (at / (BATCH * 1024), at % (BATCH * 1024))
@@ -316,7 +330,8 @@ fn Suffix.read(mut x: Suffix, p: Plan, slot: u64, disk: sic.index.Snapshot, w: s
     if at < x.first || at + 1024 > x.first + x.bits.len() {
         if stop() { return p.cursors[slot].bitmap(disk, w) }
         x.first = at
-        x.bits = p.cursors[slot].bitmap_until(disk, wider(w, disk), stop)
+        x.bits = p.cursors[slot].bitmap_until(disk, wider(w, disk, x.windows), stop)
+        if x.grows { x.windows = std.num.min(x.windows * 4, 256) }
         // Finish this window normally. The outer loop still decides
         // whether to rank, count only or stop at the next boundary.
         if x.bits.is_empty() { return p.cursors[slot].bitmap(disk, w) }
@@ -590,8 +605,9 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
 // at most once per word even when several spellings or joins match it.
 fn Plan.frequencies(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query) -> [u64; 10] {
     let counts: [u64; 10] = [0; 10]
+    let x = Slots.through(p)
     for n in 0..disk.windows() {
-        let x = Slots.new(p, sic.index.Window.new(n))
+        x.next(n)
         let members: Vec<Vec<u64>> = [x.term(p, disk, settings, q, t) for t in p.terms]
         for i in 0..p.count {
             let seen = Vec.filled<u64>(1024, 0)
@@ -1038,8 +1054,11 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             for f in job.plan.terms[0].forms {
                 if f.phrase && f.edits == 0 { group.push(job.plan.cursors[f.words[0]].clone()) }
             }
-            let top = if group.len() > 1 { x.range(job, s, settings, 0, disk.windows(), 0, move group) }
-                      else { x.best(job, s, disk, settings, word, group[0].clone(), false, q.fields) }
+            let top = if group.len() == 1 && q.fields.is_none() { x.opening(job, s, disk, settings, word, 0) } else { Top {} }
+            if top.best.len() == k { top.count = k }
+            else if settings.over(job.start) {}
+            else if group.len() > 1 { top = x.range(job, s, settings, 0, disk.windows(), 0, move group) }
+            else { top = x.best(job, s, disk, settings, word, group[0].clone(), false, q.fields) }
             if settings.over(job.start) {
                 for c in top.best { page.take(s, q, c.doc, c.hit(job.order).details) }
                 return .Some(page.late(s, q, job.known(settings, q, buckets, paths, wins, choices, together, seen, unranked)))
