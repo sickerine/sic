@@ -271,12 +271,25 @@ class Server:
         return answer.status, {k.lower(): v for k, v in answer.getheaders()}, body
 
     def settle(self, uid, headers):
-        """Waits for a task."""
-        for _ in range(600):
+        """Waits for a task, and says whether it ended."""
+        for _ in range(5000):
             status, _, body = self.ask("GET", f"/tasks/{uid}", headers=headers)
             if status != 200 or json.loads(body)["status"] not in ("enqueued", "processing"):
-                return
+                return True
             time.sleep(0.004)
+        return False
+
+
+def sends(data):
+    """Whether an export has documents to send. Meilisearch tries a server that isn't there for ever, and does nothing else meanwhile."""
+    try:
+        body = json.loads(data or b"")
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    names = body.get("indexes")
+    return names is None or isinstance(names, dict) and any("*" in name for name in names)
 
 
 PLAIN = [
@@ -333,6 +346,8 @@ def main():
                 method, path, params, body = request
                 data = None if body is None else json.dumps(body).encode()
                 headers = {"content-type": "application/json"} if data else {}
+            if request[1] == "/export" and sends(data):
+                continue
             if o.key:
                 auth = r.choice([MASTER] * 6 + ["", "wrong", None]) if bad else MASTER
                 if auth is not None:
@@ -348,7 +363,8 @@ def main():
             if answers[0][0] == 202:
                 for s, a in zip(servers, answers):
                     if a[0] == 202 and b"taskUid" in a[2]:
-                        s.settle(json.loads(a[2])["taskUid"], headers)
+                        if not s.settle(json.loads(a[2])["taskUid"], headers):
+                            raise SystemExit(f"a task doesn't end: {method} {path} {params} {data}")
             # Numbers of tasks stay in step only if both have had as many.
             promised = [a[0] in (200, 202) and b'{"taskUid"' in a[2] for a in answers]
             if promised[0] != promised[1]:
