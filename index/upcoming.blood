@@ -12,7 +12,7 @@ pub struct Upcoming {
     priv lists: Vec<Listed> = []
     priv positions: bool = false
     priv docs: Vec<u32> = []
-    // The lists from the first of these documents to the last, with all that's between them.
+    // The lists from the first of these documents to the last, with all that's between them. The same goes for positions and ends.
     priv between: bool = false
     priv rows: RowPart = .Nothing
     // It's about the models of the records that the search shows, and nothing else.
@@ -86,7 +86,7 @@ fn drop_sink(move s: Option<std.sync.Sink<Upcoming>>) { if move s is .Some(x) { 
 /// can disturb. `useless` counts the hints in a row that were about nothing the disk had to read. After a few it looks for itself first.
 /// Not at whole stretches: only a search that found pages missing asks for one, and what is missing can be in a few of its many lists.
 pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64) needs { std.sys.Fs } fails { Error } {
-    let now = s.snapshot()?
+    let now = s.snapshot(true)?
     defer Snapshot.close(move now)
     if h.models { return now.state.keep_models()? }
     if now.generation() != h.generation { return }
@@ -108,7 +108,9 @@ pub fn Store.follow(s: Store, h: Upcoming, mut useless: u64) needs { std.sys.Fs 
         let reads: Vec<Read> = [Read { piece, start: start + from.to_u64(), end: start + to.to_u64() }]
         now.state.request(mut reads, a.most, 4096)
     }
-    if !(h.rows is .Nothing) {
+    if h.between {
+        if h.rows is .Ends && !h.lists.is_empty() { now.ask_for_ends(h.lists[0].piece, h.docs[0], h.docs[h.docs.len() - 1], mut a) }
+    } else if !(h.rows is .Nothing) {
         let rows: Vec<RowHint> = []
         for doc in h.docs { if now.place(doc) is .Some(p) { rows.push(RowHint { piece: p.piece, local: p.local }) } }
         now.state.prefetch_rows(mut rows, h.rows, mut a)
@@ -149,6 +151,7 @@ fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sy
             if first == l.list.blocks() { continue }
             let last = std.num.min(l.list.jump(b, first, seg.lower_bound(h.docs[h.docs.len() - 1])), l.list.blocks() - 1)
             reads.push(Read { piece: l.piece, start: base + l.list.block_bytes(b, first).0, end: base + l.list.block_bytes(b, last).1 })
+            if h.positions { reads.push(Read { piece: l.piece, start: base + l.list.block_places(b, first).0, end: base + l.list.block_places(b, last).1 }) }
             continue
         }
         let (from, to) = s.within(l.piece, h.docs)
@@ -167,6 +170,25 @@ fn Snapshot.ask_for_lists(s: Snapshot, h: Upcoming, mut a: Ahead) needs { std.sy
             }
         }
     }
+    s.state.request(mut reads, a.most, 4096)
+}
+
+// Where the fields of all documents end from one to another.
+priv fn Snapshot.ask_for_ends(s: Snapshot, piece: u64, first: u32, last: u32, mut a: Ahead) needs { std.sys.Fs } {
+    let seg = s.segment(piece)
+    let r = seg.layout
+    if r.spans == 0 || r.columns <= 2 { return }
+    let last_row = seg.docs - 1
+    let (from, to) = (std.num.min(seg.lower_bound(first), last_row).to_u64(), std.num.min(seg.lower_bound(last), last_row).to_u64())
+    let flags = r.spans + seg.docs.to_u64()
+    let reads: Vec<Read> = [
+        Read { piece, start: r.spans + from, end: r.spans + to + 1 }, Read { piece, start: flags + (from >> 3), end: flags + (to >> 3) + 1 },
+        Read { piece, start: r.ends + narrow_start(from), end: r.ends + narrow_start(to) + 8 },
+    ]
+    s.state.request(mut reads, a.most, 4096)
+    reads.clear()
+    let docs = seg.docs.to_u64()
+    reads.push(Read { piece, start: r.ends + narrow_block(seg.file, r.ends, r.rest, docs, from).0, end: r.ends + narrow_block(seg.file, r.ends, r.rest, docs, to).1 })
     s.state.request(mut reads, a.most, 4096)
 }
 
@@ -256,13 +278,22 @@ fn Postings.expect_between(p: Postings, s: Snapshot, first: u32, last: u32) {
     s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists, docs: [first, last], between: true })
 }
 
-/// Says that the positions of the documents that `bits` chooses from `start` until before `end` are read next. It's for a search
-/// that found pages missing before, and doesn't look whether these are.
-fn Postings.expect_places(p: Postings, s: Snapshot, start: u32, end: u64, base: u64, bits: [u64]) {
+/// Says that these two lists of a segment are gone through together from this row on, for so many rows: the lists, the positions
+/// and where the fields end. Like `expect_places` it doesn't look whether they're in memory.
+fn Snapshot.expect_pairs(s: Snapshot, piece: u64, left: List, right: List, from: u32, rows: u32) {
+    let seg = s.segment(piece)
+    if s.hints is .None || !std.os.linux() || from >= seg.docs { return }
+    let docs: Vec<u32> = [seg.global(from), seg.global(std.num.min(from.saturating_add(rows), seg.docs) - 1)]
+    s.tell(Upcoming { dir: s.state.dir.clone(), generation: s.generation(), lists: [Listed { piece, list: left, tag: 0 }, Listed { piece, list: right, tag: 0 }], positions: true, docs, between: true, rows: .Ends })
+}
+
+/// Says that the positions of the documents that `bits` chooses from `start` until before `end` are read next, and that part of
+/// their `rows`. It's for a search that found pages missing before, and doesn't look whether these are.
+fn Postings.expect_places(p: Postings, s: Snapshot, start: u32, end: u64, base: u64, bits: [u64], rows: RowPart) {
     if s.hints is .None || !std.os.linux() { return }
     let lists: Vec<Listed> = []
     for l in p.covering(s, start, end) { if l.list.df > POSTING_BLOCK && lists.len() < MOST_LISTS { lists.push(l) } }
-    if lists.is_empty() { return }
+    if lists.is_empty() && rows is .Nothing { return }
     let docs: Vec<u32> = []
     for i in (start.to_u64() - base) >> 6..std.num.min(bits.len, (end - base + 63) >> 6) {
         let word = bits[i]
@@ -272,7 +303,7 @@ fn Postings.expect_places(p: Postings, s: Snapshot, start: u32, end: u64, base: 
         }
     }
     // Waiting for a single one takes no longer than asking for it.
-    if docs.len() > 1 { s.leave_word(move lists, docs, true, .Nothing) }
+    if docs.len() > 1 { s.leave_word(move lists, docs, true, rows) }
 }
 
 /// Says that these documents are read next. True if they weren't in memory.
