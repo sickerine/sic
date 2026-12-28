@@ -214,16 +214,12 @@ test "a write takes nothing from a damaged row, which can still be replaced or d
             let table = segment.file[at.table..at.columns - 8]
             let (a, b) = at.record_lengths.block(local)
             let (c, d) = sic.documents.length_bits(table, local)?
-            places.append_copy([(at.records + from, at.records + to), (at.table + a, at.table + b), (at.table + c, at.table + d), segment.rest_block(local)])
-            let spans = segment.layout.spans
-            assert spans != 0
-            places.append_copy([(spans + local.to_u64(), spans + local.to_u64() + 1), (spans + rows.len() + local.to_u64() / 8, spans + rows.len() + local.to_u64() / 8 + 1)])
+            places.append_copy([(at.records + from, at.records + to), (at.table + a, at.table + b), (at.table + c, at.table + d)])
         }
         let name = "db/1.seg"
         let (whole, manifest) = (std.sys.Fs.read(name)?, std.sys.Fs.read("db/manifest")?)
         let doc = std.json.decode<Named>(rows[old])?
-        for k in 0..places.len() {
-            let place = places[k]
+        for place in places {
             for how in 0..5 {
                 let bad = whole.clone()
                 bad[r.range_u64(place.0, place.1)] ^= 1u8 << r.below(8).to_u8()
@@ -243,9 +239,8 @@ test "a write takes nothing from a damaged row, which can still be replaced or d
                     b.load("new", how == 3)
                 }
                 let written = try store.write(b, 64 << 20)
-                // The last three only have numbers of words, which no update takes over.
                 let update = how == 1 || how == 3
-                if update && k < 3 { assert written is .Err(e) && e.message.contains("segment 1 at byte"); continue }
+                if update { assert written is .Err(e) && e.message.contains("segment 1 at byte"); continue }
                 assert written is .Ok(_)
                 let s = store.snapshot()?
                 defer Snapshot.close(move s)
@@ -259,39 +254,73 @@ test "a write takes nothing from a damaged row, which can still be replaced or d
     }
 }
 
-test "damaged numbers of words of a row that an older version removed aren't counted" (seed: u64) {
+/// Whether the byte that tells how many words a row of the first segment has is in this block.
+priv fn counted_in(s: Snapshot, id: u64, block: u64) -> bool {
+    let .Some(p) = s.state.lookup("$id") else { return false }
+    let at = s.segment(0).layout.spans + p.local.to_u64()
+    at >= block && at < block + SUMMED
+}
+
+test "damaged numbers of words are left out of the counts, and keep no row from being changed" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
-        let rows: Vec<str> = [row(mut r, i, false) for i in 0..3000]
-        let (old, spans, id) = (r.below(rows.len()), 0u64, 0u64)
+        // Enough for a block with nothing but these numbers, which isn't compared when the file is opened.
+        let n = 40_000u64
+        let (at, id) = (0u64, 0u64)
+        // Two rows with damaged numbers, and one without.
+        let (gone, live, sound) = (0u64, 0u64, 0u64)
+        let expected = Gone {}
         {
             let store = Store.open("db")?
             defer Store.close(move store)
             let b = Batch.new()
-            for x in rows { b.put(x) }
+            for i in 0..n { b.put("{\"id\":$i,\"text\":\"${"cobalt ".repeat(1 + i % 3)}\"}") }
             let _ = store.write(b, 64 << 20)?
+            // A batch may leave more than one segment.
+            while store.merge(64 << 20)? {}
+            {
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.segments() == 1
+                let spans = s.segment(0).layout.spans
+                assert spans != 0
+                id = s.state.info.pieces[0].id
+                at = (spans / SUMMED + 1) * SUMMED
+                assert at + SUMMED <= spans + n
+                gone = r.below(n)
+                while !counted_in(s, gone, at) { gone = r.below(n) }
+                live = r.below(n)
+                while !counted_in(s, live, at) || live == gone { live = r.below(n) }
+                sound = r.below(n)
+                while counted_in(s, sound, at) { sound = r.below(n) }
+            }
             let c = Batch.new()
-            c.delete(std.json.decode<Named>(rows[old])?.id)
+            c.delete("$sound")
             let _ = store.write(c, 64 << 20)?
-            let s = store.snapshot()?
-            defer Snapshot.close(move s)
-            assert s.segments() == 1 && s.segment(0).gone().filled == 1
-            spans = s.segment(0).layout.spans
-            id = s.state.info.pieces[0].id
-            assert spans != 0
+            expected = Manifest.read("db")?.pieces[0].gone ?? Gone {}
+            assert expected.filled == 1
+            let d = Batch.new()
+            d.delete("$gone")
+            let _ = store.write(d, 64 << 20)?
         }
+        // As an older version leaves it.
         let m = Manifest.read("db")?
+        assert m.pieces.len() == 1 && m.pieces[0].id == id
         m.pieces[0].gone = .None
         let _ = m.save("db")?
         let bad = std.sys.Fs.read("db/$id.seg")?
-        for i in 0..rows.len() { bad[spans + i] ^= 1u8 << r.below(8).to_u8() }
+        for i in at..at + SUMMED { bad[i] ^= 1u8 << r.below(8).to_u8() }
         std.sys.Fs.write("db/$id.seg", bad)?
-        let store = match try Store.open("db") { .Ok(x) => move x, .Err(e) => { assert e.message.contains("segment $id at byte"); return } }
+        let store = Store.open("db")?
         defer Store.close(move store)
         let b = Batch.new()
-        b.put("{\"id\":\"another\"}")
+        let how = r.below(3)
+        if how == 0 { b.put("{\"id\":$live}") }
+        if how == 1 { b.update("{\"id\":$live,\"more\":\"of it\"}") }
+        if how == 2 { b.delete("$live") }
         let _ = store.write(b, 64 << 20)?
-        assert Manifest.read("db")?.pieces[0].gone == .Some(Gone {})
+        let after = Manifest.read("db")?
+        assert after.pieces.any({ p => p.id == id && p.gone == .Some(expected.clone()) })
     }
 }
 
