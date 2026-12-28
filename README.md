@@ -261,7 +261,7 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 
 sic f66bc12. Both found the same number of papers for all 1,612 searches. sic loses in phrases and NEAR of common words, where the worst took 11 s, in long searches of reviewers with files in memory, and in most kinds with nothing in memory. Its slow searches are slower than Elasticsearch's in 11 of 12 kinds. **The times with nothing in memory are being measured again:** other programs had sic's files open, so some may have stayed in memory and sic's times may be too good. [bench/boolean.md](bench/boolean.md) has the worst times and how all this was measured.
 
-**With other forms of the words** (`"wordForms": true`, so `trial` also finds `trials`) sic is faster in all seven kinds measured, on one core too. Elasticsearch was given the same forms, joined by OR. Its own `english` analyzer, which stores stems, wasn't measured. Files in memory, 4 cores, sic 66653138, 28 December 2026:
+**With other forms of the words** (`"wordForms": true`, so `trial` also finds `trials`) sic is faster in all seven kinds measured, on one core too. Elasticsearch was given the same forms, joined by OR. Its own `english` analyzer, which stores stems, wasn't measured. Files in memory, sic 66653138, 28 December 2026. Elasticsearch had 4 cores in both columns:
 
 | sic answers a typical search | on 4 cores | on one core |
 |---|---:|---:|
