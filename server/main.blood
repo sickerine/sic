@@ -23,21 +23,16 @@ pub fn main() -> u8 {
             options.engine.broke_down = args[0] == AGAIN
             start(move options)?
         } catch {
-            Refusal { message, status } => {
-                std.sys.Stdio.eprintln(message)
-                return status
-            }
-            std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("${kind.message()}")
-                return 1
-            }
-            sic.tasks.Error { message, .. } => {
-                std.sys.Stdio.eprintln("Error: $message")
-                return 1
-            }
+            Refusal { message, status } => give_up(message, status)
+            std.sys.IoError { kind, .. } => give_up(kind.message(), 1)
         }
-        0
     }
+}
+
+/// Says why there's no server, and gives the exit code.
+priv fn give_up(message: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    status
 }
 
 /// Whether one of the flags is for the help. There are none behind `--`.
@@ -83,19 +78,66 @@ priv fn addresses(text: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fa
     std.sys.SocketAddr.from_dns(hosts, port.to_u16()) ?? fail Refusal { message: "Error: invalid socket address" }
 }
 
-priv fn start(move options: Options)
+/// Runs the server until it's told to end, and gives the exit code.
+priv fn start(move options: Options) -> u8
     needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
-    fails { std.sys.IoError, sic.tasks.Error, Refusal }
+    fails { std.sys.IoError }
 {
-    // From here on the signals come to us, on whatever thread, so this is first.
+    // From here on the signals come to us, on whatever thread, so this is first. Only this one can wait for them.
     let watcher = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move watcher) ?? ()
-    let papers = options.papers.clone()
-    if papers.read()? is .Some(t) { tls.TlsServer.close(move t) }
+    let ending = std.sync.Shared.new(Ending { up: std.sync.Atomic.new(false), signals: std.sync.Channel.unbounded() })
+    defer std.sync.Shared.release_with(move ending) { move e => Ending.close(move e) }
+    let made = std.sys.Thread.spawn((move options, std.sys.Env.snapshot(), ending.share()), std.sys.Thread.Options {}, { move x => {
+        let (options, variables, ending) = move x
+        let code = run_server(move options, variables, ending)
+        std.sync.Shared.release_with(move ending) { move e => Ending.close(move e) }
+        std.os.exit(code)
+    } })
+    let server = match move made {
+        .Ok(t) => move t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let (_, _, ending) = move arg
+            std.sync.Shared.release_with(move ending) { move e => Ending.close(move e) }
+            fail error
+        }
+    }
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    threads.push_linear(move server)
+    if end_with_parent() is .Some(t) { threads.push_linear(move t) }
+    // Not the usual way back, for those threads don't end.
+    std.os.exit(wait_for_end(watcher, ending))
+    0
+}
+
+/// A thread's work: serves, or says why not. The layers have to be the thread's own.
+priv fn run_server(move options: Options, variables: std.sys.EnvMap, ending: std.sync.Shared<Ending>) -> u8
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
+{
+    provide { std.sys.Env.Fixed(variables.clone()) } {
+        try { serve(move options, ending)? } catch {
+            Refusal { message, status } => give_up(message, status)
+            std.sys.IoError { kind, .. } => give_up(kind.message(), 1)
+            sic.tasks.Error { message, .. } => give_up("Error: $message", 1)
+        }
+    }
+}
+
+/// Opens everything, answers, and ends in order after a signal.
+priv fn serve(move options: Options, ending: std.sync.Shared<Ending>) -> u8
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
+    fails { std.sys.IoError, sic.tasks.Error, Refusal }
+{
+    let places = addresses(options.address)?
+    // The files are read once and before anything is begun: they may be pipes, or gone in a moment.
+    let secure = options.papers.read(SPEAKERS * places.len())?
+    defer Vec.drain_with(move secure) { move t => tls.TlsServer.close(move t) }
     let listeners: Vec<std.os.Fd> = Vec.new_linear()
     defer Vec.drain_with(move listeners) { move l => std.sys.Net.close_quiet(move l) }
     let failed: Option<std.sys.IoError> = .None
-    for a in addresses(options.address)? {
+    for a in places {
         match try listen_at(a) {
             .Ok(l) => { listeners.push_linear(move l) }
             .Err(e) => { failed = .Some(e) }
@@ -130,7 +172,7 @@ priv fn start(move options: Options)
     if every is .Some(n) { duties.push(.Save { every: n }) }
     for l in listeners {
         let listener = l.borrow().raw_fd()
-        if papers.whole() {
+        if secure.len() > 0 {
             // Those threads have more to do than wait for the next client.
             std.sys.Net.set_nonblocking(l, true)?
             for _ in 0..SPEAKERS { duties.push(.Speak { listener }) }
@@ -142,18 +184,18 @@ priv fn start(move options: Options)
     for duty in duties {
         let post = Post {
             app: app.share(), engine: engine.share(), put: jobs.sink(), take: jobs.with_receiver({ r => r.share() }), variables: variables.clone(), duty
-            tls: if duty is .Speak { .. } { papers.read()? } else { .None }
+            tls: if duty is .Speak { .. } { match try secure.swap_remove(0) { .Ok(t) => .Some(move t), .Err(_) => .None } } else { .None }
         }
         if start_thread(move post) is .Some(t) { threads.push_linear(move t) }
     }
-    if end_with_parent() is .Some(t) { threads.push_linear(move t) }
-    let ended: Option<std.sys.Signal> = .None
-    while ended is .None { ended = std.sys.Signals.wait(watcher, .None)? }
+    std.sync.Shared.with(ending) { x => x.up.store(true, .SeqCst) }
+    let ended = std.sync.Shared.with(ending) { x => x.signals.recv() ?? .Term }
     // What was promised is on the disk, so there's nothing to wait for.
     engine.stop()
     std.sync.Shared.with(app) { a => a.finish_log(engine) }
-    // Shells and Meilisearch tell a Ctrl-C this way.
-    std.os.exit(if ended == .Some(.Int) { 130 } else { 0 })
+    // Not the usual way back, for the threads never end.
+    std.os.exit(code_after(ended))
+    0
 }
 
 /// Listens at an address. One that's taken is tried for a second, since a server that was just killed may still have it.

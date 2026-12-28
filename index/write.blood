@@ -45,6 +45,15 @@ linear struct Writer {
     now: u64 = 0
     begun: bool = false
     later: Option<Later> = .None
+    // Numbers that change without their documents, if there's a log that can have them.
+    renews: bool = false
+    renewals: Renewals = Renewals {}
+    renewing: Renewing
+    // How many keys it has looked for.
+    looked: u64 = 0
+    // Whether records are missing in memory, and whether they have been requested for all that's still to come.
+    ahead: Ahead
+    asked: bool = false
     // Which rows were removed before the batch, by piece, if an operation goes by their numbers.
     dead: Vec<Vec<u64>> = []
 }
@@ -165,6 +174,8 @@ priv fn Generation.names(st: Generation, p: Place, fields: Fields) -> Outer fail
 }
 
 priv fn Generation.holds(st: Generation, p: Place, json: str) -> bool fails { Error } {
+    let s = st.segment(p.piece)
+    if s.is_renewed() && s.is_changed(p.local) { return s.record(p.local, st.model_for(p.piece)?)? == json }
     let (model, record) = st.segment(p.piece).stored(p.local, st.model_for(p.piece)?)?
     try { model.holds(record, json)? } catch { _ => fail damaged("document record") }
 }
@@ -258,12 +269,20 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
     let first = w.first(a, first_piece)
     let updates = match value { .Object { partial, .. } => partial, .Ready { .. } => false }
     let old: Option<Outer> = .None
+    let waiting: Option<u64> = if a.live { w.renewals.find(a.number) } else { .None }
     if !a.live {
         st.info.docs += 1
     } else if a.disk is .Some(p) {
+        if updates && p.piece < w.origin && w.can_renew() && value is .Object { doc, .. } {
+            if w.renewing.read(w.fields, st, p, doc)? is .Some(x) {
+                w.renew(a.number, p, x)
+                return first
+            }
+        }
         let names = st.names(p, w.fields)?
         tracked = w.fill || (w.sparse && names.vectors)
-        if updates || tracked { before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)? }
+        if updates || tracked || waiting.is_some() { before = st.segment(p.piece).record(p.local, st.model_for(p.piece)?)? }
+        if waiting is .Some(i) { before = w.renewals.merged(i, w.fields, st.info, before)? }
         old = .Some(move names)
     }
     let (text, order) = match move value {
@@ -280,10 +299,11 @@ priv fn Writer.accept(mut w: Writer, mut st: Generation, a: Assignment, move key
     if old is .Some(names) && a.disk is .Some(p) {
         // An embedder may make other vectors, and words of dotted names go by the order in which they were sent.
         if st.info.settings.embedders == "{}" && !names.dotted &&
-            (if updates { text == before } else { a.same ?? st.holds(p, text)? }) {
+            (if updates || waiting.is_some() { text == before } else { a.same ?? st.holds(p, text)? }) {
             w.kept.insert(a.number, true)
             return first
         }
+        if waiting is .Some(i) { w.renewals.drop(i) }
         st.retire(p, names)
     }
     w.remember(a, move key, move text, move order)
@@ -305,6 +325,7 @@ priv fn Writer.delete(mut w: Writer, mut st: Generation, key: str, hint: Hint, l
     if a.live {
         if a.disk is .Some(p) {
             let names = st.names(p, w.fields)?
+            if w.renewals.find(a.number) is .Some(i) { w.renewals.drop(i) }
             st.retire(p, names)
         }
         st.info.docs -= 1
@@ -361,6 +382,7 @@ priv fn Generation.truncate(mut st: Generation, pieces: u64) {
 priv fn Writer.clear(mut w: Writer, mut st: Generation) -> u64 {
     let removed = st.info.docs
     w.pending = Run.new()
+    w.renewals = Renewals {}
     st.truncate(0)
     st.info.counts = Vec.filled<u64>(st.info.names.len(), 0)
     st.info.free = 0
@@ -369,6 +391,51 @@ priv fn Writer.clear(mut w: Writer, mut st: Generation) -> u64 {
     w.hole = END_DOC
     w.limit = 0
     removed
+}
+
+// Notes what a document has instead of the numbers in its record, unless that's the same.
+priv fn Writer.renew(mut w: Writer, number: u32, p: Place, move x: (Vec<(u16, NewNumber)>, bool)) {
+    let (values, same) = move x
+    if !same || w.renewals.find(number) is .Some(_) { w.renewals.add(number, p, values) }
+    w.kept.insert(number, true)
+}
+
+// Those that wait take memory. Once there are that many, documents are written as others are.
+priv fn Writer.can_renew(w: Writer) -> bool { w.renews && w.renewals.list.len() < w.budget / 128 }
+
+// Going through one column takes about as long for this many rows as writing a document anew and joining it later.
+priv const WORTH: u64 = 26_000
+
+// Documents of a segment that few of the batch are in are written anew after all, and so are those of the largest segments if all new columns
+// together would take too long.
+priv fn Writer.write_few(mut w: Writer, mut st: Generation) needs { std.tasks.Tasks } fails { Error } {
+    let counts = Vec.filled<u64>(w.origin, 0)
+    let fields: Vec<Vec<u16>> = [[] for _ in 0..w.origin]
+    for r in w.renewals.list {
+        if !r.values.is_empty() { counts[r.place.piece] += 1 }
+        for (f, _) in r.values { if !fields[r.place.piece].contains(f) { fields[r.place.piece].push(f) } }
+    }
+    let rows: Vec<(u64, u64)> = [(st.info.pieces[i].docs.to_u64() * fields[i].len(), i) for i in 0..w.origin if counts[i] > 0]
+    rows.sort_unstable()
+    let left = SOON * std.tasks.Tasks.width()
+    let stays = Vec.filled<bool>(w.origin, false)
+    for (n, i) in rows {
+        if n > left { break }
+        if counts[i] * WORTH < n { continue }
+        left -= n
+        stays[i] = true
+    }
+    for i in 0..w.renewals.list.len() {
+        let p = w.renewals.list[i].place
+        if w.renewals.list[i].values.is_empty() || stays[p.piece] { continue }
+        let s = st.segment(p.piece)
+        let text = w.renewals.merged(i, w.fields, st.info, s.record(p.local, st.model_for(p.piece)?)?)?
+        let (key, number) = (s.key(p.local), s.global(p.local))
+        w.renewals.drop(i)
+        let names = st.names(p, w.fields)?
+        st.retire(p, names)
+        w.remember(Assignment { number, pending: .None, disk: .Some(p), live: true }, move key, move text)
+    }
 }
 
 // Embedding a chunk is part of the transaction. An error cancels the entire
@@ -773,6 +840,8 @@ priv struct Prepared {
     lines: Vec<(u64, str, Vec<u16>)>
     places: Vec<Option<Place>>
     same: Vec<Option<bool>>
+    // The new numbers of those that change nothing else.
+    renewals: Vec<Option<(Vec<(u16, NewNumber)>, bool)>>
 }
 
 // Return unfamiliar fields and invalid input to the writer. It discovers
@@ -799,9 +868,17 @@ priv fn merged(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, 
     .Some((move json, move order, same))
 }
 
-// Partial documents are merged into the stored ones until the results fill the `room`.
-priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, direct: bool, partial: bool, room: u64)
-    -> Prepared {
+priv fn renewal(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc, line: [u8], mut r: Renewing)
+    -> Option<(Vec<(u16, NewNumber)>, bool)> fails { Error } {
+    input_object(mut doc, line)?
+    r.read(fields, st, p, doc.root())?
+}
+
+// Partial documents that only change numbers don't touch their records if columns may take as much memory as `renews` says. Others are
+// merged into the stored ones until the results fill the `room`.
+priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, direct: bool, partial: bool, room: u64,
+    renews: Option<u64>) -> Prepared {
+    let r = Renewing { room: renews ?? 0 }
     let doc = std.json.Doc.new()
     let keys: Vec<str> = []
     let lines: Vec<(u64, str, Vec<u16>)> = []
@@ -816,10 +893,23 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
     }
     let places = st.lookup_many(keys, origin)
     let same: Vec<Option<bool>> = []
+    let renewals: Vec<Option<(Vec<(u16, NewNumber)>, bool)>> = []
     let used: u64 = 0
     for i in 0..lines.len() {
         if partial && places[i] is .Some(p) {
             let from = lines[i].0 - start
+            if renews.is_some() && p.piece < origin && next_line(src, mut from) is .Some(line) {
+                // What's wrong is told by the writer.
+                let new = try renewal(fields, st, p, mut doc, line, mut r)
+                if new is .Err(_) || new is .Ok(.Some(_)) {
+                    let found: Option<(Vec<(u16, NewNumber)>, bool)> = match move new { .Ok(x) => x, .Err(_) => .None }
+                    renewals.push(move found)
+                    same.push(.None)
+                    continue
+                }
+                from = lines[i].0 - start
+            }
+            renewals.push(.None)
             let found: Option<(str, Vec<u16>, bool)> = .None
             if used < room && next_line(src, mut from) is .Some(line) {
                 found = merged(fields, st, p, mut doc, line) catch { _ => .None }
@@ -833,10 +923,11 @@ priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], st
             } else { same.push(.None) }
             continue
         }
+        renewals.push(.None)
         // The writer meets the same error if a record can't be read.
         same.push(if places[i] is .Some(p) && !lines[i].1.is_empty() { (try st.holds(p, lines[i].1)).ok() } else { .None })
     }
-    Prepared { keys, lines, places, same }
+    Prepared { keys, lines, places, same, renewals }
 }
 
 // Whole lines from there on, in at most so many parts of about a `step` for the workers.
@@ -881,21 +972,32 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input:
             let step = if partial { share } else { std.num.max(share, src.len() / workers) }
             let ranges = ranges_in(src, mut at, step, if partial { workers } else { std.u64.MAX })
             let checked = st.info.pieces.len()
+            let renews: Option<u64> = if merges && w.can_renew() { .Some(w.renewing.room) } else { .None }
             let blocks = std.tasks.par_map_dynamic(ranges, 1, { r =>
-                prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, direct, partial, room)
+                prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, direct, partial, room, renews)
             })
             for block in move blocks {
                 store.check(w.stops)?
-                let Prepared { keys, lines, places, same } = move block
+                let Prepared { keys, lines, places, same, renewals } = move block
                 let i = 0u64
                 for item in move lines {
                     let (from, json, order) = move item
                     let hint = Hint { checked, found: places[i], same: same[i] }
+                    if std.mem.replace(mut renewals[i], .None) is .Some(x) {
+                        let a = w.assign(mut st, keys[i], hint)?
+                        // Not if an earlier line wrote the document anew.
+                        if a.live && a.disk is .Some(p) && p.piece < w.origin && w.can_renew() {
+                            if w.first(a, first_piece) { count += 1 }
+                            w.renew(a.number, p, move x)
+                            i += 1
+                            continue
+                        }
+                    }
                     let ready = !json.is_empty()
                     if ready {
                         let a = w.assign(mut st, keys[i], hint)?
                         // An earlier line may have changed what this one was merged into.
-                        ready = !partial || a.same.is_some() || (a.pending is .None && a.disk is .None)
+                        ready = !partial || (a.same.is_some() && w.renewals.find(a.number) is .None) || (a.pending is .None && a.disk is .None)
                         if ready {
                             let key = std.mem.replace(mut keys[i], "")
                             if w.accept(mut st, a, move key, .Ready { json, order }, first_piece)? { count += 1 }
@@ -925,7 +1027,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     complete: [Pending] -> Result<Vec<Option<str>>, Error>)
     -> Outcome needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let size = Files.size(path)?
-    if size <= FEW { return w.few(mut st, path, size, partial, create)? }
+    if size <= FEW { return w.few(mut st, path, size, partial, create, ops)? }
     w.flush(mut st, store, ops, complete)?
     w.begun = true
     if w.later is .Some(later) && later.refused.get_cloned(w.now) is .Some(e) { return rejected(e) }
@@ -941,6 +1043,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     }
     let saved = st.info.clone()
     let hole = w.hole
+    let renewals = w.renewals.clone()
     if create && !w.fill && st.writing_model() == 0 {
         st.train_file(store, path, w.budget, w.source, w.stops)?
     }
@@ -950,6 +1053,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
             // What waits of earlier operations couldn't be brought back.
             if w.abort || w.later is .Some(_) || fatal(e) { fail e }
             w.pending = Run.new()
+            w.renewals = move renewals
             w.hole = hole
             st.truncate(saved.pieces.len())
             while st.assets.len() > saved.assets.len() {
@@ -971,8 +1075,8 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
 priv const FEW: u64 = 1 << 16
 
 // Checks all documents of a small file before it changes anything, so that there's nothing to take back.
-priv fn Writer.few(mut w: Writer, mut st: Generation, path: str, size: u64, partial: bool, create: bool)
-    -> Outcome needs { Files } fails { Error } {
+priv fn Writer.few(mut w: Writer, mut st: Generation, path: str, size: u64, partial: bool, create: bool, ops: [Operation])
+    -> Outcome needs { Files, std.sys.Fs } fails { Error } {
     let src = std.bytes.Bytes.new()
     while Files.read(path, src.len(), size + 1, mut src)? != 0 {}
     let docs: Vec<(std.json.Doc, bool)> = []
@@ -1001,13 +1105,39 @@ priv fn Writer.few(mut w: Writer, mut st: Generation, path: str, size: u64, part
         }
     } catch { e => return w.refuse(mut st, e, names, st.info.free)? }
     let checked = st.info.pieces.len()
-    let places = st.lookup_many(keys, w.origin)
+    w.looked += keys.len()
+    if w.ahead.cold && !w.asked { w.ask_ahead(st, ops[w.now..]) }
+    let places = if w.asked { st.lookup_many(keys, w.origin) } else { st.find_places(keys, w.origin, w.looked, mut w.ahead) }
+    if w.ahead.cold && !w.asked { w.ask_ahead(st, ops[w.now + 1..]) }
     for i in 0..docs.len() {
         let a = w.assign(mut st, keys[i], Hint { checked, found: places[i] })?
         let key = std.mem.replace(mut keys[i], "")
         let _ = w.take(mut st, a, move key, .Object { doc: docs[i].0.root(), ordered: docs[i].1, partial }, create, checked)?
     }
     counted(seen.len())
+}
+
+/// Requests the records for all small files among these operations. One after the other, each would wait for its own.
+priv fn Writer.ask_ahead(mut w: Writer, st: Generation, ops: [Operation]) needs { Files, std.sys.Fs } {
+    w.asked = true
+    let keys: Vec<str> = []
+    let doc = std.json.Doc.new()
+    for op in ops {
+        let .File { path, .. } = op else { continue }
+        // What's wrong with a file is told when it's its turn.
+        let _ = try {
+            let size = Files.size(path)?
+            if size > FEW { continue }
+            let src = std.bytes.Bytes.new()
+            while Files.read(path, src.len(), size + 1, mut src)? != 0 {}
+            let at: u64 = 0
+            while next_line(src, mut at) is .Some(line) {
+                input_object(mut doc, line)?
+                keys.push(st.info.key(doc.root())?)
+            }
+        }
+    }
+    if !keys.is_empty() { let _ = st.find_places(keys, w.origin, w.looked + keys.len(), mut w.ahead) }
 }
 
 priv fn Writer.has(w: Writer, st: Generation, key: str) -> bool {
@@ -1050,7 +1180,7 @@ priv fn Generation.evict(mut st: Generation) {
 
 // Stop before a clear, which discards all earlier places. Files look up
 // their own windows. Leave invalid input to the ordered pass.
-priv fn Generation.hints(st: Generation, origin: u64, ops: [Operation]) -> Vec<Option<Place>> {
+priv fn Generation.hints(st: Generation, origin: u64, ops: [Operation]) -> Vec<Option<Place>> needs { std.sys.Fs } {
     let keys: Vec<str> = []
     let doc = std.json.Doc.new()
     for op in ops {
@@ -1063,7 +1193,8 @@ priv fn Generation.hints(st: Generation, origin: u64, ops: [Operation]) -> Vec<O
             _ => break,
         }
     }
-    st.lookup_many(keys, origin)
+    let a = Ahead {}
+    st.find_places(keys, origin, keys.len(), mut a)
 }
 
 priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, memory: u64,
@@ -1099,7 +1230,7 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, 
         w.fill = filling && (st.info.settings.embedders != settings.embedders || settings.embedders != "{}" && st.info.settings.searchable != settings.searchable)
         retired = other_models(st.info.settings.embedders, settings.embedders)
         if !settings.fits(st.info.settings) {
-            if settings.fits_words(st.info.settings) { before = .Some(st.info.settings.clone()) } else { reindex = true }
+            if settings.fits_words(st.info.settings) && !st.loses_columns(settings) { before = .Some(st.info.settings.clone()) } else { reindex = true }
         }
         st.info.settings = settings.clone()
     }
@@ -1150,8 +1281,12 @@ priv fn Writer.apply(mut w: Writer, mut st: Generation, store: Store, b: Batch, 
         w.begun = true
         if w.full() { w.flush(mut st, store, b.operations, complete)? }
     }
+    w.write_few(mut st)?
     w.flush(mut st, store, b.operations, complete, true)?
     w.sync_files()?
+    let new = w.renewals.by_field(st)
+    st.put_numbers(store.dir, new, memory, []) { st, some, mut out => out.append_move(std.tasks.par_map_dynamic(some, 1, { x => st.new_column(x) })) }?
+    st.renewed.append_move(move new)
     st.info.free = std.num.min(st.info.free, w.hole)
     if !accepted {
         st.info.primary = primary_before
@@ -1175,20 +1310,28 @@ fn working_memory(memory: u64) -> u64 {
 // How much a run may take before it's written.
 fn run_budget(memory: u64) -> u64 { std.num.clamp(working_memory(memory) / 8, 1, 128 * 1024 * 1024) }
 
-priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool,
+// `cold` says whether records were missing in memory for the last batch, and then for this one. Each small batch would have to wait for a
+// few of them to find out by itself.
+priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool, mut cold: bool,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let stops = s.stopped()
     let st = s.acquire()?
     st.late = s.can_wait()
+    // An empty index has no records to wait for.
+    if st.info.pieces.is_empty() { cold = false }
     for i in 0..st.info.pieces.len() { if st.info.pieces[i].gone is .None { st.info.pieces[i].gone = .Some(st.segment(i).gone()) } }
     let w = Writer {
         fill
         fields: Fields.new(st.info.names), pending: Run.new()
         change: Change { generation: 0, documents: 0, outcomes: [] }
-        budget: run_budget(memory), stops
+        budget: run_budget(memory), stops, renews: s.logged && s.brief, renewing: Renewing { room: join_limit(memory) / 2 }
+        ahead: if cold { Ahead { cold: true } } else { Ahead.for_files() }
     }
+    let (before, was) = (if cold { fetched() } else { Option<u64>.None }, cold)
     let result = try w.apply(mut st, s, batch, memory, complete)
-    let Writer { change, files, .. } = move w
+    let Writer { change, files, ahead, .. } = move w
+    // Until a batch needs nothing from the disk.
+    cold = ahead.cold && (!was || (before is .Some(n) && fetched() != .Some(n)))
     Vec.drain_with(move files) { move fd => std.sys.Fs.close_quiet(move fd) }
     if result is .Err(e) {
         s.discard(move st)
@@ -1213,10 +1356,7 @@ pub fn Store.write_with(s: Store, batch: Batch, memory: u64, complete: [Pending]
 
 priv fn Store.transaction(s: Store, batch: Batch, memory: u64, fill: bool,
     complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Change needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let result = Shared.with_mutex(s.writer) { mut unused =>
-        let _ = unused
-        try s.commit(batch, memory, fill, complete)
-    }
+    let result = Shared.with_mutex(s.writer) { mut cold => try s.commit(batch, memory, fill, mut cold, complete) }
     result?
 }
 
