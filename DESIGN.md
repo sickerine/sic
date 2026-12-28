@@ -25,20 +25,22 @@ Each folder is a package of the workspace, and each may use only those above it.
 |---|---|
 | `dictionaries` | The words of languages that don't put spaces between them. |
 | `text` | Splits text into words the way charabia does: normalizing, scripts and languages, separators, dictionaries, stop words. Also finds words again in the original text, for highlighting and cropping. |
+| `packed` | Four interleaved lanes of integers in 128-value blocks, for the lists of `index`. |
+| `geo` | Shapes on Earth: what GeoJSON says, which of them meet an area, and the part of a segment that finds them. |
 | `documents` | Stored documents: a model learned from a sample, and each document as one short string of bits that can be read alone. |
+| `vector` | Vector storage, quantization and nearest neighbours. |
 | `index` | One index on disk: segments, the dictionary of words, postings with positions, columns for filtering and sorting, stored documents, writing, merging, snapshots. |
 | `filter` | The filter language, facet counts, facet search, sorting by value and by distance, distinct. |
-| `embed` | Turns text into vectors on the processor. |
-| `vector` | Vector storage, quantization, nearest neighbours and hybrid ranking. |
+| `format` | Marks what matched in the fields of a document, and crops them. |
 | `rhai` | Reads and runs scripts in Rhai, the language in which a function edits documents. |
 | `liquid` | Reads and fills in templates in Liquid, the language in which a document becomes a text for an embedder. |
+| `embed` | Turns text into vectors on the processor. |
 | `embedders` | Embedder settings, templates, fragments and calls to embedding services. |
-| `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores, hybrid search. |
-| `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
-| `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
+| `rank` | From a query to an ordered list: query parsing, typos, synonyms, split and joined words, matching strategies, the ranking rules and their scores. |
 | [`bm25`](bm25/README.md) | Optional question search and Boolean search over `index` postings. One scorer handles exact words and English word families, with block bounds and live collection statistics. |
 | [`boolean`](boolean/README.md) | Boolean searches as people write them for databases of literature: the language, and a plain way to answer them that checks the one in `bm25`. |
-| `packed` | Four interleaved lanes of integers in 128-value blocks, shared by the two index formats. |
+| `tasks` | Tasks and batches, index management, settings, keys, dumps, snapshots, webhooks. |
+| `server` | HTTP: routes, validation, error messages, multi-search, the command line. |
 
 `conformance/` holds the comparison with Meilisearch and `bench/` the measurements. They may use other languages; the engine may not.
 
