@@ -4,7 +4,7 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** There is no release, and the format of its files may still change. So far a newer sic opens the folder of an older one, but an older one may refuse what a newer one wrote. It can't read Meilisearch's data: give it a folder of its own and load a dump.
+**Don't use it for real work yet.** There is no release, and the format of its files may still change. It can't read Meilisearch's data: give it a folder of its own and load a dump.
 
 <!-- short -->
 | 100,000 papers | Meilisearch 1.60.1 | sic | sic is |
@@ -79,6 +79,18 @@ All of OpenAlex, with all fields, would take about 375 GB. That's an estimate fr
 | One index over several machines | ❌ | ✅ ⁵ | ✅ |
 
 Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ With a word list of your own. ⁴ Kibana, a program of its own. ⁵ Only in the Enterprise Edition. ⁶ Only TLS 1.3, with a library that's unaudited and at an early stage, so [use a proxy](server/README.md#https) for anything that matters.
+
+### Running it
+
+| | sic |
+|---|---|
+| systems | Linux and macOS |
+| processors | Arm, or x86-64 with AVX2 |
+| to install | [built from source](CONTRIBUTING.md#build-and-run) |
+| data of an older sic | opens as it is |
+| data of a newer sic | may be refused |
+| checksums | not on the files with documents and words |
+| after a crash | starts again, open requests are lost |
 
 ### Clients that work unchanged
 
