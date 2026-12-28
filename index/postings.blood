@@ -98,6 +98,9 @@ pub fn Snapshot.positions(s: Snapshot, word: str, doc: u32) -> Vec<Position> {
     out
 }
 
+// How many lists or records of a prefix to read between two looks at the clock. Each can be a read from the disk.
+priv const LISTS_A_LOOK: u64 = 128
+
 // A letter's summary stands for all its extensions. For longer prefixes
 // the search already has the lists. Group at most one segment of those
 // at a time, and use the lists directly while the buffer is taken.
@@ -293,7 +296,7 @@ priv fn Postings.lists_in(p: Postings, s: Snapshot, start: u32, end: u64, stop: 
     let lists = p.covering(s, start, end)
     let i = 0u64
     while i < lists.len {
-        let next = std.num.min(i + 512, lists.len)
+        let next = std.num.min(i + LISTS_A_LOOK, lists.len)
         for c in lists[i..next] { visit(c) }
         if next < lists.len && stop() { return false }
         i = next
@@ -303,10 +306,11 @@ priv fn Postings.lists_in(p: Postings, s: Snapshot, start: u32, end: u64, stop: 
 
 /// Visit selected rows' positions with fields laid end to end, relative
 /// to the start of each document. Gaps in the same field keep their length.
-pub fn Postings.combined(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: (u32, u32) -> ()) {
-    let .Some(range) = w.covered(bits) else { return }
+/// False if stopped, and then some are missing.
+pub fn Postings.combined(p: Postings, s: Snapshot, w: Window, bits: [u64], stop: () -> bool, emit: (u32, u32) -> ()) -> bool {
+    let .Some(range) = w.covered(bits) else { return true }
     let steps = Steps {}
-    p.scan(s, range.start, range.end, true, w.start.to_u64(), bits) { c, segment =>
+    p.scan_until(s, range.start, range.end, true, w.start.to_u64(), bits, stop) { c, segment =>
         steps.combined(c, segment) { at => emit(c.doc.to_u32(), at) }
     }
 }
@@ -391,9 +395,9 @@ priv fn Postings.scan_until(p: Postings, s: Snapshot, start: u32, end: u64, expa
         if p.grouped(s, start, end) is .Some(open) {
             if stop() { s.put_group(move open); return false }
             let seg = s.segment(open.piece)
-            open.scan(seg, start, end, base, bits, mut gaps, hit)
+            let done = open.scan(seg, start, end, base, bits, mut gaps, stop, hit)
             s.put_group(move open)
-            return true
+            return done
         }
     }
     let done = p.lists_in(s, start, end, stop) { list =>
@@ -406,8 +410,9 @@ priv fn Postings.scan_until(p: Postings, s: Snapshot, start: u32, end: u64, expa
         let seg = s.segment(a.piece)
         if seg.global(0).to_u64() >= end || seg.global(seg.docs - 1) < start { continue }
         let open = s.take_opened(a.piece, p.prefix) ?? seg.open(a.piece, p.prefix, s.closed())
-        open.scan(seg, start, end, base, bits, mut gaps, hit)
+        let done = open.scan(seg, start, end, base, bits, mut gaps, stop, hit)
         Shared.with_mutex(s.opened) { mut all => all.letters.push(move open) }
+        if !done { return false }
     }
     true
 }
@@ -487,7 +492,7 @@ priv fn Postings.grouped(p: Postings, s: Snapshot, start: u32, end: u64) -> Opti
         open.long.reserve(lists.len - short)
         for c in lists { if !open.hold(c.list) { open.long.push(c.list) } }
         let work: [u32; 128] = [0; 128]
-        open.lay_out(seg, mut work)
+        let _ = open.lay_out(seg, mut work) { => false }
     }
     .Some(move open)
 }
@@ -496,7 +501,7 @@ fn Opened.pages(open: Opened, first: u64, last: u64) -> [u64] from { open } {
     open.uses[if first == 0 { 0 } else { open.ends[first - 1] }..open.ends[last]]
 }
 
-priv fn Opened.bitmap(open: Opened, s: Segment, start: u32, end: u64, mut result: Vec<u64>) {
+priv fn Opened.bitmap(open: Opened, s: Segment, start: u32, end: u64, mut result: [u64]) {
     let first = s.lower_bound(start)
     let limit = if end == END_DOC { s.docs } else { s.lower_bound(end.to_u32()) }
     if first >= limit { return }
@@ -510,42 +515,50 @@ priv fn Opened.bitmap(open: Opened, s: Segment, start: u32, end: u64, mut result
 }
 
 priv fn Opened.scan(mut open: Opened, s: Segment, start: u32, end: u64, base: u64, bits: [u64],
-    mut gaps: [u32; 128], hit: (Cursor, Segment) -> ()) {
+    mut gaps: [u32; 128], stop: () -> bool, hit: (Cursor, Segment) -> ()) -> bool {
     let first = s.lower_bound(start)
     let limit = if end == END_DOC { s.docs } else { s.lower_bound(end.to_u32()) }
-    if first >= limit { return }
+    if first >= limit { return true }
     let rows = if bits.len() == 0 { (limit - first).to_u64() } else { 0u64 }
     for word in bits { rows += word.popcount() }
     // Decoding a block again for each hit has to cost less than looking into every list.
     if open.held * rows < 4 * open.short.len() * s.docs.to_u64() {
-        if open.ends.is_empty() { open.lay_out(s, mut gaps) }
+        if open.ends.is_empty() && !open.lay_out(s, mut gaps, stop) { return false }
+        let hits = 0u64
         for use in open.pages((first >> 16).to_u64(), ((limit - 1) >> 16).to_u64()) {
             let row = (use >> 32).to_u32()
             if row < first || row >= limit { continue }
             let doc = s.global(row).to_u64()
             if !selected(bits, doc - base) || !s.alive(row) { continue }
+            hits += 1
+            if hits % LISTS_A_LOOK == 0 && stop() { return false }
             let c = open.at_use(s, use, 1)
             c.doc = doc
             hit(c, s)
         }
     } else {
-        for list in open.short {
-            let c = list.cursor(open.piece, 1)
+        for i in 0..open.short.len() {
+            if i % LISTS_A_LOOK == 0 && stop() { return false }
+            let c = open.short[i].cursor(open.piece, 1)
             c.scan(s, start, end, base, bits, mut gaps, hit)
         }
     }
-    for list in open.long {
-        let c = list.cursor(open.piece, 1)
+    for i in 0..open.long.len() {
+        if i % LISTS_A_LOOK == 0 && stop() { return false }
+        let c = open.long[i].cursor(open.piece, 1)
         c.scan(s, start, end, base, bits, mut gaps, hit)
     }
+    true
 }
 
-fn Opened.lay_out(mut open: Opened, s: Segment, mut gaps: [u32; 128]) {
+// False if it was stopped, and then nothing is laid out.
+fn Opened.lay_out(mut open: Opened, s: Segment, mut gaps: [u32; 128], stop: () -> bool) -> bool {
     let b = s.words()
     let all = std.mem.take(mut open.all)
     all.clear()
     all.reserve(open.held)
     for i in 0..open.short.len() {
+        if i % LISTS_A_LOOK == 0 && stop() { open.all = move all; return false }
         let c = open.short[i].cursor(open.piece)
         let list = i << 7
         if c.list.single {
@@ -589,6 +602,7 @@ fn Opened.lay_out(mut open: Opened, s: Segment, mut gaps: [u32; 128]) {
     }
     open.ends = move ends
     open.all = move all
+    true
 }
 
 /// Whether a match could start field in this window. False rules out
@@ -742,6 +756,12 @@ pub fn Postings.fields_bitmap(p: Postings, s: Snapshot, w: Window, fields: [u16]
         if result[bit >> 6] & mask == 0 && c.within(segment, fields) { result[bit >> 6] |= mask }
     }
     result
+}
+
+/// Whether any document matches in one of the fields. Leaves the cursor unchanged.
+pub fn Postings.found(p: Postings, s: Snapshot, fields: [u16]) -> bool {
+    for n in 0..s.windows() { if p.fields_bitmap(s, Window.new(n), fields).any({ b => b != 0 }) { return true } }
+    false
 }
 
 /// Visit (document, tag, position) once per matching spelling at its first
@@ -1243,10 +1263,13 @@ fn Segment.common(s: Segment, a: Cursor, b: Cursor, emit: (mut BlockRows, mut Bl
     }
 }
 
-priv fn Segment.pairs(s: Segment, a: Cursor, b: Cursor, together: Option<Vec<u16>>, limit: u64, mut steps: Vec<u32>) -> u64 {
+priv fn Segment.pairs(s: Segment, a: Cursor, b: Cursor, together: Option<Vec<u16>>, limit: u64, mut steps: Vec<u32>, stop: () -> bool) -> u64 {
     let count = 0u64
+    let seen = 0u64
     let src = s.words()
     s.common(a, b) { left, right =>
+        seen += 1
+        if seen % 64 == 0 && stop() { return false }
         left.pick(src)
         right.pick(src)
         steps.clear()
@@ -1260,7 +1283,8 @@ priv fn Segment.pairs(s: Segment, a: Cursor, b: Cursor, together: Option<Vec<u16
 
 /// Count up to limit live documents where right immediately follows left in a field.
 /// With `together` it's enough that both are in the same one of these fields.
-pub fn Snapshot.adjacent(s: Snapshot, left: str, right: str, together: Option<Vec<u16>>, limit: u64 = std.u64.MAX) -> u64 {
+/// Once stop says so, it's only the number found by then.
+pub fn Snapshot.adjacent(s: Snapshot, left: str, right: str, together: Option<Vec<u16>>, limit: u64, stop: () -> bool) -> u64 {
     if limit == 0 { return 0 }
     let count: u64 = 0
     let steps: Vec<u32> = []
@@ -1271,8 +1295,8 @@ pub fn Snapshot.adjacent(s: Snapshot, left: str, right: str, together: Option<Ve
         let .Some(j) = d.find(right) else { continue }
         let a = i.cursor(piece)
         let b = j.cursor(piece)
-        count += seg.pairs(a, b, together, limit - count, mut steps)
-        if count == limit { return count }
+        count += seg.pairs(a, b, together, limit - count, mut steps, stop)
+        if count == limit || stop() { return count }
     }
     count
 }

@@ -64,6 +64,23 @@ fn told(s: Reader<Table>, answer: Answer) -> str {
     std.json.encode(hits)
 }
 
+/// The first place where two answers differ, short enough to be read.
+fn first_apart(s: Reader<Table>, a: Answer, b: Answer) -> str {
+    for i in 0..std.num.max(a.hits.len(), b.hits.len()) {
+        let (x, y) = (told_at(s, a, i), told_at(s, b, i))
+        if x != y { return "place $i\n$x\n$y" }
+    }
+    "totals ${a.total} and ${b.total}"
+}
+
+priv fn told_at(s: Reader<Table>, a: Answer, i: u64) -> str {
+    if i >= a.hits.len() { return "nothing" }
+    let h = a.hits[i].clone()
+    let ranks = [if d.representative is .Some(near) { "${d.rank}/${d.maximum} ${Source.distance(s, d.rule, near) ?? 9e8}" } else { "${d.rank}/${d.maximum}" } for d in h.details]
+    let text: str = (s.snapshot.document(h.doc) catch { _ => Option<str>.None }) ?? ""
+    "${h.doc} ${std.text.join(ranks, ", ")} $text"
+}
+
 test "sorted hits are those that reading every document gives" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = sic.index.Store.open("db")?
@@ -157,7 +174,7 @@ test "exactness after a sort goes by the words of all documents with as many typ
         let want = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), 0).execute(s, settings, q)
         assert want.hits.len() == 3
         for capacity in 1..12 {
-            if by_column(s, settings, q, parsed, capacity, 0, false) is .Some((x, _)) { assert told(s, x) == told(s, want) }
+            if by_column(s, settings, q, parsed, capacity, 0, false, mut Given {}) is .Some((x, _)) { assert told(s, x) == told(s, want) }
             assert told(s, run(s, settings, q, capacity)) == told(s, want)
         }
     }
@@ -258,7 +275,7 @@ test "a later occurrence can make a position tie before sorting" (seed: u64) {
             if r.below(2) == 0 { q.distinct = .Some("g") }
             let parsed = parse(tokenizer, q, settings)
             let want = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), 0).execute(s, settings, q)
-            let .Some((answer, _)) = by_column(s, settings, q, parsed, 64, 0, false) else { assert false; return }
+            let .Some((answer, _)) = by_column(s, settings, q, parsed, 64, 0, false, mut Given {}) else { assert false; return }
             assert told(s, answer) == told(s, want)
             assert answer.total == want.total
         }
@@ -323,7 +340,7 @@ test "a sorted page of required words finishes in the best text class" (seed: u6
         let q = Query { q: "red apple", strategy: "all", sort: ["n:desc"], offset: seed % 7, limit: 20 }
         let parsed = parse(tokenizer, q, settings)
         let want = with_previous(s, settings, q, 8192, Plan {}).evaluate_all(s, settings, q)
-        let .Some((got, _)) = by_column(s, settings, q, parsed, 4096, 0, false) else { assert false; return }
+        let .Some((got, _)) = by_column(s, settings, q, parsed, 4096, 0, false, mut Given {}) else { assert false; return }
         assert told(s, got) == told(s, want)
         assert got.total == want.total
     }
@@ -358,6 +375,66 @@ test "a filter can be rarer than either word or apply to their intersection" (se
                     let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
                     assert std.json.encode(run(s, settings, q, 4096)) == std.json.encode(expected)
                 }
+            }
+        }
+    }
+}
+
+test "tens of thousands of sort rules find the same as the few different ones among them" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        fill(store, mut r, 200, 8)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let tokenizer = settings.splitter()
+        for (text, distinct) in [("", false), ("", true), ("red", false), ("red", true)] {
+            let few: Vec<str> = ["_geoPoint(1, 2):${if r.below(2) == 0 { "asc" } else { "desc" }}", "n:${if r.below(2) == 0 { "asc" } else { "desc" }}"]
+            if r.below(2) == 0 { few.reverse() }
+            let many: Vec<str> = [few[std.num.min(i, r.below(2))].clone() for i in 0..30_000]
+            many[1] = few[1].clone()
+            let docs: Vec<Vec<u32>> = []
+            for by in [few, many] {
+                let q = Query { q: text.clone(), sort: by.clone(), offset: 3, limit: 5 }
+                if distinct { q.distinct = .Some("g") }
+                let s: Reader<Table> = Reader { snapshot, tokenizer, columns: Table { sort: sic.filter.Sort.prepare(snapshot, by) } }
+                let answer = search(s, settings, q)
+                assert !answer.degraded
+                docs.push([h.doc for h in answer.hits])
+            }
+            assert docs[0].len() == 5 && docs[0] == docs[1]
+        }
+        // Looking for each among all of them would take minutes.
+        let places: Vec<str> = ["_geoPoint(1, 0.$i):asc" for i in 0..200_000]
+        let sort = sic.filter.Sort.prepare(snapshot, places)
+        assert places.all({ p => sic.filter.Sort.order(sort, snapshot, p, 0, 0) == .Equal })
+    }
+}
+
+test "words behind a sort are marked as one only if a group up to the page's end has a document that needs them joined" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"], sortable: ["n"] })
+        for (id, n, title) in [(0u64, 1u64, "sea newy ork new york"), (1, 1, "sea newy ork new york"), (2, 2, "sea newy ork new york"), (3, 2, "sea newy new york"), (4, 3, "sea newy ork new york"), (5, 4, "sea newy ork new york")] {
+            batch.put("{\"id\":$id,\"n\":$n,\"title\":\"$title\"}")
+        }
+        let _ = store.write(batch, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        // The page's first hit and length, and whether "new york" is marked. Only the second group has a document that needs it.
+        for (offset, limit, joined) in [(0u64, 1u64, false), (0, 2, false), (1, 1, false), (0, 3, true), (0, 20, true), (2, 1, true), (3, 1, true), (4, 1, true), (5, 1, true)] {
+            for rules in ["n:asc words typo", "words typo"] {
+                settings.rules = rules.split(" ")
+                let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, ["n:asc"]) } }
+                let q = Query { q: "sea newy ork ", offset, limit }
+                let found = terms(s, settings, q, lacking(s, settings, q, search(s, settings, q)))
+                let some = found.any({ t => t.phrases.contains([.Some("new"), .Some("york")]) })
+                assert some == (joined || rules == "words typo")
             }
         }
     }

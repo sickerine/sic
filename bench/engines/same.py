@@ -17,7 +17,7 @@ the rest  what race.py asks over HTTP, with the same requests: sic gets each wor
 sic counts what it found up to 1,000 by itself, so Elasticsearch does the same in the rows without another word on it. It counts
 up to 10,000 when nobody says otherwise, which is its `usual`. sic can't leave the count out.
 """
-import json, os, statistics, shutil, sys
+import json, os, re, statistics, shutil, sys
 import machine, race
 from engines import Http
 from race import Ours, Plain, WORK
@@ -33,7 +33,7 @@ ROWS = {r["name"]: r for r in (
     row("exact, not counted", False), row("exact, filter", **FILTER), row("exact, filter, all counted", True, **FILTER),
     row("ask", False), row("ask, all counted", True), row("ask, filter", False, **FILTER),
     row("ask, all words", False), row("ask, all words, all counted", True), row("ask, all words, filter", False, **FILTER))}
-CUT = WORK + "/cut"  # the name of a row for each answer sic gave before it was done, because its time was up
+CUT = WORK + "/cut"  # the name of a row for each answer of sic that took as long as a search may take
 # Everything goes back to what sic has by itself, but for the fields that can be searched, filtered and sorted by.
 USUAL = {"rankingRules": None, "pagination": None, "faceting": None, "typoTolerance": None, "prefixSearch": None}
 ALL, EXACT = {"pagination": {"maxTotalHits": 1 << 30}}, {"typoTolerance": {"enabled": False}, "prefixSearch": "disabled"}
@@ -79,19 +79,24 @@ class Copy(Ours):
     def prepare(self):
         pass
 
+    def send(self, http, row, method, path, body):
+        """Remembers which answers may have been cut short. Neither sic nor Meilisearch says that a search ran out of time, but then
+        it took at least as long as the index allows. A whole answer that took as long counts too. /ask has no limit for words."""
+        began = machine.now()
+        status, data = http.raw(method, path, body)
+        took = (machine.now() - began) * 1000
+        if status == 200 and path.endswith("/search") and int(re.search(rb'"processingTimeMs":(\d+)', data)[1]) >= self.limit:
+            with open(CUT, "a") as f:
+                f.write(row["name"] + "\n")
+        return status, data, took
+
     def asker(self):
         http = Http(self.port)
 
         def ask(row, q):
-            request = self.request(row, q)
-            began = machine.now()
-            status, data = http.raw(*request)
-            took = (machine.now() - began) * 1000
+            status, data, took = self.send(http, row, *self.request(row, q))
             if status != 200:
                 raise race.Refused(data[:500])
-            if b'"degraded":true' in data:
-                with open(CUT, "a") as f:
-                    f.write(row["name"] + "\n")
             return took
         return ask
 
@@ -112,10 +117,7 @@ class Copy(Ours):
 
     def found(self, row, q, limit):
         method, path, body = self.request(row, q, limit)
-        a = json.loads(self.http.raw(method, path, json.dumps({**json.loads(body), "attributesToRetrieve": ["id"]}))[1])
-        if a.get("degraded"):
-            with open(CUT, "a") as f:
-                f.write(row["name"] + "\n")
+        a = json.loads(self.send(self.http, row, method, path, json.dumps({**json.loads(body), "attributesToRetrieve": ["id"]}))[1])
         return a["estimatedTotalHits"], {h["id"] for h in a["hits"]}
 
     def arrange(self, called, name, settings):
@@ -124,6 +126,7 @@ class Copy(Ours):
         self.wait(self.http.ask("PATCH", "/indexes/docs/settings", {**USUAL, **settings}))
         self.quiet()
         out = {"seconds": machine.now() - began, "all": self.http.ask("GET", "/indexes/docs/settings")}
+        self.limit = out["all"]["searchCutoffMs"] or 1500
         if name.startswith("ask"):
             # The first question makes the lengths and block maxima, if they aren't there.
             began = machine.now()
@@ -135,7 +138,7 @@ class Copy(Ours):
 
 
 def cut():
-    """How many answers of each row were cut off since the last time."""
+    """How many answers of each row may have been cut short since the last time."""
     names = open(CUT).read().split("\n")[:-1] if os.path.exists(CUT) else []
     open(CUT, "w").close()
     return {name: names.count(name) for name in set(names)}
@@ -158,8 +161,8 @@ def measured(side, called, rows, asked):
         finally:
             side.stop()
         if times := cut():
-            print("cut off:", times)
-            keep(called, how, {"cut off": times})
+            print("may be cut short:", times)
+            keep(called, how, {"may be cut short": times})
 
 
 def totals(ours, theirs, called, name, asked):
@@ -173,7 +176,7 @@ def totals(ours, theirs, called, name, asked):
         if theirs and a != b and max(a, b) <= 1000 and len(apart) < 40:
             apart.append({"words": q["words"], "sic": a, "elastic": b, "only sic": sorted(mine - other)[:3], "only elastic": sorted(other - mine)[:3]})
     [side.stop() for side in (ours, theirs) if side]
-    out = {"asked": len(all), "sic": sum(a for a, _ in all), "cut off": cut().get(name, 0)}
+    out = {"asked": len(all), "sic": sum(a for a, _ in all), "may be cut short": cut().get(name, 0)}
     if theirs:
         off = sorted(abs(a - b) / max(a, b, 1) for a, b in all)
         out |= {"same": sum(a == b for a, b in all), "sic finds more": sum(a > b for a, b in all), "elastic finds more": sum(a < b for a, b in all),
