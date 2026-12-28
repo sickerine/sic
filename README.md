@@ -68,12 +68,12 @@ The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching the
 | The same in other languages | ❌ | ❌ | ✅ |
 | Counts and groups of any kind, beyond facets | ❌ | ❌ | ✅ |
 | Splits German compounds | ❌ | ✅ | ✅ ³ |
-| TLS in the server | ✅ ² | ✅ | ✅ |
+| TLS in the server | ✅ ⁶ | ✅ | ✅ |
 | A page to try searches in | ✅ | ✅ | ✅ ⁴ |
 | Snapshots straight to S3 | ❌ | ✅ ⁵ | ✅ |
 | One index over several machines | ❌ | ✅ ⁵ | ✅ |
 
-Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ With a word list of your own. ⁴ Kibana, a program of its own. ⁵ Only in the Enterprise Edition.
+Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² Experimental, off by default. ³ With a word list of your own. ⁴ Kibana, a program of its own. ⁵ Only in the Enterprise Edition. ⁶ Only TLS 1.3, with a library that's unaudited and at an early stage, so [use a proxy](server/README.md#https) for anything that matters.
 
 ### Clients that work unchanged
 
