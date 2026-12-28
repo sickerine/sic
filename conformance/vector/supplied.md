@@ -1,5 +1,7 @@
 # Search with supplied vectors
 
+These measurements are from before sic had [lists for such vectors](clients.md). It compared all of them then.
+
 ## 384 dimensions
 
 On the eight Zen 5 cores described below, sic first lost on unfiltered
