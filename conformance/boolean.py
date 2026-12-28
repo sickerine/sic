@@ -109,10 +109,10 @@ def distinct(c, seed=11):
     r, path = random.Random(seed), "/indexes/shared"
     people = [f"p{i}" for i in range(60)]
     records = [{"id": i, "title": " ".join(r.choices(WORDS, k=r.randint(1, 6))), "year": r.randint(2000, 2009), "group": r.choice([1, 1, 1, 1, r.randint(2, 30), None]),
-                "people": r.sample(people[:r.choice([5, 60])], r.randint(0, 4))} for i in range(700)]
+                "people": r.sample(people[:r.choice([5, 60])], r.randint(0, 4)), "_geo": {"lat": r.randint(0, 9), "lng": 0}} for i in range(700)]
     c.write("POST", "/indexes", {"uid": "shared", "primaryKey": "id"})
     # No record has notes.
-    c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "notes"], "filterableAttributes": ["year", "group", "people"], "sortableAttributes": ["year"]})
+    c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "notes"], "filterableAttributes": ["year", "group", "people"], "sortableAttributes": ["year", "_geo"]})
     for part in records[:400], records[400:650], records[650:]: c.write("POST", path + "/documents", part)
     c.write("DELETE", path + "/documents/3", None)
     # The best record shares a value with each of the others, or the two others are shown and it isn't.
@@ -127,7 +127,7 @@ def distinct(c, seed=11):
             assert [h["id"] for h in a["hits"]] == first[:page.get("limit", page.get("hitsPerPage", 20))], (text, page, a)
     by_id = {d["id"]: d for d in records}
     for text, forms, _ in SEARCHES:
-        for more in {}, {"filter": "year >= 2003"}, {"sort": ["year:desc"]}:
+        for more in {}, {"filter": "year >= 2003"}, {"sort": ["year:desc"]}, {"sort": ["_geoPoint(4, 0):asc", "year:asc"]}:
             def ask(**other):
                 return c.call("POST", path + "/search", {"boolean": text, "wordForms": forms, "attributesToRetrieve": ["id"], **more, **other})
 
