@@ -371,7 +371,7 @@ can skip that work. Merges copy the live vector rows in document order.
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model.
-A model written before SIC.S9.1 is only read. New records do without one until
+A model written before SIC.S9.5 is only read. New records do without one until
 there are enough of them, or until the next quiet moment, when the index learns a
 new model once. Merges then write older records with it too, and the older model
 goes when no segment has it anymore.
