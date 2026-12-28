@@ -283,7 +283,8 @@ test "new numbers are not copied out of damaged columns" (seed: u64) {
         let tried = 0u64
         for turn in 0..12 {
             let bad = whole.clone()
-            let at = if turn < 9 { r.below(whole.len() / 2) } else { r.below(whole.len()) }
+            // First what the size of a column is told from.
+            let at = if turn == 0 { r.below(24) } else if turn < 9 { r.below(whole.len() / 2) } else { r.below(whole.len()) }
             bad[at] ^= 1u8 << r.below(8).to_u8()
             std.sys.Fs.write(path, bad)?
             let .Ok(store) = try Store.open_logged("db", []) else { continue }
@@ -445,6 +446,128 @@ test "new numbers in a commit too large for the log are safe once a manifest nam
     }
 }
 
+test "documents are written anew if new columns would take more memory than there is" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for (memory, fits) in [(256u64 << 20, true), (256u64 << 10, false)] {
+            let log: Vec<std.bytes.Bytes> = []
+            let store = Store.open_logged("/data/db", [])?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"] })
+            for id in 0..2000 { b.put("{\"id\":$id,\"text\":\"red\",\"price\":$id,\"stock\":1}") }
+            let _ = store.write(b, 256 << 20)?
+            log.append_move(store.records())
+            store.accept()
+            let c = Batch.new()
+            for id in 0..50 { c.update("{\"id\":${id * 7},\"price\":0.5,\"stock\":$id}") }
+            let _ = store.write(c, memory)?
+            log.append_move(store.records())
+            store.accept()
+            // The same comes out of the log, which makes one column at a time.
+            for again in [false, true] {
+                if again { reopen(mut store, log)? }
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.state.info.assets.any({ a => a.is_columns() }) == fits && s.len() == 2000 && s.df("red") == 2000
+                for id in 0..50 {
+                    let .Some(n) = s.number("${id * 7}") else { fail damaged("number") }
+                    assert s.document(n)? == .Some("{\"id\":${id * 7},\"text\":\"red\",\"price\":0.5,\"stock\":$id}")
+                }
+            }
+            std.sys.Fs.remove_tree("/data/db")?
+        }
+    }
+}
+
+test "a large file that only changes numbers leaves the documents where they are" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+        for id in 0..5000 { b.put("{\"id\":$id,\"text\":\"red\",\"price\":$id}") }
+        let _ = store.write(b, 256 << 20)?
+        store.accept()
+        // One changes twice, one has a new text too, and one is new. These two are written.
+        let lines = ["{\"id\":$id,\"price\":0.5}\n" for id in 0..4000]
+        lines[8] = "{\"id\":8,\"price\":0.5,\"text\":\"green\"}\n"
+        lines.push("{\"id\":7,\"price\":0.25}\n")
+        lines.push("{\"id\":9000,\"price\":3}\n")
+        let text = std.text.join(lines, "")
+        assert text.len() > FEW
+        std.sys.write_text("/data/lines", text)?
+        let c = Batch.new()
+        c.load("/data/lines", true)
+        assert store.write(c, 256 << 20)?.outcomes == [Outcome { documents: 4001, error: .None }]
+        store.accept()
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.state.info.assets.any({ a => a.is_columns() }) && s.len() == 5001 && s.df("red") == 4999
+        assert [p.docs.to_u64() for p in s.state.info.pieces] == [5000, 2]
+        for (id, wanted) in [(0u64, "\"text\":\"red\",\"price\":0.5}"), (7, "\"text\":\"red\",\"price\":0.25}"), (8, "\"text\":\"green\",\"price\":0.5}"), (3999, "\"text\":\"red\",\"price\":0.5}"), (4000, "\"text\":\"red\",\"price\":4000}"), (9000, "\"price\":3}")] {
+            let .Some(n) = s.number("$id") else { fail damaged("number") }
+            assert s.document(n)? == .Some("{\"id\":$id,$wanted")
+        }
+    }
+}
+
+test "new columns have to be worth it for all fields that change" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for both in [false, true] {
+            let store = Store.open_logged("/data/db", [])?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"] })
+            for id in 0..WORTH + 100 { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1,\"stock\":1}") }
+            let _ = store.write(b, 256 << 20)?
+            store.accept()
+            // Two documents pay for a bit less than two columns.
+            let c = Batch.new()
+            c.update("{\"id\":5,\"price\":2}")
+            c.update("{\"id\":6,\"${if both { "stock" } else { "price" }}\":2}")
+            let _ = store.write(c, 256 << 20)?
+            store.accept()
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.state.info.assets.any({ a => a.is_columns() }) == !both && s.df("red") == WORTH + 100
+            let .Some(n) = s.number("6") else { fail damaged("number") }
+            assert s.document(n)? == .Some("{\"id\":6,\"text\":\"red\",\"price\":${if both { 1u64 } else { 2 }},\"stock\":${if both { 2u64 } else { 1 }}}")
+            std.sys.Fs.remove_tree("/data/db")?
+        }
+    }
+}
+
+test "a segment so large that new columns take long gets its changed documents anew" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        for docs in [SOON - 100, SOON] {
+            // The second segment is one document too large.
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+            let first = if docs == SOON { SOON } else { 0u64 }
+            let lines = std.bytes.Bytes.new()
+            for id in 0..if docs == SOON { SOON + 1 } else { docs } { lines.push_str("{\"id\":${first + id},\"price\":1}\n") }
+            std.sys.write_text("/data/lines", lines.view_of().to_str() ?? "")?
+            b.load("/data/lines", false)
+            let _ = store.write(b, 1 << 30)?
+            store.accept()
+        }
+        let c = Batch.new()
+        for i in 0..100 { c.update("{\"id\":${i * 9973},\"price\":2}") }
+        let _ = store.write(c, 1 << 30)?
+        store.accept()
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert [p.docs.to_u64() for p in s.state.info.pieces] == [SOON - 100, SOON + 1, 49]
+        assert s.state.info.assets.filter({ a => a.is_columns() }).len() == 1
+        for i in 0..100u64 {
+            let .Some(n) = s.number("${i * 9973}") else { fail damaged("number") }
+            assert s.document(n)? == .Some("{\"id\":${i * 9973},\"price\":2}")
+        }
+    }
+}
+
 test "replay changed columns after renumbering and discarding an unpublished replacement" (seed: u64) {
     provide { std.sim.SimDisk, std.tasks.PoolTasks } {
         let log: Vec<std.bytes.Bytes> = []
@@ -486,6 +609,9 @@ test "replay changed columns after renumbering and discarding an unpublished rep
                     let stock = id % 3 == 0
                     let .Some(row) = snap.number("$id") else { fail damaged("number") }
                     assert snap.document(row)? == .Some("{\"id\":$id,\"text\":\"red\",\"price\":$price,\"stock\":$stock,\"tag\":1}")
+                    let (pick, some, all) = (Selection.new(["stock", "price"]), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+                    assert snap.selected(row, mut pick, mut some)? && std.bytes.eq(some, "{\"price\":$price,\"stock\":$stock}")
+                    assert snap.append_document(row, mut all)? && std.bytes.eq(all, snap.document(row)? ?? "")
                 }
                 if i == 1 { store.settle()?; log.clear() }
             }
