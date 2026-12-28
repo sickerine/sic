@@ -1,0 +1,278 @@
+namespace sic.index
+
+/// Does all that's done when nothing else is to do.
+priv fn settle(store: Store) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    while store.merge(1 << 26)? {}
+    while store.count({ _ => true }, { => false })? {}
+}
+
+test "the counts of a field go when its column is made anew, even if it looks the same" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        store.count_from = 1
+        for step in 0..2 {
+            let b = Batch.new()
+            // By the pattern alone, nobody would look for `b` in an object. None of these documents has one.
+            b.settings = .Some(if step == 0 { Settings { searchable: ["t"], filterable: ["c"], patterns: ["*b"] } } else { Settings { searchable: ["t"], filterable: ["c", "a.b"] } })
+            if step == 0 { for i in 0..300 { b.put("{\"id\":$i,\"t\":\"ab\",\"c\":${i % 7},\"a.b\":\"v${i % 5}\"}") } }
+            let _ = store.write(b, 1 << 26)?
+            for merged in [false, true] {
+                if merged { settle(store)? }
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.segments() == 1
+                let (b, c) = (s.field("a.b") ?? 99, s.field("c") ?? 99)
+                assert s.ready(0, "ab", [b]).is_some() == merged
+                assert s.ready(0, "ab", [c]).is_some() == (merged || step == 1)
+                if !merged { continue }
+                let r = s.ready(0, "a", [c, b]) ?? fail damaged("no counts")
+                assert r.rows == 300
+                assert r.fields == [(c, [43, 43, 43, 43, 43, 43, 42]), (b, [60, 60, 60, 60, 60])]
+                assert s.ready(0, "b", [c]).is_none()
+            }
+        }
+    }
+}
+
+test "the counts of a field aren't taken once a number in it changed without its document, nor made again" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("db", [])?
+        defer Store.close(move store)
+        store.count_from = 1
+        for step in 0..3 {
+            let b = Batch.new()
+            if step == 0 {
+                b.settings = .Some(Settings { searchable: ["t"], filterable: ["c", "d"] })
+                for i in 0..300 { b.put("{\"id\":$i,\"t\":\"ab\",\"c\":${i % 7},\"d\":${i % 5}}") }
+            } else { b.update("{\"id\":3,\"c\":${step + 3}}") }
+            let _ = store.write(b, 1 << 26)?
+            store.accept()
+            if step == 0 { settle(store)? }
+            // With its other fields counted there's nothing left to do for the segment.
+            assert !store.count({ _ => true }, { => false })?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1 && s.segment(0).is_renewed() == (step > 0)
+            let (c, d) = (s.field("c") ?? 99, s.field("d") ?? 99)
+            assert s.ready(0, "ab", [c]).is_some() == (step == 0)
+            let r = s.ready(0, "ab", [d]) ?? fail damaged("no counts")
+            assert r.fields == [(d, [60, 60, 60, 60, 60])]
+        }
+    }
+}
+
+test "a file with counts that isn't as expected is made once more" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        store.count_from = 1
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["t"], filterable: ["c"] })
+        for i in 0..200 { b.put("{\"id\":$i,\"t\":\"${["ab", "a b", "ac"][i % 3]}\",\"c\":${i % 9}}") }
+        let _ = store.write(b, 1 << 26)?
+        settle(store)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let id = s.state.info.pieces[0].id
+        let (data, field) = (own_bytes(s.state.attachment(counts_name(id)) ?? []), s.field("c") ?? 99)
+        let rows = s.segment(0).docs
+        assert is_sound(data, rows)
+        assert !is_sound(data, rows + 1)
+        // Whatever the bytes are, it's read without a breakdown, and one of another version is as good as none.
+        for _ in 0..300 {
+            let bad = data.clone()
+            for _ in 0..r.below(3) + 1 { bad.set(r.below(bad.len()), r.below(256).to_u8()) }
+            bad.truncate(if r.below(3) == 0 { r.below(bad.len()) } else { bad.len() })
+            if !is_sound(bad, rows) { continue }
+            if find_beginning(bad, "ab") is .Some((k, _)) { if block_of(bad, s.segment(0), field) is .Some((start, values)) {
+                let base = start + 4 * word_at(bad, 8)
+                let _ = read_counts(bad, base + if k == 0 { 0u64 } else { word_at(bad, start + 4 * (k - 1)) }, base + word_at(bad, start + 4 * k), values, rows)
+            } }
+        }
+        let newer = data.clone()
+        newer.set(0, 3)
+        assert !is_sound(newer, rows)
+    }
+}
+
+/// An index with one segment of 300 documents that has no counts yet.
+priv fn one_segment(dir: str) -> Store needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store = Store.open(dir)?
+    errdefer Store.close(move store)
+    store.count_from = 1
+    let b = Batch.new()
+    b.settings = .Some(Settings { searchable: ["t"], filterable: ["c", "d"] })
+    // One of the fields has several values in a row.
+    for i in 0..300 { b.put("{\"id\":$i,\"t\":\"${["ab a b", "a b", "ac", "zz"][i % 4]}\",\"c\":${i % 9},\"d\":[${i % 3},${3 + i % 5}]}") }
+    let _ = store.write(b, 1 << 26)?
+    while store.merge(1 << 26)? {}
+    move store
+}
+
+/// Whether the only segment has counts. If it has, they have to be right, and either way there has to be no file too many.
+priv fn is_counted(store: Store, dir: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let (c, d) = (s.field("c") ?? 99, s.field("d") ?? 99)
+    let files = std.sys.Fs.list(dir) catch { e => fail io(e) }
+    let parts = 0u64
+    for f in files { if f.name.contains(".part") { parts += 1 } }
+    let named = 0u64
+    for a in s.state.info.assets { if a.name is .Some(n) && counted_segment(n) is .Some(id) { named += 1; assert id == s.state.info.pieces[0].id } }
+    assert s.segments() == 1 && parts == s.state.info.assets.len() && named <= 1
+    let r = s.ready(0, "a", [c, d])
+    assert r.is_some() == s.has_counts() && r.is_some() == s.state.uncounted(1).is_none() && r.is_some() == (named == 1)
+    let .Some(r) = r else { return false }
+    let (cs, ds) = (Vec.filled<u32>(9, 0), Vec.filled<u32>(8, 0))
+    for i in 0..300u64 { if i % 4 != 3 { cs[i % 9] += 1; ds[i % 3] += 1; ds[3 + i % 5] += 1 } }
+    assert r.rows == 225 && r.fields == [(c, cs), (d, ds)]
+    assert s.ready(0, "ab", []) is .Some(both) && both.rows == 150
+    true
+}
+
+test "counting ends whenever something else comes, and leaves no trace" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = one_segment("db")?
+        defer Store.close(move store)
+        let before = store.marks()
+        let last = 0u64
+        loop {
+            let asked = 0u64
+            let done = store.count({ _ => true }) { =>
+                asked += 1
+                asked > last
+            }?
+            if done { break }
+            assert asked == last + 1 && store.marks() == before && !is_counted(store, "db")?
+            last += 1
+        }
+        assert last > 20 && is_counted(store, "db")?
+        assert !store.count({ _ => fail_to_ask() }) { => false }?
+        // Its file goes with the segment.
+        let b = Batch.new()
+        for i in 300..600 { b.put("{\"id\":$i,\"t\":\"ab\",\"c\":1}") }
+        let _ = store.write(b, 1 << 26)?
+        while store.merge(1 << 26)? {}
+        assert !is_counted(store, "db")?
+    }
+}
+
+/// Nobody is asked for room when there's nothing to count.
+priv fn fail_to_ask() -> bool { assert false; false }
+
+test "a segment that a process broke down with while it was counted is left alone" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = one_segment("db")?
+        defer Store.close(move store)
+        let told = false
+        let _ = store.count({ _ => true }) { => told = told || (std.sys.Fs.exists("db/joining") ?? false); false }?
+        assert told && !(std.sys.Fs.exists("db/joining") ?? false)
+        let b = Batch.new()
+        for i in 300..600 { b.put("{\"id\":$i,\"t\":\"ab\",\"c\":1}") }
+        let _ = store.write(b, 1 << 26)?
+        while store.merge(1 << 26)? {}
+        // As if the process had ended there.
+        let left = Joining {}
+        { let s = store.snapshot()?; defer Snapshot.close(move s); left.now = [s.state.info.pieces[0].id] }
+        left.save("db")
+        assert (try store.count({ _ => true }, { => false }, true)) is .Err(e) && e.code == "internal"
+        assert !store.count({ _ => true }, { => false }, true)?
+        assert !is_counted(store, "db")?
+        assert store.count({ _ => true }, { => false })? && !store.count({ _ => true }, { => false })?
+    }
+}
+
+test "counts that are damaged, cut short or gone are made again and never believed" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for way in 0..5 {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let path = {
+                let store = one_segment("db")?
+                defer Store.close(move store)
+                assert store.count({ _ => true }, { => false })?
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                let found = ""
+                for a in s.state.info.assets { if a.has_counts() { found = asset_path("db", a.id) } }
+                found
+            }
+            let bytes = std.sys.Fs.read(path)?
+            let whole = bytes.clone()
+            if way == 0 { std.sys.Fs.remove(path)? } else {
+                if way == 1 { bytes.truncate(r.below(bytes.len())) }
+                if way == 2 { bytes.clear() }
+                if way == 3 { bytes.push(0) }
+                if way == 4 { let i = r.below(bytes.len()); bytes[i] ^= (1 + r.below(255)).to_u8() }
+                std.sys.Fs.write(path, bytes)?
+            }
+            for step in 0..3 {
+                let store = Store.open("db")?
+                defer Store.close(move store)
+                store.count_from = 1
+                // Twice without counts, for opening it changes nothing, and then with the ones made again.
+                let s = store.snapshot()?
+                assert s.has_counts() == (step == 2) && s.len() == 300 && s.df("zz") == 75
+                assert s.ready(0, "a", [s.field("c") ?? 99]).is_some() == (step == 2)
+                Snapshot.close(move s)
+                if step == 1 { assert store.count({ _ => true }, { => false })? }
+                if step > 0 {
+                    assert is_counted(store, "db")?
+                    let now = store.snapshot()?
+                    defer Snapshot.close(move now)
+                    for i in 0..now.state.info.assets.len() { if now.state.info.assets[i].has_counts() { assert std.bytes.eq(now.state.assets[i].view_of(), whole) } }
+                }
+            }
+        }
+    }
+}
+
+/// Opens what's left of the index and finishes the counts. Returns whether they were there.
+priv fn go_on(done: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    let store = Store.open("/db")?
+    defer Store.close(move store)
+    store.count_from = 1
+    let counted = is_counted(store, "/db")?
+    assert counted || !done
+    while store.count({ _ => true }, { => false })? {}
+    assert is_counted(store, "/db")?
+    counted
+}
+
+test "a power cut or a kill while a segment is counted leaves all of its counts or none" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (edges, at, halves) = (0u64, 0u64, 0u64)
+    let seen = [false, false]
+    loop {
+        provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+            let done = provide { std.sys.SimFs } {
+                let store = one_segment("/db")?
+                defer Store.close(move store)
+                let _ = std.sim.Disk.run(.Cut { at: (at + 1) / 2, before: at % 2 == 1 })?
+                (try store.count({ _ => true }) { => false }) is .Ok(true)
+            }
+            let state = std.sim.Disk.run(.CutState)?
+            if at == 0 {
+                assert done
+                if state is .Cut { edges: n, .. } { edges = n }
+            } else { assert state is .Cut { hit: true, .. } }
+            // A process that's killed leaves all that it wrote, also a file that has no name yet. After a cut the disk can still be read.
+            let left: Vec<(str, Vec<u8>)> = provide { std.sys.SimFs } { [("/db/${f.name}", std.sys.Fs.read("/db/${f.name}")?) for f in std.sys.Fs.list("/db")?] }
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/db")?
+                for (path, bytes) in left {
+                    if path.contains(".part.") { halves += 1 }
+                    std.sys.Fs.write(path, bytes)?
+                }
+                seen[if go_on(done)? { 1u64 } else { 0 }] = true
+            }
+            // Of what wasn't synced, a power cut leaves some.
+            let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+            provide { std.sys.SimFs } { seen[if go_on(done)? { 1u64 } else { 0 }] = true }
+        }
+        if at == edges * 2 { break }
+        at += 1
+    }
+    assert seen == [true, true] && halves > 0
+}

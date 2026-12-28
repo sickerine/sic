@@ -321,6 +321,34 @@ with zeros past the last row. Then come u64s of unary counts, low bit first,
 one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
 are set. The segment's block checksums cover the whole attachment.
 
+### Counts of common beginnings
+
+A beginning of one or two letters can be in half of all documents. So that a search
+with facets needn't count them, `store.count` does it beforehand for each segment with
+at least 2,097,152 rows, once there's nothing left to join. For every such beginning in
+at least 1/64 of the rows, the file has the number of rows and how many of them have each
+value of each field with at most 1,024 values. If a field has a value in several spellings, it also
+has the first row of each, since a value is called what its first document calls it. Two letters also count as two words, one
+directly after the other. The file has at most 2 MiB, or no beginnings at all.
+
+It's a shared file named `\0counts ` and the number of the segment. The manifest doesn't
+call it the segment's own, because older versions take such files for details of vectors.
+Its bytes are described in beginnings.blood. Another version, number of rows or length of a
+column means no counts. So does a file that's gone or doesn't fit its checksum: unlike other
+shared files it doesn't keep the index from opening, and it's made again.
+
+Removed rows stay in the counts. A search takes off those that have the beginning, and
+counts for itself once more than 1/64 of the rows are removed. It also does if facets come
+in the order of their counts and documents can have several values of one, since the order of equally
+frequent values then depends on the documents. A segment that's written once more because the filterable fields changed keeps the counts of all other fields.
+
+A number that changes without its document changes the column but not the segment. From then on that field has
+no counts in this segment, and a search with facets of it counts for itself there. The counts of the other fields stay.
+
+Counting takes one processor, and at most 59 MB for a segment of 9.9 million papers. It asks
+`pending` every few milliseconds. The server lets it wait there while a search runs, and ends
+it when a task comes. What was counted of that segment is lost then.
+
 ## Columns
 
 ```blood
