@@ -11,6 +11,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from bench import to_merge
 
 APPS = os.environ.get("ENGINES", os.path.expanduser("~/.cache/sic/work/engines/app"))
+PORTS = int(os.environ.get("PORTS", 0))  # added to all ports but those of Vespa, to run beside others who use this
 
 
 class Http:
@@ -57,29 +58,39 @@ def free_port():
 class Engine:
     command, port, ready, able = None, 7900, "/", set()
     headers = {}
+    cold = True  # whether its files are taken out of the cache before it starts
 
     def __init__(self, name, folder):
         self.set, self.plan, self.folder, self.data = name, SETS.get(name), folder, folder + "/data"
         self.process = self.group = None
+        if self.port:
+            self.port += PORTS
 
     def run(self, command, **how):
-        """Starts a process in a group of its own, with none of its files in the cache."""
+        """Starts a process in a group of its own."""
         os.makedirs(self.data, exist_ok=True)
-        machine.evict(self.data)
+        if self.cold:
+            machine.evict(self.data)
         self.group = machine.Group(os.path.basename(self.folder))
         return subprocess.Popen(command, preexec_fn=self.group.enter, cwd=self.folder, env={**os.environ, **self.env()}, **how)
 
     def start(self):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", self.port)) == 0:
+                raise SystemExit(f"something else answers at port {self.port}")
         log = open(self.folder + "/log", "a")
         self.http = Http(self.port, self.headers)
         if self.up():
             raise SystemExit(f"something else answers on port {self.port}")
-        began = machine.now()
         self.process = self.run(self.command, stdout=log, stderr=log)
+        began = machine.now()  # its program has just begun to run
         while not self.up():
             if self.process.poll() is not None:
                 raise SystemExit(open(self.folder + "/log").read()[-3000:])
-            time.sleep(0.005)
+            if machine.now() - began > 300:
+                self.stop()
+                raise SystemExit(f"{type(self).__name__} doesn't answer at port {self.port} after five minutes")
+            time.sleep(0.001)
         self.took = machine.now() - began
 
     def env(self):
@@ -461,7 +472,7 @@ class Manticore(Engine):
 
 class Vespa(Engine):
     """Its build for Linux wants the system it's made for, so it runs inside the unpacked files of its image."""
-    port, able, ready, root = 8080, ALL - {"prefix", "misspelled"}, False, f"{APPS}/vespa/root"
+    port, able, ready, root = 8080 - PORTS, ALL - {"prefix", "misspelled"}, False, f"{APPS}/vespa/root"
 
     def start(self):
         new = not os.path.exists(self.data)

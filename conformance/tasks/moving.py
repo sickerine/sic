@@ -200,6 +200,31 @@ def as_key(s, method, path, key):
     return r.status
 
 
+def report(first, ours, again, since, name="sic"):
+    """Prints what's answered otherwise than before the move, and whether a Meilisearch that moved as well does the same."""
+    count = shared = 0
+    for what in dict.fromkeys([*first, *ours]):
+        a, b, c = (plain(json.loads(json.dumps(x.get(what))), since) for x in (first, ours, again))
+        found = list(differences(a, b))
+        if not found:
+            continue
+        count += 1
+        if not list(differences(c, b)):
+            shared += 1
+            print(f"{what}: as a Meilisearch that starts from the dump")
+            found = found[:2]
+        else:
+            print(f"{what}: only {name}")
+        again_there = {where: y for where, _, y in differences(a, c)}
+        for where, x, y in found[:5]:
+            texts = [json.dumps(v) for v in (x, y, again_there.get(where, x))]
+            # Of long ones, from shortly before they part.
+            start = max(0, len(os.path.commonprefix(texts[:2])) - 100) if max(map(len, texts)) > 300 else 0
+            print(f"    {where}\n      before {texts[0][start:][:300]}\n      {name:6} {texts[1][start:][:300]}\n      again  {texts[2][start:][:300]}")
+    print(f"{len(first)} answers compared, {count} differ, {shared} of them the same way in Meilisearch")
+    return count - shared
+
+
 def main():
     more = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -253,27 +278,12 @@ def main():
             wrong, moved = (sum(x.documents.get(i, (0, 0))[n] != first.documents[i][n] for i in ids) for n in (0, 1))
             print(f"{name}: {wrong} of {len(ids)} documents are missing or different, {moved} if the order of their fields counts")
         print(f"{sum(ours.documents[i][1] != again.documents[i][1] for i in ids)} documents have their fields in another order in sic than in the other Meilisearch")
-        count = shared = 0
-        for what in dict.fromkeys([*first.answers, *ours.answers]):
-            a, b, c = (plain(json.loads(json.dumps(x.answers.get(what))), since) for x in (first, ours, again))
-            found = list(differences(a, b))
-            if not found:
-                continue
-            count += 1
-            if not list(differences(c, b)):
-                shared += 1
-                print(f"{what}: as a Meilisearch that starts from the dump")
-                found = found[:2]
-            else:
-                print(f"{what}: only sic")
-            again_there = {where: y for where, _, y in differences(a, c)}
-            for where, x, y in found[:5]:
-                print(f"    {where}\n      before {json.dumps(x)[:300]}\n      sic    {json.dumps(y)[:300]}\n      again  {json.dumps(again_there.get(where, x))[:300]}")
-        print(f"{len(first.answers)} answers compared, {count} differ, {shared} of them the same way in Meilisearch")
+        report(first.answers, ours.answers, again.answers, since)
     finally:
         if server and server.process.poll() is None:
             server.stop(signal.SIGKILL)
         shutil.rmtree(root, ignore_errors=True)
 
 
-main()
+if __name__ == "__main__":
+    main()
