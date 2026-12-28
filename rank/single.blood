@@ -142,7 +142,7 @@ fn Single.range<S: ?Discard + Source>(x: Single, job: Search, s: S, settings: Se
         let bits: Vec<u64> = []
         if !Source.allows(s, window, mut bits) { continue }
         if !cursor.is_empty() && Source.disk(s) is .Some(disk) {
-            if n >= ahead { ahead = cursor[0].expect(disk, n, bits) }
+            if n >= ahead { ahead = cursor[0].expect(disk, n, bits, settings.fields.len() > 1 || job.plan.terms[0].start != 0) }
             let extra = cursor.slice(1, cursor.len())
             // The first part often contains the whole page and capped
             // count. Otherwise remove it before scoring the rest.
@@ -280,6 +280,29 @@ fn Search.single<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q:
     if settings.over(job.start) { top.cut(job, s, settings, q, move page) } else { top.answer(job, settings, page) }
 }
 
+struct LiteralStarts {
+    zero: Vec<u64>
+    alone: Vec<u64>
+}
+
+// The word can start one field and be the only counted word in another,
+// after a stop word. Intersect the two sets as the caller reads them.
+fn LiteralStarts.whole(hits: LiteralStarts, i: u64) -> u64 { hits.zero[i] & hits.alone[i] }
+
+fn literal_starts(disk: sic.index.Snapshot, literal: sic.index.Postings, w: sic.index.Window, bits: [u64],
+    visit: (u16, u64, u64) -> ()) -> LiteralStarts {
+    let zero = Vec.filled<u64>(bits.len(), 0)
+    let alone = Vec.filled<u64>(bits.len(), 0)
+    literal.counted(disk, w, bits) { id, _, field, at, count =>
+        let row = (id - w.start).to_u64()
+        let bit = 1u64 << (row & 63)
+        visit(field, row >> 6, bit)
+        if at == 0 { zero[row >> 6] |= bit }
+        if count == 1 { alone[row >> 6] |= bit }
+    }
+    LiteralStarts { zero, alone }
+}
+
 // An extension can improve the field of a literal at position zero. It
 // cannot improve exactness. Once enough hits in the best field start
 // with the literal, only an earlier tie or a whole-field hit can enter.
@@ -302,19 +325,13 @@ fn Single.starts<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
         let possible = if settled && top.count < settings.maximum { literal.possible_whole(disk, w) }
                        else if !settled && extend { cursor.possible_starts(disk, w, settings.fields[0]) }
                        else { all.clone() }
-        let starts = Vec.filled<u64>(1024, 0)
         let first = Vec.filled<u64>(1024, 0)
-        let whole = Vec.filled<u64>(1024, 0)
         for i in 0..1024 {
             if !allow.is_empty() { all[i] &= allow[i]; possible[i] &= allow[i] }
             top.count += all[i].popcount()
         }
-        literal.counted(disk, w, possible) { id, _, field, pos, count =>
-            let at = (id - w.start).to_u64()
-            let bit = 1u64 << (at & 63)
-            if field == settings.fields[0] { first[at >> 6] |= bit }
-            if pos == 0 { starts[at >> 6] |= bit }
-            if count == 1 { whole[at >> 6] |= bit }
+        let found = literal_starts(disk, literal, w, possible) { field, i, bit =>
+            if field == settings.fields[0] { first[i] |= bit }
         }
         let unknown = Vec.filled<u64>(1024, 0)
         let ask = false
@@ -325,12 +342,12 @@ fn Single.starts<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
             if c.costs[x.exact] == 0 { perfect += 1 }
         }
         for i in 0..1024 {
-            whole[i] &= starts[i]
-            let needed = if known < x.k { starts[i] } else if perfect < x.k { whole[i] } else { 0u64 }
+            let whole = found.whole(i)
+            let needed = if known < x.k { found.zero[i] } else if perfect < x.k { whole } else { 0u64 }
             unknown[i] = needed & ~first[i]
             if unknown[i] != 0 { ask = true }
-            known += (first[i] & starts[i]).popcount()
-            perfect += (first[i] & whole[i]).popcount()
+            known += (first[i] & found.zero[i]).popcount()
+            perfect += (first[i] & whole).popcount()
         }
         // Until a page of literal starts wins, a prefix at position
         // zero can also compete. Keep this window's literal positions
@@ -352,8 +369,8 @@ fn Single.starts<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
             }
         }
         for i in 0..1024 {
-            let hits = first[i] & (if extra.is_empty() { starts[i] } else { starts[i] | extra[i] })
-            x.collect(job, s, mut top, w.start + (i * 64).to_u32(), hits, all[i], starts[i], whole[i])
+            let hits = first[i] & (if extra.is_empty() { found.zero[i] } else { found.zero[i] | extra[i] })
+            if hits != 0 { x.collect(job, s, mut top, w.start + (i * 64).to_u32(), hits, all[i], found.zero[i], found.whole(i)) }
         }
         if top.count >= settings.maximum && top.best.len() == x.k && top.best[x.k - 1].costs[x.exact] == 0 { break }
     }
@@ -450,18 +467,10 @@ fn Single.summary<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.
         let starts = cursor.first_bitmap(disk, w, .None, false, only)
         for i in 0..hits.len() { hits[i] &= starts[i] }
         let exact = literal.bitmap(disk, w)
-        let zero = Vec.filled<u64>(1024, 0)
-        let whole = Vec.filled<u64>(1024, 0)
-        if x.exact < MOST_RULES {
-            literal.counted(disk, w, hits) { id, _, _, pos, count =>
-                let at = (id - w.start).to_u64()
-                let bit = 1u64 << (at & 63)
-                if pos == 0 { zero[at >> 6] |= bit }
-                if count == 1 { whole[at >> 6] |= bit }
-            }
-        }
+        let found = if x.exact < MOST_RULES { literal_starts(disk, literal, w, hits, { _, _, _ => () }) }
+                    else { LiteralStarts { zero: Vec.filled<u64>(1024, 0), alone: Vec.filled<u64>(1024, 0) } }
         for i in 0..hits.len() {
-            x.collect(job, s, mut top, w.start + (i * 64).to_u32(), hits[i], exact[i], zero[i], whole[i])
+            if hits[i] != 0 { x.collect(job, s, mut top, w.start + (i * 64).to_u32(), hits[i], exact[i], found.zero[i], found.whole(i)) }
         }
     }
     top
@@ -578,29 +587,21 @@ fn Single.first<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.in
             if begin != 0 && begin >= disk.windows() * 8192 && top.best.len() * 8 < x.k { return Top {} }
             let part = sic.index.Window { start: begin.to_u32(), end: read_to(begin) }
             let full = top.best.len() == x.k
-            let (starts, whole) = (Vec.new<u64>(), Vec.new<u64>())
-            if only is .Some(_) {
+            let found = if only is .Some(_) {
                 // The start of the first field is known without reading other places.
-                whole = literal.first_bitmap(disk, part, only, true)
-                if !full { starts = literal.first_bitmap(disk, part, only, false) }
+                let whole = literal.first_bitmap(disk, part, only, true)
+                let starts = if full { [] } else { literal.first_bitmap(disk, part, only, false) }
+                LiteralStarts { zero: starts, alone: whole }
             } else {
                 let chosen = if full { literal.possible_whole(disk, part) } else { literal.bitmap(disk, part) }
                 for j in 0..chosen.len() { if !allow.is_empty() { chosen[j] &= allow[from / 64 + j] } }
-                starts = Vec.filled<u64>(chosen.len(), 0)
-                whole = starts.clone()
-                if chosen.any({ b => b != 0 }) {
-                    literal.counted(disk, part, chosen) { id, _, _, at, count =>
-                        if at != 0 { return }
-                        let row = (id - part.start).to_u64()
-                        starts[row >> 6] |= 1u64 << (row & 63).to_u32()
-                        if count == 1 { whole[row >> 6] |= 1u64 << (row & 63).to_u32() }
-                    }
-                }
+                literal_starts(disk, literal, part, chosen, { _, _, _ => () })
             }
-            for j in 0..whole.len() {
-                let bits = if full { whole[j] } else { starts[j] }
+            for j in 0..found.alone.len() {
+                let whole = if only.is_some() { found.alone[j] } else { found.whole(j) }
+                let bits = if full { whole } else { found.zero[j] }
                 if !allow.is_empty() { bits &= allow[from / 64 + j] }
-                if bits != 0 { x.collect(job, s, mut top, part.start + (j * 64).to_u32(), bits, bits, bits, whole[j]) }
+                if bits != 0 { x.collect(job, s, mut top, part.start + (j * 64).to_u32(), bits, bits, bits, whole) }
             }
             from = part.end - w.start.to_u64()
             done = top.best.len() == x.k && top.best[x.k - 1].costs[x.exact] == 0

@@ -4,7 +4,8 @@
     readme.py measure SIC MEILISEARCH DATA NAME [--rounds N]   writes meilisearch.json; NAME is sic's commit
     readme.py write                                            puts the tables from the .json files here into README.md and retrieval.md
 
-DATA is the folder that bench.py takes. A round loads and searches each set in a new database. The numbers in
+DATA is the folder that bench.py takes. A round loads and searches each set in a new database. A kind of search that an engine didn't
+finish in every round, because it took too long or refused one, has no times for any of them. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
 boolean.json is written by boolean/race.py and retrieval.json by retrieval.py.
 """
@@ -40,11 +41,22 @@ def measure(a):
 
     def middle(of):
         return round(statistics.median(of), 3)
+
+    def finished(name, kind):
+        """Whether all engines were asked all searches of a kind in all rounds. Says so if not, or if they found something else."""
+        all = {engine: [r["searches"].get(kind, {"asked": 0, "of": None, "found": None}) for r in rs] for engine, rs in runs[name].items()}
+        whole = len({(s["asked"], s["of"]) for rs in all.values() for s in rs}) == 1 and all["sic"][0]["asked"] == all["sic"][0]["of"]
+        if not whole:
+            print(f"{name}, {kind}: no times, asked", {engine: [s["asked"] for s in rs] for engine, rs in all.items()})
+        elif len({s["found"] for rs in all.values() for s in rs}) > 1:
+            print(f"{name}, {kind}: found other documents", {engine: sorted({s["found"] for s in rs}) for engine, rs in all.items()})
+        return whole
     found = {"sic": a.name, "date": datetime.date.today().isoformat(), "rounds": a.rounds, "sets": {}}
     for name, engines in runs.items():
+        whole = {kind for kind in KINDS if finished(name, kind)}
         found["sets"][name] = {"documents": engines["sic"][0]["documents"], "input_bytes": engines["sic"][0]["input_bytes"], **{
             engine: {**{k: middle([r[k] for r in rs]) for k in LOADS},
-                     **{kind: [middle([r["searches"][kind][p] for r in rs]) for p in ("p50", "p95")] for kind in KINDS}}
+                     **{kind: [middle([r["searches"][kind][p] for r in rs]) if kind in whole else None for p in ("p50", "p95")] for kind in KINDS}}
             for engine, rs in engines.items()}}
     json.dump(found, open(kept("meilisearch"), "w"), indent=1)
 
@@ -74,7 +86,7 @@ def bold(text, really=True):
 
 def ours(mine, others, more=False, unit=""):
     """A number of sic's, in bold if none of the others is better."""
-    return bold(number(mine) + unit, all(o is None or times(mine, o, more) > 1 / 1.05 for o in others))
+    return "–" if mine is None else bold(number(mine) + unit, all(o is None or times(mine, o, more) > 1 / 1.05 for o in others))
 
 
 def table(heads, rows):
@@ -95,13 +107,14 @@ def pairs(first, other, rows, more=False):
 def meilisearch():
     all = json.load(open(kept("meilisearch")))
     sets = {SETS[name][1]: all["sets"][name] for name in SETS}
-    won = [sum(s["sic"][k][i] < s["meilisearch"][k][i] for s in sets.values() for k in KINDS) for i in (0, 1)]
+    timed = [(s["sic"][k], s["meilisearch"][k]) for s in sets.values() for k in KINDS if s["sic"][k][0] is not None]
+    won = [sum(m[i] < o[i] for m, o in timed) for i in (0, 1)]
     out = [f"sic {all['sic']} and Meilisearch 1.60.1, {all['date']}, on 4 cores with 8 GB of memory. Medians of {all['rounds']} rounds in turns.",
            table(["sic answers a typical search", *sets], [[text, *(than(s["sic"][k][0], s["meilisearch"][k][0]) for s in sets.values())] for k, text in KINDS.items()]),
            table(["sic loads", *sets], [[text, *(than(s["sic"][k], s["meilisearch"][k], WORDS[text]) for s in sets.values())] for k, (text, _, _) in LOADS.items()]),
            "Processor time, memory and disk are taken when a server has nothing left to do. In Hacker News, checked with 8 threads, sic is busy for 0.8 s more "
            "once everything can be searched, which isn't counted in its time. Meilisearch isn't.",
-           f"Typical is the middle one of 200 searches. sic is faster there in {won[0]} of {len(sets) * len(KINDS)} cases, and in {won[1]} for the slow ones (95 of 100 searches take less)."]
+           f"Typical is the middle one of 200 searches. sic is faster there in {won[0]} of {len(timed)} cases, and in {won[1]} for the slow ones (95 of 100 searches take less)."]
     for name, s in sets.items():
         o, m = s["meilisearch"], s["sic"]
         out.append(folded(f"All numbers for {name}: {s['documents']:,} records, {number(s['input_bytes'] / 1e6)} MB of JSON",
@@ -126,15 +139,16 @@ WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 a
 def against(searches):
     """sic and Elasticsearch: how they compare in each kind of search, and all numbers. A way that a kind doesn't have is left out."""
     rows = searches.items()
+    ways = {w: text for w, text in WAYS.items() if any(w in r["sic"] for r in searches.values())}
 
     def cell(r, w):
         if w not in r["sic"]:
             return "–"
         return than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed")
-    return (table(["sic answers a typical search", *WAYS.values()],
-                  [[name, *(cell(r, w) for w in WAYS)] for name, r in rows]),
-            folded("All numbers", *(pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in WAYS.items() if w != "clients"),
-                   table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)])))
+    numbers = [pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in ways.items() if w != "clients"]
+    if "clients" in ways:
+        numbers.append(table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows)]))
+    return table(["sic answers a typical search", *ways.values()], [[name, *(cell(r, w) for w in ways)] for name, r in rows]), folded("All numbers", *numbers)
 
 
 def elasticsearch():
@@ -149,8 +163,14 @@ def elasticsearch():
 
 def boolean():
     all = json.load(open(kept("boolean")))
-    compared, numbers = against(all["searches"])
-    space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory, {who}", "MB", "most memory", all["memory_mb"][who]) for who in ("one client", "16 clients"))]
+    # Elasticsearch is quicker in one segment with some searches and as its load leaves it, in 14, with others. The better number counts.
+    states = ("elasticsearch", "elasticsearch, 14 segments")
+
+    def best(row, way):
+        typical, slow = zip(*(row[s][way] for s in states if way in row.get(s, {})))
+        return [max(typical), None] if way == "clients" else [min(typical), min(slow)]
+    compared, numbers = against({name: {**row, "elasticsearch": {way: best(row, way) for way in row["sic"]}} for name, row in all["searches"].items()})
+    space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory besides cached files, {who}, Elasticsearch with {heap} GB of heap", "MB", "most memory", all["memory_mb"][who]) for who, heap in (("one client", 2), ("16 clients", 4)) if who in all["memory_mb"])]
     return "\n\n".join([
         compared,
         table(["sic takes", "", "Elasticsearch", "sic"],

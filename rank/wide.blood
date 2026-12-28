@@ -322,7 +322,7 @@ fn Places.read(mut x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Wi
     let count = row_count(bits)
     // Dense windows index the heads directly. With only a few hits,
     // avoid clearing and walking 65,536 entries for every window.
-    if !bits.is_empty() && count < 4096 {
+    if !bits.is_empty() && (count < 4096 || bits.len > 1024) {
         rank = row_numbers(bits)
         x.clear(count)
         sic.filter.push_documents(bits, w, mut x.ids)
@@ -680,9 +680,8 @@ fn part(mut bits: Vec<u64>, n: u64) -> Vec<u64> {
 }
 
 // Only the surviving rows have position lists. A prefix sum per
-// bitmap word translates document numbers to those compact rows. With `only` those without a certain word don't count, so the last
-// word isn't looked up for them and they are left out like any without it.
-priv fn Pending.finish(mut x: Pending, p: Plan, disk: sic.index.Snapshot, begin: u64, only: Option<u64>, mut rows: Places,
+// bitmap word translates document numbers to those compact rows.
+priv fn Pending.finish(mut x: Pending, p: Plan, disk: sic.index.Snapshot, begin: u64, mut rows: Places,
     both: bool, settings: Settings, since: u64) -> bool {
     let w = sic.index.Window { start: (x.start << 16).to_u32(), end: (x.start << 16) + x.bits.len() * 64 }
     let rank = row_numbers(x.bits)
@@ -695,16 +694,8 @@ priv fn Pending.finish(mut x: Pending, p: Plan, disk: sic.index.Snapshot, begin:
         rows.clear(0)
         std.mem.swap(mut x.rows, mut rows)
     }
-    let some = x.bits.clone()
-    if only is .Some(word) {
-        for n in 0..(some.len() + 1023) / 1024 {
-            let exact = p.cursors[word].bitmap(disk, sic.index.Window.new(x.start + n))
-            for j in 0..std.num.min(1024, some.len() - n * 1024) { some[n * 1024 + j] &= exact[j] }
-        }
-        if !some.any({ b => b != 0 }) { x.bits.clear(); return true }
-    }
     for i in begin..p.cursors.len() {
-        let done = p.cursors[i].filtered_until(disk, w, some, { => settings.over(since) }) { id, _, field, at =>
+        let done = p.cursors[i].filtered_until(disk, w, x.bits, { => settings.over(since) }) { id, _, field, at =>
             let bit = (id - w.start).to_u64()
             let row = row_number(rank, x.bits, bit)
             rows.add(row, i, (field.to_u32() << 16) | at.to_u32())
@@ -881,12 +872,13 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         path.terms[p.count - 1] = 0
         earlier.paths.push(path)
     }
-    // Reading which documents have the last word itself pays off unless another word is in so few that they are quickly read.
-    let ends_alike = defer_end && literal_ties && p.cursors[literal.words[p.count - 1]].df() / 16 <= rarest
     let pending = Pending {}
     let sorted = best_field && sort == start + 2 && p.cursors[p.cursors.len() - 1].summarized()
     let exact_last = first && p.count == 2 && job.order.len() == start + 5 && job.order[start + 3] == "exactness" &&
         job.order[start + 4] == "exactWords" && literal.words.len() == 2
+    // The pair's position bound already checks the last word. For other
+    // searches, looking it up pays unless the earlier words are rare.
+    let ends_alike = !exact_last && defer_end && literal_ties && p.cursors[literal.words[p.count - 1]].df() / 16 <= rarest
     let steps = first && settings.fields.len() == 1 && !p.cursors[p.cursors.len() - 1].summarized() &&
         p.cursors[0].df() >= disk.len() / 2
     let through = if steps { GAP } else { limit }
@@ -933,9 +925,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         let bits: Vec<u64> = if flush { [] } else { std.mem.replace(mut rest, []) }
         let narrow = false
         if flush {
-            // Rows wait in order, so all of them come after the documents of the page.
-            let only: Option<u64> = if ends_alike && top.needs_last(k, start, literal_ties) { .Some(literal.words[p.count - 1]) } else { .None }
-            if !pending.finish(p, disk, begin, only, mut rows, both, settings, job.start) { break }
+            // The page hasn't changed since the first of these rows was checked.
+            if !pending.finish(p, disk, begin, mut rows, both, settings, job.start) { break }
         } else {
             if !again {
                 scanned += 1
@@ -964,7 +955,13 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             let tested = need_whole && test_start
             if need_whole {
                 if tested {
-                    let starts = p.cursors[literal.words[0]].starts_in(disk, w, settings.fields[0])
+                    // Where a word starts takes far longer to find out than which documents have one.
+                    if shortest != literal.words[0] {
+                        let some = p.cursors[shortest].bitmap(disk, w)
+                        for j in 0..bits.len() { bits[j] &= some[j] }
+                        if !bits.any({ x => x != 0 }) { continue }
+                    }
+                    let starts = p.cursors[literal.words[0]].starts_in(disk, w, settings.fields[0], 0, bits, literal.count.to_u32())
                     for j in 0..bits.len() { bits[j] &= starts[j] }
                     if !bits.any({ x => x != 0 }) { continue }
                 }
@@ -1025,7 +1022,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 // one and no later position.
                 if first && t.first == 0 && (bound == 0 || bound == 1 && limit == 1) && t.forms.len() == 1 && settings.fields.len() > 1 {
                     let starts = if n == 0 && !sample.is_empty() { std.mem.replace(mut sample, []) }
-                                 else { p.cursors[t.forms[0].words[0]].starts_in(disk, w, settings.fields[0], bound.to_u16()) }
+                                 else { p.cursors[t.forms[0].words[0]].starts_in(disk, w, settings.fields[0], bound.to_u16(), bits) }
                     for j in 0..bits.len() { bits[j] &= starts[j] }
                     if !bits.any({ x => x != 0 }) { break }
                     continue
