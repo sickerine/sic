@@ -16,7 +16,8 @@ import bench
 class Watch:
     """The most memory and disk that a server has taken."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, sample=None):
+        self.sample = sample
         self.folder, self.process, self.own, self.memory, self.disk, self.over = folder, None, 0, 0, 0, False
         self.thread = threading.Thread(target=self.look, daemon=True)
         self.thread.start()
@@ -33,6 +34,8 @@ class Watch:
                     pass
             self.own, self.memory = max(self.own, own), max(self.memory, memory)
             self.disk = max(self.disk, taken(self.folder))
+            if self.sample:
+                self.sample()
             time.sleep(0.1)
 
     def end(self):

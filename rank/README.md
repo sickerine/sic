@@ -264,6 +264,11 @@ higher than the initial allowance, repeat with the larger bound. Without
 that proof, consider every remaining match. If position is also perfect
 and only exactness remains, a later document needs the last word literally
 to win. It may still need an extension for proximity in another field.
+If the last hit already has every literal word, a later hit needs better
+exactness. Both literals must then occur at their query positions. For a
+common word repeated, skip blocks without repetitions and check both
+positions in one pass.
+
 Once the last hit has a literal prefix and every other cost is zero,
 only a whole field can beat it. For a common pair, use the stored starts
 of the first word to narrow the shortest list before checking field
@@ -286,14 +291,15 @@ position, and every match counts up to the cap. After that, once the page
 is full of first words that are in the best field and at the start of any,
 only rows with such a first word are read.
 
-When only a whole field can improve the last hit, check the field
-lengths of the rarest literal. Every literal must occur in that field.
-For several words, if no literal occurs in more than an eighth of the
-documents, check their offsets before reading lengths. Start with the
-rarest word. When a later word rules out a whole window, try it just
-after the rarest word next time. Skip a check that kept over 95% of
-the rows in each of the first three windows. For common words the
-extra position lists can cost more than the reads they save.
+When only a whole field can improve the last hit, read where the rarest
+literal is and how long its fields are. It has to be at its place in the
+query and in a field of the right length. If all rules before exactness
+are to be at their best and the literal has to be in the best field for
+that, it also has to be there. Different occurrences can do each.
+If no literal is in more than an eighth of the documents, the first
+offsets of the others are looked at before that, as long as a window has
+64 rows left. The word that emptied the last window goes first. For more
+common words, going through their lists can cost more than it saves.
 
 Once the last hit has perfect proximity and field rank, a later hit
 must match every term in the highest priority field if that field is

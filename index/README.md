@@ -168,8 +168,10 @@ p.bitmap_until(s: Snapshot, w: Window, stop: () -> bool) -> Vec<u64>
 p.may_start(s: Snapshot, w: Window, field: u16) -> bool
 p.possible_whole(s: Snapshot, w: Window) -> Vec<u64>
 p.possible_starts(s: Snapshot, w: Window, field: u16) -> Vec<u64>
-p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0) -> Vec<u64>
-p.might_fill(s: Snapshot, w: Window, field: Option<u16>, at: u64, count: u64, mut bits: Vec<u64>)
+p.starts_in(s: Snapshot, w: Window, field: u16, max: u16 = 0, bits: [u64] = [], length: u32 = 0) -> Vec<u64>
+p.first_two(s: Snapshot, w: Window, field: u16, bits: [u64], length: u32 = 0) -> Vec<u64>
+p.may_fill(s: Snapshot, w: Window, field: Option<u16>, at: u64, count: u64, mut bits: Vec<u64>)
+p.keep_whole(s: Snapshot, w: Window, field: Option<u16>, at: Option<u64>, count: u64, sized: bool, mut bits: Vec<u64>)
 p.field_bitmap(s: Snapshot, w: Window, field: u16, bits: [u64] = []) -> Vec<u64>
 p.first_bitmap(s: Snapshot, w: Window, field: Option<u16>, single: bool, bits: [u64] = [], last: u16 = 0) -> Vec<u64>
 p.first_in(s: Snapshot, w: Window, field: u16, bits: [u64] = [], emit: (u32, u32, u16) -> ())
@@ -241,11 +243,17 @@ case the caller discards the occurrences already received.
 at position zero in any field. Two different occurrences can supply these,
 even when one is a prefix extension. `starts_in` checks both conditions
 exactly, optionally accepting positions up to and including `max`.
+`first_two` looks for a repeated word in the requested field and at
+positions zero and one. With a length it also needs the word in a field
+of that many words. A different occurrence may supply each condition.
+With several spellings in one segment it can leave extra starts.
 `possible_whole` keeps blocks that may contain a match in a one-word
-field. `might_fill` checks the offsets and first field span for the requested
-position, field length and optional field. A different occurrence can
-supply each one. It leaves the mask alone for several spellings in one
-piece. Pass the survivors to `counted` for their fields and positions.
+field. `may_fill` tells from the first offset of a row and the span of its
+first field that the word can't be at the requested position, in a field of
+that length or in the optional field. It leaves the mask alone for several
+spellings in one piece. `keep_whole` keeps exactly the rows with all of
+these. A different occurrence can supply each one. With `sized` the caller
+says that every row has a field of that length.
 
 For lists of at least 128 documents, SEG8 uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
