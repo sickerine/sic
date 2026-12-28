@@ -102,9 +102,6 @@ test "a larger collection can change models without invalidating old segments" (
         assert store.merge(128 << 20)?
         let now = store.snapshot()?
         defer Snapshot.close(move now)
-        old.prefetch_model(false)
-        mixed.prefetch_model(false)
-        now.prefetch_model(true)
         assert old.document(id.to_u32())? == .Some(original)
         assert now.document(id.to_u32())? == .Some("{\"id\":$id,\"text\":\"$phrase\",\"rank\":3.125}")
         assert now.len() == 21098 && mixed.len() == now.len()
@@ -230,7 +227,7 @@ priv fn with_older_records(dir: str, model: [u8], records: [Vec<u8>]) needs { st
         part.data.push_bytes(record)
         part.lengths.push(record.len().to_u32())
     }
-    store_documents([part], mut out)
+    store_documents([part], sic.documents.Written.new(), mut out)
     let moved = out.len()
     out.push_bytes(file.view_range(columns, foot))
     out.push_u64_le(documents)
@@ -307,5 +304,172 @@ test "a store with a model of an earlier version is written to and joined" (seed
         let new = s.state.writing_model()
         assert new != 0
         if !at_once { assert s.segments() == 1 && s.state.info.pieces[0].model == new && s.state.info.assets.len() == 1 }
+    }
+}
+
+test "nothing is written while a model that some records need is damaged, though new ones have another" (seed: u64) {
+    let (rows, older) = sic.documents.older_store() catch { _ => fail damaged("example") }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            for i in 0..rows.len() { b.put("{\"id\":\"old-$i\"}") }
+            let _ = store.write(b, 1 << 20)?
+        }
+        with_older_records("db", older[0], older[1..])?
+        let path = asset_path("db", Manifest.read("db")?.latest_model())
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            for i in 0..600 { put_word(mut b, mut model, mut r, i) }
+            let _ = store.write(b, 128 << 20)?
+            while store.merge(128 << 20)? {}
+        }
+        let bytes = std.sys.Fs.read(path)?
+        for bad in [true, false] {
+            let now = bytes.clone()
+            if bad { let i = r.below(now.len()); now[i] = now[i] ^ (1 + r.below(255)).to_u8() }
+            std.sys.Fs.write(path, now)?
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            assert Manifest.read("db")?.pieces.len() == 2 && asset_path("db", Manifest.read("db")?.latest_model()) != path
+            for k in 0..2 {
+                let b = Batch.new()
+                if k == 0 { b.delete("new-5") } else { b.put("{\"id\":\"new-600\"}") }
+                match try store.write(b, 128 << 20) {
+                    .Ok(_) => { assert !bad },
+                    .Err(e) => { assert bad && e.message == damaged("document model").message },
+                }
+            }
+        }
+    }
+}
+
+test "a search that shows records has their model copied once for all readers, and a damaged one is found when it's needed" (seed: u64) {
+    let (rows, older) = sic.documents.older_store() catch { _ => fail damaged("example") }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            for i in 0..rows.len() {
+                b.put("{\"id\":\"old-$i\"}")
+                model.insert("old-$i", std.text.from_utf8_lossy(rows[i]))
+            }
+            let _ = store.write(b, 1 << 20)?
+        }
+        with_older_records("db", older[0], older[1..])?
+        let hints = std.sync.Channel.new<Upcoming>(4)
+        defer std.sync.Channel.release(move hints)
+        // Without any the channel would close.
+        let sink = hints.sink()
+        defer std.sync.Sink.release(move sink)
+        {
+            let opened = Store.open("db")?
+            let store = Store.hinting(move opened, hints.sink())
+            defer Store.close(move store)
+            let before = store.snapshot()?
+            defer Snapshot.close(move before)
+            assert stored(store, model)? && !before.has_own_model()
+            before.expect_models()
+            before.expect_models()
+            assert hints.len() == 2
+            let useless = 0u64
+            for _ in 0..2 { store.follow(hints.recv()?, mut useless)? }
+            // The reader that asked has it too, and nobody asks again.
+            assert before.has_own_model() && stored(store, model)?
+            before.expect_models()
+            assert hints.len() == 0
+            let b = Batch.new()
+            for i in 0..1 + r.below(30) { put_word(mut b, mut model, mut r, i) }
+            let _ = store.write(b, 128 << 20)?
+            let after = store.snapshot()?
+            defer Snapshot.close(move after)
+            assert after.has_own_model() && stored(store, model)?
+            assert before.document(0)? == .Some(std.text.from_utf8_lossy(rows[0]))
+        }
+        let path = asset_path("db", Manifest.read("db")?.latest_model())
+        let bytes = std.sys.Fs.read(path)?
+        bytes[16 + r.below(bytes.len() - 16)] ^= 1
+        std.sys.Fs.write(path, bytes)?
+        let opened = Store.open("db")?
+        let store = Store.hinting(move opened, hints.sink())
+        defer Store.close(move store)
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        for _ in 0..2 {
+            s.expect_models()
+            assert hints.len() == 1
+            let useless = 0u64
+            assert (try store.follow(hints.recv()?, mut useless)) is .Err(_) && (try s.document(0)) is .Err(_)
+        }
+    }
+}
+
+priv fn Snapshot.has_own_model(s: Snapshot) -> bool {
+    for m in s.state.models {
+        if m is .Some(x) && !x.lacks_own() { return true }
+    }
+    false
+}
+
+test "a damaged record is an error, whichever copy of its model reads it" (seed: u64) {
+    let (rows, older) = sic.documents.older_store() catch { _ => fail damaged("example") }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let hints = std.sync.Channel.new<Upcoming>(4)
+        defer std.sync.Channel.release(move hints)
+        let sink = hints.sink()
+        defer std.sync.Sink.release(move sink)
+        let refused = 0u64
+        for turn in 0..20 {
+            let dir = "db$turn"
+            {
+                let store = Store.open(dir)?
+                defer Store.close(move store)
+                let b = Batch.new()
+                for i in 0..rows.len() { b.put("{\"id\":\"old-$i\"}") }
+                let _ = store.write(b, 1 << 20)?
+            }
+            let records: Vec<Vec<u8>> = [x.clone() for x in older[1..]]
+            let (bad, good) = (r.below(rows.len() - 1), rows.len() - 1)
+            for _ in 0..1 + turn {
+                let at = r.below(records[bad].len())
+                records[bad][at] = r.below(256).to_u8()
+            }
+            // Their sums are right, so opening the index finds nothing.
+            with_older_records(dir, older[0], records)?
+            let opened = Store.open(dir)?
+            let store = Store.hinting(move opened, hints.sink())
+            defer Store.close(move store)
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let (n, other) = (s.number("old-$bad") ?? fail damaged("number"), s.number("old-$good") ?? fail damaged("number"))
+            let p = s.place(n) ?? fail damaged("number")
+            let (decoder, record) = s.segment(p.piece).stored(p.local, s.state.model_for(p.piece)?)?
+            let out = std.bytes.Bytes.new()
+            let sound = (try decoder.decode(record, mut out)) is .Ok(_) && (try out.to_str()) is .Ok(_)
+            if !sound { refused += 1 }
+            for own in [false, true] {
+                if own {
+                    s.expect_models()
+                    let useless = 0u64
+                    store.follow(hints.recv()?, mut useless)?
+                }
+                assert s.has_own_model() == own
+                match try s.document(n) {
+                    .Ok(json) => { assert sound && json is .Some(x) && std.bytes.eq(x, out) },
+                    .Err(e) => { assert !sound && e.message == damaged("document record").message },
+                }
+                assert s.document(other)? is .Some(x) && std.bytes.eq(x, rows[good])
+            }
+        }
+        assert refused > 0
     }
 }

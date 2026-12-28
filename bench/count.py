@@ -37,6 +37,7 @@ def more(plan, year, asked, chance):
     since = [f"{year} >= {chance.randint(1990, 2024)}" for _ in typed]
     last = [f"{plan['sort'].split(':')[0]} <= {chance.randint(0, 50)}" for _ in typed]
     text = plan["settings"]["searchableAttributes"][0]
+    often = [q["q"].split()[-1] for q in asked["common"]]
     return {
         "filter_sort": [{"q": "", "filter": f, "sort": [plan["sort"]]} for f in since],
         "filter_sort_last": [{"q": "", "filter": f, "sort": [plan["sort"]]} for f in last],
@@ -44,6 +45,10 @@ def more(plan, year, asked, chance):
         "distinct": [{"q": q, "distinct": year} for q in typed],
         "marks": [{"q": q, "attributesToHighlight": ["*"], "attributesToCrop": [text]} for q in typed],
         "page": [{"q": q, "offset": 200} for q in typed],
+        **{f"threshold_{n}": [{"q": " ".join(q.split()[:n]), "attributesToSearchOn": [text], "rankingScoreThreshold": (.3, .6, .8)[i % 3]} for i, q in enumerate(words)] for n in (1, 3)},
+        "some_fields": [{"q": q, "attributesToSearchOn": [text]} for q in words],
+        # Two words that very many documents have, so that many come out equal.
+        "some_fields_ties": [{"q": f"{a} {b}", "attributesToSearchOn": [text]} for a, b in zip(often, often[1:] + often[:1])],
         "boolean": [{"boolean": f"({' OR '.join(q.split()[:-1])}) NOT {q.split()[-1]}"} for q in words],
         "ask": [{"q": q} for q in words],
         "ask_filter": [{"q": q, "filter": f} for q, f in zip(words, since)],

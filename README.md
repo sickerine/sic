@@ -282,7 +282,7 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 </details>
 <!-- end -->
 
-sic c9d9038f, 28 December 2026, both on 8 cores. Elasticsearch was measured in one segment and in the 14 that its load leaves, and the better time of the two counts here. Its memory and disk are those of one segment. sic spreads a warm search over up to 8 cores. On a single one it still wins every median against one segment, and 12 of 13 against the better time: phrases of common words take 124 ms there, in 14 segments 72.
+sic c9d9038f, 28 December 2026, both on 8 cores. Elasticsearch was measured in one segment and in the 14 that its load leaves, and the better time of the two counts here. Its memory and disk are those of one segment. sic spreads a warm search over up to 8 cores. On a single one it still wins every median against one segment, and 12 of 13 against the better time: phrases of common words take 124 ms there, in 14 segments 72. The slow time, which 95 of 100 searches stay under, is ahead of one segment in all 13 kinds as well, but behind the 14, which Elasticsearch searches on several cores, in six: words joined by AND (6.95 ms against 5.63), groups of OR (13.2 against 12.6), NEAR/3 (27.8 against 18.2) and long searches for a review, ranked (34.6 against 20.7), only counted (15.4 against 14.7) or with a filter (29.3 against 18.7).
 
 With nothing in memory Elasticsearch leads in 9 of 13 kinds, most in NEAR, where sic reads five times as much from the disk. Those times come from 50 searches a kind, and all of *phrases of common words* from 12. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](bench/boolean.md). There are also the worst times, the slowest phrases and how all this was measured.
 
@@ -487,7 +487,7 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 
 ### At rest and with many clients
 
-1,000,000 Hacker News records, each server on 6 cores with 8 GB of memory and the clients on 2 others, medians of 5 rounds in turns. sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 28 December 2026. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers above, searched on 8 cores. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory.
+1,000,000 Hacker News records, each server on 6 cores with 8 GB of memory and the clients on 2 others, medians of 5 rounds in turns. sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 28 December 2026. These are short titles, so the answers a second can't be compared with those of the 10.3 million papers above, searched on 8 cores. *At rest* is a server that has loaded them, answered one search and waits. Its memory is what only it has, without files that the system keeps in memory. Most of Elasticsearch's is the 2 GB heap that it was given, which it takes whole when it starts.
 
 <!-- load -->
 | sic takes | than Meilisearch | than Elasticsearch |
@@ -496,8 +496,8 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 | memory at rest right after loading 1M records | **1.6× less** | **12× less** |
 | processor time at rest, a minute | **nothing** | **nothing** |
 | size of the program | **8.6× smaller** | **36× smaller** |
-| start to first answer | – | – |
-| the same, nothing in memory | – | – |
+| start to first answer | **12× faster** | **1,329× faster** |
+| the same, nothing in memory | **3.8× faster** | **289× faster** |
 | 4,000 silent connections | **8.3× less** | **5.8× less** |
 
 | sic answers a second | than Meilisearch | than Elasticsearch |
@@ -519,8 +519,8 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 | memory at rest right after loading 1M records | 360 MB | 2,780 MB | **224 MB** |
 | processor time at rest, a minute | 73.1 ms | 573 ms | **0.0 ms** |
 | size of the program | 356 MB | 1,503 MB | **41.6 MB** |
-| start to first answer | – | – | – |
-| the same, nothing in memory | – | – | – |
+| start to first answer | 120 ms | 13,294 ms | **10.0 ms** |
+| the same, nothing in memory | 218 ms | 16,487 ms | **57.0 ms** |
 | 4,000 silent connections | 54.7 MB | 38.6 MB | **6.62 MB** |
 
 | answers a second | Meilisearch | Elasticsearch | sic |
@@ -545,9 +545,9 @@ These are ordinary questions. Unusual ones can still be much slower than in Meil
 </details>
 <!-- end -->
 
-sic is ahead in every row that has numbers, but right after loading it holds 47 times as much memory as after a fresh start. That's still too much.
+sic is ahead in every row, but right after loading it holds 47 times as much memory as after a fresh start. That's still too much.
 
-Starting times are being measured again: Elasticsearch was held up by a question to a cloud that it doesn't run in.
+Starting times differ from the older ones in [bench/engines.md](bench/engines.md): the clock now starts with the program instead of the script's own preparations, and stops at the first search that finds something in 1,000,000 records, not at the first sign of life with 31,944.
 
 [bench/load.md](bench/load.md) says how it was measured and how to repeat it.
 
