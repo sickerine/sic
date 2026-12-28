@@ -56,7 +56,6 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 - several vectors that point the same way: Meilisearch's search for the nearest loses some of them, and different ones each time. With the varied vectors that `compare.py` makes this is rare: 2,880 searches among up to 450 documents found exactly the nearest, but in the 145,000 requests of two longer runs one search with a filter left out the nearest document, and found it when asked again. `--large` leaves vectors out;
 - `distinct` among documents with several vectors of an embedder: Meilisearch then ranks some by a vector that isn't their nearest, and which depends on `limit`;
 - `rankingScoreThreshold` with such documents: `totalHits` then depends on `hitsPerPage` in Meilisearch, 11 for one per page and 26 for sixty. With one vector each it doesn't;
-- a `_geoBoundingBox` whose top is below its bottom, after an `AND`: Meilisearch only refuses it if some document has what comes before the `AND`. sic always does;
 - dates before 1970 in filters of tasks: Meilisearch takes them for the far future, so that `beforeEnqueuedAt=1960-01-01` finds, cancels or deletes every task. In sic none is that old;
 - values of a field that could be sorted by, or was the `distinctAttribute` or in a ranking rule, or had `facetSearch: false`, before its values could be searched: Meilisearch's `/facet-search` finds none of them until documents are added;
 - `IS EMPTY` for such fields: Meilisearch finds no document with `[]` or `{}` there;
@@ -110,7 +109,8 @@ The tests named here count as failures in the scores.
 - When waiting uploads are too large for one batch, it may end at another upload: the limit counts documents without needless spaces and escapes in sic, and in Meilisearch with those inside nested values.
 - `GET /documents` with `sort`: Meilisearch leaves out the documents whose value is `""`, `null`, `[]`, `[""]` or `{}`, though it counts them in `total`. Its search with the same `sort` shows them. sic shows them in both.
 - `GET /documents` and `documents/fetch` sorted by a field in which a document has both numbers and texts, such as `[1, "x"]`: Meilisearch goes through the numbers and then through the texts, and lists that document in both, though it counts it once in `total`. Its search with the same `sort` shows it once. sic lists it once.
-- Deleting a document whose id is an empty string, which no document can have: Meilisearch's task fails with an internal error of its database. sic's succeeds and deletes nothing.
+- Deleting a document whose id is an empty string, which no document can have: Meilisearch's task fails with an internal error of its database, and deletes none of the others. sic's succeeds and deletes the others.
+- A number as the id of a document, such as `9e91`: the message that refuses it says `9.000000000000001e+91` in Meilisearch, which reads some numbers with a mistake in the last digit, and `9e+91` in sic.
 - `/logs/stream` refuses `"mode": "profile"`, which is about the inside of Meilisearch, and has no lines about the parts of a batch.
 - While the service for personalization is down, Meilisearch asks it again for weeks, and the search has no answer. sic shows the hits as they are once `searchCutoffMs` is over, as Meilisearch means to.
 - A task during which the server broke down twice fails in sic, so that it can't keep the server from starting. Meilisearch tries it at every start. Kills from outside don't count.
