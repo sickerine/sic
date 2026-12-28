@@ -14,7 +14,7 @@ const PARKED: u64 = 1 << 32
 priv const HEAD_TIME: u64 = 5_000_000_000
 
 /// What all threads share.
-pub struct App {
+struct App {
     pub options: Options
     pub queue: Queue
     pub places: Vec<Place>
@@ -55,8 +55,9 @@ pub struct App {
     busy: std.sync.Atomic<u64>
     /// How many connections there are.
     open: std.sync.Atomic<u64>
-    /// Rung when no quick thread is free and there may be too many searches.
+    /// Rung when no quick thread is free and there may be too many searches, and for `hurry` if it's `dozing` and has to look again.
     bell: std.sync.Channel<()>
+    dozing: std.sync.Atomic<u64>
 }
 
 /// The connections that have something set aside, by their sockets.
@@ -144,7 +145,7 @@ pub fn App.new(move options: Options, processors: u64 = 1) -> App needs { std.os
         options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Parking { all: Map.new() }), packed: Mutex.new(Packed {})
         questions: sic.bm25.Cache.new(), counted: sic.filter.Counted.new(), recent: move recent, tuned: Mutex.new([]), steering: Mutex.new(Steering {}), tally: Mutex.new(move tally), logs: Mutex.new(Logs { unsent: Pile.new(), own, unwritten: Pile.new() }), heard: std.sync.Atomic.new(0u64), unwritten: std.sync.Channel.new(1), told: Mutex.new(Told {})
         searches: std.sync.Atomic.new(0u64), waiting: std.sync.Atomic.new(0u64), room, line: Mutex.new(Crowd {}), standing: std.sync.Atomic.new(0u64)
-        quick: std.num.max(QUICK, processors), busy: std.sync.Atomic.new(0u64), open: std.sync.Atomic.new(0u64), bell: std.sync.Channel.new(1)
+        quick: std.num.max(QUICK, processors), busy: std.sync.Atomic.new(0u64), open: std.sync.Atomic.new(0u64), bell: std.sync.Channel.new(1), dozing: std.sync.Atomic.new(0u64)
     }
     app.logs.with({ all => app.listen(all) })
     move app
@@ -176,7 +177,10 @@ fn App.hang_up(app: App, move fd: std.os.Fd) needs { std.sys.Net } {
 }
 
 /// Has what's ready lined up if there may be too many searches.
-fn App.ring(app: App) { if app.open.load(.Relaxed) > app.room { let _ = app.bell.try_send(()) } }
+fn App.ring(app: App) { if app.open.load(.Relaxed) > app.room { let _ = app.bell.try_send(()) } else { app.rouse() } }
+
+/// Has `hurry` look again if it sleeps without an end.
+fn App.rouse(app: App) { if app.dozing.load(.SeqCst) == 1 { let _ = app.bell.try_send(()) } }
 
 /// Accepts connections until the listener fails.
 pub fn App.accept(app: App, socket: i32) needs { std.sys.Net, std.sys.Clock, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
@@ -214,12 +218,14 @@ priv fn ask_if_there(client: std.os.Fd) needs { std.os.Libc } fails { std.os.Err
 
 /// Sets a connection aside, and gives what to wait for.
 fn App.park(app: App, socket: i32, move p: Parked, write: bool) -> Watch {
+    let timed = p.due is .Some(_)
     let number = app.parked.with({ mut parking =>
         parking.last = (parking.last + 1) & 0x3fff_ffff
         p.number = parking.last
         parking.all.insert(socket.to_u64(), move p)
         parking.last
     })
+    if timed { app.rouse() }
     Watch { socket, tag: socket.to_u64() | PARKED | number << 33, write }
 }
 
@@ -264,7 +270,7 @@ fn has_more(socket: i32) -> bool needs { std.sys.Net } {
 priv enum Next { Wait { watch: Watch }, Elsewhere, Close }
 
 /// A quick thread's work. It doesn't return.
-pub fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
+fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.KqueueSys, std.os.EpollSys } {
     let rx = std.bytes.Bytes.with_capacity(READ)
     let out = std.bytes.Bytes.with_capacity(READ)
     let desk = Desk.new(false)
@@ -396,7 +402,7 @@ priv fn App.turn(app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move
 fn Head.quick_end(h: Head) -> Option<u64> { if h.chunked || h.packed || h.length > QUICK_BODY { .None } else { .Some(h.size + h.length) } }
 
 /// Leaves a connection to a patient thread, from the request that begins at `at`. A whole search counts as one that waits, and has since then.
-priv fn App.hand_over(app: App, fd: std.os.Fd, socket: i32, at: u64, since: Option<u64>, patient: std.sync.Sink<Job>, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Next needs { std.sys.Net, std.sys.Clock } {
+priv fn App.hand_over(app: App, fd: std.os.Fd, socket: i32, at: u64, since: Option<u64>, patient: std.sync.Sink<Job>, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Next needs { std.sys.Net } {
     rx.consume(at)
     if !send(fd, mut out) { return .Close }
     if since is .Some(_) { let _ = app.waiting.fetch_add(1, .Relaxed) }
@@ -487,7 +493,7 @@ priv fn arrival_of(app: App, e: sic.tasks.Engine, move rx: std.bytes.Bytes) -> O
 fn App.page_of(app: App, head: Head, lines: [u8]) -> Page { match app.door(head.method, lines[head.path.from..head.path.to]) { .Some(door) => door.page, .None => .Home } }
 
 /// What a thread keeps from one request to the next.
-pub struct Desk {
+struct Desk {
     priv patient: bool
     priv today: Today
     priv answer: Answer
@@ -509,7 +515,7 @@ priv fn Desk.write(mut d: Desk, app: App, r: Request, begun: Begun, mut out: std
 }
 
 /// Answers a request that's all there.
-priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, r: Request, begun: Begun, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock } {
+priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, r: Request, begun: Begun, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     d.answer.clear()
     app.answer(e, r, mut d.answer)
     // The thread that takes it over begins anew.
