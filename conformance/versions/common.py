@@ -124,6 +124,13 @@ class Server(Engine):
         except ValueError:
             return reply.status, raw.decode(errors="replace")
 
+    def wait_for(self, seconds):
+        """How long an answer may take from now on."""
+        self.patience = seconds
+        if self.link:
+            self.link.close()
+            self.link = None
+
     def do(self, method, path, body=None, patience=600):
         """Sends a task and waits until it's done. Returns it."""
         status, task = self.ask(method, path, body)
@@ -192,7 +199,9 @@ def told(summary):
         ways = [k for k in ("boolean", "distinct", "rankingScoreThreshold") if k in fault.get("search", {})]
         kinds[", ".join([*([fault["what"]] if isinstance(fault["what"], str) else fault["what"]), *(f"with {k}" for k in ways)])].append(fault)
     lines = [f"{part}: {small(summary[part], 200)}" for part in summary if part not in ("counts", "faults", "notes", "rounds")]
-    lines += [f"{n:>9,}  {what}" for what, n in sorted(summary["counts"].items())]
+    counts = summary["counts"]
+    lines += [f"{n:>9,}  {what}" for what, n in sorted(counts.items()) if not what.startswith("ms ")]
+    lines += [f"{n:>9,}  {what}, {counts[what.replace(' old ', ' new ')]:,} of the new" for what, n in sorted(counts.items()) if what.startswith("ms of the old")]
     lines.append(f"{len(summary['faults'])} FAULTS" if summary["faults"] else "no faults")
     for what, faults in sorted(kinds.items(), key=lambda kind: -len(kind[1])):
         lines.append(f"{len(faults):>9,}  {what[:200]}\n           {small({k: v for k, v in faults[0].items() if k not in ('what', 'settings')}, 500)}")
@@ -202,7 +211,8 @@ def told(summary):
 
 def work_through(args, name, head, tasks, one):
     """Runs one(*task) for all, some at a time, and writes WORK/NAME-OLD-NEW.json and the same as a short .txt anew after each, so that a
-    job which is cut short leaves what it has, and goes on there when it's started again. A result has `counts`, `faults` and `notes`."""
+    job which is cut short leaves what it has, and goes on there when it's started again. A result has `counts`, `faults` and `notes`,
+    and may have `lines`, which are added to a .jsonl."""
     out, began = args.work / f"{name}-{short(head['old'])}-{short(head['new'])}", time.time()
     summary = {**head, "rounds": [], "done": "", "seconds": 0, "counts": {}, "faults": [], "notes": []}
     if Path(f"{out}.json").exists():
@@ -236,6 +246,9 @@ def work_through(args, name, head, tasks, one):
                 summary["counts"][key] = max(summary["counts"].get(key, 0), value) if most else summary["counts"].get(key, 0) + value
             summary["faults"] += got["faults"]
             summary["notes"] += got["notes"]
+            if got.get("lines"):
+                with open(f"{out}.jsonl", "a") as f:
+                    f.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in got["lines"])
             summary["rounds"].append(waits[job])
             write()
             print(f"{n} of {len(left)}: {waits[job]}, {len(got['faults'])} faults", flush=True)

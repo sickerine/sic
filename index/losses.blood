@@ -1,0 +1,142 @@
+namespace sic.index
+
+// Removed rows stay in the lists of words until their segment is joined with others. To know how many of a long list are
+// removed takes going through it, so what a question counted is kept, and the next ones only look for the rows that were
+// removed since then. It's all in memory and may be missing.
+
+/// How many rows of a list, known by its place, were removed when `by` of the segment's rows were.
+@derive(Copy)
+struct Loss { list: u64 = 0, rows: u32 = 0, by: u32 = 0 }
+
+/// What questions counted in a segment. Takes up to 3 bytes for 16 documents.
+struct Losses {
+    segment: u64
+    // Each list has two places next to each other. A new one takes the first and moves what was there to the second.
+    lists: Vec<Loss>
+    // The rows that were removed last, in the order of commits, and how many were removed before them.
+    rows: Vec<u32> = []
+    before: u32
+    // So many of these, from the first on, are in no order. Nobody had asked yet, and they were all that was removed.
+    together: u32 = 0
+}
+
+/// Lists with no more rows than this are counted each time.
+const SHORT_LIST: u64 = 1024
+
+/// How many lists and how many removed rows are kept for so many documents. No list has more blocks, and to look for a row
+/// takes as long as to go through a block.
+priv fn kept(docs: u32) -> u64 { docs.to_u64() / POSTING_BLOCK }
+
+fn Losses.place(l: Losses, list: u64) -> u64 { (list.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) % (l.lists.len() / 2) * 2 }
+
+priv fn Losses.find(l: Losses, list: u64) -> Option<u64> {
+    let i = l.place(list)
+    for k in i..i + 2 { if l.lists[k].by != 0 && l.lists[k].list == list { return .Some(k) } }
+    .None
+}
+
+/// Adds the rows that were removed after `from` others until `by` were, unless there are `most` or more or it isn't known.
+fn Losses.since(l: Losses, from: u32, by: u32, most: u64, mut rows: Vec<u32>) -> bool {
+    let sure = l.before + l.together
+    if from > by || by < sure || from < sure && (from != 0 || l.before != 0) || (by - from).to_u64() >= most { return false }
+    for row in l.rows[(from - l.before).to_u64()..(by - l.before).to_u64()] { rows.push(row) }
+    true
+}
+
+/// What was counted in a list, if that helps when `by` rows are removed. Adds the rows that were removed after it to `since`,
+/// unless there are `most` or more. Nobody has to count a list from before anything was removed.
+fn Losses.known(l: Losses, list: u64, by: u32, most: u64, mut since: Vec<u32>) -> Option<u64> {
+    if l.find(list) is .Some(k) {
+        let x = l.lists[k]
+        if x.by == by || l.since(x.by, by, most, mut since) { return .Some(x.rows.to_u64()) }
+    }
+    if l.since(0, by, most, mut since) { .Some(0) } else { .None }
+}
+
+fn Losses.keep(mut l: Losses, x: Loss) {
+    if l.find(x.list) is .Some(k) {
+        // A question that began before the last commit knows less.
+        if l.lists[k].by < x.by { l.lists[k] = x }
+        return
+    }
+    let i = l.place(x.list)
+    l.lists[i + 1] = l.lists[i]
+    l.lists[i] = x
+}
+
+/// Takes in what a commit removed from the segment.
+fn Losses.follow(mut l: Losses, old: Piece, new: Piece) {
+    if old.removed == new.removed { return }
+    if !new.lost_since(old, mut l.rows) {
+        l.rows.clear()
+        l.before = new.removed
+        l.together = 0
+        return
+    }
+    let most = kept(new.docs)
+    if l.rows.len() > most {
+        let extra = std.num.max(l.rows.len() - most, l.together.to_u64())
+        l.rows = l.rows[extra..].to_vec()
+        l.before += extra.to_u32()
+        l.together = 0
+    }
+}
+
+/// Takes in what a commit removed, and forgets the segments that it did away with.
+fn follow(mut all: Vec<Losses>, old: Manifest, new: Manifest) {
+    all.retain { l => new.pieces.any({ p => p.id == l.segment }) }
+    for i in 0..all.len() {
+        let id = all[i].segment
+        if old.pieces.find_index({ p => p.id == id }) is .Some(a) && new.pieces.find_index({ p => p.id == id }) is .Some(b) {
+            all[i].follow(old.pieces[a], new.pieces[b])
+        }
+    }
+}
+
+/// What questions counted in a segment, from now on if nobody did before. Nothing if it was joined with others since.
+fn Pool.losses_in(mut p: Pool, segment: u64) -> Option<u64> {
+    if p.losses.find_index({ l => l.segment == segment }) is .Some(i) { return .Some(i) }
+    let i = p.info.pieces.find_index({ a => a.id == segment })?
+    let (docs, removed) = (p.info.pieces[i].docs, p.info.pieces[i].removed)
+    let l = Losses { segment, lists: Vec.filled<Loss>(std.num.max(2, kept(docs) & ~1u64), Loss {}), before: removed }
+    if removed.to_u64() <= kept(docs) {
+        for k in 0..p.info.pieces[i].dead.len() {
+            let bits = p.info.pieces[i].dead[k]
+            while bits != 0 {
+                l.rows.push((k * 64 + bits.trailing_zeros()).to_u32())
+                bits &= bits - 1
+            }
+        }
+        l.together = l.rows.len().to_u32()
+        l.before = removed - l.together
+    }
+    p.losses.push(l)
+    .Some(p.losses.len() - 1)
+}
+
+/// The rows that were removed after the first `from`, unless there are `most` or more or it isn't known.
+pub fn Segment.removed_since(s: Segment, from: u32, most: u64) -> Option<Vec<u32>> {
+    let .Some(pool) = s.pool else { return .None }
+    let rows: Vec<u32> = []
+    let known: bool = Shared.with_mutex(pool) { mut p =>
+        if p.losses_in(s.id) is .Some(i) { p.losses[i].since(from, s.removed_rows, most, mut rows) } else { false }
+    }
+    if known { .Some(rows) } else { .None }
+}
+
+/// How many rows of a list are removed.
+fn Segment.lost(s: Segment, l: List) -> u64 {
+    if !s.has_deletions() { return 0 }
+    let .Some(pool) = s.pool else { return l.gone(s) }
+    if l.df <= SHORT_LIST { return l.gone(s) }
+    let since: Vec<u32> = []
+    let known: Option<u64> = Shared.with_mutex(pool) { mut p =>
+        if p.losses_in(s.id) is .Some(i) { p.losses[i].known(l.docs, s.removed_rows, l.blocks(), mut since) } else { .None }
+    }
+    if known is .Some(n) && since.is_empty() { return n }
+    let n = if known is .Some(before) { before + l.count_of(s, since) } else { l.gone(s) }
+    Shared.with_mutex(pool) { mut p =>
+        if p.losses_in(s.id) is .Some(i) { p.losses[i].keep(Loss { list: l.docs, rows: n.to_u32(), by: s.removed_rows }) }
+    }
+    n
+}
