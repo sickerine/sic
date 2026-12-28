@@ -2,11 +2,18 @@
 """Turns OpenAlex works (https://docs.openalex.org) into documents Meilisearch accepts.
 
     openalex.py OUT WORKS.gz...
+    openalex.py --sample RECORDS OUT
 
 Everything is kept. The id loses its address, since keys can't hold a slash, and the abstract becomes text:
 as OpenAlex sends it, every word is a field name. Records are taken from the files in turn, 100,000 to a file.
+
+With --sample it first downloads files of OpenAlex's free snapshot, picked by chance until they have so many records,
+and deals their records out to packed files of about 100,000. 10,000,000 gives the 10,300,310 papers of elasticsearch.md
+and boolean.md: 29 files, 12 GB to download. That's with the snapshot of 14 October 2026; a later one has other files.
 """
-import gzip, itertools, json, os, sys
+import concurrent.futures, gzip, itertools, json, os, random, sys, urllib.request
+
+PLACE = "https://openalex.s3.amazonaws.com/"
 
 
 def document(line):
@@ -18,13 +25,68 @@ def document(line):
     return json.dumps(work, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
-out, sources = sys.argv[1], [gzip.open(f) for f in sys.argv[2:]]
-os.makedirs(out, exist_ok=True)
-lines = (line for group in itertools.zip_longest(*sources) for line in group if line)
-for n in itertools.count():
-    part = list(itertools.islice(lines, 100_000))
-    if not part:
-        break
-    with open(f"{out}/{n:04}.ndjson", "w") as f:
-        f.writelines(map(document, part))
-    print(n, flush=True)
+def convert(out, files):
+    sources = [gzip.open(f) for f in files]
+    lines = (line for group in itertools.zip_longest(*sources) for line in group if line)
+    for n in itertools.count():
+        part = list(itertools.islice(lines, 100_000))
+        if not part:
+            break
+        with open(f"{out}/{n:04}.ndjson", "w") as f:
+            f.writelines(map(document, part))
+        print(n, flush=True)
+
+
+def pick(records):
+    """Files with at least so many records together. A file's chance grows with its records."""
+    with urllib.request.urlopen(PLACE + "data/jsonl/works/manifest.json") as f:
+        listed = json.load(f)
+    pool = [f for f in listed["files"] if f["meta"]["record_count"]]
+    random.seed(7)
+    picked, n = [], 0
+    while n < records:
+        file = random.choices(pool, [f["meta"]["record_count"] for f in pool])[0]
+        pool.remove(file)
+        picked.append(file)
+        n += file["meta"]["record_count"]
+    print(f"snapshot of {listed['date']}: {len(picked)} files, {n:,} records, {sum(f['meta']['content_length'] for f in picked) / 1e9:.1f} GB", flush=True)
+    return picked, n
+
+
+def deal(out, i, file, shards):
+    """Downloads a file and adds its records to the packed files, some to each."""
+    raw = f"{out}/{i}.part"
+    urllib.request.urlretrieve(file["url"].replace("s3://openalex/", PLACE).replace("=", "%3D"), raw)
+    chance, parts = random.Random(i), [[] for _ in range(shards)]
+
+    def write():
+        for n, part in enumerate(parts):
+            if part:
+                # A gzip file may have several parts. Added at once, those of different processes don't mix.
+                packed = gzip.compress("".join(part).encode("utf-8", "surrogatepass"), 6)
+                with open(f"{out}/{n:04}.ndjson.gz", "ab", buffering=0) as f:
+                    assert f.write(packed) == len(packed)
+                part.clear()
+
+    with gzip.open(raw) as lines:
+        for n, line in enumerate(lines, 1):
+            parts[chance.randrange(shards)].append(document(line))
+            if n % 40_000 == 0:
+                write()
+    write()
+    os.remove(raw)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--sample":
+        records, out = int(sys.argv[2]), sys.argv[3]
+        os.makedirs(out)
+        files, n = pick(records)
+        with concurrent.futures.ProcessPoolExecutor(min(12, os.cpu_count())) as pool:
+            jobs = [pool.submit(deal, out, i, f, max(1, records // 100_000)) for i, f in enumerate(files)]
+            for done, job in enumerate(concurrent.futures.as_completed(jobs), 1):
+                job.result()
+                print(f"{done} of {len(files)}", flush=True)
+    else:
+        os.makedirs(sys.argv[1], exist_ok=True)
+        convert(sys.argv[1], sys.argv[2:])
