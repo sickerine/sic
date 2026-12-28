@@ -124,6 +124,13 @@ class Server(Engine):
         except ValueError:
             return reply.status, raw.decode(errors="replace")
 
+    def wait_for(self, seconds):
+        """How long an answer may take from now on."""
+        self.patience = seconds
+        if self.link:
+            self.link.close()
+            self.link = None
+
     def do(self, method, path, body=None, patience=600):
         """Sends a task and waits until it's done. Returns it."""
         status, task = self.ask(method, path, body)
