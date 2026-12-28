@@ -126,7 +126,7 @@ def race(a):
     else:
         program, about = versions().program(SIC, pathlib.Path(a.folder))
     groups = limited()
-    how = {"commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "limited": groups}
+    how = {"commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "rates": a.rates, "limited": groups}
     path = f"{a.folder}/results.jsonl"
     lines = [json.loads(line) for line in open(path)] if os.path.exists(path) else []
     if not lines:
@@ -190,7 +190,7 @@ def race(a):
             os.sync()
             s = a.seconds
             ended, said = called([*front, "run", engine, store, f"{a.folder}/shop", str(a.products), "--parts", "most", "both", "--most", str(max(3, s // 3)), "--hold", str(s),
-                                  "--seconds", str(s), "--rates", "1000", "--batch", "100", "--senders", "4", "--connections", "4", "--window", "1000",
+                                  "--seconds", str(s), "--rates", *map(str, a.rates), "--batch", "100", "--senders", "4", "--connections", "4", "--window", "1000",
                                   *(["--refresh", refresh] if refresh else [])], a.limit, env, log)
             note(round=r, name=name, ended=ended, result=said)
     shutil.rmtree(f"{stores}/now", ignore_errors=True)
@@ -217,13 +217,16 @@ def summary(a, lines, last=False):
            f"sic {head['how']['commit'] or head['how']['sic']}, Meilisearch 1.60.1, Elasticsearch 9.5.5, in turns on one machine, {max((x['round'] for x in runs), default=0)} rounds. "
            "The middle of the rounds, with the lowest and highest.", ""]
     out += [f"- {k}: {json.dumps(v) if isinstance(v, dict) else v}" for k, v in head["machine"].items()]
-    out += ["", f"## With 1,000 changes and 100 searches a second, for {head['how']['seconds']} seconds", "",
-            "| | visible, half within, ms | 99 of 100 within, ms | changes looked at | written per change, bytes | searches, 99 of 100 within, ms | most memory, MB |", "|---|---:|---:|---:|---:|---:|---:|"]
     by = {name: [x["result"] for x in runs if x["name"] == name and x["result"]] for *_, name in RUNS}
-    for name, rs in by.items():
-        both = [r["both"][0] for r in rs if r.get("both")]
-        if both:
-            out.append(f"| {name} | {middle([b['visible'].get('p50') for b in both], '{:,.1f}')} | {middle([b['visible'].get('p99') for b in both], '{:,.0f}')} | {sum(b['visible']['of'] for b in both):,} | "
+    for rate in head["how"]["rates"]:
+        out += ["", f"## With {rate:,} changes and 100 searches a second, for {head['how']['seconds']} seconds", "",
+                "| | visible, half within, ms | 99 of 100 within, ms | changes looked at | seconds behind at most | written per change, bytes | searches, 99 of 100 within, ms | most memory, MB |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|"]
+        for name, rs in by.items():
+            both = [b for r in rs for b in r.get("both", []) if b["a second"] == rate]
+            if not both:
+                continue
+            out.append(f"| {name} | {middle([b['visible'].get('p50') for b in both], '{:,.1f}')} | {middle([b['visible'].get('p99') for b in both], '{:,.0f}')} | {sum(b['visible']['of'] for b in both):,} | {middle([b['most behind'] / rate for b in both], '{:,.1f}')} | "
                        f"{middle([b['written until done'] / b['changes'] for b in both])} | {middle([b['searches']['all'].get('p99') for b in both], '{:,.1f}')} | {middle([r['memory'] / 1e6 for r in rs if 'memory' in r])} |")
     out += ["", "*Visible* is from sending a change until a search shows the new number. The memory is without cached files.", "", "## Changes a second, without searches", "",
             "| | most | keeps up: never more than 5 s behind | keeps up by the rule before: at most 1 s behind at the end |", "|---|---:|---:|---:|"]
@@ -231,7 +234,13 @@ def summary(a, lines, last=False):
         if any("most" in r for r in rs):
             out.append(f"| {name} | {middle([r['most']['a second'] for r in rs if 'most' in r])} | {middle([highest(r, 'held') for r in rs])} | {middle([highest(r, 'one second at the end') for r in rs])} |")
     out += ["", "Rates of 90, 70, 50 and 30% of the most were tried, from the highest down; 0 means that none of them was held. The rule with five seconds was chosen after first results had been seen: by the "
-            "one before, Meilisearch, which does many changes together, held none of the rates tried on it. So both are here.", "", "## Were they right?", ""]
+            "one before, Meilisearch, which does many changes together, held none of the rates tried on it. So both are here.", ""]
+    clients = [(p["clients"], x["name"]) for x in runs if x["result"] for p in [x["result"].get("most", {}), *x["result"].get("held", []), *x["result"].get("both", [])] if "clients" in p]
+    if clients:
+        busy, busiest = max(clients, key=lambda c: c[0]["busy"]), max(clients, key=lambda c: c[0]["busiest"])
+        out += [f"The clients had {busy[0]['cores']} cores and used at most {busy[0]['busy']:.0%} of them ({busy[1]}). The busiest of their processes used {busiest[0]['busiest']:.0%} of a core ({busiest[1]}). "
+                f"They held at most {max(c['memory'] for c, _ in clients) / 1e9:.1f} GB.", ""]
+    out += ["## Were they right?", ""]
     bad = [x for x in runs if x["ended"] != 0 or not x["result"] or x["result"].get("wrong") != 0]
     out += [f"- {x['name']}, round {x['round']}: ended with {x['ended']}, wrong answers: {(x['result'] or {}).get('wrong', 'not compared')}" for x in bad]
     out.append(f"{len(runs) - len(bad)} of {len(runs)} runs ended well, with 0 wrong of 304 comparisons each.")
@@ -249,6 +258,7 @@ def main():
     p.add_argument("what", choices=["fetch", "race"]), p.add_argument("folder", type=os.path.abspath)
     p.add_argument("--products", type=int, default=500_000), p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--seconds", type=int, default=60, help="how long each part lasts. Less than 60 is only good for trying")
+    p.add_argument("--rates", type=int, nargs="*", default=[1000], help="changes a second beside the searches, one part for each")
     p.add_argument("--limit", type=int, default=900, help="seconds that one run may take, and a third of what a load may")
     p.add_argument("--hours", type=float, default=3.7, help="no run is begun that might not end within this")
     p.add_argument("--only", nargs="*", choices=["sic", "meilisearch", "elasticsearch"])

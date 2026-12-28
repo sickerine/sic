@@ -161,12 +161,24 @@ class Tasks:
         return self.http.ask("GET", f"/indexes/docs/documents/{k}")
 
 
+# By themselves both take two thirds of the machine's memory for indexing, whatever this is allowed. So it's two thirds of that.
+ROOM = ["--max-indexing-memory", f"{machine.MEMORY * 2 // 3 >> 20}MiB"]
+
+
 class Meili(Tasks, Meilisearch):
     program = os.environ.get("MEILISEARCH", Meilisearch.program)
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.command += ROOM
 
 
 class Own(Tasks, Sic):
     program = os.environ.get("SIC", Sic.program)
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.command += ROOM
 
 
 ENGINES = {"elasticsearch": Lucene, "meilisearch": Meili, "sic": Own}
@@ -177,9 +189,9 @@ CORES = sorted(os.sched_getaffinity(0))
 
 
 def cores():
-    """The server gets three quarters of the cores this was given, the clients the rest."""
+    """The server gets three quarters of the cores this was given, the clients the rest, or as many as CLIENTS says."""
     all = CORES
-    n = max(1, len(all) // 4)
+    n = int(os.environ.get("CLIENTS", 0)) or max(1, len(all) // 4)
     return set(all[:-n] or all), set(all[-n:])
 
 
@@ -412,15 +424,36 @@ def prober(engine, a, table, begin, seconds, out):
 LATE = 5
 
 
+def timed(what, args, more, out):
+    """One client, which says in the end how many seconds of processor time it took."""
+    began = time.process_time()
+    what(*args, **more)
+    out.put(time.process_time() - began)
+
+
+def held_by(processes):
+    """Bytes of memory these have together, each page counted once."""
+    total = 0
+    for p in processes:
+        try:
+            total += sum(int(line.split()[1]) << 10 for line in open(f"/proc/{p.pid}/smaps_rollup") if line.startswith("Pss:"))
+        except OSError:
+            pass
+    return total
+
+
 def phase(engine, a, table, questions, seconds, rate=None, updates=True, searches=False, probe=False, most=None):
     begin, sent, out = now() + 0.3, mp.Value("q", 0), {k: mp.Queue() for k in "usp"}
-    jobs = []
-    if updates:
-        jobs += [("u", mp.Process(target=many_senders, args=(engine, i, a.senders, a, table, rate, seconds, begin, sent, most), kwargs={"out": out["u"]})) for i in range(a.senders)]
-    if searches:
-        jobs += [("s", mp.Process(target=searcher, args=(engine, i, a, questions, begin, seconds, out["s"]))) for i in range(a.clients)]
+    jobs, spent, memory = [], mp.Queue(), 0
+
+    def client(kind, what, *args, **more):
+        jobs.append((kind, mp.Process(target=timed, args=(what, args, more, spent))))
+    for i in range(a.senders if updates else 0):
+        client("u", many_senders, engine, i, a.senders, a, table, rate, seconds, begin, sent, most, out=out["u"])
+    for i in range(a.clients if searches else 0):
+        client("s", searcher, engine, i, a, questions, begin, seconds, out["s"])
     if probe:
-        jobs.append(("p", mp.Process(target=prober, args=(engine, a, table, begin, seconds, out["p"]))))
+        client("p", prober, engine, a, table, begin, seconds, out["p"])
     cpu, b, http = engine.group.cpu(), written(engine), Http(engine.port, engine.headers)
     for _, j in jobs:
         j.start()
@@ -428,6 +461,8 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
     wait_until(begin)
     while updates and now() < begin + seconds:
         time.sleep(1)
+        if not memory and now() > begin + seconds * 0.8:
+            memory = held_by([mp.current_process(), *(j for _, j in jobs)])
         # Changes that were due but aren't done.
         due = min(now() - begin, seconds) * rate if rate else sent.value
         behind.append(round(due - sent.value + engine.waiting(http) * a.batch))
@@ -441,6 +476,8 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
     for _, j in jobs:
         j.join()
     over = now()
+    took = [spent.get() for _ in jobs]
+    result["clients"] = {"cores": len(cores()[1]), "busy": round(sum(took) / (over - begin) / len(cores()[1]), 3), "busiest": round(max(took) / (over - begin), 3), "memory": memory}
     while engine.waiting(http):
         time.sleep(0.002)
     if updates:
