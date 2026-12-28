@@ -174,7 +174,15 @@ class Server(Engine):
         return most
 
     def traps(self):
-        return [line.strip()[:300] for line in self.log().splitlines() if "trap" in line or "panic" in line]
+        """What stopped a thread, each with the functions that led there."""
+        found = []
+        for line in self.log().splitlines():
+            if called := re.match(r"\s+#\d+ (\S+)", line):
+                if found and len(found[-1]) < 900:
+                    found[-1] += " < " + called[1].rpartition("_sic.")[2]
+            elif "trap" in line or "panic" in line:
+                found.append(line.strip()[:300])
+        return found
 
     def kill(self):
         works = self.works()

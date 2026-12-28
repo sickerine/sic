@@ -373,6 +373,14 @@ def damages(seed, work, here, new, seconds, counts, faults, notes):
                 note("a thread stopped", about, log=server.traps()[:3])
         except Exception as error:
             note("a request without an answer", about, error=small(repr(error)), log=server.traps()[:3])
+            # What comes next is about new documents, not about the search that stopped it.
+            server.kill()
+            try:
+                server = Server(new, trial, patience=30)
+            except SystemExit as error:
+                faults.append({**about, "what": "doesn't start again after a request without an answer", "error": str(error)[-600:], "folder": keep(trial, work, name)})
+                continue
+        stopped = len(server.traps())
         # Whatever is damaged, it goes on with new documents, or says why not.
         try:
             for step in more[1:]:
@@ -380,7 +388,7 @@ def damages(seed, work, here, new, seconds, counts, faults, notes):
                 if done["status"] != "succeeded":
                     note("a later task failed", about, says=small(done["error"]))
         except Exception as error:
-            faults.append({**about, "what": "takes no documents anymore", "error": small(repr(error)), "log": server.traps()[:5], "folder": keep(trial, work, name)})
+            faults.append({**about, "what": "takes no documents anymore", "error": small(repr(error)), "log": server.traps()[stopped:][:5], "folder": keep(trial, work, name)})
         if sorted(f.name for f in (trial / "data/indexes").iterdir()) != before:
             faults.append({**about, "what": "an index vanished", "folder": keep(trial, work, name)})
         server.kill()
