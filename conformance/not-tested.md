@@ -126,7 +126,7 @@ In what the server itself does:
 - `schedule_snapshot = -5` in the configuration file is refused. Meilisearch starts.
 - A folder of data in which nobody may make files is taken if the files in it can be written. Meilisearch doesn't start.
 - Ending: sic ends with 0 after a SIGTERM, not by the signal.
-- The log has the lines of Meilisearch about requests, their errors, batches of tasks and what failed in them. It doesn't have the others, such as those about the threads of the server, about finding a primary key, or any at the levels `DEBUG` and `TRACE`.
+- The log has the lines of Meilisearch about requests, their errors, batches of tasks and what failed in them. It doesn't have the others, such as those about the threads of the server, about finding a primary key, or any at the levels `DEBUG` and `TRACE`. Control characters that a client sent are always written as escapes. Meilisearch writes a tab and U+0080 to U+009F in a user agent as they are, and those in an error that repeats what was sent, where sic leaves only tabs and line breaks.
 - On macOS, when a few dozen clients take answers of nearly 100 MB at the same time, the kernel runs out of buffers and doesn't say how much of an answer it took. sic closes the connection then, since going on could garble the answer.
 - `/mcp`: the tools are described in other words and without `inlineRule`, and the last digits of a number may differ.
 - `writeChannelCongestion` in the statistics of a batch is there when documents were written, always without waits. Meilisearch also has it for a change of settings that makes it index again.
