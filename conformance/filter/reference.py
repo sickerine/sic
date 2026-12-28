@@ -2,10 +2,14 @@
 import http.client
 import json
 import shutil
-import socket
 import subprocess
+import sys
 import tempfile
 import time
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from engine import free_port  # noqa: E402
 
 KEY = "a-key-for-nothing-else"
 
@@ -13,9 +17,7 @@ KEY = "a-key-for-nothing-else"
 class Reference:
     def __init__(self, binary, work=None, threads=2):
         self.dir = tempfile.mkdtemp(prefix="reference-", dir=work)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         self.process = subprocess.Popen(
             [binary, "--db-path", self.dir + "/data", "--dump-dir", self.dir + "/dumps", "--snapshot-dir", self.dir + "/snapshots",
              "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--master-key", KEY, "--max-indexing-threads", str(threads), "--experimental-allowed-ip-networks", "any"],
