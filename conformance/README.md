@@ -6,7 +6,7 @@ Four ways to find out how close a program is to Meilisearch 1.60.1. All take the
 |---|---|---|
 | `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1179 of 1179, 2 minutes |
 | `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
-| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#what-each-can-do), an hour |
+| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#clients-that-work-unchanged), an hour |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no new differences |
 
 They need Python 3.9, git, and `cargo` (for `run.sh`), Node and `pnpm` (for `js.py`) or Docker Desktop (for `clients.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
@@ -68,6 +68,10 @@ It holds that many uploads open that send a little at a time, and answers that a
     server/overload.py BINARY --clients 200 --waiting 5
 
 It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same. When they come and how many there are differs, see not-tested.md.
+
+    server/parked.py BINARY
+
+It holds up the disk while many more uploads wait for it than there are threads, plainly and with TLS. Nobody may hear of a task before it's safe, and everything else has to be answered meanwhile. Then some clients hang up, the disk refuses or is full, or the server is killed or stopped, after which everyone has to have heard of their own task and every task that was promised has to be there. It runs on Linux and needs `cc`, `openssl`, `unshare` and `nsenter`.
 
 ## HTTPS
 
