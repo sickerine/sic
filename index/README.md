@@ -331,8 +331,9 @@ column means no counts. So does a file that's gone or doesn't fit its checksum: 
 shared files it doesn't keep the index from opening, and it's made again.
 
 Removed rows stay in the counts. A search takes off those that have the beginning, and
-counts for itself once more than 1/64 of the rows are removed. A segment that's written
-once more because the filterable fields changed keeps the counts of all other fields.
+counts for itself once more than 1/64 of the rows are removed. It also does if facets come
+in the order of their counts and documents can have several values of one, since the order of equally
+frequent values then depends on the documents. A segment that's written once more because the filterable fields changed keeps the counts of all other fields.
 
 Counting takes one processor, and at most 59 MB for a segment of 9.9 million papers. It asks
 `pending` every few milliseconds. The server lets it wait there while a search runs, and ends
