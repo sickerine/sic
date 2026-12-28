@@ -17,14 +17,14 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 | `--upgrade-db` | does nothing: sic opens the data of its older versions as it is |
 | `--experimental-reduce-indexing-memory-usage` | does nothing: use `--max-indexing-memory` |
 | `--no-analytics` | does nothing: sic never sends any |
-| `MEILI_EXPERIMENTAL_DSR_FUEL_…` | does nothing: the limits are Meilisearch's usual ones |
 | `--ssl-cert-path`, `--ssl-key-path` | turn on HTTPS, with TLS 1.3 only, see [below](#https) |
 | `--ssl-resumption`, `--ssl-tickets`, `--ssl-ocsp-path` | do nothing: each connection agrees on its encryption anew |
 | `--ssl-auth-path`, `--ssl-require-auth` | sic can't check who a client is by its certificate, and refuses to start with them |
 | `--s3-…`, `--experimental-s3-…` | aren't there yet, and sic refuses to start with them |
 
-What does nothing is named at the start if it was given, except `--no-analytics`. [options.blood](options.blood) has
-them all, [config.blood](config.blood) reads the file, and [greeting.blood](greeting.blood) has the text at the start.
+What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
+`MEILI_` and isn't known. [options.blood](options.blood) has them all,
+[config.blood](config.blood) reads the file, and [greeting.blood](greeting.blood) has the text at the start.
 
 The log goes to the standard error output, a line for each request and each batch of tasks, in Meilisearch's words
 ([logs.blood](logs.blood)). Threads that answer only leave the head of the request and how it went in memory. The

@@ -244,8 +244,12 @@ def starts(meilisearch):
     yield Start("a variable nobody knows", env={"MEILI_NO_SUCH_THING": "1"})
     yield Start("a bad variable", env={"MEILI_LOG_LEVEL": "loud"})
     yield Start("a bad variable and a good flag", ["--log-level=warn"], env={"MEILI_LOG_LEVEL": "loud"})
-    for v in ["10", "0", "ten"]:
-        yield Start(f"rules' fuel {v}", env={"MEILI_EXPERIMENTAL_DSR_FUEL_WORD_FUEL": v})
+    for name, most in [("MAX_COUNTED_WORDS", 255), ("WORD_FUEL", 2**32 - 1), ("MAX_ACTIVE_RULES", 2**32 - 1), ("MAX_PIN_ACTIONS", 2**32 - 1), ("MAX_SCALE_ACTIONS", 255), ("SCALE_FUEL", 255), ("FILTER_FUEL", 2**32 - 1),
+                       ("FILTER_OR_FUEL", 65535), ("FILTER_AND_FUEL", 65535), ("FILTER_DEPTH_FUEL", 255)]:
+        for v in ["0", str(most), str(most + 1)]:
+            yield Start(f"rules' {name} {v}", env={f"MEILI_EXPERIMENTAL_DSR_FUEL_{name}": v})
+    for v in ["", "+5", "-1", "ten", " 7"]:
+        yield Start(f"rules' fuel {v!r}", env={"MEILI_EXPERIMENTAL_DSR_FUEL_WORD_FUEL": v})
 
     # Keys.
     for name, args in [("development without a key", []), ("development with a short key", ["--master-key=short"]), ("development with a long key", [f"--master-key={KEY}"]), ("production without a key", ["--env=production"]),
