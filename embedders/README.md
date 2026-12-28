@@ -38,6 +38,9 @@ map of embedder names. Errors carry `code` and `why`, before any index prefix.
   A text that OpenAI finds too long is sent again cut to 32,764 bytes, then
   to half and a quarter of that.
   Store the returned rows with regenerate true.
+- `url_flaw(url)` tells what keeps a text from being an address, for every
+  setting and option that takes one. `request_to(method, url)?` starts a request
+  to such an address, with the name and password in it as its authorization.
 - `distribution(config)` returns an explicit distribution or the appropriate
   model default. Pass it to `search.results` only after combining live rows.
 
