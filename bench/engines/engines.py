@@ -630,5 +630,17 @@ class Meilisearch(Engine):
 class Sic(Meilisearch):
     port, program = None, f"{APPS}/sic/sic"  # a free port, so that several can be measured at once
 
+    def settle(self, limit=600):
+        """Waits until the server has done next to nothing for two seconds, and returns the moment that began. It can pause before it
+        merges what is left, which its stats tell. Without room on the disk that never happens, so `limit` seconds of rest are the end."""
+        idle, before = machine.now(), self.group.cpu()
+        while True:
+            time.sleep(2)
+            if self.group.cpu() - before >= 0.02:
+                idle = machine.now()
+            elif machine.now() - idle > limit or not self.http.ask("GET", "/indexes/docs/stats?showInternalDatabaseSizes=true").get("segmentsToMerge", 0):
+                return idle
+            before = self.group.cpu()
+
 
 ENGINES = {c.__name__.lower(): c for c in (Elasticsearch, Tantivy, Quickwit, Typesense, Manticore, Vespa, Meilisearch, Sic)}
