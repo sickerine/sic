@@ -1,0 +1,183 @@
+namespace sic.tasks
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    b
+}
+
+priv fn text_at(l: Log, at: u64) -> str needs { std.sys.Fs } fails { Error } { std.text.from_utf8_lossy(l.whole(at)?) }
+
+/// The records of the file as the next start would find them.
+priv fn found(path: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let l = Log.open(path)?
+    defer Log.close(move l)
+    let out: Vec<str> = []
+    let _ = l.each(l.end) { r, _ => out.push(if r[0] == VOID { "void" } else { std.text.from_utf8_lossy(r) }) }?
+    out
+}
+
+test "a record that was taken back is gone, also after everything was written again" {
+    provide { std.sys.MemFs } {
+        let l = Log.open("/log")?
+        defer Log.close(move l)
+        l.keep()
+        let first: u64 = l.append(bytes_of("first"))?
+        let second: u64 = l.append(bytes_of("the second one, which is longer"))?
+        l.rewind(second - HEAD)
+        l.write_again()?
+        assert found("/log")? == ["first"]
+        // The next one takes its place, and is what's read there.
+        let third: u64 = l.append(bytes_of("third"))?
+        assert third == second && text_at(l, third)? == "third" && text_at(l, first)? == "first"
+        l.write_again()?
+        assert found("/log")? == ["first", "third"]
+    }
+}
+
+test "of several records that aren't safe only the one that was meant is written over, and reads so at once" {
+    provide { std.sys.MemFs } {
+        let l = Log.open("/log")?
+        defer Log.close(move l)
+        l.keep()
+        let places: Vec<u64> = [l.append(bytes_of(text))? for text in ["one", "two", "three"]]
+        l.void([places[1]])
+        assert text_at(l, places[0])? == "one" && text_at(l, places[2])? == "three"
+        assert l.whole(places[1])?.view_of()[0] == VOID
+        assert found("/log")? == ["one", "two", "three"]
+        l.write_again()?
+        assert found("/log")? == ["one", "void", "three"]
+    }
+}
+
+test "a log from before there were titles doesn't get one when it's written again" {
+    provide { std.sys.MemFs } {
+        let old = std.bytes.Bytes.new()
+        push_frame(mut old, bytes_of("a record from before"))
+        std.sys.Fs.write("/log", old.view_of().to_vec())?
+        let l = Log.open("/log")?
+        defer Log.close(move l)
+        l.keep()
+        assert l.start == 0
+        let _ = l.append(bytes_of("a new one"))?
+        l.write_again()?
+        assert found("/log")? == ["a record from before", "a new one"]
+    }
+}
+
+test "a record that isn't whole was only safe if one behind it says so" {
+    provide { std.sys.MemFs } {
+        // As long as one that says what's safe, but another. Then those that speak of less and of enough.
+        for (kind, safe, damaged) in [(1u8, 0u64, false), (1, 40, false), (SAFE, 0, false), (SAFE, 1, true)] {
+            let l = Log.open("/log$kind$safe")?
+            defer Log.close(move l)
+            let _ = l.append(bytes_of("whole"))?
+            let hurt: u64 = l.end
+            let at: u64 = l.append(bytes_of("hurt"))?
+            let end: u64 = l.end
+            let b = std.bytes.Bytes.new()
+            b.push_byte(kind)
+            b.push_u64_le(if kind != SAFE { safe } else if safe == 0 { hurt } else { end })
+            let _ = l.append(b)?
+            write_all_at(l.fd, at, [0])?
+            assert l.is_damaged(hurt)? == damaged
+        }
+    }
+}
+
+test "every folder of an index has to be known, not only the first" {
+    provide { std.sys.MemFs } {
+        {
+            let l = Ledger.open("/log")?
+            defer Ledger.close(move l)
+            let entry = Entry { uid: "films", dir: 3, created: 5, updated: 6 }
+            let _ = l.change { _ => ([.Index { entry: entry.clone() }], "") }?
+        }
+        let l = Ledger.open("/log", [(3, true), (2, true)])?
+        Ledger.close(move l)
+        match try Ledger.open("/log", [(3, true), (9, true)]) {
+            .Ok(l) => {
+                Ledger.close(move l)
+                std.test.fail_msg("a folder that the log doesn't know was taken")
+            },
+            .Err(x) => { assert x.message.contains("indexes/9") },
+        }
+    }
+}
+
+test "a log that was written anew goes on counting and has what indexes committed meanwhile" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        for _ in 0..3 {
+            let (uid, _, _) = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+            let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
+            l.finish([Ending { uid, status: .Succeeded }], Effects {}, 2, object_of([]))?
+        }
+        Shared.with_mutex(l.queue) { mut q => q.commits.add(7, [bytes_of("a record of an index")]) }
+        let before = Shared.with_mutex(l.queue) { mut q => (q.changes, q.written) }
+        assert before.0 > 0
+        l.rewrite()?
+        assert Shared.with_mutex(l.queue) { mut q => (q.changes, q.written) } == before
+        l.note { _ => [] }?
+        assert Shared.with_mutex(l.queue) { mut q => q.commits_of(7)?.len() } == 1
+    }
+}
+
+/// Notes which directories were synced, and refuses to as long as it's told.
+priv struct Names { seen: Vec<str> = [], refuses: bool = false }
+
+priv layer Naming(names: Shared<Mutex<Names>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let bad: bool = Shared.with_mutex(names) { mut n =>
+            n.seen.push(std.path.OsPath.display_safe(path))
+            n.refuses
+        }
+        std.sys.Fs.sync_dir_os(if bad { std.path.OsPath.from_str("/missing") } else { path.clone() })?
+    }
+    ..
+}
+
+test "after a log was put in its place no task is safe before its name is" {
+    let names: Shared<Mutex<Names>> = Shared.new_mutex(Names {})
+    defer Shared.release_mutex(move names)
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/data/sic")?
+        provide { Naming(names) } {
+            let l = Ledger.open("/data/sic/log")?
+            defer Ledger.close(move l)
+            let _ = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+            Shared.with_mutex(names) { mut n => n.refuses = true }
+            assert (try l.rewrite()) is .Err(_)
+            assert (try l.add(.Some("<refused>"), []) { _, _ => Job.Do { work: .Dump } }) is .Err(_)
+            assert !is_settled("/data/sic/log")
+            Shared.with_mutex(names) { mut n => { n.refuses = false; n.seen.clear() } }
+            let _ = l.add(.Some("<safe>"), []) { _, _ => Job.Do { work: .Dump } }?
+            // Both that of the file and that of the directory it's in.
+            assert Shared.with_mutex(names) { mut n => n.seen.clone() } == ["/data/sic", "/data"]
+            assert is_settled("/data/sic/log")
+            let there: str = everything(l)?
+            assert there.contains("<safe>") && !there.contains("<refused>")
+        }
+    }
+}
+
+test "on a full disk changes of the settings leave room for deleting an index" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        let _ = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.sys.Fs.stat("/log")?.len + 1 })
+        let made = 0u64
+        let long = "x".repeat(9000)
+        while (try l.change { _ => ([.Rule { uid: "r", rule: texts([long.clone()]) }], "") }) is .Ok(_) {
+            made += 1
+            assert made < 10_000
+        }
+        assert made > 0
+        let clear = Job.Do { work: .DropIndex { index: "films" } }
+        let (uid, _, _) = l.add(.None, []) { _, _ => clear.clone() }?
+        let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
+        l.finish([Ending { uid, status: .Failed, error: .Some(Error.new(FULL, long.clone())) }], Effects {}, 2, object_of([]))?
+    }
+}
