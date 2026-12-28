@@ -8,15 +8,15 @@ fn Plan.extension(p: Plan) -> u64 {
     GAP
 }
 
-// Stored prefix summaries already narrow the lists by field. Otherwise
-// a large expansion benefits from checking the earlier terms first.
-priv fn Plan.broad(p: Plan, rows: u64) -> bool {
+// The positions of a large expansion are worth reading only where
+// the earlier terms leave a row that can still win.
+priv fn Plan.broad(p: Plan, disk: sic.index.Snapshot) -> bool {
     if p.count < 2 { return false }
     let tail = p.extension()
     // A long list of rare extensions can still be the cheapest way
     // to narrow the earlier words. Read it first in that case.
-    tail != GAP && p.cursors[tail].many() && !p.cursors[tail].summarized() &&
-        p.cursors[tail].df() >= std.num.min(rows / 8, p.cursors[0].df() / 2)
+    tail != GAP && (if p.cursors[tail].summarized() { p.cursors[tail].long(disk) } else { p.cursors[tail].many() }) &&
+        p.cursors[tail].df() >= std.num.min(disk.len() / 8, p.cursors[0].df() / 2)
 }
 
 // Each word of the bitmap records the number of earlier selected rows.
@@ -199,7 +199,7 @@ fn Search.wide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
     // A page with perfect proximity and field rank can only lose
     // to other matches in the best field. For a common pair, check
     // both field bitmaps before loading any positions.
-    let dense = !joined && !split && p.terms[0].forms.len() == 1 && p.broad(disk.len()) &&
+    let dense = !joined && !split && p.terms[0].forms.len() == 1 && p.broad(disk) && !p.cursors[p.cursors.len() - 1].summarized() &&
         try_starts(settings, p.cursors[0].df(), k) &&
         p.terms.all({ t => t.first + 1 == p.count || p.cursors[t.forms[0].words[0]].df() >= disk.len() / 8 })
     if q.fields.is_none() && !joined && !split && leading && known.is_empty() && (p.count == 2 || dense) && edits == 0 && job.order.len() >= typo + 4 && job.order[typo + 3] == "wordPosition" &&
@@ -449,9 +449,10 @@ priv fn Term.candidates(t: Term, p: Plan, disk: sic.index.Snapshot, w: sic.index
 // lists the scorer will need. Slots were appended in term order. Each
 // pair may have a different witness, even for a repeated middle word.
 // Collisions on the low six bits are checked by the full scorer.
-priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64) -> Vec<u64> {
+// Only the first `count` terms are looked at.
+priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64, count: u64) -> Vec<u64> {
     let start: [u64; 10] = [0; 10]
-    for i in 0..p.count { start[i] = p.terms[i].forms[0].words[0] }
+    for i in 0..count { start[i] = p.terms[i].forms[0].words[0] }
     let keep = Vec.filled<u64>(1024, 0)
     let row = 0u64
     for j in 0..bits.len {
@@ -463,8 +464,8 @@ priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64) -> Vec<u64>
             let near = true
             let last = 0u64
             let cost = 0u64
-            for n in 0..p.count {
-                let i = p.count - 1 - n
+            for n in 0..count {
+                let i = count - 1 - n
                 let matched = n == 0 || p.terms[i].end != p.terms[i + 1].start
                 let here = 0u64
                 let prior = next
@@ -492,6 +493,17 @@ priv fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64) -> Vec<u64>
         }
     }
     keep
+}
+
+// The highest position cost with which neighbours in the best field can still get into the page.
+priv fn Top.price(top: Top, k: u64, start: u64, bounded: bool, literal_ties: bool) -> u64 {
+    if !bounded || top.best.len() != k { return GAP }
+    let last = top.best[k - 1].costs
+    if last[start] != 0 || last[start + 1] != 0 { return GAP }
+    let price = last[start + 2].to_u64()
+    // A literal prefix would place every word at its query position, hence cost zero. At a
+    // positive cost a tie on every exact word always goes to the earlier document.
+    if literal_ties && price != 0 && last[start + 4] == 0 { price - 1 } else { price }
 }
 
 // Only a whole field can beat a literal prefix with every other
@@ -732,8 +744,10 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         job.order[start + 1] == "attributeRank" && job.order[start + 2] == "wordPosition"
     let literal_ties = bound_position && job.order.len() == start + 5 && job.order[start + 3] == "exactness" &&
         job.order[start + 4] == "exactWords" && literal.words.len() == p.count && p.terms.all({ t => t.start < 16 })
-    let defer_end = bound_position && known.is_empty() && (!first || limit == 1 && settings.fields.len() > 1) && p.broad(disk.len())
+    let defer_end = bound_position && known.is_empty() && (!first || limit == 1 && settings.fields.len() > 1) && p.broad(disk)
     let begin = p.terms[p.terms.len() - 1].forms[0].words[0]
+    let stored = defer_end && p.cursors[p.extension()].summarized()
+    let filled = false
     let earlier = Graph {}
     if defer_end {
         let path = graph.paths[0].clone()
@@ -788,6 +802,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         } else {
             if !again {
                 scanned += 1
+                filled = top.best.len() == k
                 // If the whole bucket fit, its rows have already passed
                 // the filter and met every term at the minimum edit cost.
                 if !known.is_empty() {
@@ -838,9 +853,11 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 let checked = p.earliest(disk, w, settings.fields[0], limit, mut bits)
                 through = std.num.min(through, checked)
             }
-            let partial = defer_end && (first || top.best.len() == k)
+            // What is stored about a letter already narrows a window. Its rows only wait if the windows before filled the page.
+            let partial = defer_end && if stored { filled } else { first || top.best.len() == k }
             for t in p.terms {
-                if partial && t.first + 1 == p.count { break }
+                // What is stored about a prefix of one letter tells the documents without opening its lists.
+                if partial && t.first + 1 == p.count && !stored { break }
                 if tested && t.first == 0 { continue }
                 if steps || (again || !known.is_empty()) && !ranked { break }
                 // To tie a literal prefix, the second word has to occur at
@@ -918,8 +935,13 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 let costs = base.costs
                 if first { costs[start + 2] = limit.to_u32() }
                 if top.best.len() == k && (!first || perfect) { costs = top.best[k - 1].costs }
-                rows.read(p, disk, w, bits, false, begin)
-                rows.each(p, disk, w, bits, false) { mut d =>
+                // To tie a page of neighbours, the earlier words have to be neighbours too. That needs no fields,
+                // which pays unless only a few rows are left.
+                let price = top.price(k, start, bound_position, literal_ties)
+                let near = row_count(bits) > 512 && top.best.len() == k && top.best[k - 1].costs[start] == 0 && (p.count > 2 || price != GAP)
+                rows.read(p, disk, w, bits, near, begin)
+                if near { bits = rows.adjacent(p, bits, price, p.count - 1) }
+                rows.each(p, disk, w, bits, near) { mut d =>
                     if expired || settings.due(s, job.start, mut work) { expired = true; return }
                     d.match_terms(p, settings, q)
                     for j in start..start + 3 {
@@ -952,26 +974,14 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 for j in 0..128 { some[j] = bits[j] }
                 rows.read(p, disk, w, some, true)
                 let found = 0u64
-                rows.each(p, disk, w, rows.adjacent(p, some, GAP), true) { mut d => if d.together(p) { found += 1 } }
+                rows.each(p, disk, w, rows.adjacent(p, some, GAP, p.count), true) { mut d => if d.together(p) { found += 1 } }
                 if found * 8 < need { top = Top {}; through = limit; break }
             }
             rows.read(p, disk, w, bits, narrow)
         }
         let remaining: Vec<u64> = []
         if narrow {
-            let price = GAP
-            if bound_position && top.best.len() == k {
-                let last = top.best[k - 1].costs
-                if last[start] == 0 && last[start + 1] == 0 {
-                    price = last[start + 2].to_u64()
-                    // A literal prefix would place every word at
-                    // its query position, hence cost zero. At a
-                    // positive cost a tie on every exact word
-                    // always goes to the earlier document.
-                    if literal_ties && price != 0 && last[start + 4] == 0 { price -= 1 }
-                }
-            }
-            let possible = rows.adjacent(p, bits, price)
+            let possible = rows.adjacent(p, bits, top.price(k, start, bound_position, literal_ties), p.count)
             let found = row_count(possible)
             if within { bits = move possible } else if first || found + top.best.len() >= k {
                 remaining = move bits
