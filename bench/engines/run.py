@@ -51,8 +51,7 @@ def load(engine, files, result, save, limit):
         began = machine.now()
         engine.refresh()
         state["searchable"] = state["seconds"] + machine.now() - began
-        engine.settle()
-        state["settled"] = state["seconds"] + machine.now() - began
+        state["settled"] = state["seconds"] + (engine.settle() or machine.now()) - began
         finish(engine, state)
     used = engine.stop()
     state["cpu"] += used["cpu"]

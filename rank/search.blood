@@ -31,6 +31,8 @@ struct Page {
     /// Whether what wasn't ranked to the end waits for `Page.late`, because more may be known of others.
     waits: bool = false
     waiting: Vec<Known> = []
+    /// How many groups are being ranked that others come after.
+    nested: u64 = 0
 }
 
 /// Documents that tie as far as they were ranked when time ran out.
@@ -38,6 +40,12 @@ struct Known {
     details: Vec<Detail>
     ids: Vec<u32>
 }
+
+/// So many of these still fit on the stack. What's in more isn't ranked any further.
+const NESTED: u64 = 500
+
+/// A group that the next rule goes on with, and its paths if they aren't the same as before.
+struct Rest { rows: Vec<Place>, graph: Option<Graph> = .None }
 
 fn Page.new<S: ?Discard + Source>(s: S, q: Query, maximum: u64) -> Page {
     let exhaustive = q.page.is_some() || q.per_page.is_some()
@@ -114,10 +122,24 @@ fn reduce(move selected: Vec<Winner>) -> Graph {
     g
 }
 
+/// Ranks rows by the rules that have no details yet. The last group goes on here rather than in a call of its own: there may be thousands of rules.
 fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: Query, p: Plan, order: [str], graph: Graph, docs: [Document], rows: [Place], mut details: Vec<Detail>) {
+    let (depth, edge) = (details.len(), page.edge)
+    let own: Option<Graph> = .None
+    let next = page.rank(s, settings, q, p, order, graph, docs, rows, mut details)
+    while next is .Some(rest) {
+        if rest.graph is .Some(g) { own = .Some(g) }
+        next = page.rank(s, settings, q, p, order, own ?? graph, docs, rest.rows, mut details)
+    }
+    details.truncate(depth)
+    page.edge = edge
+}
+
+/// Ranks rows by one rule, and all groups but the last by those after it.
+fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: Query, p: Plan, order: [str], graph: Graph, docs: [Document], rows: [Place], mut details: Vec<Detail>) -> Option<Rest> {
     let depth = details.len()
-    if page.full(q) { return }
-    if depth == order.len || page.expired(settings) { page.tied(s, q, docs, rows, depth < order.len, details, order.len != 0); return }
+    if page.full(q) { return .None }
+    if depth == order.len || page.expired(settings) { page.tied(s, q, docs, rows, depth < order.len, details, order.len != 0); return .None }
     let rule = order[depth].clone()
     let sort = rule.contains(":")
     let max = graph.maximum(p, settings, rule)
@@ -125,12 +147,17 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
     let ranked = Vec.with_capacity<Place>(rows.len)
     let (follow, joins) = (rule == "words" && page.pairs.follows(p), Joins {})
     if rule == "proximity" && p.needs_visible(settings, q) {
-        page.pairs.visible = Set.new<u64>()
-        for row in rows { docs[row.row].mark(mut page.pairs.visible) }
+        let visible = Set.new<u64>()
+        let there = Set.new<u64>()
+        for row in rows {
+            docs[row.row].mark(mut visible)
+            if settings.limits(q) { docs[row.row].mention(p, mut there) }
+        }
+        page.pairs.see(s, p, settings, q, move visible, .Some(move there))
     }
     let steps = 0u64
     for row in rows {
-        if page.interrupt(s, settings, mut steps) { page.tied(s, q, docs, rows, true, details); return }
+        if page.interrupt(s, settings, mut steps) { page.tied(s, q, docs, rows, true, details); return .None }
         if page.edge != .Some(docs[row.row].id) && page.duplicate(s, q, docs[row.row].id) { continue }
         let win = evaluate(s, settings, q, p, graph, docs[row.row], rule, literal, page.pairs)
         if follow { joins.add(docs[row.row]) }
@@ -164,7 +191,7 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
         if edge is .Some(last) {
             page.edge = .None
             for i in start..end { if docs[ranked[i].row].id == last { page.edge = edge } }
-            if page.edge.is_some() && (depth + 1 == page.upto || (geo && Source.distance(s, rule, last).is_some())) { page.stopped = true; return }
+            if page.edge.is_some() && (depth + 1 == page.upto || (geo && Source.distance(s, rule, last).is_some())) { page.stopped = true; return .None }
         }
         if follow { page.pairs.probed |= joins.reach(p, ranked[start].win.cost) }
         let representative: Option<u32> = if geo { .Some(docs[ranked[start].row].id) } else { .None }
@@ -177,20 +204,29 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
         // bucket. Only probes for surviving rows can affect a later tie.
         if attribute { for r in group { probes.add(r.win, docs[r.row]) } }
         if geo { group.sort_by { a, b => a.row.cmp(b.row) } }
-        if score(details) < (q.threshold ?? 0.0) {
+        // Sorting changes no score.
+        if q.threshold is .Some(least) && !sort && score(details) < least {
             if page.replay { for row in group { let _ = page.removed.insert(docs[row.row].id) } }
             page.answer.total -= group.len()
-        } else if sort || rule == "exactness" || depth + 1 == order.len {
-            page.refine(s, settings, q, p, order, graph, docs, group, mut details)
         } else {
-            let left: Vec<Path> = if rule == "words" { [path for path in page.wins if path.dropped == ranked[start].win.cost] } else { [] }
-            page.refine(s, settings, q, p, order, if left.is_empty() { survivors(group) } else { Graph { paths: left } }, docs, group, mut details)
+            let next: Option<Graph> = .None
+            if !(sort || rule == "exactness" || depth + 1 == order.len) {
+                // If all fields are the same, each document takes the way that it took by the words.
+                let same = rule == "words" || (rule == "attributeRank" && order[..depth].all({ r => r == "words" }) && settings.weightings().len() == 1)
+                let left: Vec<Path> = if same { [path for path in page.wins if path.dropped == ranked[start].win.path.dropped] } else { [] }
+                next = .Some(if left.is_empty() { survivors(group) } else { Graph { paths: left } })
+            }
+            if end == ranked.len() && !attribute { return .Some(Rest { rows: group, graph: next }) }
+            page.nested += 1
+            page.refine(s, settings, q, p, order, next ?? graph, docs, group, mut details)
+            page.nested -= 1
         }
         let _ = try details.pop()
         page.edge = edge
         start = end
     }
     if attribute { page.pairs.remember(p, graph, probes) }
+    .None
 }
 
 // Puts documents on the page that tie by all rules, or as far as there was time to rank them.
@@ -789,10 +825,10 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
         page.answer.total = total
         if finder is .Some(f) && facets { f.each(disk) { w, some => emit(w, some) } }
     } else if page.replay && settings.over(job.start) && Source.disk(s) is .Some(disk) {
-        // No time to read everything again, so only the page counts.
+        // No time to read everything again, so only what's ranked counts.
         page.answer.degraded = true
-        page.answer.total = page.answer.hits.len()
-        if facets { sic.filter.Finder.of(disk, [h.doc for h in page.answer.hits]).each(disk) { w, some => emit(w, some) } }
+        page.answer.total = page.taken.len()
+        if facets { sic.filter.Finder.of(disk, page.taken).each(disk) { w, some => emit(w, some) } }
     } else if page.replay {
         // What counts is every hit, and every document without a value of one. After the last ranked bucket, an exhaustive search resolves remaining
         // distinct keys in internal number order, without ranking those documents.
@@ -919,7 +955,7 @@ fn Page.halt<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
 
 // A skipped remainder contributes rank zero.
 fn Page.expired(mut page: Page, settings: Settings) -> bool {
-    if !page.interrupted && !settings.over(page.start) { return false }
+    if !page.interrupted && page.nested < NESTED && !settings.over(page.start) { return false }
     page.answer.degraded = true
     true
 }
