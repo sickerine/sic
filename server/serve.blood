@@ -28,6 +28,8 @@ struct App {
     priv parked: Mutex<Parking>
     /// Requests whose bodies are there and can only be unpacked whole, and how many are being unpacked.
     priv packed: Mutex<Packed>
+    /// Requests that wait until an index has been read through.
+    priv shut_out: Mutex<ShutOut>
     /// Answers that wait until their tasks are safe.
     priv promised: Mutex<Promised>
     questions: sic.bm25.Cache
@@ -73,6 +75,9 @@ priv struct Parking {
 }
 
 priv struct Packed { waiting: Vec<Job> = [], busy: u64 = 0 }
+
+/// `turn` tells how often some were let go on.
+struct ShutOut { waiting: Vec<Job> = [], turn: u64 = 0 }
 
 /// `kept` tells whether a thread is seeing to them.
 priv struct Promised { waiting: Vec<Promise> = [], kept: bool = false }
@@ -170,7 +175,7 @@ pub fn App.new(move options: Options, processors: u64 = 1) -> App needs { std.os
     let own = options.log
     let recent = Recent.new(options.vectors) ?? fail std.sys.IoError { path: "", kind: .Invalid }
     let app = App {
-        options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Parking { all: Map.new() }), packed: Mutex.new(Packed {}), promised: Mutex.new(Promised {})
+        options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Parking { all: Map.new() }), packed: Mutex.new(Packed {}), shut_out: Mutex.new(ShutOut {}), promised: Mutex.new(Promised {})
         questions: sic.bm25.Cache.new(), counted: sic.filter.Counted.new(), numbered: sic.filter.Numberings.new(), recent: move recent, tuned: Mutex.new([]), steering: Mutex.new(Steering {}), tally: Mutex.new(move tally), logs: Mutex.new(Logs { unsent: Pile.new(), own, unwritten: Pile.new() }), heard: std.sync.Atomic.new(0u64), unwritten: std.sync.Channel.new(1), told: Mutex.new(Told {})
         searches: std.sync.Atomic.new(0u64), waiting: std.sync.Atomic.new(0u64), room, line: Mutex.new(Crowd {}), standing: std.sync.Atomic.new(0u64)
         quick: std.num.max(QUICK, processors), busy: std.sync.Atomic.new(0u64), open: std.sync.Atomic.new(0u64), bell: std.sync.Channel.new(1), dozing: std.sync.Atomic.new(0u64)
@@ -185,6 +190,7 @@ pub fn App.close(move app: App) {
     let _ = Mutex.into_inner(move app.talking)
     let _ = Mutex.into_inner(move app.parked)
     let _ = Mutex.into_inner(move app.packed)
+    let _ = Mutex.into_inner(move app.shut_out)
     let _ = Mutex.into_inner(move app.promised)
     sic.bm25.Cache.close(move app.questions)
     sic.filter.Counted.close(move app.counted)
@@ -505,10 +511,11 @@ pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>, p
         out.clear()
         let since = job.since
         if since is .Some(_) { let _ = app.waiting.fetch_sub(1, .Relaxed) }
+        let turn = app.shut_out.with({ mut s => s.turn })
         let unpacks = if job.arrival is .Some(a) { a.source.may_unpack } else { false }
         let next: Next = match move job.arrival {
-            .Some(a) => desk.attend(app, e, fd, job.socket, move a, mut out)
-            .None => match arrival_of(app, e, move job.rx) { .Some(a) => { a.since = since; desk.attend(app, e, fd, job.socket, move a, mut out) }, .None => .Close }
+            .Some(a) => desk.attend(app, e, fd, job.socket, move a, turn, patient, mut out)
+            .None => match arrival_of(app, e, move job.rx) { .Some(a) => { a.since = since; desk.attend(app, e, fd, job.socket, move a, turn, patient, mut out) }, .None => .Close }
         }
         let elsewhere = next is .Elsewhere
         app.leave(move fd, next)
@@ -629,8 +636,8 @@ priv fn Desk.answer(mut d: Desk, app: App, e: sic.tasks.Engine, r: Request, begu
     d.write(app, r, begun, mut out)
 }
 
-/// Goes on with a request until it's answered or has to wait for the client.
-fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move arrival: Arrival, mut out: std.bytes.Bytes) -> Next
+/// Goes on with a request until it's answered or has to wait, for the client or for an index. `turn` is that of `shut_out` when it began.
+fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket: i32, move arrival: Arrival, turn: u64, patient: std.sync.Sink<Job>, mut out: std.bytes.Bytes) -> Next
     needs { std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc }
 {
     let a = move arrival
@@ -649,6 +656,15 @@ fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket
                 d.answer.refuse(sic.tasks.Error { code, message })
                 d.write(app, request_of(app, a.head, a.lines.view_of(), [], true), a.begun, mut out)
             }
+        }
+        if d.answer.elsewhere {
+            if app.shut_out.with({ mut s => s.waiting.len() < app.options.search_queue }) {
+                app.keep_out(socket, move a, turn, patient)
+                return .Elsewhere
+            }
+            d.answer.clear()
+            d.answer.refuse(app.too_many())
+            d.write(app, request_of(app, a.head, a.lines.view_of(), a.body.view_of(), true), a.begun, mut out)
         }
         a.phase = .Answered
         a.source.tidy()
@@ -692,6 +708,37 @@ fn Desk.attend(mut d: Desk, app: App, e: sic.tasks.Engine, fd: std.os.Fd, socket
 priv fn App.set_aside(app: App, socket: i32, move a: Arrival) -> Next {
     let p = Parked { arrival: .Some(move a), rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), close: false, ready: false }
     .Wait { watch: app.park(socket, move p, false) }
+}
+
+/// Keeps a request without a thread until an index has been read through. It doesn't count as one that stands in line, or a few of
+/// them would push out searches in other indexes.
+priv fn App.keep_out(app: App, socket: i32, move a: Arrival, turn: u64, patient: std.sync.Sink<Job>) {
+    let job = Job { socket, rx: std.bytes.Bytes.new(), arrival: .Some(move a) }
+    let again: Option<Job> = app.shut_out.with({ mut s =>
+        // Some were let go on since it was told to wait, and it may have been for the same index.
+        if s.turn != turn { return .Some(move job) }
+        s.waiting.push(move job)
+        .None
+    })
+    if move again is .Some(job) { let _ = patient.send(move job) } else { app.rouse() }
+}
+
+/// Lets those go on that wait for an index, all of them or only the searches that have waited for too long, which are refused.
+pub fn App.let_go(app: App, all: bool, patient: std.sync.Sink<Job>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let some: Vec<Job> = app.shut_out.with({ mut s =>
+        if all {
+            s.turn += 1
+            return std.mem.replace(mut s.waiting, [])
+        }
+        let late: Vec<Job> = []
+        let i = 0u64
+        while i < s.waiting.len() {
+            if s.waiting[i].arrival is .Some(a) && a.since is .Some(since) && app.is_late(now.saturating_sub(since)) { late.push(s.waiting.remove(i) ?? break) } else { i += 1 }
+        }
+        late
+    })
+    for job in move some { let _ = patient.send(move job) }
 }
 
 /// Takes in the body of a request, and answers it once that's all there.

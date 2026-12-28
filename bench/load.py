@@ -200,6 +200,8 @@ def rest(a):
                     return bool(first)
                 e.up, e.cold = up, False
                 left = sum(machine.evict(folder) for folder in {e.data, *map(os.path.dirname, program(name, e))})
+                if left > machine.FEW:
+                    sys.exit(f"{left / 1e6:,.1f} MB of {name} stay in memory")
                 e.start()
                 row[name] |= {"nothing in memory": e.took, "left": left}
                 e.stop()
