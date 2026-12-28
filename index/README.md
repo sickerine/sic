@@ -113,11 +113,9 @@ s.prefetch_spellings(words: [ReadWord], pairs: bool)  // What looking up edits a
 s.prefetch_counts(docs: [u32])                        // The word counts of a few documents.
 s.prefetch_all_counts()                               // Those of all documents, in fewer, longer reads.
 s.prefetch_documents(docs: [u32])                     // The stored records of a page.
-s.prefetch_model(all: bool = true)                    // The whole model for a long search, or its common parts for a page.
 ```
 
-`prefetch_model` starts the reads for decoding hits while the search is still ranking them. `prefetch_documents` requests
-the records once their numbers are known. They only ask the kernel and never change what a search finds. Opening an index does the same for what it checks. Where one read tells the place of the next,
+`prefetch_documents` requests the records once their numbers are known. These only ask the kernel and never change what a search finds. Opening an index does the same for what it checks. Where one read tells the place of the next,
 they do one step for all words in all segments before the next step, and ask for at most 128 MB in one. `sic.rank.ahead` says which of the first
 three a search needs.
 
@@ -128,12 +126,19 @@ and, if one of them took long, leave a note for another thread:
 s.expect_lists(words: [Postings], some: [u64], docs: [u32], positions: bool, counts: bool) -> bool
 s.expect_records(docs: [u32]) -> bool
 p.expect(s, n: u64, bits: [u64]) -> u64           // The word counts of rows with this word, and from which window on to call it again.
+ahead.reach(s, piece: u64, from: u32, rows: u64)     // A `LengthsAhead`: ranking goes on from this row of a segment.
 Store.hinting(store, sink: Sink<Upcoming>) -> Store  // Where the notes go. Without it nothing is said.
 store.follow(note, useless: mut u64)              // Requests it all. After eight in a row about nothing that was missing,
                                                   // only if one of a few other places is.
 ```
 
 A note that's late, dropped or about an older generation changes nothing but the time.
+
+`s.expect_models()` leaves another kind of note: this search shows records. Whoever follows it checks the index's document
+models and copies them into the memory of the process, where they stay for all readers, so that no later search waits for the
+disk to unpack what it found. Opening an index doesn't read through its models. `store.model_bytes()` tells how much is copied and how
+much isn't, `store.forget_models()` gives the copies up, and `note.keeps()` tells these notes from the others. sic keeps at most a
+sixteenth of `--max-indexing-memory` for all indexes together, and no more than 256 MB (`tasks/shelf.blood`).
 
 ## Words and matches
 
@@ -446,6 +451,8 @@ The writer takes consecutive segments that fit the working memory budget, up to 
 It counts keys, row maps, column ranks, field starts and a spelling cursor per input
 and worker. Stored records stream from their mappings. Large posting lists pass through
 three temporary streams. The input mappings have already closed their file descriptors.
+Vectors of clients pass from file to file a megabyte at a time, and aren't counted against the budget. What is counted for
+them are the lists beside them. So with 1 GB of memory, a million vectors of 384 numbers settle in one segment.
 
 Use `store.merge_with_room(memory, bell) { bytes => ... }?` to check disk space
 before writing. Returning false postpones the job. The estimate covers the larger
