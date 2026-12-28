@@ -98,92 +98,118 @@ fn take_count(bytes: [u8], mut at: u64) -> (u16, u32, u32) {
     (field.to_u16(), count, span)
 }
 
-// Both the normal writer and a spilling merge start with the full rows.
-// Only split out the first field once its position in the schema is known.
-fn WordWriter.finish_counts(mut w: WordWriter, mut out: std.bytes.Bytes) -> u64 fails { Error } {
-    let start = out.len()
-    w.prefixes.finish(mut out)
-    if !w.fields.is_empty() && w.prefixes.planes == 3 {
-        let order = w.field_order()
-        if !order.is_empty() { return w.count_columns(order, start, mut out)? }
-    }
-    w.count_rows(start, mut out)
-}
+/// What a row has of a field: how many words, and how many places they take.
+@derive(Copy)
+struct Count { field: u16 = 0, words: u32 = 0, span: u32 = 0 }
 
-/// The fields for columns, or none if there are too many or a row has them in another order, which can come from joining
-/// segments that began with different fields.
-priv fn WordWriter.field_order(w: WordWriter) -> Vec<u16> {
-    let ranks: Vec<u64> = []
-    for i in 0..w.fields.len() {
-        let field = w.fields[i].to_u64()
-        while ranks.len() <= field { ranks.push(0) }
-        ranks[field] = i + 1
-    }
-    let used = Vec.filled<bool>(w.fields.len(), false)
-    used[0] = true
-    let count = 1u64
-    let at = 0u64
-    for size in w.lengths {
-        let end = at + size.to_u64()
-        let before = 0u64
-        while at < end {
-            let (field, _, _) = take_count(w.counts, mut at)
-            let rank = if field.to_u64() < ranks.len() { ranks[field.to_u64()] } else { 0u64 }
-            if rank <= before { return [] }
-            before = rank
-            if !used[rank - 1] {
-                if count == MOST_COLUMNS { return [] }
-                used[rank - 1] = true
-                count += 1
-            }
-        }
-    }
-    [w.fields[i] for i in 0..w.fields.len() if used[i]]
-}
+/// The counts of rows, collected one after another.
+@derive(std.Default)
+struct Collected { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), lengths: Vec<u32> = [] }
 
-priv fn put_span(mut out: std.bytes.Bytes, spans: u64, rows: u64, i: u64, count: u32, span: u32) {
-    out.set(spans + i, std.num.min(255u32, span).to_u8())
-    if span < 255 && count != span {
-        let bit = spans + rows + (i >> 3)
-        out.set(bit, out.byte(bit) | (1u8 << (i & 7).to_u8()))
+/// Gets the counts of row `i`. `at` remembers where a row starts, so rows are best asked for in order.
+fn Collected.get(c: Collected, mut at: (u64, u64), i: u64, mut row: Vec<Count>) {
+    if i < at.0 { at = (0, 0) }
+    while at.0 < i { at.1 += c.lengths[at.0].to_u64(); at.0 += 1 }
+    let (next, end) = (at.1, at.1 + c.lengths[i].to_u64())
+    row.clear()
+    while next < end {
+        let (field, words, span) = take_count(c.bytes, mut next)
+        row.push(Count { field, words, span })
     }
 }
 
-priv fn WordWriter.count_columns(w: WordWriter, order: [u16], start: u64, mut out: std.bytes.Bytes) -> u64 fails { Error } {
-    let spans = out.len()
-    let rows = w.lengths.len()
-    out.resize(spans + span_bytes(rows), 0)
-    let n = order.len
-    let ends = Narrow { columns: end_columns(n) }
-    let rest = Narrow { columns: n + 1 }
-    let at = 0u64
+/// The searchable fields in the order in which rows lay them out, and which of them the rows have.
+struct FieldOrder {
+    fields: Vec<u16> = []
+    ranks: Vec<u64> = []
+    used: Vec<bool> = []
+    /// A row has them in another order, which can come from joining segments that began with different fields.
+    apart: bool = false
+}
+
+fn FieldOrder.new(fields: Vec<u16>) -> FieldOrder {
+    let o = FieldOrder { fields: fields.clone(), used: Vec.filled<bool>(fields.len(), false) }
+    for i in 0..fields.len() {
+        let field = fields[i].to_u64()
+        while o.ranks.len() <= field { o.ranks.push(0) }
+        o.ranks[field] = i + 1
+    }
+    if !o.used.is_empty() { o.used[0] = true }
+    o
+}
+
+fn FieldOrder.add(mut o: FieldOrder, row: [Count]) {
+    let before = 0u64
+    for c in row {
+        let rank = if c.field.to_u64() < o.ranks.len() { o.ranks[c.field.to_u64()] } else { 0u64 }
+        if rank <= before { o.apart = true; return }
+        before = rank
+        o.used[rank - 1] = true
+    }
+}
+
+/// The fields for columns, or none if there are too many or the rows differ in their order.
+priv fn FieldOrder.columns(o: FieldOrder) -> Vec<u16> {
+    let some: Vec<u16> = [o.fields[i] for i in 0..o.fields.len() if o.used[i]]
+    if o.apart || some.len() > MOST_COLUMNS { [] } else { some }
+}
+
+/// Writes the prefix table and the counts of so many rows, which `counts` gets by their number, several times. It returns false to
+/// stop, as `pass` does, which may take what's there. Returns where the table is, or nothing if stopped.
+fn WordWriter.finish_counts(mut w: WordWriter, rows: u64, mut out: Draft, counts: (u64, mut Vec<Count>) -> bool, pass: (mut Draft) -> bool) -> Option<u64>
+    fails { Error } {
+    w.prefixes.finish(mut out.bytes)
+    let order = if w.prefixes.planes == 3 { w.order.columns() } else { [] }
+    if order.is_empty() { w.count_rows(rows, mut out, counts, pass) } else { w.count_columns(rows, order, mut out, counts, pass)? }
+}
+
+/// Writes a byte for the first field of each row, and then the bits.
+priv fn write_spans(rows: u64, field: u16, mut out: Draft, counts: (u64, mut Vec<Count>) -> bool, pass: (mut Draft) -> bool) -> bool {
+    let bits = Vec.filled<u8>((rows + 7) >> 3, 0)
+    let row: Vec<Count> = []
     for i in 0..rows {
-        let end = at + w.lengths[i].to_u64()
-        let a: [u32; 8] = [0; 8]
-        let b: [u32; 9] = [0; 9]
-        while at < end {
-            let (field, count, span) = take_count(w.counts, mut at)
-            let k = 0u64
-            while order[k] != field { k += 1 }
-            b[k] = span - count
-            if k == 0 {
-                put_span(mut out, spans, rows, i, count, span)
-                if span >= 255 { a[0] = span }
-            } else if k == n - 1 { b[n] = span } else { a[k] = span }
-        }
-        ends.push(a[..ends.columns])
-        rest.push(b[..rest.columns])
+        if !counts(i, mut row) || (out.is_full() && !pass(mut out)) { return false }
+        if row.is_empty() || row[0].field != field { out.bytes.push_byte(0); continue }
+        let c = row[0]
+        out.bytes.push_byte(std.num.min(255u32, c.span).to_u8())
+        if c.span < 255 && c.words != c.span { bits[i >> 3] |= 1u8 << (i & 7).to_u8() }
     }
-    let first = out.len()
-    ends.finish(mut out)
-    let second = out.len()
-    rest.finish(mut out)
-    if std.num.max(second - first, out.len() - second) > MOST { fail Error { code: "internal", message: "The counts of one file of the index have more than $MOST bytes." } }
-    w.stats.write(mut out)
+    out.bytes.push_bytes(bits)
+    true
+}
+
+priv fn WordWriter.count_columns(w: WordWriter, rows: u64, order: [u16], mut out: Draft, counts: (u64, mut Vec<Count>) -> bool,
+    pass: (mut Draft) -> bool) -> Option<u64> fails { Error } {
+    let spans = out.len()
+    if !write_spans(rows, order[0], mut out, counts, pass) { return .None }
+    let n = order.len
+    let row: Vec<Count> = []
+    let starts: Vec<u64> = []
+    for columns in [end_columns(n), n + 1] {
+        starts.push(out.len())
+        let table = Narrow.new(columns, rows, mut out)
+        for i in 0..rows {
+            if !counts(i, mut row) || (out.is_full() && !pass(mut out)) { return .None }
+            let numbers: [u32; 9] = [0; 9]
+            let k = 0u64
+            for c in row {
+                while order[k] != c.field { k += 1 }
+                if starts.len() == 2 {
+                    numbers[k] = c.span - c.words
+                    if k == n - 1 && k != 0 { numbers[n] = c.span }
+                } else if k == 0 { if c.span >= 255 { numbers[0] = c.span } } else if k != n - 1 { numbers[k] = c.span }
+            }
+            table.push(numbers[..columns], mut out)
+        }
+        table.finish(mut out)
+    }
+    starts.push(out.len())
+    if std.num.max(starts[1] - starts[0], starts[2] - starts[1]) > MOST { fail Error { code: "internal", message: "The counts of one file of the index have more than $MOST bytes." } }
+    if !w.stats.write(mut out, pass) { return .None }
     let table = out.len()
-    for x in [rows, spans - start, 0u64, first - start, second - start, n] { out.push_u64_le(x) }
-    for field in order { out.push_u16_le(field) }
-    table
+    for x in [rows, spans, 0u64, starts[0], starts[1], n] { out.bytes.push_u64_le(x) }
+    for field in order { out.bytes.push_u16_le(field) }
+    .Some(table)
 }
 
 /// The bytes of the larger of the two tables of narrow numbers.
@@ -192,35 +218,26 @@ fn Segment.count_bytes(s: Segment) -> u64 { let l = s.layout; if l.columns == 0 
 @inline
 fn end_columns(fields: u64) -> u64 { std.num.max(fields - 1, 1) }
 
-fn WordWriter.count_rows(mut w: WordWriter, start: u64, mut out: std.bytes.Bytes) -> u64 {
-    let spans = out.len()
-    let rows = w.lengths.len()
-    if w.prefixes.planes == 3 { out.resize(spans + span_bytes(rows), 0) }
-    let prefix = out.len() - start
-    if w.prefixes.planes == 3 {
-        let at = 0u64
-        for i in 0..rows {
-            let end = at + w.lengths[i].to_u64()
-            if at == end { continue }
-            let before = out.len()
-            let next = at
-            let (field, count, span) = take_count(w.counts, mut next)
-            if field == w.prefixes.field {
-                put_span(mut out, spans, rows, i, count, span)
-                if span < 255 {
-                    at = next
-                    if count != span { push_var(mut out, count.to_u64()) }
-                }
-            }
-            out.push_bytes(w.counts.view_of()[at..end])
-            w.lengths[i] = (out.len() - before).to_u32()
-            at = end
+fn WordWriter.count_rows(w: WordWriter, rows: u64, mut out: Draft, counts: (u64, mut Vec<Count>) -> bool, pass: (mut Draft) -> bool) -> Option<u64> {
+    let whole = w.prefixes.planes != 3
+    if !whole && !write_spans(rows, w.prefixes.field, mut out, counts, pass) { return .None }
+    let start = out.len()
+    let lengths = Vec.with_capacity<u32>(rows)
+    let row: Vec<Count> = []
+    for i in 0..rows {
+        if !counts(i, mut row) || (out.is_full() && !pass(mut out)) { return .None }
+        let before = out.len()
+        for k in 0..row.len() {
+            let c = row[k]
+            if whole || k != 0 || c.field != w.prefixes.field || c.span >= 255 { write_count(mut out.bytes, c.field, c.words, c.span) }
+            else if c.words != c.span { push_var(mut out.bytes, c.words.to_u64()) }
         }
-    } else { out.push_bytes(w.counts) }
-    w.stats.write(mut out)
-    let lengths = out.len()
-    sic.documents.write_lengths(w.lengths, mut out, prefix)
-    lengths
+        lengths.push((out.len() - before).to_u32())
+    }
+    if !w.stats.write(mut out, pass) { return .None }
+    let table = out.len()
+    sic.documents.write_lengths(lengths, mut out.bytes, start)
+    .Some(table)
 }
 
 @inline
@@ -332,10 +349,10 @@ fn Segment.each_count(s: Segment, local: u32, emit: (u16, u32, u32) -> ()) {
     }
 }
 
-fn WordWriter.copy_counts(mut w: WordWriter, s: Segment, local: u32) {
-    let start = w.counts.len()
-    s.each_count(local) { field, count, span => write_count(mut w.counts, field, count, span) }
-    w.lengths.push((w.counts.len() - start).to_u32())
+/// Gets the counts of a row.
+fn Segment.get_counts(s: Segment, local: u32, mut row: Vec<Count>) {
+    row.clear()
+    s.each_count(local) { field, words, span => row.push(Count { field, words, span }) }
 }
 
 /// The words of a column's field, of which a row has `span` places. The last field's span isn't among the ends, so it's read here.
