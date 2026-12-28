@@ -28,7 +28,7 @@ from engines import APPS, ENGINES
 SET, NAMES = "hackernews", ("meilisearch", "elasticsearch", "sic")
 # The files that Meilisearch's own measurements use.
 STORIES = "https://milli-benchmarks.fra1.digitaloceanspaces.com/bench/datasets/hackernews/"
-LEVELS = {"typos": [1, 16, 256, 4000], "exact": [256]}
+LEVELS = {"typos": [1, 4, 16, 64, 256, 4000], "exact": [256]}
 
 
 def servers():
