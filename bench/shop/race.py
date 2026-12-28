@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""A shop whose prices and stock change while people search. See README.md for what's asked and promised.
+
+    race.py load ENGINE STORE FOLDER PRODUCTS
+    race.py run ENGINE STORE FOLDER PRODUCTS [options]     prints one JSON object; STORE is changed
+
+Linux, as root, for the control groups of ../engines/machine.py. SIC, MEILISEARCH name the programs.
+"""
+import argparse, json, multiprocessing as mp, os, random, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../engines"))
+import machine
+from engines import Elasticsearch, Http, Meilisearch, Sic
+
+TEXTS = ["title", "brand", "color", "points"]
+now = machine.now
+
+
+def wait_until(t):
+    while (left := t - now()) > 0:
+        time.sleep(left if left > 0.0005 else 0)
+
+
+class Lucene(Elasticsearch):
+    """A change is on the disk when it's answered, and searches see it at the next refresh."""
+    refreshes = "100ms"
+
+    def setup(self):
+        words, name = {"type": "text"}, {"type": "text", "fields": {"is": {"type": "keyword", "ignore_above": 8000}}}
+        self.http.ask("PUT", "/docs", {
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1", "translog.durability": "async"},
+            "mappings": {"dynamic": "strict", "properties": {
+                "id": {"type": "keyword"}, "title": words, "brand": name, "color": name, "points": words, "locale": {"type": "keyword"},
+                "price": {"type": "double"}, "stock": {"type": "integer"}, "in_stock": {"type": "boolean"}, "rating": {"type": "double"}, "reviews": {"type": "integer"}}}})
+
+    def fill(self, file):
+        self.load(file)
+        self.refresh()
+
+    def open_up(self):
+        self.http.ask("PUT", "/docs/_settings", {"index": {"refresh_interval": self.refreshes, "translog.durability": "request"}})
+
+    def body(self, rows):
+        return "".join(f'{{"update":{{"_id":"{k}"}}}}\n{{"doc":{json.dumps(d)}}}\n' for k, d in rows).encode()
+
+    def send(self, http, body):
+        answer = http.ask("POST", "/docs/_bulk?filter_path=errors", body, "application/x-ndjson")
+        if answer != {"errors": False}:
+            raise SystemExit(answer)
+
+    def waiting(self, http):
+        return 0  # an answered change is done, but for the refresh
+
+    def search(self, http, q):
+        # A word at a time, each in any field and with typos, the last one also as a beginning: what Meilisearch does.
+        words, must = q["text"].split(), []
+        for i, w in enumerate(words):
+            one = {"multi_match": {"query": w, "fields": TEXTS, "fuzziness": "AUTO:5,9"}}
+            if i + 1 == len(words):
+                one = {"bool": {"should": [one, {"multi_match": {"query": w, "fields": TEXTS, "type": "bool_prefix"}}]}}
+            must.append(one)
+        kind, filters = q["kind"], []
+        if kind != "plain":
+            filters.append({"term": {"in_stock": True}})
+        if kind == "brand":
+            filters += [{"term": {"brand.is": q["brand"]}}, {"range": {"price": {"lte": q["most"]}}}]
+        body = {"query": {"bool": {"must": must, "filter": filters}}, "size": 20, "track_total_hits": 1000, "_source": ["id", "title", "brand", "price", "stock", "in_stock", "rating"]}
+        if kind == "price":
+            body["sort"] = [{"price": "asc"}]
+        if kind == "facets":
+            body["aggs"] = {f: {"terms": {"field": f, "size": 100}} for f in ("brand.is", "color.is", "rating")}
+        return [h["_id"] for h in http.ask("POST", "/docs/_search?request_cache=false", body)["hits"]["hits"]]
+
+    def shows(self, http, k, price):
+        a = http.ask("POST", "/docs/_search?request_cache=false", {"query": {"bool": {"filter": [{"term": {"id": k}}, {"term": {"price": price}}]}}, "size": 1, "_source": ["price"]})
+        return [h["_source"]["price"] for h in a["hits"]["hits"]] == [price]
+
+    def count(self, most):
+        self.refresh()
+        q = {"query": {"bool": {"filter": [{"term": {"in_stock": True}}, {"range": {"price": {"lte": most}}}]}}}
+        return self.http.ask("POST", "/docs/_count", q)["count"]
+
+    def product(self, k):
+        return self.http.ask("GET", f"/docs/_doc/{k}")["_source"]
+
+
+class Tasks:
+    """A change is on the disk when its task is answered, and searches see it once the task is done."""
+    def setup(self):
+        self.wait(self.http.ask("POST", "/indexes", {"uid": "docs", "primaryKey": "id"}))
+        self.wait(self.http.ask("PATCH", "/indexes/docs/settings", {
+            "searchableAttributes": TEXTS, "sortableAttributes": ["price", "rating"], "filterableAttributes": ["id", "brand", "color", "price", "stock", "in_stock", "rating"]}))
+
+    def fill(self, file):
+        with open(file, "rb") as f:
+            while part := f.readlines(200 << 20):
+                self.wait(self.http.ask("POST", "/indexes/docs/documents", b"".join(part), "application/x-ndjson"))
+
+    def open_up(self):
+        pass
+
+    def body(self, rows):
+        return "".join(json.dumps({"id": k, **d}) + "\n" for k, d in rows).encode()
+
+    def send(self, http, body):
+        http.ask("PUT", "/indexes/docs/documents", body, "application/x-ndjson")
+
+    def waiting(self, http):
+        return http.ask("GET", "/tasks?limit=1&statuses=enqueued,processing")["total"]
+
+    def search(self, http, q):
+        kind, filters = q["kind"], []
+        body = {"q": q["text"], "limit": 20, "matchingStrategy": "all", "attributesToRetrieve": ["id", "title", "brand", "price", "stock", "in_stock", "rating"]}
+        if kind != "plain":
+            filters.append("in_stock = true")
+        if kind == "brand":
+            filters += [f"brand = {json.dumps(q['brand'], ensure_ascii=False)}", f"price <= {q['most']}"]
+        if filters:
+            body["filter"] = filters
+        if kind == "price":
+            body["sort"] = ["price:asc"]
+        if kind == "facets":
+            body["facets"] = ["brand", "color", "rating"]
+        return [h["id"] for h in http.ask("POST", "/indexes/docs/search", body)["hits"]]
+
+    def shows(self, http, k, price):
+        a = http.ask("POST", "/indexes/docs/search", {"filter": [f'id = "{k}"', f"price = {price}"], "limit": 1, "attributesToRetrieve": ["price"]})
+        return [h["price"] for h in a["hits"]] == [price]
+
+    def count(self, most):
+        a = self.http.ask("POST", "/indexes/docs/search", {"filter": f"price <= {most}", "limit": 0, "facets": ["in_stock"]})
+        return a["facetDistribution"]["in_stock"].get("true", 0)
+
+    def product(self, k):
+        return self.http.ask("GET", f"/indexes/docs/documents/{k}")
+
+
+class Meili(Tasks, Meilisearch):
+    program = os.environ.get("MEILISEARCH", Meilisearch.program)
+
+
+class Own(Tasks, Sic):
+    program = os.environ.get("SIC", Sic.program)
+
+
+ENGINES = {"elasticsearch": Lucene, "meilisearch": Meili, "sic": Own}
+
+
+def cores():
+    """The server gets three quarters of the cores this was given, the clients the rest."""
+    all = sorted(os.sched_getaffinity(0))
+    n = max(1, len(all) // 4)
+    return set(all[:-n] or all), set(all[-n:])
+
+
+def make(name, folder):
+    kind = ENGINES[name]
+    kind.port += int(os.environ.get("SHIFT", 700))
+    return kind("shop", os.path.abspath(folder))
+
+
+def start(engine):
+    server, clients = cores()
+    os.sched_setaffinity(0, server)
+    engine.start()
+    os.sched_setaffinity(0, clients)
+
+
+def written(engine):
+    """Bytes its processes had written to the disk, less those of files removed before."""
+    total = 0
+    for pid in engine.group.processes():
+        try:
+            x = dict(line.split(": ") for line in open(f"/proc/{pid}/io").read().splitlines())
+            total += int(x["write_bytes"]) - int(x["cancelled_write_bytes"])
+        except OSError:
+            pass
+    return total
+
+
+def quiet(engine, most=900):
+    since, before, began = now(), engine.group.cpu(), now()
+    while now() - since < 3 and now() - began < most:
+        time.sleep(0.1)
+        c = engine.group.cpu()
+        if c - before > 0.03:
+            since, before = now(), c
+    return since
+
+
+def idle_tasks(engine, me, seconds, begin, out):
+    """Tasks that find nothing to do: each deletes a document that isn't there from an index that's empty."""
+    http, n = Http(engine.port, engine.headers), 0
+    wait_until(begin)
+    while now() < begin + seconds:
+        while n % 50 == 0 and engine.waiting(http) > 1000:
+            time.sleep(0.002)
+        http.ask("DELETE", f"/indexes/empty/documents/{me}-{n}")
+        n += 1
+    out.put(n)
+
+
+def tasks_alone(engine, a):
+    engine.wait(engine.http.ask("POST", "/indexes", {"uid": "empty", "primaryKey": "id"}))
+    quiet(engine)
+    begin, out, cpu, b = now() + 0.3, mp.Queue(), engine.group.cpu(), written(engine)
+    jobs = [mp.Process(target=idle_tasks, args=(engine, i, a.seconds, begin, out)) for i in range(a.senders)]
+    [j.start() for j in jobs]
+    n = sum(out.get() for _ in jobs)
+    [j.join() for j in jobs]
+    while engine.waiting(engine.http):
+        time.sleep(0.002)
+    took, cpu = now() - begin, engine.group.cpu() - cpu
+    return {"tasks": n, "a second": round(n / took), "cpu us each": round(cpu / n * 1e6), "bytes each": round((written(engine) - b) / n)}
+
+
+def shares(times):
+    t = sorted(times)
+    at = lambda p: round(t[min(len(t) - 1, int(len(t) * p))] * 1000, 2)
+    return {"p50": at(.5), "p95": at(.95), "p99": at(.99), "slowest": at(1), "of": len(t)} if t else {"of": 0}
+
+
+def change(r, now_):
+    """Seven changes in ten are a new price, the others a new stock."""
+    price, stock = now_
+    if r.random() < 0.7:
+        price = round(max(0.49, price * r.uniform(0.8, 1.25)), 2)
+        return (price, stock), {"price": price}
+    stock = 0 if stock and r.random() < 0.15 else r.randint(1, 400)
+    return (price, stock), {"stock": stock, "in_stock": stock > 0}
+
+
+def sender(engine, me, senders, a, table, rate, seconds, begin, sent, most, out):
+    """Changes its share of the products. With a rate it sends at fixed times, late or not; without one as fast as `most` allows."""
+    r, http = random.Random(f"{a.seed} {me} {begin}"), Http(engine.port, engine.headers)
+    mine, last, i, late = [k for j, k in enumerate(table) if j % senders == me and j % 97], {}, 0, []
+    every = a.batch * senders / rate if rate else 0
+    wait_until(begin + every * me / senders)
+    while True:
+        t = begin + every * (i + me / senders) if rate else now()
+        if t - begin >= seconds or (not rate and now() - begin >= seconds):
+            break
+        rows = {}
+        for k in r.sample(mine, a.batch):
+            state, d = change(r, last.get(k) or table[k])
+            last[k], rows[k] = state, d
+        body = engine.body(rows.items())
+        wait_until(t)
+        # Asking costs the server something too, so not before each of many small requests.
+        if not rate and most and i % max(1, most // senders // 2) == 0:
+            while engine.waiting(http) > most:
+                time.sleep(0.002)
+        engine.send(http, body)
+        late.append(now() - t)
+        with sent.get_lock():
+            sent.value += a.batch
+        i += 1
+    out.put((last, late))
+
+
+def searcher(engine, me, a, questions, begin, seconds, out):
+    http, took, i = Http(engine.port, engine.headers), {}, 0
+    every = a.clients / a.searches
+    empty = 0
+    while (t := begin + every * (i + me / a.clients)) < begin + seconds:
+        wait_until(t)
+        q = questions[(i * a.clients + me) % len(questions)]
+        empty += not engine.search(http, q)
+        # From when it was due, so that a server that falls behind can't hide it.
+        took.setdefault(q["kind"], []).append((t - begin, now() - t))
+        i += 1
+    out.put((took, empty))
+
+
+def prober(engine, a, table, begin, seconds, out):
+    """Changes one product at a time and asks for it until a search has the new price."""
+    http, r, took, last = Http(engine.port, engine.headers), random.Random(a.seed), [], {}
+    mine = [k for j, k in enumerate(table) if j % 97 == 0]
+    r.shuffle(mine)
+    wait_until(begin + 0.5)
+    for n, k in enumerate(mine):
+        if now() > begin + seconds - 1:
+            break
+        price = round(table[k][0] + 0.03, 2)
+        body = engine.body([(k, {"price": price})])
+        t = now()
+        engine.send(http, body)
+        while not engine.shows(http, k, price):
+            if now() - t > 60:
+                break
+            time.sleep(0.0005)
+        took.append((t - begin, now() - t))
+        last[k] = (price, table[k][1])
+        time.sleep(r.uniform(0, 2 * a.pause))
+    out.put((last, took))
+
+
+def phase(engine, a, table, questions, seconds, rate=None, updates=True, searches=False, probe=False, most=None):
+    begin, sent, out = now() + 0.3, mp.Value("q", 0), {k: mp.Queue() for k in "usp"}
+    jobs = []
+    if updates:
+        jobs += [("u", mp.Process(target=sender, args=(engine, i, a.senders, a, table, rate, seconds, begin, sent, most, out["u"]))) for i in range(a.senders)]
+    if searches:
+        jobs += [("s", mp.Process(target=searcher, args=(engine, i, a, questions, begin, seconds, out["s"]))) for i in range(a.clients)]
+    if probe:
+        jobs.append(("p", mp.Process(target=prober, args=(engine, a, table, begin, seconds, out["p"]))))
+    cpu, b, http = engine.group.cpu(), written(engine), Http(engine.port, engine.headers)
+    for _, j in jobs:
+        j.start()
+    behind, result, minutes = [], {}, []
+    wait_until(begin)
+    while updates and now() < begin + seconds:
+        time.sleep(1)
+        # Changes that were due but aren't done.
+        due = min(now() - begin, seconds) * rate if rate else sent.value
+        behind.append(round(due - sent.value + engine.waiting(http) * a.batch))
+        if (now() - begin) // 60 > len(minutes):
+            engine.group.look()
+            minutes.append({"behind": max(behind[-60:]), "cpu": round(engine.group.cpu() - cpu), "written": written(engine) - b,
+                            "disk": sum(machine.sizes(engine.files()).values())})
+    got = {k: [] for k in "usp"}
+    for k, _ in jobs:
+        got[k].append(out[k].get())
+    for _, j in jobs:
+        j.join()
+    over = now()
+    while engine.waiting(http):
+        time.sleep(0.002)
+    if updates:
+        result["changes"], result["seconds until done"] = sent.value, round(now() - begin, 2)
+        result["behind"], result["most behind"] = behind[:: max(1, len(behind) // 20)], max(behind)
+        result["answered"] = shares([x for _, late in got["u"] for x in late])
+        for last, _ in got["u"]:
+            table.update(last)
+    result["cpu until done"], result["written until done"] = round(engine.group.cpu() - cpu, 2), written(engine) - b
+    if updates and not searches:
+        quiet(engine)
+        result["cpu"], result["written"] = round(engine.group.cpu() - cpu, 2), written(engine) - b
+    if searches:
+        all = {}
+        for took, _ in got["s"]:
+            for kind, t in took.items():
+                all.setdefault(kind, []).extend(t)
+        result["searches"] = {"all": shares([x for t in all.values() for _, x in t])} | {k: shares([x for _, x in t]) for k, t in sorted(all.items())}
+        for i, m in enumerate(minutes):
+            m["searches"] = shares([x for t in all.values() for at_, x in t if at_ // 60 == i])
+        result["empty"] = sum(e for _, e in got["s"])
+    if probe:
+        last, took = got["p"][0]
+        table.update(last)
+        result["visible"] = shares([x for _, x in took])
+        for i, m in enumerate(minutes):
+            m["visible"] = shares([x for at_, x in took if at_ // 60 == i])
+    if minutes:
+        result["minute by minute"] = minutes
+    return result
+
+
+def check(engine, table, r):
+    """Compares what the engine has with what was sent."""
+    if (w := engine.waiting(engine.http)) != 0:
+        raise SystemExit(f"{w} still wait")
+    wrong = 0
+    for k in r.sample(list(table), 300):
+        d = engine.product(k)
+        wrong += (d["price"], d["stock"], d["in_stock"]) != (*table[k], table[k][1] > 0)
+    for most in (5, 20, 50.49, 9999):
+        want = sum(1 for p, s in table.values() if s > 0 and p <= most)
+        if (have := engine.count(most)) != want:
+            wrong += 1
+            print(f"under {most}: {have} instead of {want}", file=sys.stderr)
+    return wrong
+
+
+def say(**what):
+    print(json.dumps(what), flush=True)
+
+
+def load(a):
+    os.makedirs(a.store, exist_ok=True)
+    engine = make(a.engine, a.store)
+    try:
+        start(engine)
+        engine.setup()
+        began = now()
+        engine.fill(f"{a.folder}/products-{a.products}.ndjson")
+        ready = now() - began
+        engine.open_up()
+        quiet(engine)
+        engine.group.look()
+        say(load=a.engine, products=a.products, seconds=round(ready, 1), cpu=round(engine.group.cpu()), memory=engine.group.peak, disk=sum(machine.sizes(engine.files()).values()))
+    finally:
+        engine.stop()
+
+
+def run(a):
+    table = {}
+    for line in open(f"{a.folder}/numbers-{a.products}.tsv"):
+        k, price, stock = line.rstrip("\n").split("\t")
+        table[k] = (float(price), int(stock))
+    questions = json.load(open(f"{a.folder}/questions-{a.products}.json"))
+    engine, r = make(a.engine, a.store), random.Random(a.seed)
+    result = {"engine": a.engine, "products": a.products, "batch": a.batch, "searches a second": a.searches}
+    try:
+        start(engine)
+        if a.changed and os.path.exists(a.changed):
+            table = {k: tuple(v) for k, v in json.load(open(a.changed)).items()}
+        for q in questions[-1000:]:
+            engine.search(engine.http, q)
+        quiet(engine)
+        go = lambda **how: phase(engine, a, table, questions, **how)
+        if "searches" in a.parts:
+            result["alone"] = go(seconds=a.alone or a.seconds, updates=False, searches=True)
+        if "tasks" in a.parts and isinstance(engine, Tasks):
+            result["tasks alone"] = tasks_alone(engine, a)
+        if "most" in a.parts:
+            x = result["most"] = go(seconds=a.seconds, most=a.window)
+            rate = x["changes"] / x["seconds until done"]
+            result["most"]["a second"] = round(rate)
+            for part in (0.9, 0.7, 0.5, 0.3):
+                x = go(seconds=a.hold, rate=rate * part)
+                held = x["behind"][-1] <= rate * part and x["seconds until done"] <= a.hold + 1.5
+                result.setdefault("held", []).append({"a second": round(rate * part), "held": held, **x})
+                if held:
+                    break
+        if "both" in a.parts:
+            for rate in a.rates:
+                result.setdefault("both", []).append({"a second": rate, **go(seconds=a.seconds, rate=rate, searches=True, probe=True)})
+        result["wrong"] = check(engine, table, r)
+        engine.group.look()
+        result["memory"] = engine.group.peak
+        if a.changed:
+            json.dump(table, open(a.changed, "w"))
+    finally:
+        engine.stop()
+    say(**result)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="what", required=True)
+    for name, go in (("load", load), ("run", run)):
+        x = s.add_parser(name)
+        x.add_argument("engine", choices=ENGINES), x.add_argument("store"), x.add_argument("folder"), x.add_argument("products", type=int)
+        x.set_defaults(go=go)
+    x.add_argument("--batch", type=int, default=100, help="changes in one request")
+    x.add_argument("--rates", type=float, nargs="*", default=[1000], help="changes a second while people search")
+    x.add_argument("--searches", type=float, default=100, help="searches a second")
+    x.add_argument("--clients", type=int, default=8), x.add_argument("--senders", type=int, default=4)
+    x.add_argument("--window", type=int, default=20, help="requests that may wait while looking for the most changes a second")
+    x.add_argument("--seconds", type=float, default=30), x.add_argument("--hold", type=float, default=30), x.add_argument("--pause", type=float, default=0.05)
+    x.add_argument("--alone", type=float, help="seconds of searches without changes, if not --seconds")
+    x.add_argument("--parts", nargs="*", default=["searches", "most", "both"]), x.add_argument("--seed", type=int, default=1)
+    x.add_argument("--changed", help="a file that keeps what the store has now, for a further run on it")
+    a = p.parse_args()
+    a.go(a)
+
+
+if __name__ == "__main__":
+    main()
