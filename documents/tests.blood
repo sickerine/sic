@@ -85,16 +85,17 @@ test "packed lengths agree with a running byte count" (seed: u64) {
         lengths.push(((1u64 << bits) - 1 - std.num.min(i, (1u64 << bits) - 1)).to_u32())
     }
     let table = std.bytes.Bytes.new()
-    let initial = 1 + seed % (1u64 << 33)
+    let initial = 1 + seed % (1u64 << 33) + if seed % 2 == 0 { 0u64 } else { 1u64 << 34 }
     write_lengths(lengths, mut table, initial)
+    let layout = Lengths.read(table, lengths.len().to_u32())?
     let at = initial
     for i in 0..lengths.len() {
         // Make only the advertised bytes available to each lookup.
         let local = i.to_u32()
         let page = std.bytes.Bytes.new()
         page.resize(table.len(), 0)
-        page.put_u64_le(0, lengths.len())
-        let (a, b) = length_header(local)
+        for j in 0..8 { page.set(j, table.byte(j)) }
+        let (a, b) = layout.block(local)
         for j in a..b { page.set(j, table.byte(j)) }
         let (c, d) = length_bits(page, local)?
         for j in c..d { page.set(j, table.byte(j)) }
@@ -105,6 +106,18 @@ test "packed lengths agree with a running byte count" (seed: u64) {
         assert to == at
     }
     assert (try span(table.view_range(0, table.len() - 1), 96)) is .Err(_)
+    let long = layout.header & SHORT == 0
+    for cut in 0..if long { 72u64 } else { 40u64 } {
+        assert (try span(table.view_range(0, cut), 0)) is .Err(_)
+        assert (try span(table.view_range(0, cut), 96)) is .Err(_)
+    }
+    if long {
+        // A short entry can't hold a width that no length has, a long one can.
+        for width in [0u8, 33, 255] {
+            table.set(16, width)
+            assert (try span(table, 0)) is .Err(_)
+        }
+    }
 }
 
 test "unseen records keep numeric spelling, escapes and white space" (seed: u64) {
@@ -126,6 +139,42 @@ test "unseen records keep numeric spelling, escapes and white space" (seed: u64)
     }
 }
 
+test "names and equality of a record agree with its text" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let rows: Vec<str> = []
+    for i in 0..40 {
+        let members: Vec<str> = []
+        for name in [("a", "a"), ("\\u0062.c", "b.c"), ("q\\\"é", "q\"é"), ("_vectors", "_vectors")] {
+            if rng.below(3) != 0 { members.push("\"${name.0}\":${rng.below(3)}") }
+        }
+        if rng.below(2) == 0 { members.push("\"text\":\"some words that come again ${rng.below(4)}\"") }
+        rows.push("{${std.text.join(members, ",")}}")
+    }
+    let model = learn(rows)?
+    let empty = std.bytes.Bytes.new()
+    for bytes in [empty.view_of(), model.view_of()] {
+        let m = Model.open(bytes)?
+        for json in rows {
+            let data = std.bytes.Bytes.new()
+            m.encode(json, mut data)?
+            let names: Vec<str> = []
+            m.names(data) { name => names.push(std.text.from_utf8_lossy(name)) }?
+            let doc = std.json.Doc.parse(json) ?? fail Error.Json
+            let root = doc.root()
+            let it = root.fields()
+            let expected: Vec<str> = []
+            while it.next(root) is .Some(k) { expected.push(k.key_str()) }
+            assert names == expected
+            for other in rows { assert m.holds(data, other)? == (json == other) }
+            // Two bytes of checksum miss some damage elsewhere.
+            let at = data.len() - 1 - rng.below(2)
+            data.set(at, data.byte(at) ^ 4)
+            assert (try m.names(data) { _ => () }) is .Err(_)
+            assert (try m.holds(data, json)) is .Err(_)
+        }
+    }
+}
+
 test "large objects compare escaped keys and a reader rejects cuts with fresh checksums" (seed: u64) {
     let text: str = "{"
     for i in 0..156 { text.push("\"k$i\":$i,") }
@@ -143,20 +192,49 @@ test "large objects compare escaped keys and a reader rejects cuts with fresh ch
     model.decode(data, mut out)?
     assert out.view_of().eq(rows[seed % rows.len()])
 
-    // Recompute the outer checksum so the decoder sees the damaged body.
-    let hash = std.bytes.load_u64_le(bytes, 8)
-    let end = data.len() - 8
-    let n = 4 + seed % (end - 4)
-    let sum = std.hash.wyhash(data.view_range(0, n), hash)
-    data.truncate(n)
-    data.push_u64_le(sum)
-    assert (try model.decode(data, mut out)) is .Err(_)
+    // Recompute the outer checksum so the decoder sees the damaged body. One that ends with a zero is taken for JSON.
+    data.truncate(4 + seed % (data.len() - 6))
+    let json = data.byte(data.len() - 1) == 0
+    model.seal(0, mut data)
+    assert (try model.decode(data, mut out)) is .Err(_) || json
 
     let len = 16 + seed % (bytes.len() - 16)
     bytes.truncate(len)
     let damaged = std.hash.wyhash(bytes.view_range(16, len), FORMAT)
     bytes.put_u64_le(8, damaged)
     assert (try Model.open(bytes)) is .Err(_)
+}
+
+// Check the contents of the model independently of its outer checksum.
+priv fn rejected(mut book: std.bytes.Bytes) -> bool {
+    let hash = std.hash.wyhash(book.view_range(16, book.len()), FORMAT)
+    book.put_u64_le(8, hash)
+    (try Prepared.read(book)) is .Err(.Model)
+}
+
+test "unknown word history flags are rejected" (seed: u64) {
+    let book = learn(["{\"a\":\"one two\"}"])?
+    for bit in 1..16 {
+        book.put_u16_le(16 + directory(WORD) + 26, ((1u64 << bit) | (seed & 1)).to_u16())
+        assert rejected(mut book)
+    }
+}
+
+test "a word is found again at its last place among the last ones" (seed: u64) {
+    let random = seed
+    let known = 1 + next(mut random, 400)
+    let h = Repeats {}
+    let all: Vec<u64> = []
+    for _ in 0..2000 {
+        if next(mut random, 200) == 0 { h.start(); all.clear() }
+        let word = TEXT + 7 * next(mut random, known)
+        let expected: u64 = 0
+        for back in 1..std.num.min(HISTORY, all.len()) + 1 {
+            if all[all.len() - back] == word { expected = AGAIN + back - 1; break }
+        }
+        assert h.find(word) == expected
+        all.push(word)
+    }
 }
 
 test "the first occurrence orders a key and the last supplies its value" (seed: u64) {
@@ -281,6 +359,44 @@ test "two passes in different chunks learn the same records" (seed: u64) {
     incomplete.add(rows)?
     incomplete.replay(rows.view_of()[..cut])?
     assert (try Trainer.finish(move incomplete)) is .Err(_)
+}
+
+test "a survey of objects with a great many fields comes to an end, and they read back" {
+    let row = "{${std.text.join(["\"f$i\":\"same ${i % 7}\"" for i in 0..2000], ",")}}"
+    let tree = Tree {}
+    assert tree.parse(std.bytes.of_str(row))
+    let paths: Vec<Path> = [Path { parent: 0 } for _ in 0..PATHS + 2000]
+    for i in 1..tree.cells.len() { tree.cells[i].path = (PATHS + i - 1).to_u32() }
+    let units = [Unit { kind: .Value, cell: i } for i in 1..tree.cells.len()]
+    let left = MOST_PAIRS
+    propose_rules(mut paths, tree.cells, std.bytes.of_str(row), units, mut left)
+    // Each value is compared with the fields before it.
+    assert MOST_PAIRS - left == 2000 * 1999 / 2
+    for _ in 0..30 { propose_rules(mut paths, tree.cells, std.bytes.of_str(row), units, mut left) }
+    assert left == 0
+    // Objects are compared with all before them too.
+    let nested = "{${std.text.join(["\"f$i\":{\"a\":\"same ${i % 7}\"}" for i in 0..1000], ",")}}"
+    assert tree.parse(std.bytes.of_str(nested))
+    for i in 1..tree.cells.len() { tree.cells[i].path = (PATHS + i - 1).to_u32() }
+    let units = [Unit { kind: if tree.cells[i].raw(std.bytes.of_str(nested))[0] == '{' { .Object } else { .Value }, cell: i } for i in 1..tree.cells.len()]
+    left = MOST_PAIRS
+    propose_copies(mut paths, tree.cells, std.bytes.of_str(nested), units, mut left)
+    assert MOST_PAIRS - left == 1000 * 999 / 2
+    left = 7
+    propose_copies(mut paths, tree.cells, std.bytes.of_str(nested), units, mut left)
+    assert left == 0
+    let trial = Trial {}
+    for _ in 0..500 { trial.add([(PATHS + i, 1 + i % 3) for i in 0..2000]) }
+    trial.shorten(100)
+    assert trial.ends.len() == 500
+    trial.shorten(2000)
+    assert trial.ends.len() == MOST_LOOKS / 2000 / 2000 && trial.symbols.len() == trial.ends.len() * 2000
+    let rows: Vec<str> = [row.clone() for _ in 0..100]
+    let model = Model.open(learn(rows)?)?
+    let (data, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    model.encode(std.bytes.of_str(row), mut data)?
+    model.decode(data, mut out)?
+    assert out.view_of().eq(std.bytes.of_str(row)) && data.len() * 100 < row.len()
 }
 
 test "a page can select several fields through different shapes and models" (seed: u64) {
@@ -478,6 +594,540 @@ test "separated decimal runs preserve punctuation, zeros and following fields" (
     }
 }
 
+@overflow(wrap)
+priv fn next(mut random: u64, n: u64) -> u64 {
+    random = random * 6364136223846793005 + 1442695040888963407
+    (random >> 33) % n
+}
+
+// Text with everything that could be taken for the end of a string or a value.
+priv fn text(mut random: u64, mut out: str) {
+    let parts = ["a", "blue ", "\\\"", "\\\\", "]", "}", ",", ":", "{\\\"", "\\u0041", "é", "17", "a word that's longer than most"]
+    out.push("\"")
+    for _ in 0..next(mut random, 9) * next(mut random, 9) { out.push(parts[next(mut random, parts.len())]) }
+    out.push("\"")
+}
+
+priv fn value(mut random: u64, depth: u64, mut out: str) {
+    let kind = next(mut random, if depth == 0 { 4 } else { 7 })
+    if kind == 0 { out.push(["true", "null", "0", "-12.50e3"][next(mut random, 4)]) }
+    else if kind < 4 { text(mut random, mut out) }
+    else {
+        out.push(if kind == 4 { "[" } else { "{" })
+        for i in 0..next(mut random, 5) {
+            if i > 0 { out.push(",") }
+            if kind != 4 { text(mut random, mut out); out.push(":") }
+            value(mut random, depth - 1, mut out)
+        }
+        out.push(if kind == 4 { "]" } else { "}" })
+    }
+}
+
+priv fn agrees(at: std.json.Cursor, cells: [Cell], src: [u8], mut i: u64) -> bool fails { std.json.Bad } {
+    let c = at.clone()
+    let cell = cells[i]
+    i += 1
+    if !cell.raw(src).eq(c.raw()?) { return false }
+    let kind = c.kind()?
+    let count: u64 = 0
+    if kind == .Array {
+        while c.next_elem()? is .Some(child) {
+            if !agrees(child, cells, src, mut i)? { return false }
+            count += 1
+        }
+    } else if kind == .Object {
+        while c.next_field()? is .Some(field) {
+            let name = cells[i].name(src)
+            if !name[1..name.len() - 2].eq(field.key_raw) || !agrees(field.value, cells, src, mut i)? { return false }
+            count += 1
+        }
+    }
+    cell.after.to_u64() == i && cell.count.to_u64() == count
+}
+
+test "the tree has the values that reading the JSON one by one gives" (seed: u64) {
+    let random = seed
+    let tree = Tree {}
+    for _ in 0..20 {
+        let json: str = "{\"a\":"
+        value(mut random, 5, mut json)
+        json.push("}")
+        assert tree.parse(json)
+        let src: [u8] = json
+        let i: u64 = 0
+        assert agrees(std.json.Cursor.new(json), tree.cells, json, mut i)? && i == tree.cells.len()
+        let cut = next(mut random, json.len())
+        assert !tree.parse(src[..cut])
+    }
+}
+
+test "a writer that's kept gives the same bytes with and without prepared symbols" (seed: u64) {
+    let random = seed
+    let rows: Vec<str> = []
+    for i in 0..60 {
+        let group = next(mut random, 9)
+        // Without an id, the last record's must not be taken for one.
+        let name = if i % 5 == 4 { "code" } else { "id" }
+        let row: str = "{\"$name\":\"https://example.org/$i\",\"group\":{\"id\":$group,\"name\":\"group number $group\"},\"day\":\"2027-01-1$group\",\"text\":"
+        text(mut random, mut row)
+        row.push(",\"again\":\"https://example.org/$i\",\"list\":[")
+        for j in 0..next(mut random, 7) { row.push(if j == 0 { "$group.5" } else { ",$group.5" }) }
+        row.push("],\"other\":")
+        value(mut random, if i % 8 == 0 { 3 } else { 0 }, mut row)
+        row.push("}")
+        rows.push(move row)
+    }
+    let bytes = learn_for(rows.view_of()[..40], 1000000)?
+    let m = Model.open(bytes)?
+    let symbols = Symbols.new()
+    symbols.prepare(m, 1 << 40)
+    let writer = Encoder.new()
+    let record = std.bytes.Bytes.new()
+    let expected = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for row in rows {
+        record.clear()
+        expected.clear()
+        writer.encode(m, symbols, row, mut record)?
+        m.encode_clean(row, mut expected)?
+        assert record.view_of().eq(expected)
+        m.decode(record, mut out)?
+        assert out.view_of().eq(row)
+    }
+    let other = learn(["{\"a\":1}", "{\"a\":2}"])?
+    let n = record.len()
+    assert (try writer.encode(Model.open(other)?, symbols, rows[0], mut record)) is .Err(_)
+    assert record.len() == n
+}
+
+// A word for each number, short and long ones.
+priv fn spell(n: u64, mut out: str) {
+    let left = n + 1
+    while left != 0 { out.push("abcdefghijklmnopqrstuvwxyz"[left % 26..left % 26 + 1]); left /= 26 }
+    if n % 5 == 0 { out.push("ological") }
+}
+
+test "more words than the first alphabet has read back, and prepared symbols find the same" (seed: u64) {
+    let random = seed
+    let rows: Vec<str> = []
+    for i in 0..5000 {
+        let row: str = "{\"id\":$i,\"text\":\""
+        let tail: str = ""
+        for _ in 0..8 {
+            // A few words are often followed by one of three, and the others come some three times each.
+            let first = next(mut random, 300)
+            spell(first, mut row)
+            row.push(" ")
+            spell((first * 31 + next(mut random, 3)) % 300, mut row)
+            row.push(" ")
+            spell((first * 53 + next(mut random, 2)) % 300, mut row)
+            row.push(" ")
+            let rare = 300 + next(mut random, 12000)
+            spell(rare, mut row)
+            spell(rare, mut tail)
+            tail.push(" ")
+            row.push(". ")
+        }
+        // Ends in a word that often has the same ones behind it, which has to be forgotten in the next text.
+        row.push("\",\"last\":\"")
+        for i in 0..3 {
+            let first = next(mut random, 300)
+            if i > 0 { row.push(" ") }
+            spell(first, mut row)
+            row.push(" ")
+            spell((first * 31 + next(mut random, 3)) % 300, mut row)
+        }
+        row.push("\",\"again\":\"$tail\"}")
+        rows.push(move row)
+    }
+    let book = learn_for(rows.view_of()[..4900], 1000000)?
+    let m = Model.open(book)?
+    let symbols = Symbols.new()
+    symbols.prepare(m, 1 << 40)
+    let writer = Encoder.new()
+    let record = std.bytes.Bytes.new()
+    let expected = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for row in rows.view_of()[4500..] {
+        record.clear()
+        expected.clear()
+        writer.encode(m, symbols, row, mut record)?
+        m.encode_clean(row, mut expected)?
+        assert record.view_of().eq(expected)
+        m.decode(record, mut out)?
+        assert out.view_of().eq(row)
+        // The skipped text can hold words the selected field refers to.
+        assert m.field(record, "again", mut out)?
+        assert out.view_of().eq(std.json.Cursor.new(row).field("again")?.raw()?)
+    }
+    // The words that say how far back another one is mean nothing without the flag for them.
+    let flags = 16 + directory(WORD) + 26
+    assert word16(book, flags) == REPEATS
+    book.put_u16_le(flags, 0)
+    assert rejected(mut book)
+}
+
+// An object that says the same whenever its id comes up, but for its score, a note and the name of the row it's in.
+priv fn topic(mut random: u64, known: u64, row: str, mut out: str) {
+    let n = next(mut random, known)
+    let score = next(mut random, 1000)
+    out.push("{\"id\":\"https://example.org/T$n\",\"name\":\"Topic $n: \\\"known\\\" }\",\"score\":0.$score,\"field\":{\"id\":\"F${n % 3}\",\"tags\":[${n % 5},[]]},\"of\":\"$row\",\"note\":")
+    if next(mut random, 4) == 0 { text(mut random, mut out) } else { out.push("null") }
+    out.push("}")
+}
+
+priv fn topics(mut random: u64, known: u64, mut out: str) {
+    let name = "Row ${next(mut random, 100000)}"
+    let all: Vec<str> = []
+    for _ in 0..1 + next(mut random, 4) {
+        let one: str = ""
+        topic(mut random, known, name, mut one)
+        all.push(move one)
+    }
+    let first: str = if next(mut random, 9) == 0 { "null" } else { all[0].clone() }
+    out.push("{\"name\":\"$name\",\"best\":$first,\"topics\":[")
+    for i in 0..all.len() {
+        if i > 0 { out.push(",") }
+        out.push(all[i])
+    }
+    out.push("],\"last\":${all[all.len() - 1]},\"again\":")
+    out.push(if next(mut random, 9) == 0 { "{\"id\":\"https://example.org/T1\"}" } else { all[0] })
+    out.push("}")
+}
+
+test "objects that repeat can be read back whole and field by field" (seed: u64) {
+    let random = seed
+    let sample: Vec<str> = []
+    for _ in 0..300 {
+        let row: str = ""
+        topics(mut random, 12, mut row)
+        sample.push(move row)
+    }
+    let bytes = learn_for(sample, 1000000)?
+    let m = Model.open(bytes)?
+    let flags: u64 = 0
+    for path in 0..word32(m.bytes, 0) { flags |= word16(m.bytes, directory(path) + 18) }
+    assert flags & TEMPLATES != 0 && flags & WHOLE != 0
+    let symbols = Symbols.new()
+    symbols.prepare(m, 1 << 40)
+    let writer = Encoder.new()
+    let record = std.bytes.Bytes.new()
+    let expected = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let keys = ["name", "best", "topics", "last", "again"]
+    let size: u64 = 0
+    let whole: u64 = 0
+    for i in 0..60 {
+        // Every third row has objects that the model doesn't know.
+        let row: str = ""
+        topics(mut random, if i % 3 == 0 { 40 } else { 12 }, mut row)
+        record.clear()
+        expected.clear()
+        writer.encode(m, symbols, row, mut record)?
+        m.encode_clean(row, mut expected)?
+        assert record.view_of().eq(expected)
+        m.decode(record, mut out)?
+        assert out.view_of().eq(row)
+        if i % 3 != 0 { size += record.len(); whole += row.len() }
+        let wanted: Vec<str> = []
+        let part: str = "{"
+        for key in keys {
+            let value = std.json.Cursor.new(row).field(key)?.raw()?
+            assert m.field(record, key, mut out)? && out.view_of().eq(value)
+            if next(mut random, 2) == 0 { continue }
+            if !wanted.is_empty() { part.push(",") }
+            part.push("\"$key\":${value.to_str() ?? ""}")
+            wanted.push(key.clone())
+        }
+        part.push("}")
+        let pick = Selection.new(wanted)
+        m.fields(record, mut pick, mut out)?
+        assert out.view_of().eq(part)
+    }
+    // An object takes about two bytes, its score two and a note some more.
+    assert size * 10 < whole
+}
+
+priv fn names(what: str, from: u64, step: u64, n: u64) -> str {
+    let out = "["
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push("\"$what ${from + i * step}\"")
+    }
+    out.push("]")
+    out
+}
+
+// Two lists that mostly come from a dozen, a value from inside the first, and often the second once more. Then pairs of
+// such lists where each value of the second goes with one of the first.
+priv fn listed(i: u64, mut random: u64) -> str {
+    let k = next(mut random, if next(mut random, 5) == 0 { 1000 } else { 12 })
+    let tags = next(mut random, if next(mut random, 5) == 0 { 1000 } else { 12 })
+    let second = names("The name", tags, 1 + tags % 5, 2 + tags % 6)
+    let again: str = if next(mut random, 3) == 0 { "[]" } else { second.clone() }
+    let pairs: str = ""
+    for j in 0..1 + next(mut random, 4) {
+        let p = 5000 + next(mut random, if next(mut random, 3) == 0 { 1000 } else { 12 })
+        if j > 0 { pairs.push(",") }
+        pairs.push("{\"places\":${names("A place", p, 1 + p % 7, 2 + p % 6)},\"signs\":${names("Sign", p, 1 + p % 7, 2 + p % 6)}}")
+    }
+    "{\"kinds\":${names("The name", 2000 + k, 1 + k % 7, 2 + k % 6)},\"first\":\"The name ${2000 + k}\",\"tags\":$second,\"again\":$again,\"pairs\":[$pairs],\"end\":$i}"
+}
+
+test "lists that come up often read back whole and field by field" (seed: u64) {
+    let random = seed
+    let sample: Vec<str> = []
+    for i in 0..600 { sample.push(listed(i, mut random)) }
+    let m = Model.open(learn_for(sample, 1000000)?)?
+    // There are no objects that a template could stand for.
+    let flags: u64 = 0
+    for path in PATHS..word32(m.bytes, 0) { flags |= word16(m.bytes, directory(path) + 18) }
+    assert flags & TEMPLATES != 0
+    let symbols = Symbols.new()
+    symbols.prepare(m, 1000000)
+    let writer = Encoder.new()
+    let record = std.bytes.Bytes.new()
+    let expected = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for i in 0..100 {
+        let row = listed(i, mut random)
+        record.clear()
+        expected.clear()
+        writer.encode(m, symbols, row, mut record)?
+        m.encode_clean(row, mut expected)?
+        assert record.view_of().eq(expected)
+        m.decode(record, mut out)?
+        assert out.view_of().eq(row)
+        for key in ["kinds", "first", "tags", "again", "pairs", "end"] {
+            let value = std.json.Cursor.new(row).field(key)?.raw()?
+            assert m.field(record, key, mut out)? && out.view_of().eq(value)
+            let pick = Selection.new([key.clone()])
+            m.fields(record, mut pick, mut out)?
+            assert out.view_of().eq("{\"$key\":${value.to_str() ?? ""}}")
+        }
+    }
+}
+
+test "records either side of the short length limit keep their fields" (seed: u64) {
+    let bytes = learn(["{\"s\":\"short\"}", "{\"s\":\"longer\"}"])?
+    let record = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let pick = Selection.new(["s"])
+    let fill = std.bytes.Bytes.new()
+    fill.resize(65526, (97 + seed % 26).to_u8())
+    let text = fill.to_str()?
+    let m = Model.open(bytes)?
+    for i in 0..3 {
+        let row = "{\"s\":\"$text\"}"
+        record.clear()
+        m.encode(row, mut record)?
+        m.decode(record, mut out)?
+        assert out.view_of().eq(row)
+        m.fields(record, mut pick, mut out)?
+        assert out.view_of().eq(row)
+        assert m.field(record, "s", mut out)? && out.view_of().eq("\"$text\"")
+        text.push(if i == 0 { "a" } else { "b" })
+    }
+}
+
+test "a model with one other letter in it is refused" (seed: u64) {
+    let word = "abcdefgh"
+    let bytes = learn(["{\"$word\":1}", "{\"$word\":2}"])?
+    let at = bytes.view_of().find(0, bytes.len(), word)
+    assert at < bytes.len() && (try Prepared.read(bytes)) is .Ok(_)
+    at += seed % word.len()
+    bytes.set(at, bytes.byte(at) ^ 1)
+    assert (try Prepared.read(bytes)) is .Err(.Model)
+}
+
+test "a model learns from the whole sample when it's longer than needed" (seed: u64) {
+    let phrase = "what only the last rows have, $seed"
+    let rows: Vec<str> = []
+    for i in 0..10000 { rows.push(if i < 9000 { "{\"id\":$i}" } else { "{\"id\":$i,\"text\":\"$phrase\"}" }) }
+    assert rows_to_learn(rows.len()) < 9000
+    let m = Model.open(learn_for(rows, rows.len())?)?
+    let record = std.bytes.Bytes.new()
+    m.encode(rows[9000 + seed % 1000], mut record)?
+    assert record.len() < phrase.len()
+}
+
+test "a record that says another length than it has is refused" (seed: u64) {
+    let row = "{\"s\":\"some $seed words and ${seed * 7} more\"}"
+    let m = Model.open(learn([row.clone(), "{\"s\":\"words\"}"])?)?
+    let encoder = Encoder.new()
+    let record = std.bytes.Bytes.new()
+    encoder.encode(m, Symbols.new(), row, mut record)?
+    for more in [0u64, 1, 256] {
+        let same = std.bytes.Bytes.new()
+        Writer { codes: encoder.codes.clone() }.finish(row.len() + more, mut same)
+        m.seal(0, mut same)
+        assert (try m.decode(same, mut record)) is .Ok(_) == (more == 0)
+    }
+}
+
+test "a damaged record with a fresh checksum gives an error or other bytes" (seed: u64) {
+    let random = seed
+    let rows: Vec<str> = []
+    for i in 0..200 {
+        let row: str = ""
+        topics(mut random, 12, mut row)
+        row = "${row[..row.len() - 1]},\"many\":["
+        for j in 0..next(mut random, 300) { row.push(if j == 0 { "[]" } else { ",[${j % 3}]" }) }
+        row.push("],\"text\":")
+        text(mut random, mut row)
+        row.push(",\"number\":${next(mut random, 1000000)},\"day\":\"2027-12-$i\"}")
+        rows.push(move row)
+    }
+    let bytes = learn_for(rows, 1000000)?
+    let m = Model.open(bytes)?
+    let record = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let pick = Selection.new(["last", "many", "number"])
+    for row in rows.view_of()[..40] {
+        record.clear()
+        m.encode(row, mut record)?
+        m.decode(record, mut out)?
+        assert out.view_of().eq(row)
+        for _ in 0..30 {
+            let damaged = std.bytes.Bytes.new()
+            damaged.push_bytes(record.view_range(0, record.len() - 2))
+            for _ in 0..1 + next(mut random, 4) {
+                let at = next(mut random, damaged.len())
+                damaged.set(at, next(mut random, 256).to_u8())
+            }
+            if next(mut random, 4) == 0 { damaged.truncate(next(mut random, damaged.len() + 1)) }
+            m.seal(0, mut damaged)
+            if (try m.decode(damaged, mut out)) is .Ok(_) { assert out.len() <= LIMIT }
+            if (try m.field(damaged, "again", mut out)) is .Ok(_) { assert out.len() <= LIMIT }
+            if (try m.fields(damaged, mut pick, mut out)) is .Ok(_) { assert out.len() <= LIMIT }
+        }
+    }
+}
+
+test "any word can be spelled out and read back" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words: Vec<Vec<u8>> = []
+    for _ in 0..200 {
+        let word: Vec<u8> = []
+        for _ in 0..1 + rng.below(if rng.below(20) == 0 { 255 } else { 9 }) {
+            word.push(if rng.below(30) == 0 { 1 + rng.below(255) } else { 97 + rng.below(4) }.to_u8())
+        }
+        words.push(move word)
+    }
+    let sample = std.bytes.Bytes.new()
+    for i in 0..rng.below(200) { sample.push_bytes(words[i]); sample.push_byte(0) }
+    let states = learn_letters(sample, 1 + rng.below(3))
+    let b = std.bytes.Bytes.zeroed(directory(WORD + 1))
+    b.put_u32_le(directory(WORD) + 28, b.len().to_u32())
+    b.push_bytes(states)
+    validate_letters(states)?
+    let w = Writer { codes: [] }
+    for word in words { w.spell(b, word) }
+    let data = std.bytes.Bytes.new()
+    w.finish(0, mut data)
+    let r = reader(data, 0)?
+    let out = std.bytes.Bytes.new()
+    for word in words {
+        let start = out.len()
+        let (n, _) = r.spelled(b, data, 0, false, 1000000, mut out)?
+        assert n == word.len() && out.view_range(start, out.len()).eq(word)
+    }
+    assert r.left == 0 && r.x == 65536
+}
+
+test "values that follow from earlier ones take less and read back in full or in part" (seed: u64) {
+    // In a list a name is mostly followed by one of the 12 after it in a shuffled circle of 64.
+    let random = seed
+    let circle: Vec<u64> = []
+    for i in 0..64 { circle.push(i) }
+    for i in 1..64 {
+        let j = next(mut random, i + 1)
+        let x = circle[i]
+        circle[i] = circle[j]
+        circle[j] = x
+    }
+    let rows: Vec<str> = []
+    for ordered in [true, false] {
+        for i in 0..400 {
+            let row: str = "{\"names\":["
+            let at = next(mut random, 64)
+            for j in 0..i * 37 % 200 {
+                if j > 0 { row.push(",") }
+                // Now and then a name nobody has seen.
+                if next(mut random, 50) == 0 { row.push("\"new$random\"") } else { row.push("\"name${circle[at]}\"") }
+                at = if ordered && next(mut random, 20) != 0 { (at + 1 + next(mut random, 12)) % 64 } else { next(mut random, 64) }
+            }
+            row.push("],\"end\":$i}")
+            rows.push(move row)
+        }
+    }
+    let sizes: Vec<u64> = []
+    for part in 0..2 {
+        let sample = rows.view_of()[part * 400..part * 400 + 400]
+        let bytes = learn_for(sample[..300], 1000000)?
+        let m = Model.open(bytes)?
+        let follows = false
+        for path in PATHS..word32(m.bytes, 0) { if word16(m.bytes, directory(path) + 18) & FOLLOWS != 0 { follows = true } }
+        assert follows == (part == 0)
+        let record = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let pick = Selection.new(["end"])
+        let size: u64 = 0
+        for i in 300..400 {
+            record.clear()
+            m.encode(sample[i], mut record)?
+            size += record.len()
+            m.decode(record, mut out)?
+            assert out.view_of().eq(sample[i])
+            assert m.field(record, "end", mut out)? && out.view_of().eq("$i")
+            m.fields(record, mut pick, mut out)?
+            assert out.view_of().eq("{\"end\":$i}")
+        }
+        sizes.push(size)
+    }
+    // Six bits for a name become about four.
+    assert sizes[0] * 10 < sizes[1] * 9
+}
+
+// Ids with two known digits and a code of four runs with seven or more, or any digits.
+priv fn numbered(alike: bool, i: u64, mut random: u64) -> str {
+    let ids = ""
+    for j in 0..6 {
+        let start = 10 + if alike { next(mut random, 2) } else { next(mut random, 90) }
+        if j > 0 { ids.push(",") }
+        ids.push("\"W$start${100000 + next(mut random, 900000)}\"")
+    }
+    let start: str = if alike { "0000-000${1 + next(mut random, 3)}" } else { "${1000 + next(mut random, 9000)}-${1000 + next(mut random, 9000)}" }
+    "{\"ids\":[$ids],\"code\":\"$start-${1000 + next(mut random, 9000)}-${1000 + next(mut random, 9000)}\",\"end\":$i}"
+}
+
+test "numbers that begin alike take less, and all others read back too" (seed: u64) {
+    let random = seed
+    let sizes: Vec<u64> = []
+    for alike in [true, false] {
+        let sample: Vec<str> = []
+        for i in 0..600 { sample.push(numbered(alike, i, mut random)) }
+        let bytes = learn_for(sample, 1000000)?
+        let m = Model.open(bytes)?
+        let record = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let size: u64 = 0
+        for i in 0..200 {
+            // The second hundred begins with any digits.
+            let json = numbered(alike && i < 100, i, mut random)
+            record.clear()
+            m.encode(json, mut record)?
+            if i < 100 { size += record.len() }
+            m.decode(record, mut out)?
+            assert out.view_of().eq(json)
+            assert m.field(record, "end", mut out)? && out.view_of().eq("$i")
+        }
+        sizes.push(size)
+    }
+    // Per record 6 times 5.6 bits and 24.9 bits, or 7 bytes.
+    assert sizes[0] + 640 < sizes[1]
+}
+
 test "a value that can't be read is told as Meilisearch does" {
     // Measured on 1.60.1. The tab before each such value comes from the upload.
     let cases = [
@@ -491,5 +1141,30 @@ test "a value that can't be read is told as Meilisearch does" {
         let doc = std.json.Doc.parse(json)?
         assert mistake(doc.root()) == if said == "" { .None } else { .Some("internal: $said.") }
         assert doubtful(json) == (said != "")
+    }
+}
+
+test "a document may be longer than a request, but not what a short record claims to be" {
+    let m = Model.open([])?
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"id\":1,\"t\":\"")
+    json.resize(101 * 1024 * 1024, 120)
+    json.push_str("\"}")
+    let record = std.bytes.Bytes.new()
+    m.encode_clean(json, mut record)?
+    let out = std.bytes.Bytes.new()
+    m.decode(record, mut out)?
+    assert out.view_of() == json.view_of()
+    let model = learn(["{\"id\":1,\"t\":\"one\"}", "{\"id\":2,\"t\":\"two\"}"])?
+    // Records of an older model begin with the length.
+    let trained = Model.open(model)?
+    trained.head = 4
+    for n in [TREE_LIMIT + 1, 0xffff_ffff] {
+        let short = std.bytes.Bytes.new()
+        short.push_u32_le(n.to_u32())
+        short.push_str("abcdefgh")
+        short.push_u64_le(std.hash.wyhash(short, trained.hash))
+        assert (try { let _ = trained.unpack(short)?; Option<Error>.None } catch { e => Option.Some(e) }) == .Some(Error.Record)
+        assert (try { trained.decode(short, mut out)?; Option<Error>.None } catch { e => Option.Some(e) }) == .Some(Error.Record)
     }
 }

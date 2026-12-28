@@ -102,6 +102,73 @@ priv fn check_prefix(s: Snapshot, prefix: str, w: Window) {
     }
 }
 
+test "joined prefix sets skip deleted rows across word and segment boundaries" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let remove = Batch.new()
+        let id = 0u64
+        for part in 0..3 {
+            let batch = Batch.new()
+            if part == 0 { batch.settings = .Some(Settings { searchable: ["title", "body"] }) }
+            for i in 0..360 + r.below(128) {
+                let title = if r.below(2) == 0 { "alpine" } else { "high alpine" }
+                let body = if r.below(3) == 0 { "sky" } else { "alpine alto" }
+                batch.put("{\"id\":$id,\"title\":\"$title\",\"body\":\"$body\"}")
+                if part != 1 && (i / 64 == 1 || i % 64 == 63 || r.below(4) == 0) { remove.delete("$id") }
+                id += 1
+            }
+            let _ = store.write(batch, 4 << 20)?
+        }
+        let _ = store.write(remove, 4 << 20)?
+        assert store.merge(4 << 20)?
+        let snap = store.snapshot()?
+        defer Snapshot.close(move snap)
+        assert snap.segments() == 1
+        check_prefix(snap, "a", Window { start: 0, end: id })
+    }
+}
+
+test "joined word blocks match a single write across cuts and deletions" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("pieces")?
+        defer Store.close(move store)
+        let reference = Store.open("together")?
+        defer Store.close(move reference)
+        let kept = Batch.new()
+        kept.settings = .Some(Settings { searchable: ["title", "body"] })
+        let remove = Batch.new()
+        let id = 0u64
+        // One initial so either vocabulary sample selects the same maps.
+        // Only some inputs have enough rows for the short word "air".
+        for part in 0..3 {
+            let b = Batch.new()
+            if part == 0 { b.settings = kept.settings.clone() }
+            for i in 0..350 + r.below(96) {
+                let title = if part == 0 { "across above" } else if part == 1 { "above" }
+                    else if i % 8 == 0 { "as" } else { "as above" }
+                let body = if part == 1 || i % 5 == 0 { "air as" } else { "along as as" }
+                let row = "{\"id\":$id,\"title\":\"$title\",\"body\":\"$body\"}"
+                b.put(row)
+                if id != 0 && r.below(9) == 0 { remove.delete("$id") } else { kept.put(row) }
+                id += 1
+            }
+            let _ = store.write(b, 8 << 20)?
+        }
+        let _ = store.write(remove, 8 << 20)?
+        assert store.merge(8 << 20)?
+        let _ = reference.write(kept, 8 << 20)?
+        let joined = store.snapshot()?
+        defer Snapshot.close(move joined)
+        let whole = reference.snapshot()?
+        defer Snapshot.close(move whole)
+        assert joined.segments() == 1 && whole.segments() == 1
+        assert std.bytes.eq(joined.segment(0).words(), whole.segment(0).words())
+    }
+}
+
 test "prefix sets follow field order, gaps, deletes and compaction" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = Store.open("db")?
@@ -308,6 +375,63 @@ test "a prefix read again for other rows and windows gives every occurrence its 
     }
 }
 
+test "a broad prefix gives the same rows and places as its spellings across windows" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let batch = Batch.new()
+        batch.settings = .Some(Settings { searchable: ["title"] })
+        let first = 65420 + r.below(110)
+        // Three pages of one-row lists, one full block across a boundary
+        // and a longer list, with enough rows or too few to take the removed ones out at once. The literal isn't one of the extensions.
+        let step = [97u64, 337][seed % 2]
+        for i in 0..131400u64 {
+            let title = if i % 53 == 0 { "in$i" } else { "in" }
+            if i >= first && i < first + 128 { title.push(" inner inner") }
+            if i % step == 0 { title.push(" inside") }
+            batch.put("{\"id\":$i,\"title\":\"$title\"}")
+        }
+        let _ = store.write(batch, 512 << 20)?
+        let edit = Batch.new()
+        edit.delete("$first")
+        for i in [step, 65536 / step * step, (700 + r.below(600)) * 97 / step * step] { edit.delete("$i") }
+        let _ = store.write(edit, 4 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        s.group_after = 0
+        let p = s.prefix_postings("in")
+        p.select(1)
+        let lists = s.union(s.prefix("in"))
+        for i in 0..12 {
+            let start = [0u64, first, 65536, 131040][i % 4]
+            let w = Window { start: start.to_u32(), end: start + 512 + r.below(65024) }
+            assert p.bitmap(s, w) == lists.bitmap(s, w)
+            let bits = Vec.filled<u64>((w.end - start + 63) >> 6, r.next())
+            let got: Vec<(u32, u16, u16, u32)> = []
+            let want: Vec<(u32, u16, u16, u32)> = []
+            p.counted(s, w, bits) { doc, tag, field, at, count =>
+                assert tag == 1
+                got.push((doc, field, at, count))
+            }
+            lists.counted(s, w, bits) { doc, _, field, at, count => want.push((doc, field, at, count)) }
+            got.sort()
+            want.sort()
+            assert got == want
+        }
+        assert p.bitmap_until(s, Window.new(0), { => true }).is_empty()
+        let ids: Vec<u32> = []
+        for i in 0..1600 { ids.push((i * 53 + r.below(2)).to_u32()) }
+        ids.push(1 << 25)
+        let got = Vec.filled<u64>((ids.len() + 63) >> 6, 1)
+        let want = got.clone()
+        p.mark_ids(s, ids, mut got)
+        lists.mark_ids(s, ids, mut want)
+        assert got == want
+        assert p.bitmap(s, Window.new(0)) == lists.bitmap(s, Window.new(0))
+    }
+}
+
 test "literal starts survive deletions and merging a piece without a summary" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = Store.open("starts")?
@@ -443,5 +567,16 @@ test "literal starts across blocks keep the first and whole matches in every fie
             true
         }
         if hits >= 256 { assert present }
+        if s.field_starts("fox") is .Some(list) {
+            let begin = r.below(n)
+            let w = Window { start: begin.to_u32(), end: begin + 1 + r.below(n - begin) }
+            let starts = list.bitmap(s, w)
+            let whole = list.bitmap(s, w, true)
+            for i in begin..w.end {
+                let bit = 1u64 << ((i - begin) & 63)
+                assert ((starts[(i - begin) >> 6] & bit) != 0) == first[i]
+                assert ((whole[(i - begin) >> 6] & bit) != 0) == only[i]
+            }
+        }
     }
 }

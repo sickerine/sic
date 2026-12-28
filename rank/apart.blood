@@ -14,11 +14,13 @@ fn apart_by_level<S: ?Discard + Source>(s: S, settings: Settings, q: Query, pars
     // Where `words` comes later, the pairs of words that count are up to the rules before it.
     if !basic(settings, plain, true) || order.is_empty() || order.len() > MOST_RULES || order.slice(1, order.len()).contains("words") { return .None }
     if order.any({ rule => rule.starts_with("_geoPoint(") }) || settings.over(start) { return .None }
-    let job = bucket_plan(s, disk, settings, q, prepared(s, settings, parsed, Plan {}, true, q.tells_typos_apart(settings, order)), order, capacity, start)
-    if job.plan.terms.is_empty() || job.fewest() <= job.capacity { return .None }
+    let job = bucket_plan(s, disk, settings, q, prepared(s, settings, parsed, Plan {}, true, q.tells_typos_apart(settings, order, parsed.parts.len())), order, capacity, start)
+    if job.plan.terms.is_empty() || job.few(disk) { return .None }
     let page = Page.new(s, q, settings.maximum)
     page.start = start
-    let .Some(found) = job.apart(s, disk, settings, q, mut page) else { return .None }
+    let .Some(found) = job.apart(s, disk, settings, q, mut page) else {
+        return if all || page.taken.is_empty() || !settings.over(start) { .None } else { .Some((job.cut_short(s, disk, settings, q, move page, false) { _, _ => () }, .None)) }
+    }
     let (total, finder) = rest(disk, mut page.seen, move found, page.exhaustive, all, if all { std.u64.MAX } else { settings.maximum + page.offset + page.limit })
     page.answer.total = total
     .Some((page.answer, finder))
@@ -29,7 +31,9 @@ fn Search.apart<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
     let order = job.order.view_of()
     let plain = q.clone()
     plain.distinct = .None
-    let .Some((parts, _)) = job.levels(s, disk, settings, q, std.u64.MAX) else { return .None }
+    let looked_up = job.slots()
+    let (parts, _) = job.levels(s, disk, settings, q, std.u64.MAX, mut looked_up)
+    if settings.over(job.start) { return .None }
     let levels = parts
     let found = Vec.filled<Vec<u64>>(disk.windows(), [])
     for level in levels {
@@ -55,6 +59,7 @@ fn Search.apart<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
         let fewer = level.whole.strike(disk, mut page.seen)
         if level.whole.count == 0 { continue }
         if fewer { level.paths = job.taken(disk, settings, q, level) }
+        if settings.over(job.start) { return .None }
         let graph = Graph { words: job.initial.words, paths: if words { [job.initial.paths[i] for i in 0..job.initial.paths.len() if level.paths.contains(i)] } else { job.initial.paths.clone() } }
         if typos.is_none() {
             level.whole.ways = [Winner { index: i, path: graph.paths[i] } for i in 0..graph.paths.len()]
@@ -62,12 +67,13 @@ fn Search.apart<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
             continue
         }
         let most = graph.maximum(job.plan, settings, "typo")
-        let groups = if graph.paths.len() > 1 || fewer { job.typos(disk, settings, q, graph, level.whole) } else { level.groups.clone() }
+        let groups = if graph.paths.len() > 1 || fewer { job.typos(disk, settings, q, graph, level.whole, mut looked_up) } else { level.groups.clone() }
+        if settings.over(job.start) { return .None }
         for group in move groups {
             let group = group
             if page.full(q) { break }
             // The ways are those of the documents that are left.
-            if group.strike(disk, mut page.seen) && group.ways.len() > 1 { group.ways = job.typos(disk, settings, q, graph, group)[group.typos].ways.clone() }
+            if group.strike(disk, mut page.seen) && group.ways.len() > 1 { group.ways = job.typos(disk, settings, q, graph, group, mut looked_up)[group.typos].ways.clone() }
             if group.count == 0 { continue }
             let details: Vec<Detail> = []
             if words { details.push(Detail { rule: "words", rank: job.initial.words - level.dropped, maximum: job.initial.words }) }
@@ -78,18 +84,19 @@ fn Search.apart<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
     .Some(found)
 }
 
-/// The paths that documents of a level take, each the first of its own.
+/// The paths that documents of a level take, each the first of its own. Not all of them once time is up.
 fn Search.taken(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, level: Level) -> Vec<u64> {
     let out: Vec<u64> = []
     if level.paths.len() == 1 { return level.paths.clone() }
     for n in 0..level.whole.windows.len() {
         if level.whole.windows[n].is_empty() { continue }
+        if settings.over(job.start) { break }
         let left = level.whole.windows[n].clone()
         let x = Slots.new(job.plan, sic.index.Window.new(n))
         let members: Vec<Membership> = [Membership { any: [] } for t in job.plan.terms]
         for i in 0..job.initial.paths.len() {
             if !level.paths.contains(i) { continue }
-            let mask = x.takes(job.plan, disk, settings, q, job.initial.paths[i], left, left, mut members)
+            let mask = x.takes(job.plan, disk, settings, q, job.initial.paths[i].list(), left, left, mut members)
             if mask.all({ b => b == 0 }) { continue }
             for j in 0..1024 { left[j] &= ~mask[j] }
             if !out.contains(i) { out.push(i) }
@@ -132,8 +139,36 @@ fn Search.walk<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
         then.large(s, settings, q, then.initial, mut page, mut [], mut details)
         return !page.interrupted && !settings.over(job.start)
     }
-    let maximum = then.initial.maximum(then.plan, settings, rule)
     let first = group.clone()
+    // Where a document's rank is up to nothing but itself, one pass tells what every rule says. Otherwise those that tell nothing apart
+    // take a pass each. Until typos are told apart, any spelling can be the best one for the rules before.
+    if first.ways.len() == 1 && job.order.slice(0, at).contains("typo") {
+        let sorts: Vec<str> = [next.clone() for next in job.order.slice(at, job.order.len()) if next.contains(":")]
+        let k = std.num.min(STEP, job.capacity)
+        // Documents of the same rank have to be gone through to the last one, and what words were dropped from is often a title that
+        // many have. There are fewer each time for a longer list, so once those with the word in its place don't fill it they never do.
+        let short = job.plan.count != 1
+        while job.nearest(s, disk, settings, q, group, details, k, .Some(first), short) is .Some(top) {
+            short = short || !top.begins(k, beginning(settings, job.order))
+            if settings.over(job.start) { return false }
+            let last = top.best.len() < k
+            if top.best.is_empty() { return true }
+            // Those equal to the last one may go on beyond the list, and all that come out equal to the last hit are gone through.
+            let end = top.best[top.best.len() - 1]
+            if !last { while !top.best.is_empty() && equal(s, sorts, top.best[top.best.len() - 1], end) { top.best.truncate(top.best.len() - 1) } }
+            if top.best.is_empty() { break }
+            for i in 0..top.best.len() {
+                if page.full(q) && !equal(s, sorts, top.best[i - 1], top.best[i]) { return true }
+                page.take(s, q, top.best[i].doc, top.best[i].hit(job.order).details)
+            }
+            if last { return true }
+            let _ = strike_out(mut group.windows, [c.doc for c in top.best])
+            let _ = group.strike(disk, mut page.seen)
+            if page.full(q) || group.count == 0 { return true }
+            k = std.num.min(job.capacity, k * 2)
+        }
+    }
+    let maximum = then.initial.maximum(then.plan, settings, rule)
     let most = (page.offset + page.limit - page.visited) * 4 + 256
     while !page.full(q) && group.count != 0 {
         let some = then.parted(s, disk, settings, q, group, rule, maximum, most, .Some(first))
@@ -158,6 +193,9 @@ fn Search.walk<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
     }
     true
 }
+
+// Whether no rule tells them apart, of which these sort.
+fn equal<S: ?Discard + Source>(s: S, sorts: [str], a: Candidate, b: Candidate) -> bool { a.costs == b.costs && same_run(s, sorts, a.doc, b.doc) }
 
 // The same where the next rules sort: a list of the first ones at a time, and what fills a whole list by the rules after these. None
 // without columns to sort by.

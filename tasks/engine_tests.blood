@@ -113,7 +113,7 @@ priv fn ask_everything(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.T
 }
 
 /// Sends tasks of every kind, `rounds` times, changes the catalog in between, and waits until all of it is done.
-priv fn send_every_kind(e: Engine, rounds: u64, seed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn send_every_kind(e: Engine, rounds: u64, seed: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     for i in 0..rounds {
         for k in 0..4 { send(e, UIDS[k % 2], i * 4 + k, "word$seed")? }
         let all: Vec<Work> = [
@@ -172,7 +172,7 @@ priv fn by_name(d: std.json.Value) -> str {
 }
 
 /// Everything in an index, by id.
-priv fn contents(e: Engine, uid: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+fn contents(e: Engine, uid: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
     let r = e.read(uid)?
     defer Reader.close(move r)
     let out: Vec<(str, str)> = []
@@ -384,8 +384,12 @@ test "what was acknowledged survives a power cut, with its documents" (seed: u64
             if pass == 0 { if state is .Cut { edges, .. } { at = 1 + rng.below(edges) } }
             let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
             provide { std.sys.SimFs } {
+                // A process that was killed can leave files under the names they're first written with.
+                std.sys.Fs.make_dir_all("/data/db")?
+                for name in ["log.moved", "importing", "notes"] { std.sys.Fs.write("/data/db/.$name.blood-tmp-42-7", std.bytes.of_str("half"))? }
                 let e = Engine.open(Options { dir: "/data/db" })?
                 defer Engine.close(move e)
+                assert [n.clone() for n in names_of("/data/db") if n.contains("blood-tmp")] == [".notes.blood-tmp-42-7"]
                 assert all_there(e, told)?
                 for i in 0..told.len() { assert e.task(i.to_u32(), Access {})?.contains("\"status\":\"succeeded\"") }
             }
@@ -473,6 +477,40 @@ test "an import that fails or is cut off leaves nothing, and does all of it the 
             done = if how == 0 { at > 0 && !failed } else { at >= edges }
         }
         at += if how == 0 { 1 } else { 1 + rng.below(1 + edges / 8) }
+    }
+}
+
+/// The documents of an index as they are, in their order.
+priv fn all_texts(e: Engine, uid: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let r = e.read(uid)?
+    defer Reader.close(move r)
+    let out: Vec<str> = []
+    for w in 0..r.snapshot.windows() {
+        for d in r.snapshot.documents(sic.index.Window.new(w)) { out.push((r.snapshot.document(d) catch { x => fail Error.new(x.code, x.message) }) ?? "") }
+    }
+    out
+}
+
+test "a dump has all documents that are left, in their order" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let want: Vec<str> = []
+        {
+            let e = Engine.open(Options { dir: "/from", dumps: "/dumps" })?
+            defer Engine.close(move e)
+            let n: u64 = 1 + rng.below(1500)
+            let file: str = write_lines(e, [object_of([("id", number(i)), ("text", text("word$i"))]) for i in 0..n])?
+            let _ = e.enqueue(.Add { index: "films", file, count: n, primary: .None, partial: false, create: true, new_index: true }, .None)?
+            let _ = e.enqueue(.Delete { index: "films", keys: ["${rng.below(n)}" for _ in 0..rng.below(20)] }, .None)?
+            while e.step()? { }
+            want = all_texts(e, "films")?
+            let _ = e.enqueue(.Dump, .None)?
+            while e.step()? { }
+        }
+        let dumps = std.sys.Fs.list("/dumps")?
+        let e = Engine.open(Options { dir: "/to", dump: .Some("/dumps/${dumps[0].name}") })?
+        defer Engine.close(move e)
+        assert all_texts(e, "films")? == want
     }
 }
 
@@ -614,7 +652,7 @@ priv layer Grabbing(shelf: Shared<Mutex<Shelf>>, taken: Shared<Mutex<Vec<sic.ind
 }
 
 /// A text that takes a commit too large for the log.
-priv fn long_text(seed: u64) -> str {
+fn long_text(seed: u64) -> str {
     let rng = std.rand.seeded(seed)
     let out = ""
     for _ in 0..16_000 { out.push("${rng.next()} ") }
@@ -682,6 +720,48 @@ test "a task that the disk refused isn't done, not even by the next start or if 
             assert unlike_told(e, sent, [])? == ""
             let rows: u64 = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.len() }
             assert rows == 2
+        }
+    }
+}
+
+test "a task that the disk refuses while its batch is about to read its documents ends the batch, and the others are done" {
+    for way in 0..4 {
+        let (begun, first): (bool, bool) = (way & 1 != 0, way & 2 != 0)
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            if !first { send(e, "films", 1, "word")? }
+            let work: Work = .Add { index: "films", file: "77", count: 1, primary: .None, partial: false, create: true, new_index: true }
+            let other: u32 = Shared.with_mutex(e.ledger.queue) { mut q =>
+                let uid: u32 = q.next_uid()
+                q.add(uid, .Do { work }, .None, 1, std.bytes.of_str("{\"id\":2,\"text\":\"word\"}\n"))?
+                uid
+            }
+            let g = e.next_group()? ?? fail internal("no group")
+            assert g.uids.contains(other) && g.uids.len() == (if first { 1 } else { 2 })
+            if begun {
+                let (read, queue) = (Shared.new_mutex(Stored {}), e.ledger.queue.share())
+                defer Shared.release_mutex_with(move read) { move _ => () }
+                defer Shared.release_mutex_with(move queue) { move q => Queue.close(move q) }
+                let logged: Map<str, u32> = Map.new()
+                logged.insert("77", other)
+                provide { StoredFiles(read, read, queue, logged) } {
+                    assert sic.index.Files.size("77")? > 0
+                    Shared.with_mutex(e.ledger.queue) { mut q => q.refuse_unsafe() }
+                    let out = std.bytes.Bytes.new()
+                    assert sic.index.Files.read("77", 0, 100, mut out)? == 0
+                }
+            } else { Shared.with_mutex(e.ledger.queue) { mut q => q.refuse_unsafe() } }
+            if e.outcome(g) is .Some(d) { Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) } }
+            while e.step()? { }
+            Shared.with_mutex(e.ledger.queue) { mut q =>
+                assert q.open.is_empty() && q.find(other) is .None
+                assert !q.rows.any({ r => r.status != .Succeeded })
+            }
+            if !first {
+                let all: Vec<str> = all_texts(e, "films")?
+                assert all.len() == 1 && all[0].contains("\"id\":1")
+            } else { assert (try e.index("films")) is .Err(_) }
         }
     }
 }
@@ -796,17 +876,19 @@ priv fn Engine.generation(e: Engine) -> u64 {
 }
 
 /// What the uid of the next task will be.
-priv fn Engine.next_uid(e: Engine) -> u32 { Shared.with_mutex(e.ledger.queue) { mut q => q.next_uid() } }
+fn Engine.next_uid(e: Engine) -> u32 { Shared.with_mutex(e.ledger.queue) { mut q => q.next_uid() } }
 
 /// Sends one document.
-priv fn send(e: Engine, uid: str, id: u64, word: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+fn send(e: Engine, uid: str, id: u64, word: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } { send_line(e, uid, "{\"id\":$id,\"text\":\"$word\"}", false)? }
+
+priv fn send_line(e: Engine, uid: str, line: str, partial: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     // The payload comes as it does from a request: nobody has made it safe yet.
     let file: str = e.new_file()
     let fd = std.sys.Fs.open(file, .Truncate) catch { x => fail from_io(x) }
-    let sent = try std.sys.Fs.write_all(fd, std.bytes.of_str("{\"id\":$id,\"text\":\"$word\"}\n"))
+    let sent = try std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))
     std.sys.Fs.close_quiet(move fd)
     if sent is .Err(x) { fail from_io(x) }
-    let _ = e.enqueue(.Add { index: uid.clone(), file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+    let _ = e.enqueue(.Add { index: uid.clone(), file, count: 1, primary: .None, partial, create: true, new_index: true }, .None)?
 }
 
 test "a start after a kill that came between moving a log into place and syncing its directory syncs it" {
@@ -824,6 +906,136 @@ test "a start after a kill that came between moving a log into place and syncing
             defer Engine.close(move e)
             while e.step()? { }
             assert e.entry("first") is .Some(_) && e.entry("second") is .Some(_)
+        }
+    }
+}
+
+test "on a full disk an index can be deleted, however many deletions of documents came before" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        for i in 0..4 { send(e, if i == 3 { "books" } else { "films" }, i, long_text(rng.next()))? }
+        while e.step()? { }
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 + rng.below(4096) })
+        // Of both indexes, for what's about the one that goes is done with its deletion.
+        let deletions: u64 = 0
+        for count in [1000u64, 100, 10, 1] {
+            loop {
+                let keys: Vec<str> = ["$i-${rng.next()}" for i in 0..count]
+                match try e.enqueue(.Delete { index: if deletions % 2 == 0 { "books" } else { "films" }, keys }, .None) {
+                    .Ok(_) => deletions += 1,
+                    .Err(x) => {
+                        assert x.code == "no_space_left_on_device"
+                        break
+                    },
+                }
+            }
+        }
+        assert deletions > 0
+        if rng.below(2) == 0 {
+            let next = Engine.open(options)?
+            std.mem.swap(mut next, mut e)
+            Engine.close(move next)
+        }
+        let uid: u32 = e.next_uid()
+        let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
+        while e.step()? { }
+        assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"") && e.entry("films") is .None && e.entry("books") is .Some(_)
+    }
+}
+
+/// Puts back what `whole_tree` found in `/data`.
+priv fn put_tree(files: std.OrderedMap<str, Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("/data")?
+    std.sys.Fs.make_dir_all("/data")?
+    for (path, bytes) in files.entries() { if path.ends_with("/") { std.sys.Fs.make_dir_all(path)? } else { std.sys.Fs.write(path, bytes)? } }
+}
+
+/// How many commits in the log tell only what changed, and how many tell everything.
+priv fn told_commits(e: Engine) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let all: Vec<std.bytes.Bytes> = Shared.with_mutex(e.ledger.queue) { mut q => q.commits_of(0)? }
+    let brief: u64 = all.filter({ r => std.bytes.load_u32_le(r, 8) >> 31 == 1 }).len()
+    (brief, all.len() - brief)
+}
+
+test "cut off anywhere in its last records, the log gives a state that was there" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // Whole documents, and prices that change without their documents.
+        for prices in [false, true] {
+            if prices { std.sys.Fs.remove_tree("/data")? }
+            // What the log's end was and what the index had after each upload.
+            let states: Vec<(u64, Vec<(str, str)>)> = []
+            {
+                let e = Engine.open(Options { dir: "/data" })?
+                defer Engine.close(move e)
+                if prices {
+                    let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+                    for id in 0..5 { send_line(e, "films", "{\"id\":$id,\"text\":\"red\",\"price\":$id}", false)? }
+                    while e.step()? { }
+                }
+                for i in 0..9 {
+                    if prices { send_line(e, "films", "{\"id\":${rng.below(5)},\"price\":${10 + i}}", true)? } else { send(e, "films", rng.below(5), "word$i")? }
+                    while e.step()? { }
+                    states.push((e.ledger.size().0, contents(e, "films")?))
+                }
+                assert told_commits(e)?.0 >= 5
+            }
+            // It says up to where the log was safe, and that isn't cut off by any crash.
+            std.sys.Fs.remove("/data/attempt")?
+            let files = whole_tree("/data")?
+            assert files.values().any({ f => f.len() > 8 && f[f.len() - 8..] == std.bytes.of_str("SIC.C9.1") }) == prices
+            let log: Vec<u8> = files.get("/data/log")?
+            let cut: u64 = states[6].0 + rng.below(9)
+            while cut <= states[8].0 {
+                put_tree(files)?
+                std.sys.Fs.write("/data/log", log[0..cut].to_vec())?
+                let e = Engine.open(Options { dir: "/data" })?
+                defer Engine.close(move e)
+                let there = contents(e, "films")?
+                assert states[6..9].any({ s => s.1 == there })
+                assert !states[6..9].any({ s => s.0 <= cut && s.1 != there }) || states[7..9].any({ s => s.1 == there })
+                assert cut < states[8].0 || there == states[8].1
+                cut += 9
+            }
+        }
+    }
+}
+
+test "a folder of an older version is taken over with all it has, and from then on says that it's a newer one's" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let there: Vec<(str, str)> = {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            Shared.with_mutex(e.shelf) { mut s => s.brief = false }
+            for i in 0..5 {
+                send(e, "films", i % 3, "word$i")?
+                while e.step()? { }
+            }
+            assert told_commits(e)?.0 == 0 && told_commits(e)?.1 > 0
+            contents(e, "films")?
+        }
+        std.sys.Fs.remove("/data/attempt")?
+        std.sys.Fs.write("/data/VERSION", std.bytes.of_str("sic 1\n"))?
+        // Before, a log began with its first record.
+        let log: Vec<u8> = std.sys.Fs.read("/data/log")?
+        std.sys.Fs.write("/data/log", log[TITLE.len()..log.len()].to_vec())?
+        for again in [false, true] {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            assert std.sys.Fs.read("/data/VERSION")? == std.bytes.of_str("sic 2\n")
+            let now: Vec<u8> = std.sys.Fs.read("/data/log")?
+            assert now[0..TITLE.len()] == std.bytes.of_str(TITLE)
+            if !again {
+                assert contents(e, "films")? == there
+                send(e, "films", 9, "more")?
+                while e.step()? { }
+                assert told_commits(e)?.0 > 0
+            } else { assert contents(e, "films")?.len() == there.len() + 1 }
         }
     }
 }
@@ -859,7 +1071,7 @@ test "a start refuses a log that lacks something it had, and changes nothing" (s
         }
         let log: Vec<u8> = std.sys.Fs.read("/data/log")?
         let reached: u64 = options.last_attempt().safe
-        let (end, safe, told_at, starts): (u64, u64, u64, Vec<u64>) = (0, 0, 0, [])
+        let (end, safe, told_at, starts): (u64, u64, u64, Vec<u64>) = (TITLE.len(), 0, 0, [])
         loop {
             let before: u64 = end
             let .Some((from, _)) = next_record(log, mut end) else { break }
@@ -903,7 +1115,11 @@ test "a start refuses a log that lacks something it had, and changes nothing" (s
                 .Err(x) => {
                     assert x.code == "internal" && x.message.contains("Nothing was changed")
                     // Where zeros were before, wiping changes nothing yet.
-                    if how == 3 || how == 4 { assert x.message.contains("at byte $first:") }
+                    if how == 3 || how == 4 {
+                        // A greater version at the end of the title says that the log is a newer sic's, which nothing contradicts.
+                        let newer = hurt == TITLE.len() - 1 && bad[hurt] > log[hurt] && bad[hurt] <= '9'
+                        assert x.message.contains(if newer { "written by a newer version of sic" } else { "at byte $first:" })
+                    }
                     if how == 1 && hurt < reached { assert x.message.contains("was cut short") }
                     let left: std.OrderedMap<str, Vec<u8>> = whole_tree("/data")?
                     assert left.keys() == now.keys()
@@ -947,29 +1163,38 @@ test "what a power cut has garbled of an attempt tells nothing" (seed: u64) {
     }
 }
 
-test "a batch can go on reading its documents while somebody asks for them and the disk fails" {
-    let failed: u64 = 0
-    for at in 1..60 {
-        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.SimFs } {
-            {
-                let e = Engine.open(Options { dir: "/data/db" })?
-                defer Engine.close(move e)
-                send(e, "books", 0, "word")?
-            }
-            let e = Engine.open(Options { dir: "/data/db" })?
+test "documents that the log has need no file, also when their batch is given up, the log written anew and the server started again" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let sent: Vec<str> = []
+        for _ in 0..4 {
+            let e = Engine.open(options)?
             defer Engine.close(move e)
-            let _ = e.task_documents(0, Access {})?
-            let path: str = "/data/db/files/${names_of("/data/db/files")[0]}"
-            let whole: Vec<u8> = std.sys.Fs.read(path)?
-            assert whole.len() > 0
-            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
-            if (try e.task_documents(0, Access {})) is .Err(_) {
-                failed += 1
-                assert std.sys.Fs.read(path)? == whole && names_of("/data/db/files").len() == 1
+            assert names_of("/data/files").is_empty()
+            for _ in 0..rng.below(4) {
+                let id: u64 = sent.len()
+                send(e, "books", id, "word$id")?
+                sent.push(std.text.from_utf8_lossy(e.task_documents(id.to_u32(), Access {})?))
+                assert sent[id].contains("word$id") && names_of("/data/files").is_empty()
             }
+            if rng.below(2) == 0 {
+                Shared.with_mutex(e.busy) { mut b => b.called_off = true }
+                assert e.step()? == !sent.is_empty()
+                Shared.with_mutex(e.busy) { mut b => b.called_off = false }
+            }
+            if rng.below(2) == 0 { e.rewrite_log()? }
+            for id in 0..sent.len() { assert std.text.from_utf8_lossy(e.task_documents(id.to_u32(), Access {})?) == sent[id] }
+            // An older version leaves such files, which nobody needs any more.
+            for id in 0..sent.len() { std.sys.Fs.write("/data/files/$id", [])? }
         }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        while e.step()? {}
+        let all: Vec<str> = if sent.is_empty() { [] } else { all_texts(e, "books")? }
+        assert all.len() == sent.len() && names_of("/data/files").is_empty()
+        for id in 0..sent.len() { assert all[id].contains("word$id") }
     }
-    assert failed > 0
 }
 
 test "a start takes a log that was written anew, whatever failed on the way" {
@@ -1110,7 +1335,7 @@ test "an index whose manifest the disk never kept has what the log says, and can
 }
 
 /// Starts, takes the task to make an index, and stops without having done it.
-priv fn make_index(move dir: str, move name: str) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+priv fn make_index(move dir: str, move name: str) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let e = Engine.open(Options { dir })?
     defer Engine.close(move e)
     let _ = e.enqueue(.CreateIndex { index: name, primary: .None }, .None)?
@@ -1338,7 +1563,8 @@ test "vectors that documents brought outlive other lengths of their embedder, du
                     vectors += want[id].1.len()
                     if want[id].1.len() > 0 { documents += 1 }
                 } }
-                assert count_vectors(r.snapshot) == (vectors, documents)
+                let counted: Vec<Counted> = []
+                assert count_vectors(r.snapshot, mut counted) == (vectors, documents)
                 for (_, json) in contents(e, "books")? {
                     let id: u64 = number_of(parsed(json), "id") ?? 0
                     let seen = value_of(value_of(parsed(portable(json, embedders_of(r.snapshot.settings().to_owned()))), "_vectors") ?? .Null, "own") ?? .Null
@@ -1390,6 +1616,12 @@ test "the network is the same after a restart, a new log, and a dump" (seed: u64
     }
 }
 
+test "only a key for everything may edit documents by a function" {
+    assert includes("*", "documents.*")
+    for has in ["documents.*", "*.get", "documents.add"] { assert !includes(has, "documents.*") }
+    for action in ["documents.add", "documents.get", "documents.delete"] { assert includes("documents.*", action) }
+}
+
 test "a key ends when it was told to, also after a restart and a dump, and shows it as it was told" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let all: [(str, bool)] = [("4001-01-01T00:00:00Z", true), ("3000-01-01T00:00:00+02:00", true), ("0001-01-01T00:00:00Z", false)]
@@ -1422,15 +1654,6 @@ priv fn keys_end(e: Engine, uids: [str], all: [(str, bool)]) needs { std.sys.Clo
         let good = match try e.authorize(.Some(member_text(k, "key")), "search", .Some("a")) { .Ok(_) => true, .Err(_) => false }
         assert good == all[i].1
     }
-}
-
-test "an address is wrong as a browser would say, whatever letters it has" {
-    for (url, why) in [
-        ("http://localhost:7700", ""), ("mailto:x", ""), ("http://é.fr/ü", ""), ("http://u:é@h", ""), ("nope", "relative URL without a base"), ("é:x", "relative URL without a base")
-        ("http://", "empty host"), ("http://é:x", "invalid port number"), ("http://x:65536", "invalid port number"), ("http://a b", "invalid international domain name")
-        ("http://[::1]:80", ""), ("http://[::1]x", "invalid IPv6 address"), ("http://[é]", "invalid IPv6 address"), ("http://1.2.3", ""), ("http://1.2.3.256", "invalid IPv4 address")
-        ("http://4294967295", ""), ("http://4294967296", "invalid IPv4 address"), ("http://a.0x", "invalid IPv4 address"), ("http://a.0xg", "")
-    ] { assert (url_flaw(url) ?? "") == why }
 }
 
 /// The list a page has.
@@ -1485,13 +1708,39 @@ test "the metrics are what the lists of tasks, batches and indexes tell" (seed: 
         }
         assert sizes <= m.bytes
         assert m.running is .None
+        let uids: Vec<u32> = [(number_of(t, "uid") ?? 0).to_u32() for t in tasks]
+        // Each changed more than once.
+        uids.append_copy(uids.clone())
+        for access in [Access {}, Access { key: .Some(["films"]) }] {
+            let listed = results(e.batches(Query { reverse: true }, access)?)
+            let ended = e.ended(uids, -1, access)
+            assert ended.len() == listed.len()
+            for i in 0..ended.len() {
+                let (b, stats) = (ended[i], value_of(listed[i], "stats") ?? std.json.Value.Null)
+                let statuses = value_of(stats, "status") ?? std.json.Value.Null
+                assert number_of(listed[i], "uid") == .Some(b.uid.to_u64()) && value_of(listed[i], "finishedAt") == .Some(text(format_time(b.finished)))
+                assert (number_of(statuses, "succeeded") ?? 0) == b.succeeded && (number_of(statuses, "failed") ?? 0) == b.failed
+                assert members(value_of(stats, "types") ?? std.json.Value.Null).any({ t => t.0.starts_with("document") }) == b.documents
+                assert e.ended(uids, b.uid.to_i64(), access).len() == ended.len() - i - 1
+            }
+        }
         let batches = results(e.batches(Query {}, Access {})?)
         assert (m.ended is .Some(_)) == (batches.len() > 0)
         if m.ended is .Some((uid, _)) { assert value_of(batches[0], "uid") == .Some(number(uid.to_u64())) }
         if m.indexed is .Some(x) {
             let last = batches.find({ b => value_of(b, "uid") == .Some(number(x.batch.to_u64())) }) ?? std.json.Value.Null
-            assert value_of(value_of(last, "details") ?? std.json.Value.Null, "indexedDocuments") == .Some(number(x.documents))
+            // One that also dropped the index has deleted some as well.
+            let details = value_of(last, "details") ?? std.json.Value.Null
+            assert (number_of(details, "indexedDocuments") ?? 0) + (number_of(details, "deletedDocuments") ?? 0) == x.documents
         } else { assert m.kinds[0].1 == tasks.filter({ t => value_of(t, "type") == .Some(text(m.kinds[0].0)) && value_of(t, "status") == .Some(text("enqueued")) }).len() }
+        // One that has only begun isn't over, and with too many changes to tell, all are looked at.
+        let ended = e.ended(uids, -1, Access {})
+        if open.len() > 0 { let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin([(number_of(open[0], "uid") ?? 0).to_u32()], now(), "") } }
+        for some in [uids, Vec.filled<u32>(RECENT, 0)] {
+            let found = e.ended(some, -1, Access {})
+            assert found.len() == ended.len()
+            for i in 0..found.len() { assert found[i].uid == ended[i].uid && found[i].succeeded == ended[i].succeeded && found[i].failed == ended[i].failed }
+        }
     }
 }
 
@@ -1738,6 +1987,40 @@ test "each task of a batch ends as if it had come alone, and nothing is done twi
     assert told[1].3 <= told[0].3
 }
 
+test "after a batch failed through one of its uploads the others are done from the log, also by the next start" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let n: u64 = 2 + rng.below(6)
+        let wrong: u64 = rng.below(n)
+        let want: Vec<str> = [if i == wrong { "Failed" } else { "Succeeded" } for i in 0..n]
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let _ = e.enqueue(.Configure { index: "books", settings: parsed(r#"{"embedders":{"own":{"source":"userProvided","dimensions":2}}}"#), reset: false, new_index: true }, .None)?
+            assert e.step()?
+            for i in 0..n {
+                let doc = parsed("{\"id\":$i,\"text\":\"word$i\",\"_vectors\":{\"own\":${if i == wrong { "[1]" } else { "[1,2]" }}}}")
+                let _ = e.enqueue(.Add { index: "books", file: write_lines(e, [doc])?, count: 1, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            }
+            assert names_of("/data/files").is_empty()
+            assert e.step()?
+            // Nothing is done yet, for one of them made all fail.
+            Shared.with_mutex(e.ledger.queue) { mut q => assert q.open.len() == n }
+            for _ in 0..rng.below(n) { assert e.step()? }
+            if rng.below(2) == 0 { e.rewrite_log()? }
+        }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        while e.step()? { }
+        let ends: Vec<str> = Shared.with_mutex(e.ledger.queue) { mut q => [if r.status == .Succeeded { "Succeeded" } else { "Failed" } for r in q.rows if r.uid > 0] }
+        assert ends == want
+        let all: Vec<str> = all_texts(e, "books")?
+        assert all.len() == n - 1
+        for i in 0..n { assert all.any({ d => d.contains("\"word$i\"") }) == (i != wrong) }
+    }
+}
+
 test "while an embedder is down few tasks wait for it alone, also if one of them has a mistake" (seed: u64) {
     let rng = std.rand.seeded(seed)
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(embedding()), Embedding, std.Log.Null } {
@@ -1756,6 +2039,32 @@ test "while an embedder is down few tasks wait for it alone, also if one of them
             for i in 1..q.rows.len() { assert q.rows[i].status == .Failed }
             // The settings and all the others, or those before the wrong one in ever smaller parts, that one, and those after it.
             assert q.batches.len() <= (if wrong < n { 12 } else { 2 })
+        }
+    }
+}
+
+test "large batches put off joining the largest segment until a pause" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        for large in [false, true] {
+            let r = std.rand.seeded(seed)
+            let e = Engine.open(Options { dir: "/db-$large", memory: 128 << 20 })?
+            defer Engine.close(move e)
+            let next = 0u64
+            for i in 0..33 {
+                let n = if i == 0 { 1200u64 } else if i == 32 { if large { 900u64 } else { 800u64 } } else { 16 + r.below(9) }
+                let file = write_lines(e, [object_of([("id", text("$k"))]) for k in next..next + n])?
+                let _ = e.enqueue(.Add { index: "books", file, count: n, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+                assert e.step()?
+                next += n
+            }
+            assert segments(e, "books")? == 33
+            e.thin_out() { _ => true }?
+            let left = segments(e, "books")?
+            assert left < 33 && (left > 1) == large
+            idle(e)
+            let reader = e.read("books")?
+            defer Reader.close(move reader)
+            assert reader.snapshot.len() == next && reader.snapshot.segments() == 1
         }
     }
 }

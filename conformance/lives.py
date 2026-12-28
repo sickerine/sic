@@ -4,6 +4,7 @@
     lives.py MEILISEARCH SIC [--lives N | --seconds N] [--seed TEXT] [--jobs N]
     lives.py MEILISEARCH SIC --life NUMBER --seed TEXT
     lives.py MEILISEARCH SIC --replay FAILURE.json
+    lives.py MEILISEARCH SIC --guides [PART OF A NAME ...]
 
 A life starts with two empty folders. Up to four indexes come and go, change names and places; documents
 come as JSON, lines and CSV, some of it broken, and are updated, edited by functions and deleted;
@@ -13,6 +14,9 @@ a snapshot. After every write everything there is has to be the same, and in bet
 
 A difference is made small and written to a file that --replay runs again. Then both servers start from a
 dump of their own and are asked once more, to see whether one of them contradicts itself.
+
+guides.json has lives that aren't random: what Meilisearch's documentation tells people to do, with each value it
+names, and also twice, halfway, in another order or as an older client would.
 
 A life is a list of requests as in cases.py, with a few more things in it:
 
@@ -122,8 +126,17 @@ class Home(cases.Maker):
 
     def reform(self, step):
         """Sends documents in another form."""
-        kind, documents = self.random.random(), step.get("body")
-        if not isinstance(documents, list) or not documents or not all(isinstance(one, dict) for one in documents) or kind < 0.55:
+        documents = step.get("body")
+        if not isinstance(documents, list) or not documents or not all(isinstance(one, dict) for one in documents):
+            return step
+        if self.chance(0.12):
+            # A document twice, the same or another version.
+            step = {**step, "body": list(documents)}
+            documents, one = step["body"], self.random.choice(documents)
+            again = self.document(one["id"]) if "id" in one and self.chance(0.6) else one
+            documents.insert(self.random.randint(0, len(documents)), again)
+        kind = self.random.random()
+        if kind < 0.55:
             return step
         rest = {name: value for name, value in step.items() if name != "body"}
         if kind < 0.65:
@@ -261,9 +274,6 @@ class Life:
         uid = self.random.choice(list(self.homes) or ["a"])
         home = self.homes.get(uid) or self.home(uid)
         step = called(home.change(), uid)
-        if self.held and isinstance(step.get("query"), dict):
-            # Whether a document is there already depends on how Meilisearch puts tasks together.
-            step["query"].pop("skipCreation", None)
         if step["path"].endswith("/documents") and isinstance(step.get("query", {}), dict) and self.chance(0.05):
             step["query"] = {**step.get("query", {}), "customMetadata": self.pick("a note", "é", "")}
         if ("body" in step or "text" in step) and self.chance(0.05):
@@ -513,7 +523,7 @@ class Side(both.Server):
         else:
             answer = self.send(step)
         body = answer.get("body")
-        task = body.get("taskUid") if isinstance(body, dict) and answer["status"] == 202 else None
+        task = body.get("taskUid") if isinstance(body, dict) and answer["status"] in (200, 202) else None
         answer = self.view(answer)
         if is_question(step) or self.held:
             return answer
@@ -787,11 +797,38 @@ class Search:
             sys.stdout.flush()
 
 
+def replay(options, folder, steps):
+    """Goes through steps and tells where the servers differ, and how many differences are known and how many aren't."""
+    pair, told, counts = Pair(options, folder), [], [0, 0]
+    try:
+        for place, found, real, ours in pair.run(steps):
+            name = known(steps[: place + 1], found)
+            counts[name is None] += 1
+            told.append(describe([steps[place]], found, real, ours) + (f"\n  known: {name}" if name else ""))
+    finally:
+        pair.stop()
+    return told, *counts
+
+
+def play(options, folder):
+    """Goes through the guides and returns how many steps differ in a way that isn't known."""
+    guides = json.loads((Path(__file__).parent / "guides.json").read_text())
+    names = [name for name in guides if not options.guides or any(part in name for part in options.guides)]
+    new = 0
+    with ThreadPoolExecutor(options.jobs) as pool:
+        answers = pool.map(lambda number: replay(options, Path(folder) / str(number), guides[names[number]]), range(len(names)))
+        for name, (told, old, more) in zip(names, answers):
+            new += more
+            print("\n".join([f"{name}: {len(guides[name])} steps, {more} differ" + (f", {old} known" if old else ""), *told]), flush=True)
+    return new
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("meilisearch", type=Path)
     parser.add_argument("sic", type=Path)
     parser.add_argument("--replay", type=Path, help="run a file with a failure again, and nothing else")
+    parser.add_argument("--guides", nargs="*", metavar="PART", help="go through guides.json, or the guides whose names have one of these in them")
     parser.add_argument("--seed", default=str(int(time.time())), help="the same seed gives the same lives")
     parser.add_argument("--seconds", type=float, default=300, help="when to stop starting new lives")
     parser.add_argument("--lives", type=int, help="how many lives, instead of a time")
@@ -810,16 +847,12 @@ def main():
 
     with tempfile.TemporaryDirectory(dir=WORK / "tmp") as folder:
         if options.replay:
-            pair, steps, differed = Pair(options, folder), json.loads(options.replay.read_text()), 0
-            try:
-                for place, found, real, ours in pair.run(steps):
-                    differed += 1
-                    name = known(steps[: place + 1], found)
-                    print(describe([steps[place]], found, real, ours) + (f"\n  known: {name}" if name else ""))
-            finally:
-                pair.stop()
-            print(f"{differed} of {len(steps)} steps differ")
-            sys.exit(1 if differed else 0)
+            steps = json.loads(options.replay.read_text())
+            told, old, new = replay(options, folder, steps)
+            print("\n".join([*told, f"{old + new} of {len(steps)} steps differ"]))
+            sys.exit(1 if old + new else 0)
+        if options.guides is not None:
+            sys.exit(1 if play(options, folder) else 0)
         options.out.mkdir(parents=True, exist_ok=True)
         search, started = Search(options, folder), time.monotonic()
         with ThreadPoolExecutor(options.jobs) as pool:

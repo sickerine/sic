@@ -3,12 +3,15 @@
 An engine starts with `start`, takes a file of flat.py with `load`, has everything searchable after `refresh` and nothing
 left to merge after `settle`. `ask` gives (keys, count or None, milliseconds or None for the caller to time).
 """
-import http.client, json, os, re, shutil, signal, socket, subprocess, threading, time, urllib.parse
+import http.client, json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from questions import SETS
 import machine
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from bench import to_merge
 
 APPS = os.environ.get("ENGINES", os.path.expanduser("~/.cache/sic/work/engines/app"))
+PORTS = int(os.environ.get("PORTS", 0))  # added to all ports but those of Vespa, to run beside others who use this
 
 
 class Http:
@@ -46,30 +49,48 @@ def batches(file, size):
             yield part
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Engine:
     command, port, ready, able = None, 7900, "/", set()
     headers = {}
+    cold = True  # whether its files are taken out of the cache before it starts
 
     def __init__(self, name, folder):
         self.set, self.plan, self.folder, self.data = name, SETS.get(name), folder, folder + "/data"
         self.process = self.group = None
+        if self.port:
+            self.port += PORTS
 
     def run(self, command, **how):
-        """Starts a process in a group of its own, with none of its files in the cache."""
+        """Starts a process in a group of its own."""
         os.makedirs(self.data, exist_ok=True)
-        machine.evict(self.data)
+        if self.cold:
+            machine.evict(self.data)
         self.group = machine.Group(os.path.basename(self.folder))
         return subprocess.Popen(command, preexec_fn=self.group.enter, cwd=self.folder, env={**os.environ, **self.env()}, **how)
 
     def start(self):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", self.port)) == 0:
+                raise SystemExit(f"something else answers at port {self.port}")
         log = open(self.folder + "/log", "a")
-        began = machine.now()
-        self.process = self.run(self.command, stdout=log, stderr=log)
         self.http = Http(self.port, self.headers)
+        if self.up():
+            raise SystemExit(f"something else answers on port {self.port}")
+        self.process = self.run(self.command, stdout=log, stderr=log)
+        began = machine.now()  # its program has just begun to run
         while not self.up():
             if self.process.poll() is not None:
                 raise SystemExit(open(self.folder + "/log").read()[-3000:])
-            time.sleep(0.005)
+            if machine.now() - began > 300:
+                self.stop()
+                raise SystemExit(f"{type(self).__name__} doesn't answer at port {self.port} after five minutes")
+            time.sleep(0.001)
         self.took = machine.now() - began
 
     def env(self):
@@ -166,14 +187,15 @@ class Elasticsearch(Engine):
             shutil.copytree(self.home + "/config", config)
             open(config + "/jvm.options.d/heap.options", "w").write("-Xms2g\n-Xmx2g\n")
             open(config + "/elasticsearch.yml", "w").write(
-                f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: {self.port + 50}\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
+                f"discovery.type: single-node\nhttp.port: {self.port}\ntransport.port: {self.port + 12000}-{self.port + 12049}\npath.data: {self.data}\npath.logs: {self.folder}/logs\n"
                 "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
                 "cluster.routing.allocation.disk.threshold_enabled: false\nhttp.max_content_length: 200mb\n")
         os.makedirs(self.data, exist_ok=True)
         subprocess.run(["chown", "-R", "engines:engines", self.folder], check=True)
 
     def env(self):
-        return {"ES_PATH_CONF": self.folder + "/config", "ES_JAVA_HOME": self.home + "/jdk"}
+        # Without the last one it asks Amazon's cloud at every start where it is, and waits seven seconds for no answer.
+        return {"ES_PATH_CONF": self.folder + "/config", "ES_JAVA_HOME": self.home + "/jdk", "AWS_EC2_METADATA_DISABLED": "true"}
 
     def up(self):
         try:
@@ -450,7 +472,7 @@ class Manticore(Engine):
 
 class Vespa(Engine):
     """Its build for Linux wants the system it's made for, so it runs inside the unpacked files of its image."""
-    port, able, ready, root = 8080, ALL - {"prefix", "misspelled"}, False, f"{APPS}/vespa/root"
+    port, able, ready, root = 8080 - PORTS, ALL - {"prefix", "misspelled"}, False, f"{APPS}/vespa/root"
 
     def start(self):
         new = not os.path.exists(self.data)
@@ -583,6 +605,7 @@ class Meilisearch(Engine):
 
     def __init__(self, *a):
         super().__init__(*a)
+        self.port = self.port or free_port()
         self.command = [self.program, "--db-path", self.data, "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--http-payload-size-limit", "100GiB"]
 
     def field(self, f):
@@ -619,7 +642,19 @@ class Meilisearch(Engine):
 
 
 class Sic(Meilisearch):
-    port, program = 7907, f"{APPS}/sic/sic"
+    port, program = None, f"{APPS}/sic/sic"  # a free port, so that several can be measured at once
+
+    def settle(self, limit=600):
+        """Waits until the server has done next to nothing for two seconds, and returns the moment that began. It can pause before it
+        merges what is left, which its stats tell. Without room on the disk that never happens, so `limit` seconds of rest are the end."""
+        idle, before = machine.now(), self.group.cpu()
+        while True:
+            time.sleep(2)
+            if self.group.cpu() - before >= 0.02:
+                idle = machine.now()
+            elif machine.now() - idle > limit or not to_merge(self.http):
+                return idle
+            before = self.group.cpu()
 
 
 ENGINES = {c.__name__.lower(): c for c in (Elasticsearch, Tantivy, Quickwit, Typesense, Manticore, Vespa, Meilisearch, Sic)}

@@ -21,7 +21,10 @@ priv fn File.bytes(f: File) -> [u8] from { f } {
     f.local.view_of()
 }
 
-fn File.table(f: File) -> Table from { f } {
+fn File.table(f: File, s: sic.index.Snapshot, i: u64) -> Table from { f, s } {
+    if s.segment(i).ranking() is .Some(r) {
+        return Table { tokens: r.tokens, filled: r.filled, norms: r.norms, bounds: r.words, reference: r.reference }
+    }
     let b = f.bytes()
     let at = 24 + std.bytes.load_u64_le(b, 16)
     Table {
@@ -47,6 +50,7 @@ priv fn mapped(name: str, docs: u64) -> Option<std.ReadMap> needs { std.sys.Fs }
 fn File.open(s: sic.index.Snapshot, i: u64) -> File needs { std.sys.Fs } {
     let part = s.segment(i)
     let docs = part.docs.to_u64()
+    if part.ranking().is_some() { return File { docs } }
     let source = s.segment_name(i)
     let name = "$source.ask"
     if move mapped(name, docs) is .Some(m) {
@@ -62,19 +66,6 @@ fn File.open(s: sic.index.Snapshot, i: u64) -> File needs { std.sys.Fs } {
     File { docs, local }
 }
 
-/// Whether any segment has its file.
-pub fn is_prepared(s: sic.index.Snapshot) -> bool needs { std.sys.Fs } {
-    for i in 0..s.segments() { if std.sys.Fs.exists("${s.segment_name(i)}.ask") ?? false { return true } }
-    false
-}
-
-/// The background writer only prepares segments created by its own commit.
-pub fn prepare(s: sic.index.Snapshot, first: u64) needs { std.sys.Fs } {
-    for i in 0..s.segments() {
-        if s.new_since(i, first) { File.close(File.open(s, i)) }
-    }
-}
-
 // Like index.Snapshot, each simultaneous reader needs a distinct ReadMap
 // (Blood gives it a single owner). Their pages are shared by the OS. Only
 // the handles and the most recent spellings travel through a mutex.
@@ -84,7 +75,7 @@ linear struct Slot {
     // Only a snapshot at least this new can retire the segment.
     last_seen: u64
     idle: Vec<File> = []
-    recent: Vec<(str, Vec<str>)> = []
+    families: Families = Families {}
 }
 
 linear struct Slots { items: Vec<Shared<Mutex<Slot>>> = [] }
@@ -188,19 +179,54 @@ fn Slots.put(slots: Slots, move set: Files) {
 pub fn Cache.expand(c: Cache, s: sic.index.Snapshot, q: Question) -> Vec<Vec<str>> {
     let held = c.pin(s)
     defer Slots.close(move held)
-    held.groups(s, q)
+    let groups = held.groups(s, q)
+    [groups.of(i).to_vec() for i in 0..groups.len()]
 }
 
-fn Slots.groups(held: Slots, s: sic.index.Snapshot, q: Question) -> Vec<Vec<str>> {
-    let out: Vec<Vec<str>> = []
-    for root in q.words {
-        let words: Vec<str> = []
+/// The spellings of each word of a question, one word after another.
+struct Groups {
+    words: Vec<str> = []
+    /// Where those of each word end.
+    ends: Vec<u64> = []
+}
+
+fn Groups.len(g: Groups) -> u64 { g.ends.len() }
+
+fn Groups.of(g: Groups, i: u64) -> [str] from { g } { g.words[if i == 0 { 0 } else { g.ends[i - 1] }..g.ends[i]] }
+
+/// How many live records of a segment have any spelling of a family. `list` has those spellings open.
+fn Slots.frequency(held: Slots, i: u64, part: sic.index.Segment, root: str, list: Posting) -> u64 {
+    let .Some(r) = list.rows else { return held.remembered(i, part, root, list.space()) { => list.frequency(part) } }
+    // A single list knows its length, but has to be read for how many of its rows were removed.
+    if part.removed_rows == 0 || r.len() <= CHEAP { return r.live(part) }
+    let known: Option<Family> = Shared.with_mutex(held.items[i]) { mut slot => slot.families.find(root) }
+    if known is .Some(Family { single: .Some((at, removed, n)), .. }) && at == r.place() && removed == part.removed_rows { return n }
+    let n = r.live(part)
+    Shared.with_mutex(held.items[i]) { mut slot => slot.families.keep(root) { mut own => own.single = .Some((r.place(), part.removed_rows, n)) } }
+    n
+}
+
+/// A count of live rows for which so many have to be read. It's remembered by its name until more of the segment's records are
+/// removed, which changes nothing else in it.
+fn Slots.remembered(held: Slots, i: u64, part: sic.index.Segment, name: str, reads: u64, count: () -> u64) -> u64 {
+    if reads <= CHEAP { return count() }
+    let known: Option<Family> = Shared.with_mutex(held.items[i]) { mut slot => slot.families.find(name) }
+    if known is .Some(Family { rows: .Some((removed, n)), .. }) && removed == part.removed_rows { return n }
+    let n = count()
+    Shared.with_mutex(held.items[i]) { mut slot => slot.families.keep(name) { mut own => own.rows = .Some((part.removed_rows, n)) } }
+    n
+}
+
+fn Slots.groups(held: Slots, s: sic.index.Snapshot, q: Question) -> Groups {
+    let out = Groups {}
+    for root in q.words.keys_view() {
+        let first = out.words.len()
         if q.forms {
             for i in 0..held.items.len() {
-                expand_family(held.items[i], s.segment(i), root, mut words)
+                expand_family(held.items[i], s.segment(i), root, first, mut out.words)
             }
-        } else { words.push(root.clone()) }
-        out.push(move words)
+        } else { out.words.push(root.clone()) }
+        out.ends.push(out.words.len())
     }
     out
 }

@@ -285,12 +285,8 @@ class Ours(Sic):
         pass
 
     def quiet(self):
-        """Merges go on after the last task. They are over once the server has done next to nothing for two seconds."""
-        while True:
-            before = self.group.cpu()
-            time.sleep(2)
-            if self.group.cpu() - before < 0.02:
-                return
+        """Merges go on after the last task."""
+        return self.settle()
 
     def segments(self):
         return sum(f.endswith(".seg") for f in os.listdir(self.store()))
@@ -363,8 +359,7 @@ def load(side, files):
     out = {"files": len(files), "heap": HEAP, "clients": CLIENTS, "bulk": BULK, "settings": os.environ.get("SETTINGS"), "sent": machine.now() - began}
     side.refresh()
     out["searchable"] = machine.now() - began
-    side.quiet()
-    out |= {"settled": machine.now() - began, "disk": sum(machine.sizes(side.files()).values()), "cpu": side.group.cpu(), "sent_peak": peak[0]}
+    out |= {"settled": (side.quiet() or machine.now()) - began, "disk": sum(machine.sizes(side.files()).values()), "cpu": side.group.cpu(), "sent_peak": peak[0]}
     print(json.dumps(out), flush=True)
     if side.kind != "sic":
         out["segments"] = side.segments()
@@ -478,9 +473,16 @@ def warm(side, asked):
 
 
 def cold(side, asked):
+    """Files out of memory, but after other questions of the same row: Java is slow until it has compiled what it runs often. Rows
+    that are the same request for every question have no others."""
     def measure(row):
-        times, reads, left = [], [], 0
-        for q in asked[-50:] if "any" in row or "filter" in row else asked[:10]:
+        times, reads, left, differ = [], [], 0, "any" in row or "filter" in row
+        some = asked[-50:] if differ else asked[:10]
+        others, until = [q for q in asked if q not in some] if differ else [], machine.now() + 3
+        while others and machine.now() < until:
+            for q in others:
+                ask(row, q)
+        for q in some:
             left = max(left, side.evict())
             before = side.read()
             times.append(ask(row, q))

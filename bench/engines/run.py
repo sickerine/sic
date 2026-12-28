@@ -51,8 +51,7 @@ def load(engine, files, result, save, limit):
         began = machine.now()
         engine.refresh()
         state["searchable"] = state["seconds"] + machine.now() - began
-        engine.settle()
-        state["settled"] = state["seconds"] + machine.now() - began
+        state["settled"] = state["seconds"] + (engine.settle() or machine.now()) - began
         finish(engine, state)
     used = engine.stop()
     state["cpu"] += used["cpu"]
@@ -114,14 +113,20 @@ def warm(engine, asked, result, save):
 
 
 def cold(engine, asked, result, save):
+    """Files out of memory, but the engine warmed up with other questions: what runs on Java is slow at first, whatever is in memory."""
     out = result["cold"] = {}
     engine.start()
     out["start_seconds"] = engine.took
     engine.evict()
     out["first"] = timed(engine, next(iter(asked.values()))[-1])[0]
-    for kind in KINDS:
-        if kind not in engine.able or kind not in asked:
-            continue
+    kinds = [kind for kind in KINDS if kind in engine.able and kind in asked]
+    for kind in kinds:
+        others = [q for q in asked[kind] if q not in asked[kind][-15:]]
+        until = machine.now() + 3
+        while others and machine.now() < until:
+            for q in others:
+                engine.ask(q)
+    for kind in kinds:
         times, reads, kept, left = [], [], [], 0
         for q in asked[kind][-15:]:
             left = max(left, engine.evict())

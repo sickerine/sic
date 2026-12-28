@@ -1,7 +1,9 @@
 # Vector comparisons
 
 For supplied vectors over HTTP at 10,000 to one million rows, see [the server comparison](supplied.md).
+For what the lists beside such vectors find, and how fast, see [lists beside the vectors of clients](clients.md).
 For clustered search on title and word embeddings, see [real vector measurements](scale.md).
+For the lists that the index uses for built-in models, see [lists of a segment's own](lists.md).
 For combined keyword and vector quality, see [judged retrieval](judged.md).
 
 Build the fixture from the workspace root. Give the scripts absolute paths for
@@ -154,7 +156,7 @@ full-width projection cannot deliver a handful of cold reads at this scale.
 
 Build the release fixture with `blood build --release sic.embedders.main -o /tmp/vectors`.
 Use `refine.py build /tmp/vectors EMBED OUTPUT`, then
-`refine.py score /tmp/vectors EMBED OUTPUT --probes 64`. The input
+`refine.py score /tmp/vectors EMBED OUTPUT --rows 196608`. The input
 folder needs the embed benchmark's cached judgments in `data`, the
 384-column basis, 768-dimensional rows and queries under `emb`, and
 BM25 and exact Leaf rankings under `runs/SET+1m`. The driver projects
@@ -167,7 +169,7 @@ All five sets share a single table with the crowd. Each search masks
 other sets, removes self-matches and uses only its own judgments.
 Use `--sets scifact --rounds 4` for a warm run on its 300 questions,
 or `--sets scifact --cold` on Linux to request eviction of both vector
-files between questions. The centroid table and positions stay resident.
+files between questions. The centroid table and the places of documents stay resident.
 These times include routing, vector retrieval, joining the supplied
 word ranking (30% words, 70% vectors) and rescoring the first 200. They exclude model inference,
 keyword retrieval, initialization and writing results. Use one output

@@ -1,0 +1,182 @@
+namespace sic.index
+
+priv const D: u64 = 32
+
+priv fn supplied(seed: u64) -> Vec<f32> { [(std.hash.mix64(seed * D + j) % 199).to_f32() - 99.0f32 for j in 0..D] }
+
+priv fn supplied_row(id: u64, seed: u64) -> str {
+    if seed % 5000 == 1 { return "{\"id\":$id,\"_vectors\":{\"e\":null}}" }
+    let v = supplied(seed)
+    // One without a length is as near as can be to every question, so there are fewer of them than a question wants.
+    if seed % 70000 == 2 { for j in 0..D { v[j] = 0.0f32 } }
+    "{\"id\":$id,\"_vectors\":{\"e\":${std.json.encode(v)}}}"
+}
+
+// The best that comparing all vectors gives.
+priv fn Snapshot.compared(s: Snapshot, q: [f32], k: u64, accept: u32 -> bool) -> Vec<sic.vector.Hit> fails { sic.vector.Error } {
+    let search = sic.vector.Search.new(q, k)
+    for i in 0..s.segments() {
+        let seg = s.segment(i)
+        search.scan(sic.vector.Part.open(seg.attachment("e") ?? [])?, 0, 4294967296) { d => seg.owns(d) && accept(d) }?
+    }
+    search.results(.None)
+}
+
+/// Asks questions that lists answer, and says how many of the best ten were among the ten found.
+priv fn Snapshot.recalled(s: Snapshot, mut rng: std.rand.Rng, every: u64) -> u64 needs { std.sys.Fs } fails { sic.vector.Error } {
+    let same = 0u64
+    for _ in 0..10 {
+        let q = supplied(rng.next() / 64)
+        let search = sic.vector.Search.new(q, 10)
+        assert s.search_near("e", mut search, s.len() / every, { d => d.to_u64() % every == 0 })?
+        // Those without lists are compared as they always were.
+        for i in 0..s.segments() {
+            if s.has_near(i, "e") { continue }
+            let seg = s.segment(i)
+            search.scan(sic.vector.Part.open(seg.attachment("e") ?? [])?, 0, 4294967296) { d => seg.owns(d) && d.to_u64() % every == 0 }?
+        }
+        let want = s.compared(q, 10) { d => d.to_u64() % every == 0 }?
+        let got = search.results(.None)
+        assert got.len() == 10
+        for h in got {
+            assert h.doc.to_u64() % every == 0
+            if want.any({ w => w.doc == h.doc && w.score == h.score }) { same += 1 }
+        }
+    }
+    same
+}
+
+test "a large index finds the nearest vectors of clients in lists, through edits, joins and a new start" (seed: u64) {
+    provide { std.sys.MemFs, Disk, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let count = 140000 + rng.below(3000)
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let sizes = [62000u64, 4500, 5000, 5000, 20000, count - 96500]
+            let at = 0u64
+            for size in sizes {
+                if at == 66500 {
+                    // Most of these came before the index was large. The others are too few to be joined with them, so they
+                    // get lists as they are.
+                    {
+                        let early = store.snapshot()?
+                        defer Snapshot.close(move early)
+                        assert early.segments() == 2 && !early.has_near(0, "e") && early.has_near(1, "e")
+                    }
+                    while store.merge(2_000_000_000)? {}
+                    let s = store.snapshot()?
+                    defer Snapshot.close(move s)
+                    assert s.segments() == 2 && s.has_near(0, "e") && s.has_near(1, "e")
+                    assert s.recalled(mut rng, 1)? >= 90
+                }
+                let b = Batch.new()
+                if at == 0 { b.settings = .Some(Settings { embedders: "{\"e\":{\"source\":\"userProvided\",\"dimensions\":$D}}" }) }
+                for i in at..at + size { b.put(supplied_row(i, seed * 1000003 + i)) }
+                at += size
+                let _ = store.write(b, if size == 62000 { 2_000_000_000 } else { 200_000_000 })?
+            }
+            let edit = Batch.new()
+            for i in 0..200 { edit.delete("${7 * i}") }
+            for i in 0..200 { edit.put(supplied_row(70001 + 9 * i, seed * 1000003 + 500000 + i)) }
+            let _ = store.write(edit, 200_000_000)?
+            {
+                let old = store.snapshot()?
+                defer Snapshot.close(move old)
+                // What was deleted or replaced isn't found by its old vector.
+                for i in 0..40 {
+                    let was = if i % 2 == 0 { 7 * i } else { 70001 + 9 * i }
+                    if (seed * 1000003 + was) % 5000 < 3 { continue }
+                    let q = supplied(seed * 1000003 + was)
+                    let search = sic.vector.Search.new(q, 10)
+                    assert old.search_near("e", mut search, old.len(), { _ => true })?
+                    for h in search.results(.None) { assert h.doc.to_u64() != was }
+                }
+                assert [i for i in 0..old.segments() if old.has_near(i, "e")].len() > 0
+                assert old.recalled(mut rng, 1)? >= 90
+                assert old.recalled(mut rng, 2)? >= 90
+                // So few are better all compared, and so are more than lists are made for.
+                let few = sic.vector.Search.new(supplied(5), 10)
+                assert !old.search_near("e", mut few, 65536, { _ => true })?
+                let many = sic.vector.Search.new(supplied(5), 20000)
+                assert !old.search_near("e", mut many, old.len(), { _ => true })?
+                // If lists can't tell enough documents, none was offered.
+                let rare = sic.vector.Search.new(supplied(5), 10)
+                assert !old.search_near("e", mut rare, old.len(), { d => d == 4000 })? && rare.results(.None).is_empty()
+            }
+            loop {
+                let old: Vec<u64> = segments_of(store)
+                if !store.merge(400_000_000)? { break }
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                // What's joined has its lists at once.
+                for i in 0..s.segments() { assert old.contains(s.state.info.pieces[i].id) || s.segment(i).docs < 4096 || s.has_near(i, "e") }
+            }
+            // Other columns give each segment a new number and nothing else. Its lists stay the same file.
+            let (kept, segments) = {
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                ([a.id for a in s.state.info.assets if a.is_near()], [p.id for p in s.state.info.pieces])
+            }
+            let more = Batch.new()
+            more.settings = .Some(Settings { filterable: ["id"], embedders: "{\"e\":{\"source\":\"userProvided\",\"dimensions\":$D}}" })
+            let _ = store.write(more, 200_000_000)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert !kept.is_empty() && [a.id for a in s.state.info.assets if a.is_near()] == kept
+            for p in s.state.info.pieces { assert !segments.contains(p.id) }
+            // A join of them needs room to make lists, but none for the lists they have, and the vectors only count if they don't pass.
+            let passed = s.state.info.settings.passed_vectors()
+            assert passed == ["e"]
+            for i in 0..s.segments() {
+                let rows = s.segment(i).docs.to_u64()
+                let (cost, held) = (s.state.join_memory(i, false, passed), s.state.join_memory(i, false, []))
+                assert cost >= LIST_ROOM * rows && held >= 4 * 4 * D * rows
+                if rows >= 4096 { assert cost < (LIST_ROOM + 100) * rows }
+            }
+        }
+        let again = Store.open("db")?
+        defer Store.close(move again)
+        let now = again.snapshot()?
+        defer Snapshot.close(move now)
+        assert now.len() == count - 200
+        // Those written while the index was small got their lists once there was nothing to join.
+        for i in 0..now.segments() { assert now.has_near(i, "e") == (now.segment(i).docs >= 4096) }
+        assert now.recalled(mut rng, 1)? >= 90
+        assert now.recalled(mut rng, 2)? >= 90
+        // Another model of the same name starts without the old lists.
+        assert now.state.info.assets.all({ a => a.owner is .Some(id) && now.state.info.pieces.any({ p => p.id == id }) || a.name is .None })
+    }
+}
+
+test "a join that's interrupted stops in the middle of the vectors" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let rng = std.rand.seeded(seed)
+        let embedders = "{\"e\":{\"source\":\"userProvided\",\"dimensions\":1024}}"
+        let settings = Settings { embedders }
+        let writers = settings.vector_writers()?
+        let raw = std.bytes.Bytes.new()
+        try {
+            let format = sic.vector.Format { dimensions: 1024 }
+            format.begin(mut raw)?
+            for doc in 0..2000 { format.append(sic.vector.Entry { doc: doc.to_u32() }, Vec.filled<f32>(1024, 1.0f32), mut raw)? }
+        } catch { e => fail vector_error(e) }
+        let parts: Vec<sic.vector.Part> = [sic.vector.Part.open(raw) catch { e => fail vector_error(e) }]
+        let joined = writers[0].joined(parts) catch { e => fail vector_error(e) }
+        joined.add(0, 0, 1999, 2000) catch { e => fail vector_error(e) }
+        let file = std.sys.AtomicFile.create("vectors", 420) catch { e => fail io(e) }
+        let out = Output { file: move file, sums: Sums {} }
+        let (asked, stop) = (0u64, 1 + rng.below(6))
+        let whole = try write_vectors(joined, mut out) { => asked += 1; asked >= stop }
+        let size = out.sums.size
+        std.sys.AtomicFile.abort(Output.into_file(move out))
+        assert whole is .Ok(false) && asked == stop && size > 0 && size <= stop * (1048576 + 8192)
+    }
+}
+
+test "the vectors of built-in models don't pass from file to file" {
+    let own = "\"o\":{\"source\":\"userProvided\",\"dimensions\":384}"
+    let built = "\"b\":{\"source\":\"builtIn\",\"model\":\"MODEL\",\"dimensions\":384}"
+    assert Settings { embedders: "{$built,$own}" }.passed_vectors() == ["o"]
+    assert Settings {}.passed_vectors().is_empty()
+}

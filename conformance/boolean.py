@@ -18,6 +18,8 @@ SEARCHES = [
     ("NOT heart", False, lambda w: "heart" not in w),
     ("zebra", False, lambda w: False),
     ("", False, lambda w: True),
+    ("notes:heart", False, lambda w: False),
+    ("lung NOT notes:lung", False, lambda w: "lung" in w),
     ("hearts AND trial", True, lambda w: bool({"heart", "hearts"} & w) and bool({"trial", "trials"} & w)),
     ("(caring OR lung) NOT risks", True, lambda w: bool({"care", "caring", "lung"} & w) and not {"risk", "risks"} & w),
     ("\"trial\" care", True, lambda w: "trial" in w and bool({"care", "caring"} & w)),
@@ -85,6 +87,66 @@ def combinations(c, path, records, route="/search"):
     assert both["estimatedTotalHits"] == len(union) and {h["id"] for h in both["hits"]} <= {d["id"] for d in union}, both["estimatedTotalHits"]
 
 
+def apart(ranked, field):
+    """Those of the ranked records that have no value of one before them. One without any always counts."""
+    seen, kept = set(), []
+    for d in ranked:
+        own = d.get(field)
+        own = set(own if isinstance(own, list) else [] if own is None else [own])
+        if own & seen: continue
+        seen |= own
+        kept.append(d)
+    return kept
+
+
+def facets_of(records, field):
+    values = [v for d in records for v in (d[field] if isinstance(d.get(field), list) else [d[field]] if d.get(field) is not None else [])]
+    return {str(v): values.count(v) for v in set(values)}
+
+
+def distinct(c, seed=11):
+    """Hits, their number and the facets are about the same records, however many are shown and whatever the values have in common."""
+    r, path = random.Random(seed), "/indexes/shared"
+    people = [f"p{i}" for i in range(60)]
+    records = [{"id": i, "title": " ".join(r.choices(WORDS, k=r.randint(1, 6))), "year": r.randint(2000, 2009), "group": r.choice([1, 1, 1, 1, r.randint(2, 30), None]),
+                "people": r.sample(people[:r.choice([5, 60])], r.randint(0, 4)), "_geo": {"lat": r.randint(0, 9), "lng": 0}} for i in range(700)]
+    c.write("POST", "/indexes", {"uid": "shared", "primaryKey": "id"})
+    # No record has notes.
+    c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "notes"], "filterableAttributes": ["year", "group", "people"], "sortableAttributes": ["year", "_geo"]})
+    for part in records[:400], records[400:650], records[650:]: c.write("POST", path + "/documents", part)
+    c.write("DELETE", path + "/documents/3", None)
+    # The best record shares a value with each of the others, or the two others are shown and it isn't.
+    c.write("POST", "/indexes", {"uid": "three", "primaryKey": "id"})
+    c.write("PATCH", "/indexes/three/settings", {"filterableAttributes": ["group"]})
+    three = [{"id": 1, "title": "heart lung", "group": ["a", "b"]}, {"id": 2, "title": "heart", "group": ["a"]}, {"id": 3, "title": "heart", "group": ["b"]}]
+    c.write("POST", "/indexes/three/documents", three)
+    for text, first in ("heart", [2, 3]), ("heart OR lung", [1]):
+        for page, number in ({"limit": 0}, "estimatedTotalHits"), ({}, "estimatedTotalHits"), ({"page": 1, "hitsPerPage": 1}, "totalHits"), ({"page": 1}, "totalHits"):
+            a = c.call("POST", "/indexes/three/search", {"boolean": text, "distinct": "group", "facets": ["group"], **page})
+            assert a[number] == len(first) and a["facetDistribution"]["group"] == {"a": 1, "b": 1}, (text, page, a)
+            assert [h["id"] for h in a["hits"]] == first[:page.get("limit", page.get("hitsPerPage", 20))], (text, page, a)
+    by_id = {d["id"]: d for d in records}
+    for text, forms, _ in SEARCHES:
+        for more in {}, {"filter": "year >= 2003"}, {"sort": ["year:desc"]}, {"sort": ["_geoPoint(4, 0):asc", "year:asc"]}:
+            def ask(**other):
+                return c.call("POST", path + "/search", {"boolean": text, "wordForms": forms, "attributesToRetrieve": ["id"], **more, **other})
+
+            ranked = [by_id[h["id"]] for h in ask(limit=1000)["hits"]]
+            for field in "people", "group":
+                kept = apart(ranked, field)
+                ids, facets = [d["id"] for d in kept], {f: facets_of(kept, f) for f in ("year", "people", "group")}
+                about = text, more, field
+                for limit, offset in (1000, 0), (0, 0), (1, 0), (7, 0), (7, 3), (3, 500):
+                    a = ask(distinct=field, limit=limit, offset=offset)
+                    assert [h["id"] for h in a["hits"]] == ids[offset:offset + limit], (about, limit, offset)
+                    assert a["estimatedTotalHits"] == len(kept), (about, limit, offset, a["estimatedTotalHits"], len(kept))
+                    b = ask(distinct=field, limit=limit, offset=offset, facets=["year", "people", "group"])
+                    assert b["hits"] == a["hits"] and b["estimatedTotalHits"] == len(kept), (about, limit, offset, b["estimatedTotalHits"], len(kept))
+                    assert b["facetDistribution"] == facets, (about, limit, offset, b["facetDistribution"], facets)
+                a = ask(distinct=field, page=2, hitsPerPage=5, facets=["year"])
+                assert [h["id"] for h in a["hits"]] == ids[5:10] and a["totalHits"] == len(kept) and a["facetDistribution"]["year"] == facets["year"], about
+
+
 def mistakes(c, path):
     for body, message in [
         ({"boolean": "(heart OR lung"}, "Index `books`: Invalid `boolean`: The bracket at character 1 is never closed."),
@@ -149,28 +211,26 @@ def check(binary, folder):
     try:
         c = Client(engine)
         c.write("POST", "/indexes", {"uid": "books", "primaryKey": "id"})
-        c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "text"], "filterableAttributes": ["year", "group"], "sortableAttributes": ["year"],
+        # No record has notes.
+        c.write("PATCH", path + "/settings", {"searchableAttributes": ["title", "text", "notes"], "filterableAttributes": ["year", "group"], "sortableAttributes": ["year"],
                                                  "pagination": {"maxTotalHits": 100}})
         c.write("POST", path + "/documents", records)
-        # Neither counting nor sorting needs the lengths of texts.
         c.call("POST", path + "/search", dict(top, limit=0))
         c.call("POST", path + "/search", dict(top, sort=["year:asc"]))
-        assert not lengths(folder)
         c.call("POST", path + "/search", top)
-        assert lengths(folder)
         combinations(c, path, records)
+        distinct(c)
         mistakes(c, path)
         pasted(c, path)
-        # Once they were made, new texts get theirs before anyone asks.
         shown(c, path)
-        before = set(lengths(folder))
         c.write("POST", path + "/documents", [dict(d, title=d["title"] + " trial") for d in records[:50]])
-        assert set(lengths(folder)) - before
         records = [dict(d, title=d["title"] + " trial") for d in records[:50]] + records[50:]
         combinations(c, path, records)
         first = c.call("POST", path + "/search", top)["hits"]
         c.write("POST", path + "/compact", {})
         assert c.call("POST", path + "/search", top)["hits"] == first
+        # The segments hold the lengths of texts, so nothing is written beside them.
+        assert not lengths(folder)
     finally:
         engine.stop()
     engine = Engine(binary, folder, "--experimental-ask")

@@ -7,7 +7,7 @@ SERVER is a Meilisearch or sic binary, SET one of the names in SETS, DATA the fo
 The database goes in a temporary folder, or in DIR, where a database that's already there is only searched.
 --answers also puts what was found in FILE, with scores, to compare two servers. The sets of shapes.py have to be written first.
 """
-import argparse, collections, glob, http.client, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
+import argparse, collections, glob, gzip, hashlib, http.client, itertools, json, os, random, re, resource, shutil, socket, subprocess, sys, tempfile, time
 
 SETS = {
     "movies": {
@@ -55,14 +55,14 @@ class Client:
     def ask(self, *request):
         return json.loads(self.send(*request))
 
-    def send(self, method, path, body=None, kind="application/json"):
-        """The reply's bytes, for timing the server without Python's reading of the JSON."""
+    def send(self, method, path, body=None, kind="application/json", packing=None):
+        """The reply's bytes, for timing the server without Python's reading of the JSON. A body can be packed, as with gzip."""
         for attempt in (0, 1):
             try:
                 if not self.connection:
                     self.connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3600)
                 size = {"Content-Length": str(os.fstat(body.fileno()).st_size)} if hasattr(body, "fileno") else {}
-                self.connection.request(method, path, body, {"Content-Type": kind, **size} if body is not None else {})
+                self.connection.request(method, path, body, {"Content-Type": kind, **({"Content-Encoding": packing} if packing else {}), **size} if body is not None else {})
                 answer = self.connection.getresponse()
                 data = answer.read()
                 break
@@ -81,13 +81,19 @@ class Client:
             raise SystemExit(f"task failed: {state['error']}")
 
 
-def start(server, folder):
+def create(client, settings):
+    """Makes the index that every measurement here uses."""
+    client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
+    client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(settings))["taskUid"])
+
+
+def start(server, folder, *options):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     began = clock()
     process = subprocess.Popen([server, "--db-path", folder + "/data", "--http-addr", f"127.0.0.1:{port}", "--no-analytics",
-                                "--http-payload-size-limit", "100GiB"], cwd=folder, stdout=subprocess.DEVNULL,
+                                "--http-payload-size-limit", "100GiB", *options], cwd=folder, stdout=subprocess.DEVNULL,
                                stderr=open(folder + "/log", "w"))
     client = Client(port)
     while True:
@@ -107,54 +113,95 @@ def stop(process):
     return used.ru_utime + used.ru_stime, used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
 
 
+def processes(process):
+    """The numbers of a server's processes on Linux. sic does its work in a child of the process started here."""
+    # Linux keeps a list for each thread of the children that this thread started.
+    pids = [str(process.pid)]
+    for file in glob.glob(f"/proc/{process.pid}/task/*/children"):
+        with open(file) as f:
+            pids += f.read().split()
+    return pids
+
+
 def used(process):
-    """The processor time a running server has used, in seconds. sic does its work in a child of the process started here."""
+    """The processor time a running server has used, in seconds."""
     if sys.platform == "darwin":
         rows = [row.split() for row in subprocess.check_output(["ps", "-Ao", "pid=,ppid=,time="], text=True).splitlines()]
         times = [time.split(":")[-2:] for pid, parent, time in rows if str(process.pid) in (pid, parent)]
         return sum(int(minutes) * 60 + float(seconds) for minutes, seconds in times)
-    # Linux keeps a list for each thread of the children that this thread started.
-    pids = [process.pid]
-    for file in glob.glob(f"/proc/{process.pid}/task/*/children"):
-        with open(file) as f:
-            pids += f.read().split()
     total = 0
-    for pid in pids:
+    for pid in processes(process):
         with open(f"/proc/{pid}/stat") as f:
             total += sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13]))
     return total / os.sysconf("SC_CLK_TCK")
 
 
-def settle(process):
-    """Waits until a server has done nothing for three seconds, and returns the moment it finished working."""
-    quiet, before = clock(), used(process)
-    while clock() - quiet < 3:
+def to_merge(client):
+    """How many bytes sic merges next, 0 once nothing is left. Meilisearch, which always has a part `main`, never merges.
+    Fails when a server doesn't say, since what it still has to do would be missed."""
+    parts = client.ask("GET", "/indexes/docs/stats?showInternalDatabaseSizes=true")["internalDatabaseSizes"]
+    return 0 if "main" in parts else parts["segmentsToMerge"]
+
+
+def settle(process, client=None, limit=1800):
+    """Waits until a server has done nothing for three seconds, and returns the moment it finished working. sic can pause before
+    it merges what is left: its stats say how many bytes that will be, if there is a client to ask with. It may never happen when
+    the disk has no room, so after `limit` seconds without any work it is over anyway."""
+    quiet, before, asked, left = clock(), used(process), 0, 0
+    while clock() - quiet < (limit if left else 3):
         time.sleep(0.1)
         now = used(process)
         if now - before > 0.02:
             quiet, before = clock(), now
+        elif client and clock() - asked > 1:
+            left = to_merge(client)
+            # Being asked is work too.
+            asked, before = clock(), used(process)
     return quiet
 
 
 def disk(folder):
-    return sum(os.stat(os.path.join(d, f)).st_blocks * 512 for d, _, fs in os.walk(folder + "/data") for f in fs)
+    """Bytes on disk, also while the server makes and removes files."""
+    total = 0
+    for path in (os.path.join(d, f) for d, _, fs in os.walk(folder + "/data") for f in fs):
+        try:
+            total += os.stat(path).st_blocks * 512
+        except FileNotFoundError:
+            pass
+    return total
+
+
+def summary(took):
+    """The middle, the 95th of 100 and the longest of some times."""
+    took = sorted(took)
+    return {"p50": round(took[len(took) // 2], 3), "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3)}
 
 
 def titles(files, field):
     """A few thousand values of a field, from all files."""
-    found = []
+    found, each = [], max(1, 4000 // len(files))
+
+    def note(line):
+        try:
+            title = json.loads(line.strip().rstrip(b","))[field]
+        except (ValueError, KeyError):
+            return
+        if title:
+            found.append(title)
+
     for file in files:
+        if file.endswith(".gz"):
+            # Going to a place in a packed file means unpacking all before it, so these are from the beginning.
+            with gzip.open(file) as f:
+                for line in itertools.islice(f, 0, each * 10, 10):
+                    note(line)
+            continue
         size = os.path.getsize(file)
         with open(file, "rb") as f:
-            for i in range(max(1, 4000 // len(files))):
-                f.seek(size * i // max(1, 4000 // len(files)))
+            for i in range(each):
+                f.seek(size * i // each)
                 f.readline()
-                try:
-                    title = json.loads(f.readline().strip().rstrip(b","))[field]
-                except (ValueError, KeyError):
-                    continue
-                if title:
-                    found.append(title)
+                note(f.readline())
     return found
 
 
@@ -210,10 +257,15 @@ def questions(plan, files, count, seed=1):
     return asked
 
 
+def key(hit):
+    """What tells a document from the others. Hacker News doesn't show its ids."""
+    return hit.get("id", hit.get("title"))
+
+
 def answer(client, body):
     """What a search finds: the documents with their scores, the total and the counts of facets."""
     found = client.ask("POST", "/indexes/docs/search", json.dumps({**body, "showRankingScore": True}))
-    return [[h.get("id", h.get("title")), h["_rankingScore"]] for h in found["hits"]], found["estimatedTotalHits"], found.get("facetDistribution")
+    return [[key(h), h["_rankingScore"]] for h in found["hits"]], found["estimatedTotalHits"], found.get("facetDistribution")
 
 
 def main():
@@ -233,8 +285,7 @@ def main():
     if not os.path.exists(folder + "/data"):
         os.makedirs(folder, exist_ok=True)
         process, client, _ = start(os.path.abspath(a.server), folder)
-        client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
-        client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(plan["settings"]))["taskUid"])
+        create(client, plan["settings"])
         began = clock()
         for file in files:
             with open(file, "rb") as body:
@@ -243,7 +294,7 @@ def main():
         result["received_seconds"] = round(clock() - began, 3)
         client.wait(last["taskUid"])
         result["load_seconds"] = round(clock() - began, 3)
-        result["settled_seconds"] = round(max(settle(process) - began, result["load_seconds"]), 3)
+        result["settled_seconds"] = round(max(settle(process, client) - began, result["load_seconds"]), 3)
         result["load_cpu_seconds"], result["load_memory_bytes"] = stop(process)
     process, client, result["start_seconds"] = start(os.path.abspath(a.server), folder)
     result["documents"] = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
@@ -251,7 +302,7 @@ def main():
     result["searches"] = {}
     asked = questions(plan, files, a.searches, a.seed)
     for kind, bodies in asked.items():
-        took = []
+        took, replies = [], []
         try:
             for body in bodies:
                 if sum(t for t, _ in took) > 20_000:
@@ -259,16 +310,18 @@ def main():
                     break
                 body = json.dumps(body)
                 began = clock()
-                client.send("POST", "/indexes/docs/search", body)
+                reply = client.send("POST", "/indexes/docs/search", body)
                 took.append(((clock() - began) * 1000, body))
+                replies.append(reply)
         except SystemExit as refusal:
             print(f"{kind}: left out, {refusal}")
             continue
         if not took:
             continue
-        slowest, first, took = max(took)[1], took[0][0], sorted(t for t, _ in took)
-        result["searches"][kind] = {"first": round(first, 3), "p50": round(took[len(took) // 2], 3),
-                                    "p95": round(took[len(took) * 95 // 100], 3), "max": round(took[-1], 3), "slowest": slowest}
+        # Only the times of the same searches can be compared, so it's kept how many of them were asked and what they found.
+        found = [[key(hit) for hit in json.loads(reply)["hits"]] for reply in replies]
+        result["searches"][kind] = {"first": round(took[0][0], 3), **summary([t for t, _ in took]), "slowest": max(took)[1], "asked": len(took), "of": len(bodies),
+                                    "found": hashlib.sha256(json.dumps(found).encode()).hexdigest()[:16]}
     result["search_cpu_seconds"], result["search_memory_bytes"] = stop(process)
     if a.answers:
         process, client, _ = start(os.path.abspath(a.server), folder)

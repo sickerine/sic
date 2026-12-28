@@ -1,6 +1,6 @@
 # sic and the other engines on a small set
 
-31,944 movies with title, overview, genres and release date, 16 MB of JSON. Each engine ran by itself on the same machine, 26 and 27 December 2026, sic at 9dda27a. The larger sets aren't measured for all engines yet; for 10 million documents see [elasticsearch.md](elasticsearch.md).
+31,944 movies with title, overview, genres and release date, 16 MB of JSON. Each engine ran by itself on the same machine, 26 and 27 December 2026, sic at 9dda27a, which is b48bcbf8 in today's history. The larger sets aren't measured for all engines yet; for 10 million documents see [elasticsearch.md](elasticsearch.md).
 
 **Among the engines asked over HTTP sic has the shortest middle time for nine of ten kinds of question** and ties with Typesense in the tenth, all words. It settles first and uses the least processor time for loading. It isn't first everywhere:
 
@@ -15,14 +15,14 @@
 |---|---:|---:|---:|---:|---:|---:|
 | **sic** | 0.46 | 0.46 | 1.07 | 162 | 11.2 | 0.08 |
 | Meilisearch | 2.32 | 2.32 | 8.64 | 1167 | 155 | 0.23 |
-| Elasticsearch | 1.39 | 2.41 | 57.4 | 2874 | 14.9 | 20.7 |
+| Elasticsearch | 1.39 | 2.41 | 57.4 | 2874 | 14.9 | – |
 | Tantivy ¹ | 1.61 | 2.14 | 1.71 | 147 | 13.7 | 0.06 |
 | Quickwit | 2.82 | 2.82 | 1.29 | 85.5 | 10.9 | 0.97 |
 | Manticore | 0.31 | 1.02 | 1.26 | 118 | 19.7 | 0.27 |
 | Typesense | 1.80 | 53.4 | 2.93 | 450 | 118 | 1.17 |
 | Vespa | 8.49 | 9.49 | 125 | 2381 | 49.0 | 19.6 |
 
-*Searchable* is when a question finds everything, *settled* when merging is done. Each engine loaded once. Memory is the most used besides cached files. Disk includes the documents. Typesense's 53 s are mostly waiting for its next snapshot.
+*Searchable* is when a question finds everything, *settled* when merging is done. Each engine loaded once. Memory is the most used besides cached files. Disk includes the documents. Typesense's 53 s are mostly waiting for its next snapshot. Elasticsearch's start isn't given, because it spent about seven seconds of it asking Amazon's cloud where it is, which we now switch off.
 
 ## Searching, everything in memory
 
@@ -65,7 +65,7 @@ Milliseconds, half of 15 questions within. All files were out of the cache befor
 - **Any word**: sic and Meilisearch drop words from the end until they have enough records (`matchingStrategy: last`). The others take records with any of the words.
 - **Ranking**: BM25 in all but sic, Meilisearch and Typesense, which have rules of their own.
 - **Counting**: Elasticsearch, Tantivy, Quickwit and Manticore didn't have to count and may stop early. The others count anyway.
-- **A dash** is what an engine can't do on a field of text the way it was set up: Quickwit has no search for misspelled words; Vespa has that and beginnings of words only for its attributes; Manticore needs a request for other spellings first; Typesense can't search for any of several words.
+- **A dash** is what an engine can't do on a field of text the way it was set up: Quickwit has no search for misspelled words; Vespa has that and beginnings of words only for its attributes; Manticore has [an option for it](https://manual.manticoresearch.com/Searching/Spell_correction#Fuzzy-Search), which needs its helper Buddy and wasn't set up here; Typesense can't search for any of several words.
 
 ## Versions and settings
 

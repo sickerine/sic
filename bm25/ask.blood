@@ -2,35 +2,40 @@ namespace sic.bm25
 
 /// Normalized words, distinct by stem when English word forms were requested.
 pub struct Question {
-    words: Vec<str> = []
+    words: Map<str, ()> = Map.new()
     /// How often the question has each of them.
     times: Vec<u32> = []
     forms: bool = false
-    typed: Vec<str> = []
+    typed: Set<str> = Set.new<str>()
 }
+
+/// A cold search asks for the rows of no more words than this together.
+priv const READS: u64 = 64
 
 /// Use the same splitting, dictionary and stop words as the index.
 pub fn Question.new(text: str, splitter: sic.text.Splitter, languages: sic.text.Languages, forms: bool) -> Question {
-    let english = languages == sic.text.Languages.none() || sic.text.Languages.of(["eng"]) == .Some(languages)
+    let english = languages == sic.text.Languages.none() || sic.text.Languages.of(["eng"]) == .Some(languages.unique())
     let q = Question { forms: english && forms }
-    for token in splitter.tokens(text, languages) {
-        if token.kind != .Word || token.word.is_empty() { continue }
-        let word = if q.forms { family(token.word) ?? continue } else { token.word.clone() }
-        if !q.typed.contains(token.word) { q.typed.push(token.word.clone()) }
+    let (tokens, word) = (sic.text.Tokens.new(), std.bytes.Bytes.new())
+    while tokens.next(splitter, text, languages, mut word) {
+        if tokens.kind != .Word || word.is_empty() { continue }
+        let typed = std.text.from_utf8_lossy(word)
+        if q.typed.len() < READS { let _ = q.typed.insert_str_view(typed) }
+        let word = if q.forms { family(typed) ?? continue } else { typed }
         q.add(word)
     }
     q
 }
 
-fn Question.add(mut q: Question, move word: str) {
-    for i in 0..q.words.len() { if q.words[i] == word { q.times[i] += 1; return } }
-    q.words.push(move word)
-    q.times.push(1)
+fn Question.add(mut q: Question, word: str) {
+    let at = q.words.ensure_str(word, ())
+    if at == q.times.len() { q.times.push(0) }
+    q.times[at] += 1
 }
 
-/// The words as they were typed, whose rows a cold search asks for together. Other forms of them are read later.
+/// The first words as they were typed, whose rows a cold search asks for together. Other forms of them are read later.
 pub fn Question.reads(q: Question) -> Vec<sic.index.ReadWord> {
-    [sic.index.ReadWord { word: w.clone(), prefix: false, edits: 0 } for w in q.typed]
+    [sic.index.ReadWord { word: w.clone(), prefix: false, edits: 0 } for w in q.typed.items_view()]
 }
 
 /// The best matches, and the number found up to the index's limit.
@@ -41,22 +46,28 @@ pub struct Answer {
     pub ceiling: f32 = 0.0
 }
 
-/// Finds the best k live documents, even when segments overlap after updates.
-pub fn Cache.ask(c: Cache, s: sic.index.Snapshot, q: Question, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, mode: Mode = .Any) -> Answer needs { std.sys.Fs } {
+/// Finds the best k live documents, even when segments overlap after updates. Of a question that's long, they can be asked to have
+/// at least `least` words.
+pub fn Cache.ask(c: Cache, s: sic.index.Snapshot, q: Question, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, mode: Mode = .Any, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64), least: u64 = 1) -> Answer needs { std.sys.Fs, std.tasks.Tasks } {
     if q.words.is_empty() || maximum == 0 { return Answer {} }
     let held = c.pin(s)
     defer Slots.close(move held)
     let groups = held.groups(s, q)
     let set = held.acquire(s)
     defer held.put(move set)
-    set.answer(s, groups, q.times, finder, std.num.min(k, maximum), maximum, mode)
+    set.answer(s, held, q.words.keys_view(), q.times, groups, finder, std.num.min(k, maximum), maximum, mode, searches, least)
 }
 
-fn Files.answer(c: Files, s: sic.index.Snapshot, groups: [Vec<str>], times: [u32], finder: Option<sic.filter.Finder>, k: u64, maximum: u64, strategy: Mode = .Any) -> Answer {
+fn Files.answer(c: Files, s: sic.index.Snapshot, held: Slots, roots: [str], times: [u32], groups: Groups, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, strategy: Mode, searches: std.sync.Atomic<u64>, least: u64) -> Answer needs { std.tasks.Tasks } {
     let mode = if groups.len() == 1 { Mode.Any } else { strategy }
+    let long = mode is .Any && (groups.len() > LONG || least > 1)
+    // With a filter or several spellings, going through all rows is quicker than merging lists and skipping, if the lists
+    // are long enough to pay for it.
+    let fit = if mode is .Any && groups.len() > 1 && (finder.is_some() || groups.words.len() > groups.len()) { WINDOW.to_u64() } else { std.u64.MAX }
+    let asked = 0u64
     let (tokens, filled) = (0u64, 0u64)
     for i in 0..c.files.len() {
-        let (n, rows) = c.files[i].table().live(s.segment(i))
+        let (n, rows) = c.files[i].table(s, i).live(s.segment(i))
         tokens += n
         filled += rows
     }
@@ -65,24 +76,48 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, groups: [Vec<str>], times: [u32
     let terms = 0u64
     for n in times { terms += n.to_u64() }
     let scale = Scale.new(tokens, filled, terms)
-    let lists: Vec<Posting> = [Posting {} for _ in groups]
+    // A long question can have hundreds of thousands of lists, so it opens one after another.
+    let one = Posting {}
+    // The lists found for a segment with the number of their word, or none if there are too many to keep them.
+    let found: Vec<Vec<(u64, sic.index.Rows)>> = []
+    let lists: Vec<Posting> = [Posting {} for _ in 0..if long { 0 } else { groups.len() }]
     let df = Vec.filled<u64>(groups.len(), 0)
     let bits: Vec<u64> = []
     // Up to 2 MiB of row pairs across the entire question. For a segment
     // that fits, the merge itself tells us how many distinct rows matched.
     let remaining = 4 * WINDOW.to_u64()
     let saved: Vec<Vec<Posting>> = []
+    // By segment, the rows of all lists, and how far their lengths have been asked for.
+    let (rows, ahead): (Vec<u64>, Vec<sic.index.LengthsAhead>) = ([], [])
     for i in 0..c.files.len() {
         let part = s.segment(i)
-        let keep = finder.is_none() || mode is .All
-        let needed = 0u64
-        for j in 0..groups.len() {
-            lists[j].open(part, groups[j])
-            let n = lists[j].space()
-            if n > WINDOW.to_u64() { keep = false }
-            needed += n
+        rows.push(0)
+        ahead.push(sic.index.LengthsAhead.new())
+        if long {
+            let own: Vec<(u64, sic.index.Rows)> = []
+            for j in 0..groups.len() {
+                one.open(part, groups.of(j))
+                df[j] += held.frequency(i, part, roots[j], one)
+                for r in one.members { rows[i] += r.len() }
+                if groups.words.len() <= HELD { for r in one.members { own.push((j, r)) } }
+            }
+            if k > 0 { ahead[i].reach(s, i, 0, rows[i]) }
+            found.push(move own)
+            continue
         }
-        if keep && needed > 0 && needed <= remaining {
+        found.push([])
+        let (small, needed) = (true, 0u64)
+        for j in 0..groups.len() {
+            lists[j].open(part, groups.of(j))
+            let n = lists[j].space()
+            if n > WINDOW.to_u64() { small = false }
+            needed += n
+            for r in lists[j].members { rows[i] += r.len() }
+        }
+        asked += rows[i]
+        if k > 0 { ahead[i].reach(s, i, 0, rows[i]) }
+        long = asked > fit
+        if small && !long && (finder.is_none() || mode is .All) && needed > 0 && needed <= remaining {
             remaining -= needed
             for j in 0..groups.len() {
                 // A fresh buffer here prevents a small family from keeping
@@ -90,12 +125,12 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, groups: [Vec<str>], times: [u32
                 let n = lists[j].space()
                 let scratch = Vec.with_capacity<(u32, u32)>(n)
                 lists[j].combined = Vec.with_capacity<(u32, u32)>(n)
-                lists[j].window(part, 0, part.docs, scale, c.files[i].table(), mut scratch)
-                df[j] += lists[j].live(part)
+                lists[j].window(part, 0, part.docs, scale, c.files[i].table(s, i), mut scratch)
+                df[j] += if lists[j].members.len() > 1 { lists[j].live(part) } else { held.frequency(i, part, roots[j], lists[j]) }
             }
-            saved.push(std.mem.replace(mut lists, [Posting {} for _ in groups]))
+            saved.push(std.mem.replace(mut lists, [Posting {} for _ in 0..groups.len()]))
         } else {
-            for j in 0..groups.len() { df[j] += lists[j].frequency(part, mut bits) }
+            for j in 0..groups.len() { df[j] += held.frequency(i, part, roots[j], lists[j]) }
             saved.push([])
         }
     }
@@ -107,9 +142,10 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, groups: [Vec<str>], times: [u32
         let weight = if n == 0 { 0.0f32 } else { times[i].to_f32() * term_weight(n.to_u32(), filled.to_u32()) }
         weights.push(weight)
         a.ceiling += weight
-        if mode is .Any && finder.is_none() && n >= maximum { a.total = maximum }
+        if mode is .Any && finder.is_none() && least < 2 && n >= maximum { a.total = maximum }
     }
     if a.ceiling == 0.0f32 { return a }
+    if long { return c.answer_long(s, groups, found, weights, scale, finder, k, maximum, a, rows, ahead, searches, least) }
     let local = Searcher.new()
     let best = Best { k }
     // Estimating a filter reads up to eight windows. Small intersections
@@ -125,7 +161,7 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, groups: [Vec<str>], times: [u32
     let scratch: Vec<(u32, u32)> = []
     for i in 0..c.files.len() {
         let part = s.segment(i)
-        let table = c.files[i].table()
+        let table = c.files[i].table(s, i)
         let dead = part.removed()
         let whole = finder.is_some() && (mode is .Any || filter_first)
         let windows = whole
@@ -133,7 +169,7 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, groups: [Vec<str>], times: [u32
         if ready { lists = std.mem.replace(mut saved[i], []) }
         else {
             for j in 0..groups.len() {
-                lists[j].open(part, groups[j])
+                lists[j].open(part, groups.of(j))
                 if lists[j].space() > WINDOW.to_u64() { windows = true }
             }
         }
@@ -143,7 +179,9 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, groups: [Vec<str>], times: [u32
         local.best.floor = best.floor / SLACK
         let from = 0u32
         while from < part.docs {
-            let n = if windows { std.num.min(WINDOW, part.docs - from) } else { part.docs }
+            // What was merged already is all of the segment.
+            let n = std.num.min(if windows { WINDOW } else if ready { part.docs } else { s.lengths }, part.docs - from)
+            if k > 0 { ahead[i].reach(s, i, from, rows[i]) }
             let end = from + n
             within.clear()
             if whole && finder is .Some(f) {
@@ -176,14 +214,105 @@ fn Files.answer(c: Files, s: sic.index.Snapshot, groups: [Vec<str>], times: [u32
     a
 }
 
+/// `answer` that goes through all rows. It starts from what is known of the answer, its ceiling and maybe the total.
+priv fn Files.answer_long(c: Files, s: sic.index.Snapshot, groups: Groups, found: [Vec<(u64, sic.index.Rows)>], weights: [f32], scale: Scale, finder: Option<sic.filter.Finder>, k: u64, maximum: u64, known: Answer, rows: [u64], ahead: [sic.index.LengthsAhead], searches: std.sync.Atomic<u64>, least: u64) -> Answer needs { std.tasks.Tasks } {
+    // So many lists take their turns with the unpacked blocks, for which wide areas are better.
+    let many = groups.words.len() > HELD
+    let span = if many { WIDE } else { AREA }
+    let turns = Turns { stretches: [(s.segment(i).docs.to_u64() + span - 1) / span for i in 0..c.files.len()], searches }
+    let cost = 0u64
+    for n in rows { cost += n }
+    let p = Walk { files: c, snapshot: s, groups, found, rows, ahead, points: Points.new(scale, weights), scale, finder, k, maximum, least, span: span.to_u32(), total: std.sync.Atomic.new(known.total) }
+    let workers = if many { 1 } else { sharers(searches, cost, turns.stretches) }
+    let best = Best { k }
+    if workers == 1 { best = p.help(turns, true) }
+    else { for own in std.tasks.run_workers<Best>(workers, { i => p.help(turns, i == 0) }) { for hit in own.heap { best.offer(hit) } } }
+    Answer { hits: best.ranked(), total: std.num.min(maximum, p.total.load(.Relaxed)), ceiling: known.ceiling }
+}
+
+/// All threads that share a long question read the same lists and weights. Each has its own readers and best hits.
+priv struct Walk {
+    files: view Files
+    snapshot: view sic.index.Snapshot
+    groups: view Groups
+    found: [Vec<(u64, sic.index.Rows)>]
+    /// By segment, the rows of all lists, and how far their lengths have been asked for.
+    rows: [u64]
+    ahead: [sic.index.LengthsAhead]
+    points: Points
+    scale: view Scale
+    finder: view Option<sic.filter.Finder>
+    k: u64
+    maximum: u64
+    /// How many of the words a hit has to have.
+    least: u64
+    span: u32
+    /// How many hits were counted, enough of them if it's the maximum or more.
+    total: std.sync.Atomic<u64>
+    /// The bits of a score that `k` documents reach. A thread can put back a lower one, which only means more work.
+    floor: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+}
+
+/// Sets a bit for each of the `n` rows from `from` on that the filter finds. Without one there are none.
+fn eligible(finder: Option<sic.filter.Finder>, s: sic.index.Snapshot, segment: u64, from: u32, n: u32, mut room: sic.filter.Room, mut within: Vec<u8>) {
+    within.clear()
+    let .Some(f) = finder else { return }
+    let some: Vec<u8> = []
+    let at = 0u32
+    while at < n {
+        f.rows(s, segment, from + at, std.num.min(WINDOW, n - at), mut room, mut some)
+        for b in some { within.push(b) }
+        at += WINDOW
+    }
+}
+
+priv fn Walk.help(p: Walk, turns: Turns, main: bool) -> Best {
+    let (best, local, room, at) = (Best { k: p.k }, Long {}, sic.filter.Room.new(), Turn {})
+    let (within, bits, tally): (Vec<u8>, Vec<u64>, Tally) = ([], [], Tally {})
+    let lengths = sic.index.LengthsAhead.new()
+    while turns.next(mut at, main) {
+        let i = at.segment
+        let part = p.snapshot.segment(i)
+        let table = p.files.files[i].table(p.snapshot, i)
+        if at.fresh {
+            for hit in local.best.heap { best.offer(hit) }
+            local.open(part, p.groups.words.len())
+            for (j, rows) in p.found[i] { local.add(part, j, rows) }
+            if p.found[i].is_empty() { for j in 0..p.groups.len() { for word in p.groups.of(j) { if part.rows(word) is .Some(rows) { local.add(part, j, rows) } } } }
+            local.ready(part, table, p.points)
+            lengths = p.ahead[i]
+            // A tie can displace an earlier segment's hit if the global number is smaller.
+            local.best = Best { k: p.k, floor: best.floor / SLACK }
+        }
+        let from = at.stretch.to_u32() * p.span
+        let n = std.num.min(p.span, part.docs - from)
+        if p.k > 0 { lengths.reach(p.snapshot, i, from, p.rows[i]) }
+        eligible(p.finder, p.snapshot, i, from, n, mut room, mut within)
+        let known = p.total.load(.Relaxed)
+        if p.least > 1 {
+            let _ = p.total.fetch_add(local.enough(part, p.least, from, n, mut within, mut tally), .Relaxed)
+        } else if known < p.maximum {
+            let more = count_rows(part, from, from + n, within, p.maximum - known, mut bits) { start, end, mut seen => for r in local.readers { mark(part, r.rows, start, end, mut seen) } }
+            let _ = p.total.fetch_add(more, .Relaxed)
+        }
+        let floor = std.f32.from_bits(p.floor.load(.Relaxed))
+        if floor / SLACK > local.best.floor { local.best.floor = floor / SLACK }
+        local.search(part, table, p.scale, p.points, from, from + n, within)
+        if local.best.floor > floor { p.floor.store(local.best.floor.to_bits(), .Relaxed) }
+    }
+    for hit in local.best.heap { best.offer(hit) }
+    best
+}
+
 /// Stop as soon as the reported count has reached the pagination cap.
 fn Index.count(x: Index, within: [u8], limit: u64, mut seen: Vec<u64>) -> u64 {
-    if within.is_empty() && x.lists.len() == 1 && x.part.removed().is_empty() { return std.num.min(limit, x.lists[0].len()) }
-    let total = 0u64
-    let from = x.from
-    while from < x.docs {
-        let end = from + std.num.min(COUNT_SPAN, x.docs - from)
-        reset_bits(mut seen, end - from)
+    if within.is_empty() && x.lists.len() == 1 && x.part.removed().is_empty() {
+        // A single list has the rows of the whole segment, and the first stretch counts them all. Those of several spellings are only
+        // merged for this one.
+        let counted = x.from > 0 && x.lists[0].rows is .Some(_)
+        return if counted { 0 } else { std.num.min(limit, x.lists[0].len()) }
+    }
+    count_rows(x.part, x.from, x.docs, within, limit, mut seen) { from, end, mut seen =>
         for r in x.lists {
             if r.rows is .Some(list) { mark(x.part, list, from, end, mut seen) }
             else {
@@ -195,6 +324,17 @@ fn Index.count(x: Index, within: [u8], limit: u64, mut seen: Vec<u64>) -> u64 {
                 }
             }
         }
+    }
+}
+
+/// Counts the rows `first..docs` whose bits `mark` sets, up to `limit`. It's asked for the rows between two numbers.
+priv fn count_rows(part: sic.index.Segment, first: u32, docs: u32, within: [u8], limit: u64, mut seen: Vec<u64>, mark: (u32, u32, mut Vec<u64>) -> ()) -> u64 {
+    let total = 0u64
+    let from = first
+    while from < docs {
+        let end = from + std.num.min(COUNT_SPAN, docs - from)
+        reset_bits(mut seen, end - from)
+        mark(from, end, mut seen)
         for i in 0..seen.len() {
             let bits = seen[i]
             if !within.is_empty() { bits &= std.bytes.load_u64_le(within, i * 8) }

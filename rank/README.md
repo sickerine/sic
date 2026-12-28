@@ -160,6 +160,13 @@ for searches that may drop words and whose first word as typed is in enough
 documents to reach the cap on total hits. Otherwise its spellings have to
 be counted anyway.
 
+With `all` and a filter the same way finds the matches of all the words.
+Ask the filter about the first list, without what the words looked up so
+far rule out, and follow only what it leaves, up to a quarter of the
+documents allowed above or 1,024 if that's more. The walk would ask it about
+every document, so that first list may be as many times longer as there
+are words. When every list is too long, start from what the filter finds.
+
 For sparse matches, start with the cheapest word that every winning path
 has to cover. Include each join that spans it and the rarer half of each
 split. Use the resulting sorted document numbers as the bits of the
@@ -246,6 +253,9 @@ in another field. Only check extensions for such a document when a tie or
 a whole-field match can still put it on the page. For a frequent short prefix,
 intersect the stored sets for membership, best field and position zero. The
 field and position may come from different occurrences.
+After enough matches to saturate the count and fill the page with literal
+starts, later windows only need the possible whole-field matches. Check
+their actual fields, positions and lengths before accepting them.
 
 For a broad pair, first try documents with both words in the best field
 and the first word near position zero. A full page with perfect proximity
@@ -254,6 +264,16 @@ higher than the initial allowance, repeat with the larger bound. Without
 that proof, consider every remaining match. If position is also perfect
 and only exactness remains, a later document needs the last word literally
 to win. It may still need an extension for proximity in another field.
+If the last hit already has every literal word, a later hit needs better
+exactness. Both literals must then occur at their query positions. For a
+common word repeated, skip blocks without repetitions and check both
+positions in one pass.
+
+Once the last hit has a literal prefix and every other cost is zero,
+only a whole field can beat it. For a common pair, use the stored starts
+of the first word to narrow the shortest list before checking field
+lengths. The best field, the start and the right length can come from
+different fields.
 
 For two words with a sort right after field rank, first read only the
 documents with both words in the best field. A full page of neighbours
@@ -273,6 +293,13 @@ only rows with such a first word are read.
 
 When only a whole field can improve the last hit, check the field
 lengths of the rarest literal. Every literal must occur in that field.
+For several words, if no literal occurs in more than an eighth of the
+documents, check their offsets before reading lengths. Start with the
+rarest word. When a later word rules out a whole window, try it just
+after the rarest word next time. Skip a check that kept over 95% of
+the rows in each of the first three windows. For common words the
+extra position lists can cost more than the reads they save.
+
 Once the last hit has perfect proximity and field rank, a later hit
 must match every term in the highest priority field if that field is
 unique. For a term with one occurrence across all spellings, its offset

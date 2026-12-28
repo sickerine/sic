@@ -14,7 +14,7 @@ It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and
 
 - **The number of records is exact.** `estimatedTotalHits` and `totalHits` aren't cut at `maxTotalHits`. That still limits which hits can be listed, so `totalPages` counts only the pages that can be reached. `"limit": 0` only counts.
 - **Nothing is left out.** `*` stands for all words there are, there are no typos, and no time limit changes the hits or their order.
-- **The best records come first**, by [BM25](../bm25/README.md) over everything in the search that isn't in a `NOT`. `_rankingScore` is that score, which can be above 1. Hits with the same score are in the order the records came. With `sort`, that alone decides, then the index's ranking rules.
+- **The best records come first**, by [BM25](../bm25/README.md) over everything in the search that isn't in a `NOT`. `_rankingScore` is that score, which can be above 1. In a `federation` it's multiplied by the search's `weight`, and that decides the order. Hits with the same score are in the order the records came. With `sort`, that alone decides, then the index's ranking rules.
 - **Words are found as they are written**, whatever their capitals and accents. With `"wordForms": true` they find their [other English forms](../bm25/README.md) too, so `trial` also finds `trials`. Words in quotes or with a `*` stay as they are.
 
 ## The language
@@ -34,7 +34,7 @@ It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and
 | `"heart lung"~3` | The same as `heart NEAR/3 lung`, as it's written in OpenAlex and Elasticsearch. It takes two words. |
 | `(heart OR "left ventricle") NEAR/3 fail*` | Each side is a word, a phrase or a group with `OR`. |
 | `(trauma* NEAR/5 cardiac) NEAR/2 arrest*` | A side can have a `NEAR` of its own. The third word may stand before, after or between the two others. |
-| `title:heart`, `title:(heart OR lung)` | Only in this attribute, or those below it, as in `authors:`. It has to be one that can be searched. |
+| `title:heart`, `title:(heart OR lung)` | Only in this attribute, or those below it, as in `authors:`. It has to be one that can be searched. If no record has it yet, it finds nothing. |
 | `title,abstract:(heart OR lung)` | In either of them. |
 
 Words in different attributes are never a phrase or near each other. For `NEAR`, a full stop, a semicolon, a comma before a space or the next value of an attribute counts as seven words, so `NEAR/7` and above can reach over them. Stop words of the index are left out of a search, but keep their place in a phrase. A sign that isn't part of a word parts two of them: `heart/lung` is `heart AND lung`. In quotes, with a `*` or beside `NEAR` such words belong together, so `"covid-19"` and `e-cigarette*` are phrases. An apostrophe, a dot or an underscore doesn't part a word: `alzheimer's` is found as such.
@@ -137,4 +137,4 @@ Here a word between the two others counts, because its distance to them is none,
 
 `read.blood` makes a tree of terms from the text, after `signs.blood` and `paste.blood` have put a search from another database into our language, `words.blood` a [`Clause`](../bm25/clause.blood) for the words of an index, and `bm25` finds it. `plain.blood` answers the same clause by going through the stored text of every record, one word after another. The tests make up nested searches of up to a few hundred terms over records that are added, changed and deleted, and both have to find the same records with the same scores in the same order. `conformance/boolean.py` checks it over HTTP together with everything else a search can have.
 
-The [comparison with Elasticsearch](../bench/boolean.md) uses searches that reviewers published. Both count the same for all 1,612 questions on 10.3 million records.
+The [comparison with Elasticsearch](../bench/boolean.md) uses searches that reviewers published. Of 2,613 searches on 10.3 million records both count 2,591 alike. Elasticsearch refuses 17, and five differ because of [how it takes NEAR and gaps in phrases](../bench/boolean.md).

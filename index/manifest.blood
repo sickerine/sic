@@ -1,7 +1,8 @@
 namespace sic.index
 
 // A manifest is JSON followed by its 64-bit checksum. The file names are immutable. Commit
-// replaces the manifest only after the new files and their directory entries have been synced.
+// replaces the manifest only after the new files and their directory entries have been synced. The owner's log has
+// changes of it: whatever is added here or to `Piece` has to be in `Delta` too, see late.blood.
 
 @derive(std.Json)
 struct Manifest {
@@ -14,6 +15,7 @@ struct Manifest {
     pieces: Vec<Piece>
     assets: Vec<Asset> = []
     trained_for: u64 = 0
+    // How many rows the last sample had. The model may have needed fewer.
     training_rows: u64 = 0
     mean_bytes: u64 = 0
     docs: u64
@@ -71,6 +73,7 @@ fn finish_part(path: str, move file: std.sys.AtomicFile, sync: bool = true) need
     std.sys.Fs.close(move fd) catch { e => fail io(e) }
 }
 
+// "SIC.01". It isn't in the file, but goes into the checksum. The last digit goes up when older versions can't read a manifest.
 priv const FORMAT: u64 = 0x3130_2e43_4953
 
 fn Manifest.read(dir: str) -> Manifest needs { std.sys.Fs } fails { Error } {
@@ -78,7 +81,11 @@ fn Manifest.read(dir: str) -> Manifest needs { std.sys.Fs } fails { Error } {
     let bytes = try { std.sys.Fs.read(file)? } catch { e => fail io(e) }
     if bytes.len() < 8 { fail damaged("manifest") }
     let body: [u8] = bytes[0..bytes.len() - 8]
-    if std.hash.wyhash(body, FORMAT) != std.bytes.load_u64_le(bytes, body.len()) { fail damaged("manifest checksum") }
+    let sum = std.bytes.load_u64_le(bytes, body.len())
+    if std.hash.wyhash(body, FORMAT) != sum {
+        for later in 1..9u64 { if std.hash.wyhash(body, FORMAT + (later << 40)) == sum { fail newer_version() } }
+        fail damaged("manifest checksum")
+    }
     let m = try { std.json.decode_bytes<Manifest>(body)? } catch { _ => fail damaged("manifest") }
     if m.counts.len() != m.names.len() || m.names.len() > 65536 || m.free > 1u64 << 32 { fail damaged("manifest fields") }
     // A manifest written with just one model identified its users by a flag.
@@ -121,15 +128,24 @@ linear struct Generation {
     dir: str
     files: Vec<MappedPiece>
     assets: Vec<std.ReadMap> = []
-    prepared: Vec<Option<sic.documents.Prepared>> = []
+    // What's known of those that are document models.
+    models: Vec<Option<SharedModel>> = []
+    // The copies of these models, while somebody reads with these mappings.
+    taken: Vec<Taken> = []
     // Small new segments may be written without a sync, and which were.
     late: bool = false
     unsynced: Vec<u64> = []
-    positions: Vec<Option<sic.vector.Positions>> = []
+    // The numbers that this commit changes in older segments, for the owner's log.
+    renewed: Vec<NewNumbers> = []
+    // Old details of vectors, by the number of their file, don't say where each document's row is.
+    old_places: Vec<(u64, Vec<u32>)> = []
 }
 
 fn Generation.open(dir: str, move info: Manifest) -> Generation needs { std.sys.Fs } fails { Error } {
-    Generation.renew(Generation.none(dir), move info, [])?
+    ask_for_checks(dir, info)
+    let none: Vec<Checked> = []
+    defer close_checked(move none)
+    Generation.renew(Generation.none(dir), move info, none)?
 }
 
 /// A generation without files, to start from.
@@ -138,43 +154,52 @@ fn Generation.none(dir: str) -> Generation { Generation { info: Manifest.new(), 
 /// Turns an older generation into another. Files never change under their number, so those it has stay mapped,
 /// and the shared ones in `checked` aren't read through again.
 fn Generation.renew(move old: Generation, move info: Manifest, checked: [Checked]) -> Generation needs { std.sys.Fs } fails { Error } {
-    let Generation { info: before, dir, files, assets, prepared, positions, .. } = move old
+    let Generation { info: before, dir, files, assets, models, taken, old_places, .. } = move old
+    leave_models(move taken)
     defer files.drain_with { move file => MappedPiece.close(move file) }
     defer assets.drain_with { move file => unmap(move file) }
-    let state = Generation { info, dir, files: [] }
+    defer models.drain_with { move m => close_model(move m) }
+    old_places.retain({ x => info.assets.any({ a => a.id == x.0 }) })
+    let state = Generation { info, dir, files: [], old_places }
     errdefer Generation.close(move state)
     for i in 0..state.info.assets.len() {
         let asset = state.info.assets[i].clone()
         if before.assets.find_index({ a => a.id == asset.id }) is .Some(k) {
             let _ = try before.assets.swap_remove(k)
             if (try assets.swap_remove(k)) is .Ok(file) { state.assets.push_linear(move file) }
-            state.prepared.push(prepared.swap_remove(k) ?? .None)
-            state.positions.push(positions.swap_remove(k) ?? .None)
+            if (try models.swap_remove(k)) is .Ok(model) { state.models.push_linear(move model) }
         } else { state.load_asset(state.dir, asset, checked)? }
     }
+    let fresh: Vec<u64> = []
     for p in state.info.pieces {
         if p.trained != (p.model != 0) { fail damaged("segment model") }
-        if p.trained { let _ = state.model(p.model)? }
+        if p.trained && !state.info.assets.any({ a => a.id == p.model && a.is_model() }) { fail damaged("missing model") }
         if before.pieces.find_index({ x => x.id == p.id }) is .Some(k) {
             let _ = try before.pieces.swap_remove(k)
             if (try files.swap_remove(k)) is .Ok(file) { state.files.push_linear(move file) }
         } else {
+            fresh.push(state.files.len())
             let file = p.map(segment_path(state.dir, p.id))?
             state.files.push_linear(move file)
         }
     }
-    for i in 0..state.files.len() { state.locate_vectors(i)? }
+    for i in fresh { state.check_vectors(i)? }
+    state.locate_renewed()?
     state
 }
 
 fn Generation.close(move state: Generation) {
-    let Generation { files, assets, .. } = move state
+    let Generation { files, assets, models, taken, .. } = move state
+    leave_models(move taken)
+    models.drain_with { move m => close_model(move m) }
     assets.drain_with { move file => unmap(move file) }
     files.drain_with { move file => MappedPiece.close(move file) }
 }
 
 fn Generation.segment(s: Generation, i: u64) -> Segment {
-    s.info.pieces[i].view(s.files[i].file.view_of(), s.files[i].anchors, s.files[i].sections.layout)
+    let file: [u8] = s.files[i].file.view_of()
+    let renewed: [u8] = if s.files[i].renewed is .Some(k) { s.assets[k].view_of() } else { file[0..0] }
+    s.info.pieces[i].view(file, s.files[i].anchors, s.files[i].sections.layout, renewed)
 }
 
 @derive(Copy)
@@ -220,7 +245,10 @@ fn Generation.lookup(s: Generation, key: str, reservations: u64 = std.u64.MAX, c
 
 fn Generation.document(s: Generation, doc: u32, components: bool) -> Option<str> fails { Error } {
     let .Some(p) = s.place(doc) else { return .None }
-    .Some(s.segment(p.piece).record(p.local, s.model_for(p.piece)?, components)?)
+    let out = std.bytes.Bytes.new()
+    s.read_record(p) { model, record => (try model.decode(record, mut out)) is .Ok(_) }?
+    let json = out.to_str() ?? fail damaged("document record")
+    .Some(s.segment(p.piece).whole(p.local, move json, components)?)
 }
 
 priv fn file_id(name: str) -> Option<u64> {
@@ -246,7 +274,7 @@ fn Store.discard(s: Store, move st: Generation) needs { std.sys.Fs } {
 priv fn staged(name: str) -> bool {
     let .Ok(rest) = try std.text.strip_prefix(name, ".") else { return false }
     let pair = rest.split(".blood-tmp-")
-    if pair.len() != 2 || (pair[0] != "manifest" && file_id(pair[0]) is .None) { return false }
+    if pair.len() != 2 || (pair[0] != "manifest" && pair[0] != "joining" && file_id(pair[0]) is .None) { return false }
     let suffix = pair[1].split("-")
     if suffix.len() != 2 { return false }
     let pid = std.num.parse_u64(suffix[0]) ?? 0

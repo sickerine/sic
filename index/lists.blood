@@ -1,8 +1,9 @@
 namespace sic.index
 
-// A list of more than 128 rows starts with a skip per block: last row (u32)
-// and offsets from the starts of the two lists. Their lengths determine
-// the offset width (2, 4 or 8 bytes) without an extra header.
+// A list over 128 rows starts with a form byte, then a skip per block:
+// last row (u32), ends in rows and positions (both
+// from the start of their blocks), and the bound. The low two bits of the
+// form choose offsets of 2, 4 or 8 bytes. Bit 3 says there's a bound.
 // A row block is a width and packed gaps minus one, or a bitmap if smaller.
 // When a row has more than one occurrence, the block also stores the number
 // of extra positions and a unary code: one bit at the last position of each row.
@@ -24,7 +25,7 @@ priv fn posting_header(width: u8, flags: u8) -> u8 {
     flags | if width == DENSE { 31u8 } else { width + 1 }
 }
 
-priv struct Skip { last: u32, docs: u64, positions: u64 }
+priv struct Skip { last: u32, docs: u64, positions: u64, bound: u8 }
 
 priv struct ListBlock {
     skips: Vec<Skip> = []
@@ -36,10 +37,14 @@ priv struct ListBlock {
     next: u64 = 0
     start: u64 = 0
     offset: u64 = 0
+    ruled_out: u8 = 0
 }
 
 struct WordWriter {
+    stats: WordStats = WordStats {}
     prefixes: Prefixes = Prefixes {}
+    /// The searchable fields in the order in which rows lay them out.
+    fields: Vec<u16> = []
     lengths: Vec<u32> = []
     counts: std.bytes.Bytes = std.bytes.Bytes.new()
     list: ListBlock = ListBlock {}
@@ -79,10 +84,9 @@ priv fn ListBlock.gap_block(mut p: ListBlock, n: u64, flags: u8) {
 
 priv fn ListBlock.block(mut p: ListBlock, n: u64, word: [u8], plan: PrefixPlan,
     mut positions: std.bytes.Bytes, mut prefixes: Prefixes) {
-    p.skips.push(Skip { last: (p.next - 1).to_u32(), docs: p.docs.len(), positions: positions.len() - p.offset })
     let flags = if p.steps.len() == n { 0u8 } else { REPEATS }
     if p.df >= POSTING_BLOCK && !plan.singles.is_empty() {
-        flags |= prefixes.exclusions(plan, word, p.start, p.gaps[..n], p.ends[..n], p.steps)
+        flags |= prefixes.exclusions(plan, word, p.ruled_out, p.start, p.gaps[..n], p.ends[..n], p.steps)
     }
     p.gap_block(n, flags)
     if p.steps.len() > n {
@@ -102,6 +106,20 @@ priv fn ListBlock.block(mut p: ListBlock, n: u64, word: [u8], plan: PrefixPlan,
         store_steps(p.steps[first..end], mut positions)
         first = end
     }
+    if p.df >= POSTING_BLOCK {
+        let (row, previous) = (p.start, 0u64)
+        let norms = [0u8; 128]
+        let more = [0u32; 128]
+        for i in 0..n {
+            row += p.gaps[i].to_u64()
+            norms[i] = plan.stats.norms[row]
+            more[i] = (p.ends[i] - previous - 1).to_u32()
+            previous = p.ends[i]
+            row += 1
+        }
+        let bound = plan.impact.byte(more[..n], norms[..n])
+        p.skips.push(Skip { last: (p.next - 1).to_u32(), docs: p.docs.len(), positions: positions.len() - p.offset, bound })
+    }
     p.steps.clear()
     p.start = p.next
 }
@@ -112,22 +130,21 @@ fn skip_width(size: u64, positions: u64) -> u8 {
 }
 
 priv fn ListBlock.write_skips(p: ListBlock, positions: u64, mut out: std.bytes.Bytes) {
-    let n = p.skips.len()
-    let width = skip_width(p.docs.len() + n * 8, positions)
-    if width == 12 { width = skip_width(p.docs.len() + n * 12, positions) }
-    let start = width.to_u64() * n
+    let width = skip_width(p.docs.len(), positions)
+    out.push_byte(if width == 8 { 8u8 } else if width == 12 { 9u8 } else { 10u8 })
     for skip in p.skips {
         out.push_u32_le(skip.last)
         if width == 8 {
-            out.push_u16_le((start + skip.docs).to_u16())
+            out.push_u16_le(skip.docs.to_u16())
             out.push_u16_le(skip.positions.to_u16())
         } else if width == 12 {
-            out.push_u32_le((start + skip.docs).to_u32())
+            out.push_u32_le(skip.docs.to_u32())
             out.push_u32_le(skip.positions.to_u32())
         } else {
-            out.push_u64_le(start + skip.docs)
+            out.push_u64_le(skip.docs)
             out.push_u64_le(skip.positions)
         }
+        out.push_byte(skip.bound)
     }
 }
 
@@ -167,7 +184,7 @@ priv fn WordWriter.end_word(mut w: WordWriter, word: [u8], plan: PrefixPlan) {
     let docs = w.docs.len()
     let places = w.list.offset
     let df = w.list.df
-    if df == 0 { return }
+    if df == 0 { w.list.ruled_out = 0; return }
     let single = df == 1 && w.list.steps.len() == 1
     if single {
         push_var(mut w.docs, w.list.next - 1)
@@ -181,6 +198,7 @@ priv fn WordWriter.end_word(mut w: WordWriter, word: [u8], plan: PrefixPlan) {
     }
     w.lexicon.add(word, docs, places, df, w.docs.len() - docs, w.positions.len() - places, single)
     w.list.df = 0
+    w.list.ruled_out = 0
     w.list.next = 0
     w.list.start = 0
     w.list.offset = w.positions.len()
@@ -190,15 +208,15 @@ priv fn WordWriter.end_word(mut w: WordWriter, word: [u8], plan: PrefixPlan) {
 
 fn WordWriter.append(mut w: WordWriter, mut other: WordWriter) {
     w.prefixes.append(mut other.prefixes)
-    w.lexicon.append(other.lexicon, w.docs.len(), w.positions.len())
+    w.lexicon.append(mut other.lexicon, w.docs.len(), w.positions.len())
     w.docs.push_bytes(other.docs)
     w.positions.push_bytes(other.positions)
     w.list.offset = w.positions.len()
 }
 
-fn WordWriter.finish(mut w: WordWriter, mut out: std.bytes.Bytes) {
+fn WordWriter.finish(mut w: WordWriter, mut out: std.bytes.Bytes) fails { Error } {
     let start = out.len()
-    let lengths = w.finish_counts(mut out)
+    let lengths = w.finish_counts(mut out)?
     let docs = out.len()
     out.push_bytes(w.docs)
     let positions = out.len()
@@ -250,30 +268,49 @@ priv fn WordWriter.end_doc(mut w: WordWriter, row: u64, word: [u8], plan: Prefix
     if j + 1 == POSTING_BLOCK { w.list.block(POSTING_BLOCK, word, plan, mut w.positions, mut w.prefixes) }
 }
 
+// The live check comes once per row, even when its positions span blocks.
+@inline
+priv fn WordWriter.join_row(mut w: WordWriter, s: Segment, map: NewRows, local: u32, word: [u8], plan: PrefixPlan) {
+    if !map.starts.is_empty() && !s.alive(local) {
+        let j = w.list.df % POSTING_BLOCK
+        w.list.steps.truncate(if j == 0 { 0u64 } else { w.list.ends[j - 1] })
+    } else {
+        w.end_doc(map.number(s, local), word, plan)
+    }
+}
+
 // Keep position gaps as they are, even when rows straddle two blocks.
-fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: List, b: [u8],
-    docs: u64, places: u64, base: u64, last: bool, bell: std.sync.WaitFlag) -> bool {
-    if last && w.list.df == 0 && list.df < POSTING_BLOCK {
-        w.short_list(word, list, b, docs, places, base)
+fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: List, s: Segment,
+    docs: u64, places: u64, map: NewRows, last: bool, bell: std.sync.WaitFlag) -> bool {
+    let b = s.words()
+    if last && w.list.df == 0 && list.df < POSTING_BLOCK && map.starts.is_empty() {
+        w.short_list(word, list, b, docs, places, map.base)
         return true
     }
     if list.single {
         let at = list.docs
         let pos = list.places
+        w.list.ruled_out = 0
         w.list.steps.push(read_var(b, mut pos).to_u32())
-        w.end_doc(base + read_var(b, mut at), word, plan)
+        w.join_row(s, map, read_var(b, mut at).to_u32(), word, plan)
     } else {
         let rows: [u32; 128] = [0; 128]
         let steps: [u32; 128] = [0; 128]
         let c = list.cursor(0)
+        let same = plan.same_fields(s.layout.field, s.layout.single)
         for block in 0..list.blocks() {
             if block % 32 == 31 && bell.is_set() { return false }
             let n = c.read_rows(b, block, mut rows)
+            // A cut or deletion preserves a negative answer. Where two
+            // blocks meet, both must rule out the same match.
+            let known = if same { c.excludes } else { 0u8 }
+            let before = w.list.df
+            w.list.ruled_out = if before % POSTING_BLOCK == 0 { known } else { w.list.ruled_out & known }
             if c.ends == 0 {
                 read_range(b, c.positions, n, 0, n, mut steps)
                 for i in 0..n {
                     w.list.steps.push(steps[i])
-                    w.end_doc(base + rows[i].to_u64(), word, plan)
+                    w.join_row(s, map, rows[i], word, plan)
                 }
             } else {
                 let at = c.positions
@@ -287,7 +324,7 @@ fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: L
                         w.list.steps.push(steps[i])
                         let j = first + i
                         if b[c.ends + (j >> 3)] & (1u8 << (j & 7).to_u8()) != 0 {
-                            w.end_doc(base + rows[row].to_u64(), word, plan)
+                            w.join_row(s, map, rows[row], word, plan)
                             row += 1
                         }
                     }
@@ -295,6 +332,7 @@ fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: L
                     first += k
                 }
             }
+            if before / POSTING_BLOCK != w.list.df / POSTING_BLOCK { w.list.ruled_out = known }
         }
     }
     if last { w.end_word(word, plan) }

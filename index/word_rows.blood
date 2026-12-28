@@ -11,10 +11,15 @@ pub fn Segment.rows(s: Segment, word: [u8]) -> Option<Rows> {
 
 /// Visits the rows of every word beginning with the prefix, in the order of the words.
 pub fn Segment.each_word(s: Segment, prefix: [u8], emit: ([u8], Rows) -> ()) {
+    s.each_word_until(prefix, { => false }, emit)
+}
+
+fn Segment.each_word_until(s: Segment, prefix: [u8], pending: || -> bool, emit: ([u8], Rows) -> ()) {
     let d = s.dictionary()
     let r = Spelling {}
     r.seek(d, prefix)
     while r.i < d.count && std.bytes.starts_with(r.word, prefix) {
+        if r.i % 4096 == 0 && pending() || !r.read(d) { return }
         emit(r.word, Rows { list: r.list })
         r.next(d)
     }
@@ -25,14 +30,8 @@ pub fn Segment.each_beginning(s: Segment, prefix: [u8], emit: (Rows) -> ()) { s.
 
 /// How many words a row has in all its fields.
 pub fn Segment.words_of(s: Segment, row: u32) -> u32 {
-    let (at, end) = s.count_range(row)
-    let span = s.first_span(row)
     let n = 0u32
-    if span != 0 && span < 255 { n = if s.has_count(row) { read_var(s.file, mut at).to_u32() } else { span } }
-    while at < end {
-        let (_, words, _) = take_count(s.file, mut at)
-        n += words
-    }
+    s.each_count(row) { _, words, _ => n += words }
     n
 }
 
@@ -44,6 +43,27 @@ pub fn Rows.live(r: Rows, s: Segment) -> u64 { if s.has_deletions() { r.list.df 
 
 /// Identifies a posting list within this segment, in dictionary order.
 pub fn Rows.place(r: Rows) -> u64 { r.list.docs }
+
+/// Distance between score bounds in the word section, or zero for a list without them.
+pub fn Rows.bound_stride(r: Rows) -> u64 {
+    if r.list.width & 1 == 0 { 0 } else { r.list.width.to_u64() }
+}
+
+/// The first block touching the stretch and the highest bound in it.
+/// Start no later than that block, on a list with bounds in its skips.
+pub fn Rows.stretch(r: Rows, s: Segment, start: u64, from: u32, last: u64) -> (u64, u8) {
+    let n = r.list.blocks()
+    let b = s.words()
+    let stride = r.bound_stride()
+    let first = start
+    while first < n && r.last(s, first) < from { first += 1 }
+    let best = 0u8
+    for i in first..n {
+        best = std.num.max(best, b[r.list.docs + (i + 1) * stride - 1])
+        if r.last(s, i).to_u64() >= last { break }
+    }
+    (first, best)
+}
 
 /// The last row of a block, of a list with more than one.
 @inline
@@ -74,6 +94,91 @@ pub fn Rows.read(r: Rows, s: Segment, block: u64, mut rows: [u32; 128], mut more
     n
 }
 
+/// `Rows.skim` tells how often a row has the word up to here. From here on it's at least that often.
+pub const SKIMMED: u8 = 248
+
+/// `Rows.read`, several times faster because it doesn't count beyond `SKIMMED`. What it leaves behind the last row means nothing.
+pub fn Rows.skim(r: Rows, s: Segment, block: u64, mut rows: [u32; 128], mut more: [u8; 136]) -> u64 {
+    let b = s.words()
+    let c = r.list.cursor(0)
+    let n = c.read_rows(b, block, mut rows)
+    if c.ends == 0 {
+        for i in 0..17 { std.bytes.store_u64_le_slice(mut more, i * 8, 0) }
+        return n
+    }
+    skim_ends(b, c.ends, n, mut more)
+    n
+}
+
+/// Each row ends with a one, after a zero for each time it has the word again. Takes eight bits at once.
+@overflow(wrap)
+priv fn skim_ends(b: [u8], ends: u64, n: u64, mut more: [u8; 136]) {
+    let (i, at, zeros) = (0u64, ends, 0u64)
+    while i < n {
+        let bits = b[at].to_u64()
+        std.bytes.store_u64_le_slice(mut more, i & 127, RUNS[bits] + zeros)
+        zeros = if bits == 0 { std.num.min(zeros + 8, SKIMMED.to_u64()) } else { bits.leading_zeros() - 56 }
+        i += bits.popcount()
+        at += 1
+    }
+}
+
+/// For every eight bits a byte for each one among them: how many zeros come right before it.
+priv const RUNS: [u64; 256] = runs()
+
+priv fn runs() -> [u64; 256] {
+    let out: [u64; 256] = [0; 256]
+    for bits in 0..256 {
+        let (n, before) = (0u64, 0u64)
+        for i in 0..8 {
+            if (bits >> i) & 1 == 1 {
+                out[bits] |= (i - before) << (8 * n)
+                n += 1
+                before = i + 1
+            }
+        }
+    }
+    out
+}
+
+/// Writes frequencies in the stretch starting at `from`, leaving rows without the word alone.
+pub fn Rows.frequencies(r: Rows, s: Segment, from: u32, mut counts: [u32]) requires counts.len() == 65536 {
+    let b = s.words()
+    let end = from.to_u64() + 65536
+    let (rows, more) = ([0u32; 128], [0u32; 128])
+    for block in r.first_block(s, from)..r.list.blocks() {
+        let c = r.list.cursor(0)
+        c.next = block * POSTING_BLOCK
+        if !c.list.single { let _ = c.block(b) }
+        let last = if r.list.width == 0 { std.u32.MAX } else { r.last(s, block) }
+        if c.width == DENSE && c.bits >= from.to_u64() && last.to_u64() < end && c.ends != 0 {
+            c.frequencies(b, from, mut counts)
+        } else {
+            for i in 0..r.read(s, block, mut rows, mut more) {
+                if rows[i] >= from && rows[i].to_u64() < end { counts[(rows[i] - from).to_u64()] = more[i] + 1 }
+            }
+        }
+        if last.to_u64() + 1 >= end { break }
+    }
+}
+
+/// The nth set bit in the row bitmap goes with the nth set bit in the word's ends.
+@overflow(wrap)
+priv fn Cursor.frequencies(c: Cursor, b: [u8], from: u32, mut counts: [u32]) requires counts.len() == 65536 {
+    let (row, end, previous) = (c.bits - from.to_u64(), 0u64, 0u64)
+    let (at, steps) = (c.at, c.ends)
+    let (rows, ends) = (std.bytes.load_u64_le(b, at), std.bytes.load_u64_le(b, steps))
+    for _ in 0..std.num.min(c.list.df - c.next, POSTING_BLOCK) {
+        while rows == 0 { at += 8; rows = std.bytes.load_u64_le(b, at); row += 64 }
+        while ends == 0 { steps += 8; ends = std.bytes.load_u64_le(b, steps); end += 64 }
+        let next = end + ends.trailing_zeros() + 1
+        counts[(row + rows.trailing_zeros()) & 65535] = (next - previous).to_u32()
+        previous = next
+        rows &= rows - 1
+        ends &= ends - 1
+    }
+}
+
 /// The first block which can reach this segment-local row.
 pub fn Rows.first_block(r: Rows, s: Segment, row: u32) -> u64 {
     r.list.jump(s.words(), 0, row)
@@ -83,7 +188,13 @@ pub fn Rows.first_block(r: Rows, s: Segment, row: u32) -> u64 {
 /// A segment with gaps needs the caller's row numbers instead.
 pub fn Rows.mark_contiguous(r: Rows, s: Segment, from: u32, end: u32, mut bits: Vec<u64>) -> bool {
     if !s.dense() { return false }
-    r.list.bitmap(s, s.global(from), s.global(end - 1).to_u64() + 1, mut bits, false)
+    let start = s.global(from)
+    let x = s.extent(start, s.global(end - 1).to_u64() + 1)
+    // Whatever else has set bits was in this segment too, and not removed.
+    let raw = r.list.df >= x.plenty()
+    if raw { x.dead = [] }
+    r.list.bitmap(x, start.to_u64(), mut bits, false)
+    if raw { x.strike(start.to_u64(), mut bits) }
     true
 }
 
@@ -146,6 +257,22 @@ priv fn any_between(bits: [u64], lo: u64, hi: u64) -> bool requires bits.len() =
     if bits[i] & first != 0 || bits[j] & last != 0 { return true }
     for k in i + 1..j { if bits[k] != 0 { return true } }
     false
+}
+
+/// Notes the blocks that `mark` is going to read for these rows of the stretch, as far as the skips tell.
+fn RowReader.want_rows(mut w: RowReader, s: Segment, from: u32, among: [u64], mut wanted: Wanted) requires among.len() == 0 || among.len() == 1024 {
+    let b = s.words()
+    if !w.seek(b, from) { return }
+    let (start, end, blocks) = (from.to_u64(), from.to_u64() + 65536, w.list.blocks())
+    for block in w.block..blocks {
+        let first = if block == 0 { 0u64 } else { w.last(b, block - 1).to_u64() + 1 }
+        if first >= end { return }
+        let last = std.num.min(w.last(b, block).to_u64(), end - 1)
+        if !among.is_empty() && !any_between(among, std.num.max(first, start) - start, last - start) { continue }
+        let at = w.list.offsets(b, block).0
+        // The last block's end isn't known here.
+        wanted.add(at, if block + 1 < blocks { w.list.offsets(b, block + 1).0 } else { at + 1 })
+    }
 }
 
 /// Sets the bits of the list's rows in the stretch that begins with `from`, removed ones too. If there are bits in `among`,
@@ -237,10 +364,14 @@ fn RowReader.pick(mut w: RowReader, s: Segment, from: u32, among: [u64], mut out
     }
 }
 
+/// What to find out about the word in each row: only that it's there, also how often, or also where.
+@derive(Copy, Eq)
+enum Detail { Rows, Times, Places }
+
 /// Visits those of the rows, which are in order and in the stretch, that the list has, by their place in `rows`. The cursor
-/// spans how often the word is in the row if `places` are asked for.
+/// spans how often the word is in the row if that's asked for.
 @inline
-fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], places: bool, hit: (u64, Cursor) -> ()) {
+fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], detail: Detail, hit: (u64, Cursor) -> ()) {
     let b = s.words()
     if !w.seek(b, from) { return }
     let r = w
@@ -251,8 +382,8 @@ fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], places: 
         let last = r.last(b, r.block)
         let c = r.list.cursor(0)
         c.next = r.block * POSTING_BLOCK
-        if !c.list.single { let _ = c.block(b, places) }
-        // A common word's bits tell without unpacking them.
+        let size = if c.list.single { 0 } else { c.block(b, detail != .Rows) }
+        // A common word's bits tell without unpacking them. Behind them come those of another word.
         let dense = c.width == DENSE
         let rest = r.list.cursor(0)
         let n = if dense { 0u64 } else { rest.read_rows(b, r.block, mut own) }
@@ -261,7 +392,7 @@ fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], places: 
             let row = rows[i]
             let (there, index) = (false, 0u64)
             if dense {
-                if row.to_u64() >= c.bits {
+                if row.to_u64() >= c.bits && row.to_u64() - c.bits < 8 * size {
                     let bit = row.to_u64() - c.bits
                     while word < bit >> 6 { j += std.bytes.load_u64_le(b, c.at + 8 * word).popcount(); word += 1 }
                     let bits = std.bytes.load_u64_le(b, c.at + 8 * word)
@@ -275,7 +406,7 @@ fn RowReader.meet(mut w: RowReader, s: Segment, from: u32, rows: [u32], places: 
                 index = j
             }
             if there {
-                if c.list.single { c.end = 1 } else if places { c.select(b, index) }
+                if c.list.single { c.end = 1 } else if detail != .Rows { c.select(b, index, detail == .Places) }
                 c.row = row
                 hit(i, c)
             }
@@ -297,7 +428,7 @@ fn Asked.new(rows: [u32]) -> Asked {
 
 /// Does what `meet` does by going through the list's rows and not through those asked for, which suits a list with fewer.
 @inline
-fn RowReader.visit(mut w: RowReader, s: Segment, from: u32, rows: [u32], asked: Asked, places: bool, hit: (u64, Cursor) -> ()) {
+fn RowReader.visit(mut w: RowReader, s: Segment, from: u32, rows: [u32], asked: Asked, detail: Detail, hit: (u64, Cursor) -> ()) {
     let b = s.words()
     let own: [u32; 128] = [0; 128]
     let i = 0u64
@@ -312,7 +443,7 @@ fn RowReader.visit(mut w: RowReader, s: Segment, from: u32, rows: [u32], asked: 
             if row - from >= STRETCH { return }
             let (at, one) = (((row - from) >> 6).to_u64(), 1u64 << (row & 63).to_u64())
             if asked.bits[at] & one == 0 { continue }
-            if c.list.single { c.end = 1 } else if places { c.select(b, j) }
+            if c.list.single { c.end = 1 } else if detail != .Rows { c.select(b, j, detail == .Places) }
             c.row = row
             hit(asked.before[at].to_u64() + (asked.bits[at] & (one - 1)).popcount(), c)
         }

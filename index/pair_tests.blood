@@ -1,0 +1,158 @@
+namespace sic.index
+
+test "ordered pair counts stay in each field across replacements, removals and joins" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(seed)
+        let store = Store.open("pairs")?
+        defer Store.close(move store)
+        let expected = Vec.filled<(u32, u32)>(768, (0, 0))
+        for part in 0..3 {
+            let batch = Batch.new()
+            if part == 0 { batch.settings = .Some(Settings { searchable: ["a", "b"] }) }
+            for j in 0..256 {
+                let id = part * 256 + j
+                let (left, right) = (0u32, 0u32)
+                let fields: Vec<str> = []
+                for _ in 0..2 {
+                    let words: Vec<str> = []
+                    for _ in 0..1 + random.below(13) {
+                        words.push(if random.below(2) == 0 { "oak" } else { "elm" })
+                    }
+                    for k in 1..words.len() {
+                        if words[k-1] == "oak" && words[k] == "elm" { left += 1 }
+                        if words[k-1] == "elm" && words[k] == "oak" { right += 1 }
+                    }
+                    fields.push(std.text.join(words, " "))
+                }
+                expected[id] = (left, right)
+                batch.put("{\"id\":$id,\"a\":\"${fields[0]}\",\"b\":\"${fields[1]}\"}")
+            }
+            let _ = store.write(batch, 32 << 20)?
+        }
+        let changes = Batch.new()
+        for id in 0..128 {
+            if id % 3 == 0 { changes.delete("$id") }
+            else {
+                changes.put("{\"id\":$id,\"a\":\"oak oak\",\"b\":\"elm elm\"}")
+                expected[id] = (0, 0)
+            }
+        }
+        let _ = store.write(changes, 32 << 20)?
+        for pass in 0..2 {
+            if pass == 1 { assert store.merge(32 << 20)? }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            for i in 0..s.segments() {
+                let part = s.segment(i)
+                let a = part.rows("oak") ?? fail damaged("oak")
+                let b = part.rows("elm") ?? fail damaged("elm")
+                assert part.neighbours(a, b).is_none()
+                for (word, rows) in [("oak", a), ("elm", b)] { assert part.dictionary().listed(word) == .Some((rows.len(), rows.place())) }
+                assert part.dictionary().listed("oa").is_none() && part.dictionary().listed("zebra").is_none()
+                let (_, _, end) = part.field_at(0, 0)
+                if end > 1 {
+                    assert adjacent(part, 0, [0, 1], [0]) == (0, 1)
+                    assert adjacent(part, 0, [0, 1], [0, 1]) == (1, 1)
+                }
+                let bytes = pair_lists(part, 2, 65536, { => false })
+                for direction in 0..2 {
+                    let (x, y) = if direction == 0 { (a.place(), b.place()) } else { (b.place(), a.place()) }
+                    let p = neighbours(bytes, part.docs.to_u64(), x, y) ?? fail damaged("missing pair")
+                    let bits = Vec.filled<u64>(1024, 0)
+                    let counts = Vec.new<u32>()
+                    assert read_pair(bytes.view_range(p.start, p.start + p.size), part.docs.to_u64(), 0, Vec.filled<u64>(1024, std.u64.MAX), mut bits, mut counts)
+                    let total = 0u64
+                    for row in 0..part.docs {
+                        let k = row.to_u64()
+                        if bits[k >> 6] & (1u64 << (k & 63)) != 0 { total += 1 }
+                        if !part.alive(row) { continue }
+                        let e = expected[part.global(row).to_u64()]
+                        let n = if direction == 0 { e.0 } else { e.1 }
+                        if n > 0 { assert total > 0 && counts[total-1] == n }
+                        assert (bits[k >> 6] & (1u64 << (k & 63)) != 0) == (n > 0)
+                    }
+                    assert total == p.rows
+                }
+                bytes.put_u32_le(0, 2)
+                assert neighbours(bytes, part.docs.to_u64(), a.place(), b.place()).is_none()
+            }
+        }
+    }
+}
+
+test "pair counts at both shapes of a stretch and at a short last stretch" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for n in [0u64, 4095, 4096, 65536] {
+        let p = PairRows {}
+        let expected: Vec<u32> = []
+        for _ in 0..2 { p.bytes.push_u64_le(0) }
+        for i in 0..n {
+            let count = if i == 0 { 512 + r.below(256) } else { 1 + r.below(4) }
+            p.add(i.to_u32(), count)
+            expected.push(count.to_u32())
+        }
+        p.finish(0)
+        p.add(65538, 3)
+        p.finish(1)
+        let bits = Vec.filled<u64>(1024, 0)
+        let counts = Vec.new<u32>()
+        assert read_pair(p.bytes, 65539, 0, Vec.filled<u64>(1024, std.u64.MAX), mut bits, mut counts)
+        for i in 0..65536 {
+            assert (bits[i >> 6] & (1u64 << (i & 63)) != 0) == (i < n)
+            if i < n { assert counts[i] == expected[i] }
+        }
+        assert read_pair(p.bytes, 65539, 65536, Vec.filled<u64>(1024, std.u64.MAX), mut bits, mut counts)
+        assert bits[0] == 4 && counts == [3]
+        p.bytes.put_u32_le(8, std.u32.MAX)
+        assert !read_pair(p.bytes, 65539, 65536, Vec.filled<u64>(1024, std.u64.MAX), mut bits, mut counts)
+    }
+}
+
+test "pair counts are covered by the segment sums and a damaged list stays within its bytes" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let data = PairRows {}
+    for _ in 0..2 { data.bytes.push_u64_le(0) }
+    for i in 0..2 {
+        for j in 0..(if i == 0 { 4100u64 } else { 13u64 }) { data.add(j.to_u32(), 1 + r.below(10)) }
+        data.finish(i)
+    }
+    let file = std.bytes.Bytes.new()
+    file.push_u32_le(1)
+    file.push_u32_le(1)
+    file.push_u64_le(0)
+    file.push_u64_le(1)
+    file.push_u64_le(40)
+    file.push_u32_le(data.bytes.len().to_u32())
+    file.push_u32_le(data.rows.to_u32())
+    file.push_bytes(data.bytes)
+    let end = file.len()
+    // A reader need not know the names that come before and after the list.
+    for name in ["other", PAIRS, "last"] {
+        push_var(mut file, name.len())
+        file.push_str(name)
+        file.push_u64_le(0)
+        file.push_u64_le(if name == PAIRS { end } else { 0 })
+    }
+    file.push_u64_le(end)
+    check_attachments(file)?
+    assert attachment_range(file, PAIRS) == .Some((0, end))
+    assert attachment_range(file, "absent").is_none()
+    let sums = Sums {}
+    sums.add(file)
+    let stored = std.bytes.Bytes.new()
+    sums.finish(mut stored)
+    let bits = Vec.filled<u64>(1024, 0)
+    let counts = Vec.new<u32>()
+    for _ in 0..64 {
+        let at = if r.below(2) == 0 { r.below(56) } else { r.below(end) }
+        let before = file.byte(at)
+        file.set(at, before ^ (1u8 << r.below(8).to_u8()))
+        assert first_damaged(file, stored, 0, end).is_some()
+        if neighbours(file.view_range(0, end), 65549, 0, 1) is .Some(list) {
+            let bytes = file.view_range(list.start, list.start + list.size)
+            let _ = read_pair(bytes, 65549, 0, Vec.filled<u64>(1024, std.u64.MAX), mut bits, mut counts)
+            let _ = read_pair(bytes, 65549, 65536, Vec.filled<u64>(1024, std.u64.MAX), mut bits, mut counts)
+        }
+        file.set(at, before)
+    }
+}

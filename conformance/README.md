@@ -6,7 +6,7 @@ Four ways to find out how close a program is to Meilisearch 1.60.1. All take the
 |---|---|---|
 | `./run.sh BINARY [FILTER]` | Meilisearch's integration tests, and the tests of its search library, over HTTP | 1179 of 1179, 2 minutes |
 | `./js.py BINARY [FILTER]` | the tests of the JavaScript SDK | 1765 of 1765, 1 minute |
-| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#what-each-can-do), an hour |
+| `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#clients-that-work-unchanged), an hour |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no new differences |
 
 They need Python 3.9, git, and `cargo` (for `run.sh`), Node and `pnpm` (for `js.py`) or Docker Desktop (for `clients.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
@@ -48,16 +48,27 @@ Each client's tests run in a container, at the commit and with the command and s
     ./compare.py BINARY --network both --seconds 600
     ./compare.py BINARY --replay FAILURE.json
 
-Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--large` has 10,000 documents that come in several parts, and `--large 1000000` a million, for what a program only does then. Above 20,000 it makes only the question small and not the documents; `--seed SEED --case NUMBER` runs one case again. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. `--network` compares two networks of two servers: `both` puts Meilisearch's against the program's, `near` has the program ask a Meilisearch, and `far` has a Meilisearch ask the program. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet. `--often rankingScoreThreshold,page,facets` puts these in most searches, to try what they do together.
+Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--large` has 10,000 documents that come in several parts, and `--large 1000000` a million, for what a program only does then. Above 20,000 it makes only the question small and not the documents; `--seed SEED --case NUMBER` runs one case again. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. `--network` compares two networks of two servers: `both` puts Meilisearch's against the program's, `near` has the program ask a Meilisearch, and `far` has a Meilisearch ask the program. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet. `--often rankingScoreThreshold,page,facets` puts these in most searches, to try what they do together. It also takes settings, such as `stopWords`, and `languages` (words of several in one document), `federation` and `settings` (changed between searches).
 
 [known.txt](known.txt) describes the differences that are known, most of them Meilisearch's own, by what the request, the ones before it and the differing places look like. `compare.py` makes such a case small too, and if what's left fits an entry it only counts it: `19  known: maps, Meilisearch's`. The rest is new, and only that makes it end with 1. An entry can hide a new fault that looks the same, so keep its lines narrow and take it out when its cause is gone; [filter/shapes.py](filter/shapes.py) checks the maps against the true answer.
+
+## On a machine of its own
+
+    CORES=8 MINUTES=60 ./batch.sh random 7001
+    CORES=8 MINUTES=60 ./batch.sh large 7001
+
+[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in five ways, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases.
 
 ## Whole lives
 
     ./lives.py MEILISEARCH BINARY --seconds 600
     ./lives.py MEILISEARCH BINARY --replay FAILURE.json
+    ./lives.py MEILISEARCH BINARY --guides
+    ./lives.py MEILISEARCH BINARY --guides tenant_token settings
 
 `compare.py` tries every kind of search on one or two indexes. `lives.py` tries what happens to a server over time: both start empty and get the same long list of requests, with up to four indexes that are swapped, renamed and deleted, documents as JSON, lines and CSV, edits by function, settings before, between and after them, keys and tenant tokens, tasks that wait and are done together, restarts, `kill -9` while sic works, and starts from dumps and snapshots, also from each other's dumps. After each write it compares everything there is, with the numbers of tasks and batches, and in between whole answers. What it leaves out is listed at its top. It makes failures small as `compare.py` does, and says whether one of the two answers otherwise after a start from its own dump, which tells a fault of sic from a Meilisearch that contradicts itself.
+
+With `--guides` it goes through [guides.json](guides.json) instead, which isn't random: what Meilisearch's documentation tells people to do, with every value it names, the wrong ones too, and also twice, halfway, before something it needs, or with the names of older versions. `pages/` has the settings and searches that the pages show, the others are written for what the pages say in words. A guide is a list of steps as `--replay` takes them, so what's found elsewhere can be put there. What needs somebody else's server stays out: embedders that are asked for vectors, chats, exports and pages about Meilisearch Cloud.
 
 ## Many clients at once
 
@@ -69,17 +80,58 @@ It holds that many uploads open that send a little at a time, and answers that a
 
 It asks for more searches at once than may run and wait, and counts who is refused. Run it for both programs on the same machine: the refusals have to be the same. When they come and how many there are differs, see not-tested.md.
 
+    server/parked.py BINARY
+
+It holds up the disk while many more uploads wait for it than there are threads, plainly and with TLS. Nobody may hear of a task before it's safe, and everything else has to be answered meanwhile. Then some clients hang up, the disk refuses or is full, or the server is killed or stopped, after which everyone has to have heard of their own task and every task that was promised has to be there. It runs on Linux and needs `cc`, `openssl`, `unshare` and `nsenter`.
+
+## HTTPS
+
+    server/secure.py MEILISEARCH BINARY
+
+It gives both programs good and bad certificates, sends the same requests with TLS and without, whose answers have to be the same to the byte, and then clients that say nothing, know only old versions or vanish. It needs `openssl` 3.0.
+
 ## Folders that aren't its own
 
     server/folders.py MEILISEARCH BINARY
 
 It starts sic on Meilisearch's data, on a folder of something else, on data that has lost its log and on data that another server is using, plainly and with every kind of import, and compares each file before and after. It also imports files that break off, and starts again after `kill -9`.
 
+## Every way to start
+
+    server/start.py MEILISEARCH BINARY
+    server/start.py MEILISEARCH BINARY --only dump --show
+
+It starts both programs some 480 times, with each option, variable and entry of the configuration file, good and bad, on data, dumps and folders of every kind, and ends them with each signal. It compares whether they run, what they end with, what they answer and which files they leave, and prints where that isn't the same. [not-tested.md](not-tested.md) says where it isn't to be.
+
+## Heads of requests and the log
+
+    server/heads.py MEILISEARCH BINARY
+    server/logs.py MEILISEARCH BINARY
+
+The first sends some 1,500 heads that are unusual or wrong, with every byte in each place, two hosts or two lengths, and compares the status and whether the connection ends. The second compares what `/logs/stream` tells of the same requests in both forms and for many targets.
+
+## Networks
+
+    server/network.py MEILISEARCH BINARY
+
+It asks a network of two servers while the other one has trouble: a wrong key, no such index, networks switched off, twelve kinds of wrong answers, one that comes too late, or nobody there. Errors that only come up in a network with a leader need the Enterprise Edition and [aren't tested](not-tested.md).
+
 ## An hour of use
 
     server/endurance.py BINARY --minutes 60 --records 50000
 
 Eight clients search in every way while records come and go, settings change, indexes swap places, dumps and snapshots are made, and other clients vanish halfway. How much there is stays the same, so whatever keeps growing is a leak. Every minute it prints memory, open files, connections, threads, disk and the time of 100 fixed searches, and in the end it compares every document with what was sent. A second server that's left alone gets the same minute of searches at the start and at the end, to tell its age from a busy machine. It works for Meilisearch too.
+
+## Two versions of sic
+
+    versions/searches.py OLD NEW WORK --seeds 1-16
+    versions/kills.py OLD NEW WORK --seeds 1-16
+
+`OLD` and `NEW` are commits, which they build, folders with a commit checked out, which they build without git, or paths of programs. They need Blood as [CONTRIBUTING.md](../CONTRIBUTING.md) installs it, git and Python 3.9, `kills.py` a C compiler too. Everything goes into the folder `WORK`. With `--prepare` they only fetch and build, for computers that have no network later on.
+
+`searches.py` puts papers from [OpenAlex](https://openalex.org) into three folders with the old version, starts both on them and compares the answers to the same random searches. `kills.py` has the new version go on with folders that the old one wrote, kills it at a chosen change of a file, before, after or in the middle of it, and looks for documents or answers that changed. Then it damages bytes of files: no document may come back changed without an error.
+
+After each round they write `searches-OLD-NEW.json` or `kills-OLD-NEW.json`, with every fault and what's needed to see it again, and a short `.txt` of it. The `.jsonl` of `searches.py` has the time of each search with both versions. Started again with the same `WORK`, they go on after the last round. They end with 1 if there's a fault.
 
 ## Checking the checks
 

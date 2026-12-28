@@ -1,8 +1,8 @@
 namespace sic.index
 
 // Each simultaneous reader uses one set of mappings. Idle sets go back in the pool. Those of an older generation wait
-// until the next commit, without the files that are gone, for a reader that maps what's new. The mutex never covers
-// opening, closing or reading files.
+// there, without the files that are gone, for a reader that maps what's new. Each commit lets go of one that nobody used, until
+// one is left. The mutex never covers opening, closing or reading files.
 
 linear struct Pool {
     info: Manifest
@@ -18,11 +18,15 @@ linear struct Pool {
     unsynced: Vec<u64> = []
     // Syncing one of these failed. The system may have dropped its bytes, so another sync would tell nothing.
     lost: bool = false
+    /// Segments that made a join fail. They aren't joined again until the index is opened anew.
+    unjoined: Vec<u64> = []
     records: Vec<std.bytes.Bytes> = []
     // What was committed last is part of a batch that the owner's log doesn't have yet.
     uncounted: bool = false
     // Files of a large commit are safe, but only the log names them. Those that the manifest on disk names have to stay.
     large: bool = false
+    // The generation of this state as the owner's log or a manifest that's safe has it, if one does. The next record builds on it.
+    told: Option<u64> = .None
     spare: Vec<Spare> = []
     closed: Vec<Opened> = []
 }
@@ -31,10 +35,14 @@ linear struct Pool {
 pub linear struct Store {
     priv dir: str
     priv pool: Shared<Mutex<Pool>>
-    priv writer: Shared<Mutex<u64>>
+    // Whether the last batch had to wait for records from the disk. True right after opening, when hardly any are in memory.
+    priv writer: Shared<Mutex<bool>>
     priv stops: Shared<std.sync.Atomic<u64>>
     // Whether small commits are left to the owner's log.
     logged: bool = false
+    // Whether these may tell only what changed.
+    brief: bool
+    hints: Option<std.sync.Sink<Upcoming>> = .None
 }
 
 /// A stable view of a whole generation, including its settings and deletions.
@@ -42,14 +50,24 @@ pub linear struct Snapshot {
     priv pool: Shared<Mutex<Pool>>
     priv state: Generation
     // The short prefixes read so far. Copies of their Postings share them.
-    opened: Shared<Mutex<Vec<Opened>>>
+    opened: Shared<Mutex<Openings>>
+    hints: Option<std.sync.Sink<Upcoming>> = .None
+    // 1 once the current search had to wait for pages that weren't in memory, 3 if so many were missing that `Ahead.empty` holds.
+    priv missing: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0)
+    /// From how many documents on the words of a letter are long. Tests set it lower.
+    long: u64 = 262144
+    /// Of how many documents ranking asks the lengths at once, a multiple of 64. Tests set it lower.
+    pub lengths: u32 = LENGTHS
+    // Leave small segments on the original lists. Tests set this lower.
+    group_after: u64 = 1048576
 }
 
 fn drain(move idle: Vec<Generation>) { idle.drain_with { move state => Generation.close(move state) } }
 
 priv fn release(move pool: Shared<Mutex<Pool>>) {
     Shared.release_mutex_with(move pool) { move p =>
-        let Pool { idle, old, .. } = move p
+        let Pool { idle, old, checked, .. } = move p
+        close_checked(move checked)
         drain(move idle)
         drain(move old)
     }
@@ -71,18 +89,19 @@ pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { Error } {
     idle.push_linear(move state)
     Store {
         dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked })
-        writer: Shared.new_mutex(0u64), stops: Shared.new_atomic<u64>(0)
+        writer: Shared.new_mutex(true), stops: Shared.new_atomic<u64>(0), brief: false
     }
 }
 
 /// Gives another worker a handle on the same index.
 pub fn Store.share(s: Store) -> Store {
-    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), stops: s.stops.share(), logged: s.logged }
+    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), stops: s.stops.share(), logged: s.logged, brief: s.brief, hints: share_sink(s.hints) }
 }
 
 /// Releases this handle. Readers can finish on their own snapshots.
 pub fn Store.close(move s: Store) {
-    let Store { pool, writer, stops, .. } = move s
+    let Store { pool, writer, stops, hints, .. } = move s
+    drop_sink(move hints)
     release(move pool)
     Shared.release_mutex(move writer)
     Shared.release_atomic(move stops)
@@ -96,19 +115,26 @@ pub fn Store.stop(s: Store) {
 fn Store.stopped(s: Store) -> u64 { Shared.with(s.stops) { word => word.load(.Acquire) } }
 
 fn Store.acquire(s: Store) -> Generation needs { std.sys.Fs } fails { Error } {
+    let state = s.mapped()?
+    state.take_models()
+    state
+}
+
+priv fn Store.mapped(s: Store) -> Generation needs { std.sys.Fs } fails { Error } {
     loop {
         let pick: Result<Generation, (Generation, Manifest, Vec<Checked>)> = Shared.with_mutex(s.pool) { mut p =>
             match try p.idle.pop_linear() {
                 .Ok(state) => .Ok(move state),
                 .Err(_) => {
                     let older = match try p.old.pop_linear() { .Ok(g) => move g, .Err(_) => Generation.none(s.dir) }
-                    .Err((move older, p.info.clone(), p.checked.clone()))
+                    .Err((move older, p.info.clone(), share_checked(p.checked)))
                 }
             }
         }
         match move pick {
             .Ok(state) => return move state,
             .Err((older, info, checked)) => {
+                defer close_checked(move checked)
                 let generation = info.generation
                 match try Generation.renew(move older, move info, checked) {
                     .Ok(state) => return move state,
@@ -125,12 +151,14 @@ fn Store.acquire(s: Store) -> Generation needs { std.sys.Fs } fails { Error } {
 /// Holds the current view until Snapshot.close, without stopping writes.
 pub fn Store.snapshot(s: Store) -> Snapshot needs { std.sys.Fs } fails { Error } {
     let state = s.acquire()?
-    Snapshot { pool: s.pool.share(), state, opened: Shared.new_mutex<Vec<Opened>>([]) }
+    Snapshot { pool: s.pool.share(), state, opened: Shared.new_mutex(Openings {}), hints: share_sink(s.hints) }
 }
 
 /// Returns current mappings to the pool or closes retired ones.
 pub fn Snapshot.close(move s: Snapshot) {
-    let Snapshot { pool, state, opened } = move s
+    let Snapshot { pool, state, opened, hints, missing, .. } = move s
+    Shared.release_atomic(move missing)
+    drop_sink(move hints)
     close_all(pool, move opened)
     keep(pool, move state)
     release(move pool)
@@ -138,6 +166,7 @@ pub fn Snapshot.close(move s: Snapshot) {
 
 /// Puts a set of mappings in the pool, without the files that are gone. It has none that are missing in generation `clean`.
 fn keep(pool: view Shared<Mutex<Pool>>, move state: Generation, clean: Option<u64> = .None) {
+    leave_models(std.mem.replace(mut state.taken, []))
     let back: Option<(Generation, u64, Vec<u64>, Vec<u64>)> = Shared.with_mutex(pool) { mut p =>
         let now = p.info.generation
         if state.info.generation == now { p.idle.push_linear(move state); .None }
@@ -169,26 +198,59 @@ pub fn Snapshot.settings(s: Snapshot) -> view Settings { s.state.info.settings }
 
 /// Request likely search pages together on a cold store. Only then ask for
 /// normalized terms. Pass offset plus limit (zero for a group of queries)
-/// and the maximum hit count. True means hits may need reading too.
-pub fn Snapshot.prefetch(s: Snapshot, page: u64, maximum: u64, terms: () -> Vec<ReadWord>) -> bool needs { std.sys.Fs } { s.prefetch_words(page, maximum, true, terms) }
+/// and the maximum hit count. True if so much was missing that it pays to go
+/// through the lists ahead of the search too.
+pub fn Snapshot.prefetch(s: Snapshot, page: u64, maximum: u64, terms: () -> Vec<ReadWord>) -> bool needs { std.sys.Fs } { s.prefetch_words(page, maximum, true, false, terms) }
 
-/// Request the rows of these words together on a cold store, but not where in the rows they are. True if the store is cold.
-pub fn Snapshot.prefetch_rows(s: Snapshot, terms: () -> Vec<ReadWord>) -> bool needs { std.sys.Fs } { s.prefetch_words(0, 0, false, terms) }
+/// Request the rows of these words together on a cold store, but not where in the rows they are. True as for `prefetch`.
+pub fn Snapshot.prefetch_rows(s: Snapshot, terms: () -> Vec<ReadWord>) -> bool needs { std.sys.Fs } { s.prefetch_words(0, 0, false, false, terms) }
 
-priv fn Snapshot.prefetch_words(s: Snapshot, page: u64, maximum: u64, positions: bool, terms: () -> Vec<ReadWord>) -> bool needs { std.sys.Fs } {
-    if !s.state.cold() { return false }
-    let words = terms()
-    if words.is_empty() { return false }
-    s.read_ahead(words, page, maximum, positions)
-    true
+/// Like `prefetch_rows`, but if it's true, the blocks of long lists are still to be requested with `Union.want_rows`.
+pub fn Snapshot.prefetch_first_rows(s: Snapshot, terms: () -> Vec<ReadWord>) -> bool needs { std.sys.Fs } { s.prefetch_words(0, 0, false, true, terms) }
+
+priv fn Snapshot.prefetch_words(s: Snapshot, page: u64, maximum: u64, positions: bool, first: bool, terms: () -> Vec<ReadWord>) -> bool needs { std.sys.Fs } {
+    let a = s.ahead()
+    if !a.empty {
+        if !a.cold && !s.state.gaps() { return false }
+        // Whoever missed a few pages elsewhere doesn't know yet how many of the words are missing.
+        a = Ahead.after_one()
+    }
+    s.read_ahead(terms(), page, maximum, positions, mut a, first)
+    s.learn(a)
+    a.empty
 }
 
+/// What the next step of a search asks the disk for. If one before it found pages missing, it asks without looking for some itself.
+fn Snapshot.ahead(s: Snapshot) -> Ahead {
+    let missing = Shared.with(s.missing) { word => word.load(.Relaxed) }
+    Ahead { cold: missing != 0, empty: missing == 3 }
+}
+
+/// Remembers for the next steps whether pages were missing.
+fn Snapshot.learn(s: Snapshot, a: Ahead) {
+    if a.cold { Shared.with(s.missing) { word => let _ = word.fetch_or(if a.empty { 3 } else { 1 }, .Relaxed) } }
+}
+
+/// Call this between two searches of one snapshot. What the first had to wait for is in memory now, and a search that takes much
+/// to be missing does more than it has to.
+pub fn Snapshot.search_again(s: Snapshot) { Shared.with(s.missing) { word => word.store(0, .Relaxed) } }
+
 /// Request the columns of these fields without waiting for each page in turn. Does nothing if they're in memory.
-pub fn Snapshot.prefetch_columns(s: Snapshot, fields: [u16]) needs { std.sys.Fs } { s.state.prefetch_columns(fields) }
+pub fn Snapshot.prefetch_columns(s: Snapshot, fields: [u16]) needs { std.sys.Fs } {
+    let a = s.ahead()
+    s.state.prefetch_columns(fields, mut a)
+    s.learn(a)
+}
 
 /// Request records for a page of hits without waiting for each in turn.
 pub fn Snapshot.prefetch_documents(s: Snapshot, docs: [u32]) needs { std.sys.Fs } {
-    s.state.prefetch_documents(docs)
+    let a = s.ahead()
+    if !a.cold {
+        if !s.waits_for_rows(docs, .Records) { return }
+        a = Ahead.after_one()
+    }
+    s.state.prefetch_documents(docs, mut a)
+    s.learn(a)
 }
 
 /// The names of known fields in order of discovery.
@@ -253,8 +315,9 @@ pub fn Snapshot.document(s: Snapshot, doc: u32, components: bool = true) -> Opti
 /// if the document no longer exists in this snapshot.
 pub fn Snapshot.append_document(s: Snapshot, doc: u32, mut out: std.bytes.Bytes) -> bool fails { Error } {
     let .Some(p) = s.place(doc) else { return false }
-    let (model, bytes) = s.segment(p.piece).stored(p.local, s.state.model_for(p.piece)?)?
-    model.append(bytes, mut out) catch { _ => fail damaged("document record") }
+    let start = out.len()
+    s.state.read_record(p) { model, record => (try model.append(record, mut out)) is .Ok(_) }?
+    if s.segment(p.piece).is_renewed() { s.segment(p.piece).renew(p.local, start, mut out)? }
     true
 }
 
@@ -268,8 +331,8 @@ pub fn Selection.new(names: [str]) -> Selection { Selection { pick: sic.document
 /// As for document(), disable components only for a reader of the parts.
 pub fn Snapshot.selected(s: Snapshot, doc: u32, mut pick: Selection, mut out: std.bytes.Bytes, components: bool = true) -> bool fails { Error } {
     let .Some(p) = s.place(doc) else { out.clear(); return false }
-    let (model, bytes) = s.segment(p.piece).stored(p.local, s.state.model_for(p.piece)?)?
-    try { model.fields(bytes, mut pick.pick, mut out)? } catch { _ => fail damaged("document record") }
+    s.state.read_record(p) { model, record => (try model.fields(record, mut pick.pick, mut out)) is .Ok(_) }?
+    if s.segment(p.piece).is_renewed() { s.segment(p.piece).renew(p.local, 0, mut out)? }
     if components && s.settings().embedders != "{}" {
         let json = out.to_str() ?? fail damaged("selected fields")
         if json.contains("\"_vectors\"") {
@@ -328,11 +391,12 @@ pub fn Snapshot.segment_name(s: Snapshot, i: u64) -> str { segment_path(s.state.
 /// The identity of the store, unchanged by a rename of the index.
 pub fn Snapshot.directory(s: Snapshot) -> str { s.state.dir.clone() }
 
-/// The first number a new segment can have, for preparing optional search data after a write.
-pub fn Store.next_file(s: Store) -> u64 { Shared.with_mutex(s.pool) { mut p => p.info.next } }
+/// The number of a segment's file, how many of its rows are removed, and the number of the file with its new columns.
+/// Two segments of an index that have all in common are the same.
+pub fn Snapshot.state_of(s: Snapshot, i: u64) -> (u64, u32, u64) { (s.state.info.pieces[i].id, s.state.info.pieces[i].removed, s.state.renewed_by(i)) }
 
-/// The number of a segment's file, and how many of its rows are removed. Two segments of an index that have both in common are the same.
-pub fn Snapshot.state_of(s: Snapshot, i: u64) -> (u64, u32) { (s.state.info.pieces[i].id, s.state.info.pieces[i].removed) }
-
-/// Whether this segment was created since the writer took a file number.
-pub fn Snapshot.new_since(s: Snapshot, i: u64, first: u64) -> bool { s.state.info.pieces[i].id >= first }
+/// The number of a segment's column. No other column of the field has or had it, not even an earlier one of the same segment.
+pub fn Snapshot.column_id(s: Snapshot, i: u64, field: u16) -> u64 {
+    let x = s.segment(i)
+    if x.is_renewed() && x.new_column(field).is_some() { s.state.renewed_by(i) } else { s.state.info.pieces[i].id }
+}

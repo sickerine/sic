@@ -80,6 +80,216 @@ fn offer<S: ?Discard + Source>(s: S, order: [str], sort: u64, mut best: Vec<Cand
     let _ = try best.insert(from, c)
 }
 
+/// What a sort rule leaves out once a page is full. Whether the documents of a window come after the last hit by their values is far quicker
+/// to find for all of them than for one at a time.
+struct Reach {
+    /// What the last hit costs by the rules before the sort. One that costs less can have a value that comes later.
+    costs: [u32; 16] = [0; 16]
+    /// The document that `found` is for, and whether that has those with the same value too.
+    last: Option<u32> = .None
+    ties: bool = true
+    found: Option<sic.filter.Finder> = .None
+    /// How many windows go by before a newer hit's value is looked up, and how many did the last time.
+    wait: u32 = 0
+    pause: u32 = 0
+    /// How many windows aren't looked through as nearly nothing was left out of the ones before, and how many weren't the last time.
+    skip: u32 = 0
+    skipped: u32 = 0
+    room: sic.filter.Room = sic.filter.Room.new()
+    /// The window that documents were offered from, how many had to be compared, and then which ones may come first, if only without ties.
+    window: u32 = 0
+    asked: u32 = 0
+    bits: Vec<u64> = []
+    without: bool = false
+    /// What `ties_by_cost` says, which takes too long to ask for each document.
+    costs_decide: Option<bool> = .None
+}
+
+/// How many documents a window has to have before it's worth looking at all its values. That takes as long as reading a few dozen of them.
+const FEW_COMPARED: u32 = 64
+
+/// The same if the value of the last hit has to be looked up in every segment first.
+const MANY_LEFT: u32 = 1024
+
+/// At most how many windows go by before looking again whether anything can be left out.
+const MANY_SKIPPED: u32 = 15
+
+/// How many documents with a word a window needs before it's quicker to look at the values of the whole window than at the word's fields.
+const MANY_FIELDS: u64 = 2048
+
+/// Whether an index has windows enough to look at the values first in most of them, with a word in so many documents.
+fn often_sorted(disk: sic.index.Snapshot, df: u64) -> bool { disk.windows() >= 8 && df >= disk.windows() * MANY_FIELDS }
+
+/// Whether a later document with the same value as another can only come first by what it costs, as no other sort follows. Of those that
+/// are about as far none is ever left out.
+fn ties_by_cost(order: [str], sort: u64) -> bool {
+    for i in sort + 1..order.len { if order[i].contains(":") { return false } }
+    true
+}
+
+fn Reach.by_cost(mut r: Reach, order: [str], sort: u64) -> bool {
+    if r.costs_decide is .Some(known) { return known }
+    let known = ties_by_cost(order, sort)
+    r.costs_decide = .Some(known)
+    known
+}
+
+/// Starts again if the last hit costs something else.
+fn Reach.renew(mut r: Reach, sort: u64, last: Candidate) {
+    for i in 0..sort {
+        if r.costs[i] == last.costs[i] { continue }
+        r.costs[i] = last.costs[i]
+        r.last = .None
+        r.asked = 0
+        r.skip = 0
+        r.skipped = 0
+    }
+}
+
+/// Leaves those of a window's documents in `bits` that come before the last hit by the rule at `sort`, or have the same value with `ties`,
+/// and maybe others. As long as the last hits cost the same before that rule, each comes earlier than the one before.
+fn Reach.cut<S: ?Discard + Source>(mut r: Reach, s: S, disk: sic.index.Snapshot, order: [str], sort: u64, last: Candidate, ties: bool, w: sic.index.Window, mut bits: Vec<u64>) {
+    r.renew(sort, last)
+    let all = row_count(bits)
+    if all < FEW_COMPARED.to_u64() { return }
+    // With very many of the same value nothing may be left out until those can be too.
+    if r.skip != 0 && r.ties == ties { r.skip -= 1; return }
+    r.look(s, disk, order[sort], last, ties, w, mut bits)
+    r.skipped = if row_count(bits) > all / 8 * 7 { std.num.min(r.skipped * 2 + 1, MANY_SKIPPED) } else { 0 }
+    r.skip = r.skipped
+}
+
+/// The same in every window, for when each document left costs more than looking at all values.
+fn Reach.look<S: ?Discard + Source>(mut r: Reach, s: S, disk: sic.index.Snapshot, rule: str, last: Candidate, ties: bool, w: sic.index.Window, mut bits: Vec<u64>) {
+    if r.last.is_some() && (r.ties || !ties) {
+        r.leave(disk, w, mut bits)
+        if r.last == .Some(last.doc) && r.ties == ties { return }
+    }
+    let left = row_count(bits)
+    if left < MANY_LEFT.to_u64() { return }
+    if r.wait != 0 && r.last.is_some() { r.wait -= 1; return }
+    r.found = Source.no_later(s, rule, last.doc, ties)
+    r.last = .Some(last.doc)
+    r.ties = ties
+    r.leave(disk, w, mut bits)
+    // The newer hit can have the same value, or nearly. Then it's a while until one is looked up again.
+    if row_count(bits) > left / 4 * 3 { r.pause = r.pause * 2 + 1; r.wait = r.pause }
+}
+
+fn Reach.leave(mut r: Reach, disk: sic.index.Snapshot, w: sic.index.Window, mut bits: Vec<u64>) {
+    let .Some(f) = r.found else { return }
+    let near: Vec<u64> = []
+    let _ = f.find(disk, w, mut r.room, mut near)
+    for i in 0..bits.len() { bits[i] &= near[i] }
+}
+
+/// Whether a document may come before the last hit, which costs as much by the rules before the sort. Without `ties` it doesn't if it has the
+/// same value.
+fn Reach.has<S: ?Discard + Source>(mut r: Reach, s: S, order: [str], sort: u64, last: Candidate, ties: bool, doc: u32) -> bool {
+    r.renew(sort, last)
+    if r.window != doc >> 16 || r.asked == 0 {
+        r.window = doc >> 16
+        r.asked = 0
+        r.bits.clear()
+    }
+    // They're for a hit that cost as much and came no earlier than the last one now.
+    if !r.bits.is_empty() && !(ties && r.without) && r.bits[((doc & 65535) >> 6).to_u64()] >> (doc & 63) & 1 == 0 { return false }
+    r.asked += 1
+    let again = r.asked % MANY_LEFT == 0
+    if !again && (r.asked != FEW_COMPARED || r.last.is_none() || ties && !r.ties) { return true }
+    let .Some(disk) = Source.disk(s) else { return true }
+    if again && (r.last != .Some(last.doc) || r.ties != ties) {
+        r.found = Source.no_later(s, order[sort], last.doc, ties)
+        r.last = .Some(last.doc)
+        r.ties = ties
+    }
+    let bits = Vec.filled<u64>(1024, std.u64.MAX)
+    r.leave(disk, sic.index.Window.new((doc >> 16).to_u64()), mut bits)
+    r.bits = bits
+    r.without = !r.ties
+    r.bits[((doc & 65535) >> 6).to_u64()] >> (doc & 63) & 1 == 1
+}
+
+/// Offers a document to the page.
+fn Top.offer<S: ?Discard + Source>(mut top: Top, s: S, order: [str], sort: u64, k: u64, c: Candidate) {
+    if sort != MOST_RULES && k != 0 && top.best.len() == k {
+        let last = top.best[k - 1]
+        let i = 0u64
+        while i < sort && c.costs[i] == last.costs[i] { i += 1 }
+        if i < sort {
+            if c.costs[i] > last.costs[i] { return }
+        } else {
+            // With the same value it has to cost less by the rules after the sort.
+            i = sort + 1
+            while i < order.len && c.costs[i] == last.costs[i] { i += 1 }
+            let ties = if i < order.len { c.costs[i] < last.costs[i] } else { c.doc < last.doc }
+            if !top.reach.has(s, order, sort, last, ties || !top.reach.by_cost(order, sort), c.doc) { return }
+        }
+    }
+    offer(s, order, sort, mut top.best, k, c)
+}
+
+/// Whether nothing can be better than the last hit by the rules before the sort, which are those from `start` on.
+fn Top.sorts(top: Top, start: u64, sort: u64, k: u64) -> bool {
+    if sort == MOST_RULES || k == 0 || top.best.len() != k { return false }
+    for i in start..sort { if top.best[k - 1].costs[i] != 0 { return false } }
+    true
+}
+
+/// Whether every document from `start` on that has the last hit's value comes after it.
+fn Top.ends_ties(mut top: Top, order: [str], sort: u64, k: u64, start: u32) -> bool {
+    let last = top.best[k - 1]
+    if last.doc >= start { return false }
+    for i in sort + 1..order.len { if last.costs[i] != 0 { return false } }
+    top.reach.by_cost(order, sort)
+}
+
+priv fn leave_out(w: sic.index.Window, doc: u32, mut bits: Vec<u64>) {
+    let at = (doc - w.start).to_u64()
+    bits[at >> 6] &= ~(1u64 << (at & 63))
+}
+
+/// Leaves those of a window's documents that would come before `last` if they cost as little as `least`.
+fn keep_before<S: ?Discard + Source>(s: S, order: [str], sort: u64, least: Candidate, last: Candidate, w: sic.index.Window, mut bits: Vec<u64>) {
+    // Those that are as good as the last one by the rules so far, and that one at the end.
+    let same: Vec<u32> = []
+    sic.filter.push_documents(bits, w, mut same)
+    for i in 0..order.len {
+        if same.is_empty() || least.costs[i] < last.costs[i] { return }
+        if least.costs[i] > last.costs[i] { for doc in same { leave_out(w, doc, mut bits) }; return }
+        if i < sort || !order[i].contains(":") { continue }
+        same.push(last.doc)
+        let ranks = Source.ranks(s, order[i], same)
+        let (n, left) = (same.len() - 1, Vec.new<u32>())
+        for j in 0..n { if ranks[j] == ranks[n] { left.push(same[j]) } else if ranks[j] > ranks[n] { leave_out(w, same[j], mut bits) } }
+        same = move left
+    }
+    for doc in same { if doc >= last.doc { leave_out(w, doc, mut bits) } }
+}
+
+/// Offers all of these and leaves none. What they're sorted by is looked up for all at once, which is quicker than for two at a time.
+fn offer_all<S: ?Discard + Source>(s: S, order: [str], sort: u64, mut best: Vec<Candidate>, k: u64, mut some: Vec<Candidate>) {
+    if some.is_empty() || k == 0 { some.clear(); return }
+    let all = std.mem.replace(mut some, [])
+    let full = best.len() == k
+    let last = all.len() + best.len() - 1
+    all.append_move(std.mem.replace(mut best, []))
+    let docs: Vec<u32> = [c.doc for c in all]
+    for i in sort..order.len {
+        if !order[i].contains(":") { continue }
+        let ranks = Source.ranks(s, order[i], docs)
+        for j in 0..all.len() { all[j].costs[i] = std.num.min(ranks[j], std.u32.MAX.to_u64()).to_u32() }
+    }
+    let first: Vec<u64> = [j for j in 0..all.len() if !full || !before(s, order, MOST_RULES, all[last], all[j])]
+    first.sort_unstable_by { a, b => all[a].costs.cmp(all[b].costs).then(all[a].doc.cmp(all[b].doc)) }
+    first.truncate(k)
+    for j in first {
+        let c = all[j]
+        for i in sort..order.len { if order[i].contains(":") { c.costs[i] = 0 } }
+        best.push(c)
+    }
+}
+
 fn Search.lower_bound(job: Search) -> [u32; 16] {
     let costs: [u32; 16] = [0; 16]
     if job.plan.count != 1 { return costs }
@@ -97,11 +307,10 @@ fn Search.lower_bound(job: Search) -> [u32; 16] {
     costs
 }
 
-fn Search.direct<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, page: Page) -> Answer {
-    if job.uniform() { return job.single(s, settings, page) }
-    let answer = Answer {}
+fn Search.direct<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, move page: Page) -> Answer {
+    if job.uniform() { return job.single(s, settings, q, move page) }
+    let top = Top {}
     let k = page.offset + page.limit
-    let best: Vec<Candidate> = []
     let floor = job.lower_bound()
     let one = Graph { paths: [Path {}] }
     let first = if job.order.is_empty() { "" } else { job.order[0].clone() }
@@ -110,16 +319,16 @@ fn Search.direct<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q:
     for w in 0..Source.windows(s) {
         if settings.over(job.start) { break }
         let block = job.block(s, w)
-        answer.total += block.ids.len()
+        top.count += block.ids.len()
         for id in block.ids {
-            if settings.due(s, job.start, mut steps) { return Answer { degraded: true } }
-            if k == 0 || (best.len() == k && best[k - 1].costs == floor) { break }
+            if settings.due(s, job.start, mut steps) { return top.cut(job, s, settings, q, move page) }
+            if k == 0 || (top.best.len() == k && top.best[k - 1].costs == floor) { break }
             let c = Candidate { doc: id }
             if !job.order.is_empty() {
                 let d = block.read(s, job.plan, settings, q, id)
                 let starts_with_words = first == "words"
                 if !starts_with_words { one.paths[0] = job.initial.paths[0] }
-                let tied = best.len() == k
+                let tied = top.best.len() == k
                 let beaten = false
                 for i in 0..job.order.len() {
                     let rule = job.order[i].clone()
@@ -131,21 +340,19 @@ fn Search.direct<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q:
                         c.maxima[i] = one.maximum(job.plan, settings, rule).to_u32()
                         evaluate(s, settings, q, job.plan, one, d, rule, literal, page.pairs)
                     }
-                    if win.cost >= c.maxima[i].to_u64() || (tied && win.cost > best[k - 1].costs[i].to_u64()) {
+                    if win.cost >= c.maxima[i].to_u64() || (tied && win.cost > top.best[k - 1].costs[i].to_u64()) {
                         beaten = true
                         break
                     }
-                    if tied && win.cost < best[k - 1].costs[i].to_u64() { tied = false }
+                    if tied && win.cost < top.best[k - 1].costs[i].to_u64() { tied = false }
                     if rule != "exactness" { one.paths[0] = win.path }
                     c.costs[i] = win.cost.to_u32()
                 }
                 if beaten { continue }
             }
-            offer(s, job.order, MOST_RULES, mut best, k, c)
+            offer(s, job.order, MOST_RULES, mut top.best, k, c)
         }
-        if answer.total >= settings.maximum && (k == 0 || best.len() == k && best[k - 1].costs == floor) { break }
+        if top.count >= settings.maximum && (k == 0 || top.best.len() == k && top.best[k - 1].costs == floor) { break }
     }
-    for i in page.offset..best.len() { answer.hits.push(best[i].hit(job.order)) }
-    answer.total = std.num.min(answer.total, settings.maximum)
-    answer
+    if settings.over(job.start) { top.cut(job, s, settings, q, move page) } else { top.answer(job, settings, page) }
 }

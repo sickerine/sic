@@ -63,6 +63,10 @@ class Group:
         text = self.text("io.stat")
         return [sum(map(int, re.findall(rf"{name}=(\d+)", text))) for name in ("rbytes", "rios")]
 
+    def faults(self):
+        """How often a page of a file had to come from the disk so far."""
+        return int(re.search(r"^pgmajfault (\d+)", self.text("memory.stat"), re.M)[1])
+
     def result(self):
         """Processor seconds, the most memory that isn't files, and the most with cached files."""
         self.look()
@@ -145,24 +149,70 @@ def cached_by_kind(folder):
     return out
 
 
+def programs(group, numbers):
+    """Open files for all that the group's processes have mapped but for the files with these inode numbers: programs and libraries."""
+    found = {}
+    for pid in group.processes():
+        try:
+            lines = open(f"/proc/{pid}/maps").read().splitlines()
+        except OSError:
+            continue
+        for at in (line.split(maxsplit=5) for line in lines):
+            if len(at) == 6 and at[5].startswith("/") and not at[5].startswith("/dev/") and at[4] not in numbers and (at[3], at[4]) not in found:
+                try:
+                    # By way of the process, since it may see other folders than we do.
+                    f = os.open(f"/proc/{pid}/map_files/" + "-".join(f"{int(x, 16):x}" for x in at[0].split("-")), os.O_RDONLY)
+                except OSError:
+                    continue
+                found[at[3], at[4]] = f
+    return list(found.values())
+
+
 def evict(folder, group=None):
-    """Drops the files in a folder from the cache, also where a process of the group has them mapped. Returns bytes left."""
-    left, paths = 0, files(folder)
+    """Drops the files in a folder from the cache, also where a process of the group has them mapped. Returns bytes left.
+
+    Call it without a group before a server starts too: what's in the cache by then belongs to another group, which can't give it up."""
+    paths = files(folder)
     numbers = {str(os.stat(p).st_ino) for p in paths if os.path.exists(p)}
     for again in range(3):
         for pid in group.processes() if group else []:
             unmap(pid, numbers)
-        left = 0
-        for p in paths:
-            try:
-                f = os.open(p, os.O_RDONLY)
-            except OSError:
-                continue
-            if not again:
-                os.fdatasync(f)
-            os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
-            left += cached(f)
-            os.close(f)
+        left = drop(paths, not again)
         if not left:
-            break
+            return 0
+    if group and left > 1 << 17:  # a few pages that a server always has in use aren't worth clearing out all of its memory
+        # Pages that are mapped twice stay with their process, but not if their whole group has to give up memory. The program would go
+        # too, and reading that again isn't part of a search, so it's put back.
+        kept = programs(group, numbers)
+        for pid in group.processes():
+            try:
+                with open(f"/proc/{pid}/clear_refs", "w") as f:
+                    f.write("1")
+            except OSError:
+                pass
+        try:
+            group.write("memory.reclaim", 1 << 28)
+        except OSError:
+            pass  # says that there was less than that
+        left = drop(paths)
+        for f in kept:
+            while os.read(f, 1 << 20):
+                pass
+            os.close(f)
+    return left
+
+
+def drop(paths, sync=False):
+    """Drops what no process has mapped, and returns the bytes left."""
+    left = 0
+    for p in paths:
+        try:
+            f = os.open(p, os.O_RDONLY)
+        except OSError:
+            continue
+        if sync:
+            os.fdatasync(f)
+        os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
+        left += cached(f)
+        os.close(f)
     return left

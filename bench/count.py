@@ -11,7 +11,7 @@ several threads or stores much larger than the caches. The last line names what 
 the processor's counters be read: GitHub's ARM machines do, the others don't.
 """
 import argparse, concurrent.futures, ctypes, glob, itertools, json, os, random, struct, tempfile, time
-from bench import SETS, disk, questions, start, stop
+from bench import SETS, create, disk, questions, start, stop
 
 SEARCHES = 50
 ROUNDS = 2
@@ -44,6 +44,7 @@ def more(plan, year, asked, chance):
         "distinct": [{"q": q, "distinct": year} for q in typed],
         "marks": [{"q": q, "attributesToHighlight": ["*"], "attributesToCrop": [text]} for q in typed],
         "page": [{"q": q, "offset": 200} for q in typed],
+        **{f"threshold_{n}": [{"q": " ".join(q.split()[:n]), "attributesToSearchOn": [text], "rankingScoreThreshold": (.3, .6, .8)[i % 3]} for i, q in enumerate(words)] for n in (1, 3)},
         "boolean": [{"boolean": f"({' OR '.join(q.split()[:-1])}) NOT {q.split()[-1]}"} for q in words],
         "ask": [{"q": q} for q in words],
         "ask_filter": [{"q": q, "filter": f} for q, f in zip(words, since)],
@@ -61,6 +62,12 @@ def run(server, plan, files, asked):
     def note(kind, before, after, times=1):
         found[kind] = [(b - a) / times for a, b in zip(before, after)]
 
+    def logged():
+        """The count once the log tells of all searches. Another thread writes that a little later and for many at once,
+        so that without waiting some kinds would pay for others."""
+        time.sleep(0.15)
+        return count()
+
     def settled(tenths=5):
         """The count once joining is done, which goes on after the last task."""
         last, quiet = count(), 0
@@ -76,8 +83,7 @@ def run(server, plan, files, asked):
         os.sched_setaffinity(0, {max(ours)})
         process, client, _ = start(server, folder)
         os.sched_setaffinity(0, ours - {max(ours)} or ours)
-        client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
-        client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(plan["settings"]))["taskUid"])
+        create(client, plan["settings"])
         before = settled()
         for file in files:
             with open(file, "rb") as body:
@@ -86,12 +92,14 @@ def run(server, plan, files, asked):
         client.wait(task["taskUid"])
         note("load", before, settled())
         client.send("POST", "/indexes/docs/search", '{"q": "a"}')
+        before = logged()
         for kind, bodies in asked.items():
             route = "/indexes/docs/ask" if kind.startswith("ask") else "/indexes/docs/search"
-            before = count()
             for body in bodies:
                 client.send("POST", route, json.dumps(body))
-            note(kind, before, count(), len(bodies))
+            after = logged()
+            note(kind, before, after, len(bodies))
+            before = after
         found["bytes on disk"] = [disk(folder)]
         # One after the other, since what goes into one batch or is joined with the last one depends on time.
         before = count()

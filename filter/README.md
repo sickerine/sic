@@ -39,14 +39,18 @@ Conditions on other indexes (`_foreign`) are asked first: `Filter.joins` says wh
 
 `found.list(snapshot, Page { rules, distinct, offset, limit, .. })` gives a page of what's found, how many there are and a
 finder for them. If many are found it looks up the rows with the best values and asks the filter about those alone, then about
-the next best ones. When that takes too long, as with a filter that none of the best fit, it goes through everything: each segment
-keeps its best rows and passes over whole windows that have nothing better.
+the next best ones. If the filter is about the value sorted by, it begins with the best one the filter allows, and if more have that
+one than it would look up, the other rules choose among them. The same goes for such a value that comes after some rare ones. When it takes too long, as with a filter that none of the best fit,
+it goes through everything: each segment keeps its best rows and passes over whole windows that have nothing better.
 
 - Rules are written `price:asc` or `_geoPoint(1, 2):desc`. Documents without a value come last either way.
 - As in Meilisearch, places count as equally far up to a metre from the first of them, and at most a thousand at a time.
 - `distinct` keeps the first document of each value and goes on to the end of the last tie. The count is what's left
   when everything that has a value of a kept document is taken out. `whole` does this for all that's found, as pages with
   `hitsPerPage` need it.
+  It asks for a few of the best rows, leaves out what has a value of a kept document, and goes on from the last value it met,
+  for more rows each time. If it's sorted by the same field, each common value gives its one best document directly.
+  If the page still isn't full after everything was gone through once, the best document of each value left is found in one pass.
 
 `Seen` holds the values that were met. A segment knows them by their places, so a value's text is looked for at most once in
 each segment. Ranking uses it for searches with words.
@@ -55,6 +59,23 @@ each segment. Ranking uses it for searches with words.
 
 `rules.count(snapshot, faceting, patterns, found)` counts the values of the documents found, and `find_values` looks for values
 by their beginning, with typos. Both ask the windows from several threads.
+
+- Values are counted by place. Names are read last, only for the values that are answered, and in the order of the column, so that
+  no group of values is read twice.
+- Values that are just as frequent come in the order in which Meilisearch's tree gives them. How many documents a group of its tree has
+  is counted in one pass over the places, and only for the groups that can matter. For that the values that any document has are
+  numbered. All of the large segments are numbered once and kept in order, and after a commit only those of new segments are looked
+  up among them, and removed rows taken off. Nothing is numbered if no two values that are answered are just as frequent.
+  `Numberings` keeps the numbers of the fields asked for last, 32 MB for all indexes, some 6 bytes for a value and more for a long
+  text. If several segments have more than 65,536 places to number, no search waits for it: whoever has the `Numberings` calls
+  `next` and `number` in a thread of its own. Until then, and as long as a field has no room, values that are just as frequent go by
+  themselves, the greatest first. So do those of fields with more than 1,048,576. Once there are numbers, what counts is what's in
+  the documents, and joining segments doesn't change an answer.
+- `find_values` walks the sorted texts of each column, long ones in parts at once. Once the beginning of a text is too far from the
+  query, it goes on with the next letter that could still fit, or after a whole block of characters, such as all Chinese ones.
+- By count it leaves out values too rare to be listed before it puts together what the columns have.
+- With a filter it looks for values among those of all documents first, and then counts only the ones that fit in the documents found.
+  By name it looks for no more than are likely to be enough, and for all if they weren't.
 
 ## Comparing with Meilisearch
 

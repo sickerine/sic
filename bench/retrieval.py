@@ -21,6 +21,7 @@ WORK = os.environ.get("WORK", os.path.expanduser("~/.cache/sic/work/engines"))
 VECTORS = os.environ.get("VECTORS", WORK + "/vectors")
 SCIENCE, OTHER = ["scifact", "nfcorpus", "scidocs", "litsearch", "trec-covid"], ["fiqa", "arguana", "cqadupstack-gaming"]
 FOUND = 100
+LIMIT = 60000  # milliseconds that a search of sic and Meilisearch may take
 load = functools.cache(sets.load)
 RATIOS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 # Scores by words have no upper end and those by meaning lie between 0 and 1, so the second kind needs a large factor.
@@ -84,7 +85,7 @@ class Meilisearch(engines.Meilisearch):
         embedders = {"vectors": {"v": {"source": "userProvided", "dimensions": 384}},
                      "built-in": {"v": {"source": "builtIn", "documentTemplate": "{{doc.title}} {{doc.text}}", "documentTemplateMaxBytes": 10000}}}
         self.wait(self.http.ask("PATCH", "/indexes/docs/settings", {
-            "searchCutoffMs": 60000,  # On a busy computer an answer could be cut off at the usual 1.5 s.
+            "searchCutoffMs": LIMIT,  # On a busy computer an answer could be cut off at the usual 1.5 s.
             "searchableAttributes": ["title", "text"], **({"embedders": {"v": embedders[self.kind]["v"]}} if self.kind in embedders else {})}))
 
     def load(self, file):
@@ -102,8 +103,8 @@ class Meilisearch(engines.Meilisearch):
         return "/indexes/docs/" + route, body
 
     def result(self, a):
-        if a.get("degraded"):
-            raise SystemExit("cut off by its time limit")
+        if a["processingTimeMs"] >= LIMIT:  # No reply says that it was cut off.
+            raise SystemExit("maybe cut off by its time limit")
         return [int(h["id"]) for h in a["hits"]]
 
     def ways(self):
@@ -348,7 +349,6 @@ def ask(kind, plan, name):
     folder = f"{WORK}/run/{kind}-{plan}-{name}"
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
-    ENGINES[kind].port += int(os.environ.get("PORTS", 0))  # so that others can run the same engine
     engine = ENGINES[kind](plan, folder)
     try:
         measure(engine, kind, plan, name)

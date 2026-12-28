@@ -1,0 +1,534 @@
+namespace sic.rank
+
+/// Columns whose search runs out of time when they're asked about a window for the `at`th time. After that they count how often
+/// they're still asked, which every pass over the documents has to do.
+struct Late {
+    all: view Table
+    settings: view Settings
+    start: u64
+    at: u64
+    heard: view Heard
+}
+
+/// How often the columns were asked about a window at all, and how often after the time. The compiler refuses a search over a type
+/// with an atomic in it.
+struct Heard { counts: Shared<Mutex<(u64, u64)>> }
+
+fn Heard.new() -> Heard { Heard { counts: Shared.new_mutex((0u64, 0u64)) } }
+fn Heard.close(move h: Heard) {
+    let Heard { counts } = h
+    Shared.release_mutex(move counts)
+}
+fn Heard.all(h: Heard) -> (u64, u64) { Shared.with_mutex(h.counts) { mut c => (c.0, c.1) } }
+
+/// Counts one more, and tells how many there were.
+fn Heard.add(h: Heard, late: bool) -> u64 {
+    Shared.with_mutex(h.counts) { mut c =>
+        if late { c.1 += 1 } else { c.0 += 1 }
+        c.0 - 1
+    }
+}
+
+impl Columns for Late {
+    fn selection(c: Self) -> Selection { .Windows }
+    fn allows(c: Self, s: sic.index.Snapshot, w: sic.index.Window, mut bits: Vec<u64>) -> bool {
+        if c.heard.add(false) == c.at { while !c.settings.over(c.start) {} }
+        if c.settings.over(c.start) { let _ = c.heard.add(true) }
+        Columns.allows(c.all, s, w, mut bits)
+    }
+    fn distance(c: Self, s: sic.index.Snapshot, rule: str, doc: u32) -> Option<f64> { Columns.distance(c.all, s, rule, doc) }
+    fn order(c: Self, s: sic.index.Snapshot, rule: str, a: u32, b: u32) -> Ordering { Columns.order(c.all, s, rule, a, b) }
+    fn ranks(c: Self, s: sic.index.Snapshot, rule: str, docs: [u32]) -> Vec<u64> { Columns.ranks(c.all, s, rule, docs) }
+    fn behind(c: Self, s: sic.index.Snapshot, rule: str, docs: [u32], last: u32) -> Vec<bool> { Columns.behind(c.all, s, rule, docs, last) }
+    fn no_later(c: Self, s: sic.index.Snapshot, rule: str, doc: u32, ties: bool) -> Option<sic.filter.Finder> { Columns.no_later(c.all, s, rule, doc, ties) }
+    fn sorted(c: Self, s: sic.index.Snapshot, wanted: sic.filter.Page) -> Option<sic.filter.Listed> { Columns.sorted(c.all, s, wanted) }
+}
+
+// The answer, with the documents of the facets if they're wanted.
+fn answered(s: Reader<Late>, settings: Settings, q: Query, facets: bool) -> (Answer, Vec<u32>) {
+    let ids: Vec<u32> = []
+    if !facets { return (search(s, settings, q), ids) }
+    let (answer, found) = matching(s, settings, q) { w, docs => for d in docs { ids.push(d) } }
+    if found is .Some(f) { f.each(s.snapshot) { w, docs => for d in docs { ids.push(d) } } }
+    (answer, ids)
+}
+
+test "a search with distinct whose time has run out goes through the documents once more at most" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        // With few values the page never gets full.
+        let values = [3u64, 5000][r.below(2)]
+        let made = 0u64
+        for part in 0..2 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], filterable: ["g"], sortable: ["n"] }) }
+            for _ in 0..70_000 {
+                batch.put("{\"id\":$made,\"title\":\"${some_words(mut r, 1 + r.below(3))}\",\"body\":\"${some_words(mut r, r.below(2))}\",\"n\":${r.below(4)},\"g\":${r.below(values)}}")
+                made += 1
+            }
+            let _ = store.write(batch, 16 << 20)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() == 3
+        let settings = Settings.of(snapshot)
+        settings.one = 3
+        settings.two = 5
+        if r.below(3) == 0 { settings.rules = ["words", "wordPosition", "typo", "exactness", "proximity"] }
+        let table = Table { sort: sic.filter.Sort.prepare(snapshot, ["n:desc"]) }
+        let tokenizer = settings.splitter()
+        let all: Reader<Table> = Reader { snapshot, tokenizer, columns: table }
+        for _ in 0..12 {
+            let parts: Vec<str> = [if r.below(5) == 0 { "\"${some_words(mut r, 2)}\"" } else { some_words(mut r, 1) } for _ in 0..1 + r.below(3)]
+            let q = Query { q: std.text.join(parts, " "), strategy: ["last", "all", "frequency"][r.below(3)].clone(), limit: 20 }
+            if r.below(4) != 0 { q.distinct = .Some("g") }
+            if r.below(4) == 0 { q.threshold = .Some(0.5) }
+            if r.below(4) == 0 { q.sort = ["n:desc"] }
+            if r.below(4) == 0 { q.fields = .Some([settings.fields[0]]) }
+            let facets = r.below(2) == 0
+            settings.cutoff_ms = .None
+            let one = Heard.new()
+            defer Heard.close(move one)
+            let calm = Late { all: table, settings, start: 0, at: std.u64.MAX, heard: one }
+            let quiet: Reader<Late> = Reader { snapshot, tokenizer, columns: calm }
+            let (full, every) = answered(quiet, settings, q, facets)
+            let (asked, _) = one.all()
+            if asked == 0 { continue }
+            settings.cutoff_ms = .Some(40)
+            q.started = .Some(std.perf.now_ns())
+            let two = Heard.new()
+            defer Heard.close(move two)
+            let late = Late { all: table, settings, start: q.started ?? 0, at: r.below(asked), heard: two }
+            let s: Reader<Late> = Reader { snapshot, tokenizer, columns: late }
+            let (some, counted) = answered(s, settings, q, facets)
+            // Once for each window to know how many there are, and a few more until everyone has noticed.
+            let (_, after) = two.all()
+            if after > 9 { std.test.fail_msg("$after more questions after $asked for ${std.json.encode(q)}, facets $facets") }
+            if !some.degraded {
+                assert told(all, some) == told(all, full)
+                assert counted == every
+            }
+            let seen = Set.new<u32>()
+            for h in some.hits { assert seen.insert(h.doc) }
+            if q.distinct.is_some() && q.threshold.is_none() { assert some.hits.len() == full.hits.len() }
+            // What wasn't ranked to the end isn't known to reach the threshold.
+            if q.threshold is .Some(least) { assert some.hits.all({ h => h.score >= least }) }
+        }
+    }
+}
+
+test "with a threshold everything ranked before time ran out counts, also what comes before the page" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        // Five have both words. More have one than can be ranked at once, so what falls short is known by a rule and not by its number.
+        // The clock is looked at after every sixteen, so with just one in the last window its time can run out there without being noticed.
+        for i in 0..70_000 {
+            let one = i % 1000 == 7 && i < 65_000 || i == 69_007
+            batch.put("{\"id\":$i,\"title\":\"${if i % 14_000 == 5 { "red tea" } else if one { "red" } else { "other" }}\"}")
+        }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() == 2
+        let settings = Settings.of(snapshot)
+        let q = Query { q: "red tea ", threshold: .Some(0.9), offset: 2, limit: 20 }
+        let table = Table { sort: sic.filter.Sort.prepare(snapshot, []) }
+        let tokenizer = settings.splitter()
+        let some_ms = 20u64
+        let asked = 0u64
+        let late = 0u64
+        let turn = 0u64
+        // The first time nothing runs out, then time does at each question.
+        while turn <= asked {
+            settings.cutoff_ms = if turn == 0 { .None } else { .Some(some_ms) }
+            let start = std.perf.now_ns()
+            let heard = Heard.new()
+            defer Heard.close(move heard)
+            let s: Reader<Late> = Reader { snapshot, tokenizer, columns: Late { all: table, settings, start, at: if turn == 0 { std.u64.MAX } else { turn - 1 }, heard } }
+            let job = from_plan(s, settings, q, 8, prepared(s, settings, parse(tokenizer, q, settings), Plan {}), start)
+            let ids: Vec<u32> = []
+            let page = job.collect(s, settings, q, true) { w, some => for id in some { ids.push(id) } }
+            ids.sort_unstable()
+            let told = "question $turn of $asked: ${page.hits.len()} hits of ${page.total}, $ids"
+            if turn == 0 {
+                asked = heard.all().0
+                if page.degraded || page.total != 5 || page.hits.len() != 3 { std.test.fail_msg(told.clone()) }
+            }
+            // The facets count the same documents, among them those on the page.
+            if ids.len() != page.total || page.total > 5 || page.hits.any({ h => !ids.contains(h.doc) }) { std.test.fail_msg(told.clone()) }
+            if !page.hits.is_empty() && page.total != q.offset + page.hits.len() { std.test.fail_msg(told.clone()) }
+            if page.degraded && page.total == 5 { late += 1 }
+            turn += 1
+        }
+        assert late != 0
+    }
+}
+
+// How many rules a hit was ranked by.
+fn depth(h: Hit) -> u64 {
+    let n = h.details.len()
+    if n != 0 && h.details[n - 1].rule == "skipped" { n - 1 } else { n }
+}
+
+// What a page cut short later tells worse or less than one cut short earlier, or nothing: in the same place a hit that comes after the
+// other by the rules both were ranked by, or one that's no better by those and was ranked by fewer.
+fn forgot(later: [Hit], earlier: [Hit]) -> str {
+    for n in 0..std.num.min(later.len, earlier.len) {
+        let (a, b) = (later[n].details.view_of(), earlier[n].details.view_of())
+        let (i, known, before) = (0u64, depth(later[n]), depth(earlier[n]))
+        while i < known && i < before && a[i].rank == b[i].rank { i += 1 }
+        if i == before || (i < known && a[i].rank > b[i].rank) { continue }
+        return "hit $n is ${std.json.encode(later[n])} after ${std.json.encode(earlier[n])}"
+    }
+    ""
+}
+
+test "a search cut short shows what it has ranked, and the longer it had the better" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let made = 0u64
+        for part in 0..2 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], sortable: ["n"] }) }
+            for _ in 0..70_000 {
+                let some = r.below(20) == 0
+                batch.put("{\"id\":$made,\"title\":\"${if some { some_words(mut r, 1 + r.below(4)) } else { "other" }}\",\"body\":\"${if some { some_words(mut r, r.below(6)) } else { "" }}\",\"n\":${r.below(4)}}")
+                made += 1
+            }
+            let _ = store.write(batch, 16 << 20)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.one = 3
+        settings.two = 5
+        if r.below(4) == 0 { settings.rules = ["words", "wordPosition", "typo", "exactness", "proximity"] }
+        let table = Table { sort: sic.filter.Sort.prepare(snapshot, ["n:desc"]) }
+        let tokenizer = settings.splitter()
+        let all: Reader<Table> = Reader { snapshot, tokenizer, columns: table }
+        for _ in 0..8 {
+            let parts: Vec<str> = [if r.below(5) == 0 { "\"${some_words(mut r, 1 + r.below(2))}\"" } else { some_words(mut r, 1) } for _ in 0..1 + r.below(4)]
+            let q = Query { q: std.text.join(parts, " "), strategy: ["last", "last", "all", "frequency"][r.below(4)].clone(), limit: 100_000 }
+            if r.below(5) == 0 { q.sort = ["n:desc"] }
+            settings.cutoff_ms = .None
+            settings.maximum = 100_000
+            let right = search(all, settings, q).hits
+            let places = Map.new<u32, u64>()
+            for i in 0..right.len() { let _ = places.insert(right[i].doc, i) }
+            settings.maximum = [30u64, 1000][r.below(2)]
+            q.limit = 1 + r.below([20u64, 2000][r.below(2)])
+            q.offset = [0u64, r.below(20)][r.below(2)]
+            let one = Heard.new()
+            defer Heard.close(move one)
+            let calm = Late { all: table, settings, start: 0, at: std.u64.MAX, heard: one }
+            let begun = std.perf.now_ns()
+            let calm_all: Reader<Late> = Reader { snapshot, tokenizer, columns: calm }
+            let full = search(calm_all, settings, q)
+            let took = std.perf.now_ns() - begun
+            for i in 0..full.hits.len() { assert full.hits[i].doc == right[q.offset + i].doc }
+            let (asked, _) = one.all()
+            let some_ms = 300u64
+            settings.cutoff_ms = .Some(some_ms)
+            // Twice the time runs out at a question, first at an earlier one, and then twice after some time.
+            let turns: Vec<u64> = [r.below(asked + 1), r.below(asked + 1)]
+            turns.sort_unstable()
+            let before: Option<Vec<Hit>> = .None
+            for turn in 0..4 {
+                let now = std.perf.now_ns()
+                q.started = .Some(if turn < 2 { now } else { now + r.below(took + 1) - some_ms * 1_000_000 })
+                let two = Heard.new()
+                defer Heard.close(move two)
+                let late = Late { all: table, settings, start: q.started ?? 0, at: if turn < 2 { turns[turn] } else { std.u64.MAX - 1 }, heard: two }
+                let s: Reader<Late> = Reader { snapshot, tokenizer, columns: late }
+                let page = search(s, settings, q)
+                let told = "${std.json.encode(q)} turn $turn of $turns at $asked"
+                if turn == 0 {
+                    // Facets go through all of them, so there the total is whole.
+                    let three = Heard.new()
+                    defer Heard.close(move three)
+                    let counting: Reader<Late> = Reader { snapshot, tokenizer, columns: Late { all: table, settings, start: q.started ?? 0, at: turns[0], heard: three } }
+                    let (counted, _) = matching(counting, settings, q) { _, _ => () }
+                    if counted.total != full.total { std.test.fail_msg("$told: ${counted.total} beside the facets of ${full.total}") }
+                }
+                if !page.degraded {
+                    if std.json.encode(page.hits) != std.json.encode(full.hits) { std.test.fail_msg("$told, rules ${settings.rules}: ${page.hits.len()} of ${page.total} and ${full.hits.len()} of ${full.total}, hit 0 ${std.json.encode(page.hits[0])} for ${std.json.encode(full.hits[0])}") }
+                    continue
+                }
+                if page.hits.len() != full.hits.len() { std.test.fail_msg("$told: ${page.hits.len()} hits of ${full.hits.len()}") }
+                let seen = Set.new<u32>()
+                let last = 2.0
+                let above = Hit { doc: 0, score: 2.0, details: [] }
+                for h in page.hits {
+                    assert seen.insert(h.doc)
+                    let place = places.get(h.doc) ?? std.u64.MAX
+                    if place == std.u64.MAX { std.test.fail_msg("$told: ${h.doc} doesn't match") }
+                    if q.sort.is_empty() { if h.score > last { std.test.fail_msg("$told, rules ${settings.rules}, at most ${settings.maximum}: ${std.json.encode(above)} before ${std.json.encode(h)}, right ${std.json.encode(right[place])}") }; last = h.score; above = h.clone() }
+                    let known = depth(h)
+                    if known == h.details.len() && known != right[place].details.len() { std.test.fail_msg(told.clone()) }
+                    for i in 0..known {
+                        let (a, b) = (h.details[i].clone(), right[place].details[i].clone())
+                        if a.rule != b.rule || a.rank != b.rank || a.maximum != b.maximum { std.test.fail_msg("$told: ${std.json.encode(h)} is ${std.json.encode(right[place])}") }
+                    }
+                }
+                // Time ends only the ranking.
+                if page.total != full.total { std.test.fail_msg("$told: ${page.total} of ${full.total}") }
+                // With an offset the best ones may be those before the page.
+                if turn >= 2 || q.offset != 0 || two.all().0 <= turns[turn] { continue }
+                if before is .Some(earlier) && q.sort.is_empty() {
+                    let lost = forgot(page.hits, earlier)
+                    if lost != "" { std.test.fail_msg("$told: $lost") }
+                }
+                before = .Some(page.hits.clone())
+            }
+        }
+    }
+}
+
+test "documents without a typo stay on the page when they're too few for it and time runs out while others are looked for" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let made = 0u64
+        for part in 0..2 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title"] }) }
+            for _ in 0..70_000 {
+                batch.put("{\"id\":$made,\"title\":\"${if r.below(20) == 0 { some_words(mut r, 1 + r.below(4)) } else { "other" }}\"}")
+                made += 1
+            }
+            let _ = store.write(batch, 16 << 20)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.one = 3
+        settings.two = 5
+        settings.maximum = 100_000
+        let table = Table { sort: sic.filter.Sort.prepare(snapshot, []) }
+        let tokenizer = settings.splitter()
+        for text in ["\"sea\" reds", "reds seas", "redmap sky"] {
+            let q = Query { q: text.clone(), limit: 100_000 }
+            settings.cutoff_ms = .None
+            let plain: Reader<Table> = Reader { snapshot, tokenizer, columns: table }
+            let all = search(plain, settings, q).hits
+            let (words, typo) = (rank_by(all[0], "words"), rank_by(all[0], "typo"))
+            let without = [h.doc for h in all if rank_by(h, "words") == words && rank_by(h, "typo") == typo].len()
+            assert without < all.len()
+            // A few more than there are, so that the first window doesn't tell yet that they won't do. With typos or without a word it
+            // has enough alone.
+            q.limit = without + 1 + r.below(without / 5)
+            let one = Heard.new()
+            defer Heard.close(move one)
+            let calm: Reader<Late> = Reader { snapshot, tokenizer, columns: Late { all: table, settings, start: 0, at: std.u64.MAX, heard: one } }
+            let _ = search(calm, settings, q)
+            let (asked, _) = one.all()
+            settings.cutoff_ms = .Some(60)
+            let before: Vec<Hit> = []
+            // Time runs out at each question in turn.
+            for at in 0..asked {
+                q.started = .Some(std.perf.now_ns())
+                let two = Heard.new()
+                defer Heard.close(move two)
+                let late: Reader<Late> = Reader { snapshot, tokenizer, columns: Late { all: table, settings, start: q.started ?? 0, at, heard: two } }
+                let page = search(late, settings, q)
+                // It may have been too slow to get there, or done before.
+                if two.all().0 <= at || !page.degraded { continue }
+                let lost = forgot(page.hits, before)
+                if lost != "" { std.test.fail_msg("$text, limit ${q.limit}, $without without a typo, question $at of $asked: $lost") }
+                before = page.hits.clone()
+            }
+        }
+    }
+}
+
+// Some rules split the matches by field or place. What was moved to one of the parts is still owed to the page.
+test "a search whose time runs out while its matches are being split still fills its page" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        // With 1 the word is in no other field, so the first part gets all.
+        let fields = 1 + r.below(2)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], sortable: ["n"] })
+        for id in 0..90_000 {
+            let texts: Vec<str> = ["other", "other"]
+            if r.below(8) == 0 { texts[r.below(fields)] = "${["", "x ", "x y "][r.below(3)]}river${["", " z"][r.below(2)]}" }
+            batch.put("{\"id\":$id,\"title\":\"${texts[0]}\",\"body\":\"${texts[1]}\",\"n\":${r.below(50)}}")
+        }
+        let _ = store.write(batch, 64 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.maximum = 20_000
+        let table = Table { sort: sic.filter.Sort.prepare(snapshot, ["n:asc"]) }
+        let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: table }
+        for turn in 0..2 {
+            // Any order of rules, and first one that splits by place before anything else.
+            let order: Vec<str> = ["words", "wordPosition", "typo", "exactness"]
+            if turn != 0 {
+                order = ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]
+                for i in 1..order.len() { order.swap(i, r.below(i + 1)) }
+                order.truncate(3 + r.below(5))
+            }
+            settings.rules = order.clone()
+            for limit in [20u64, 1000, 5000, 20_000] {
+                let q = Query { q: ["river", "river "][r.below(2)].clone(), limit, sort: if r.below(3) == 0 { [] } else { ["n:asc"] } }
+                settings.cutoff_ms = .None
+                let took = std.u64.MAX
+                let whole = Answer {}
+                for _ in 0..3 {
+                    let begun = std.perf.now_ns()
+                    whole = search(s, settings, q)
+                    took = std.num.min(took, std.perf.now_ns() - begun)
+                }
+                // More than the whole search took, so that none starts in the future.
+                let ms = 300 + 2 * took / 1_000_000
+                settings.cutoff_ms = .Some(ms)
+                for i in 0..50 {
+                    q.started = .Some(std.perf.now_ns() + took * i / 45 - ms * 1_000_000)
+                    let page = search(s, settings, q)
+                    let seen = Set.new<u32>()
+                    for h in page.hits { assert seen.insert(h.doc) }
+                    if page.total != whole.total || page.hits.len() != whole.hits.len() {
+                        std.test.fail_msg("${std.json.encode(q)} rules ${std.json.encode(order)} in $fields fields, moment $i: ${page.hits.len()} of ${page.total} for ${whole.hits.len()} of ${whole.total}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "at some moment before it's done each way of ranking has something ranked to show" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let made = 0u64
+        for part in 0..2 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] }) }
+            for _ in 0..70_000 {
+                let some = r.below(4) == 0
+                batch.put("{\"id\":$made,\"title\":\"${if some { some_words(mut r, 1 + r.below(4)) } else { "other" }}\",\"body\":\"${if some { some_words(mut r, r.below(6)) } else { "" }}\"}")
+                made += 1
+            }
+            let _ = store.write(batch, 16 << 20)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.one = 3
+        settings.two = 5
+        let tokenizer = settings.splitter()
+        let s: Reader<Plain> = Reader { snapshot, tokenizer, columns: Plain {} }
+        // By how many rules some hit was ranked at one of the moments, at least. With exactWords there are seven.
+        for (text, least) in [("\"red map\"", 6u64), ("seas", 6), ("red map sky", 6), ("map redmap sea the", 6), ("\"red map\" sea sky", 2), ("sea reds mad the sky", 6), ("redmap skysea reds seas map mad", 2)] {
+            let q = Query { q: text.clone() }
+            settings.cutoff_ms = .None
+            let took = std.u64.MAX
+            for _ in 0..3 {
+                let begun = std.perf.now_ns()
+                let _ = search(s, settings, q)
+                took = std.num.min(took, std.perf.now_ns() - begun)
+            }
+            settings.cutoff_ms = .Some(300)
+            let most = 0u64
+            for i in 0..40 {
+                q.started = .Some(std.perf.now_ns() + took * i / 40 - 300 * 1_000_000)
+                let page = search(s, settings, q)
+                if page.degraded { for h in page.hits { most = std.num.max(most, depth(h)) } }
+            }
+            if most < least { std.test.fail_msg("$text: ranked by $most rules at most") }
+            // Nothing better comes after something worse, though the best ones are before the page.
+            q.offset = 5
+            q.limit = 1000
+            for first in ["typo", "wordPosition"] {
+                let other = settings.clone()
+                if first == "wordPosition" { other.rules = ["words", "wordPosition", "typo", "exactness", "proximity"] }
+                for i in 0..20 {
+                    q.started = .Some(std.perf.now_ns() + took * i / 10 - 300 * 1_000_000)
+                    let hits = search(s, other, q).hits
+                    for n in 1..hits.len() {
+                        if hits[n].score > hits[n - 1].score { std.test.fail_msg("$text, rules ${other.rules}, moment $i, place $n: ${std.json.encode(hits[n - 1])} before ${std.json.encode(hits[n])}") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rank_by(h: Hit, rule: str) -> u64 {
+    for d in h.details { if d.rule == rule { return d.rank } }
+    0
+}
+
+test "documents that weren't ranked when time ran out come by the words they lack and then by their typos" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        for part in 0..2 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] }) }
+            for i in 0..300 { batch.put("{\"id\":${part * 300 + i},\"title\":\"${some_words(mut r, 1 + r.below(3))}\",\"body\":\"${some_words(mut r, r.below(5))}\"}") }
+            let _ = store.write(batch, 16 << 20)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.one = 3
+        settings.two = 5
+        settings.maximum = 1000
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        for _ in 0..12 {
+            let q = Query { q: some_words(mut r, 2 + r.below(3)), strategy: ["last", "all", "frequency"][r.below(3)].clone(), limit: 1000 }
+            let right = search(s, settings, q).hits
+            right.sort_by { a, b => rank_by(b, "words").cmp(rank_by(a, "words")).then(rank_by(b, "typo").cmp(rank_by(a, "typo"))).then(a.doc.cmp(b.doc)) }
+            q.limit = 1 + r.below(40)
+            let parsed = parse(s.tokenizer, q, settings)
+            let job = bucket_plan(s, snapshot, settings, q, prepared(s, settings, parsed, Plan {}, true, true), rules(settings, q, false), 1, 0)
+            let looked_up = job.slots()
+            let (levels, _) = job.levels(s, snapshot, settings, q, q.limit, mut looked_up)
+            for level in mut levels {
+                if level.groups.is_empty() && level.whole.count != 0 { level.groups = job.typos(snapshot, settings, q, Graph { words: job.initial.words, paths: [job.initial.paths[i] for i in level.paths] }, level.whole, mut looked_up) }
+            }
+            let .Some(page) = job.cut_levels(s, snapshot, settings, q, Page.new(s, q, settings.maximum), levels) else { fail std.NotFound {} }
+            assert page.degraded
+            assert page.hits.len() == std.num.min(q.limit, right.len())
+            for i in 0..page.hits.len() {
+                assert page.hits[i].doc == right[i].doc
+                assert rank_by(page.hits[i], "words") == rank_by(right[i], "words")
+                assert rank_by(page.hits[i], "typo") == rank_by(right[i], "typo")
+            }
+        }
+    }
+}
+
+test "what a search that runs out of time shows is its first documents, as many as the page takes" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..20 {
+        let seen = Intersections {}
+        let k = r.below(200)
+        let expected: Vec<u32> = []
+        for n in 0..3 {
+            let w = sic.index.Window.new(n)
+            let bits = [if r.below(300) == 0 { r.next() & r.next() } else { 0u64 } for _ in 0..1024]
+            for j in 0..1024 {
+                for bit in 0..64 {
+                    if bits[j] & (1u64 << bit) != 0 && expected.len() < k { expected.push(w.start + (64 * j + bit).to_u32()) }
+                }
+            }
+            seen.remember(bits, w, k)
+        }
+        assert seen.unranked == expected
+    }
+}

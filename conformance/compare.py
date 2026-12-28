@@ -265,7 +265,7 @@ class Pair:
     """Meilisearch and the other program, side by side."""
 
     def __init__(self, options, folder):
-        self.order, self.panics, self.made, self.ties, self.large = options.order, 0, [], False, options.large
+        self.order, self.panics, self.made, self.ties, self.large, self.any_time = options.order, 0, [], False, options.large, options.any_time
         # Meilisearch reads the last digit of some scores wrong when they come from another server.
         self.tolerance = max(options.tolerance, 1e-14 if options.network else 0)
         self.pool = ThreadPoolExecutor(2)
@@ -302,10 +302,11 @@ class Pair:
         fast, slow = (side.took for side in self.sides)
         if self.large and is_question(step) and fast > ALMOST_CUT_OFF:
             found = []
-        if not found and slow > max(LONG_WAIT, fast * TIMES_LONGER):
+        if not found and not self.any_time and slow > max(LONG_WAIT, fast * TIMES_LONGER):
             found = [("seconds", round(fast, 3), round(slow, 3))]
         if any("no answer" in str(answer["status"]) for answer in (real, other)) and not self.alive():
-            raise Ended(differences(real, other), real, other)
+            # Both may have ended, and then nothing differs.
+            raise Ended(differences(real, other) or [("ended", real["status"], other["status"])], real, other)
         return real, other, found
 
     def empty(self, steps):
@@ -375,13 +376,14 @@ def read_known(path=Path(__file__).resolve().parent / "known.txt"):
 KNOWN = read_known()
 
 
-def known(steps, found=()):
+def known(steps, found=(), once=False):
     """The name of the known difference that fits the last of some requests, if one does. Only what's left of a case
-    that was made small tells for sure. Without `found` it tells whether the case may turn out to be a known one."""
+    that was made small tells for sure. Without `found` it tells whether the case may turn out to be a known one. What was
+    seen only `once` can't be made small, so only entries that say what the difference looks like fit it."""
     *earlier, last = [json.dumps(step, ensure_ascii=False) for step in steps]
     told = [f"{place}: {json.dumps(real)} -> {json.dumps(ours)}" for place, real, ours in found]
     for name, where, asks, before, ones in KNOWN:
-        if found and not all(any(one.search(line) for line in told) for one in ones):
+        if once and not ones or found and not all(any(one.search(line) for line in told) for one in ones):
             continue
         if asks.search(last) and all(where.search(place) for place, *_ in found) and all(any(one.search(step) for step in earlier) for one in before):
             return name
@@ -623,7 +625,9 @@ class Search:
             if maybe or taken:
                 if is_question(step) and pair.alive():
                     step = ask_less(pair, step, kind, self.options.shrink / 3)
-                    real, other, found = pair.ask(step)
+                    again = pair.ask(step)
+                    # What was seen only once is told as it was seen.
+                    real, other, found = again if again[2] else (real, other, found)
                 new.append((kind, taken, [*steps[:place], step], found, real, other))
             if not is_question(step):
                 # From here on they may hold different things.
@@ -642,7 +646,8 @@ class Search:
             last = None
             for _, *last in pair.run(small):
                 pass
-            if not (sure and last and self.excused(small, last[0], kind, taken)) and (taken or self.wants(kind)):
+            told = last[0] if sure and last else first[0]
+            if not (told and self.excused(small, told, kind, taken, not sure)) and (taken or self.wants(kind)):
                 self.report(case, kind, small, first, last if sure else None)
         if differed:
             pair.fresh()
@@ -655,9 +660,9 @@ class Search:
             self.taken += wanted
             return wanted
 
-    def excused(self, steps, found, kind, taken):
+    def excused(self, steps, found, kind, taken, once=False):
         """Counts a known difference, if it is one, and no longer as a new one that was taken for reporting."""
-        name = known(steps, found)
+        name = known(steps, found, once)
         if name:
             with self.lock:
                 self.known[name] = self.known.get(name, 0) + 1
@@ -711,13 +716,14 @@ def main():
                         help="two servers that search each other, both of them the program, or only the one that's asked, or only the other")
     parser.add_argument("--case", type=int, help="only the case of this number")
     parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
-    parser.add_argument("--often", default="", help="parameters that most searches should have, such as rankingScoreThreshold,page,facets")
+    parser.add_argument("--often", default="", help="parameters and settings that most cases should have, such as rankingScoreThreshold,page,stopWords, and languages, federation or settings (see cases.py)")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
     parser.add_argument("--shrink", type=float, help="seconds for making a case small, 30 or with --large 300")
     parser.add_argument("--jobs", type=int, default=2, help="pairs of programs at a time")
     parser.add_argument("--tolerance", type=float, default=0, help="how far numbers with a fraction may be apart")
     parser.add_argument("--order", action="store_true", help="also compare the order of names in objects")
+    parser.add_argument("--any-time", action="store_true", help="a much slower answer isn't a difference, for a machine that does other things too")
     parser.add_argument("--out", type=Path, help="where to write failures")
     options = parser.parse_args()
     if not options.real:

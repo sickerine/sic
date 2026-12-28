@@ -9,6 +9,7 @@ fn has(bits: [u8], d: u32) -> bool { bits[(d >> 3).to_u64()] & (1u8 << (d & 7).t
 pub struct Scale {
     /// Power of two for adding term contributions in any order.
     units: f32
+    average: f32
     factors: [f32; 256]
     /// `impact` for every frequency up to 256 and every length code.
     impacts: Vec<f32>
@@ -16,21 +17,22 @@ pub struct Scale {
 
 /// For an index with `tokens` words in its `filled` records that have any, and scores that are the sum of up to `terms` words.
 pub fn Scale.new(tokens: u64, filled: u64, terms: u64) -> Scale {
-    let factors = length_factors((tokens.to_f64() / std.num.max(filled, 1).to_f64()).to_f32())
+    let average = (tokens.to_f64() / std.num.max(filled, 1).to_f64()).to_f32()
+    let factors = sic.index.length_factors(average)
     let impacts: Vec<f32> = Vec.with_capacity<f32>(1 << 16)
     for more in 0..256 {
-        for norm in 0..256 { impacts.push(impact(factors, norm.to_u8(), more.to_u32() + 1)) }
+        for norm in 0..256 { impacts.push(sic.index.impact(factors, norm.to_u8(), more.to_u32() + 1)) }
     }
     // A term contributes less than 64 even for one hit in 2^32 records.
     // Leave room for every term, including repeats in the Lucene benchmark.
     let units = (1u64 << 55).to_f32()
     let n = terms
     while n > 1 { units *= 0.5f32; n >>= 1 }
-    Scale { factors, impacts, units }
+    Scale { average, factors, impacts, units }
 }
 
 /// The points for a word that is `more` + 1 times in a record of `length` words.
-pub fn Scale.points(s: Scale, weight: f32, length: u32, more: u32) -> i64 { s.points_of(weight, norm_of(length), more) }
+pub fn Scale.points(s: Scale, weight: f32, length: u32, more: u32) -> i64 { s.points_of(weight, sic.index.norm_of(length), more) }
 
 @inline
 fn Scale.points_of(s: Scale, weight: f32, norm: u8, more: u32) -> i64 { (weight * s.value(norm, more) * s.units).to_i64() }
@@ -38,6 +40,10 @@ fn Scale.points_of(s: Scale, weight: f32, norm: u8, more: u32) -> i64 { (weight 
 /// The most points a word of this weight can have.
 @inline
 fn Scale.most(s: Scale, weight: f32) -> i64 { (weight * s.units).to_i64() }
+
+/// A document with no more points than this can't have a score above `floor`.
+@inline
+fn Scale.needed(s: Scale, floor: f32) -> i64 { (floor / SLACK * s.units).to_i64() }
 
 /// The score of a record with these points altogether.
 @inline
@@ -57,16 +63,17 @@ fn Index.df(x: Index, i: u64) -> u32 { x.lists[i].len().to_u32() }
 
 @inline(always)
 fn Scale.value(s: Scale, norm: u8, more: u32) -> f32 {
-    if more < 256 { s.impacts[(more.to_u64() << 8) | norm.to_u64()] } else { impact(s.factors, norm, more + 1) }
+    if more < 256 { s.impacts[(more.to_u64() << 8) | norm.to_u64()] } else { sic.index.impact(s.factors, norm, more + 1) }
 }
 
 /// Bounds belong to the immutable postings, independent of the collection average.
-/// Store the least length code and greatest frequency minus one. 255 means unbounded.
+/// New segments hold their bounds in the skips. Older ones have pairs in a separate file.
 struct Table {
     tokens: u64
     filled: u64
     norms: [u8]
-    starts: [u8]
+    starts: [u8] = []
+    reference: u8 = 0
     bounds: [u8]
 }
 
@@ -77,7 +84,7 @@ fn build(s: sic.index.Segment) -> std.bytes.Bytes {
     let bounds = std.bytes.Bytes.new()
     for row in 0..s.docs {
         let n = s.words_of(row)
-        norms.push_byte(norm_of(n))
+        norms.push_byte(sic.index.norm_of(n))
         tokens += n.to_u64()
         if n > 0 { filled += 1 }
     }
@@ -108,33 +115,45 @@ fn build(s: sic.index.Segment) -> std.bytes.Bytes {
     out
 }
 
-/// The most points, as part of a score, that a word can have in block `block` of the list whose bounds start at `at`.
-@inline
-fn Table.top(t: Table, scale: Scale, weight: f32, at: u64, block: u64) -> f32 {
-    let more = t.bounds[at + 2 * block + 1]
-    if more == 255 { return weight }
-    weight * scale.value(t.bounds[at + 2 * block], more.to_u32()) * SLACK
+@derive(Copy)
+struct Bounds {
+    at: u64 = 0
+    stride: u64 = 0
 }
 
-/// How much more than once the word is in a record of the block at most, where 255 stands for any number.
+/// The most a word of weight 1 can add to a score in block `block` of the list.
 @inline
-fn Table.more(t: Table, at: u64, block: u64) -> u32 { t.bounds[at + 2 * block + 1].to_u32() }
+fn Table.top(t: Table, scale: Scale, bounds: Bounds, block: u64) -> f32 {
+    let at = bounds.at + bounds.stride * block
+    if bounds.stride != 2 { return sic.index.Impact.upper(t.reference, t.bounds[at], scale.average) }
+    let more = t.bounds[at + 1]
+    if more == 255 { 1.0f32 } else { scale.value(t.bounds[at], more.to_u32()) }
+}
 
-/// Like `top` in points, and exact: a row that has both the frequency and the length of the bound has just as many.
+/// The greatest frequency less one over the blocks, where 255 stands for any number.
+fn Table.more(t: Table, bounds: Bounds, first: u64, end: u64) -> u32 {
+    let most = 0u8
+    for b in first..end { most = std.num.max(most, t.bounds[bounds.at + 2 * b + 1]) }
+    most.to_u32()
+}
+
+/// The most points a word of this weight can have in the block, in the same units as the heap.
 @inline
-fn Table.most(t: Table, scale: Scale, weight: f32, at: u64, block: u64) -> i64 {
-    let more = t.more(at, block)
-    if more == 255 { scale.most(weight) } else { scale.points_of(weight, t.bounds[at + 2 * block], more) }
+fn Table.most(t: Table, scale: Scale, weight: f32, bounds: Bounds, block: u64) -> i64 {
+    (weight * t.top(scale, bounds, block) * scale.units).to_i64()
 }
 
 /// Where the bounds of the list at this place start.
-fn Table.start(t: Table, place: u64) -> u64 {
+fn Table.start(t: Table, list: sic.index.Rows) -> Bounds {
+    let place = list.place()
+    let stride = list.bound_stride()
+    if stride != 0 { return Bounds { at: place + stride - 1, stride } }
     let (lo, hi) = (0u64, t.starts.len() / 16)
     while lo < hi {
         let mid = (lo + hi) / 2
         if std.bytes.load_u64_le(t.starts, mid * 16) < place { lo = mid + 1 } else { hi = mid }
     }
-    std.bytes.load_u64_le(t.starts, lo * 16 + 8)
+    Bounds { at: std.bytes.load_u64_le(t.starts, lo * 16 + 8), stride: 2 }
 }
 
 /// How many words the live rows have, and how many rows have any.

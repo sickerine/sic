@@ -60,8 +60,13 @@ fn after(b: [u8], at: u64, first: u64, rows: u64) -> u64 {
 @inline
 fn List.blocks(l: List) -> u64 { (l.df + POSTING_BLOCK - 1) / POSTING_BLOCK }
 
+@inline
 fn List.jump(l: List, b: [u8], first: u64, target: u32) -> u64 {
-    if l.df <= POSTING_BLOCK || load32(b, l.docs + first * l.width.to_u64()) >= target.to_u64() { return first }
+    if l.df <= POSTING_BLOCK { first } else { l.jump_blocks(b, first, target) }
+}
+
+priv fn List.jump_blocks(l: List, b: [u8], first: u64, target: u32) -> u64 {
+    if load32(b, l.docs + first * l.width.to_u64()) >= target.to_u64() { return first }
     let lo = first + 1
     let hi = l.blocks()
     while lo < hi {
@@ -77,12 +82,21 @@ fn List.offsets(l: List, b: [u8], block: u64) -> (u64, u64, u32) {
     if stride == 0 { return (l.docs, l.places, 0) }
     let skip = l.docs + block * stride
     let first = if block == 0 { 0u32 } else { std.bytes.load_u32_le(b, skip - stride) + 1 }
+    let base = l.docs
+    // Old lists store starts. A new one stores ends, including the last,
+    // so a join knows how many bytes it can take over.
+    if stride & 1 != 0 {
+        base += l.blocks() * stride
+        if block == 0 { return (base, l.places, 0) }
+        skip -= stride
+        stride -= 1
+    }
     if stride == 8 {
         let pair = load32(b, skip + 4)
-        return (l.docs + (pair & 65535), l.places + (pair >> 16), first)
+        return (base + (pair & 65535), l.places + (pair >> 16), first)
     }
-    if stride == 12 { return (l.docs + load32(b, skip + 4), l.places + load32(b, skip + 8), first) }
-    (l.docs + std.bytes.load_u64_le(b, skip + 4), l.places + std.bytes.load_u64_le(b, skip + 12), first)
+    if stride == 12 { return (base + load32(b, skip + 4), l.places + load32(b, skip + 8), first) }
+    (base + std.bytes.load_u64_le(b, skip + 4), l.places + std.bytes.load_u64_le(b, skip + 12), first)
 }
 
 @inline
@@ -117,6 +131,27 @@ fn Cursor.block(mut c: Cursor, b: [u8], positions_needed: bool = true) -> u64 {
     size
 }
 
+/// Writes `base` plus the place of each one among the bits at `i`, and something after them. Returns how many ones there are.
+@inline
+@overflow(wrap)
+priv fn place(bits: u8, base: u32, mut rows: [u32; 128], i: u64) -> u64 requires i <= 120 {
+    let v = std.simd.u32x8.load_slice(PLACES, bits.to_u64() * 8)
+    std.simd.u32x8.store_slice(std.simd.u32x8.wrapping_add(v, std.simd.u32x8.splat(base)), mut rows, i)
+    bits.popcount().to_u64()
+}
+
+/// For every eight bits the places of the ones among them.
+priv const PLACES: [u32; 2048] = places()
+
+priv fn places() -> [u32; 2048] {
+    let out: [u32; 2048] = [0; 2048]
+    for bits in 0..256 {
+        let n = 0u64
+        for i in 0..8 { if (bits >> i) & 1 == 1 { out[bits * 8 + n] = i.to_u32(); n += 1 } }
+    }
+    out
+}
+
 // Decode one block in row order. Keep the cursor at its start so a
 // pair or term frequency reader can select the surviving rows.
 fn Cursor.read_rows(mut c: Cursor, b: [u8], block: u64, mut rows: [u32; 128]) -> u64 {
@@ -130,6 +165,12 @@ fn Cursor.read_rows(mut c: Cursor, b: [u8], block: u64, mut rows: [u32; 128]) ->
     let n = std.num.min(c.list.df - c.next, POSTING_BLOCK)
     if c.width == DENSE {
         let (i, at, base) = (0u64, c.at, c.bits)
+        // Eight at a time as long as there's room for them.
+        while i + 8 <= n {
+            i += place(b[at], base.to_u32(), mut rows, i)
+            at += 1
+            base += 8
+        }
         while i < n {
             let bits = std.bytes.load_u64_le(b, at)
             while bits != 0 && i < n {
@@ -140,21 +181,43 @@ fn Cursor.read_rows(mut c: Cursor, b: [u8], block: u64, mut rows: [u32; 128]) ->
             at += 8
             base += 64
         }
-    } else {
-        if n == POSTING_BLOCK {
-            let w = c.width.to_u64()
-            sic.packed.unpack_rows(b[c.at..c.at + 16 * w], w.to_u32(), c.row, mut rows)
-            return n
-        }
-        read_low(b, c.at, c.width.to_u64(), n, 0, n, mut rows)
-        let next = c.row
-        for i in 0..n {
-            next += rows[i]
-            rows[i] = next
-            next += 1
-        }
-    }
+    } else { c.unpack(b, n, mut rows) }
     n
+}
+
+// The `n` rows of a block that isn't a bitmap.
+fn Cursor.unpack(c: Cursor, b: [u8], n: u64, mut rows: [u32; 128]) requires n <= POSTING_BLOCK {
+    let w = c.width.to_u64()
+    if n == POSTING_BLOCK {
+        sic.packed.unpack_rows(b[c.at..c.at + 16 * w], w.to_u32(), c.row, mut rows)
+        return
+    }
+    // This reads up to 41 bytes past the list. The directory and footer of the word section are longer.
+    if w <= 25 {
+        sic.packed.unpack_few_rows(b[c.at..], w.to_u32(), n, c.row, mut rows)
+        return
+    }
+    read_low(b, c.at, w, n, 0, n, mut rows)
+    let next = c.row
+    for i in 0..n {
+        next += rows[i]
+        rows[i] = next
+        next += 1
+    }
+}
+
+// The same, and which of them are in the extent: from the first place until before the second.
+@inline
+fn Cursor.unpack_in(c: Cursor, b: [u8], n: u64, first: u32, limit: u32, mut rows: [u32; 128]) -> (u64, u64) requires n <= POSTING_BLOCK {
+    c.unpack(b, n, mut rows)
+    let some = rows[..n]
+    // Most short lists have nothing in a small window.
+    if some[n - 1] < first { return (n, n) }
+    let from = 0u64
+    while some[from] < first { from += 1 }
+    let to = if some[n - 1] < limit { n } else { from }
+    while to < n && some[to] < limit { to += 1 }
+    (from, to)
 }
 
 fn Cursor.seek(mut c: Cursor, s: Segment, min: u32) {
@@ -178,7 +241,7 @@ fn Cursor.seek(mut c: Cursor, s: Segment, min: u32) {
 // Endings and steps share an ordinal. Keep both relative to the group
 // containing this row's first step, even when one row spans many groups.
 @inline
-fn Cursor.select(mut c: Cursor, b: [u8], i: u64) {
+fn Cursor.select(mut c: Cursor, b: [u8], i: u64, places: bool = true) {
     let skipped = i - c.next % POSTING_BLOCK
     c.next += skipped + 1
     if c.ends == 0 {
@@ -188,7 +251,8 @@ fn Cursor.select(mut c: Cursor, b: [u8], i: u64) {
     }
     c.first = if skipped == 0 { c.end } else { after(b, c.ends, c.end, skipped) }
     while c.first >= POSTING_BLOCK {
-        skip_steps(b, mut c.positions, POSTING_BLOCK)
+        // How often a word is in a row doesn't take its places, which would have to come from the disk.
+        if places { skip_steps(b, mut c.positions, POSTING_BLOCK) }
         c.steps -= POSTING_BLOCK
         c.ends += POSTING_BLOCK / 8
         c.first -= POSTING_BLOCK
@@ -345,6 +409,7 @@ priv fn FieldPosition.locate(mut p: FieldPosition, s: Segment, local: u32, value
             p.count = span
             if value < span && (!counted || !s.has_count(local)) { return value.to_u16() }
         }
+        if s.layout.columns != 0 { return p.column(s, local, span, value, counted) }
         let (at, _) = s.count_range(local)
         p.at = at
         if p.end != 0 && s.has_count(local) { p.count = read_var(s.file, mut p.at).to_u32() }
@@ -357,6 +422,58 @@ priv fn FieldPosition.locate(mut p: FieldPosition, s: Segment, local: u32, value
         p.end += span.to_u64()
     }
     (value.to_u64() - p.start).to_u16()
+}
+
+// 1 if the word just located here is the only one of its field, else another number. Only a word at the end of its field can be,
+// so mostly the place is enough. With stop words or empty values before it, it isn't at 0.
+priv fn FieldPosition.alone(p: FieldPosition, s: Segment, local: u32, at: u16) -> u32 {
+    let ended = !s.layout.single && p.end != std.u32.MAX.to_u64()
+    if ended && p.end - p.start != at.to_u64() + 1 { return 0 }
+    if ended && at == 0 { return 1 }
+    s.word_count(local, p.field)
+}
+
+// The last field has whatever lies behind the others. It ends nowhere.
+@inline
+priv fn Segment.column_at(s: Segment, local: u32, first: u32, value: u32) -> (u64, u64, u64) {
+    let last = s.layout.columns - 1
+    let (k, start, end) = (0u64, 0u64, first.to_u64())
+    if first != 255 && value < first { return (k, start, end) }
+    let r = NarrowRow {}
+    if first == 255 {
+        r = s.end_row(local)
+        end = r.next(s.file).to_u64()
+    } else if last > 1 {
+        r = s.end_row(local)
+        r.skip(s.file, 1)
+    }
+    while value.to_u64() >= end {
+        k += 1
+        start = end
+        if k == last { end = std.u32.MAX.to_u64(); break }
+        end += r.next(s.file).to_u64()
+    }
+    (k, start, end)
+}
+
+priv fn FieldPosition.column(mut p: FieldPosition, s: Segment, local: u32, first: u32, value: u32, counted: bool) -> u16 {
+    let (k, start, end) = s.column_at(local, first, value)
+    p.start = start
+    p.end = end
+    p.field = s.column_field(k)
+    if counted { p.count = s.column_count(local, k, (end - start).to_u32()) }
+    (value.to_u64() - start).to_u16()
+}
+
+/// The limits of the field containing a place, for checking whether a match crosses a field boundary.
+@inline
+pub fn Segment.field_bounds(s: Segment, row: u32, at: u32) -> (u32, u32) {
+    if s.layout.columns != 0 {
+        let (_, start, end) = s.column_at(row, s.first_span(row), at)
+        return (start.to_u32(), end.to_u32())
+    }
+    let (_, start, end) = s.field_at(row, at)
+    (start, end)
 }
 
 // Nonempty fields occupy disjoint, consecutive spans. Two steps one
@@ -373,7 +490,10 @@ fn Cursor.follows(c: Cursor, s: Segment, left: [u32], together: Option<Vec<u16>>
             found = i < left.len() && left[i].to_u64() < p.end && fields.contains(p.field)
         } else if y != 0 {
             while i < left.len() && left[i] < y - 1 { i += 1 }
-            found = i < left.len() && left[i] == y - 1 && p.locate(s, c.row, y, false) != 0
+            if i < left.len() && left[i] == y - 1 {
+                let (start, _) = s.field_bounds(c.row, y)
+                found = y != start
+            }
         }
     }
     found
@@ -388,34 +508,12 @@ fn Cursor.occurrences(c: Cursor, s: Segment, counted: bool, emit: (u16, u16, u32
     }
 }
 
-/// Whether a field has nothing but this spelling.
+/// Whether a field starts with this spelling and one has no other word. These can be two fields: a stop word may come before it.
 fn Cursor.alone(c: Cursor, s: Segment) -> bool {
-    let (at, end) = s.count_range(c.row)
-    let starts: [u32; 8] = [0; 8]
-    let n = 0u64
-    let start = s.first_span(c.row)
-    if start != 0 && start < 255 {
-        let count = if s.has_count(c.row) { read_var(s.file, mut at).to_u32() } else { start }
-        if count == 1 { n = 1 }
-    } else { start = 0 }
-    while at < end {
-        let (_, count, span) = take_count(s.file, mut at)
-        if count == 1 {
-            if n == 8 { break }
-            starts[n] = start
-            n += 1
-        }
-        start += span
-    }
-    // Too many to note.
-    if at < end {
-        let found = false
-        c.occurrences(s, true) { _, _, count => found = found || count == 1 }
-        return found
-    }
-    if n == 0 { return false }
-    let found = false
-    c.combined(s.words()) { value => for i in 0..n { found = found || starts[i] == value } }
+    let (starts, found) = (false, false)
+    c.occurrences(s, false) { _, at, _ => if at == 0 { starts = true } }
+    if !starts { return false }
+    c.occurrences(s, false) { field, _, _ => if !found { found = s.word_count(c.row, field) == 1 } }
     found
 }
 
@@ -443,11 +541,21 @@ fn Steps.combined(mut steps: Steps, c: Cursor, s: Segment, emit: (u32) -> ()) {
     }
 }
 
-fn Steps.read(mut steps: Steps, c: Cursor, s: Segment, counted: bool, emit: (u16, u16, u32) -> ()) {
+/// What to say about the number of words in the field of an occurrence.
+@derive(Copy)
+enum FieldSize {
+    Nothing
+    Words
+    /// 1 if it's the only one and its tag is 0, else any number that isn't 1.
+    Alone
+}
+
+fn Steps.read(mut steps: Steps, c: Cursor, s: Segment, counted: FieldSize, emit: (u16, u16, u32) -> ()) {
     let p = FieldPosition {}
+    let (words, alone) = (counted is .Words, counted is .Alone && c.tag == 0 && c.excludes & NO_WHOLE == 0)
     steps.combined(c, s) { value =>
-        let at = p.locate(s, c.row, value, counted)
-        emit(p.field, at, p.count)
+        let at = p.locate(s, c.row, value, words)
+        emit(p.field, at, if alone { p.alone(s, c.row, at) } else if words { p.count } else { 0 })
     }
 }
 
