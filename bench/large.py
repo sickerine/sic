@@ -22,7 +22,7 @@ replies that differ. It ends with 1 if one does. After a stop the same command g
 
 With --questions the pairs get those of a JSON file instead, as they stand there: {"settings": {...}, "fresh": true, "searches": [...]}, or only the
 list. A search is a body, or [kind, body]. The settings are only set on the copies. With `fresh` each search has new servers, so that nothing is remembered.
-Searches without kinds are told one by one. The results lie in WORK/pairs/BASE-NEW-FILE.txt and .json.
+Searches without kinds are told one by one, and those of kinds that begin with "ask" go to /ask. The results lie in WORK/pairs/BASE-NEW-FILE.txt and .json.
 
 It needs Linux on x86-64 or ARM that lets the processor's counters be read, and Python 3.8. 10 million of OpenAlex's papers take 16 GB of memory and
 60 GB of disk.
@@ -183,7 +183,7 @@ def side(server, store, folder, core, settings, questions):
         os.sched_setaffinity(0, {core})
         copy(store, folder + "/data")
         counters = [(opened(event, True), opened(event, False)) for event in (1, 0)]
-        process, client, _ = start(server, folder, "--log-level", "ERROR")
+        process, client, _ = start(server, folder, "--log-level", "ERROR", "--experimental-ask")
 
         def counted():
             return [struct.unpack("Q", os.read(whole, 8))[0] - struct.unpack("Q", os.read(own, 8))[0] for whole, own in counters]
@@ -191,9 +191,9 @@ def side(server, store, folder, core, settings, questions):
         def faults():
             return sum(int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[9]) for pid in processes(process))
 
-        def answer(body):
+        def answer(body, kind=""):
             try:
-                reply = client.ask("POST", "/indexes/docs/search", json.dumps(body))
+                reply = client.ask("POST", f"/indexes/docs/{'ask' if kind.startswith('ask') else 'search'}", json.dumps(body))
             except SystemExit as refused:
                 return {"refused": str(refused)}
             return {k: v for k, v in reply.items() if k not in ("processingTimeMs", "requestUid")}
@@ -209,9 +209,10 @@ def side(server, store, folder, core, settings, questions):
             now = counted()[0]
             last, quiet = now, quiet + 1 if now - last < 1_000_000 else 0
         questions.send("ready")
-        while body := questions.recv():
+        while asked := questions.recv():
+            kind, body = asked
             before, began = (counted(), faults()), clock()
-            reply = answer(body)
+            reply = answer(body, kind)
             took = (clock() - began) * 1000
             questions.send(([now - was for now, was in zip(counted(), before[0])], faults() - before[1], took, reply))
     except (EOFError, BrokenPipeError):
@@ -275,7 +276,7 @@ def compared(servers, store, work, asked, settings, turn):
         for n, (kind, body) in enumerate(asked):
             got = [None, None]
             for i in (0, 1) if (n + turn) % 2 == 0 else (1, 0):
-                sides[i][1].send(body)
+                sides[i][1].send((kind, body))
                 got[i] = get(sides[i][1])
             found["counts"].append([g[0][0] for g in got])
             found["cycles"].append([g[0][1] for g in got])
