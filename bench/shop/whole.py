@@ -7,7 +7,7 @@
 Linux on x86-64 with Python 3.11 or newer, and Blood for building sic (or SIC=PROGRAM). The race needs no network, no git and no root. It's best
 given a machine of its own. Started again it goes on after the last finished run.
 """
-import argparse, hashlib, json, os, platform, re, shutil, signal, statistics, subprocess, sys, time, urllib.request
+import argparse, hashlib, json, os, pathlib, platform, re, shutil, signal, statistics, subprocess, sys, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIC = os.path.dirname(os.path.dirname(HERE))
@@ -23,6 +23,13 @@ RUNS = [
     ("elasticsearch", "texts", "100ms", "Elasticsearch, the four texts, refresh every 100 ms"),
     ("meilisearch", "texts", None, "Meilisearch, the four texts"),
 ]
+
+
+def versions():
+    """What builds a version of sic for the jobs that compare two of them."""
+    sys.path.insert(0, SIC + "/conformance/versions")
+    import common
+    return common
 
 
 def fetch(a):
@@ -43,7 +50,7 @@ def fetch(a):
         subprocess.run(["tar", "-xzf", packed, "--no-same-owner", "-C", f"{a.folder}/app/es"], check=True)
         os.remove(packed), open(f"{a.folder}/app/es/done", "w").close()
     if not os.environ.get("SIC"):
-        subprocess.run(["blood", "pkg", "fetch"], cwd=SIC, check=True, env={**os.environ, "BLOOD_TOOLCHAIN_AUTO": "1", "BLOOD_CACHE_DIR": f"{a.folder}/blood"})
+        versions().program(SIC, pathlib.Path(a.folder), only_fetch=True)
     if not os.path.exists(f"{a.folder}/shop/questions-{a.products}.json"):
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--target", f"{a.folder}/lib", "pyarrow"], check=True)
         subprocess.run([sys.executable, "-B", f"{HERE}/prepare.py", f"{a.folder}/shop", str(a.products)], check=True, env={**os.environ, "PYTHONPATH": f"{a.folder}/lib"})
@@ -117,15 +124,7 @@ def race(a):
     if program:
         about = {"commit": None}
     else:
-        sys.path.insert(0, SIC + "/conformance/versions")
-        import pathlib, common
-        cache = f"{a.folder}/blood"
-        if os.path.exists(cache) and os.stat(cache).st_uid != os.geteuid():
-            # Blood doesn't use what belongs to somebody else.
-            shutil.copytree(cache, cache + "-own", symlinks=True, dirs_exist_ok=True, copy_function=shutil.copy)
-            cache += "-own"
-        os.environ["BLOOD_CACHE_DIR"] = cache
-        program, about = common.program(SIC, pathlib.Path(a.folder))
+        program, about = versions().program(SIC, pathlib.Path(a.folder))
     groups = limited()
     how = {"commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "limited": groups}
     path = f"{a.folder}/results.jsonl"
