@@ -115,6 +115,17 @@ It asks a network of two servers while the other one has trouble: a wrong key, n
 
 Eight clients search in every way while records come and go, settings change, indexes swap places, dumps and snapshots are made, and other clients vanish halfway. How much there is stays the same, so whatever keeps growing is a leak. Every minute it prints memory, open files, connections, threads, disk and the time of 100 fixed searches, and in the end it compares every document with what was sent. A second server that's left alone gets the same minute of searches at the start and at the end, to tell its age from a busy machine. It works for Meilisearch too.
 
+## Two versions of sic
+
+    versions/searches.py OLD NEW WORK --seeds 1-16
+    versions/kills.py OLD NEW WORK --seeds 1-16
+
+`OLD` and `NEW` are commits, which they build, or paths of programs. They need Blood as [CONTRIBUTING.md](../CONTRIBUTING.md) installs it, git and Python 3.9, `kills.py` a C compiler too. Everything goes into the folder `WORK`. With `--prepare` they only fetch and build, for computers that have no network later on.
+
+`searches.py` puts papers from [OpenAlex](https://openalex.org) into three folders with the old version, starts both on them and compares the answers to the same random searches. `kills.py` has the new version go on with folders that the old one wrote, kills it at a chosen change of a file, before, after or in the middle of it, and looks for documents or answers that changed. Then it damages bytes of files: no document may come back changed without an error.
+
+They write `searches.json` and `kills.json` anew after each round, with every fault and what's needed to see it again, and end with 1 if there's one.
+
 ## Checking the checks
 
 `faulty.py` is Meilisearch with a known fault. All three have to find it:
