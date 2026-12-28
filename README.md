@@ -203,7 +203,7 @@ Elasticsearch wasn't fully warm in two rows, which flatters sic. *As people type
 </details>
 <!-- end -->
 
-With nothing in memory sic is typically faster in eight of ten kinds, but its slow searches take longer in three: as people type them five times as long as with Elasticsearch, as spelled almost three times and with typos more than twice. Two typical times are close to what differs from one pass to the next, with typos and with a filter, so take them as about level.
+With nothing in memory sic is typically faster in eight of ten kinds, but its slow searches take longer in three: by default five times as long as with Elasticsearch, as spelled almost three times and with typos more than twice. Two typical times are close to what differs from one pass to the next, with typos and with a filter, so take them as about level.
 
 Before each question the index's files are dropped from memory. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models, 27 MB here. These times come from 50 searches a kind, and all records by author from 10. Ten of the 460 are left out for both, because something else used the disk, two of them by author. With 1 GB instead of 8, sic takes the same time: at most 4% more typically in every kind but one, a new filter (10.1 instead of 9.6 ms). Elasticsearch wasn't measured with 1 GB.
 
