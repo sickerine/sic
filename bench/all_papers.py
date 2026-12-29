@@ -11,6 +11,9 @@ WORK/manifest.json, so that a later snapshot doesn't mix with this one.
 files say little about all of them. With 5 it's 93 million papers with the same bytes each as all have, and they change five times as fast along the way.
 Files of the snapshot that are in the FOLDER of --files aren't downloaded; with --keep those that are stay there. It has to be on the disk of WORK/papers.
 
+After each group it notes how many papers are in segments of 1.5 million and more, and how many of them sic learned from: that should be all. It stops
+when sic broke down, since it doesn't learn again before it's started anew.
+
 If the disk has less than --room (60) GB left, it loads no further group and goes on as if all were there. If it's stopped, the same command
 goes on: what was downloaded stays, and what sic has taken isn't sent again. Each file of the snapshot has to have as many
 records as its manifest says, or it's fetched again, and in the end the store has to have as many papers as all these files together.
@@ -32,6 +35,8 @@ from large import NEW, OPENALEX, index_settings, program, short, tied, told_load
 from openalex import PLACE, dealt
 
 GROUP = 7_500_000_000
+# From how many documents on a join learns how to pack them, see index/refit.blood.
+LARGE = 1_500_000
 
 
 def groups(files):
@@ -52,8 +57,8 @@ def packed(files):
     return sum(f["meta"]["content_length"] for f in files)
 
 
-def fetch(todo, papers, processes, ahead, kept, keep):
-    """Fills the folder `papers` with one folder for each group, never more than `ahead` besides the one that's being loaded."""
+def fetch(todo, papers, processes, ahead, kept, keep, sample):
+    """Fills the folder `papers` with one folder for each group, never more than `ahead` besides the one that's being loaded, and `sample` with some of each."""
     os.setsid()
     os.nice(10)
     for i, group in todo:
@@ -73,6 +78,8 @@ def fetch(todo, papers, processes, ahead, kept, keep):
         # sic knows an upload by the name of its file.
         for file in coming.iterdir():
             file.rename(coming / f"{i:04}-{file.name}")
+        chance = random.Random(i)
+        (sample / f"{i:04}.ndjson").write_bytes(some(chance.choice(sorted(coming.iterdir())), 1000, chance))
         coming.rename(place)
 
 
@@ -81,6 +88,13 @@ def some(file, count, chance):
     with gzip.open(file) as f:
         lines = f.readlines()
     return b"".join(chance.sample(lines, min(count, len(lines))))
+
+
+def learned(store):
+    """How many papers are in large segments, how many of them a join learned from before it packed them, and how many models there are."""
+    pieces = [p for path in store.glob("data/indexes/*/manifest") for p in json.loads(path.read_bytes()[:-8])["pieces"]]
+    large = [p for p in pieces if p["docs"] >= LARGE]
+    return {"in_large": sum(p["docs"] for p in large), "learned_from": sum(p["docs"] for p in large if p["fitted"]), "models": len({p["model"] for p in pieces})}
 
 
 def main():
@@ -119,7 +133,7 @@ def main():
             if path.suffix == ".new" or int(path.name) < state["loaded"]:
                 shutil.rmtree(path)
         todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
-        fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep))
+        fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample))
         process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores))
         guards = [tied(process.pid)]
         try:
@@ -138,8 +152,6 @@ def main():
                         raise SystemExit("the papers didn't come: the same command tries again")
                     time.sleep(0.2)
                 dealt_out = sorted(glob.glob(f"{here}/*.gz"), key=numbered)
-                chance = random.Random(i)
-                (sample / f"{i:04}.ndjson").write_bytes(some(chance.choice(dealt_out), 1000, chance))
                 load(process, client, dealt_out)
                 with run.lock:
                     state["loaded"], state["files"] = i + 1, state["files"] + len(dealt_out)
@@ -147,7 +159,10 @@ def main():
                     run.save()
                 shutil.rmtree(here)
                 done = [f for g in whole[:i + 1] for f in g]
-                run.note(f"{packed(done) / 1e9:.1f} GB of files", of_all=share(done))
+                run.note(f"{packed(done) / 1e9:.1f} GB of files", of_all=share(done), **learned(store))
+                # Then sic packs all that comes like what it knows, until it's started anew.
+                if run.crashed or "Merging segments:" in (store / "log").read_text(errors="replace"):
+                    raise SystemExit("sic broke down or couldn't join, and may have stopped learning: the same command goes on. WORK/store/log says more until then")
             run.note("all can be searched")
             guards.pop().communicate()
             fetching.join()
@@ -157,7 +172,7 @@ def main():
             if to_merge(client):
                 raise SystemExit("sic doesn't finish joining: the same command tries again")
             found = {"written by": short(known), "documents": client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"], "bytes": disk(str(store)),
-                     "segments": len(glob.glob(f"{store}/data/indexes/*/*.seg")), "records": sum(map(counted, whole[:state["loaded"]]))}
+                     "segments": len(glob.glob(f"{store}/data/indexes/*/*.seg")), "records": sum(map(counted, whole[:state["loaded"]])), **learned(store)}
             of_all = share([f for g in whole[:state["loaded"]] for f in g])
         finally:
             run.end()
@@ -169,7 +184,8 @@ def main():
             guards[0].kill(), guards[0].communicate()
             stop(process)
         write(rested, json.dumps(found))
-        write(work / "load.txt", told_load(found, state, state["files"], state["packed"], cores) + f"\n\nat rest, for the whole snapshot by the bytes of its files: {found['bytes'] * of_all / 1e9:.0f} GB\n" + (
+        write(work / "load.txt", told_load(found, state, state["files"], state["packed"], cores) + f"\n\nat rest, for the whole snapshot by the bytes of its files: {found['bytes'] * of_all / 1e9:.0f} GB\n"
+            f"learned from {found['learned_from'] / 1e6:.1f} of {found['in_large'] / 1e6:.1f} million papers in large segments, {found['models']} models\n" + (
             "as many papers as the snapshot's list says\n" if found["documents"] == found["records"] else f"PAPERS MISSING: the snapshot's list says {found['records']:,}\n"))
     print((work / "load.txt").read_text(), flush=True)
 
