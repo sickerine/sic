@@ -10,8 +10,11 @@ only the points that weren't there for the one before, of the others all. A poin
 - Mended in 0.1.0-nightly.13: if the server was killed and started again, and the power went soon after, a document could be lost although its upload had been accepted (202). In a test that simulated this 64 times, 0.1.0-nightly.12 lost a document in 17 of them, and 0.1.0-nightly.13 in none. Earlier nightlies start the same way as 0.1.0-nightly.12.
 - Mended in 0.1.0-nightly.15: `_geoRadius` could miss documents whose longitude is outside -180 to 180 or whose latitude is outside -90 to 90, and a sort by distance could leave them off the first page.
 - Mended in 0.1.0-nightly.15: if the disk reported an error although it had written the end of a batch, and refused to have it erased as well, that end could stay in the log behind later records. If their lengths happened to match, the next start read it, and tasks could say `succeeded` while their documents were missing. Now the next write to the log clears it. We found this by reading and haven't seen it happen.
+- Uploads of a few thousand short records can be searched sooner since 0.1.0-nightly.18: 5,000 film titles after 34 ms instead of 69, and 10,000 after 56 ms instead of 86. Of the older nightlies, 0.1.0-nightly.16 and later ones open what this one has written. We haven't tried earlier ones.
 
 ## What got slower
+
+- Such uploads go through the log first since 0.1.0-nightly.18, and so are written twice: sending the same 5,000 film titles again writes 0.43 MB instead of 0.21. The log can grow to about 19 MB while uploads keep coming, where it stayed under 2 MB. About five seconds after the last upload it's small again.
 
 ## Known faults
 
