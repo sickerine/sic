@@ -278,9 +278,6 @@ class Elastic(Elasticsearch):
             return took
         return ask
 
-    def prepare(self):
-        pass
-
 
 class Plain(Elastic):
     kind = "plain"
@@ -340,11 +337,6 @@ class Ours(Sic):
     def store(self):
         return next(d for d, _, files in os.walk(self.data) if "manifest" in files)
 
-    def prepare(self):
-        """Lengths and block maxima, which the index doesn't hold yet. They count as part of its files."""
-        if not os.path.exists(self.data + "/side"):
-            subprocess.run([LUCENE, "prepare", self.store(), self.data + "/side"], check=True)
-
     def filter(self, q):
         return " AND ".join(f"{f} {v[0]} TO {v[1]}" if op == "TO" else f"{f} {op} {json.dumps(v)}" for f, op, v in q["filter"])
 
@@ -368,7 +360,7 @@ class Ours(Sic):
 
     def program_asker(self):
         """Starts the program, which answers one question at a time. Asking returns the answer and the time until it was there."""
-        p = subprocess.Popen([LUCENE, "answer", self.store(), self.data + "/side", json.dumps(FILTERABLE)], stdin=subprocess.PIPE,
+        p = subprocess.Popen([LUCENE, "answer", self.store(), json.dumps(FILTERABLE)], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True, preexec_fn=self.group.enter)
         p.stdout.readline()
 
@@ -415,7 +407,6 @@ def load(side, files):
                 "usage": side.http.ask("POST", "/docs/_disk_usage?run_expensive_tasks=true")["docs"]}
     over.set()
     out |= {"disk_peak": peak[0], **{k + "_used": v for k, v in side.stop().items()}}
-    side.prepare()
     keep(side.kind, marked(side, {f"load {len(files)} files, {CLIENTS} clients, {BULK >> 20} MB, heap {HEAP} {os.environ.get('SETTINGS', '')}".strip(): out}))
     print(json.dumps({k: v for k, v in out.items() if k != "usage"}))
 
@@ -485,7 +476,6 @@ def summary(times):
 
 
 def begin(side):
-    side.prepare()
     side.start()
     floor = []
     for _ in range(500):

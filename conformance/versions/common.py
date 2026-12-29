@@ -30,10 +30,10 @@ def seeds(text):
     return range(int(first), int(last or first) + 1)
 
 
-def options(description, epilog=None):
-    p = argparse.ArgumentParser(description=description, epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("old", help="a commit of this repository, a folder with a commit checked out, or the path of a server program, whose name may be its commit")
-    p.add_argument("new", help="the same for the version that's looked at")
+def options(description, *programs):
+    p = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in programs:
+        p.add_argument(name, help="a commit of this repository, a folder with a commit checked out, or the path of a server program, whose name may be its commit")
     p.add_argument("work", type=Path, help="a folder for programs, stores and the summary; what's there already is used again")
     p.add_argument("--seeds", type=seeds, default=seeds("1-16"), help="FIRST-LAST, 1-16 if left out")
     p.add_argument("--jobs", type=int, default=max(1, len(os.sched_getaffinity(0)) // 2), help="how many seeds at a time, half the cores if left out")
@@ -250,10 +250,10 @@ def told(summary):
 
 
 def work_through(args, name, head, tasks, one):
-    """Runs one(*task) for all, some at a time, and writes WORK/NAME-OLD-NEW.json and the same as a short .txt anew after each, so that a
+    """Runs one(*task) for all, some at a time, and writes WORK/NAME-VERSIONS.json and the same as a short .txt anew after each, so that a
     job which is cut short leaves what it has, and goes on there when it's started again. A result has `counts`, `faults` and `notes`,
     and may have `lines`, which are added to a .jsonl."""
-    out, began = args.work / f"{name}-{short(head['old'])}-{short(head['new'])}", time.time()
+    out, began = args.work / "-".join([name, *(short(about) for about in head.values() if isinstance(about, dict))]), time.time()
     summary = {**head, "rounds": [], "done": "", "seconds": 0, "counts": {}, "faults": [], "notes": []}
     if Path(f"{out}.json").exists():
         was = json.loads(Path(f"{out}.json").read_text())

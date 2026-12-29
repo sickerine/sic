@@ -468,9 +468,10 @@ The lists beside exact vectors (near.blood) end with one too, but it only shows 
 to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
 change a score, because those come from the vectors in the segment, and a join makes the lists anew.
 
-The last eight bytes of each segment are `SIC.S9.6` for string keys and `SIC.N9.6` for numeric keys.
-Both the batch writer and the join use these formats. If the index uses a different
-format, start with an empty folder and load the documents again.
+One number says how all files of a folder are written, `FORMAT` in [manifest.blood](manifest.blood). It goes up with every
+change to a file that the version before can't read, and is in the file `VERSION`, in the title of the log and in the checksum of a
+manifest. A folder, a snapshot or an index with another number isn't opened, and the documents have to be loaded again. The
+titles within the files only tell what kind they are: a segment ends in `SIC.S9.6`, or in `SIC.N9.6` if its keys are numbers.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
