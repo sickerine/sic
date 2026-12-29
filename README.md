@@ -36,12 +36,12 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 | Small and fast, 10.3 million papers | now | goal | still to go |
 |---|---:|---:|---:|
-| on disk per paper | 632 bytes | 400 bytes | 1.6× smaller |
-| a typical search | 12 ms | 3 ms | 3.9× faster |
-| a slow search³ | 77 ms | 15 ms | 5.1× faster |
-| a typical search, nothing in memory | 193 ms | 25 ms | 7.7× faster |
-| 16 clients at once | 733 a second | 5,000 a second | 6.8× more |
-| processor time to load them | 1,541 s | 700 s | 2.2× less |
+| on disk per paper | 536 bytes | 400 bytes | 1.3× smaller |
+| a typical search | 11 ms | 3 ms | 3.6× faster |
+| a slow search³ | 54 ms | 15 ms | 3.6× faster |
+| a typical search, nothing in memory | 51 ms | 25 ms | 2.1× faster |
+| 16 clients at once | 1,485 a second | 5,000 a second | 3.4× more |
+| processor time to load them⁵ | 1,056 s | 700 s | 1.5× less |
 | a typical search after deleting 1.7%⁴ | 9% slower | 10% slower at most | reached |
 | a question to `/ask` after deleting 1.7%⁴ | 14% slower | 10% slower at most | 1.04× faster |
 
@@ -57,7 +57,8 @@ All of OpenAlex, with all fields, would take about 375 GB. That's an estimate fr
 - ² Many features at once, on a million books, with sic c2b819ed. None is wrong: in the other 3 Meilisearch is the slow one, so that there's no whole answer to compare with.
 - ³ 95 of 100 take less. These are searches asked for the first time, on one core.
 - ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. `/ask` is in the next row, and exact words are 17% slower in the middle but 2% on average. For both rows hundreds of questions were asked once each, of a server started anew for every hundred or so, which is the harder case: asked again, a question to `/ask` costs 1% more.
-- **Which sic was measured.** Meilisearch's own tests and those of its SDK: b03da3a4. Hard searches: c2b819ed. On disk per paper, and a typical search with nothing in memory: f4f8447a. A typical and a slow search: a9515caa. Processor time to load: a trial build on 2b9a23b, a commit that today's history doesn't have. After deleting: c9d9038f. 16 clients: version not recorded. 50 million papers: loaded with 1d515d00, searched with 51c272d6.
+- ⁵ On 8 cores with 16 threads, 8 uploads at once.
+- **Which sic was measured.** Meilisearch's own tests and those of its SDK: b03da3a4. Hard searches: c2b819ed. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6.
 
 ## What each can do
 
