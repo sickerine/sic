@@ -80,9 +80,6 @@ class Copy(Ours):
         super(Ours, self).__init__("openalex", folder)
         self.command += options
 
-    def prepare(self):
-        pass
-
     def send(self, http, row, method, path, body):
         """Remembers which answers may have been cut short. Neither sic nor Meilisearch says that a search ran out of time, but then
         it took at least as long as the index allows. A whole answer that took as long counts too. /ask has no limit for words."""
@@ -137,7 +134,6 @@ class Copy(Ours):
             began = machine.now()
             self.http.ask("POST", "/indexes/docs/ask", {"q": "a", "wordForms": False})
             out["first question"] = machine.now() - began
-            out["its files"] = sum(size for path, size in machine.sizes(self.files()).items() if path.endswith(".ask"))
         keep(called, "settings", marked(self, {name: out}))
         self.stop()
 
@@ -162,7 +158,7 @@ def measured(side, called, rows, asked):
         print("==", called, how, flush=True)
         cut()
         try:
-            keep(called, how, marked(side, getattr(race, how)(side, asked[:200])))
+            keep(called, how, marked(side, getattr(race, how)(side, asked)))
         finally:
             side.stop()
         if times := cut():
@@ -207,13 +203,13 @@ def main(called, folder=None):
     asked = json.load(open(WORK + "/questions.json"))
     theirs = Theirs() if os.path.exists(f"{WORK}/plain/data") else None
     if called == "elasticsearch":
-        return measured(theirs, called, ROWS, asked)
+        return measured(theirs, called, ROWS, asked[:200])
     shutil.rmtree(folder, ignore_errors=True)
     shutil.copytree(f"{WORK}/sic", folder + "/sic", ignore=shutil.ignore_patterns("side"))
     for name, settings, rows in SIC:
         ours = Copy(folder + "/sic", *(["--experimental-ask"] if name.startswith("ask") else []))
         ours.arrange(called, name, settings)
-        measured(ours, called, rows, asked)
+        measured(ours, called, rows, asked[:200])
         for row in rows:
             if row not in RACE or row.startswith("ask") and ROWS[row]["total"]:
                 totals(ours, theirs, called, row, asked)
