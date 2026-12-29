@@ -20,6 +20,15 @@ class Replay(unittest.TestCase):
 
 
 class KnownDifferences(unittest.TestCase):
+    def test_reused_null(self):
+        steps = json.loads(Path(__file__).with_name("filter").joinpath("stale-null.json").read_text())
+        missing = [("body.results[0]", {"id": 2}, "<missing>"), ("body.total", 1, 0)]
+        self.assertIsNotNone(known(steps, missing))
+        for i in range(len(steps)):
+            self.assertIsNone(known(steps[:i] + steps[i + 1:], missing))
+        self.assertIsNone(known(steps, [("body.results[0]", {"id": 2, "genre": None}, "<missing>"), missing[1]]))
+        self.assertIsNone(known(steps, [("body.results[0]", "<missing>", {"id": 2}), ("body.total", 0, 1)]))
+
     def test_hybrid_retry(self):
         step = {"method": "POST", "path": "/indexes/a/search", "body": {"q": "moon", "hybrid": {"semanticRatio": 0.2}}}
 
