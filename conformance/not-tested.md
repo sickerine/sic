@@ -9,7 +9,7 @@ Meilisearch 1.60.1 itself gets 100% of what's counted. This is what isn't counte
 | Tests | Reason |
 |---|---|
 | `upgrade::` | Opens databases written by older Meilisearch versions. |
-| `search::search_queue::` | Takes and drops permits of the queue for searches in a set order, as a library. What a client sees of it, a 503 when too many searches wait, has no test. |
+| `search::search_queue::` | Takes and drops permits of the queue for searches in a set order, as a library. [The server tests](../server/line_tests.blood) check which clients get 503, the retry delay and the error code. |
 | `milli::search::query_criteria::criteria_ascdesc` | Its documents have no `id`, so nothing gets indexed and nothing is tested. |
 
 Meilisearch's authors have switched off nine more (`#[ignore]`): `settings::vectors::bad_parameters` and `bad_parameters_2`, `vector::fragments::set_fragments_then_document_template`, `search::errors::search_with_personalization_invalid_api_key` `dynamic_search_rules::search_distinct_deduplicates_pinned_documents`, and of `search::multi::proxy`: `error_remote_404`, `error_remote_does_not_answer`, `error_remote_timeout` and `remote_search_distinct_deduplicates_pinned_documents`. Those four fail against Meilisearch too, two of them because they expect the network as an older version showed it. sic gives the same answers as Meilisearch where they stop.
