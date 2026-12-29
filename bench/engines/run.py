@@ -164,6 +164,8 @@ def main():
     engine = kind(a.set, folder)
 
     def save():
+        if engine.version != result.setdefault("version", engine.version):
+            sys.exit(f"{path} is of {result['version']}, this is {engine.version}")
         json.dump(result, open(path, "w"), indent=1)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     try:

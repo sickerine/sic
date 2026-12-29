@@ -1,8 +1,8 @@
 """Gives a process its own control group on Linux, to limit its memory and see what it used, and takes files out of the cache.
 
-Needs root and control groups of version 2. Which cores it gets is up to `taskset` around everything.
+Needs root and control groups of version 2. With LOOSE=1 it needs neither, but then nothing limits the memory. Which cores it gets is up to `taskset` around everything.
 """
-import ctypes, os, re, threading, time
+import ctypes, os, re, signal, threading, time
 
 MEMORY = int(os.environ.get("MEMORY", 8 << 30))
 FEW = 1 << 17  # bytes of an index that a server may always have in use
@@ -87,6 +87,75 @@ class Group:
                 return os.rmdir(self.path)
             except OSError:
                 time.sleep(0.01)
+
+
+class Loose:
+    """Does what Group does where control groups can't be made: sessions of its own, whose processes are looked up. No limits, and
+    nothing about reads."""
+
+    def __init__(self, name):
+        self.born, self.tell = os.pipe()
+        os.set_blocking(self.born, False)
+        self.sessions, self.peak, self.over, self.one = set(), 0, False, threading.Lock()
+        threading.Thread(target=self.follow, daemon=True).start()
+
+    def enter(self):
+        os.setsid()
+        os.write(self.tell, b"%d " % os.getpid())
+
+    def stats(self):
+        """What /proc says of each process: its number, and its time with that of the children it waited for."""
+        with self.one:
+            try:
+                self.sessions |= set(map(int, os.read(self.born, 4096).split()))
+            except BlockingIOError:
+                pass
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                x = open(f"/proc/{pid}/stat").read().rpartition(")")[2].split()
+            except OSError:
+                continue
+            if int(x[3]) in self.sessions and x[0] not in "ZX":
+                yield int(pid), sum(map(int, x[11:15])) / os.sysconf("SC_CLK_TCK")
+
+    def processes(self):
+        return [pid for pid, _ in self.stats()]
+
+    def cpu(self):
+        return sum(t for _, t in self.stats())
+
+    def look(self):
+        now_ = 0
+        for pid in self.processes():
+            try:
+                now_ += sum(int(line.split()[1]) << 10 for line in open(f"/proc/{pid}/status") if line.startswith(("RssAnon", "RssShmem")))
+            except OSError:
+                pass
+        self.peak = max(self.peak, now_)
+
+    def follow(self):
+        while not self.over:
+            self.look()
+            time.sleep(0.5)
+
+    def result(self):
+        self.look()
+        return {"cpu": self.cpu(), "peak": self.peak, "resident": self.peak}
+
+    def close(self):
+        self.over = True
+        while left := self.processes():
+            for pid in left:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.01)
+        os.close(self.tell)
+
+
+if os.environ.get("LOOSE"):
+    Group = Loose
 
 
 def files(folder):
