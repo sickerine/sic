@@ -232,7 +232,7 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
             if settings.limits(q) { docs[row.row].mention(p, mut there) }
         }
         // The bucket is left as it is when time runs out here, as it is when that happens between two rules.
-        if !page.pairs.see(s, p, settings, q, move visible, page.start, .Some(move there)) { let _ = page.expired(settings); page.tied(s, q, docs, rows, true, details); return .None }
+        if !page.pairs.see(s, p, settings, q, move visible, there, page.start) { let _ = page.expired(settings); page.tied(s, q, docs, rows, true, details); return .None }
         page.pairs.start(p, graph)
     }
     let attribute = rule == "proximity" && settings.by_attribute
@@ -327,6 +327,7 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
         // Sorting changes no score.
         if q.threshold is .Some(least) && !sort && score(details) < least {
             if page.replay { for row in group { let _ = page.removed.insert(docs[row.row].id) } }
+            if page.upto != 0 { for row in group { page.done.push(docs[row.row].id) } }
             page.answer.total -= group.len()
         } else {
             let next: Option<Graph> = .None
@@ -389,13 +390,40 @@ fn Page.late<S: ?Discard + Source>(mut page: Page, s: S, q: Query, known: [Known
 }
 
 /// What a way that gave up had found by then, for when the next one runs out of time.
-struct Given { best: Option<Answer> = .None }
+struct Given {
+    best: Option<Answer> = .None
+    /// With a threshold: the hits that reach it whatever else is found, up to where that isn't known, and all of these and those before
+    /// the page.
+    sure: Option<(Answer, Vec<u32>)> = .None
+}
 
 fn Given.keep(mut given: Given, settings: Settings, q: Query, move answer: Answer) { given.best = .Some(given.join(settings, q, answer)) }
+
+/// Remembers which of these are sure to be hits. They're the first by a search without the threshold, ranked as far as there was time.
+/// Without `through` one that falls short ends them, as others may come in then. What some rules didn't get to has the least score that
+/// it can have.
+fn Given.reach<S: ?Discard + Source>(mut given: Given, s: S, settings: Settings, q: Query, hits: [Hit], threshold: f64, through: bool) {
+    let page = Page.new(s, q, settings.maximum)
+    for h in hits {
+        if page.full(q) { break }
+        if h.score >= threshold { page.put(h.clone()) } else if !through { break }
+    }
+    if given.sure is .Some((_, ids)) && ids.len() >= page.taken.len() { return }
+    page.answer.total = std.num.min(page.visited, settings.maximum)
+    page.answer.degraded = true
+    given.sure = .Some((page.answer, page.taken))
+}
+
+/// What was sure to reach the threshold, if this one was cut short with fewer.
+fn Given.more(given: Given, answer: Answer) -> Option<(Answer, Vec<u32>)> {
+    let .Some((before, ids)) = given.sure else { return .None }
+    if answer.degraded && ids.len() > answer.total { .Some((before.clone(), ids.clone())) } else { .None }
+}
 
 /// If the answer was cut short, the best of both. With `distinct` or a threshold a page says too little about which hits belong on it, and
 /// after an offset too little about those before it.
 fn Given.join(given: Given, settings: Settings, q: Query, move answer: Answer) -> Answer {
+    if given.more(answer) is .Some((sure, _)) { return sure }
     let .Some(before) = given.best else { return answer }
     if !answer.degraded || q.offset != 0 || q.page.is_some() || q.distinct.is_some() || q.threshold.is_some() || !q.sort.is_empty() ||
         settings.rules.any({ rule => rule.contains(":") }) { return answer }
@@ -448,11 +476,15 @@ fn Settings.ends(settings: Settings, start: u64) -> u64 {
     std.u64.saturating_add(start, std.u64.saturating_mul(ms, 1000000))
 }
 
-// Which word goes first makes no difference to a single one, so there it's as good as the usual strategy, which has more shortcuts.
-fn Query.alone(q: Query, parsed: Parsed) -> Option<Query> {
-    if q.strategy != "frequency" || parsed.parts.len() != 1 { return .None }
+// The same question asked in a way that has more shortcuts. Which word goes first makes no difference to a single one, so there the usual
+// strategy is as good. And `distinct` changes nothing where no two documents share a value.
+fn Query.simpler<S: ?Discard + Source>(q: Query, s: S, parsed: Parsed) -> Option<Query> {
+    let alone = q.strategy == "frequency" && parsed.parts.len() == 1
+    let apart = if q.distinct is .Some(field) && Source.disk(s) is .Some(disk) { sic.filter.own_values(disk, field) } else { false }
+    if !alone && !apart { return .None }
     let same = q.clone()
-    same.strategy = "last"
+    if alone { same.strategy = "last" }
+    if apart { same.distinct = .None }
     .Some(same)
 }
 
@@ -486,12 +518,45 @@ fn Answer.counted(move a: Answer, least: f64, before: u64) -> Answer {
     a
 }
 
+/// How many documents more than the page takes are ranked if time ran out before one was found that reaches the threshold.
+const SPARE: u64 = 128
+
+/// What finds the first documents that have all words as they are, if time ran out before any was found that reaches the threshold.
+/// They're so few that ranking them takes next to nothing. Without any time at all nothing counts, as in Meilisearch.
+fn Answer.spare<S: ?Discard + Source>(a: Answer, s: S, settings: Settings, q: Query, parsed: Parsed, start: u64) -> Option<sic.filter.Finder> {
+    if !a.degraded || !a.hits.is_empty() || (q.threshold ?? 0.0) <= 0.0 || settings.cutoff_ms == .Some(0) || parsed.parts.is_empty() { return .None }
+    let .Some(disk) = Source.disk(s) else { return .None }
+    let page = Page.new(s, q, settings.maximum)
+    if page.limit == 0 { return .None }
+    let plain = settings.clone()
+    plain.typos = false
+    plain.maximum = 0
+    let whole = q.clone()
+    whole.strategy = "all"
+    let (_, ids) = matches(s, disk, plain, whole, start, std.num.min(page.offset + page.limit, 1024) + SPARE)
+    if ids.is_empty() { .None } else { .Some(sic.filter.Finder.of(disk, ids)) }
+}
+
 fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) -> Answer { run_helped(s, settings, q, capacity, nobody) }
 
 fn run_helped<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Answer {
     let start = settings.begin(q.started)
     let parsed = parse(Source.splitter(s), q, settings)
-    if q.alone(parsed) is .Some(same) { return run(s, settings, same, capacity) }
+    let answer = run_parsed(s, settings, q, parsed.clone(), capacity, start, help)
+    if answer.spare(s, settings, q, parsed, start) is .Some(only) && Source.disk(s) is .Some(disk) {
+        let some: Only<S> = Only { all: s, disk, only, alone: true }
+        let calm = settings.clone()
+        calm.cutoff_ms = .None
+        // What's excluded isn't among these.
+        parsed.struck = std.mem.replace(mut parsed.negatives, [])
+        answer = run_words(some, calm, q, parsed, capacity, start, nobody)
+        answer.degraded = true
+    }
+    answer
+}
+
+fn run_parsed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, move parsed: Parsed, capacity: u64, start: u64, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Answer {
+    if q.simpler(s, parsed) is .Some(same) { return run(s, settings, same, capacity) }
     if q.unbounded(s, settings, parsed) is .Some(same) {
         same.started = .Some(start)
         let answer = run(s, settings, same, capacity)
@@ -529,13 +594,15 @@ fn run_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: P
 /// The answer if it takes no more than the first documents, or little else.
 fn quickly<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, mut given: Given, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Option<Answer> {
     if ready(s, settings, q, parsed, capacity, start, mut given, help) is .Some(answer) { return .Some(answer) }
-    if passing(s, settings, q, parsed, capacity, start) is .Some((answer, _, _)) { .Some(answer) } else { .None }
+    if passing(s, settings, q, parsed, capacity, start, mut given) is .Some((answer, _, _)) { .Some(answer) } else { .None }
 }
 
 fn slowly<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, mut given: Given) -> Answer {
     if q.threshold.is_none() && q.distinct.is_none() && Page.new(s, q, settings.maximum).limit == 0 && Source.disk(s) is .Some(disk) {
         return Answer { total: std.num.min(count_of(found(s, disk, settings, q, parsed, start)), settings.maximum) }
     }
+    // By now many are known to reach a threshold.
+    if q.threshold.is_some() && !settings.over(start) && by_column(s, settings, q, parsed, capacity, start, false, mut given) is .Some((answer, _)) { return given.join(settings, q, answer) }
     given.join(settings, q, last_resort(s, settings, q, parsed, capacity, start).execute(s, settings, q))
 }
 
@@ -555,18 +622,17 @@ fn ready<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
 /// that are tried. All ways that rank are tried here or after asking `Settings.over`: once time is up another one would only rank again what
 /// this one gave up, so then it's up to the last resort, which ranks nothing.
 fn each_way<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, all: bool, mut given: Given, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Option<(Answer, Option<sic.filter.Finder>)> {
-    for way in 0..9u64 {
+    for way in 0..8u64 {
         // Listing takes no longer than the last resort.
         if way != 0 && settings.over(start) { return .None }
         let found: Option<(Answer, Option<sic.filter.Finder>)> = match way {
             0 => listed(s, settings, q, parsed, start, all)
             1 => if all { .None } else { alone(all_typed(s, settings, q, parsed, capacity, start, mut given)) }
             2 => ranked_first(s, settings, q, parsed, start, all)
-            3 => by_column(s, settings, q, parsed, capacity, start, all, mut given)
-            4 => unlike(s, settings, q, parsed, capacity, start, all)
-            5 => apart_by_level(s, settings, q, parsed, capacity, start, all)
-            6 => run_out(s, settings, q, parsed, start, all)
-            7 => if all { .None } else { alone(by_group(s, settings, q, parsed, capacity, start, Worth {})) }
+            3 => by_column(s, settings, q, parsed, capacity, start, all, mut given, !all)
+            4 => one_of_each(s, settings, q, parsed, capacity, start, all)
+            5 => run_out(s, settings, q, parsed, start, all)
+            6 => if all { .None } else { alone(by_group(s, settings, q, parsed, capacity, start, Worth {})) }
             _ => if all { .None } else { alone(quick(s, settings, q, parsed, capacity, start, mut given, help)) }
         }
         if found is .Some((_, which)) && (!all || which.is_some()) { return found }
@@ -643,7 +709,7 @@ fn reached<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         once.per_page = .None
         once.offset = page.offset
         once.limit = page.limit
-        let .Some((answer, _, _)) = passing(both, settings, once, parsed, capacity, start) else { return .None }
+        let .Some((answer, _, _)) = passing(both, settings, once, parsed, capacity, start, mut Given {}) else { return .None }
         if !places.is_empty() && !apart(s, places, members_of(found(s, disk, settings, q, parsed, start)), answer.hits) { return .None }
         answer.total = std.num.min(ids.len(), settings.maximum)
         return .Some((answer, .Some(sic.filter.Finder.of(disk, ids))))
@@ -710,8 +776,9 @@ fn loses<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
 }
 
 /// The answer with a threshold, if enough of the first documents reach it. Those before the last hit that don't are left out of
-/// the total and come with it. If all that reach it were gone through, these come as well, between the two.
-fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Option<(Answer, Option<Vec<u32>>, Vec<u32>)> {
+/// the total and come with it. If all that reach it were gone through, these come as well, between the two. Otherwise those that are sure
+/// to are kept in `given`.
+fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, mut given: Given) -> Option<(Answer, Option<Vec<u32>>, Vec<u32>)> {
     let .Some(threshold) = q.threshold else { return .None }
     // What time cuts off isn't known to reach it.
     if settings.over(start) { return .None }
@@ -775,6 +842,8 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         // After a page with a number the rest shows each value once, too.
         if q.distinct.is_some() && page.exhaustive && !page.whole { plain.page = .Some(1); plain.per_page = .Some(limit) }
         let .Some(answer) = ready(s, more, plain, parsed, capacity, start, mut Given {}, nobody) else { return .None }
+        // These are how the whole answer begins, even if there's no time for the rest.
+        given.reach(s, settings, q, answer.hits, threshold, sorted && !every)
         if answer.degraded { return .None }
         let low: Vec<u32> = []
         for h in answer.hits {
@@ -887,7 +956,24 @@ pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: 
     }
     let start = settings.begin(q.started)
     let parsed = parse(Source.splitter(s), q, settings)
-    if q.alone(parsed) is .Some(same) { return matching(s, settings, same, emit) }
+    if q.simpler(s, parsed) is .Some(same) { return matching(s, settings, same, emit) }
+    let (answer, found) = matching_parsed(s, settings, q, parsed.clone(), start, emit)
+    // If any had been emitted, they'd count.
+    if answer.total == 0 && answer.spare(s, settings, q, parsed, start) is .Some(only) && Source.disk(s) is .Some(disk) {
+        let some: Only<S> = Only { all: s, disk, only, alone: true }
+        let calm = settings.clone()
+        calm.cutoff_ms = .None
+        // What's excluded isn't among these.
+        parsed.struck = std.mem.replace(mut parsed.negatives, [])
+        let (more, these) = matching_most(some, calm, q, parsed, start, emit)
+        more.degraded = true
+        return (more, these)
+    }
+    (answer, found)
+}
+
+fn matching_parsed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, move parsed: Parsed, start: u64,
+    emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
     if !parsed.negatives.is_empty() && Source.disk(s) is .Some(disk) {
         let kept: Only<S> = Only { all: s, disk, only: parsed.spared(disk, settings, q) }
         parsed.struck = std.mem.replace(mut parsed.negatives, [])
@@ -919,7 +1005,8 @@ fn matching_most<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parse
 fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64,
     emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
     if reached(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(only))) { return (answer, .Some(only)) }
-    if q.threshold.is_some() && Source.disk(s) is .Some(disk) && passing(s, settings, q, parsed, 4096, start) is .Some((answer, every, low)) {
+    let given = Given {}
+    if q.threshold.is_some() && Source.disk(s) is .Some(disk) && passing(s, settings, q, parsed, 4096, start, mut given) is .Some((answer, every, low)) {
         if every is .Some(ids) { return (answer, .Some(sic.filter.Finder.of(disk, ids))) }
         if Page.new(s, q, settings.maximum).whole {
             if reaching(s, disk, settings, q, parsed, q.threshold ?? 0.0, start) is .Some((_, ids, _)) { return (answer, .Some(sic.filter.Finder.of(disk, ids))) }
@@ -947,7 +1034,13 @@ fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parse
         let some: Only<S> = Only { all: s, disk, only: all.clone() }
         return (run_words(some, settings, q, parsed, 4096, start, nobody), .Some(all))
     }
-    (matching_words(s, settings, q, parsed, start, emit), .None)
+    if given.sure.is_none() { return (matching_words(s, settings, q, parsed, start, emit), .None) }
+    // What's been emitted can't be taken back.
+    let windows = Vec.filled<Vec<u32>>(Source.windows(s), [])
+    let answer = matching_words(s, settings, q, parsed, start) { w, ids => for id in ids { windows[(w.start >> 16).to_u64()].push(id) } }
+    if given.more(answer) is .Some((sure, ids)) && Source.disk(s) is .Some(disk) { return (sure, .Some(sic.filter.Finder.of(disk, ids))) }
+    for n in 0..windows.len() { if !windows[n].is_empty() { emit(sic.index.Window.new(n), windows[n]) } }
+    (answer, .None)
 }
 
 /// Whether a word stands for several others together. Sets find these too, but only reading documents tells how near they are.
@@ -962,6 +1055,7 @@ fn matching_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, pars
     if !order.is_empty() && Source.disk(s) is .Some(disk) {
         let p = prepared(s, settings, parsed, Plan {}, true)
         if p.loose(settings) || (parsed.uses_synonyms(settings) && !p.simple_synonyms(settings, q)) {
+            if level_job(s, disk, settings, q, parsed, 4096, start, false, .Some(move p)) is .Some(job) && job.outright(s, disk, settings, q, true, emit) is .Some(answer) { return answer }
             return from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).collect(s, settings, q, true, emit)
         }
         let job = bucket_plan(s, disk, settings, q, move p, order, 4096, start)

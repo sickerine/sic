@@ -92,10 +92,10 @@ class Client:
             raise SystemExit(f"task failed: {state['error']}")
 
 
-def create(client, settings):
-    """Makes the index that every measurement here uses."""
-    client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
-    client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(settings))["taskUid"])
+def create(client, settings, name="docs"):
+    """Makes the index that every measurement here uses, or another one."""
+    client.wait(client.ask("POST", "/indexes", json.dumps({"uid": name, "primaryKey": "id"}))["taskUid"])
+    client.wait(client.ask("PATCH", f"/indexes/{name}/settings", json.dumps(settings))["taskUid"])
 
 
 def start(server, folder, *options):
