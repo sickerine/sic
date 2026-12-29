@@ -63,7 +63,8 @@ class Engine:
         os.makedirs(folder, exist_ok=True)
         command = [str(binary), "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics"]
         command += ["--db-path", f"{folder}/data", "--dump-dir", f"{folder}/dumps", "--snapshot-dir", f"{folder}/snapshots"]
-        command += ["--max-indexing-threads", "2", *options]
+        # Two threads load, so that many servers can run side by side. Whoever measures loads has to say how many.
+        command += [*([] if "--max-indexing-threads" in options else ["--max-indexing-threads", "2"]), *options]
         with open(f"{folder}/log", "ab") as log:
             self.process = spawn(command, stdout=log, stderr=log)
         until = time.monotonic() + 20
