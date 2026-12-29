@@ -3,11 +3,15 @@ namespace sic.tasks
 // The log is one file that everything the engine knows can be rebuilt from, apart from the indexes
 // themselves. It only grows, until `rewrite` replaces it with what still counts.
 //
-//   frame    u32 length of the record, u64 hash of the record, the record
+//   title    `TITLE`, u64 the log's mark, u64 hash of both
+//   frame    u32 length of the record, u64 hash of the record xor the mark, the record
 //   record   a byte that tells which, then its fields; numbers are little endian, texts have their
 //            length in front as u32
 //
 // The file begins with `TITLE`, by which a snapshot of another version is known too.
+// The mark is a random number that a log keeps when it's written anew. Without it somebody could send a document with the
+// bytes of a frame in it, which would count as one if a crash tears the record that the document is in.
+// The title is safe before the first frame is written. So if it isn't whole, there was nothing yet or the file is damaged.
 //
 // What a crash left at the end without being whole is cut off when the file is opened, and so are the zeros
 // that the file has behind the last record while it's in use. Only what was never synced may be cut, so syncs
@@ -25,13 +29,18 @@ const HEAD: u64 = 12
 
 const TITLE: str = "sic log${sic.index.FORMAT}"
 
+/// Where the first frame is.
+const START: u64 = TITLE.len() + 16
+
 const SAFE: u8 = 6
 const VOID: u8 = 7
 
 /// The file, open for appending.
 linear struct Log {
     priv fd: std.os.Fd
-    /// Where the first frame is, or 0 if there's no title yet.
+    /// What's mixed into the hashes.
+    mark: u64
+    /// Where the first frame is, or 0 as long as the file has no title.
     start: u64
     /// Where the next frame goes.
     end: u64
@@ -67,32 +76,79 @@ const KEPT_LAST: u64 = 192 << 10
 /// How data of the log is made safe. What `.Ordered` does is enough on Linux, where it leaves out the time of the change.
 priv const HOW: std.os.SyncMode = if std.os.linux() { .Ordered } else { .Stable }
 
-/// Opens the file at `path`, which is called `shown` if it's refused.
-fn Log.open(path: str, shown: Option<str> = .None) -> Log needs { std.sys.Fs } fails { Error } {
+/// A mark for a new log that nobody can guess.
+fn new_mark() -> u64 needs { std.sys.Random } fails { Error } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(8) catch { _ => fail internal("No random numbers.") }
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+/// What a log with this mark begins with.
+fn title_of(mark: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(START)
+    b.push_str(TITLE)
+    b.push_u64_le(mark)
+    b.push_u64_le(std.hash.wyhash(b, START))
+    b
+}
+
+/// Opens the file at `path`, which is called `shown` if it's refused. `mark` is for a log that has nothing in it yet, and only
+/// tests leave it out.
+fn Log.open(path: str, shown: Option<str> = .None, mark: u64 = 1) -> Log needs { std.sys.Fs } fails { Error } {
     let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail from_io(e) }
     errdefer std.sys.Fs.close_quiet(move fd)
     let end: u64 = std.sys.Fs.size(fd) catch { e => fail from_io(e) }
-    let first = std.bytes.Bytes.new()
-    if end >= TITLE.len() { let _ = std.sys.Fs.read_at(fd, 0, TITLE.len(), mut first) catch { e => fail from_io(e) } }
-    check_title(first, shown ?? "The file `$path`")?
-    Log { fd, start: if first.view_of() == std.bytes.of_str(TITLE) { TITLE.len() } else { 0 }, end, filled: end }
+    let first: std.bytes.Bytes = first_of(fd)?
+    if mark_in(first) is .Some(own) { return Log { fd, mark: own, start: START, end, filled: end } }
+    // Behind a title that isn't whole nothing was ever written, or it was whole once.
+    let blank: bool = {
+        let rest = std.bytes.Bytes.new()
+        while START + rest.len() < end { if (std.sys.Fs.read_at(fd, START + rest.len(), end - START - rest.len(), mut rest) catch { e => fail from_io(e) }) == 0 { break } }
+        !rest.view_of().any({ b => b != 0 })
+    }
+    if !blank {
+        let name: str = shown ?? "The file `$path`"
+        check_version(first, name)?
+        fail internal("$name is damaged at byte 0: it doesn't begin as it was written. Nothing was changed. Put back a snapshot or a copy of the whole folder.")
+    }
+    Log { fd, mark, start: 0, end: 0, filled: end }
 }
 
-/// Refuses a file that begins otherwise. Nothing is there yet if the title isn't, or only zeros.
-priv fn check_title(first: [u8], shown: str) fails { Error } {
-    let title: [u8] = std.bytes.of_str(TITLE)
-    if first.len() < title.len() || first == title || first.all({ b => b == 0 }) { return }
-    if first.starts_with(std.bytes.of_str("sic log")) && first[7] >= '0' && first[7] <= '9' { fail another_version(shown) }
-    fail internal("$shown is damaged at byte 0: it doesn't begin as it was written. Nothing was changed. Put back a snapshot or a copy of the whole folder.")
+/// Opens a file for a log that starts with nothing, whatever is there.
+fn Log.create(path: str, mark: u64) -> Log needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail from_io(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0) catch { e => fail from_io(e) }
+    Log { fd, mark, start: 0, end: 0, filled: 0 }
 }
 
-/// Marks a file that has nothing in it yet.
-priv fn Log.begin(mut l: Log) needs { std.sys.Fs } fails { Error } {
-    if l.end > 0 { return }
-    write_all_at(l.fd, 0, std.bytes.of_str(TITLE))?
-    l.start = TITLE.len()
-    l.end = l.start
-    l.filled = std.num.max(l.filled, l.end)
+priv fn first_of(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < START { if (std.sys.Fs.read_at(fd, out.len(), START - out.len(), mut out) catch { e => fail from_io(e) }) == 0 { break } }
+    out
+}
+
+/// The mark of a log that begins like this, if that's a whole title.
+priv fn mark_in(first: [u8]) -> Option<u64> {
+    if first.len() < START { return .None }
+    let mark: u64 = std.bytes.load_u64_le(first, TITLE.len())
+    if first == title_of(mark).view_of() { .Some(mark) } else { .None }
+}
+
+/// Refuses a file that begins like the log of another version.
+priv fn check_version(first: [u8], shown: str) fails { Error } {
+    let name: [u8] = std.bytes.of_str("sic log")
+    if first.len() <= name.len() || first[..name.len()] != name || first.starts_with(std.bytes.of_str(TITLE)) { return }
+    if first[name.len()] >= '0' && first[name.len()] <= '9' { fail another_version(shown) }
+}
+
+/// Gives a file its title if it has none, and makes that safe.
+fn Log.begin(mut l: Log) needs { std.sys.Fs } fails { Error } {
+    if l.start > 0 { return }
+    write_all_at(l.fd, 0, title_of(l.mark))?
+    l.filled = std.num.max(l.filled, START)
+    l.sync()?
+    l.start = START
+    l.end = START
 }
 
 fn Log.close(move l: Log) needs { std.sys.Fs } {
@@ -104,7 +160,7 @@ fn Log.close(move l: Log) needs { std.sys.Fs } {
 /// many bytes have to be left for others.
 fn Log.append(mut l: Log, record: [u8], keep: u64 = 0) -> u64 needs { std.sys.Fs } fails { Error } {
     let frame = std.bytes.Bytes.with_capacity(HEAD + record.len())
-    push_frame(mut frame, record)
+    push_frame(mut frame, record, l.mark)
     l.begin()?
     let at: u64 = l.end + HEAD
     let more: u64 = if l.end + frame.len() + KEPT > l.filled { FILL } else { keep }
@@ -155,7 +211,7 @@ fn Log.void(mut l: Log, places: Vec<u64>) {
         let nothing: Vec<u8> = Vec.filled<u8>(x.1.len() - HEAD, 0)
         nothing[0] = VOID
         let frame = std.bytes.Bytes.with_capacity(x.1.len())
-        push_frame(mut frame, nothing)
+        push_frame(mut frame, nothing, l.mark)
         x.1 = frame
     }
 }
@@ -199,7 +255,7 @@ fn Log.is_damaged(l: Log, at: u64) -> bool needs { std.sys.Fs } fails { Error } 
         i = std.bytes.find(bytes, i, bytes.len(), [9, 0, 0, 0])
         if i == bytes.len() { return false }
         let next: u64 = i
-        if next_record(bytes, mut next) is .Some((from, _)) {
+        if next_record(bytes, mut next, l.mark) is .Some((from, _)) {
             let end: u64 = std.bytes.load_u64_le(bytes, from + 1)
             if bytes[from] == SAFE && end > at && end <= at + i { return true }
         }
@@ -211,12 +267,12 @@ fn Log.is_damaged(l: Log, at: u64) -> bool needs { std.sys.Fs } fails { Error } 
 /// next sync a success, so only bytes that are written again count.
 fn Log.write_again(mut l: Log) needs { std.sys.Fs } fails { Error } {
     l.failed = true
-    if l.start > 0 { write_all_at(l.fd, 0, std.bytes.of_str(TITLE))? }
+    if l.start > 0 { write_all_at(l.fd, 0, title_of(l.mark))? }
     if !l.is_sure() {
         let from: u64 = std.num.max(l.start, l.sure)
         let end: u64 = l.each(l.found, from) { record, at =>
             let frame = std.bytes.Bytes.new()
-            push_frame(mut frame, record)
+            push_frame(mut frame, record, l.mark)
             write_all_at(l.fd, at - HEAD, frame)?
         }?
         if end != l.found { fail lost() }
@@ -226,9 +282,10 @@ fn Log.write_again(mut l: Log) needs { std.sys.Fs } fails { Error } {
     l.stale = 0
 }
 
-fn push_frame(mut out: std.bytes.Bytes, record: [u8]) {
+/// Adds a record in its frame. Without a mark it's one that isn't in a log.
+fn push_frame(mut out: std.bytes.Bytes, record: [u8], mark: u64 = 0) {
     out.push_u32_le(record.len().to_u32())
-    out.push_u64_le(std.hash.wyhash(record, HEAD))
+    out.push_u64_le(std.hash.wyhash(record, HEAD) ^ mark)
     out.push_bytes(record)
 }
 
@@ -288,12 +345,15 @@ fn Log.read_all(l: Log, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs
 }
 
 /// A record that starts at `at`, as it was written.
-fn Log.whole(l: Log, at: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+fn Log.whole(l: Log, at: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } { l.sound(at)? ?? fail lost() }
+
+/// The same, or none if it isn't as it was written.
+fn Log.sound(l: Log, at: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
     let head: std.bytes.Bytes = l.read(at - HEAD, HEAD)?
-    if head.len() < HEAD { fail lost() }
+    if head.len() < HEAD { return .None }
     let record: std.bytes.Bytes = l.read(at, std.num.min(std.bytes.load_u32_le(head, 0).to_u64(), l.end - at))?
-    if std.bytes.load_u64_le(head, 4) != std.hash.wyhash(record, HEAD) { fail lost() }
-    record
+    if std.bytes.load_u64_le(head, 4) != std.hash.wyhash(record, HEAD) ^ l.mark { return .None }
+    .Some(record)
 }
 
 priv fn lost() -> Error { internal("The disk has lost some of the log. Start the server again to go on with the rest.") }
@@ -304,12 +364,12 @@ fn write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails 
 }
 
 /// Where the next whole record of a log's bytes is, and where it ends. `at` moves behind it.
-fn next_record(bytes: [u8], mut at: u64) -> Option<(u64, u64)> {
+fn next_record(bytes: [u8], mut at: u64, mark: u64 = 0) -> Option<(u64, u64)> {
     if at + HEAD > bytes.len() { return .None }
     let len: u64 = std.bytes.load_u32_le(bytes, at).to_u64()
     let from: u64 = at + HEAD
     if len > bytes.len() - from { return .None }
-    if std.bytes.load_u64_le(bytes, at + 4) != std.hash.wyhash(bytes[from..from + len], HEAD) { return .None }
+    if std.bytes.load_u64_le(bytes, at + 4) != std.hash.wyhash(bytes[from..from + len], HEAD) ^ mark { return .None }
     at = from + len
     .Some((from, from + len))
 }
@@ -345,17 +405,21 @@ fn Log.each(l: Log, limit: u64, from: u64 = 0, f: |[u8], u64| -> () fails E) -> 
     let want: u64 = PIECE
     while start < limit {
         let piece: std.bytes.Bytes = l.read(start, std.num.min(want, limit - start))?
-        let last: bool = piece.len() == limit - start
+        let last: bool = piece.len() == limit - start || piece.len() < want
         let at: u64 = 0
-        while next_record(piece, mut at) is .Some((from, to)) {
+        while next_record(piece, mut at, l.mark) is .Some((from, to)) {
             let bytes: [u8] = piece
             f(bytes[from..to], start + from)?
         }
         start += at
         // Behind these there's no whole one, and reading the rest again wouldn't change that.
         if last { break }
-        // A record longer than a piece takes a longer one.
-        want = if at == 0 { want * 4 } else { PIECE }
+        want = PIECE
+        if at == 0 {
+            // A record longer than a piece takes a longer one, unless it's damaged.
+            want = HEAD + std.bytes.load_u32_le(piece, 0).to_u64()
+            if want <= piece.len() || want > limit - start { break }
+        }
     }
     start
 }
