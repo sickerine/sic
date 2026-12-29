@@ -18,7 +18,7 @@
 #
 # The machine may be held still for a while, as for something more urgent. What differs in a round that this happened to is asked again.
 #
-# Needs x86-64 with AVX2, Python 3.9, curl and a glibc that Meilisearch's program starts with, which is 2.39. Building sic takes the Blood
+# Needs x86-64-v3, Python 3.9, curl and a glibc that Meilisearch's program starts with, which is 2.39. Building sic takes the Blood
 # in the PATH if it's the version that sic is built with, and otherwise downloads it.
 set -euo pipefail
 cd "$(dirname "$0")/.."

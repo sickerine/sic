@@ -108,7 +108,7 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 Download the [newest nightly](https://github.com/sickerine/sic/releases) into an empty folder. Choose the file by the end of its name.
 
 - On a Mac with Apple silicon and macOS 15 or later, use `macos-arm64.tar.gz`. If macOS blocks the first start, follow the Mac instructions in the release notes.
-- On Linux with glibc 2.34 or later, use `linux-x86_64.tar.gz` for Intel or AMD with AVX2, or `linux-arm64.tar.gz` for Armv8.2 with dot products.
+- On Linux with glibc 2.34 or later, use `linux-x86_64.tar.gz` for Intel or AMD with x86-64-v3 (including AVX2), or `linux-arm64.tar.gz` for Armv8.2 with dot products.
 - For Docker, [start the container](server/README.md#docker) and skip to the first file.
 
 Open a terminal in that folder. If you're [moving from Meilisearch](server/README.md#moving-from-meilisearch), unpack sic and follow the import steps before starting it.
@@ -139,7 +139,7 @@ The upload gives you a task number. The loop waits for that task, then searches 
 | | sic |
 |---|---|
 | systems | Linux and macOS |
-| processors | Arm, or x86-64 with AVX2 |
+| processors | Arm, or x86-64-v3 |
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
 | data of another version of sic | don't count on it: files may change with any nightly. Load your documents again |
 | checksums | of each 16 KB of the files with documents and words, compared when they're joined and before a document in them is changed, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. A document that's damaged can't be updated anymore, but replaced or deleted. `fieldDistribution` still counts it then, until a change of settings makes the index anew. Not of the lists that find your own vectors |
@@ -768,7 +768,7 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 | nDCG@10, `semanticRatio` 0.5 | | 42.0 (2.4×) | 40.5 (2.3×) |
 | nDCG@10, by meaning alone | | 44.2 (2.6×) | 42.0 (2.4×) |
 
-- sic nightly.1 on 29 December 2026, the program that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on. Loading on one core: medians of ten runs over 150 abstracts, from 51 to 61 s with `english` and from 36 to 56 s with `multilingual`. On eight cores: medians of five runs over 1,000 abstracts, from 7.2 to 7.9 s and from 4.8 to 5.3 s. Without a model a load is so short that the factors are rough. A question has `semanticRatio` 0.5: the median of 100, and of 15 with nothing in memory. With a model a document takes 185 to 223 bytes more, depending on the set.
+- sic nightly.1 on 29 December 2026, the x86-64-v3 build, on Zen 5 with other work going on. Loading on one core: medians of ten runs over 150 abstracts, from 51 to 61 s with `english` and from 36 to 56 s with `multilingual`. On eight cores: medians of five runs over 1,000 abstracts, from 7.2 to 7.9 s and from 4.8 to 5.3 s. Without a model a load is so short that the factors are rough. A question has `semanticRatio` 0.5: the median of 100, and of 15 with nothing in memory. With a model a document takes 185 to 223 bytes more, depending on the set.
 - [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts took 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight. That was on 27 December with 38d36f27, a trial build, as were the times in the next line.
 - The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens took 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
 - `documentTemplateMaxBytes` is 400 unless you set it, as in Meilisearch: about 100 tokens, so a third of the time, and most of an abstract isn't read. `english` reads at most 512 tokens and `multilingual` 8,192.

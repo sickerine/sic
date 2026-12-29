@@ -14,7 +14,7 @@ sh version.sh -- blood build --release sic.server.main -o ./sic-server
 ./sic-server --db-path data --http-addr 127.0.0.1:7700
 ```
 
-On x86-64 that build needs a processor with AVX2, as nearly all of the last ten years have. With `BLOOD_CPU=native` in front it's for the one you have; if that has AVX-512, the models for search by meaning run about three times as fast.
+On x86-64 that build needs x86-64-v3, which includes AVX2. For older processors or virtual machines that hide those instructions, put `BLOOD_CPU=generic` before `sh version.sh`. With `BLOOD_CPU=native` the build is for the processor you have. If it has AVX-512, the models for search by meaning run about three times as fast.
 
 The options and the API are those of Meilisearch, so its [documentation](https://www.meilisearch.com/docs) and its SDKs apply.
 

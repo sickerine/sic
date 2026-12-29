@@ -62,7 +62,7 @@ def main():
                 f"**They have changed since {o.before[1:]}: start it with a new folder, and load your documents again.** It doesn't open the folder of another version, and changes nothing there.", ""]
     file = f"sic-{o.version}"
     out += ["## Which file", "", "| | needs |", "|---|---|",
-            f"| `{file}-linux-x86_64.tar.gz` | glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9, Amazon Linux 2023) and a processor with AVX2, as nearly all of the last ten years have. On others it ends with `Illegal instruction`. |",
+            f"| `{file}-linux-x86_64.tar.gz` | glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9, Amazon Linux 2023) and x86-64-v3, which includes AVX2. If you see `CPU ISA level is lower than required`, check which processor your virtual machine exposes or [build for older processors]({REPO}/blob/{o.commit}/CONTRIBUTING.md#build-and-run). |",
             f"| `{file}-linux-arm64.tar.gz` | the same systems, and Armv8.2 with dot products: Graviton2, Raspberry Pi 5 or newer |",
             f"| `{file}-macos-arm64.tar.gz` | macOS 15 on Apple silicon. It isn't signed: if a browser fetched it, run `xattr -d com.apple.quarantine sic` once |",
             f"| `ghcr.io/{os.environ['GITHUB_REPOSITORY']}:{o.version}` | Docker, on either Linux processor |", "",
