@@ -314,4 +314,22 @@ AMD Ryzen 9 9950X3D2 with Linux (Ubuntu 24.04 under WSL2), 8 cores with 16 threa
 - **Others on the disk.** The machine wasn't ours alone, and during the searches of 8839ace others moved some 70 MB/s, which may have slowed its cold ones a little. [engines/disk.py](engines/disk.py) wrote down every 10 s what we moved and what others did. A load counts as disturbed if others moved over 60 MB/s on average, or over 20 while something had to wait for the disk more than 5% of the time.
 - **Clock**: the processor's own counter for all times, and what Linux counts for the group of processes for processor time. Neither was corrected by a factor. Linux's usual clock ran 10% fast on this machine the day before; during the race it agreed with the counter to within 0.4%.
 
+### Settings that aren't Elasticsearch's own
+
+What Elasticsearch 9.5.5 has by itself comes from an empty index of its own. sic ran with its defaults, but for what the text above says.
+
+| setting | by itself | here | why, and whom it helps |
+|---|---|---|---|
+| `translog.durability` | `request` | `async` | **Helps Elasticsearch load.** It answers an upload before it's safe on the disk, and a failure can cost up to five seconds of uploads it has answered. sic, like Elasticsearch by itself, writes each upload to the disk first. |
+| `refresh_interval` | `1s` | off while loading, then once | Helps Elasticsearch load. Nobody searches meanwhile. |
+| `merge.scheduler.auto_throttle` | `true` | `false` | Helps Elasticsearch settle. It was the quickest of the seven settings tried. |
+| `translog.flush_threshold_size` | `10gb` | `2gb` | Helps Elasticsearch's size while it loads. We didn't measure what it costs in time. |
+| `codec` | `default` | `best_compression` | Helps Elasticsearch's size on disk, and may slow its loads and the reading of records. |
+| merging into one segment | never | after the load | Meant to help Elasticsearch's searches. The time it takes isn't in the loads. |
+| heap | chosen from the memory there is | 2 GB, or 4 GB where that's said | The quickest load of those tried. A small heap also leaves more memory for cached files. |
+| `request_cache`, with each search | on, if no records are asked for | off | **Helps sic** in groups that are asked for again, such as *all records by author*: Elasticsearch would answer them from memory, while sic works them out each time. We wanted to time the work. |
+| `track_total_hits` | up to 10,000 | differs by row | See *Counts* above. |
+| `number_of_replicas` | 1 | 0 | Helps nobody. With a single server there is no place for a copy. |
+| security, machine learning, places of IP addresses, the watch on free disk space, the question to Amazon's cloud | on | off | Helps Elasticsearch start sooner and use less memory. None of it is needed here. |
+
 To repeat it: [engines/race.py](engines/race.py) and [engines/same.py](engines/same.py) say how.
