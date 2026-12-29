@@ -55,6 +55,7 @@ only the points that weren't there for the one before, of the others all. A poin
 - If you already use sic's image, check how you start it: since 0.1.0-nightly.24 options need the program's name in front, `sic --master-key KEY` instead of `--master-key KEY`. It runs as root instead of user 65532, so set a user yourself where root isn't allowed, one that may write to the folder of the data.
 - Mended in 0.1.0-nightly.24: in chats, when the model asked an index without documents something wrong, such as a filter that can't be read, the client got an internal error. Now the model is told what's wrong, as in Meilisearch. And the message to the model about a wrong name of an index could give a column that was off by one.
 - `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` are named at the start since 0.1.0-nightly.24 among what does nothing. sic still asks other servers directly, such as those of embedders, chats and webhooks.
+- `/metrics` tells since 0.1.0-nightly.24 how many searches ran out of time (`meilisearch_degraded_search_requests`). It counts all of them, while Meilisearch only counts those of chats. On Linux it also has the process's memory, threads, open files, processor time and start, as in Meilisearch.
 
 ## What got slower
 
