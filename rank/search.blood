@@ -7,6 +7,8 @@ struct Page {
     replay: bool = false
     removed: Set<u32> = Set.new<u32>()
     rejected: Vec<Vec<Cut>> = []
+    /// How many rules still go on after a group under the threshold: Meilisearch goes back to the last sort before it.
+    back: u64 = GAP
     start: u64 = 0
     offset: u64
     limit: u64
@@ -36,6 +38,8 @@ struct Page {
     waiting: Vec<Known> = []
     /// How many groups are being ranked that others come after.
     nested: u64 = 0
+    /// If the documents ranked next were just looked at and have no value of a hit: how many hits had one then.
+    fresh: Option<u64> = .None
     /// If only some are ranked at once and a rule sorts them by places, which of them go by their exact distance.
     exact: Option<Exact> = .None
     /// The same with `distinct`: in what order those with a place come, and whether others follow.
@@ -130,6 +134,24 @@ fn Page.put(mut page: Page, move h: Hit) {
     page.visited += 1
 }
 
+/// The least that a rule can cost with a score under the threshold. Meilisearch goes no further, even if there's no document that costs this.
+fn Query.last(q: Query, details: [Detail], rule: str, max: u64) -> u64 {
+    let .Some(least) = q.threshold else { return GAP }
+    let some = details.to_vec()
+    for cost in 0..max {
+        some.push(Detail { rule: rule.clone(), rank: max - cost, maximum: max })
+        if score(some) < least { return cost }
+        let _ = try some.pop()
+    }
+    GAP
+}
+
+// Under the threshold after the last of these.
+fn Page.reject(mut page: Page, details: [Detail]) {
+    page.back = 0
+    for i in 0..details.len - 1 { if details[i].rule.contains(":") { page.back = i + 1 } }
+}
+
 // Keep just the first successful path per document. The next rule receives
 // those paths in traversal order, independent of document numbers.
 fn survivors(rows: [Place], shared: bool) -> Graph {
@@ -168,54 +190,92 @@ fn Page.refine<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q
     page.edge = edge
 }
 
-// Ranks those by proximity again that a pair counted for by a word that none has any more once the ones before them are placed.
-fn Pairs.settle<S: ?Discard + Source>(mut pairs: Pairs, s: S, settings: Settings, q: Query, p: Plan, graph: Graph, docs: [Document], rows: [Place], mut ranked: Vec<Place>, max: u64) {
-    let fleeting = pairs.fleeting(p, graph)
-    if fleeting.is_empty() { return }
-    let having = Map.new<u64, u64>()
-    for key in fleeting { having.insert(key, 0) }
-    for row in rows { docs[row.row].each_form { key => if having.lookup(key) is .Some(n) { having.insert(key, n + 1) } } }
-    let last: Option<Winner> = .None
-    while !fleeting.is_empty() {
-        let next: Option<Winner> = .None
-        for r in ranked {
-            if last is .Some(w) && r.win.turn(w, graph.shared) != .Greater { continue }
-            if next is .Some(w) && r.win.turn(w, graph.shared) != .Less { continue }
-            next = .Some(r.win)
-        }
-        let .Some(turn) = next else { return }
-        last = next
-        for r in ranked {
-            if r.win.turn(turn, graph.shared) != .Equal { continue }
-            docs[r.row].each_form { key =>
-                let .Some(n) = having.lookup(key) else { return }
-                having.insert(key, n - 1)
-            }
-        }
-        let before = fleeting.len()
-        fleeting.retain { key => (having.lookup(key) ?? 0) != 0 }
-        if fleeting.len() == before { continue }
-        pairs.leave(p, graph, turn, set_of(fleeting))
-        for r in mut ranked { if r.win.turn(turn, graph.shared) == .Greater { r.win = evaluate(s, settings, q, p, graph, docs[r.row], "proximity", Literal {}, pairs) } }
-        ranked.retain { r => r.win.cost < max }
-    }
+/// A page for all of a group, to find out which of its documents the rules after `proximity` place.
+fn trial<S: ?Discard + Source>(s: S, q: Query, seen: sic.filter.Seen, start: u64, size: u64) -> (Page, Query) {
+    let all = q.clone()
+    all.offset = 0
+    all.limit = size
+    all.page = .None
+    all.per_page = .None
+    all.threshold = .None
+    let page = Page.new(s, all, size)
+    page.start = start
+    page.seen = seen.clone()
+    (page, all)
 }
-
-/// The least that a rule can cost with a score under the threshold. Meilisearch goes no further, even if there's no document that costs this.
-fn Query.last(q: Query, details: [Detail], rule: str, max: u64) -> u64 {
-    let .Some(least) = q.threshold else { return GAP }
-    let some = details.to_vec()
-    for cost in 0..max {
-        some.push(Detail { rule: rule.clone(), rank: max - cost, maximum: max })
-        if score(some) < least { return cost }
-        let _ = try some.pop()
+// Whether a rule after this one can lose documents that don't take the way they won.
+fn loses_after(order: [str], at: u64) -> bool { order[at + 1..].any({ rule => !rule.contains(":") && rule != "exactness" }) }
+// Whether the next rule that chooses among the ways after this one settles which documents are lost, those with all words of none. By its
+// position a document can take a way that it isn't on, and lose it later, see `Graph.loses`. By `attributeRank` that takes a field without
+// typos, and searches of an index that has one don't come here.
+fn Search.decided(job: Search, at: u64) -> bool {
+    let next: Vec<str> = [rule.clone() for rule in job.order[at + 1..] if !rule.contains(":") && rule != "exactness"]
+    !next[..std.num.max(next.len(), 2) - 1].any({ rule => rule == "wordPosition" })
+}
+// Whether every form that a document leans on is still there when that's placed, as another has it that costs more. They all cost the
+// least that they can as long as no form is gone, so then none ever is.
+fn Pairs.outlast<S: ?Discard + Source>(pairs: Pairs, s: S, settings: Settings, q: Query, p: Plan, graph: Graph, docs: [Document], rows: [Place], max: u64, fleeting: [u64]) -> bool {
+    let costs = Vec.filled<u64>(rows.len, GAP)
+    for key in fleeting {
+        let last: Option<u64> = .None
+        for leaning in [true, false] {
+            for i in 0..rows.len {
+                let d: view Document = docs[rows[i].row]
+                if if leaning { !d.leans_on(p, pairs, key) } else { !d.matches.has(key >> 32, key & 0xffffffff) } { continue }
+                if costs[i] == GAP { costs[i] = evaluate(s, settings, q, p, graph, d, "proximity", Literal {}, pairs).cost }
+                if leaning { if costs[i] < max { last = .Some(std.num.max(last ?? 0, costs[i])) } }
+                else if last is .Some(cost) && costs[i] > cost { last = .None; break }
+            }
+            if last.is_none() { break }
+        }
+        if last.is_some() { return false }
     }
-    GAP
+    true
+}
+// Finds out what each two terms are looked up for in a bucket, if that's up to which of its documents are placed by then. False if time
+// is up before that. Those of one kind are placed all at once, and until then they have all that they go by.
+fn Pairs.settle<S: ?Discard + Source>(mut pairs: Pairs, s: S, settings: Settings, q: Query, p: Plan, order: [str], graph: Graph, docs: [Document], rows: [Place], max: u64, seen: sic.filter.Seen, start: u64, details: [Detail]) -> bool {
+    if rows.len < 2 { return true }
+    let fleeting = pairs.fleeting(p, graph)
+    if fleeting.is_empty() || !rows.any({ r => docs[r.row].leans(p, pairs, fleeting) }) { return true }
+    if p.together.is_none() && q.distinct.is_none() && pairs.outlast(s, settings, q, p, graph, docs, rows, max, fleeting) { return true }
+    let until = Vec.filled<u64>(rows.len, GAP)
+    while true {
+        let probes = Probes.new(p, graph, fleeting)
+        let kinds = [probes.add(docs[rows[i].row], p, pairs, until[i]) for i in 0..rows.len]
+        if probes.kinds.len() == 1 { return true }
+        if !pairs.order(p, probes, { => settings.over(start) }) { return false }
+        if q.distinct.is_none() { return true }
+        // Once all at a cost are placed, others with a value that one of them has aren't left. That's right up to one more cost each time.
+        let placed = [Place { row: row.row, win: evaluate(s, settings, q, p, graph, docs[row.row], "proximity", Literal {}, pairs) } for row in rows]
+        let (values, next) = (seen.clone(), Vec.filled<u64>(rows.len, GAP))
+        for cost in 0..max {
+            let some = [i for i in 0..rows.len if placed[i].win.cost == cost && next[i] == GAP]
+            if some.is_empty() { continue }
+            if loses_after(order, details.len) && some.any({ i => probes.kinds[kinds[i]].strays }) {
+                let group = [placed[i] for i in some]
+                let (page, all) = trial(s, q, values, start, group.len())
+                let so_far = details.to_vec()
+                so_far.push(Detail { rule: "proximity", rank: max - cost, maximum: max })
+                page.refine(s, settings, all, p, order, survivors(group, graph.shared), docs, group, mut so_far)
+                if page.interrupted || settings.over(start) { return false }
+                values = page.seen.clone()
+            } else { for i in some { Source.keep(s, mut values, docs[rows[i].row].id) } }
+            for i in 0..rows.len { if placed[i].win.cost > cost && next[i] == GAP && Source.repeats(s, mut values, docs[rows[i].row].id) { next[i] = cost } }
+        }
+        if next == until { return true }
+        until = move next
+    }
+    true
 }
 
 /// Ranks rows by one rule, and all groups but the last by those after it.
 fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: Query, p: Plan, order: [str], graph: Graph, docs: [Document], rows: [Place], mut details: Vec<Detail>) -> Option<Rest> {
     let depth = details.len()
+    // Looking for the values of a document takes longer than most rules, and as long as no hit is added it finds the same.
+    let hits = page.seen.docs.len()
+    let fresh = page.fresh == .Some(hits)
+    page.fresh = .None
     if page.full(q) { return .None }
     if depth == order.len || page.expired(settings) { page.tied(s, q, docs, rows, depth < order.len, details, order.len != 0); return .None }
     let rule = order[depth].clone()
@@ -228,35 +288,39 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
         let visible = Set.new<u64>()
         let there = Set.new<u64>()
         for row in rows {
-            docs[row.row].mark(mut visible)
+            docs[row.row].mark(p, mut visible)
             if settings.limits(q) { docs[row.row].mention(p, mut there) }
         }
         // The bucket is left as it is when time runs out here, as it is when that happens between two rules.
         if !page.pairs.see(s, p, settings, q, move visible, there, page.start) { let _ = page.expired(settings); page.tied(s, q, docs, rows, true, details); return .None }
-        page.pairs.start(p, graph)
+        let pairs = std.mem.replace(mut page.pairs, Pairs { used: Set.new<u64>() })
+        let settled = pairs.settle(s, settings, q, p, order, graph, docs, rows, max, page.seen, page.start, details)
+        page.pairs = move pairs
+        if !settled { let _ = page.expired(settings); page.tied(s, q, docs, rows, true, details); return .None }
     }
-    let attribute = rule == "proximity" && settings.by_attribute
-    let probes = if attribute { Probes.new(p, graph) } else { Probes {} }
+    // What's looked up here only matters to a group after this one. Until which cost each document is left, and what's looked at at most.
+    let attribute = rule == "proximity" && settings.by_attribute && depth != 0
+    let (left, most) = (Vec.new<(u64, u64)>(), if attribute { q.last(details, rule, max) } else { GAP })
+    page.back = GAP
     let steps = 0u64
     for row in rows {
         if page.interrupt(s, settings, mut steps) { page.tied(s, q, docs, rows, true, details); return .None }
-        if page.edge != .Some(docs[row.row].id) && page.duplicate(s, q, docs[row.row].id) { continue }
+        if !fresh && page.edge != .Some(docs[row.row].id) && page.duplicate(s, q, docs[row.row].id) { continue }
         let win = evaluate(s, settings, q, p, graph, docs[row.row], rule, literal, page.pairs)
         if follow { joins.add(docs[row.row]) }
         if win.cost < max { ranked.push(Place { row: row.row, win }) }
-        else {
-            if attribute { probes.add(docs[row.row], p, page.pairs) }
-            // Left out for good, see `Graph.loses`.
-            if page.upto != 0 { page.done.push(docs[row.row].id) }
-        }
+        // Left out for good, see `Graph.loses`.
+        else if page.upto != 0 { page.done.push(docs[row.row].id) }
+        if attribute { left.push((row.row, GAP)) }
     }
-    if rule == "proximity" && !page.pairs.visible.is_empty() { page.pairs.settle(s, settings, q, p, graph, docs, rows, mut ranked, max) }
     let geo = rule.starts_with("_geoPoint(")
     // Those with a place come group by group, if they're all here.
     let line: Option<Nearest> = if geo { std.mem.replace(mut page.line, .None) } else { .None }
     let whole = geo && page.edge.is_none() && page.exact.is_none()
     let near = Nearest { down: rule.ends_with(":desc") }
     let behind: Vec<Place> = []
+    // What says which are equal by a field.
+    let turns: Vec<u64> = []
     // Stable sorting retains increasing internal numbers on every tie.
     if whole {
         let places: Vec<sic.filter.Far> = []
@@ -282,6 +346,7 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
         let places: Vec<(u64, u64)> = [(keys[i], i) for i in 0..keys.len()]
         places.sort_unstable()
         ranked = [ranked[p.1] for p in places]
+        turns = [p.0 for p in places]
     } else {
         ranked.sort_by { a, b => a.win.cost.cmp(b.win.cost) }
     }
@@ -304,7 +369,8 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
         }
         let end = start + 1
         while end < ranked.len() && ranked[end].win.cost == ranked[start].win.cost {
-            if sort && !same_sort(s, rule, docs[ranked[start].row].id, docs[ranked[end].row].id, end - start) { break }
+            if geo && !near_by(s, rule, docs[ranked[start].row].id, docs[ranked[end].row].id, end - start) { break }
+            if !turns.is_empty() && turns[start] != turns[end] { break }
             end += 1
         }
         let edge = page.edge
@@ -318,17 +384,15 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
         details.push(Detail { rule: rule.clone(), rank: max - ranked[start].win.cost, maximum: max, representative })
         let group: Vec<Place> = []
         for i in start..end {
-            if page.edge == .Some(docs[ranked[i].row].id) || !page.duplicate(s, q, docs[ranked[i].row].id) { group.push(ranked[i]) }
+            if page.seen.docs.len() == hits || page.edge == .Some(docs[ranked[i].row].id) || !page.duplicate(s, q, docs[ranked[i].row].id) { group.push(ranked[i]) }
         }
-        // Distinct can exhaust the remaining universe after a cheaper
-        // bucket. Only probes for surviving rows can affect a later tie.
-        if attribute { for r in group { probes.add(docs[r.row], p, page.pairs) } }
         if geo { group.sort_by { a, b => a.row.cmp(b.row) } }
         // Sorting changes no score.
         if q.threshold is .Some(least) && !sort && score(details) < least {
             if page.replay { for row in group { let _ = page.removed.insert(docs[row.row].id) } }
             if page.upto != 0 { for row in group { page.done.push(docs[row.row].id) } }
             page.answer.total -= group.len()
+            page.reject(details)
         } else {
             let next: Option<Graph> = .None
             if !(sort || rule == "exactness" || depth + 1 == order.len) {
@@ -337,6 +401,7 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
                 let left: Vec<Path> = if same { [path for path in page.wins if path.dropped == ranked[start].win.path.dropped] } else { [] }
                 next = .Some(if left.is_empty() { survivors(group, graph.shared) } else { Graph { paths: left } })
             }
+            if page.edge.is_none() { page.fresh = .Some(page.seen.docs.len()) }
             if end == ranked.len() && last && !attribute { return .Some(Rest { rows: group, graph: next }) }
             page.nested += 1
             page.refine(s, settings, q, p, order, next ?? graph, docs, group, mut details)
@@ -344,9 +409,19 @@ fn Page.rank<S: ?Discard + Source>(mut page: Page, s: S, settings: Settings, q: 
         }
         let _ = try details.pop()
         page.edge = edge
+        if attribute {
+            let cost = ranked[start].win.cost
+            if page.back <= depth { most = std.num.min(most, cost) }
+            if q.distinct.is_some() { for d in mut left { if d.1 == GAP && page.duplicate(s, q, docs[d.0].id) { d.1 = cost } } }
+        }
         start = end
     }
-    if attribute { page.pairs.remember(p, probes, q.last(details, rule, max)) }
+    if attribute && !page.full(q) {
+        let probes = Probes.new(p, graph)
+        for d in left { let _ = probes.add(docs[d.0], p, page.pairs, d.1) }
+        let begun = page.start
+        page.pairs.remember(p, probes, most) { => settings.over(begun) }
+    }
     .None
 }
 
@@ -537,6 +612,11 @@ fn Answer.spare<S: ?Discard + Source>(a: Answer, s: S, settings: Settings, q: Qu
 fn run<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64) -> Answer { run_helped(s, settings, q, capacity, nobody) }
 
 fn run_helped<S: ?Discard + Source>(s: S, settings: Settings, q: Query, capacity: u64, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Answer {
+    if !q.again && q.asks_again() {
+        let same = q.clone()
+        same.again = true
+        return run_helped(s, settings, same, capacity, help)
+    }
     let start = settings.begin(q.started)
     let parsed = parse(Source.splitter(s), q, settings)
     let answer = run_parsed(s, settings, q, parsed.clone(), capacity, start, help)
@@ -690,7 +770,12 @@ fn reached<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         once.offset = page.offset
         once.limit = page.limit
         let .Some((answer, _, _)) = passing(both, settings, once, parsed, capacity, start, mut Given {}) else { return .None }
-        if !places.is_empty() && !apart(s, places, members_of(found(s, disk, settings, q, parsed, start)), answer.hits) { return .None }
+        if !places.is_empty() {
+            let known = apart(s, disk, settings, start, places, mut found(s, disk, settings, q, parsed, start), answer.hits)
+            if known == .Some(false) { return .None }
+            // All of the page reaches it, and only which of those within a metre come first isn't sure.
+            answer.degraded = known.is_none()
+        }
         answer.total = std.num.min(ids.len(), settings.maximum)
         return .Some((answer, .Some(sic.filter.Finder.of(disk, ids))))
     }
@@ -725,25 +810,55 @@ fn reached<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
     let short = page.whole || few || answer.hits.len() < page.limit
     if short && places.is_empty() { return .Some((answer, .Some(only))) }
     let windows = found(s, disk, settings, q, parsed, start)
-    if !places.is_empty() && !apart(s, places, members_of(windows), answer.hits) { return .None }
-    if short { return .Some((answer, .Some(only))) }
     let rest = windows.clone()
-    let _ = strike_out(mut rest, ids)
-    let low = members_of(rest)
-    low.push(answer.hits[page.limit - 1].doc)
-    let before = Vec.filled<Ordering>(low.len(), .Equal)
-    for rule in order.slice(0, sorts) {
-        if rule.starts_with("_geoPoint(") {
-            let far = [Source.distance(s, rule, id) for id in low]
-            for i in 0..low.len() { if before[i] == .Equal { before[i] = nearer(far[i], far[low.len() - 1], rule.ends_with(":desc")) } }
-            continue
-        }
-        let keys = Source.ranks(s, rule, low)
-        for i in 0..low.len() { if before[i] == .Equal { before[i] = keys[i].cmp(keys[low.len() - 1]) } }
+    if !places.is_empty() {
+        let known = apart(s, disk, settings, start, places, mut rest, answer.hits)
+        if known == .Some(false) { return .None }
+        answer.degraded = known.is_none()
     }
-    let _ = strike_out(mut windows, [low[i] for i in 0..low.len() if before[i] == .Less])
+    if short || answer.degraded { return .Some((answer, .Some(only))) }
+    // Only those before the last hit are left out. If they are sorted by one place first, `apart` found them.
+    if places.len() != 1 || order[0] != places[0] {
+        rest = windows.clone()
+        leave_later(s, disk, settings, start, order[0], answer.hits[page.limit - 1].doc, mut rest)
+    }
+    let _ = strike_out(mut rest, ids)
+    let .Some(gone) = earlier(s, settings, start, order.slice(0, sorts), members_of(rest), answer.hits[page.limit - 1].doc) else {
+        // Then only what reaches it counts.
+        answer.degraded = true
+        return .Some((answer, .Some(only)))
+    }
+    let _ = strike_out(mut windows, gone)
     answer.total = std.num.min(count_of(windows), settings.maximum)
     .Some((answer, if all { .Some(sic.filter.Finder.among(disk, windows)) } else { .None }))
+}
+
+/// Those of the documents that come before the last hit by these rules, which sort. None if time ran out before that was known.
+fn earlier<S: ?Discard + Source>(s: S, settings: Settings, start: u64, sorts: [str], move docs: Vec<u32>, last: u32) -> Option<Vec<u32>> {
+    let docs = docs
+    docs.push(last)
+    let before = Vec.filled<Ordering>(docs.len(), .Equal)
+    for rule in sorts {
+        if rule.starts_with("_geoPoint(") {
+            let far: Vec<Option<f64>> = []
+            for i in 0..docs.len() {
+                if i % 1024 == 1023 && settings.up(s, start) { return .None }
+                far.push(Source.distance(s, rule, docs[i]))
+            }
+            for i in 0..docs.len() { if before[i] == .Equal { before[i] = nearer(far[i], far[docs.len() - 1], rule.ends_with(":desc")) } }
+            continue
+        }
+        // Only ranks asked for together can be compared, so the last hit is in every piece.
+        for piece in 0..(docs.len() + 4095) / 4096 {
+            if docs.len() > 1024 && settings.up(s, start) { return .None }
+            let from = piece * 4096
+            let some = docs.slice(from, std.num.min(from + 4096, docs.len()))
+            some.push(last)
+            let keys = Source.ranks(s, rule, some)
+            for i in 0..some.len() - 1 { if before[from + i] == .Equal { before[from + i] = keys[i].cmp(keys[some.len() - 1]) } }
+        }
+    }
+    .Some([docs[i] for i in 0..docs.len() if before[i] == .Less])
 }
 
 /// Whether a rule can leave documents out, see `Graph.loses`.
@@ -841,7 +956,12 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         if every && !low.is_empty() { return .None }
         // Whatever matches and isn't a hit was left out by a rule. It counts only if the rules before that one reach the threshold.
         let complete = all && q.distinct.is_none() && answer.hits.len() == answer.total
-        if !complete && (sorted || !low.is_empty() || (all && page.visited < want)) && loses(s, settings, plain, parsed) { return .None }
+        if !complete && (sorted || !low.is_empty() || (all && page.visited < want)) && loses(s, settings, plain, parsed) {
+            // Unless none that a rule left out counts.
+            if sorted || q.distinct.is_some() || !none_else(s, settings, plain, parsed, threshold, [h.doc for h in answer.hits], start) { return .None }
+            page.answer.total = page.visited
+            return .Some((page.answer, .Some(ids), []))
+        }
         // Otherwise the first differing rule orders the
         // scores. Once one falls short, the rest fall short too.
         if !low.is_empty() && !sorted {
@@ -937,6 +1057,7 @@ pub fn matching<S: ?Discard + Source>(s: S, settings: Settings, q: Query, emit: 
     if !q.counted {
         let same = q.clone()
         same.counted = true
+        same.again = true
         return matching(s, settings, same, emit)
     }
     let start = settings.begin(q.started)
@@ -1160,10 +1281,15 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
     let cut = false
     // The documents that count, by window.
     let all = Vec.filled<Vec<u64>>(Source.windows(s), [])
+    let (few, low) = job.whole(s, settings, q, page.pairs) ?? ([], [])
+    // Then they needn't be read to know that they count, only to rank them if they're few enough for one go.
+    let ready = few.len() != 0 && count_of(few) > capacity
+    if ready { pool.count = count_of(few); all = few.clone() }
     for w in 0..Source.windows(s) {
+        if ready { break }
         if settings.over(job.start) && (pool.count >= stop_after || counts) { page.interrupted = true; cut = pool.count < stop_after; break }
         ids.clear()
-        let block = job.block(s, w)
+        let block = job.block(s, w, few)
         for id in block.ids {
             if pool.count >= stop_after && page.interrupt(s, settings, mut steps) { break }
             let doc = block.read(s, job.plan, settings, q, id)
@@ -1184,6 +1310,28 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
     } else if !page.interrupted {
         let cuts: Vec<Cut> = []
         job.large(s, settings, q, job.initial, mut page, mut cuts, mut details, all)
+    }
+    if count_of(low) != 0 && !page.interrupted && !page.late {
+        // Once the page is full nobody looks at the others, so what comes after its last hit counts, whether it falls short or not.
+        if page.full(q) && (page.replay || page.answer.total < settings.maximum) {
+            page.answer.total += count_of(low)
+            let sorts = 0u64
+            while job.order[sorts].contains(":") { sorts += 1 }
+            let gone: Option<Vec<u32>> = .Some([])
+            if !page.taken.is_empty() {
+                let last = page.taken[page.taken.len() - 1]
+                let some = low.clone()
+                if sorts != 0 && Source.disk(s) is .Some(disk) { leave_later(s, disk, settings, job.start, job.order[0], last, mut some) }
+                gone = earlier(s, settings, job.start, job.order.slice(0, sorts), members_of(some), last)
+            }
+            // Without time to tell, none of them count.
+            if gone.is_none() { page.answer.degraded = true }
+            let out = gone ?? members_of(low)
+            low = Vec.filled<Vec<u64>>(low.len(), [])
+            for id in out { mark(mut low, id) }
+            page.answer.total -= out.len()
+        }
+        if page.replay { page.fall_short(low) }
     }
     // A clock check inside an unfinished pass must never expose its
     // partial order. Finish any remaining membership in document order.
@@ -1293,14 +1441,12 @@ fn Search.cut_short<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sna
     page.answer
 }
 
-fn same_sort<S: ?Discard + Source>(s: S, rule: str, a: u32, b: u32, size: u64) -> bool {
-    if rule.starts_with("_geoPoint(") {
-        let x = Source.distance(s, rule, a)
-        let y = Source.distance(s, rule, b)
-        if x.is_none() || y.is_none() { return x == y }
-        return size < 1000 && ((x ?? 0.0) - (y ?? 0.0)).abs() <= 1.0
-    }
-    Source.order(s, rule, a, b) == .Equal
+/// Whether two places are equal for a rule about distance, if so many are already.
+fn near_by<S: ?Discard + Source>(s: S, rule: str, a: u32, b: u32, size: u64) -> bool {
+    let x = Source.distance(s, rule, a)
+    let y = Source.distance(s, rule, b)
+    if x.is_none() || y.is_none() { return x == y }
+    size < 1000 && ((x ?? 0.0) - (y ?? 0.0)).abs() <= 1.0
 }
 
 /// Search related queries on the same snapshot, sharing spelling and split decisions.
