@@ -200,7 +200,9 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 | Remembered vectors of questions | none, unless asked for | embedder, 64 of them | `--experimental-embedding-cache-entries`, [recent.blood](recent.blood) |
 | Tasks | about 80 bytes each, and some 200 for each batch, for 1,000,000 tasks | server | `max_tasks` in [tasks.blood](../tasks/tasks.blood) |
 | Log lines that nobody takes | 64 MiB for the error output, 64 MiB for `/logs/stream` | server | `MOST` in [logs.blood](logs.blood) |
-| Tasks a webhook hasn't been told of | 16 MiB and one batch | webhook | `MOST_WAITING` in [calls.blood](../tasks/calls.blood) |
+| Webhook requests waiting to be sent | 16 MiB | webhook | `MOST_WAITING` in [calls.blood](../tasks/calls.blood) |
+
+Each completed batch gets a separate request with the URL and headers in use when queued. The waiting limit counts the URL, headers as JSON and uncompressed task lines. The request already being sent is separate. If the next batch would put that webhook over the limit, sic skips the whole new batch for that webhook, even if the batch alone is too large. The error log gives the number of tasks skipped and the total missed notifications across all webhooks since startup.
 
 These limits come from the code. Measured on Linux with 12 processors, nightly.14, 29 December 2026: 100 clients that search
 without a pause, in one to three common words of chosen fields, one run of 14 s a row with a million papers and 22 s with 10.3 million.
