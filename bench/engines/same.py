@@ -21,7 +21,7 @@ up to 10,000 when nobody says otherwise, which is its `usual`. sic can't leave t
 """
 import json, os, re, statistics, shutil, sys
 import machine, race
-from engines import Http
+from engines import Http, marked
 from race import Ours, Plain, WORK
 
 
@@ -138,7 +138,7 @@ class Copy(Ours):
             self.http.ask("POST", "/indexes/docs/ask", {"q": "a", "wordForms": False})
             out["first question"] = machine.now() - began
             out["its files"] = sum(size for path, size in machine.sizes(self.files()).items() if path.endswith(".ask"))
-        keep(called, "settings", {name: out})
+        keep(called, "settings", marked(self, {name: out}))
         self.stop()
 
 
@@ -162,7 +162,7 @@ def measured(side, called, rows, asked):
         print("==", called, how, flush=True)
         cut()
         try:
-            keep(called, how, getattr(race, how)(side, asked[:200]))
+            keep(called, how, marked(side, getattr(race, how)(side, asked[:200])))
         finally:
             side.stop()
         if times := cut():

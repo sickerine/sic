@@ -2,10 +2,10 @@
 """Measures how many of the truly nearest vectors sic and Meilisearch find for vectors that come with the documents, and how fast.
 
     vectors.py load SIC MEILISEARCH ROWS QUERIES DIMENSIONS FOLDER                loads both, in uploads of 10,000 documents
-    vectors.py ask SIC MEILISEARCH ROWS QUERIES DIMENSIONS FOLDER NAME [ROUNDS]   asks both in turns and writes vectors.json
+    vectors.py ask SIC MEILISEARCH ROWS QUERIES DIMENSIONS FOLDER [ROUNDS]        asks both in turns and writes vectors.json
 
 ROWS has the vectors as little-endian half floats, QUERIES as floats (f32). FOLDER keeps the databases and the true answers.
-NAME is sic's commit. Both have their default settings. One client asks one question after the other for 20 documents. To
+Both have their default settings. One client asks one question after the other for 20 documents. To
 compare on one core, start `ask` on one, as with `taskset -c 3`. Needs numpy and orjson.
 
 Meilisearch 1.60 has no setting for search effort: it looks at ten candidates for every hit that's asked for, at least 100. So
@@ -14,7 +14,7 @@ that it gives by default, and its first 20 are judged. The last is the one to co
 """
 import datetime, json, os, statistics, sys
 import numpy as np, orjson
-from bench import clock, disk, settle, start, stop, summary
+from bench import clock, disk, named, settle, start, stop, summary
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WANTED, AT_ONCE, INDEX = 20, 10000, "/indexes/docs"
@@ -89,14 +89,15 @@ if what == "load":
     for name, server in servers.items():
         load(name, server, rows, f"{folder}/{name}")
 else:
-    rounds = int(rest[1]) if len(rest) > 1 else 3
+    rounds = int(rest[0]) if rest else 3
+    name_of_sic = named(sic)
     true = {kind: truth(rows, asked, every, f"{folder}/nearest-{every}.npy") for kind, every in KINDS.items()}
     runs = {name: [] for name in servers}
     for _ in range(rounds):
         for name, server in servers.items():
             runs[name].append(ask(server, f"{folder}/{name}", WAYS[name], asked, true))
             print(name, runs[name][-1], flush=True)
-    out = {"sic": rest[0], "date": datetime.date.today().isoformat(), "rounds": rounds, "documents": len(rows), "questions": len(asked), "dimensions": dimensions}
+    out = {"sic": name_of_sic, "date": datetime.date.today().isoformat(), "rounds": rounds, "documents": len(rows), "questions": len(asked), "dimensions": dimensions}
     for name, all in runs.items():
         out[name + " finds"] = {way: [round(statistics.median(r[way][i] for r in all), 3) for i in range(3)] for way in all[0]}
         out[name + " loads"] = json.load(open(f"{folder}/{name}/loaded.json"))

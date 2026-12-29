@@ -44,6 +44,7 @@ try:
                 raise
         time.sleep(0.02)
     ready = machine.now() - began
+    result["version"] = client.info().version
     if a.step == "load":
         small = a.plan == "small"
         client.create_collection("docs", vectors_config=m.VectorParams(size=a.dimensions, distance=m.Distance.COSINE, on_disk=small),
