@@ -429,7 +429,7 @@ def middle(rows):
 
 def table(a):
     rows = lambda step: json.load(open(f"{WORK}/load/{step}.json"))
-    out = {"sic": a.name or subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], cwd=HERE, text=True).strip(), "date": datetime.date.today().isoformat(),
+    out = {"sic": a.name or bench.named(APPS + "/sic/sic"), "date": datetime.date.today().isoformat(),
            "rounds": min(len(rows("loaded")), len(rows("rest")), len(rows("open")), len([r for r in rows("many") if r["way"] == "typos"])), "loaded": middle(rows("loaded")), "rest": middle(rows("rest")), "open": middle(rows("open")), "limit": middle(rows("limit"))["a second"]}
     for way in LEVELS:
         out[way] = middle([{k: v for k, v in r.items() if k != "way"} for r in rows("many") if r["way"] == way])
@@ -443,7 +443,7 @@ def main():
     p.add_argument("step", choices=["all", *steps]), p.add_argument("sic", nargs="?", metavar="SIC")
     p.add_argument("--rounds", type=int, default=5), p.add_argument("--seconds", type=float, help="how long is measured, if not 60 at rest and 3 or 5 with clients")
     p.add_argument("--settle", type=float, default=25, help="seconds after a start before `rest` measures")
-    p.add_argument("--warm", type=float, default=40, help="seconds of searches before `many` measures"), p.add_argument("--name", help="sic's commit, if it isn't this one")
+    p.add_argument("--warm", type=float, default=40, help="seconds of searches before `many` measures"), p.add_argument("--name", help="which sic it is, if it doesn't say so itself")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(65536, resource.getrlimit(resource.RLIMIT_NOFILE)[1]),) * 2)
