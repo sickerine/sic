@@ -369,7 +369,7 @@ def outcome(program, start):
                 key = next((a.split("=", 1)[1] for a in start.args if a.startswith("--master-key=")), None)
                 status, body = ask(run.port, *r, key=key)
                 idle(run.port, key)
-                answers.append([" ".join(r[:2]), status, CHANGING.sub(r"\1…", body)[:1500]])
+                answers.append([" ".join(r[:2]), status, re.sub(r',"sicVersion":"[^"]*"', "", CHANGING.sub(r"\1…", body))[:1500]])
         ended = run.stop(start.end)
         if isinstance(beside, Run):
             beside.stop()

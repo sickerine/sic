@@ -21,12 +21,12 @@ def short(x):
 
 mb = lambda x: None if x is None else x / 1e6
 table(["", "searchable s", "settled s", "processor s", "memory MB", "disk MB", "of it documents MB", "start s", "start cold s"],
-      [[r["engine"], *map(short, (r["load"]["searchable"], r["load"]["settled"], r["load"]["cpu"], mb(r["load"]["peak"]), mb(r["load"]["disk"]),
+      [[f"{r['engine']} {r['version']}", *map(short, (r["load"]["searchable"], r["load"]["settled"], r["load"]["cpu"], mb(r["load"]["peak"]), mb(r["load"]["disk"]),
                                   mb(r["load"].get("documents_disk")), r["warm"]["start_seconds"], r["cold"]["start_seconds"]))] for r in found if "cold" in r])
 for title, step, cell in (("Warm, ms: half of the questions within, 95% within", "warm", lambda x: f"{short(x['p50'])} / {short(x['p95'])}"),
                           ("Cold, ms: half of the questions within, MB read, and in how many reads", "cold", lambda x: f"{short(x['p50'])} / {short(x['read'] / 1e6)} / {x['reads']:.0f}")):
     print(title + "\n")
     table(["", *(["nothing"] if step == "warm" else []), *KINDS],
-          [[r["engine"], *([short(r["warm"]["floor"])] if step == "warm" else []), *(cell(r[step][k]) if k in r[step] else "–" for k in KINDS)] for r in found if step in r])
+          [[f"{r['engine']} {r['version']}", *([short(r["warm"]["floor"])] if step == "warm" else []), *(cell(r[step][k]) if k in r[step] else "–" for k in KINDS)] for r in found if step in r])
 print("Matches of all questions together\n")
-table(["", *KINDS], [[r["engine"], *(f"{sum(r['counts'][k]):,}" if k in r.get("counts", {}) else "–" for k in KINDS)] for r in found])
+table(["", *KINDS], [[f"{r['engine']} {r['version']}", *(f"{sum(r['counts'][k]):,}" if k in r.get("counts", {}) else "–" for k in KINDS)] for r in found])

@@ -174,6 +174,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args[1].as_str() {
         "load" => load(&args[2], &args[3..]),
+        "version" => Ok(println!("{}", tantivy::version_string().trim_start_matches("tantivy v").split(',').next().unwrap_or_default())),
         _ => serve(&args[2]),
     }.unwrap()
 }

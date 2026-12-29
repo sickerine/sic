@@ -2,6 +2,13 @@
 
 sic is under the MIT licence (see [LICENSE](LICENSE)). The parts below come from others or are made from their work, and keep their own licences. Each entry says which files, whose work and which licence.
 
+## Blood: MIT
+
+Every build of sic has parts of [Blood](https://github.com/anomalyco/blood) in it: its runtime, its standard library and its packages for HTTP, TLS, Brotli, TOML and caches.
+
+- Copyright (c) 2026 Anomaly
+- The licence is [below](#mit-license). Blood's own [notices](https://github.com/anomalyco/blood/blob/HEAD/THIRD-PARTY-NOTICES.md) name whose work is in those parts. In the programs to download, they're in the folder `blood`.
+
 ## Word lists
 
 All are changed: put into another form, and without what isn't needed to cut text. [dictionaries/README.md](dictionaries/README.md) says how.
@@ -93,7 +100,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## MIT License
 
-For charabia, kVariants, whatlang and Meilisearch, each with its copyright above:
+For Blood, charabia, kVariants, whatlang and Meilisearch, each with its copyright above:
 
 ```
 Permission is hereby granted, free of charge, to any person obtaining a copy
