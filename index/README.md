@@ -506,11 +506,7 @@ before writing. Returning false postpones the job. The estimate covers the large
 of the output with a new manifest and the unfinished segment with its temporary
 streams. Training uses the size of the new model. Both include a 10% allowance.
 Compression and other writers can still change what fits. A failed write or
-`merge` releases its unpublished files before returning `no_space_left_on_device`.
-With `join_for`, a waiting batch can start as soon as the mappings and files are
-closed. The caller gives the temporary names in `Abandoned` to a disk worker to
-remove. If space runs short, the writer finishes that cleanup before trying again.
-The next open removes any temporary files left by a process exit.
+merge releases its unpublished files before returning `no_space_left_on_device`.
 
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
