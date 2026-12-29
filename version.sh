@@ -1,7 +1,8 @@
 #!/bin/sh
 # Names a build, so that every program, measurement and report can say which sic it was.
 #   version.sh [COMMIT]        the name of a commit, or of this folder as it is
-#   version.sh -- COMMAND...   runs a command that builds, so that the program says that name. Where Git can't tell it,
+#   version.sh -- COMMAND...   runs a command that builds, so that the program says that name
+#                              and whether it was built with --lto. Where Git can't tell it,
 #                              SIC_VERSION does: `NAME HASH SECONDS`, the last two only if they're known
 #   version.sh next            the tag for the next batch on main
 #   version.sh list            every number with its commit, its time and what changed
@@ -17,14 +18,14 @@ name() {
     sed 's/^v//; s/-0-g[0-9a-f]*$//; s/-[0-9]*-g\([0-9a-f]*\)/+\1/; s/-$//; s/-dirty/.changed/'
 }
 
-# Puts a name, its commit and that one's time into the source, or takes them out again.
-write() { at="$1" sha="${2:-\$Format:%H\$}" seconds="${3:-\$Format:%ct\$}" perl -pi -e 's/ NAME: str = "\K[^"]*/$ENV{at}/; s/ COMMIT: str = r#"\K[^"]*/$ENV{sha}/; s/ SECONDS: str = r#"\K[^"]*/$ENV{seconds}/' "$file"; }
+# Puts the way it's built, a name, its commit and that one's time into the source, or takes them out again.
+write() { lto="$1" at="$2" sha="${3:-\$Format:%H\$}" seconds="${4:-\$Format:%ct\$}" perl -pi -e 's/ LTO: str = "\K[^"]*/$ENV{lto}/; s/ NAME: str = "\K[^"]*/$ENV{at}/; s/ COMMIT: str = r#"\K[^"]*/$ENV{sha}/; s/ SECONDS: str = r#"\K[^"]*/$ENV{seconds}/' "$file"; }
 
 case $1 in
 --)
   shift; file=$(dirname "$0")/server/version.blood
   write; trap write EXIT; trap 'exit 130' INT TERM HUP
-  write ${SIC_VERSION:-$(name && git show -s --format='%H %ct')}
+  write "$(printf '%s ' "$@" | grep -o -e '--lto [a-z]*')" ${SIC_VERSION:-$(name && git show -s --format='%H %ct')}
   "$@";;
 next) echo "v$next-nightly.$(($(git tag -l "v$next-nightly.*" | sed 's/.*\.//' | sort -n | tail -1) + 1))";;
 list) TZ=UTC git for-each-ref --sort=-v:refname 'refs/tags/v*-nightly.*' --format='%(refname:short)  %(if)%(*objectname)%(then)%(*objectname:short=7)%(else)%(objectname:short=7)%(end)  %(creatordate:format-local:%Y-%m-%d %H:%M)  %(contents:subject)';;
