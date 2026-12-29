@@ -545,3 +545,92 @@ test "how long the log was is forgotten before a shorter one takes its place, an
         Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .None }
     }
 }
+
+/// Rings, as whoever sends a task does, once the disk has been asked `at` times to read or write.
+priv layer Ringing(bell: Shared<std.sync.WaitFlag>, asked: Shared<Mutex<u64>>, at: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        ring_at(bell, asked, at)
+        std.sys.Fs.read_at(fd, from, len, mut into)?
+    }
+    fn write_at(fd: std.os.Fd, from: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        ring_at(bell, asked, at)
+        std.sys.Fs.write_at(fd, from, bytes)?
+    }
+    ..
+}
+
+priv fn ring_at(bell: Shared<std.sync.WaitFlag>, asked: Shared<Mutex<u64>>, at: u64) {
+    let now: bool = Shared.with_mutex(asked) { mut n =>
+        n += 1
+        n == at
+    }
+    if now { bell.with { f => f.notify_all() } }
+}
+
+/// The pause of a worker for which a task comes at some moment, or never if that's 0. Tells how many moments there were.
+priv fn pause_until(e: Engine, at: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let asked: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    defer Shared.release_mutex(move asked)
+    let bell = Shared.new(std.sync.WaitFlag.new())
+    provide { Ringing(bell, asked, at) } { bell.with { f => e.shorten_log(f) } }
+    Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+    Shared.with_mutex(asked) { mut n => n }
+}
+
+/// Does a task with a long note, and forgets it.
+priv fn waste(e: Engine, n: u64, long: u64) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let uid: u32 = Shared.with_mutex(e.ledger.queue) { mut q => q.next_uid() }
+    let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["a$n"]))]), reset: false, new_index: true }, .Some(std.text.repeat("x", long)))?
+    let _ = e.ledger.add(.None, []) { _, _ => Job.Forget { query: "", tasks: runs_of([uid]) } }?
+    while e.step()? {}
+}
+
+test "a task that comes while the log is written anew in a pause doesn't wait for that, and the next pause has to last longer" {
+    let (at, moments, stopped, ended) = (0u64, 1u64, 0u64, 0u64)
+    while at <= moments {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            for n in 0u64..20 { waste(e, n, 40_000)? }
+            assert e.has_spare_log() && e.quiet() == QUIET
+            let before: u64 = e.ledger.size().0
+            let asked: u64 = pause_until(e, at)
+            if at == 0 { moments = asked }
+            assert !std.sys.Fs.exists("/data/log.new")? && Shared.with_mutex(e.busy) { mut b => b.no_room.all.is_empty() }
+            let way: u64 = Shared.with_mutex(e.busy) { mut b => b.gave_way }
+            if e.ledger.size().0 == before {
+                stopped += 1
+                assert at > 0 && way <= 1 && e.has_spare_log() && e.quiet() == QUIET << way
+                // The next one that's stopped makes it longer still, and one that gets to its end takes that back.
+                let _ = pause_until(e, moments / 2)
+                assert Shared.with_mutex(e.busy) { mut b => b.gave_way } == way + 1
+                let _ = pause_until(e, 0)
+            } else { ended += 1 }
+            assert !e.has_spare_log() && e.quiet() == QUIET && e.ledger.size().0 < before / 2
+        }
+        at += 1
+    }
+    // Only its last step isn't given up any more.
+    assert ended <= 12 && stopped > 20
+}
+
+test "tasks that come in every pause can't keep the log from being written anew" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let (last, shorter, stopped) = (0u64, 0u64, 0u64)
+        for n in 0u64..40 {
+            waste(e, n, 800_000)?
+            let (size, living) = e.ledger.size()
+            assert size <= living * 2 + SLACK
+            if size < last { shorter += 1 }
+            last = size
+            if e.has_spare_log() {
+                let _ = pause_until(e, 1)
+                assert e.ledger.size().0 == size
+                stopped += 1
+            }
+        }
+        assert shorter > 0 && stopped > 20
+    }
+}

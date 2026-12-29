@@ -220,15 +220,16 @@ fn Ledger.finish(l: Ledger, endings: [Ending], effects: Effects, finished: i64, 
 fn Ledger.size(l: Ledger) -> (u64, u64) { Shared.with_mutex(l.queue) { mut q => (q.log.end, q.living()) } }
 
 /// Writes the log anew with only what still counts. It's refused if the new one can't `keep` as much room for a full disk.
-fn Ledger.rewrite(l: Ledger, keep: u64 = 0) needs { std.sys.Fs } fails { Error } { l.rewrite_after(keep) { => () }? }
+fn Ledger.rewrite(l: Ledger, keep: u64 = 0) needs { std.sys.Fs } fails { Error } { l.rewrite_after(keep, { => false }) { => () }? }
 
-/// The same. `forget` is called once before the new log takes the place of the old one, whose length means nothing then.
-fn Ledger.rewrite_after(l: Ledger, keep: u64, forget: || -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+/// The same. `forget` is called once before the new log takes the place of the old one, whose length means nothing then. As soon as
+/// `stop` says so before that, and it has to go on saying it, this fails with [[aborted]] and the old one stays.
+fn Ledger.rewrite_after(l: Ledger, keep: u64, stop: || -> bool, forget: || -> () fails E) needs { std.sys.Fs } fails { Error, E } {
     Shared.with_mutex(l.rewriting) { mut _ =>
         let next: str = "${l.path}.new"
         // If it fails, the old one still has everything, and what there is of the new one takes room.
         errdefer { let _ = try std.sys.Fs.remove(next) }
-        l.rewrite_to(next, keep) { => forget()? }?
+        l.rewrite_to(next, keep, { => stop() }) { => forget()? }?
     }
 }
 
@@ -238,13 +239,13 @@ priv const ROUNDS: u64 = 4
 
 /// Nearly all of the new log is written while others go on. What they add meanwhile is copied as it is, in some rounds. The rest is
 /// so short that whoever sends a task hardly waits for it, however many tasks there are.
-priv fn Ledger.rewrite_to(l: Ledger, next: str, keep: u64, forget: || -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+priv fn Ledger.rewrite_to(l: Ledger, next: str, keep: u64, stop: || -> bool, forget: || -> () fails E) needs { std.sys.Fs } fails { Error, E } {
     // Only what's safe can be relied on to be read as it was written, and nobody takes it back. After a start nothing is known to
     // be, nor after a rewrite whose last step failed, so this asks the one who syncs and not those who wait for that.
     Shared.with_mutex(l.flusher) { mut f => f.reach(Shared.with_mutex(l.queue) { mut q => q.written }, l.queue)? }
     // A log whose title couldn't be written doesn't tell its mark itself.
     let (at, mark): (u64, u64) = Shared.with_mutex(l.queue) { mut q => (q.log.safe, q.log.mark) }
-    let .Some((fresh, c)) = shortened(l.path, at, mark, next, keep)? else {
+    let .Some((fresh, c)) = shortened(l.path, at, mark, next, keep) { => stop() }? else {
         forget()?
         return l.rewrite_at_once(next, keep)?
     }
@@ -254,6 +255,7 @@ priv fn Ledger.rewrite_to(l: Ledger, next: str, keep: u64, forget: || -> () fail
     // If there's no title yet, it comes with the next task. No record starts before its end.
     from.start = START
     for _ in 0..ROUNDS {
+        if stop() { fail aborted() }
         let to: u64 = Shared.with_mutex(l.queue) { mut q => q.log.safe }
         if to <= at + FEW { break }
         fresh.follow(mut c, from, at, to)?
@@ -263,6 +265,8 @@ priv fn Ledger.rewrite_to(l: Ledger, next: str, keep: u64, forget: || -> () fail
     }
     let again = Flusher.open(next)?
     errdefer Flusher.close(move again)
+    if stop() { fail aborted() }
+    // What's left is short, and nobody gains from giving up now.
     forget()?
     Shared.with_mutex(l.turn) { mut _ =>
         Shared.with_mutex(l.flusher) { mut f =>
@@ -309,7 +313,7 @@ priv fn Ledger.rewrite_to(l: Ledger, next: str, keep: u64, forget: || -> () fail
 
 /// Writes what counts of the log up to `safe` to a new one, and tells what that says. None if something is damaged there: it may be
 /// what nobody needs, but only the queue knows that.
-priv fn shortened(path: str, safe: u64, mark: u64, next: str, keep: u64) -> Option<(Queue, Catalog)> needs { std.sys.Fs } fails { Error } {
+priv fn shortened(path: str, safe: u64, mark: u64, next: str, keep: u64, stop: || -> bool) -> Option<(Queue, Catalog)> needs { std.sys.Fs } fails { Error } {
     {
         let .Ok(log) = try Log.open(path, .None, mark) else { return .None }
         // This one is only read.
@@ -319,10 +323,17 @@ priv fn shortened(path: str, safe: u64, mark: u64, next: str, keep: u64) -> Opti
         let c = Catalog.new()
         let from = Log.open(path, .None, mark)?
         defer Log.close(move from)
-        let end = try from.each(safe) { record, at => let _ = q.take(mut c, record, at) }
+        let end = try from.each(safe) { record, at =>
+            if stop() { fail aborted() }
+            let _ = q.take(mut c, record, at)
+        }
+        if stop() { fail aborted() }
         if end is .Err(_) || end is .Ok(n) && n < safe { return .None }
         // All of them were compared with their hashes just now.
-        write_anew(next, q, c.kept(), keep) { _ => true }?
+        write_anew(next, q, c.kept(), keep) { _ =>
+            if stop() { fail aborted() }
+            true
+        }?
     }
     let (fresh, c) = replay(next, [], 0, mark)?
     fresh.log.synced(fresh.log.end)
@@ -379,14 +390,15 @@ priv fn whole_records(path: str) -> Set<u64> needs { std.sys.Fs } {
     out
 }
 
-/// Writes what counts to a new log. `known` tells whether the record that starts at a place was compared with its hash.
-fn write_anew(path: str, q: Queue, c: Kept, keep: u64 = 0, known: |u64| -> bool) needs { std.sys.Fs } fails { Error } {
+/// Writes what counts to a new log. `known` tells whether the record that starts at a place was compared with its hash, and is asked
+/// for every task and batch, so it can also end this.
+fn write_anew(path: str, q: Queue, c: Kept, keep: u64 = 0, known: |u64| -> bool fails E) needs { std.sys.Fs } fails { Error, E } {
     // An earlier try may have been cut short.
     let log = Log.create(path, q.log.mark)?
     defer Log.close(move log)
     for x in c.changes { let _ = log.append(change_record(x))? }
     for dir in c.dirs { q.copy_commits(dir, mut log)? }
-    q.write_to(mut log) { at => known(at) }?
+    q.write_to(mut log) { at => known(at)? }?
     if log.filled < log.end + keep { fail Error.new(FULL, "There's no room for a new log.") }
     // It's true once the file is used.
     log.vouch(log.end)
