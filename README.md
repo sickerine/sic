@@ -57,7 +57,7 @@ All of OpenAlex, with all fields, would take about 375 GB. That's an estimate fr
 - ² Many features at once, on a million books. None is wrong: 3 take longer than the limit of 1.5 s, and in 10 Meilisearch is the slow one, so that there's no whole answer to compare with.
 - ³ 95 of 100 take less. These are searches asked for the first time, on one core.
 - ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. `/ask` is in the next row, and exact words are 17% slower in the middle but 2% on average. For both rows hundreds of questions were asked once each, of a server started anew for every hundred or so, which is the harder case: asked again, a question to `/ask` costs 1% more.
-- ⁵ On 8 cores with 16 threads, 8 uploads at once.
+- ⁵ On 8 cores with 16 threads, sent as 100 uploads of 103,000 papers, one after another.
 - **Which sic was measured.** Meilisearch's own tests and those of its SDK: b03da3a4. Hard searches: b1bd5d79. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6.
 
 ## What each can do
@@ -162,7 +162,7 @@ Each kind is asked until its typical time stays within 3%, for at most 30 second
 | most on disk while loading | **3.0× less** | 42.6 GB | 14.2 GB |
 | most memory | **2.1× less** | 3.0 GB | 1.4 GB |
 
-sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 01:56 to 02:14 UTC on 29 December 2026. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six.
+sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 01:56 to 02:14 UTC on 29 December 2026. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six. The papers weren't sent alike: sic got 100 uploads of 103,000 papers, one after another, and Elasticsearch uploads of about 1,160 papers from 8 clients at once.
 
 <details>
 <summary>All numbers</summary>
