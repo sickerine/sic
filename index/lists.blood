@@ -7,6 +7,7 @@ namespace sic.index
 // A row block is a width and packed gaps minus one, or a bitmap if smaller.
 // When a row has more than one occurrence, the block also stores the number
 // of extra positions and a unary code: one bit at the last position of each row.
+// Then it may say which fields the rows have the word in (in_fields.blood).
 // Position gaps start fresh at each row. Each 128 steps gets a width of its own.
 const POSTING_BLOCK: u64 = 128
 const REPEATS: u8 = 64
@@ -34,6 +35,8 @@ priv struct ListBlock {
     gaps: [u32; 128] = [0; 128]
     ends: [u64; 128] = [0; 128]
     steps: Vec<u32> = []
+    /// A bit for each field a row has the word in, or none if that isn't known yet.
+    fields: [u8; 128] = [0; 128]
     df: u64 = 0
     next: u64 = 0
     start: u64 = 0
@@ -103,6 +106,16 @@ priv fn ListBlock.block(mut p: ListBlock, n: u64, word: [u8], plan: PrefixPlan,
             let k = p.ends[i] - 1
             bits[k >> 3] |= 1u8 << (k & 7).to_u8()
         }
+    }
+    if !plan.order.is_empty() {
+        let (row, from) = (p.start, 0u64)
+        for i in 0..n {
+            row += p.gaps[i].to_u64()
+            if p.fields[i] == 0 { p.fields[i] = plan.fields_with(row, p.steps[from..p.ends[i]]) }
+            from = p.ends[i]
+            row += 1
+        }
+        put_fields(p.fields[..n], plan.order.len(), mut p.docs.bytes)
     }
     let first: u64 = 0
     while first < p.steps.len() {
@@ -250,7 +263,7 @@ fn WordWriter.finish_rows(mut w: WordWriter, rows: u64, mut out: std.bytes.Bytes
 }
 
 // In a clean join a local row just acquires a base. When this is a
-// complete, short list, the positions and row ends never change.
+// complete, short list, the positions, row ends and fields never change.
 priv fn WordWriter.short_list(mut w: WordWriter, word: [u8], list: List, b: [u8],
     docs: u64, places: u64, base: u64) {
     let at = w.docs.len()
@@ -271,10 +284,8 @@ priv fn WordWriter.short_list(mut w: WordWriter, word: [u8], list: List, b: [u8]
         w.list.next = next
         w.list.gap_block(n, if c.ends == 0 { 0u8 } else { REPEATS })
         w.docs.append(w.list.docs)
-        if c.ends != 0 {
-            let size = c.block(b, false)
-            w.docs.bytes.push_bytes(b[c.at + size..docs])
-        }
+        let size = c.block(b, false)
+        w.docs.bytes.push_bytes(b[c.at + size..docs])
         w.list.docs.clear()
         w.list.next = 0
     }
@@ -284,23 +295,24 @@ priv fn WordWriter.short_list(mut w: WordWriter, word: [u8], list: List, b: [u8]
 }
 
 @inline
-priv fn WordWriter.end_doc(mut w: WordWriter, row: u64, word: [u8], plan: PrefixPlan) {
+priv fn WordWriter.end_doc(mut w: WordWriter, row: u64, word: [u8], plan: PrefixPlan, fields: u8 = 0) {
     let j = w.list.df % POSTING_BLOCK
     w.list.gaps[j] = (row - w.list.next).to_u32()
     w.list.next = row + 1
     w.list.ends[j] = w.list.steps.len()
+    w.list.fields[j] = fields
     w.list.df += 1
     if j + 1 == POSTING_BLOCK { w.list.block(POSTING_BLOCK, word, plan, mut w.positions, mut w.prefixes) }
 }
 
 // The live check comes once per row, even when its positions span blocks.
 @inline
-priv fn WordWriter.join_row(mut w: WordWriter, s: Segment, map: NewRows, local: u32, word: [u8], plan: PrefixPlan) {
+priv fn WordWriter.join_row(mut w: WordWriter, s: Segment, map: NewRows, local: u32, word: [u8], plan: PrefixPlan, fields: u8 = 0) {
     if !map.starts.is_empty() && !s.alive(local) {
         let j = w.list.df % POSTING_BLOCK
         w.list.steps.truncate(if j == 0 { 0u64 } else { w.list.ends[j - 1] })
     } else {
-        w.end_doc(map.number(s, local), word, plan)
+        w.end_doc(map.number(s, local), word, plan, fields)
     }
 }
 
@@ -308,7 +320,8 @@ priv fn WordWriter.join_row(mut w: WordWriter, s: Segment, map: NewRows, local: 
 fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: List, s: Segment,
     docs: u64, places: u64, map: NewRows, last: bool, bell: std.sync.WaitFlag, side: Side) -> bool needs { std.sys.Fs } fails { Error } {
     let b = s.words()
-    if last && w.list.df == 0 && list.df < POSTING_BLOCK && map.starts.is_empty() {
+    let alike = plan.same_order(s)
+    if last && w.list.df == 0 && list.df < POSTING_BLOCK && map.starts.is_empty() && (alike || list.single) {
         w.short_list(word, list, b, docs, places, map.base)
         return true
     }
@@ -323,12 +336,15 @@ fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: L
         let steps: [u32; 128] = [0; 128]
         let c = list.cursor(0)
         let same = plan.same_fields(s.layout.field, s.layout.single)
+        let fields: [u8; 128] = [0; 128]
+        let known_fields = alike && !plan.order.is_empty()
         for block in 0..list.blocks() {
             if block % 32 == 31 {
                 if bell.is_set() { return false }
                 w.spill(side)?
             }
             let n = c.read_rows(b, block, mut rows)
+            if known_fields { let size = c.block(b); take_fields(b, c.fields_at(size), n, plan.order.len(), mut fields) }
             // A cut or deletion preserves a negative answer. Where two
             // blocks meet, both must rule out the same match.
             let known = if same { c.excludes } else { 0u8 }
@@ -338,7 +354,7 @@ fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: L
                 read_range(b, c.positions, n, 0, n, mut steps)
                 for i in 0..n {
                     w.list.steps.push(steps[i])
-                    w.join_row(s, map, rows[i], word, plan)
+                    w.join_row(s, map, rows[i], word, plan, fields[i])
                 }
             } else {
                 let at = c.positions
@@ -352,7 +368,7 @@ fn WordWriter.join_list(mut w: WordWriter, word: [u8], plan: PrefixPlan, list: L
                         w.list.steps.push(steps[i])
                         let j = first + i
                         if b[c.ends + (j >> 3)] & (1u8 << (j & 7).to_u8()) != 0 {
-                            w.join_row(s, map, rows[row], word, plan)
+                            w.join_row(s, map, rows[row], word, plan, fields[row])
                             row += 1
                         }
                     }

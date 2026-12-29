@@ -1,0 +1,202 @@
+namespace sic.index
+
+// Behind the rows and counts of a block comes which of the fields each row has the word in, so that neither places nor the ends
+// of fields have to be read for it. That's only if the segment has 2 to 8 fields in columns (counts.blood), whose order this has too.
+// Each field takes two bits, together a byte, or two for more than four fields:
+//   0  none of the block's rows has the word there
+//   1  all have
+//   2  a bit per row says so
+//   3  a bit for each row that has the word in another field too. The others have it here, as they need to have it somewhere.
+// The bits of the fields follow in order, each from a new byte on, those of the last kind at the end. A block has one field of
+// that kind at most. A word with a single place in the segment has none of this.
+const LEAST_MARKED: u64 = 128
+
+/// Whether the lists say which fields their words are in.
+@inline
+fn Segment.tells_fields(s: Segment) -> bool { s.layout.columns > 1 && s.docs.to_u64() >= LEAST_MARKED }
+
+/// Whether the segment's lists say it for the same fields in the same order, or both say nothing.
+fn PrefixPlan.same_order(plan: PrefixPlan, s: Segment) -> bool {
+    if !s.tells_fields() { return plan.order.is_empty() }
+    if plan.order.len() != s.layout.columns { return false }
+    for k in 0..plan.order.len() { if plan.order[k] != s.column_field(k) { return false } }
+    true
+}
+
+/// Settles which fields the lists name, once all rows are planned. Returns false if stopped.
+fn PrefixPlan.name_fields(mut plan: PrefixPlan, order: FieldOrder, counts: (u64, mut Vec<Count>) -> bool) -> bool {
+    let named = order.columns()
+    if named.len() < 2 { plan.present = []; return true }
+    if named.len() != order.fields.len() {
+        // Fields that no row has are left out, which gives those behind them other bits.
+        let row: Vec<Count> = []
+        for i in 0..plan.present.len() {
+            if !counts(i, mut row) { return false }
+            let (k, present) = (0u64, 0u8)
+            for c in row {
+                while named[k] != c.field { k += 1 }
+                present |= 1u8 << k.to_u8()
+            }
+            plan.present[i] = present
+        }
+    }
+    plan.order = move named
+    true
+}
+
+/// The fields of a row that has these steps.
+@inline
+fn PrefixPlan.fields_with(plan: PrefixPlan, row: u64, steps: [u32]) -> u8 {
+    let present = plan.present[row]
+    if present & (present - 1) == 0 { return present }
+    let (pos, found, at) = (0u32, 0u8, Found {})
+    for step in steps {
+        pos += step
+        if pos < at.end { continue }
+        at = plan.fields.find(row, pos)
+        let left = present
+        for _ in 0..at.index { left &= left - 1 }
+        found |= left & (~left + 1)
+    }
+    found
+}
+
+/// Bits for the first `n` of 128 rows.
+@inline
+fn first_rows(n: u64) -> (u64, u64) requires n >= 1 && n <= 128 {
+    if n <= 64 { (std.u64.MAX >> (64 - n), 0) } else { (std.u64.MAX, std.u64.MAX >> (128 - n)) }
+}
+
+priv fn put_rows(lo: u64, hi: u64, n: u64, mut out: std.bytes.Bytes) {
+    for i in 0..(n + 7) >> 3 { out.push_byte(((if i < 8 { lo >> (8 * i) } else { hi >> (8 * i - 64) }) & 255).to_u8()) }
+}
+
+/// Adds which of the `count` fields each row has the word in, one bit for each, at least one for a row.
+@overflow(wrap)
+fn put_fields(marks: [u8], count: u64, mut out: std.bytes.Bytes) requires marks.len() >= 1 && marks.len() <= 128 && count >= 2 && count <= 8 {
+    let n = marks.len()
+    let (los, his): ([u64; 8], [u64; 8]) = ([0; 8], [0; 8])
+    for i in 0..n {
+        let m = marks[i].to_u64()
+        while m != 0 {
+            let j = m.trailing_zeros() & 7
+            if i < 64 { los[j] |= 1u64 << i } else { his[j] |= 1u64 << (i - 64) }
+            m &= m - 1
+        }
+    }
+    let (lo, hi) = first_rows(n)
+    let (states, whole, last) = (0u64, false, 8u64)
+    for j in 0..count {
+        if los[j] | his[j] == 0 { continue }
+        if los[j] == lo && his[j] == hi { states |= 1u64 << (2 * j); whole = true } else { states |= 2u64 << (2 * j); last = j }
+    }
+    if !whole { states |= 1u64 << (2 * last) }
+    out.push_byte((states & 255).to_u8())
+    if count > 4 { out.push_byte((states >> 8).to_u8()) }
+    let (some, more) = (0u64, 0u64)
+    for j in 0..count {
+        if (states >> (2 * j)) & 3 != 2 { continue }
+        put_rows(los[j], his[j], n, mut out)
+        some |= los[j]
+        more |= his[j]
+    }
+    if whole { return }
+    let (a, b, k) = (0u64, 0u64, 0u64)
+    for half in 0..2u64 {
+        let (among, own) = if half == 0 { (some, los[last & 7]) } else { (more, his[last & 7]) }
+        while among != 0 {
+            let bit = (own >> among.trailing_zeros()) & 1
+            if k < 64 { a |= bit << k } else { b |= bit << (k - 64) }
+            k += 1
+            among &= among - 1
+        }
+    }
+    put_rows(a, b, k, mut out)
+}
+
+/// Where a block says which fields its rows have the word in. The cursor has just read the block with its counts, and its rows
+/// take `size` bytes.
+@inline
+fn Cursor.fields_at(c: Cursor, size: u64) -> u64 { if c.ends == 0 { c.at + size } else { c.ends + ((c.steps + 7) >> 3) } }
+
+@inline
+priv fn load_rows(b: [u8], mut at: u64, n: u64) -> (u64, u64) requires n >= 1 && n <= 128 {
+    let (lo, hi) = first_rows(n)
+    lo &= std.bytes.load_u64_le(b, at)
+    if n > 64 { hi &= std.bytes.load_u64_le(b, at + 8) }
+    at += (n + 7) >> 3
+    (lo, hi)
+}
+
+/// The rows of the field that's stored last. Those with another field, which are given, have a bit each from `at` on, and all the
+/// others have the word here.
+@overflow(wrap)
+priv fn last_rows(b: [u8], at: u64, n: u64, some: u64, more: u64) -> (u64, u64) requires n >= 1 && n <= 128 {
+    let (lo, hi) = first_rows(n)
+    lo &= ~some
+    hi &= ~more
+    let (some, more, k) = (some, more, 8 * at)
+    while some != 0 {
+        if (b[k >> 3] >> (k & 7).to_u8()) & 1 != 0 { lo |= some & (~some + 1) }
+        some &= some - 1
+        k += 1
+    }
+    while more != 0 {
+        if (b[k >> 3] >> (k & 7).to_u8()) & 1 != 0 { hi |= more & (~more + 1) }
+        more &= more - 1
+        k += 1
+    }
+    (lo, hi)
+}
+
+/// Visits the fields that `want` has a bit for, of `count` in all, and that any of the block's `n` rows has the word in, each with
+/// bits for those rows.
+@inline
+priv fn each_field(b: [u8], at: u64, n: u64, count: u64, want: u8, emit: (u64, u64, u64) -> ()) requires n >= 1 && n <= 128 {
+    let at = at
+    let states = b[at].to_u64()
+    at += 1
+    if count > 4 { states |= b[at].to_u64() << 8; at += 1 }
+    let (some, more, last) = (0u64, 0u64, 8u64)
+    // One turn more is for the field that's stored last.
+    for turn in 0..count + 1 {
+        let (j, lo, hi) = (turn, 0u64, 0u64)
+        if turn < count {
+            let state = (states >> (2 * j)) & 3
+            if state == 0 { continue }
+            let wanted = (want.to_u64() >> j) & 1 != 0
+            if state == 3 { if wanted { last = j }; continue }
+            let (x, y) = if state == 1 { first_rows(n) } else { load_rows(b, mut at, n) }
+            some |= x
+            more |= y
+            if !wanted { continue }
+            lo = x
+            hi = y
+        } else {
+            if last == 8 { return }
+            let (x, y) = last_rows(b, at, n, some, more)
+            j = last
+            lo = x
+            hi = y
+        }
+        emit(j, lo, hi)
+    }
+}
+
+/// Which of a block's `n` rows have the word in one of the wanted fields.
+fn rows_in(b: [u8], at: u64, n: u64, count: u64, want: u8) -> (u64, u64) requires n >= 1 && n <= 128 {
+    let (lo, hi) = (0u64, 0u64)
+    each_field(b, at, n, count, want) { _, x, y => lo |= x; hi |= y }
+    (lo, hi)
+}
+
+/// What `put_fields` wrote for `n` rows.
+@overflow(wrap)
+fn take_fields(b: [u8], at: u64, n: u64, count: u64, mut marks: [u8; 128]) requires n >= 1 && n <= 128 {
+    for i in 0..n { marks[i] = 0 }
+    each_field(b, at, n, count, 255) { j, lo, hi =>
+        let bit = 1u8 << (j & 7).to_u8()
+        for i in 0..std.num.min(n, 64) { marks[i] |= bit * ((lo >> i) & 1).to_u8() }
+        for i in 64..n { marks[i] |= bit * ((hi >> (i - 64)) & 1).to_u8() }
+    }
+}
