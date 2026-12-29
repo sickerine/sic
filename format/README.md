@@ -11,7 +11,7 @@ f.document(splitter, names, doc, { name => languages of the field }, mut out)
 - **`terms`** are the query's terms with everything that counts as finding them: single words, rows of words, and for the last word its beginnings. A term says which words of the query it covers. That's `Term` in `finder.blood`.
 - **`wish`** holds `attributesToHighlight`, `attributesToCrop` (with their `:length`), `cropLength`, the tags, the marker and `showMatchesPosition`, as they were asked for.
 - **`names`** are those of all fields the index has, nested ones too (`author.name`), in the order of their numbers. **`displayed`** are those of them that may be shown, and **`retrieved`** those of these that the search gets, or `.None` if they are all. A name that may not be shown asks for nothing.
-- **`doc`** is the document cut to its displayed fields.
+- **`doc`** is the JSON of the document, cut to its displayed fields.
 - **`document`** appends `"_formatted":{..}`, `"_matchesPosition":{..}`, both or nothing, with a comma between them, and says whether it was anything.
 - The languages are the query's if it has some, else those of the field, as for indexing.
 
