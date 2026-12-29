@@ -69,7 +69,7 @@ def main():
             "```sh", f"tar -xzf {file}-linux-x86_64.tar.gz && ./{file}-linux-x86_64/sic --db-path data",
             f"docker run -p 7700:7700 -v sic:/meili_data ghcr.io/{os.environ['GITHUB_REPOSITORY']}:{o.version}", "```", "",
             "All of them are built with `--lto thin`, as `sic --version` says. On x86-64 Linux, where we measured it, that makes searches 3 to 5% cheaper than `blood build --release` alone.", "",
-            "In Docker it runs as user 65532, so a folder of yours in place of the volume has to belong to that one. "
+            "The image takes the place of `getmeili/meilisearch`: it has the same folder, user and way to start it, also as `meilisearch --master-key KEY` after its name, and `curl`, `wget` and a shell for health checks. "
             f"`SHA256SUMS` has the sums, and `gh attestation verify FILE --repo {os.environ['GITHUB_REPOSITORY']}` tells whether a file was made here.", ""]
     print("\n".join(out) + f"\n<!-- notes of {run('git', 'rev-parse', 'HEAD').strip()} -->")
 
