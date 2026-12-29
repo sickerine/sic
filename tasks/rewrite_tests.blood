@@ -31,8 +31,9 @@ priv struct Plan {
     /// How many bytes were written since the last sync while everybody could go on, and the most of that.
     behind: u64 = 0
     most: u64 = 0
-    /// How many syncs there were, and which of them fail.
+    /// How many syncs there were, how many of them while others wait for the last step, and which of them fail.
     syncs: u64 = 0
+    waited: u64 = 0
     fails: u64 = 0
     until: u64 = 0
     /// Whether those who send a task don't ask yet if it's safe.
@@ -133,9 +134,11 @@ priv fn Ledger.finish_first(l: Ledger) needs { std.sys.Fs } fails { Error } {
 }
 
 /// Whether the disk refuses this sync.
-priv fn fails(plan: Shared<Mutex<Plan>>) -> bool {
+priv fn fails(plan: Shared<Mutex<Plan>>, turn: Shared<Mutex<bool>>) -> bool {
+    let free: bool = (Shared.try_with_mutex(turn) { mut _ => true }) ?? false
     Shared.with_mutex(plan) { mut p =>
         p.syncs += 1
+        if !free { p.waited += 1 }
         p.behind = 0
         p.syncs >= p.fails && p.syncs < p.until
     }
@@ -151,12 +154,12 @@ priv fn call(path: str, rewriting: Shared<Mutex<bool>>, turn: Shared<Mutex<bool>
 priv layer Meanwhile(path: str, rewriting: Shared<Mutex<bool>>, turn: Shared<Mutex<bool>>, catalog: Shared<Mutex<Catalog>>, flusher: Shared<Mutex<Flusher>>, queue: Shared<Mutex<Queue>>, crew: Shared<Mutex<Crew>>, plan: Shared<Mutex<Plan>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
         call(path, rewriting, turn, catalog, flusher, queue, crew, plan, 0)
-        if fails(plan) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        if fails(plan, turn) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
         std.sys.Fs.sync(fd, how)?
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
         call(path, rewriting, turn, catalog, flusher, queue, crew, plan, 0)
-        std.sys.Fs.sync_dir_os(if fails(plan) { std.path.OsPath.from_str("/missing") } else { dir })?
+        std.sys.Fs.sync_dir_os(if fails(plan, turn) { std.path.OsPath.from_str("/missing") } else { dir })?
     }
     fn open(name: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         call(path, rewriting, turn, catalog, flusher, queue, crew, plan, 0)
@@ -249,7 +252,7 @@ test "whatever comes while the log is written anew, and whenever, is in the new 
                     (p.done, p.sent.clone(), p.safe)
                 }
                 l.check_counts()
-                if at == 0 { assert l.told()? == first && l.size().0 < long && moments > 20 }
+                if at == 0 { assert l.told()? == first && l.size().0 < long && moments > 24 }
                 assert !std.sys.Fs.exists("/log.new")? && !std.sys.Fs.exists("/log.moved")?
                 Shared.with_mutex(l.queue) { mut q =>
                     // Tasks of which nobody was told that they're safe aren't taken for safe, and are kept until they are.
@@ -486,6 +489,9 @@ test "the last step syncs neither the old log nor the directory above it, and a 
                 edges = edges_now()?
                 moments = Shared.with_mutex(plan) { mut p => p.asked }
             }
+            // That of the new log and that of its name. A task that isn't safe in the old one yet takes no third.
+            let waited: u64 = Shared.with_mutex(plan) { mut p => p.waited }
+            assert if round == 0 { waited == 2 } else { waited <= 2 }
             let _ = std.sim.Disk.run(.CutCrash { seed: round })?
             let found: Option<bool> = provide { std.sys.SimFs, std.sys.Clock.Test } { start_after(plan, told)? }
             if found is .Some(x) { if x { there += 1 } else { gone += 1 } }
@@ -493,6 +499,45 @@ test "the last step syncs neither the old log nor the directory above it, and a 
     }
     // The power went while it was safe in neither of them, and after that.
     assert there > 0 && gone > 0
+}
+
+test "if the last step fails while the log is written anew, whoever is told then that a task is safe can rely on it" {
+    let (failed, told) = (0u64, 0u64)
+    let count: Shared<Mutex<Plan>> = Shared.new_mutex(Plan {})
+    defer Shared.release_mutex(move count)
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        fill_up(l)?
+        provide { Meanwhile(l.path, l.rewriting, l.turn, l.catalog, l.flusher, l.queue, l.crew, count) } { l.rewrite()? }
+    }
+    let moments: u64 = Shared.with_mutex(count) { mut p => p.asked }
+    for fails in 1u64..7 {
+        for back in 0u64..24 {
+            let plan: Shared<Mutex<Plan>> = Shared.new_mutex(Plan { at: moments - back, what: SEND, unsure: true, fails, until: fails + 1 })
+            defer Shared.release_mutex(move plan)
+            provide { std.sim.SimDisk } {
+                let safe: Vec<u32> = provide { std.sys.SimFs, std.sys.Clock.Test } {
+                    let l = Ledger.open("/log")?
+                    defer Ledger.close(move l)
+                    sync_dir("/log")?
+                    fill_up(l)?
+                    let result = provide { Meanwhile(l.path, l.rewriting, l.turn, l.catalog, l.flusher, l.queue, l.crew, plan) } { try l.rewrite() }
+                    if result is .Err(_) { failed += 1 }
+                    let sent: Vec<(u32, u64)> = Shared.with_mutex(plan) { mut p => p.sent.clone() }
+                    [x.0 for x in sent if (try l.confirm(x.0, x.1)) is .Ok(_)]
+                }
+                told += safe.len()
+                std.sim.Disk.crash(fails * 100 + back)
+                provide { std.sys.SimFs, std.sys.Clock.Test } {
+                    let l = Ledger.open("/log")?
+                    defer Ledger.close(move l)
+                    for uid in safe { assert Shared.with_mutex(l.queue) { mut q => q.find(uid).is_some() } }
+                }
+            }
+        }
+    }
+    assert failed > 40 && told > 40
 }
 
 test "tasks that the disk refused while the log is written anew aren't in the new one" {
