@@ -3,6 +3,7 @@ only the points that weren't there for the one before, of the others all. A poin
 
 ## What's new
 
+- sic is under the GNU Affero General Public License, version 3, since 0.1.0-nightly.23. Versions up to 0.1.0-nightly.22 stay under the MIT licence.
 - The first release of any kind, for anyone who wants to try sic without building it.
 - Mended in 0.1.0-nightly.9: on a full disk a search could stop the server, and again after each start. On file systems that write every change to a new place, as btrfs and ZFS do, that may still happen.
 - Small uploads end up packed as tightly as large ones since 0.1.0-nightly.8. 60,000 papers sent 100 at a time take 336 bytes each, once the server has had time to pack them, instead of 7,945.
