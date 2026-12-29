@@ -77,6 +77,12 @@ class Engine:
         finally:
             connection.close()
 
+    def breakdown(self):
+        """What it wrote when it last broke down, or last of all."""
+        log = self.log()
+        at = log.rfind("\n  #0 ")
+        return log[max(0, at - 5000) : at + 4000] if at >= 0 else log[-2000:]
+
     def log(self):
         with open(f"{self.folder}/log", errors="replace") as log:
             return log.read()
