@@ -57,6 +57,22 @@ fn Query.enough<S: ?Discard + Source>(q: Query, s: S, disk: sic.index.Snapshot, 
     .Some(few)
 }
 
+/// Asking a filter about one document takes as long as reading about so many entries of a column in one go.
+priv const ASK: u64 = 128
+
+/// Whether to list the `count` documents that a filter finds at most before a search, which reads so many entries of columns. Not if few
+/// have the first word, as the filter is only asked about those. Nor if a search for one word has all it counts after a part of the
+/// windows. With more words all windows are looked at for the page.
+pub fn pays_to_list(disk: sic.index.Snapshot, splitter: sic.text.Splitter, settings: Settings, q: Query, count: u64, effort: u64) -> bool {
+    let parsed = parse(splitter, q, settings)
+    if parsed.parts.is_empty() { return true }
+    let having = lists_of(disk, parsed.parts[0].words[0], parsed.parts[0].prefix).df()
+    // Then it's a typo, or in a phrase.
+    if having == 0 { return true }
+    if having * ASK < effort { return false }
+    parsed.parts.len() != 1 || !likely(disk, having, count, std.u64.saturating_mul(settings.maximum, 4))
+}
+
 // With apart, only if no document changes the rank of another.
 fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, mut given: Given, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>, apart: bool = false) -> Option<Answer> {
     if Source.disk(s) is .Some(disk) && q.enough(s, disk, settings, parsed) is .Some(few) {
@@ -151,9 +167,12 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
     if word.len() > sic.text.MAX_WORD { return .None }
     let (job, enough, allowed) = one_word(s, disk, settings, q, parsed, order, capacity, start)
     let x = Single.new(job, settings, k)
+    // The few documents that a rare filter leaves are looked up in the lists. The ways before that go through every window until as many
+    // as are counted have the word, which would be all windows here, or most if there are hardly more.
+    let rare = q.fields.is_none() && Source.selection(s) is .Filter(f) && f.listed() && !leaves(s, disk, lists_of(disk, word, parsed.parts[0].prefix).df(), std.u64.saturating_mul(settings.maximum, 2))
     // What was ranked by the ways that weren't enough.
     let before: Vec<Top> = []
-    if q.fields.is_none() && enough {
+    if q.fields.is_none() && enough && !rare {
         let first = x.opening(job, s, disk, settings, word, settings.maximum)
         if first.best.len() == x.k && first.count >= settings.maximum { return .Some(first.answer(job, settings, page)) }
         if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move first, before) }
@@ -165,7 +184,7 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
     }
     // With a single field, no extension can improve a literal at position
     // zero. A page of those hits needs no prefix or edit dictionary walk.
-    if q.fields.is_none() && x.sort == MOST_RULES && enough && settings.fields.len() == 1 && x.exact < MOST_RULES {
+    if q.fields.is_none() && x.sort == MOST_RULES && enough && !rare && settings.fields.len() == 1 && x.exact < MOST_RULES {
         let top = x.range(job, s, settings, 0, disk.windows(), 0, [disk.postings(word)])
         if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move top, before) }
         if top.count >= settings.maximum && top.best[x.k - 1].costs[x.exact] < 2 {
@@ -173,18 +192,27 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
         }
         before.push(move top)
     }
-    let cursor = if parsed.parts[0].prefix { disk.prefix_postings(word) } else { disk.postings(word) }
+    let cursor = lists_of(disk, word, parsed.parts[0].prefix)
     let known: Option<sic.index.Postings> = .None
     let capped = false
     let upper = cursor.df()
-    if !settings.limits(q) && allowed != 0 && upper >= x.k && upper < settings.maximum && !settings.over(start) {
+    if !settings.limits(q) && !rare && allowed != 0 && upper >= x.k && upper < settings.maximum && !settings.over(start) {
         // Keep this traversal for the full plan if the split can still matter.
         let edits = disk.typo_postings(word, parsed.parts[0].prefix, allowed, settings.numbers)
         capped = upper + edits.df() >= settings.maximum && x.filled(s, disk, settings, start, cursor, edits)
         known = .Some(edits)
     }
     let only = word.len() == 1 && allowed == 0
-    if !settings.over(start) && (capped || only || leaves(s, disk, upper, settings.maximum)) {
+    // A single letter has no split. Its stored sets can settle both the page and the count
+    // even when the filter leaves too few documents to reach the cap.
+    if rare && only && x.sort == MOST_RULES && cursor.has_field_set() &&
+        Source.selection(s) is .Filter(f) && f.estimate(disk) >= k && !settings.over(start) {
+        let top = x.summary(job, s, disk, settings, word, cursor, true)
+        if settings.over(start) { return job.cut_word(s, disk, settings, q, parsed, move top, before) }
+        if top.best.len() == k { return .Some(top.answer(job, settings, page)) }
+        before.push(move top)
+    }
+    if !rare && !settings.over(start) && (capped || only || leaves(s, disk, upper, settings.maximum)) {
         if q.fields.is_none() && !enough {
             let first = x.opening(job, s, disk, settings, word, if capped { 0 } else { settings.maximum })
             if capped { first.count = settings.maximum }
@@ -207,8 +235,13 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
     plan.terms[0] = term
     if plan.loose(settings) { return .None }
     if settings.cutoff_ms.is_some() { job.keep(s, settings, q, before, mut given) }
-    bucket_plan(s, disk, settings, q, move plan, job.order, capacity, start).buckets(s, disk, settings, q, false, mut given, help, { w, ids => () }, apart)
+    let seen = Intersections {}
+    if rare && Source.selection(s) is .Filter(f) && f.known(disk) is .Few(all) { seen.candidates = .Some(Found { ids: all }) }
+    bucket_plan(s, disk, settings, q, move plan, job.order, capacity, start).buckets(s, disk, settings, q, false, mut given, help, { w, ids => () }, apart, false, move seen)
 }
+
+// All that have a word, or one that begins like it.
+fn lists_of(disk: sic.index.Snapshot, word: str, prefix: bool) -> sic.index.Postings { if prefix { disk.prefix_postings(word) } else { disk.postings(word) } }
 
 // The answer to a search for one word when time is up: the best so far, and then others with the word as it is.
 fn Search.cut_word<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, move top: Top, before: [Top]) -> Option<Answer> {
@@ -954,6 +987,8 @@ priv fn bar(buckets: [Bucket], choices: [u64; 10], spelled: [bool], together: bo
 const PART: u64 = 32768
 // Once the page is full, going through so many of the rarest word in a window is less than joining the lists of all words.
 const RARE: u64 = 128
+/// If no word is rare, every window's lists are joined in full. Looking up what a filter leaves takes less up to so many times the usual limit.
+priv const FILTERED: u64 = 16
 
 fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, facets: bool, mut given: Given, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>, emit: (sic.index.Window, [u32]) -> (), apart: bool = false, together: bool = false, move seen: Intersections = Intersections {}) -> Option<Answer> {
     if apart && !job.separate() { return .None }
@@ -1042,7 +1077,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         }
         let pick = drivers.least[required - 1]
         found = Found {}
-        let filtered = estimate <= drivers.limit && (pick == 0 || estimate < drivers.costs[pick - 1])
+        let filtered = if pick == 0 { estimate <= drivers.limit * FILTERED } else { estimate <= drivers.limit && estimate < drivers.costs[pick - 1] }
         if seen.candidates is .Some(some) {
             if some.ids.is_empty() { break }
             found = some.clone()
@@ -1186,6 +1221,15 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         buckets[drop * COSTS] = tie.clone()
     }
     page.answer.total = std.num.min(seen.total ?? total, settings.maximum)
+    // With one word and a listed filter, every zero-edit hit is here if its bucket fits.
+    // Other spellings and splits still belong in the count.
+    if job.plan.count == 1 && seen.candidates.is_some() && !facets && !together && !apart &&
+        k != 0 && buckets[0].count == buckets[0].ids.len() && buckets[0].count >= k &&
+        q.strategy == "last" && q.fields.is_none() && job.plan.terms[0].prefix &&
+        job.order.view_of() == ["words", "typo", "proximity", "attributeRank", "wordPosition", "exactness", "exactWords"] &&
+        !settings.over(job.start) && job.titled(s, disk, settings, buckets[0].ids, k, page.answer.total) is .Some(top) && !settings.over(job.start) {
+        return .Some(top.answer(job, settings, page))
+    }
     if settings.over(job.start) { return .Some(page.late(s, q, job.known(settings, q, buckets, paths, wins, choices, together, seen, unranked))) }
     // Once the total is capped, try to avoid opening the thousands of
     // lists of an indexed prefix. Longer prefixes cap their spellings,

@@ -372,18 +372,26 @@ fn Single.starts<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
     extensions.select(1)
     // The window to say what's read next from, and once only whole fields count, for how many windows.
     let (ahead, some) = (0u64, 1u64)
+    // Of a rare word the filter is only asked about documents that can count.
+    let lead = Lead { words: cursor.df() <= disk.windows() * sic.filter.WHOLE && waits(s, disk, cursor.df()) }
     for n in 0..disk.windows() {
         if settings.over(job.start) { break }
         let w = sic.index.Window.new(n)
-        let allow: Vec<u64> = []
-        if !Source.allows(s, w, mut allow) { continue }
+        let (allow, first_words) = (Vec.new<u64>(), lead.words)
+        if if first_words { !reachable(s, disk, w) } else { !Source.allows(s, w, mut allow) } { continue }
         // Once literal starts fill the page, later ties lose on document
         // number. Only a whole field can improve the page.
         let settled = top.best.len() == x.k && top.best[x.k - 1].costs[x.exact] < 2
         let all = if settled && top.count >= settings.maximum { literal.possible_whole(disk, w) } else { literal.bitmap(disk, w) }
         let possible = if settled && top.count < settings.maximum { literal.possible_whole(disk, w) }
-                       else if !settled && extend { cursor.possible_starts(disk, w, settings.fields[0]) }
+                       else if !settled && extend { if few(allow) { allow.clone() } else { cursor.possible_starts(disk, w, settings.fields[0]) } }
                        else { all.clone() }
+        if first_words {
+            let some = all.clone()
+            for i in 0..1024 { some[i] |= possible[i] }
+            allow = narrowed(s, disk, w, move some, mut lead)
+            if allow.is_empty() { continue }
+        }
         let first = Vec.filled<u64>(1024, 0)
         for i in 0..1024 {
             if !allow.is_empty() { all[i] &= allow[i]; possible[i] &= allow[i] }
@@ -455,6 +463,13 @@ fn Single.starts<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.i
     top
 }
 
+/// Whether a filter leaves so few of a window's documents that it's quicker to look at each than to find those that start with a word.
+priv fn few(allow: [u64]) -> bool {
+    let n = 0u64
+    for b in allow { n += b.popcount() }
+    allow.len != 0 && n < 4096
+}
+
 fn Single.best<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, word: str, move cursor: sic.index.Postings, capped: bool = false, fields: Option<Vec<u16>> = .None) -> Top {
     if fields.is_some() { return x.range(job, s, settings, 0, disk.windows(), 0, [cursor], .None, fields) }
     if x.k != 0 && x.sort < x.position && cursor.df() >= x.k * 3072 {
@@ -518,7 +533,7 @@ fn Single.collect<S: ?Discard + Source>(x: Single, job: Search, s: S, mut top: T
 // Field and position can be won by different occurrences. When both
 // precede exactness, every hit in their best intersection beats every
 // document outside it. Only literal positions can break exactness ties.
-fn Single.summary<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, word: str, cursor: sic.index.Postings) -> Top {
+fn Single.summary<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, word: str, cursor: sic.index.Postings, masked: bool = false) -> Top {
     let top = Top {}
     if x.field >= x.sort || x.field >= x.position || x.position >= x.exact || x.position >= x.words { return top }
     if settings.fields.is_empty() || settings.weight(0) != 0 { return top }
@@ -556,10 +571,10 @@ fn Single.summary<S: ?Discard + Source>(x: Single, job: Search, s: S, disk: sic.
             top.count += hits[i].popcount()
         }
         if !every {
-            let first = cursor.field_bitmap(disk, w, settings.fields[0])
+            let first = cursor.field_bitmap(disk, w, settings.fields[0], if masked { hits.view_of() } else { hits[..0] })
             for i in 0..hits.len() { hits[i] &= first[i] }
         }
-        let starts = cursor.first_bitmap(disk, w, .None, false)
+        let starts = cursor.first_bitmap(disk, w, .None, false, if masked { hits.view_of() } else { hits[..0] })
         for i in 0..hits.len() { hits[i] &= starts[i] }
         let exact = literal.bitmap(disk, w)
         let found = if x.exact < MOST_RULES { literal_starts(disk, literal, w, hits, { _, _, _ => () }) }
@@ -929,8 +944,23 @@ fn Beginning.alone(mut b: Beginning, disk: sic.index.Snapshot) -> bool {
     all.df().saturating_sub(b.literal.df()) * 256 < disk.windows() * 65536
 }
 
+// With the best field decided, another can still supply a better position or a whole word.
+fn Search.titled<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, ids: [u32], k: u64, total: u64) -> Option<Top> {
+    let word = job.plan.terms[0].parts[0]
+    if word.len() != 2 || settings.fields.len() < 2 || settings.weight(0) != 0 || settings.weight(1) == 0 || k * 10 > ids.len * 9 { return .None }
+    let b = Beginning.new(disk, word, disk.postings(word), .Some(settings.fields[0]))
+    let some = b.having(disk, ids.to_vec(), true) ?? return .None
+    if some.len() < k || some.len() * 10 > ids.len * 9 || settings.over(job.start) { return .None }
+    let x = Single.new(job, settings, k)
+    let top = Top {}
+    if !x.replay(job, s, disk, settings, word, some, mut top) { return .None }
+    top.settle(s, job.order, x.sort, k)
+    top.count = total
+    if top.best.len() == k { .Some(top) } else { .None }
+}
+
 // Which of these documents, given in order, have a match in the field. None if that can't be told.
-fn Beginning.having(mut b: Beginning, disk: sic.index.Snapshot, move ids: Vec<u32>) -> Option<Vec<u32>> {
+fn Beginning.having(mut b: Beginning, disk: sic.index.Snapshot, move ids: Vec<u32>, titles_only: bool = false) -> Option<Vec<u32>> {
     let .Some(field) = b.field else { return .Some(ids) }
     let span = sic.index.Window { start: ids[0] & ~63u32, end: ids[ids.len() - 1].to_u64() + 1 }
     let size = span.end - span.start.to_u64()
@@ -941,6 +971,7 @@ fn Beginning.having(mut b: Beginning, disk: sic.index.Snapshot, move ids: Vec<u3
         }, [field])
         return if ok is .Ok(true) { .Some(result) } else { .None }
     }
+    if titles_only { return .None }
     b.open(disk)
     let .Some(all) = b.lists else { return .None }
     let bits = Vec.filled<u64>((size + 63) / 64, 0)
