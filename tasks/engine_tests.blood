@@ -2996,7 +2996,7 @@ test "an index that has outgrown its model learns a new one while uploads keep c
 }
 
 /// Adds so many documents with a price in one upload, or only changes the prices of these.
-priv fn send_prices(e: Engine, ids: Vec<u64>, mut r: std.rand.Rng, new: bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+priv fn send_prices(e: Engine, ids: Vec<u64>, mut r: std.rand.Rng, new: bool, uid: str = "a") needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     let lines: Vec<std.json.Value> = []
     for k in ids {
         let fields: Vec<(str, std.json.Value)> = [("id", text("$k")), ("price", number(r.below(100_000)))]
@@ -3004,7 +3004,7 @@ priv fn send_prices(e: Engine, ids: Vec<u64>, mut r: std.rand.Rng, new: bool) ne
         lines.push(object_of(move fields))
     }
     let file = write_lines(e, lines)?
-    let _ = e.enqueue(.Add { index: "a", file, count: lines.len(), primary: .Some("id"), partial: !new, create: true, new_index: true }, .None)?
+    let _ = e.enqueue(.Add { index: uid.clone(), file, count: lines.len(), primary: .Some("id"), partial: !new, create: true, new_index: true }, .None)?
     assert e.step()?
 }
 
@@ -3108,6 +3108,191 @@ test "a kill while an index is written anew for its new model loses nothing and 
             assert contents(e, "a")? == before && segments(e, "a")? == 1
             let left: Vec<str> = [f.name.clone() for f in std.sys.Fs.list("/db/indexes/0")? if f.name.ends_with(".seg") || f.name.contains("blood-tmp")]
             assert left == ["${largest_segment(e, "a")?}.seg"]
+        }
+    }
+}
+
+/// An index that's due to learn, as one large upload has made it more than nine times as large and nothing was done after that.
+priv fn outgrow(e: Engine, mut r: std.rand.Rng, uid: str = "a") needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let _ = send_alike(e, uid, mut r, 0, 1000)?
+    assert !learns(e, uid)?
+    send_prices(e, [k for k in 1000..21_000], mut r, true, uid)?
+    assert learns(e, uid)?
+}
+
+/// Changes a few prices every ten minutes, so many times, and gives how often room for a model was asked for after each.
+priv fn change_prices(e: Engine, mut r: std.rand.Rng, times: u64) -> Vec<u64> needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let out: Vec<u64> = []
+    for _ in 0..times {
+        send_prices(e, [r.below(21_000)], mut r, false)?
+        let (asked, due) = (0u64, learns(e, "a")?)
+        e.thin_out() { _ => if due { asked += 1 }; true }?
+        out.push(asked)
+        std.sys.Clock.sleep(std.time.seconds(600))
+    }
+    out
+}
+
+test "an index that's been due for an hour without a pause learns once between small batches, and searches and new tasks go on meanwhile" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // Each time the server is started anew. The first one ends before the hour is over, and the next doesn't know since when.
+        for start in 0..3 {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            if start == 0 {
+                outgrow(e, mut r)?
+                assert change_prices(e, mut r, 5)? == [0, 0, 0, 0, 0] && learns(e, "a")?
+                continue
+            }
+            if start == 1 {
+                // It's noted at the first of these, and the seventh comes an hour later.
+                assert change_prices(e, mut r, 6)? == [0, 0, 0, 0, 0, 0] && learns(e, "a")?
+                send_prices(e, [7], mut r, false)?
+                let before = contents(e, "a")?
+                let (same, taken) = (false, false)
+                let file = write_lines(e, [object_of([("id", text("new")), ("name", text("a fox"))])])?
+                e.thin_out() { _ =>
+                    if !taken {
+                        same = (contents(e, "a") catch { _ => [] }) == before
+                        taken = (try e.enqueue(.Add { index: "a", file: file.clone(), count: 1, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)) is .Ok(_)
+                    }
+                    true
+                }?
+                assert same && taken && !learns(e, "a")? && contents(e, "a")? == before
+                assert e.step()? && contents(e, "a")?.len() == before.len() + 1
+            }
+            // Not again for the same growth.
+            assert !learns(e, "a")? && change_prices(e, mut r, 14)?.all({ n => n == 0 }) && !learns(e, "a")?
+        }
+    }
+}
+
+test "an index that's been due for an hour and can't learn tries again an hour later" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let ill: Shared<Mutex<bool>> = Shared.new_mutex(false)
+    defer Shared.release_mutex(move ill)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Unlearning(ill) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        outgrow(e, mut r)?
+        Shared.with_mutex(ill) { mut i => i = true }
+        assert change_prices(e, mut r, 13)? == [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1] && learns(e, "a")?
+        Shared.with_mutex(ill) { mut i => i = false }
+        assert change_prices(e, mut r, 5)? == [0, 0, 0, 0, 0] && learns(e, "a")?
+        let _ = change_prices(e, mut r, 1)?
+        assert !learns(e, "a")?
+    }
+}
+
+test "each index has an hour of its own before it learns between batches, and one without room then does so as soon as there's some" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for uid in ["a", "b"] { outgrow(e, mut r, uid)? }
+        for turn in 0..7 {
+            // The second one is noted ten minutes later.
+            for uid in ["a", "b"] {
+                if turn == 0 && uid == "b" { continue }
+                send_prices(e, [r.below(21_000)], mut r, false, uid)?
+                e.thin_out() { _ => true }?
+                assert learns(e, uid)? == (turn < 6 || uid == "b")
+            }
+            std.sys.Clock.sleep(std.time.seconds(600))
+        }
+        // Its hour is over, but the disk had no room a moment ago.
+        let t: u64 = std.sys.Clock.now()
+        Shared.with_mutex(e.busy) { mut b => b.no_room.all.push((b.due[b.due.len() - 1].0, t + AGAIN)) }
+        for full in [true, false] {
+            send_prices(e, [r.below(21_000)], mut r, false, "b")?
+            assert e.lacks_room() == full
+            e.thin_out() { _ => true }?
+            assert learns(e, "b")? == full
+            std.sys.Clock.sleep(std.time.seconds(61))
+        }
+    }
+}
+
+test "after an index has learned between batches none does so for ten times as long, though its hour is over" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    // An index with many segments learns before they're merged.
+    for many in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            let due: Vec<str> = if many { ["b"] } else { ["a", "b"] }
+            for uid in due { outgrow(e, mut r, uid)? }
+            for _ in 0..6 {
+                for uid in due {
+                    send_prices(e, [r.below(21_000)], mut r, false, uid)?
+                    e.thin_out() { _ => true }?
+                    assert learns(e, uid)?
+                }
+                std.sys.Clock.sleep(std.time.seconds(600))
+            }
+            if many {
+                let _ = send_alike(e, "a", mut r, 0, 1000)?
+                let docs = 1000u64
+                for i in 0..35 {
+                    let n = if i == 34 { 4500u64 } else { 600 + r.below(100) }
+                    send_prices(e, [k for k in docs..docs + n], mut r, true)?
+                    docs += n
+                }
+                assert segments(e, "a")? > 32 && learns(e, "a")?
+            } else { send_prices(e, [r.below(21_000)], mut r, false)? }
+            let (began, takes, asked) = (std.sys.Clock.now(), 5 + r.below(20), 0u64)
+            e.thin_out() { _ =>
+                if asked == 0 { std.sys.Clock.sleep(std.time.seconds(takes.to_i64())) }
+                asked += 1
+                true
+            }?
+            let took: u64 = (std.sys.Clock.now() - began) / 1_000_000_000
+            // It's small, so all of it is written anew with what was learned, however many segments it had.
+            assert !learns(e, "a")? && took == takes && segments(e, "a")? == 1
+            for wait in [0u64, 10 * took - 1, 1] {
+                std.sys.Clock.sleep(std.time.seconds(wait.to_i64()))
+                send_prices(e, [r.below(21_000)], mut r, false, "b")?
+                e.thin_out() { _ => true }?
+                assert learns(e, "b")? == (wait != 1)
+            }
+        }
+    }
+}
+
+test "a kill while an index learns after an hour leaves it as it was, and it learns an hour later" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let own = r.next()
+    // The first pass counts the writes, syncs and new names until it's done, and each of the others is killed at one.
+    let last = 0u64
+    for pass in 0..4 {
+        let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(0, true)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, sic.index.Ill(disk), std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let before: Vec<(str, str)> = []
+            {
+                let e = Engine.open(Options { dir: "/db" })?
+                defer Engine.close(move e)
+                let x = std.rand.seeded(own)
+                outgrow(e, mut x)?
+                assert change_prices(e, mut x, 6)? == [0, 0, 0, 0, 0, 0]
+                send_prices(e, [7], mut x, false)?
+                before = contents(e, "a")?
+                let start = sic.index.requests_of(disk)
+                if pass > 0 { sic.index.fail_after(disk, r.below(last) + 1) }
+                let done = try e.thin_out() { _ => true }
+                if pass == 0 { last = sic.index.requests_of(disk) - start }
+                assert pass > 0 || (done is .Ok(_) && last > 0 && !learns(e, "a")?)
+                assert Shared.with_mutex(disk, { mut d => d.killed }) == (pass > 0)
+            }
+            if r.below(2) == 0 { sic.index.cut_power(disk, r.next())? } else { sic.index.heal(disk) }
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            assert contents(e, "a")? == before
+            // The last write may have been one after the model was safe.
+            let due = learns(e, "a")?
+            let asked = change_prices(e, mut r, 7)?
+            assert asked[0..6].all({ n => n == 0 }) && (asked[6] > 0) == due && !learns(e, "a")?
         }
     }
 }
