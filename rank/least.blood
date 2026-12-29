@@ -36,8 +36,13 @@ struct Least {
     starts: Vec<u32> = []
     // How many words each has, if that's known.
     sizes: Vec<u32> = []
-    // How many a field has that is the query.
+    // How many a field has that is the query, and how many of the terms have to be in it. The query counts up to the first word that no
+    // document has as it was typed.
     whole: u32 = 0
+    typing: u64 = 0
+    // The rows that the places are of, and of how many terms they were read.
+    rows: Vec<u64> = []
+    read: u64 = 0
     before: Vec<u64> = []
     after: Vec<u64> = []
 }
@@ -52,6 +57,7 @@ fn Least.new(p: Plan, literal: Literal, settings: Settings, order: [str], start:
     }
     x.opens = settings.position && !literal.words.is_empty()
     x.whole = literal.count.to_u32()
+    x.typing = literal.words.len()
     for t in p.terms {
         x.words.push(t.forms[0].words[0])
         // Of several that count as typed any will do, which isn't told apart here.
@@ -71,41 +77,13 @@ fn Least.new(p: Plan, literal: Literal, settings: Settings, order: [str], start:
     x
 }
 
-/// The words that a later document has to have at their own place to come before the last hit, each with that place. None if it could do without.
-fn Least.needed(x: Least, p: Plan, literal: Literal, last: Candidate, start: u64) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    if x.rules != [FIELD, PLACE, EXACT, LITERAL] { return out }
-    let c = last.costs
-    if c[start] != 0 || c[start + 1] != 0 || c[start + 3] != 2 || c[start + 4] != 0 { return out }
-    if c[start + 2] == 0 {
-        // Only a field that begins like the query can be better.
-        if x.opens { for i in 0..literal.words.len() { if literal.positions[i] < 16 { out.push((literal.words[i], literal.positions[i])) } } }
-        out.sort_unstable_by({ a, b => p.cursors[a.0].df().cmp(p.cursors[b.0].df()) })
-    } else if c[start + 2] == 1 {
-        // Only having every word at its place can, and one spelling away from that is a tie.
-        for t in p.terms { if t.forms.len() == 1 && t.start < 16 { out.push((t.forms[0].words[0], t.start)) } }
-    }
-    out
-}
-
-/// Leaves the rows that have the word at this place of some field.
-fn Plan.placed(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, word: u64, place: u64, mut bits: Vec<u64>) {
-    if place == 0 && disk.field_starts(p.words[word]) is .Some(list) {
-        let starts = list.bitmap(disk, w)
-        for j in 0..bits.len() { bits[j] &= starts[j] }
-        return
-    }
-    let found = Vec.filled<u64>(bits.len(), 0)
-    p.cursors[word].filtered(disk, w, bits) { id, _, _, at =>
-        if at.to_u64() == place { let bit = (id - w.start).to_u64(); found[bit >> 6] |= 1u64 << (bit & 63) }
-    }
-    for j in 0..bits.len() { bits[j] &= found[j] }
-}
-
-/// Leaves the rows that can still come before the last hit of a full page, going by the first `count` words. False if stopped.
-fn Least.keep(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, count: u64, last: Candidate, start: u64, stop: () -> bool, mut bits: Vec<u64>) -> bool {
-    let rank = row_numbers(bits)
-    for i in 0..count {
+/// Leaves the rows that can still come before the last hit of a full page, going by the first `count` words. If it goes `on` after fewer
+/// words of the same rows, those aren't read again. False if stopped.
+fn Least.keep(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, count: u64, on: bool, last: Candidate, start: u64, stop: () -> bool, mut bits: Vec<u64>) -> bool {
+    if !on { x.read = 0; x.rows = bits.clone() }
+    let rows = std.mem.replace(mut x.rows, [])
+    let rank = row_numbers(rows)
+    for i in x.read..count {
         let list = std.mem.replace(mut x.places[i], [])
         list.clear()
         let (end, sorted) = (0u64, true)
@@ -114,7 +92,7 @@ fn Least.keep(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Wind
             let doc = std.u32.MAX
             let row = 0u64
             let done = p.cursors[word].combined(disk, w, bits, stop) { id, at =>
-                if id != doc { doc = id; row = (row_number(rank, bits, (id - w.start).to_u64()) << 48) | word }
+                if id != doc { doc = id; row = (row_number(rank, rows, (id - w.start).to_u64()) << 48) | word }
                 let place = row | (at.to_u64() << 16)
                 if place < end { sorted = false }
                 end = place
@@ -124,11 +102,12 @@ fn Least.keep(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Wind
         }
         if !sorted { list.sort_unstable() }
         x.places[i] = list
-        x.to[i] = 0
     }
+    x.read = count
+    for i in 0..count { x.to[i] = 0 }
     let row = 0u64
-    for j in 0..bits.len() {
-        let mask = bits[j]
+    for j in 0..rows.len() {
+        let mask = rows[j]
         while mask != 0 {
             let bit = mask.trailing_zeros()
             mask &= mask - 1
@@ -140,9 +119,10 @@ fn Least.keep(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Wind
                 x.to[i] = n
             }
             row += 1
-            if !x.may_beat(p, disk, w.start + (j * 64 + bit).to_u32(), count, last, start) { bits[j] &= ~(1u64 << bit) }
+            if bits[j] & (1u64 << bit) != 0 && !x.may_beat(p, disk, w.start + (j * 64 + bit).to_u32(), count, last, start) { bits[j] &= ~(1u64 << bit) }
         }
     }
+    x.rows = rows
     true
 }
 
@@ -207,8 +187,9 @@ priv fn spread(places: [u64], starts: [u32], mut out: Vec<u64>) {
 priv fn Least.wins(x: Least, p: Plan, doc: u32, count: u64, last: Candidate, start: u64) -> bool {
     let starts: view Vec<u32> = x.starts
     let (place, missing, opens) = (0u64, 0u64, x.opens)
-    // Whether a field with one of the words is as long as the query.
+    // Whether a field with the last word that has to be in it is as long as the query.
     let fits = x.sizes.is_empty()
+    let typing = std.num.min(x.typing, count)
     // With the default rules the places decide, and mostly the first word looked at has none that's good enough.
     let most = if x.rules.len() > 1 && x.rules[0] == FIELD && x.rules[1] == PLACE && last.costs[start + 1] == 0 { last.costs[start + 2].to_u64() } else { GAP }
     for n in 0..count {
@@ -220,7 +201,7 @@ priv fn Least.wins(x: Least, p: Plan, doc: u32, count: u64, last: Candidate, sta
         for one in x.places[i][x.from[i]..x.to[i]] {
             let offset = ((one >> 16) & 0xffffffff).to_u32()
             while field + 1 < starts.len() && starts[field + 1] <= offset { field += 1 }
-            if n == 0 && !fits && field < x.sizes.len() && x.sizes[field] == x.whole { fits = true }
+            if i + 1 == typing && !fits && field < x.sizes.len() && x.sizes[field] == x.whole { fits = true }
             let at = (offset - starts[field]).to_u64()
             let cost = if at < 64 { costs[at].to_u64() } else { position_cost(p.terms[i], at) }
             if cost < best { best = cost }
