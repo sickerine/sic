@@ -43,12 +43,12 @@ store. A snapshot and its segment views must stay together with any cursors made
   once the new sample fits at least four times as many rows as the last one.
   A sample has at most 200,000 rows, so after one of more than 50,000 only large merges learn again.
   Each segment keeps its model until a merge rewrites its records.
-- A merge of 4 million documents or more first learns from up to 56,500 of them, from all over. It takes the new model if that
+- A merge of 1.5 million documents or more first learns from up to 56,500 of them, from all over. It takes the new model if that
   makes a thousand of them at least 20% smaller. To find out cheaply, it learns from a tenth of these first, and stops there
   unless that already saves 5%. That's a call of its own: it publishes the model, the next one merges. So an
   interrupted merge doesn't learn again, and learning has given its memory back before the merge takes any. Documents that come
   sorted need this, since the first ones say little about the last. What was already learned from this way has to grow 4.5-fold
-  before it's learned from again, so up to 80 million documents each is rewritten for a new model at most twice.
+  before it's learned from again, so up to 30 million documents each is rewritten for a new model at most twice.
 - Every merge writes its records with one model: the latest, or the one most of them have, whichever makes a thousand of them
   smaller. [refit.blood](refit.blood) decides all of this.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
