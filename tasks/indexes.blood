@@ -18,35 +18,51 @@ pub fn Reader.close(move r: Reader) needs { std.sys.Fs } {
     mark.clear()
 }
 
-/// Opens an index for reading. Writes don't get in its way, nor it in theirs. The settings are null if the version is `known`.
+/// Opens an index for reading. The settings are null if the version is `known`.
 pub fn Engine.read(e: Engine, uid: str, known: Option<u64> = .None) -> Reader needs { std.sys.Fs } fails { Error } {
-    let passed: Option<u32> = .None
+    e.read_before_snapshot(uid, known, { => () })?
+}
+
+// The shelf is needed from looking up the name to taking the pool. After two races with
+// a swap or settings change, keep it through the snapshot too. A swap can still finish,
+// but no write under the new name can start until the worker takes the shelf again.
+fn Engine.read_before_snapshot(e: Engine, uid: str, known: Option<u64>, pause: || -> () fails E) -> Reader needs { std.sys.Fs } fails { Error, E } {
+    let races = 0u64
     loop {
-        // Hold the shelf from looking up the name to taking the pool. Neither a drop nor a change
-        // of settings can then retire it in between. Mapping its files still needs neither lock.
-        let found: std.Result<(sic.index.Store, Mark, u64, std.json.Value), u32> = Shared.with_mutex(e.shelf) { mut s =>
+        let hold = races >= 2
+        let found: std.Result<(sic.index.Store, Mark, u32, u64, std.json.Value, Option<std.Result<sic.index.Snapshot, sic.index.Error>>), u32> = Shared.with_mutex(e.shelf) { mut s =>
             let (dir, version, settings) = Shared.with_mutex(e.ledger.catalog) { mut c =>
                 match c.indexes.get_view(uid) { .Some(x) => (x.dir, c.version, if known == .Some(c.version) { std.json.Value.Null } else { c.settings_of(uid) }), .None => fail index_missing(uid) }
             }
-            if s.shut && passed != .Some(dir) { .Err(dir) } else {
+            if s.shut.contains(dir) { .Err(dir) } else {
                 let mark = e.desk.set(dir)
                 errdefer mark.clear()
                 let store = e.take_index(mut s, dir, false, .Some(version))?
-                .Ok((move store, mark, version, settings))
+                let early: Option<std.Result<sic.index.Snapshot, sic.index.Error>> = if hold { .Some(try store.snapshot()) } else { .None }
+                .Ok((move store, mark, dir, version, settings, move early))
             }
         }
         match move found {
-            .Err(dir) => { e.pass(dir)?; passed = .Some(dir) },
-            .Ok((store, mark, version, settings)) => {
+            .Err(dir) => e.pass(dir)?,
+            .Ok((store, mark, dir, version, settings, early)) => {
                 defer sic.index.Store.close(move store)
-                match move (try store.snapshot()) {
-                    .Ok(snapshot) => return Reader { snapshot: move snapshot, settings: if known == .Some(version) { .Null } else { full_settings(settings) }, version, mark },
-                    .Err(x) => {
-                        mark.clear()
-                        // Its files may have gone while they were being mapped.
-                        if (Shared.with_mutex(e.ledger.catalog) { mut c => c.version }) == version { fail from_index(x) }
-                    },
+                errdefer mark.clear()
+                let opened = match move early {
+                    .Some(result) => move result,
+                    .None => { pause()?; try store.snapshot() },
                 }
+                // The store may have new documents written under a different name or
+                // with different query settings. A drop can make its files disappear.
+                let same = hold || Shared.with_mutex(e.ledger.catalog) { mut c => c.still_named(uid, dir, version) }
+                match move opened {
+                    .Ok(snapshot) => {
+                        if same { return Reader { snapshot: move snapshot, settings: if known == .Some(version) { .Null } else { full_settings(settings) }, version, mark } }
+                        sic.index.Snapshot.close(move snapshot)
+                    },
+                    .Err(x) => { if same { fail from_index(x) } },
+                }
+                mark.clear()
+                races += 1
             },
         }
     }
