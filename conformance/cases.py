@@ -44,6 +44,8 @@ WORDS = {
 }
 SEPARATORS = [" "] * 30 + [", ", ". ", "; ", " - ", "-", "'", "/", "_", "\n", "  ", " | ", ": ", "! ", "。", "、", "\u00a0", "\t"]
 LONG = "pneumonoultramicroscopicsilicovolcanoconiosis"
+# Words that only long texts have, each once and far from the start, so that where they are decides.
+FAR = ["quartz", "zephyr", "oxbow"]
 LOCALES = ["eng", "fra", "deu", "jpn", "cmn", "zho", "rus", "tha", "kor", "heb", "ara", "tur", "ell", "en", "fr", "ja", "zh"]
 RULES = ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]
 JUNK = [None, True, False, 0, 1, -1, 1.5, 10**20, "", "doggo", "*", [], {}, [None], ["title"], [["title"]], {"a": 1}, "1", "title:asc"]
@@ -98,6 +100,8 @@ class Maker:
         self.several = self.chance(0.2)
         self.locales = [name for name in LOCALES if name != "deu" or "german" not in skip]
         self.words, self.known, self.used = [], {}, []
+        # Whether a field has texts of 300 to 1,500 words.
+        self.far = not large and not documents and self.chance(self.wanted(0.1, "far"))
         # The settings of index `a` as they should be by now, to ask mostly for what's possible.
         self.current, self.other = {}, False
         self.dimensions = {}
@@ -160,7 +164,41 @@ class Maker:
             parts += [self.word(sloppy), self.random.choice(SEPARATORS)]
         return "".join(parts[:-1])
 
+    def far_text(self):
+        """A long text with a few words of its own, as often between the places 64 and 128 as between 512 and 1,024."""
+        words = [self.word(0.05) for _ in range(self.random.randint(300, 1500))]
+        for word in self.some(FAR, 1):
+            words[min(int(2 ** self.random.uniform(5, 11)), len(words) - 1)] = word
+        return " ".join(word + ("." if self.chance(0.02) else "") for word in words)
+
+    def fitting(self):
+        """Words that a setting is about, or that only long texts have. Chance alone hardly ever asks for those."""
+        ways = []
+        synonyms = list(self.current.get("synonyms") or {})
+        if synonyms and self.chance(self.wanted(0.1, "synonyms")):
+            ways.append(lambda: [self.random.choice(synonyms)])
+        stops = self.current.get("stopWords")
+        texts = [text for text in self.texts if text.count(" ") > 1] if stops and self.chance(self.wanted(0.1, "stopWords")) else []
+        if texts:
+            def phrase():
+                words = self.random.choice(texts).split()
+                at = self.random.randrange(max(1, len(words) - 2))
+                # Any word may be where a stop word is.
+                return ['"' + " ".join([*words[at : at + 1], self.random.choice(stops), *words[at + 2 : at + 3]]).replace('"', "") + '"']
+            ways.append(phrase)
+        if self.far and self.chance(0.4):
+            ways.append(lambda: self.some(FAR, 1, 2))
+        if not ways:
+            return None
+        words = self.random.choice(ways)()
+        for _ in range(self.pick(0, 0, 1, 2)):
+            words.insert(self.random.randint(0, len(words)), self.word())
+        return " ".join(words)
+
     def query(self):
+        fitting = self.fitting()
+        if fitting:
+            return fitting
         kind = self.random.random()
         if kind < 0.05:
             return self.pick("", " ", "\"", "-", "\"\"", "  the ", "*", LONG, LONG * 6)
@@ -197,7 +235,7 @@ class Maker:
         ]
         kinds = {
             "title": lambda: self.text(self.random.randint(1, 5)),
-            "overview": lambda: self.text(self.random.randint(0, long)),
+            "overview": lambda: self.far_text() if self.far and self.chance(0.2) else self.text(self.random.randint(0, long)),
             "description": lambda: self.text(self.random.randint(0, long)),
             "tags": lambda: [self.word() for _ in range(self.random.randint(0, 4))],
             "genre": lambda: self.random.choice(self.categories),
@@ -217,6 +255,8 @@ class Maker:
             "count": lambda: self.random.randint(0, 100000),
         }
         names = self.some(kinds, 2, 9)
+        if self.far and "overview" not in names:
+            names.append("overview")
         if "author" in names and "author.name" in names and self.chance(0.99):
             names.remove("author.name")
         return {name: (kinds[name], self.pick(1, 1, 1, 0.8, 0.4)) for name in names}
@@ -254,7 +294,8 @@ class Maker:
         for document in documents:
             self.used.append(document.get("id"))
             for path, values in paths(document).items():
-                self.known.setdefault(path, []).extend(values[:3])
+                # A whole long text is no value to filter by: it makes addresses that no server takes.
+                self.known.setdefault(path, []).extend(value for value in values[:3] if len(str(value)) < 1000)
                 if all(value is None or str(value).strip() == "" for value in values):
                     self.hollow.add(path)
                 self.texts += [value for value in values if isinstance(value, str) and value.strip()]
@@ -552,13 +593,18 @@ class Maker:
             for query in queries:
                 if self.chance(0.4):
                     query["federationOptions"] = self.parts({"weight": self.pick(0, 0.5, 1, 2.5)}, 0.95)
+                if self.chance(self.wanted(0.12 if self.network else 0.02, "queryPosition")):
+                    query.setdefault("federationOptions", {})["queryPosition"] = self.pick(0, 1, 8)
                 if self.network and self.chance(0.8):
                     query.setdefault("federationOptions", {})["remote"] = "nope" if self.chance(0.02) else self.pick("near", "far", "far")
             if self.network and self.chance(0.3):
                 for query in queries:
                     query.get("federationOptions", {}).pop("remote", None)
                     query["useNetwork"] = True
-        return {"method": "POST", "path": "/multi-search", "body": body}
+        step = {"method": "POST", "path": "/multi-search", "body": body}
+        if self.chance(self.wanted(0.25, "metadata")):
+            step["metadata"] = True
+        return step
 
     def facet_search(self):
         path = self.path("filterableAttributes")
@@ -854,6 +900,6 @@ def make(seed, documents=None, whole=False, skip=(), large=0, network=False, oft
     With `network`, some requests are for another server, which has an index `a` of its own.
     `often` has names of parameters that most searches should have, and of settings that most indexes should.
     It may also have `languages` for words of many languages together, `beginnings` for ones that 100 words
-    have, `federation` for searches in several indexes, and `settings` for changes of settings with the same
-    questions before and after."""
+    have, `far` for texts of 300 to 1,500 words, `federation` for searches in several indexes, and `settings`
+    for changes of settings with the same questions before and after."""
     return Maker(seed, documents, whole, skip, large, network, often).make()

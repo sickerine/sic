@@ -1,0 +1,132 @@
+namespace sic.index
+
+priv fn shape_hits(s: Snapshot, area: sic.geo.Area) -> Vec<u32> {
+    let hits: Vec<u32> = []
+    for i in 0..s.segments() {
+        let part = s.segment(i)
+        let .Some(bytes) = part.attachment(SHAPES) else { continue }
+        let rows: Vec<u32> = []
+        sic.geo.Part.open(bytes).find(area, mut rows)
+        for row in rows { if part.alive(row) { hits.push(part.global(row)) } }
+    }
+    hits.sort_unstable()
+    hits
+}
+
+test "a join keeps hits on the upper edges of a group, also after reopening" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let across = sic.geo.Area.between(90.0, 0.0, -90.0, 1.0)
+        let east = sic.geo.Area.between(0.0, -1.0, 180.0, 1.0)
+        // These spans fit f32, but dividing by 255 and multiplying back gives a little less.
+        for (dir, first, last, area) in [
+            ("north", "[179,-63.755859375]", "[179,0]", across.clone()),
+            ("both", "[179,-63.755859375]", "[[179,0],[-179,0]]", across),
+            ("east", "[-127.51171875,0]", "[0,0]", east)
+        ] {
+            for writing in [true, false] {
+                let store = Store.open(dir)?
+                defer Store.close(move store)
+                if writing {
+                    let a = Batch.new()
+                    a.settings = .Some(Settings { filterable: ["_geojson"] })
+                    a.put("{\"id\":0,\"_geojson\":{\"type\":\"Point\",\"coordinates\":$first}}")
+                    let _ = store.write(a, 4 << 20)?
+                    let b = Batch.new()
+                    let kind = if dir == "both" { "MultiPoint" } else { "Point" }
+                    b.put("{\"id\":1,\"_geojson\":{\"type\":\"$kind\",\"coordinates\":$last}}")
+                    let _ = store.write(b, 4 << 20)?
+                    let before = store.snapshot()?
+                    defer Snapshot.close(move before)
+                    assert before.segments() == 2 && shape_hits(before, area) == [1u32]
+                    assert store.merge(4 << 20)?
+                }
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.segments() == 1 && shape_hits(s, area) == [1u32]
+            }
+        }
+    }
+}
+
+priv fn longitude(x: f64) -> f64 { if x > 180.0 { x - 360.0 } else { x } }
+
+// Small triangles near either pole, some across the date line. In a collection the point is in the other hemisphere.
+priv fn polar_shape(mut r: std.rand.Rng, id: u64) -> str {
+    let x = 179.0 + r.below(129).to_f64() / 64.0
+    let y = (89.0 + r.unit() * 0.95) * (if r.below(2) == 0 { -1.0 } else { 1.0 })
+    let (left, middle, right) = (longitude(x - 0.125), longitude(x), longitude(x + 0.125))
+    let (top, other) = (y + 0.025, -y)
+    let point = "{\"type\":\"Point\",\"coordinates\":[$middle,$other]}"
+    let ring = "{\"type\":\"Polygon\",\"coordinates\":[[[$left,$y],[$right,$y],[$middle,$top],[$left,$y]]]}"
+    match id % 3 {
+        0 => point
+        1 => ring
+        _ => "{\"type\":\"GeometryCollection\",\"geometries\":[$point,$ring]}"
+    }
+}
+
+// Each triangle stays on one side of the equator, and only the west edge of the box can cut it.
+// Its easternmost place is a vertex. Compare in longitudes continued through 180 degrees.
+priv fn reaches(s: sic.geo.Shape, west: f64, north: bool) -> bool {
+    for p in s.pieces {
+        for i in 0..p.at.len() / 2 {
+            let (x, y) = (p.at[i * 2], p.at[i * 2 + 1])
+            if (if x < 0.0 { x + 360.0 } else { x }) >= west && (if north { y >= 0.0 } else { y <= 0.0 }) { return true }
+        }
+    }
+    false
+}
+
+test "joined and separate shapes at the date line agree with visiting every live document" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let id = 0u64
+        for n in [31u64, 32, 33] {
+            let b = Batch.new()
+            if id == 0 { b.settings = .Some(Settings { filterable: ["_geojson"] }) }
+            for _ in 0..n {
+                // A single upload can also have the equator as the last step of the group.
+                let geometry = if n == 31 {
+                    let x = longitude(179.0 + r.unit() * 2.0)
+                    let y = match id { 1 => -63.755859375f64, 2 => 0.0, _ => -60.0 * r.unit() }
+                    "{\"type\":\"Point\",\"coordinates\":[$x,$y]}"
+                } else { polar_shape(mut r, id) }
+                b.put("{\"id\":$id,\"_geojson\":$geometry}")
+                id += 1
+            }
+            let _ = store.write(b, 8 << 20)?
+        }
+        let edits = Batch.new()
+        for i in 0..id {
+            if i % 7 == 0 { edits.delete("$i") }
+            else if i % 5 == 0 {
+                let geometry = polar_shape(mut r, i)
+                edits.update("{\"id\":$i,\"_geojson\":$geometry}")
+            }
+        }
+        let _ = store.write(edits, 8 << 20)?
+        let before = store.snapshot()?
+        defer Snapshot.close(move before)
+        let all: Vec<(u32, sic.geo.Shape)> = []
+        for d in before.documents(Window.new(0)) {
+            let doc = std.json.Doc.parse(before.document(d)? ?? "") ?? fail damaged("document")
+            all.push((d, shape(doc.root().get("_geojson") ?? fail damaged("shape"))?))
+        }
+        while store.merge(8 << 20)? {}
+        let after = store.snapshot()?
+        defer Snapshot.close(move after)
+        assert before.segments() == 4 && after.segments() == 1
+        for west in [90.0f64, 179.875, 180.0, 180.125, 179.0 + r.below(129).to_f64() / 64.0] {
+            for north in [true, false] {
+                let (low, high) = if north { (0.0f64, 90.0f64) } else { (-90.0f64, 0.0f64) }
+                let area = sic.geo.Area.between(longitude(west), low, west - 180.0, high)
+                let want: Vec<u32> = []
+                for (d, geometry) in all { if reaches(geometry, west, north) { want.push(d) } }
+                assert shape_hits(before, area) == want
+                assert shape_hits(after, area) == want
+            }
+        }
+    }
+}

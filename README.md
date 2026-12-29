@@ -4,9 +4,9 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** The format of its files changes, and a new version needn't open the folder of an older one. To try it, take the [nightly](https://github.com/sickerine/sic/releases) with the highest number, for Linux, macOS or Docker.
+**Don't use it for real work yet.** The format of its files changes, and a new version needn't open the folder of an older one. [Download sic and try a search](#running-it).
 
-**Changing over from Meilisearch 1.60.1:** make a dump there with `POST /dumps`, and start sic with the same master key, a folder of its own and `--import-dump FILE`. It can't read Meilisearch's own files.
+**[Moving from Meilisearch 1.60.1](server/README.md#moving-from-meilisearch)** requires a dump. Pause writes before making it and resume them only after the switch. sic can't read Meilisearch's own files.
 Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](conformance/not-tested.md#4-where-sic-differs-on-purpose).
 A dump of 1 million papers took sic 25 s, 0.4 GB of memory of its own and at most 1.3 GB of disk, and Meilisearch 187 s, 5.3 GB and 24 GB (medians of three).
 
@@ -105,6 +105,37 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 
 ### Running it
 
+Download the [newest nightly](https://github.com/sickerine/sic/releases) into an empty folder. Choose the file by the end of its name.
+
+- On a Mac with Apple silicon and macOS 15 or later, use `macos-arm64.tar.gz`. If macOS blocks the first start, follow the Mac instructions in the release notes.
+- On Linux with glibc 2.34 or later, use `linux-x86_64.tar.gz` for Intel or AMD with AVX2, or `linux-arm64.tar.gz` for Armv8.2 with dot products.
+- For Docker, [start the container](server/README.md#docker) and skip to the first file.
+
+Open a terminal in that folder. If you're [moving from Meilisearch](server/README.md#moving-from-meilisearch), unpack sic and follow the import steps before starting it.
+
+```sh
+tar -xzf sic-*.tar.gz --strip-components=1
+./sic --db-path data --http-addr 127.0.0.1:7700
+```
+
+Keep sic running. In a second terminal in the same folder, send your first file with `curl` and `jq`. For [your own file](server/README.md#your-own-file), choose the fields to filter or sort by before you send it.
+
+```sh
+printf '%s\n' '[{"id":1,"name":"Snow boots"},{"id":2,"name":"Raincoat"}]' > products.json
+url=http://127.0.0.1:7700
+uid=$(curl -sS "$url/indexes/products/documents" -H 'Content-Type: application/json' \
+  --data-binary @products.json | jq -er '.taskUid // error(.message)') &&
+while task=$(curl -fsS "$url/tasks/$uid"); do
+  case $(printf '%s' "$task" | jq -r .status) in
+    enqueued|processing) sleep 1 ;;
+    succeeded) curl -fsS "$url/indexes/products/search?q=boots" | jq .hits; break ;;
+    *) printf '%s\n' "$task" | jq .; break ;;
+  esac
+done
+```
+
+The upload gives you a task number. The loop waits for that task, then searches for `boots`. You should see **Snow boots**. To reopen the index, run the same `./sic` command from the same folder.
+
 | | sic |
 |---|---|
 | systems | Linux and macOS |
@@ -114,7 +145,7 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | checksums | of each 16 KB of the files with documents and words, compared when they're joined and before a document in them is changed, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. A document that's damaged can't be updated anymore, but replaced or deleted. `fieldDistribution` still counts it then, until a change of settings makes the index anew. Not of the lists that find your own vectors |
 | after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in the lists that find your own vectors, which have no checksums |
 
-**A new version of sic** needn't open the folder of an older one. For speed and size, the files may change with any nightly. Start it with an empty folder and load your documents again, or make a dump with the old version (`POST /dumps`) and start the new one with `--import-dump FILE`.
+To compile sic, follow [Build and run](CONTRIBUTING.md#build-and-run).
 
 ### Clients that work unchanged
 
@@ -246,6 +277,8 @@ Where Elasticsearch failed it ran out of its 2 GB of heap, in all five runs. Wit
 [bench/elasticsearch.md](bench/elasticsearch.md) has every kind of search, the settings and where the answers differ.
 
 ### Boolean search, 10 million papers
+
+Boolean searches give the complete total even when you can page through only the first 1,000 matches. Other searches report at most 1,000 matches by default, as in Meilisearch. Raise `pagination.maxTotalHits` to see more.
 
 sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Science, EBSCO, the Cochrane Library or the ACM Digital Library. Of 1,208 that reviews published it reads 1,052, and [90 of 100 looked at](boolean/README.md#searches-from-other-databases) were read as they were meant.
 
@@ -630,6 +663,8 @@ sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 2026-12-28.
 sic is ahead in every row, but right after loading it holds 47 times as much memory as after a fresh start. That's still too much.
 
 Starting times differ from the older ones in [bench/engines.md](bench/engines.md): the clock now starts with the program instead of the script's own preparations, and stops at the first search that finds something in 1,000,000 records, not at the first sign of life with 31,944.
+
+After a crash sic reads from its log which prices and other numbers changed. In a shop with 2 million products and the longest log, 279,000 changes, the first search by price then took 119 ms instead of 62 ms, once.
 
 [bench/load.md](bench/load.md) says how it was measured and how to repeat it.
 
