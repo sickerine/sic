@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Measures sic and Meilisearch in turns and writes the comparisons into the README.
 
-    readme.py measure SIC MEILISEARCH DATA NAME [--rounds N]   writes meilisearch.json; NAME is sic's commit
+    readme.py measure SIC MEILISEARCH DATA NAME [--rounds N] [--runs DIR]   writes meilisearch.json; NAME is sic's commit
     readme.py write                                            puts the tables from the .json files here into README.md and retrieval.md
 
 DATA is the folder that bench.py takes. A round loads and searches each set in a new database. A kind of search that an engine didn't
-finish in every round, because it took too long or refused one, has no times for any of them. The numbers in
+finish in every round, because it took too long or refused one, has no times for any of them. With DIR every run is kept there, and one
+that's there already isn't done again. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
 facet_search.json is written by hand from a race of its own.
 boolean.json is written by boolean/race.py, retrieval.json by retrieval.py and load.json by load.py.
@@ -31,14 +32,17 @@ def kept(name):
 
 
 def measure(a):
-    runs = {}
-    for _ in range(a.rounds):
+    runs, temporary = {}, tempfile.TemporaryDirectory()
+    folder = a.runs or temporary.name
+    os.makedirs(folder, exist_ok=True)
+    for i in range(a.rounds):
         for name, (more, _) in SETS.items():
             for engine, server in (("meilisearch", a.meilisearch), ("sic", a.sic)):
-                with tempfile.NamedTemporaryFile(suffix=".json") as out:
-                    subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), server, name, a.data, *more, "--out", out.name],
+                out = f"{folder}/{name}-{engine}-{i}.json"
+                if not os.path.exists(out):
+                    subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), server, name, a.data, *more, "--out", out],
                                    check=True, stdout=subprocess.DEVNULL)
-                    runs.setdefault(name, {}).setdefault(engine, []).append(json.load(open(out.name)))
+                runs.setdefault(name, {}).setdefault(engine, []).append(json.load(open(out)))
 
     def middle(of):
         return round(statistics.median(of), 3)
@@ -56,7 +60,7 @@ def measure(a):
     for name, engines in runs.items():
         whole = {kind for kind in KINDS if finished(name, kind)}
         found["sets"][name] = {"documents": engines["sic"][0]["documents"], "input_bytes": engines["sic"][0]["input_bytes"], **{
-            engine: {**{k: middle([r[k] for r in rs]) for k in LOADS},
+            engine: {**{k: middle([r[k] for r in rs]) for k in (*LOADS, "settled_seconds")},
                      **{kind: [middle([r["searches"][kind][p] for r in rs]) if kind in whole else None for p in ("p50", "p95")] for kind in KINDS}}
             for engine, rs in engines.items()}}
     json.dump(found, open(kept("meilisearch"), "w"), indent=1)
@@ -79,7 +83,7 @@ def than(mine, other, words=("faster", "slower"), more=False):
         return bold("nothing")
     better = times(mine, other, more)
     by = max(better, 1 / better)
-    text = "the same" if by < 1.05 else f"{by:,.0f}× {words[better < 1]}" if by >= 9.95 else f"{by:.1f}× {words[better < 1]}"
+    text = "the same" if by < 1.05 else f"{by:,.0f}× {words[better < 1]}" if by >= 9.95 else f"{by:.{2 if by < 1.095 else 1}f}× {words[better < 1]}"
     return bold(text, better > 1 / 1.05)
 
 
@@ -111,12 +115,17 @@ def meilisearch():
     all = json.load(open(kept("meilisearch")))
     sets = {SETS[name][1]: all["sets"][name] for name in SETS}
     timed = [(s["sic"][k], s["meilisearch"][k]) for s in sets.values() for k in KINDS if s["sic"][k][0] is not None]
+
+    def after(engine):
+        """How long an engine goes on once everything can be searched."""
+        more = {name: s[engine]["settled_seconds"] - s[engine]["load_seconds"] for name, s in sets.items()}
+        return " and ".join(f"{t:.1f} s with {name}" for name, t in more.items() if t >= .05) or "no time"
     won = [sum(m[i] < o[i] for m, o in timed) for i in (0, 1)]
     out = [f"sic {all['sic']} and Meilisearch 1.60.1, {all['date']}, on 4 cores with 8 GB of memory. Medians of {all['rounds']} rounds in turns.",
            table(["sic answers a typical search", *sets], [[text, *(than(s["sic"][k][0], s["meilisearch"][k][0]) for s in sets.values())] for k, text in KINDS.items()]),
            table(["sic loads", *sets], [[text, *(than(s["sic"][k], s["meilisearch"][k], WORDS[text]) for s in sets.values())] for k, (text, _, _) in LOADS.items()]),
-           "Processor time, memory and disk are taken when a server has nothing left to do. In Hacker News, checked with 8 threads, sic is busy for 0.8 s more "
-           "once everything can be searched, which isn't counted in its time. Meilisearch isn't.",
+           f"Processor time, memory and disk are taken when a server has nothing left to do. sic then still merged for {after('sic')}, which "
+           f"isn't counted in its time to be ready. Meilisearch was busy for {after('meilisearch')}.",
            f"Typical is the middle one of 200 searches. sic is faster there in {won[0]} of {len(timed)} cases, and in {won[1]} for the slow ones (95 of 100 searches take less)."]
     for name, s in sets.items():
         o, m = s["meilisearch"], s["sic"]
@@ -172,7 +181,7 @@ def elasticsearch():
         *([all["note"]] if "note" in all else []),
         table(["sic loads", "", "Elasticsearch", "sic"],
               [[name, than(m, o, WORDS[name]), f"{number(o)} {unit}", f"{number(m)} {unit}"] for name, (unit, o, m) in all["loads"].items()]),
-        numbers])
+        *([all["loads note"]] if "loads note" in all else []), numbers])
 
 
 def boolean():
@@ -294,6 +303,7 @@ m = sub.add_parser("measure")
 for x in ("sic", "meilisearch", "data", "name"):
     m.add_argument(x)
 m.add_argument("--rounds", type=int, default=5)
+m.add_argument("--runs")
 sub.add_parser("write")
 a = p.parse_args()
 measure(a) if a.do == "measure" else write()
