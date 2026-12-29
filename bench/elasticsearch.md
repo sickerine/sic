@@ -44,6 +44,40 @@ sic 23d108fb and Elasticsearch 9.5.5, from 22:23 UTC on 28 December 2026 to 00:5
 - **A close row.** *All words, as spelled* counts as level because sic's typical time is 4% behind. That depends on the runs: without sic's last one it would be 7%, a narrow loss. All other rows stay on their side without that run.
 - **Measured by itself:** *BM25, any word, with a filter* is sic 0.1.0-nightly.1, five runs of each engine in turns from 04:14 to 04:20 UTC on 29 December, asked the same way. All runs settled. On 27 December f4f8447a took 9.9 ms typically and gave 713 answers a second.
 
+### Long questions
+
+sic 23d108fb and Elasticsearch 9.5.5, five runs of each in turns from 03:38 to 05:12 UTC on 29 December 2026, measured like the kinds above. The words come from abstracts, each only once in a question, and a paper needs 10% of them. There are 50 questions of 40 words and 30 of 200.
+
+| one client, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
+|---|---:|---:|---:|---:|
+| 40 words | 110 | **5.09** | 198 | **7.34** |
+| 200 words | 363 | **15.1** | 398 | **22.1** |
+
+| 16 clients, answers a second | Elasticsearch | lowest and highest run | sic | lowest and highest run |
+|---|---:|---:|---:|---:|
+| 40 words | 122 | 110 to 132 | **414** | 360 to 430 |
+| 200 words | 36.3 | 32.7 to 37.8 | **93.0** | 84.4 to 102 |
+
+With nothing in memory it's sic 1e0f8c1a, three runs of each in turns from 05:20 to 05:43 UTC on 29 December, 50 questions of each length:
+
+| nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
+|---|---:|---:|---:|---:|
+| 40 words | 113 | **18.9** | 253 | **23.0** |
+| 200 words | 486 | **41.2** | 537 | **46.3** |
+
+With files in memory again, sic 23d108fb:
+
+| one client, for a question | Elasticsearch, processor time | threads busy | sic, processor time | threads busy |
+|---|---:|---:|---:|---:|
+| 40 words | 121 ms | 1.1 | **55.9 ms** | 10.3 |
+| 200 words | 351 ms | 1.0 | **215 ms** | 11.6 |
+
+- **Threads.** With one client sic spreads a long question over threads that have nothing else to do, and Elasticsearch uses one. So sic's lead in time is much larger there than its lead in processor time. The 8 cores have 16 threads, and two that share a core each get less done, which counts against sic's processor time. That time is the middle of the last three runs, as the first two didn't record it.
+- **Counts.** Elasticsearch got its quickest way at each length: no count for 40 words, and all counted for 200. sic reports up to 1,000, its default, but both versions here go through all matches anyway. For 40 words 1e0f8c1a does the same work with a limit of 1,000, of 10,000 and with none.
+- **Nothing in memory.** Everything was measured as [below](#with-nothing-in-memory-again), right after the rest but with a newer version. It looks up fewer lengths of records when it ranks. What that does to these questions wasn't measured. Elasticsearch takes about as long for 40 words as with files in memory, so there it's the processor's work that counts and not the disk. 6 of its 300 answers were disturbed by others and are left out, none of sic's. Each question counts with the middle of its undisturbed runs.
+- **The same records.** For 10 questions of each length both gave the same records with the same scores, except where scores tie.
+- **Warming up.** Elasticsearch hadn't settled after 30 s in one of its five runs at each length. Questions of 2,000 words aren't here: it settled in none of the five, so they are being measured again.
+
 ### Why 16 clients change the order
 
 The number of answers a second goes with the mean time, and a few slow questions make up much of it. The last two columns say which part of all time the slowest 20% of the questions take:
