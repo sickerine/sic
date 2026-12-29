@@ -81,6 +81,8 @@ class Server:
             # Without this field it would find nothing, very quickly.
             if not any(i["mappings"] for i in json.loads(self.send("GET", f"{self.url.path}/_mapping/field/{FIELD}")).values()):
                 raise SystemExit(f"{self.name}: no field {FIELD} in {self.url.path}")
+            if not same.splits(lambda *what: json.loads(self.send(*what)), self.url.path, FIELD):
+                raise SystemExit(f"{self.name}: the field {FIELD} doesn't split a question into words")
             return {"version": version, "records": json.loads(self.send("GET", self.url.path + "/_count"))["count"]}
         self.limit = json.loads(self.send("GET", self.url.path + "/settings/search-cutoff-ms")) or 1500
         return {"version": version, "records": json.loads(self.send("GET", self.url.path + "/stats"))["numberOfDocuments"], "limit": self.limit}

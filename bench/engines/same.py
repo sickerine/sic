@@ -53,7 +53,19 @@ SIC = [("as in race.py", {"rankingRules": ["sort"], **ALL, **FACETS}, list(COUNT
        ("ask, all counted", ALL, ["ask, all counted", "ask, share, all counted", "ask, all words, all counted"])]
 
 
+def splits(ask, index, field):
+    """Whether a field splits what's asked into words. That of `race.py load elastic` gets them split already, so it would take a
+    whole question for one word and find nothing, very quickly."""
+    return len(ask("POST", f"{index}/_analyze", json.dumps({"field": field, "text": "two words"}))["tokens"]) > 1
+
+
 class Theirs(Plain):
+    def start(self):
+        super().start()
+        if not splits(self.http.ask, "/docs", "text"):
+            self.stop()
+            raise SystemExit(f"{self.folder} isn't from `race.py load plain`: its text doesn't split a question into words")
+
     def request(self, row, q, limit=10):
         if row["name"] in RACE:
             return super().request(RACE[row["name"]], q)
