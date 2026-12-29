@@ -10,15 +10,19 @@ waiting for memory and wrong guesses at branches, and are good to a few percent.
 several threads or stores much larger than the caches. The last line names what got worse. It needs a Linux that lets
 the processor's counters be read: GitHub's ARM machines do, the others don't.
 """
-import argparse, concurrent.futures, ctypes, glob, itertools, json, os, random, struct, tempfile, time
+import argparse, concurrent.futures, ctypes, glob, itertools, json, os, random, struct, sys, tempfile, time
 from bench import SETS, create, disk, questions, start, stop
 
 SEARCHES = 50
+# Of the kinds with settings of their own, whose searches take up to a hundred times as long as others.
+LATE = 20
 ROUNDS = 2
 MARK = 2
 # Every document pays for it, and rounds of the same build are at most 0.3% apart.
 MARKS = {"load": 1}
 YEARS = {"openalex": "publication_year", "changes": "year"}
+# How many documents go into the index `whole`. Papers have about 50 fields.
+WHOLE = {"openalex": 4000, "changes": 10_000}
 EVENTS = (1, 0)  # instructions, cycles
 
 
@@ -57,7 +61,26 @@ def more(plan, year, asked, chance):
     }
 
 
-def run(server, plan, files, asked):
+def others(name, files, asked, chance):
+    """Kinds that need settings of their own: which index, what's set before them, and their searches. The index `whole` has the
+    first documents again, with all their fields searched and a place on earth for each."""
+    with open(files[0]) as lines:
+        some = [json.loads(line) for line in itertools.islice(lines, WHOLE[name])]
+    for one in some:
+        one["_geo"] = {"lat": round(chance.uniform(-80, 80), 5), "lng": round(chance.uniform(-180, 180), 5)}
+    # An address is many words, and some of them are in nearly every field of a paper.
+    pasted = [{"q": place["landing_page_url"]} for one in some if (place := one.get("primary_location")) and place["landing_page_url"]]
+    # Only one word: with more the slow way of these doesn't show.
+    near = [{"q": q["q"].split()[-1], "sort": ["_geoPoint(48.85, 2.35):asc"], "rankingScoreThreshold": (.3, .6, .8)[i % 3]} for i, q in enumerate(asked["common"][:LATE])]
+    return some, {
+        "by_field": ("docs", {"proximityPrecision": "byAttribute"}, asked["words"][:LATE]),
+        "typo_late": ("docs", {"proximityPrecision": None, "rankingRules": ["words", "attribute", "sort", "typo", "exactness", "proximity"]}, asked["typing"][:LATE]),
+        **({"whole_pasted": ("whole", {}, pasted[:LATE])} if name == "openalex" else {}),
+        "near_threshold": ("whole", {"rankingRules": ["sort", "words", "typo", "proximity", "attributeRank", "wordPosition", "exactness"]}, near),
+    }
+
+
+def run(server, plan, files, asked, whole, late):
     """Instructions and cycles of each part, and the bytes on disk and in memory."""
     counters = [(opened(e, True), opened(e, False)) for e in EVENTS]
     found = {}
@@ -115,6 +138,16 @@ def run(server, plan, files, asked):
                 client.wait(client.ask("POST", "/indexes/docs/documents", part, "application/x-ndjson")["taskUid"])
                 after = settled(2)
         note("small loads", before, after, 10)
+        # Last, as the settings change what the other kinds cost. Neither these changes nor the load of `whole` count.
+        create(client, {"filterableAttributes": ["_geo"], "sortableAttributes": ["_geo"]}, "whole")
+        client.wait(client.ask("POST", "/indexes/whole/documents", json.dumps(whole))["taskUid"])
+        for kind, (index, settings, bodies) in late.items():
+            client.wait(client.ask("PATCH", f"/indexes/{index}/settings", json.dumps(settings))["taskUid"])
+            client.send("POST", f"/indexes/{index}/search", '{"q": "a"}')
+            before = settled(3)
+            for body in bodies:
+                client.send("POST", f"/indexes/{index}/search", json.dumps(body))
+            note(kind, before, logged(), len(bodies))
         found["bytes in memory"] = [stop(process)[1]]
     os.sched_setaffinity(0, ours)
     for counter in itertools.chain(*counters):
@@ -138,10 +171,13 @@ def compared(servers, name, data, processors):
     """Both builds with one set: a row's text for each part, what got worse, and how far apart rounds of the same build were."""
     os.sched_setaffinity(0, processors)
     plan, files, asked = prepared(name, data)
+    whole, late = others(name, files, asked, random.Random(2))
+    if missing := [kind for kind, bodies in [*asked.items(), *((k, bodies) for k, (*_, bodies) in late.items())] if not bodies]:
+        sys.exit(f"{name}: no searches for {', '.join(missing)}")
     sides = ([], [])
     for i in range(ROUNDS):
         for side in (0, 1) if i % 2 == 0 else (1, 0):
-            sides[side].append(run(servers[side], plan, files, asked))
+            sides[side].append(run(servers[side], plan, files, asked, whole, late))
     rows, worse, spread = {}, [], (0, "")
     for kind, values in sides[0][0].items():
         was, now = ([min(r[kind][i] for r in side) for i in range(len(values))] for side in sides)
@@ -167,7 +203,7 @@ def main():
         papers, made = both.map(compared, [servers] * 2, YEARS, [a.data] * 2, places)
     print(f"{'thousands of instructions':26}{'papers':>11}{'now':>11}{'change':>8} {'cycles':>7}  {'made up':>11}{'now':>11}{'change':>8} {'cycles':>7}")
     for kind, row in papers[0].items():
-        print(f"{kind:26}{row}  {made[0][kind]}")
+        print(f"{kind:26}{row}  {made[0].get(kind, '')}".rstrip())
     print(f"! is more than {MARK}%, for load more than {MARKS['load']}%. Rounds of the same build were at most {papers[2][0]:.1f}% ({papers[2][1]}) and {made[2][0]:.1f}% ({made[2][1]}) apart.")
     worse = [f"{what} ({name})" for name, side in (("papers", papers), ("made up", made)) for what in side[1]]
     print(f"More than {MARK}% worse: {', '.join(worse) or 'nothing'}")
