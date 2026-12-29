@@ -70,7 +70,7 @@ test "everything can be asked for at once while tasks of every kind are done" (s
         defer Engine.close(move Mutex.into_inner(move other))
         let over = std.sync.Atomic.new(false)
         scope {
-            let working = fork { worker.with({ x => x.work { _ => true } }) }
+            let working = fork { worker.with({ x => x.work({ _ => true }) { => false } }) }
             let reading = fork { while !over.load(.Acquire) { reader.with({ x => ask_everything(x) }) } }
             let asking = fork { while !over.load(.Acquire) { other.with({ x => ask_everything(x) }) } }
             let sent = try send_every_kind(e, 3, seed)
@@ -312,6 +312,7 @@ priv fn idle(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.
     let quiet = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move quiet)
     e.rest(quiet) { _ => true }
+    e.count(quiet, { _ => true }) { => false }
 }
 
 test "an index that's opened wakes a worker that sleeps, and no other" {
@@ -765,7 +766,7 @@ test "an index whose files have to be written again is opened for it once a minu
         }
         let bell = std.sync.WaitFlag.new()
         for minute in 1..4u64 {
-            e.tidy_up(bell, { _ => true })
+            e.tidy_up(bell, { _ => true }, { => false })
             assert Shared.with_mutex(e.shelf) { mut s => s.is_large(dir) }
             assert Shared.with_mutex(left) { mut n => n } >= 200 - 4 * (minute + 1)
             // Searches go on.
@@ -773,7 +774,7 @@ test "an index whose files have to be written again is opened for it once a minu
             std.sys.Clock.sleep(std.time.seconds(61))
         }
         Shared.with_mutex(left) { mut n => n = 0 }
-        e.tidy_up(bell, { _ => true })
+        e.tidy_up(bell, { _ => true }, { => false })
         assert !(Shared.with_mutex(e.shelf) { mut s => s.is_large(dir) })
     }
 }
@@ -1914,6 +1915,209 @@ test "segments aren't merged without room, and there's a minute until it's asked
         idle(e)
         assert segments(e, UIDS[0])? == 1 && segments(e, UIDS[1])? == 1
     }
+}
+
+test "counting beforehand stands still while somebody searches, and ends when a task comes" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let r = std.rand.seeded(seed)
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for i in 0..2 {
+            let file = write_lines(e, [object_of([("id", text("$i-$k")), ("k", text("${k % 7}")), ("name", text("a fox"))]) for k in 0..200])?
+            let _ = e.enqueue(.Add { index: "a", file, count: 200, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            if i == 0 { let _ = e.enqueue(.Configure { index: "a", settings: object_of([("filterableAttributes", texts(["k"]))]), reset: false, new_index: true }, .None)? }
+            while e.step()? {}
+        }
+        idle(e)
+        let dir: u32 = (e.entry("a") ?? fail index_missing("a")).dir
+        let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+        let store = move held ?? fail index_missing("a")
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        // A search comes at some moment and goes on until there's a task.
+        let bell = Shared.with_mutex(e.ledger.queue) { mut q => q.bell.share() }
+        defer Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+        let (from, times) = (1 + r.below(20), 0u64)
+        bell.with { f =>
+            let ended = try e.count_in(store, dir, f, { _ => true }) { =>
+                times += 1
+                if times > from {
+                    std.sys.Clock.sleep(std.time.seconds(60))
+                    if times == from + 5 { let _ = try e.enqueue(.Delete { index: "a", keys: ["0-0"] }, .None) }
+                }
+                times > from && times < from + 99
+            }
+            assert ended is .Ok(_) && f.is_set()
+        }
+        assert times <= from + 6 && !has_counts(e)?
+        // The minutes in which it stood still weren't wasted, but for the first question.
+        assert Shared.with_mutex(e.busy) { mut b => b.wasted[2] } <= 60_000_000_000
+        while e.step()? {}
+        // The next one ends by itself, and counting goes on where it was.
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        times = 0
+        e.count_in(store, dir, quiet, { _ => true }) { =>
+            times += 1
+            times > from && times < from + 150
+        }?
+        // Without standing still it's done after fewer questions.
+        assert times >= from + 150 && has_counts(e)?
+    }
+}
+
+test "a search that misses removed rows wakes the worker, which counts them for a tenth of the time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "a", settings: object_of([("filterableAttributes", texts(["k"]))]), reset: false, new_index: true }, .None)?
+        let file = write_lines(e, [object_of([("id", text("$k")), ("k", text("${k % 7}")), ("name", text("a fox"))]) for k in 0..200])?
+        let _ = e.enqueue(.Add { index: "a", file, count: 200, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        while e.step()? {}
+        idle(e)
+        let dir: u32 = (e.entry("a") ?? fail index_missing("a")).dir
+        let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+        let store = move held ?? fail index_missing("a")
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.count_in(store, dir, quiet, { _ => true }) { => false }?
+        // How long the last table took, and until when all of them are a tenth of the time.
+        let (took, share) = (0u64, 0u64)
+        for step in 0..3 {
+            let _ = e.enqueue(.Delete { index: "a", keys: ["$step"] }, .None)?
+            while e.step()? {}
+            let r = e.read("a")?
+            defer Reader.close(move r)
+            let times = 0u64
+            // Without a search there's nothing to do.
+            e.tally(quiet) { => times += 1; false }
+            assert times == 0 && e.sleep() == 3_600_000_000_000
+            let opened: u64 = Shared.with_mutex(e.shelf) { mut s => s.opened }
+            assert Shared.with_mutex(e.shelf) { mut s => s.fall_asleep(opened) }
+            for _ in 0..3 { assert r.snapshot.ready(0, "f", []).is_none() }
+            // Word is left once, which wakes the worker or keeps it from falling asleep.
+            e.hints.with { c =>
+                let useless = 0u64
+                let told = 0u64
+                while c.try_recv() is .Ok(h) {
+                    e.follow(h, mut useless)
+                    told += 1
+                }
+                assert told == 1 && useless == 0
+            }
+            assert !(Shared.with_mutex(e.shelf) { mut s => s.asleep }) && !(Shared.with_mutex(e.shelf) { mut s => s.fall_asleep(opened) })
+            // More rows may be on their way, so it waits a little. Half a minute of counting may be done ahead of its share.
+            e.tally(quiet) { => times += 1; false }
+            let pause = share.saturating_sub(300_000_000_000).saturating_sub(std.sys.Clock.now())
+            assert times == 0 && e.sleep() == std.num.max(pause, std.num.max(100_000_000, took)) && pause > took == (step > 0)
+            std.sys.Clock.sleep(std.time.nanos(e.sleep()))
+            // Its time may come while the worker does something else, and nobody wakes it for that.
+            assert e.sleep() == 0
+            let from: u64 = std.sys.Clock.now()
+            // The time in which it stands still for a search doesn't count.
+            let still = if step == 1 { 4u64 } else { 0 }
+            e.tally(quiet) { =>
+                times += 1
+                std.sys.Clock.sleep(std.time.seconds(5))
+                times <= still
+            }
+            took = std.sys.Clock.now() - from
+            share = std.num.max(share, from) + (times - still) * 50_000_000_000
+            assert times > 8 && took >= times * 5_000_000_000 && r.snapshot.ready(0, "f", []) is .Some(x) && x.rows == 199 - step
+            assert Shared.with_mutex(e.busy) { mut b => b.rested } == share
+        }
+        // With hardly any memory there's no table, and nobody tries again.
+        let tight = Engine.open(Options { dir: "/db", memory: 800 })?
+        defer Engine.close(move tight)
+        let r = tight.read("a")?
+        defer Reader.close(move r)
+        assert r.snapshot.ready(0, "f", []).is_none() && tight.sleep() == 100_000_000
+        std.sys.Clock.sleep(std.time.nanos(tight.sleep()))
+        tight.tally(quiet) { => false }
+        assert r.snapshot.ready(0, "f", []).is_none() && tight.sleep() == 3_600_000_000_000
+    }
+}
+
+test "removed rows are only counted once no more are removed for as long as that takes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "a", settings: object_of([("filterableAttributes", texts(["k"]))]), reset: false, new_index: true }, .None)?
+        let file = write_lines(e, [object_of([("id", text("$k")), ("k", text("${k % 7}")), ("name", text("a fox"))]) for k in 0..200])?
+        let _ = e.enqueue(.Add { index: "a", file, count: 200, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        while e.step()? {}
+        idle(e)
+        let dir: u32 = (e.entry("a") ?? fail index_missing("a")).dir
+        let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+        let store = move held ?? fail index_missing("a")
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.count_in(store, dir, quiet, { _ => true }) { => false }?
+        let (removed, early) = (0u64, 0u64)
+        // The first table takes 2 seconds, so the second one waits for that long.
+        for wait in [100i64, 2_000] {
+            // Changes that come a little faster keep it from starting, however long that goes on.
+            for _ in 0..3 {
+                let _ = e.enqueue(.Delete { index: "a", keys: ["$removed"] }, .None)?
+                while e.step()? {}
+                removed += 1
+                let r = e.read("a")?
+                defer Reader.close(move r)
+                assert r.snapshot.ready(0, "f", []).is_none()
+                e.tally(quiet) { => early += 1; false }
+                std.sys.Clock.sleep(std.time.millis(wait - 1))
+                e.tally(quiet) { => early += 1; false }
+            }
+            // A table that took so little is no reason for a pause.
+            assert early == 0 && e.sleep() == 1_000_000
+            std.sys.Clock.sleep(std.time.millis(1))
+            let first = true
+            e.tally(quiet) { =>
+                if first { std.sys.Clock.sleep(std.time.seconds(2)) }
+                first = false
+                false
+            }
+            let r = e.read("a")?
+            defer Reader.close(move r)
+            assert !first && r.snapshot.ready(0, "f", []) is .Some(x) && x.rows == 200 - removed
+        }
+    }
+}
+
+test "counting beforehand keeps to a share of the memory that indexing may take" {
+    for memory in [1u64 << 24, 1 << 30] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db", memory })?
+            defer Engine.close(move e)
+            let _ = e.enqueue(.Configure { index: "a", settings: object_of([("filterableAttributes", texts(["k"]))]), reset: false, new_index: true }, .None)?
+            let file = write_lines(e, [object_of([("id", text("$k")), ("k", text("${k % 7}")), ("name", text("a fox"))]) for k in 0..200])?
+            let _ = e.enqueue(.Add { index: "a", file, count: 200, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            while e.step()? {}
+            idle(e)
+            let dir: u32 = (e.entry("a") ?? fail index_missing("a")).dir
+            let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+            let store = move held ?? fail index_missing("a")
+            defer sic.index.Store.close(move store)
+            store.count_from = 1
+            let quiet = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move quiet)
+            e.count_in(store, dir, quiet, { _ => true }) { => false }?
+            let r = e.read("a")?
+            defer Reader.close(move r)
+            // With too little there's a file that says so.
+            assert r.snapshot.has_counts() && r.snapshot.ready(0, "f", []).is_some() == (memory == 1 << 30)
+        }
+    }
+}
+
+priv fn has_counts(e: Engine) -> bool needs { std.sys.Fs } fails { Error } {
+    let r = e.read("a")?
+    defer Reader.close(move r)
+    r.snapshot.has_counts()
 }
 
 /// Sends `uploads` with a pause of `gap` after each, and merges in the pauses at a speed of `pace` bytes a second.

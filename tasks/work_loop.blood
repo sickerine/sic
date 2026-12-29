@@ -19,8 +19,9 @@ fn Result.failed(mut r: Result, uid: u32, move details: Option<std.json.Value>, 
     r.endings.push(Ending { uid, status: .Failed, details, error: .Some(e.clone()) })
 }
 
-/// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes.
-pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+/// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes, and `asked` whether a
+/// search is running.
+pub fn Engine.work(e: Engine, room: (u64) -> bool, asked: || -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     loop {
         let over: bool = Shared.with_mutex(e.busy) { mut b =>
             b.called_off = b.over
@@ -46,8 +47,8 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
         } else {
             bell.with { f =>
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
-                e.tidy_up(f, room)
-                let _ = f.wait_timeout(if e.crowded() { AGAIN } else { 3_600_000_000_000 })
+                e.tidy_up(f, room, asked)
+                let _ = f.wait_timeout(e.sleep())
                 Shared.with_mutex(e.shelf) { mut s => s.asleep = false }
             }
         }
@@ -56,13 +57,15 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
 }
 
 /// Does what's left to do in a pause, also for the indexes that somebody opens meanwhile.
-fn Engine.tidy_up(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+fn Engine.tidy_up(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, asked: || -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     loop {
         let opened: u64 = Shared.with_mutex(e.shelf) { mut s => s.opened }
         for large in e.sizes() {
             let patience: u64 = e.patience(large)
             if patience == 0 || !bell.wait_timeout(patience) { e.rest(bell, room, large) }
         }
+        e.tally(bell, asked)
+        e.count(bell, room, asked)
         // An index whose files have to be written again is opened for it each time, so a disk that's ill would never let this end.
         if bell.is_set() || (Shared.with_mutex(e.shelf) { mut s => s.fall_asleep(opened) }) || e.crowded() { return }
     }
@@ -102,7 +105,7 @@ fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, large: b
         }
     }
     if !bell.is_set() {
-        Shared.with_mutex(e.busy) { mut b => if large { b.wasted = [0, 0] } else { b.wasted[0] = 0 } }
+        Shared.with_mutex(e.busy) { mut b => b.wasted[0] = 0; if large { b.wasted[1] = 0 } }
     }
 }
 
@@ -157,6 +160,92 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
         if !changed {
             let ran: u64 = std.sys.Clock.now().saturating_sub(began)
             if bell.is_set() { Shared.with_mutex(e.busy) { mut b => b.wasted[size(idle)] += ran } }
+            break
+        }
+        e.note_merge(store, dir)?
+    }
+}
+
+/// Counts beforehand what searches will ask for, once no index has segments left to merge. Whoever searches meanwhile has the
+/// processor and the memory to themselves, so it stands still until nobody does.
+fn Engine.count(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, asked: || -> bool) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let patience: u64 = Shared.with_mutex(e.busy) { mut b => b.wasted[2].saturating_mul(2) }
+    if patience > 0 && bell.wait_timeout(patience) { return }
+    let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    for dir in open {
+        if bell.is_set() { return }
+        let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+        if move held is .Some(store) {
+            defer sic.index.Store.close(move store)
+            if (try e.count_in(store, dir, bell, room, asked)) is .Err(x) { std.Log.error("Counting beforehand: ${x.message}") }
+        }
+    }
+    if !bell.is_set() { Shared.with_mutex(e.busy) { mut b => b.wasted[2] = 0 } }
+}
+
+/// Waits until no search is running, and returns whether a task came. `still` goes up by the time that took.
+priv fn stand_still(bell: std.sync.WaitFlag, asked: || -> bool, mut still: u64) -> bool needs { std.sys.Clock } {
+    if asked() && !bell.is_set() {
+        let from: u64 = std.sys.Clock.now()
+        while asked() && !bell.wait_timeout(QUIET) {}
+        still += std.sys.Clock.now().saturating_sub(from)
+    }
+    bell.is_set()
+}
+
+/// Counting removed rows takes no more than one in so many parts of the time.
+priv const SHARE: u64 = 10
+
+/// So much of that time, in nanoseconds, may lie ahead: half a minute of counting at once. A change can touch many segments.
+priv const IN_ADVANCE: u64 = SHARE * 30_000_000_000
+
+/// Counts removed rows where searches missed that, unless it did too much of that lately, more are being removed or a task comes.
+fn Engine.tally(e: Engine, bell: std.sync.WaitFlag, asked: || -> bool) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    for dir in open {
+        let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+        if move held is .Some(store) {
+            defer sic.index.Store.close(move store)
+            while store.wants_table() {
+                let (began, still): (u64, u64) = (std.sys.Clock.now(), 0)
+                if began < store.next_table(began) { break }
+                if began + IN_ADVANCE < (Shared.with_mutex(e.busy) { mut b => b.rested }) { return }
+                let more = store.tally(e.options.memory) { => stand_still(bell, asked, mut still) } catch {
+                    x => {
+                        std.Log.error("Counting removed rows: ${x.message}")
+                        false
+                    }
+                }
+                let t: u64 = std.sys.Clock.now()
+                Shared.with_mutex(e.busy) { mut b => b.rested = std.num.max(b.rested, began) + SHARE * t.saturating_sub(began).saturating_sub(still) }
+                if !more { break }
+            }
+        }
+    }
+}
+
+/// How many nanoseconds the worker sleeps if no task comes.
+fn Engine.sleep(e: Engine) -> u64 needs { std.sys.Clock } {
+    let most: u64 = if e.crowded() { AGAIN } else { 3_600_000_000_000 }
+    // No search tells of it again, so it mustn't be forgotten if its time came since the worker last looked.
+    let now: u64 = std.sys.Clock.now()
+    let next: u64 = Shared.with_mutex(e.shelf) { mut s => s.next_table(now) }
+    std.num.min(most, std.num.max(next, (Shared.with_mutex(e.busy) { mut b => b.rested }).saturating_sub(IN_ADVANCE)).saturating_sub(now))
+}
+
+/// How long it takes at most, in nanoseconds, until counting goes on after a search.
+priv const QUIET: u64 = 5_000_000
+
+/// Counts for the segments of an index until all have their counts, there's no room for them, or a task comes.
+fn Engine.count_in(e: Engine, store: sic.index.Store, dir: u32, bell: std.sync.WaitFlag, room: (u64) -> bool, asked: || -> bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if e.crowded() { return }
+    loop {
+        let (began, still): (u64, u64) = (std.sys.Clock.now(), 0)
+        let changed = store.count({ bytes => e.asks(bytes, room) }, { => stand_still(bell, asked, mut still) }, e.options.broke_down, e.options.memory) catch { x => fail from_index(x) }
+        if !changed {
+            let ran: u64 = std.sys.Clock.now().saturating_sub(began).saturating_sub(still)
+            if bell.is_set() { Shared.with_mutex(e.busy) { mut b => b.wasted[2] += ran } }
             break
         }
         e.note_merge(store, dir)?

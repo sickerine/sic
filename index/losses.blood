@@ -140,3 +140,174 @@ fn Segment.lost(s: Segment, l: List) -> u64 {
     }
     n
 }
+
+// ---- removed rows in the counts of beginnings ----
+
+/// What's known of the removed rows of a segment that has counts of its beginnings.
+struct Tally {
+    segment: u64
+    /// A search couldn't use the counts, as there was no table for the rows that were removed then.
+    wanted: bool = false
+    /// How many rows were removed when somebody last looked whether to begin, and when to begin if it stays at that.
+    seen: Option<u32> = .None
+    due: u64 = 0
+    /// How long it took to make the last table.
+    took: u64 = 0
+    /// The table for these counts would take too much memory.
+    refused: Option<u64> = .None
+    table: Option<LostRows> = .None
+    // When a search last used it, by `Pool.turns`.
+    used: u64 = 0
+}
+
+/// How many removed rows have each beginning that's counted, and each value there. It never changes. New ones are made for more rows.
+struct LostRows {
+    /// How many rows were removed. Rows don't come back, so this says which.
+    by: u32
+    /// The number of the file with the counts.
+    asset: u64
+    /// The fields and where their values start among those of a beginning.
+    fields: Vec<(u16, u64)> = []
+    /// How many values all fields have together.
+    width: u64 = 0
+    rows: Vec<u32>
+    /// For each beginning and value a number, without what's above 16 bits.
+    cells: Vec<u16> = []
+    /// A number's place, once for each time it went past 16 bits.
+    over: Vec<u64> = []
+}
+
+/// What comes of counting removed rows: later, if something else had to be done, or never if it can't be.
+enum Tallied { Table(LostRows), Later, Never }
+
+/// What these tables may take in memory, of all segments of an index together, and no more than a sixteenth of what the server may take.
+priv const TABLES_ROOM: u64 = 64 << 20
+
+/// What it takes for so many beginnings. A list may have grown to twice what is in it.
+fn LostRows.bytes_for(l: LostRows, beginnings: u64) -> u64 { beginnings * (4 + 2 * l.width) + 32 * l.fields.len() + 16 * l.over.len() }
+
+@inline
+fn LostRows.add(mut l: LostRows, i: u64) {
+    if l.cells[i] == std.u16.MAX { l.over.push(i) }
+    l.cells[i] = l.cells[i].wrapping_add(1)
+}
+
+/// How many removed rows with a beginning have each value of a field. Nothing if the field isn't counted.
+fn LostRows.values_of(l: LostRows, beginning: u64, field: u16) -> Vec<u32> {
+    let .Some(x) = l.fields.find_index({ f => f.0 == field }) else { return [] }
+    let start = beginning * l.width + l.fields[x].1
+    let end = beginning * l.width + if x + 1 < l.fields.len() { l.fields[x + 1].1 } else { l.width }
+    let out: Vec<u32> = [n.to_u32() for n in l.cells.view_of()[start..end]]
+    for i in l.over { if i >= start && i < end { out[i - start] += 1 << 16 } }
+    out
+}
+
+/// How many removed rows of a segment have a beginning, and for each of these fields how many have each value there. If that isn't
+/// known for just these rows, it's noted that a search wants it.
+fn Snapshot.lost_rows(s: Snapshot, i: u64, asset: u64, beginning: u64, fields: [u16]) -> Option<(u32, Vec<Vec<u32>>)> {
+    let (id, by) = (s.state.info.pieces[i].id, s.state.info.pieces[i].removed)
+    let (lost, missed): (Option<(u32, Vec<Vec<u32>>)>, bool) = Shared.with_mutex(s.pool) { mut p =>
+        let .Some(now) = p.info.pieces.find_index({ x => x.id == id }) else { return (.None, false) }
+        let k = p.tally_of(id)
+        if p.tallies[k].table is .Some(t) && t.by == by && t.asset == asset {
+            p.turns += 1
+            p.tallies[k].used = p.turns
+            return (.Some((t.rows[beginning], [t.values_of(beginning, f) for f in fields])), false)
+        }
+        // One that began before the last commit needn't have a table.
+        let missed = !p.tallies[k].wanted && p.info.pieces[now].removed == by && p.tallies[k].refused != .Some(asset)
+        // Whoever is told looks for this at once, and nobody is told twice, so it has to be there before.
+        if missed { p.tallies[k].wanted = true }
+        (.None, missed)
+    }
+    // If nobody can be told now, the next search tries again.
+    if missed && !s.ask_for_table() { Shared.with_mutex(s.pool) { mut p => let k = p.tally_of(id); p.tallies[k].wanted = false } }
+    lost
+}
+
+fn Pool.tally_of(mut p: Pool, segment: u64) -> u64 {
+    if p.tallies.find_index({ t => t.segment == segment }) is .Some(k) { return k }
+    p.tallies.push(Tally { segment })
+    p.tallies.len() - 1
+}
+
+/// Whether [[Store.tally]] has something to do.
+pub fn Store.wants_table(s: Store) -> bool { Shared.with_mutex(s.pool) { mut p => p.tallies.any({ t => t.wanted }) } }
+
+/// How long, in nanoseconds, no more rows of a segment may have been removed for a table to be made.
+pub const SETTLED: u64 = 100_000_000
+
+/// When the first table that a search wanted may be begun, as things are `now`, or never. While more rows are removed all the time, a
+/// table would be out of date before a search could use it. So as many rows have to be removed for as long as the last one took.
+pub fn Store.next_table(s: Store, now: u64) -> u64 {
+    Shared.with_mutex(s.pool) { mut p =>
+        let first = std.u64.MAX
+        for k in 0..p.tallies.len() {
+            if !p.tallies[k].wanted { continue }
+            let removed = if p.info.pieces.find_index({ x => x.id == p.tallies[k].segment }) is .Some(i) { p.info.pieces[i].removed } else { 0 }
+            if p.tallies[k].seen != .Some(removed) {
+                p.tallies[k].seen = .Some(removed)
+                p.tallies[k].due = now + std.num.max(SETTLED, p.tallies[k].took)
+            }
+            first = std.num.min(first, p.tallies[k].due)
+        }
+        first
+    }
+}
+
+/// Counts the removed rows of a segment that a search wanted this for, in memory, unless something else is `pending`, which is asked
+/// at least every few milliseconds and may take its time to answer. It takes the segment whose turn [[Store.next_table]] says is first. Returns whether there may be another one to do.
+pub fn Store.tally(s: Store, memory: u64, pending: || -> bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let began: u64 = std.sys.Clock.now()
+    let snap = s.snapshot()?
+    defer Snapshot.close(move snap)
+    let next: Option<u64> = Shared.with_mutex(s.pool) { mut p =>
+        let first = Option<u64>.None
+        for k in 0..p.tallies.len() {
+            if p.tallies[k].wanted && (first is .None || first is .Some(o) && p.tallies[k].due < p.tallies[o].due) { first = .Some(k) }
+        }
+        .Some(p.tallies[first?].segment)
+    }
+    let .Some(id) = next else { return false }
+    let room = std.num.min(memory / 16, TABLES_ROOM)
+    let made = Tallied.Never
+    let asset = Option<u64>.None
+    if snap.state.info.pieces.find_index({ x => x.id == id }) is .Some(i) {
+        asset = snap.state.info.counts_of(id)
+        if asset is .Some(a) { made = snap.count_lost(i, a, room, pending) }
+    }
+    if made is .Later { return false }
+    let took = std.sys.Clock.now().saturating_sub(began)
+    Shared.with_mutex(s.pool) { mut p =>
+        let .Some(k) = p.tallies.find_index({ t => t.segment == id }) else { return }
+        p.tallies[k].wanted = false
+        p.tallies[k].took = took
+        match move made {
+            .Table(t) => {
+                p.make_room(room.saturating_sub(t.bytes()))
+                p.turns += 1
+                p.tallies[k].used = p.turns
+                p.tallies[k].table = .Some(move t)
+            },
+            _ => p.tallies[k].refused = asset,
+        }
+    }
+    true
+}
+
+fn LostRows.bytes(l: LostRows) -> u64 { l.bytes_for(l.rows.len()) }
+
+/// Lets go of the tables that weren't used for the longest time, until the others take no more than `room`.
+fn Pool.make_room(mut p: Pool, room: u64) {
+    loop {
+        let (all, oldest) = (0u64, Option<u64>.None)
+        for k in 0..p.tallies.len() {
+            let .Some(t) = p.tallies[k].table else { continue }
+            all += t.bytes()
+            if oldest is .Some(o) && p.tallies[o].used <= p.tallies[k].used { continue }
+            oldest = .Some(k)
+        }
+        if all <= room { return }
+        if oldest is .Some(o) { p.tallies[o].table = .None }
+    }
+}

@@ -1,0 +1,466 @@
+namespace sic.rank
+
+/// Found documents with what segments counted beforehand, or all by themselves.
+/// If all segments have counted, nobody may ask for documents.
+priv struct Got { windows: Vec<Vec<u64>>, prepared: Option<sic.filter.Prepared> }
+
+impl sic.filter.Documents for Got {
+    fn window(d: Got, s: sic.index.Snapshot, w: sic.index.Window, mut bits: Vec<u64>) -> bool {
+        if d.prepared is .Some(x) { assert !x.windows(s).is_empty() }
+        bits = d.windows[(w.start >> 16).to_u64()].clone()
+        bits.any({ x => x != 0 })
+    }
+    fn known(d: Got, s: sic.index.Snapshot) -> sic.filter.Known { if d.prepared is .Some(x) { .Prepared(x.clone()) } else { .Nothing } }
+}
+
+priv fn some_word(mut r: std.rand.Rng) -> str {
+    let out = ""
+    for _ in 0..r.below(3) + 1 { out.push(["a", "b", "c", "é", "1"][r.below(5)]) }
+    out
+}
+
+priv fn some_document(mut r: std.rand.Rng, id: u64, varied: bool) -> str {
+    let words = std.text.join([some_word(mut r) for _ in 0..r.below(4)], " ")
+    let k = if varied && r.below(9) == 0 { "Red" } else { ["red", "green", "blue", "grey"][r.below(4)] }
+    let more = if r.below(3) == 0 { "" } else { ",\"n\":[${r.below(40)},${r.below(40)}]" }
+    let other = if r.below(5) == 0 { ",\"o\":\"${r.below(1500)}\"" } else { "" }
+    "{\"id\":$id,\"t\":\"$words\",\"u\":\"${some_word(mut r)}\",\"k\":\"$k\",\"y\":${1980 + r.below(45)}$more$other}"
+}
+
+/// The facets of a search, counted from all its documents and with what was counted beforehand. The last is whether anything was.
+priv fn both_ways(snapshot: sic.index.Snapshot, settings: Settings, q: Query, names: [str], order: str) -> (str, str, bool) needs { std.tasks.Tasks } fails { sic.index.Error, std.json.Bad } {
+    let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+    let rules = sic.filter.Rules.read(std.json.encode(snapshot.settings().filterable))?
+    let faceting = sic.filter.Faceting.read("{\"sortFacetValuesBy\":{\"*\":\"$order\"}}")?
+    let kept = sic.filter.Numberings.new()
+    defer sic.filter.Numberings.close(move kept)
+    let all = Got { windows: [Vec.filled<u64>(1024, 0) for _ in 0..snapshot.windows()], prepared: .None }
+    let (_, found) = matching(s, settings, q) { w, ids => for d in ids { all.windows[(w.start >> 16).to_u64()][((d & 0xffff) >> 6).to_u64()] |= 1u64 << (d & 63) } }
+    if found is .Some(f) { f.each(snapshot) { w, ids => for d in ids { all.windows[(w.start >> 16).to_u64()][((d & 0xffff) >> 6).to_u64()] |= 1u64 << (d & 63) } } }
+    let want = "${count_of(all.windows)} ${sic.filter.distribution_json(rules.count(snapshot, faceting, names, all, kept, "docs")?)}"
+    let .Some(word) = prepared_beginning(s, settings, q) else { return (want.clone(), want, false) }
+    let .Some(x) = rules.prepared(snapshot, faceting, names, word)? else { return (want.clone(), want, false) }
+    let less = Got { windows: [Vec.filled<u64>(1024, 0) for _ in 0..snapshot.windows()], prepared: .None }
+    with_beginning(s, settings, q, x.windows(snapshot), x.missing()) { w, bits =>
+        less.windows[(w.start >> 16).to_u64()] = bits.clone()
+    }
+    let n = count_of(less.windows) + x.count()
+    less.prepared = .Some(x)
+    (want, "$n ${sic.filter.distribution_json(rules.count(snapshot, faceting, names, less, kept, "docs")?)}", true)
+}
+
+/// Does all that's done when nothing else is to do.
+priv fn settle(store: sic.index.Store, memory: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { sic.index.Error } {
+    while store.merge(memory)? {}
+    while store.count({ _ => true }, { => false })? {}
+}
+
+/// Lets a search ask for the counts of a snapshot, and then counts the removed rows that keep it from taking them.
+priv fn catch_up(store: sic.index.Store, snapshot: sic.index.Snapshot, words: [str]) needs { std.sys.Fs, std.sys.Clock } fails { sic.index.Error } {
+    for w in words { for i in 0..snapshot.segments() { let _ = snapshot.ready(i, w, []) } }
+    while store.tally(1 << 30, { => false })? {}
+    assert !store.wants_table()
+}
+
+test "facets with counts made beforehand are those without them, whatever happens to the segments" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let r = std.rand.seeded(seed)
+        // With a log, numbers change without their documents.
+        let logged = r.below(2) == 0
+        let store = if logged { sic.index.Store.open_logged("db", [])? } else { sic.index.Store.open("db")? }
+        defer sic.index.Store.close(move store)
+        store.count_from = [1u32, 50, 400][r.below(3)]
+        let (next, varied, wide) = (0u64, r.below(4) == 0, r.below(12) == 0)
+        let fields = ["k", "n", "o", "y"]
+        let words = ["a", "b", "é", "1", "ab", "éa", "cc", "1b", "x"]
+        for round in 0..6 {
+            let earlier = store.snapshot()?
+            defer sic.index.Snapshot.close(move earlier)
+            let b = sic.index.Batch.new()
+            if round == 0 || r.below(4) == 0 {
+                let some = [f.clone() for f in fields if r.below(3) != 0]
+                // Without any there are no facets to ask for.
+                if some.is_empty() { some.push("k") }
+                b.settings = .Some(sic.index.Settings { searchable: ["t", "u"], filterable: some, stop_words: if r.below(5) == 0 { ["ab"] } else { [] } })
+            }
+            let many = if wide && round == 0 { 66000 + r.below(9000) } else { r.below([20u64, 900][r.below(2)]) }
+            for _ in 0..many {
+                let old = next > 0 && r.below([4u64, 100][r.below(2)]) == 0
+                let id = if old { r.below(next) } else { next += 1; next - 1 }
+                if old && r.below(2) == 0 { b.delete("$id") } else if old && r.below(2) == 0 { b.update("{\"id\":$id,\"y\":${1980 + r.below(46)}}") } else { b.put(some_document(mut r, id, varied)) }
+            }
+            for x in store.write(b, 1u64 << (18 + r.below(9)))?.outcomes { assert x.error == .None }
+            store.accept()
+            if logged {
+                store.settle()?
+                let _ = store.records()
+            }
+            if r.below(3) != 0 { settle(store, 1u64 << (18 + r.below(9)))? }
+            let snapshot = store.snapshot()?
+            defer sic.index.Snapshot.close(move snapshot)
+            let settings = Settings.of(snapshot)
+            // First with what's known of the rows removed until the last round, if it is of these.
+            for again in [false, true] {
+                if again { catch_up(store, snapshot, words)? }
+                for word in words {
+                    let (want, got, _) = both_ways(snapshot, settings, Query { q: word.clone() }, ["*"], ["alpha", "count"][r.below(2)])?
+                    assert got == want
+                }
+            }
+            // A search that began before the batch doesn't see what it removed.
+            if round > 0 {
+                let (want, got, _) = both_ways(earlier, Settings.of(earlier), Query { q: words[r.below(9)].clone() }, ["*"], "alpha")?
+                assert got == want
+                assert !store.wants_table()
+            }
+        }
+    }
+}
+
+/// Every document of one segment has been counted, a third of them have words with `a`, and two letters are often apart.
+priv fn small_index(store: sic.index.Store, settings: sic.index.Settings) needs { std.sys.Fs, std.tasks.Tasks } fails { sic.index.Error } {
+    let b = sic.index.Batch.new()
+    b.settings = .Some(settings.clone())
+    for i in 0..300 { b.put("{\"id\":$i,\"t\":\"${["ab a b", "a b", "cd e", "abc", "a c b", "bc"][i % 6]}\",\"u\":\"${["ax", "zz"][i % 2]}\",\"k\":\"v${i % 5}\",\"n\":${i % 7}}") }
+    let _ = store.write(b, 1 << 26)?
+    store.accept()
+    settle(store, 1 << 26)?
+}
+
+test "documents without counts are looked for in their own window, also if all before them have some" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        store.count_from = 50
+        let first = sic.index.Batch.new()
+        first.settings = .Some(sic.index.Settings { searchable: ["t"], filterable: ["k"] })
+        for i in 0..65_600 { first.put("{\"id\":$i,\"t\":\"${if i % 9 == 0 { "ab" } else { "c" }}\",\"k\":\"v${i % 3}\"}") }
+        let _ = store.write(first, 1 << 26)?
+        store.accept()
+        settle(store, 1 << 26)?
+        // Too few for counts of their own, and all of them behind the first 65,536.
+        let then = sic.index.Batch.new()
+        for i in 65_600..65_610 { then.put("{\"id\":$i,\"t\":\"a b\",\"k\":\"w\"}") }
+        let _ = store.write(then, 1 << 26)?
+        store.accept()
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.segments() == 2 && snapshot.windows() == 2
+        for word in ["a", "ab", "c"] {
+            let (want, got, ready) = both_ways(snapshot, Settings.of(snapshot), Query { q: word.clone() }, ["*"], "alpha")?
+            assert ready && got == want
+        }
+    }
+}
+
+test "only a search that finds a beginning and nothing else takes its counts" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        small_index(store, sic.index.Settings { searchable: ["t", "u"], filterable: ["k", "n"] })?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        for q in ["a", "ab", "A", " ab"] {
+            let (want, got, ready) = both_ways(snapshot, settings, Query { q: q.clone() }, ["*"], "alpha")?
+            assert ready
+            assert got == want
+        }
+        // Each of these alone.
+        let ask = Query { q: "ab" }
+        let asks: Vec<Query> = []
+        for text in ["", "ab ", "ab.", "abc", "a b", "\"ab\"", "-c ab", "-ab", "cd ab"] { asks.push(Query { q: text.clone() }) }
+        let one = ask.clone()
+        one.threshold = .Some(0.5)
+        asks.push(one)
+        one = ask.clone()
+        one.distinct = .Some("k")
+        asks.push(one)
+        one = ask.clone()
+        one.fields = .Some([settings.fields[0]])
+        asks.push(one)
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        for q in asks { assert prepared_beginning(s, settings, q) == .None }
+        let others: Vec<Settings> = []
+        let other = settings.clone()
+        other.prefix = false
+        others.push(other)
+        other = settings.clone()
+        other.by_attribute = true
+        others.push(other)
+        other = settings.clone()
+        other.exact = [settings.fields[1]]
+        others.push(other)
+        other = settings.clone()
+        other.inherited_exact = [settings.fields[1]]
+        others.push(other)
+        other = settings.clone()
+        other.one = 2
+        others.push(other)
+        other = settings.clone()
+        other.synonyms = Synonyms.new([Synonym.new(settings.splitter(), "ab", ["cd"])])
+        others.push(other)
+        for x in others { assert prepared_beginning(s, x, ask) == .None }
+        assert prepared_beginning(s, settings, ask) == .Some("ab")
+        let kept: Only<Reader<Plain>> = Only { all: s, disk: snapshot, only: sic.filter.Finder.all(snapshot) }
+        assert prepared_beginning(kept, settings, ask) == .None
+    }
+}
+
+test "a text that can't be one word of one or two letters isn't split to find that out" {
+    for text in ["a", "ab", "9Z", " ab ", "(a)", "é", "éa", "e\u{301}a", "東京", "ре", "𝒜𝒜", "a-b", "a b", ""] { assert maybe_short(text) }
+    for text in ["abc", "a b c", "ab 1", "-the Ro", "solar", "éabc", "機械シ", "رئيس 1", "\"ab\"         "] { assert !maybe_short(text) }
+}
+
+test "facets in the order of their counts take those made beforehand unless a document can have several of the values" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        let b = sic.index.Batch.new()
+        b.settings = .Some(sic.index.Settings { searchable: ["t"], filterable: ["y", "n", "w"] })
+        // Many years and names are in equally many documents, and some of them are alone in their group of four.
+        for i in 0..3000 {
+            let y = 1900 + i * i % 1201
+            b.put("{\"id\":$i,\"t\":\"${["ab", "a b", "cd"][i % 3]}\",\"y\":$y,\"w\":\"w${i * i % 997}\",\"n\":[${i % 50},${i * 7 % 50}]}")
+        }
+        let _ = store.write(b, 1 << 26)?
+        settle(store, 1 << 26)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        for q in ["a", "ab", "c"] {
+            for (name, able) in [("y", true), ("w", true), ("n", false)] {
+                let (want, got, ready) = both_ways(snapshot, Settings.of(snapshot), Query { q: q.clone() }, [name.clone()], "count")?
+                assert ready == able
+                assert got == want
+            }
+        }
+    }
+}
+
+/// Whether both ways agree, and whether anything was counted beforehand, for one opening of the index.
+priv fn agree(store: sic.index.Store, merged: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { sic.index.Error, std.json.Bad } {
+    if merged { settle(store, 1 << 26)? }
+    let snapshot = store.snapshot()?
+    defer sic.index.Snapshot.close(move snapshot)
+    let all = true
+    for q in ["a", "ab"] {
+        let (want, got, ready) = both_ways(snapshot, Settings.of(snapshot), Query { q: q.clone() }, ["*"], "alpha")?
+        assert got == want
+        all = all && ready
+    }
+    all
+}
+
+test "counts made beforehand outlive other filters, removed documents and a restart" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Test } {
+        for step in 0..5 {
+            let store = sic.index.Store.open("db")?
+            defer sic.index.Store.close(move store)
+            store.count_from = 1
+            if step == 0 { small_index(store, sic.index.Settings { searchable: ["t", "u"], filterable: ["k"] })? }
+            if step == 1 || step == 2 {
+                // Those of `n` have to be counted when it comes, and those of `k` not when it goes.
+                let b = sic.index.Batch.new()
+                b.settings = .Some(sic.index.Settings { searchable: ["t", "u"], filterable: if step == 1 { ["k", "n"] } else { ["n"] } })
+                let _ = store.write(b, 1 << 26)?
+            }
+            if step == 3 {
+                let b = sic.index.Batch.new()
+                // Every other one has the two letters only as two words.
+                for i in 0..4 { b.delete("${i * 60 + i % 2}") }
+                let _ = store.write(b, 1 << 26)?
+            }
+            assert agree(store, false)? == (step == 0 || step == 2)
+            // Nobody counts removed rows before a search asks for it, nor after that's done, and a restart forgets them.
+            assert store.wants_table() == (step > 2)
+            while store.tally(1 << 30, { => false })? {}
+            assert agree(store, true)? && !store.wants_table()
+        }
+    }
+}
+
+test "values written in several ways are named by the first document with the beginning, also with counts made beforehand" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        for part in 0..3 {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["t", "u"], filterable: ["k", "n"] }) }
+            for i in 0..900 {
+                // The first documents with each way don't have the beginning, for more rows than are looked up at once.
+                let t = if i < 200 || i % 3 == 0 { "zz" } else if i % 3 == 1 { "a b" } else { "ab" }
+                let k = ["red", "Red", "RED", "Blue", "blue"][(i + part * 2) % 5]
+                let rare = if i == 100 || i == 700 + part { ",\"n\":\"${["Rare", "rare", "RARE"][(i + part) % 3]}\"" } else { "" }
+                b.put("{\"id\":${part * 1000 + i},\"t\":\"$t\",\"k\":\"$k\"$rare}")
+            }
+            let _ = store.write(b, 1 << 26)?
+            settle(store, 1 << 26)?
+        }
+        for step in 0..3 {
+            if step > 0 {
+                // The first one found, and then those that were second.
+                let b = sic.index.Batch.new()
+                for i in 200..200 + step * 3 { b.delete("$i") }
+                let _ = store.write(b, 1 << 26)?
+            }
+            let snapshot = store.snapshot()?
+            defer sic.index.Snapshot.close(move snapshot)
+            catch_up(store, snapshot, ["a"])?
+            for q in ["a", "ab", "z"] {
+                let (want, got, ready) = both_ways(snapshot, Settings.of(snapshot), Query { q: q.clone() }, ["*"], "alpha")?
+                assert ready
+                assert got == want
+            }
+        }
+    }
+}
+
+test "values written in several ways keep the right names if the first documents with them are removed, also with counts made beforehand" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        // Rows of a segment, whether they have the beginning, and how the value is written there. Those with `true` at the end are removed.
+        let first: Vec<(u64, bool, str, bool)> = [
+            // The next one with the same letters doesn't have the beginning.
+            (10, true, "Any", true), (11, false, "Any", false), (12, true, "any", false), (14, true, "Any", false)
+            // Two ways of which both lost their first one, and either may come before the other.
+            (50, true, "LONE", true), (51, true, "lone", true), (52, true, "lone", false), (60, true, "LONE", false)
+            (30, true, "START", true), (40, true, "START", false), (500, true, "start", true), (501, true, "start", false)
+            // Nothing's left of this one, so the next segment has the first.
+            (70, true, "GONE", true)
+            (20, true, "Once", true), (300, true, "Once", false), (400, true, "once", false)
+        ]
+        // More rows without the beginning than are looked up at once.
+        for row in 100..200 { first.push((row, false, "Once", false)) }
+        let second: Vec<(u64, bool, str, bool)> = [(0, true, "Gone", true), (1, true, "gone", false), (2, true, "Gone", false), (3, true, "ANY", false)]
+        let gone = sic.index.Batch.new()
+        for (part, rows) in [(0u64, first), (1, second)] {
+            let docs = ["{\"id\":${part * 1000 + i},\"t\":\"${["ab", "cd"][i % 2]}\"}" for i in 0..900]
+            for (row, has, name, removed) in rows {
+                docs[row] = "{\"id\":${part * 1000 + row},\"t\":\"${if has { "ab" } else { "cd" }}\",\"k\":\"$name\"}"
+                if removed { gone.delete("${part * 1000 + row}") }
+            }
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["t"], filterable: ["k"] }) }
+            for d in docs { b.put(d.clone()) }
+            let _ = store.write(b, 1 << 26)?
+            while store.count({ _ => true }, { => false })? {}
+        }
+        let _ = store.write(gone, 1 << 26)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.segments() == 2
+        catch_up(store, snapshot, ["ab"])?
+        for q in ["a", "ab"] {
+            let (want, got, ready) = both_ways(snapshot, Settings.of(snapshot), Query { q: q.clone() }, ["*"], "alpha")?
+            assert ready
+            for name in ["any", "gone", "lone", "Once", "START"] { assert want.contains("\"$name\":") }
+            assert got == want
+        }
+    }
+}
+
+test "counts made beforehand aren't taken for a number that changed without its document" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open_logged("db", [])?
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        small_index(store, sic.index.Settings { searchable: ["t", "u"], filterable: ["k", "n"] })?
+        for step in 0..3 {
+            if step > 0 {
+                // There are as many different numbers as before, so the column is as long as it was.
+                let b = sic.index.Batch.new()
+                b.update("{\"id\":${step * 6},\"n\":${step * 2}}")
+                let _ = store.write(b, 1 << 26)?
+                store.accept()
+                settle(store, 1 << 26)?
+            }
+            let snapshot = store.snapshot()?
+            defer sic.index.Snapshot.close(move snapshot)
+            assert snapshot.segments() == 1 && snapshot.segment(0).removed_rows == 0
+            for (names, able) in [(["k"], true), (["n"], step == 0), (["*"], step == 0)] {
+                let (want, got, ready) = both_ways(snapshot, Settings.of(snapshot), Query { q: "ab" }, names, "alpha")?
+                assert ready == able
+                assert got == want
+            }
+        }
+    }
+}
+
+test "looking up a spelling after a removal leaves alone another value of the same row named by an earlier segment" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        for part in 0..2 {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["t"], filterable: ["k"] }) }
+            for i in 0..128 {
+                let k = if part == 0 { "\"Red\"" } else if i == 0 { "\"Blue\"" } else if i == 1 { "[\"red\",\"Blue\"]" } else if i == 2 { "\"blue\"" } else { "null" }
+                b.put("{\"id\":${part * 1000 + i},\"t\":\"ab\",\"k\":$k}")
+            }
+            let _ = store.write(b, 1 << 26)?
+            while store.count({ _ => true }, { => false })? {}
+        }
+        let gone = sic.index.Batch.new()
+        gone.delete("1000")
+        let _ = store.write(gone, 1 << 26)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.segments() == 2
+        catch_up(store, snapshot, ["ab"])?
+        let (want, got, ready) = both_ways(snapshot, Settings.of(snapshot), Query { q: "ab" }, ["k"], "alpha")?
+        assert ready
+        assert want.contains("\"Red\":129") && want.contains("\"Blue\":2")
+        assert got == want
+    }
+}
+
+test "names stay right with counts made beforehand if documents have several values in several ways" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let r = std.rand.seeded(seed)
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        store.count_from = 1
+        let parts = 2 + r.below(3)
+        // In every other index one value has a single way in the first segment and another way in the rest, next to one with two ways.
+        let all = [["Red", "red", "RED"], ["Blue", "blue", "BLUE"], ["Green", "green", "GREEN"]]
+        let (chosen, x) = (r.below(2) == 0, r.below(3))
+        let y = (x + 1 + r.below(2)) % 3
+        // Some segments have changed documents of the one before too, and those keep their numbers.
+        let mixed = r.below(3) == 0
+        for part in 0..parts {
+            let b = sic.index.Batch.new()
+            if part == 0 { b.settings = .Some(sic.index.Settings { searchable: ["t"], filterable: ["k"] }) }
+            // Each segment has few of the ways, and only its first rows have any, so that they soon are in none.
+            let ways: Vec<str> = if !chosen { [all[r.below(3)][r.below(3)].clone() for _ in 0..1 + r.below(5)] }
+                else if part == 0 { [all[x][0].clone()] } else { [all[x][1].clone(), all[y][0].clone(), all[y][1].clone()] }
+            let some = 1 + r.below(12)
+            for i in 0..128 {
+                let k: Vec<str> = if i < some { ["\"${ways[r.below(ways.len())]}\"" for _ in 0..r.below(4)] } else { [] }
+                b.put("{\"id\":${part * 1000 + i},\"t\":\"${if r.below(6) == 0 { "x" } else { "ab" }}\",\"k\":[${std.text.join(k, ",")}]}")
+                if mixed && part > 0 && i < some && r.below(3) == 0 { b.put("{\"id\":${part * 1000 - 1000 + r.below(20)},\"t\":\"ab\",\"k\":[\"${ways[r.below(ways.len())]}\"]}") }
+            }
+            let _ = store.write(b, 1 << 26)?
+            while store.count({ _ => true }, { => false })? {}
+        }
+        for step in 0..3 {
+            if step > 0 {
+                let b = sic.index.Batch.new()
+                for part in 0..parts { if r.below(3) != 0 { b.delete("${part * 1000 + r.below(4)}") } }
+                let _ = store.write(b, 1 << 26)?
+            }
+            let snapshot = store.snapshot()?
+            defer sic.index.Snapshot.close(move snapshot)
+            assert snapshot.segments() == parts
+            catch_up(store, snapshot, ["ab"])?
+            let (want, got, ready) = both_ways(snapshot, Settings.of(snapshot), Query { q: ["a", "ab"][r.below(2)].clone() }, ["k"], "alpha")?
+            assert ready
+            assert got == want
+        }
+    }
+}

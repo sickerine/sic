@@ -1,0 +1,1184 @@
+namespace sic.index
+
+// How often each value of a field is among the documents that have a word with a certain beginning of one or two letters.
+// Such a beginning is in up to half of all documents and stands for thousands of lists, so this is counted beforehand, once
+// a large segment has nothing left to be joined with. The counts are a file of their own with the segment's number in its name,
+// as the words and columns stay as they are. Without it, or if it isn't as expected, a search counts for itself.
+//
+// Removed rows are counted too. How many of them have each beginning and value is counted later, in memory, once a search misses it.
+//
+// The file: version, rows, number of beginnings and of fields, and where the beginnings end, as u32. For each field its number,
+// how many values it has, how long its column is, and where its block ends. For each beginning its length, its bytes and the
+// number of rows. Then a block for each field, so that one can be left out when its column is made anew: where the counts of
+// each beginning end, and those of each value in the order of the column. A 0 is followed by how many more there are.
+// After the counts of a beginning: how many of the values that the column has in several spellings it has, and for each of these
+// how far its place is after the one before, and the first row with both. A value is called what its first document calls it.
+
+/// The name of the file is this and the segment's number. No embedder has such a name. The segment doesn't own the file as it owns
+/// the details of its vectors, or a sic that doesn't know such files would take it for those.
+priv const BEGINNINGS: str = "\u{0}counts "
+
+priv const COUNTS_FORMAT: u64 = 2
+priv const COUNTS_HEADER: u64 = 20
+priv const COUNTS_FIELD: u64 = 16
+/// Fields with more values aren't counted beforehand.
+priv const MOST_VALUES: u32 = 1024
+/// The beginnings that are in fewer than one of so many rows are left out, as they are quickly read.
+priv const RARE: u64 = 64
+/// A segment with more than one of so many rows removed is counted by the search.
+priv const WORN: u64 = 8
+/// The longest file. Without this many bytes to it there are no beginnings in it at all.
+const COUNTS_LIMIT: u64 = 2 << 20
+
+/// What such a file may take on the disk.
+const COUNTS_ROOM: u64 = COUNTS_LIMIT
+
+fn counts_name(id: u64) -> str { "$BEGINNINGS$id" }
+
+/// The number of the file with the counts of a segment.
+fn Manifest.counts_of(m: Manifest, segment: u64) -> Option<u64> {
+    let k = m.assets.find_index({ a => a.owner is .None && a.name is .Some(name) && counted_segment(name) == .Some(segment) })?
+    .Some(m.assets[k].id)
+}
+
+/// The segment whose counts a file has, if it has any.
+fn counted_segment(name: str) -> Option<u64> {
+    let .Ok(id) = try std.text.strip_prefix(name, BEGINNINGS) else { return .None }
+    (try id.parse_u64()).ok()
+}
+
+/// Whether an index with these settings may have such files. An embedder can have any name, which is that of its table too. But
+/// JSON has only one way to write the name's first character, so where that's in the embedders nothing is counted beforehand.
+fn Settings.may_count(s: Settings) -> bool { !s.embedders.contains("\\u0000") && !s.embedders.contains("\u{0}") }
+
+/// Whether a shared file of an index with these settings has counts.
+fn Settings.counts_in(s: Settings, a: Asset) -> bool { a.owner is .None && a.name is .Some(name) && counted_segment(name).is_some() && s.may_count() }
+
+/// What the segments with counts know about a beginning.
+pub struct Ready {
+    /// The live rows that have it.
+    pub rows: u64
+    /// For each field that was asked for and has a column, the rows by the place of their value.
+    pub fields: Vec<(u16, Vec<u32>)>
+    /// For the same fields, places of texts that have several spellings there, and the first row with each. It may be removed.
+    pub firsts: Vec<Vec<(u32, u32)>>
+}
+
+/// A beginning in the making. Its data is that of the fields counted so far as it will be in the file, and where that of each ends.
+priv struct Beginning { key: std.bytes.Bytes, rows: u64, data: std.bytes.Bytes = std.bytes.Bytes.new(), ends: Vec<u32> = [] }
+
+/// A letter that words begin with, how often lists with it have a row, and between which numbers its words are in the dictionary.
+/// It has the pairs with a letter after it that are often enough.
+struct Letter { key: std.bytes.Bytes, uses: u64 = 0, from: u64, to: u64, pairs: Vec<LetterPair> = [] }
+
+/// Two letters. If both are words too, `split` is their number in [[Splits]].
+struct LetterPair { key: std.bytes.Bytes, uses: u64 = 0, from: u64, to: u64, split: Option<u64> = .None }
+
+// ---- making them ----
+
+/// The next segment of at least so many rows that lacks counts of some field, if there is any besides those that break a process down.
+fn Generation.uncounted(st: Generation, from: u32, broken: [u64] = []) -> Option<u64> {
+    if !st.info.settings.may_count() { return .None }
+    for i in 0..st.info.pieces.len() {
+        if st.info.pieces[i].docs < from || broken.any({ x => x == st.info.pieces[i].id }) { continue }
+        let s = st.segment(i)
+        if s.dictionary().count == 0 { continue }
+        let fields = st.countable(i)
+        if fields.is_empty() { continue }
+        let .Some(data) = st.attachment(counts_name(st.info.pieces[i].id)) else { return .Some(i) }
+        if !is_sound(data, s.docs) { return .Some(i) }
+        for f in fields { if block_of(data, s, f) is .None { return .Some(i) } }
+    }
+    .None
+}
+
+/// The fields of a segment whose values are counted.
+fn Generation.countable(st: Generation, i: u64) -> Vec<u16> {
+    let s = st.segment(i)
+    let out: Vec<u16> = []
+    for f in 0..st.info.names.len() {
+        // A number that changed once without its document will again, and then its counts would be wrong.
+        if s.is_renewed() && s.new_column(f.to_u16()) is .Some(_) { continue }
+        if s.column_bytes(f.to_u16()) is .Some(bytes) {
+            let n = Column.open(bytes).values
+            if n > 0 && n <= MOST_VALUES { out.push(f.to_u16()) }
+        }
+    }
+    out
+}
+
+/// Counts for one segment. Returns false if something else is `pending`.
+fn Generation.count_beginnings(mut st: Generation, dir: str, i: u64, memory: u64, pending: || -> bool) -> bool needs { std.sys.Fs } fails { Error } {
+    // Nothing could tell anymore that something was damaged once it's counted.
+    if st.has_sums(i) {
+        let (at, end) = (st.files[i].sections.columns, st.files[i].sections.end)
+        while at < end {
+            if pending() { return false }
+            let next = std.num.min(at + (1 << 20), end)
+            st.trust(i, at, next)?
+            at = next
+        }
+    }
+    let shares = Portions.of(memory, st.info.pieces[i].docs.to_u64())
+    let bytes = st.segment(i).beginnings(st.countable(i), shares, pending) ?? { return false }
+    st.attach(dir, .Some(counts_name(st.info.pieces[i].id)), bytes)?
+    true
+}
+
+/// A segment was written once more, with the columns of some fields made anew. It takes over the counts it had under its number
+/// `before`, but for those of these fields.
+fn Generation.keep_counts(mut st: Generation, dir: str, i: u64, before: u64, fields: [u16]) needs { std.sys.Fs } fails { Error } {
+    let less: Option<std.bytes.Bytes> = .None
+    if st.attachment(counts_name(before)) is .Some(data) && is_sound(data, st.info.pieces[i].docs) { less = .Some(without(data, fields)) }
+    if less is .Some(bytes) { st.attach(dir, .Some(counts_name(st.info.pieces[i].id)), bytes)? }
+}
+
+priv fn own_bytes(x: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(x)
+    out
+}
+
+/// The bytes of the letter that starts at `at`.
+@inline
+priv fn letter_end(word: [u8], at: u64) -> u64 { std.num.min(word.len, at + std.text.scalar_len(word[at])) }
+
+/// The most memory that counting takes besides the segment itself, if that's no more than a quarter of what the server may take.
+priv const COUNTING_ROOM: u64 = 128 << 20
+
+/// What the parts of the counting may take in memory, in bytes.
+struct Portions {
+    /// The beginnings that are counted.
+    letters: u64
+    /// The rows of [[Splits]].
+    splits: u64
+    /// Single letters and where they are, for a stretch of rows.
+    found: u64
+    /// The numbers of the rows, and what they are counted in.
+    codes: u64
+}
+
+/// None if so many rows can't be counted in that memory.
+fn Portions.of(memory: u64, rows: u64) -> Option<Portions> {
+    let all = std.num.min(memory / 4, COUNTING_ROOM)
+    let (letters, splits, found) = (all / 32, all / 8, all / 16)
+    let bits = (rows + 63) / 64 * 8
+    // Two sets of rows, the file while it's made and put together, and what a stretch of rows takes in any case.
+    let rest = letters + splits + found + 2 * bits + 4 * COUNTS_LIMIT + (1 << 20)
+    if rest >= all || bits > splits { .None } else { .Some(Portions { letters, splits, found, codes: all - rest }) }
+}
+
+/// What a letter or a pair of letters takes at most while it's counted, without its counts.
+priv const LETTER_ROOM: u64 = 256
+
+/// Ends the last pair, and drops it if it isn't often enough.
+priv fn Letter.end_pair(mut x: Letter, least: u64) {
+    let n = x.pairs.len()
+    if n > 0 && x.pairs[n - 1].uses < least { x.pairs.truncate(n - 1) }
+}
+
+/// The letters that words begin with often enough, unless something else is `pending`. None at all if the dictionary is damaged or
+/// they'd take more than `room`.
+fn Segment.letters(s: Segment, least: u64, room: u64, pending: || -> bool) -> Option<Vec<Letter>> {
+    let d = s.dictionary()
+    let (out, before) = (Vec.new<Letter>(), 0u64)
+    let r = Spelling {}
+    r.seek(d, [])
+    while r.i < d.count {
+        if r.i % 4096 == 0 && pending() { return .None }
+        if !r.header(d) { break }
+        let word = r.word.view_of()
+        if word.len > 0 {
+            let one = letter_end(word, 0)
+            if out.is_empty() || !std.bytes.eq(out[out.len() - 1].key, word[..one]) {
+                if !out.is_empty() { before += end_letter(mut out, least) }
+                out.push(Letter { key: own_bytes(word[..one]), from: r.i, to: r.i })
+            }
+            let x = out.len() - 1
+            out[x].uses += r.list.df
+            out[x].to = r.i + 1
+            if word.len > one {
+                let two = letter_end(word, one)
+                let n = out[x].pairs.len()
+                if n == 0 || !std.bytes.eq(out[x].pairs[n - 1].key, word[..two]) {
+                    out[x].end_pair(least)
+                    out[x].pairs.push(LetterPair { key: own_bytes(word[..two]), from: r.i, to: r.i })
+                }
+                let n = out[x].pairs.len() - 1
+                out[x].pairs[n].uses += r.list.df
+                out[x].pairs[n].to = r.i + 1
+            }
+            if (before + 1 + out[x].pairs.len()) * LETTER_ROOM > room { return .Some([]) }
+        }
+        r.next(d)
+    }
+    if r.broken { return .Some([]) }
+    if !out.is_empty() { let _ = end_letter(mut out, least) }
+    .Some(move out)
+}
+
+/// Ends the last letter, and drops it if it isn't often enough. Returns how many beginnings it has.
+priv fn end_letter(mut all: Vec<Letter>, least: u64) -> u64 {
+    let i = all.len() - 1
+    if all[i].uses < least { all.truncate(i); return 0 }
+    all[i].end_pair(least)
+    1 + all[i].pairs.len()
+}
+
+/// The file for a segment, unless something else is `pending`. Nobody waits for it, so it takes one processor only. If the shares
+/// don't do for all fields at once, they are counted in several rounds. If they don't do at all, no beginning is in the file.
+fn Segment.beginnings(s: Segment, fields: [u16], shares: Option<Portions>, pending: || -> bool) -> Option<std.bytes.Bytes> {
+    let .Some(shares) = shares else { return .Some(s.pack(fields, [], [])) }
+    let columns = [match s.column_bytes(f) { .Some(b) => (Column.open(b).values.to_u64(), Column.open(b).several()), .None => (0u64, true) } for f in fields]
+    let .Some(rounds) = rounds_for(s.docs.to_u64(), columns, shares.codes) else { return .Some(s.pack(fields, [], [])) }
+    let made = Making { least: (s.docs.to_u64() + RARE - 1) / RARE }
+    let letters = s.letters(made.least, shares.letters, pending)?
+    let splits = s.find_splits(mut letters, shares)
+    let order: Vec<u64> = []
+    for round in rounds {
+        for k in round.apart { order.push(k) }
+        for pair in round.pairs { for j in pair { for p in j.parts { order.push(p.0) } } }
+        made.next = 0
+        let work = s.start_round(fields, round, pending)?
+        for x in letters {
+            s.count_letter(x, work, mut splits, mut made, pending)?
+            if made.size > COUNTS_LIMIT { return .Some(s.pack(fields, [], [])) }
+        }
+    }
+    made.all.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
+    let bytes = s.pack(fields, order, made.all)
+    .Some(if bytes.len() > COUNTS_LIMIT { s.pack(fields, [], []) } else { bytes })
+}
+
+/// The beginnings counted so far. Each round goes through the same ones in the same order.
+priv struct Making {
+    /// In how many rows a beginning has to be.
+    least: u64
+    all: Vec<Beginning> = []
+    next: u64 = 0
+    /// What they take in the file at least.
+    size: u64 = 0
+}
+
+/// The fields that are counted together.
+struct Round {
+    /// Which can have several values in a row. They are read from their columns.
+    apart: Vec<u64> = []
+    /// The others, one or two of these at a time.
+    pairs: Vec<Vec<Joint>> = []
+    bytes: u64 = 0
+}
+
+/// The values of several fields as one number for each row, so that a row is looked at once for all of them. Each part is a field, how
+/// many numbers it has, one of them for rows without a value, and what they are multiplied by.
+struct Joint { parts: Vec<(u64, u64, u64)>, size: u64 }
+
+/// Counting by so many numbers stays in the processor's cache.
+priv const JOINT: u64 = 65536
+
+/// The tables for two of these, with some room for what a beginning has of each.
+priv const TABLES: u64 = 5 * 4 * JOINT
+
+/// Portions out fields, by how many values each has and whether a row can have several, so that no round takes more than `room`. None
+/// if that isn't possible.
+fn rounds_for(rows: u64, columns: [(u64, bool)], room: u64) -> Option<Vec<Round>> {
+    let joint: Vec<Joint> = []
+    let out: Vec<Round> = [Round {}]
+    for k in 0..columns.len {
+        let (values, several) = columns[k]
+        if several {
+            next_round(mut out, 64 + 8 * values, room)?
+            let last = out.len() - 1
+            out[last].apart.push(k)
+            continue
+        }
+        let n = values + 1
+        let i = joint.find_index({ j => j.size * n <= JOINT }) ?? joint.len()
+        if i == joint.len() { joint.push(Joint { parts: [], size: 1 }) }
+        joint[i].parts.push((k, n, joint[i].size))
+        joint[i].size *= n
+    }
+    let two: Vec<Joint> = []
+    let left = joint.len()
+    for j in move joint {
+        two.push(move j)
+        left -= 1
+        if two.len() < 2 && left > 0 { continue }
+        next_round(mut out, 4 * rows + TABLES, room)?
+        let last = out.len() - 1
+        out[last].pairs.push(std.mem.replace(mut two, []))
+    }
+    .Some(move out)
+}
+
+/// Makes room for so many bytes in the last round or in a new one.
+priv fn next_round(mut all: Vec<Round>, bytes: u64, room: u64) -> Option<()> {
+    if bytes > room { return .None }
+    if all[all.len() - 1].bytes + bytes > room { all.push(Round {}) }
+    let last = all.len() - 1
+    all[last].bytes += bytes
+    .Some(())
+}
+
+/// What all beginnings are counted with in a round.
+priv struct Counting {
+    fields: Vec<u16>
+    apart: Vec<u64>
+    pairs: Vec<CodedPair>
+    /// Of each field in the round, the places of texts that have several spellings.
+    spelled: Vec<Vec<u32>>
+}
+
+/// The numbers of each row, that for the first of `joint` in the lower half, and how many rows have each.
+priv struct CodedPair { joint: Vec<Joint>, codes: Vec<u32>, low: Vec<u32>, high: Vec<u32> }
+
+priv fn Segment.start_round(s: Segment, fields: [u16], round: Round, pending: || -> bool) -> Option<Counting> {
+    let out = Counting { fields: fields.to_vec(), apart: round.apart.clone(), pairs: [], spelled: [[] for _ in fields] }
+    let visits = 0u64
+    for joint in round.pairs {
+        let codes = s.number_rows(fields, joint, mut visits, pending)?
+        let (low, high) = count_codes(codes, [], 0, pending)?
+        out.pairs.push(CodedPair { joint: [Joint { parts: j.parts.clone(), size: j.size } for j in joint], codes: move codes, low: move low, high: move high })
+        for j in joint { for p in j.parts { out.spelled[p.0] = s.spelled_apart(fields[p.0]) } }
+    }
+    for k in round.apart { out.spelled[k] = s.spelled_apart(fields[k]) }
+    .Some(move out)
+}
+
+priv fn Segment.spelled_apart(s: Segment, field: u16) -> Vec<u32> { if s.column_bytes(field) is .Some(bytes) { Column.open(bytes).spelled_apart() } else { [] } }
+
+/// The places of texts that differ from the one before or after only in how they're written.
+priv fn Column.spelled_apart(c: Column) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.numbers >= c.values { return out }
+    let w = c.walk(c.numbers)
+    let last = own_bytes(w.key)
+    while c.pass(mut w) {
+        if std.bytes.eq(w.key, last) {
+            if out.is_empty() || out[out.len() - 1] != w.place - 1 { out.push(w.place - 1) }
+            out.push(w.place)
+        } else { last = own_bytes(w.key) }
+    }
+    out
+}
+
+/// For each row its numbers in one or two of these, the second in the upper half. Nothing if something else is `pending`. `visits`
+/// goes up by the values that were looked at.
+fn Segment.number_rows(s: Segment, fields: [u16], joint: [Joint], mut visits: u64, pending: || -> bool) -> Option<Vec<u32>> {
+    // A field's last number is for rows without a value, and all rows start with those.
+    let first = 0u64
+    for i in 0..joint.len { first |= (joint[i].size - 1) << (i * 16) }
+    let (codes, rows) = (Vec.with_capacity<u32>(s.docs.to_u64()), s.docs.to_u64())
+    let some = Vec.filled<u32>(std.num.min(rows, LOOK), first.to_u32())
+    while codes.len() < rows {
+        if pending() { return .None }
+        codes.append_copy(some.view_of()[..std.num.min(some.len(), rows - codes.len())])
+    }
+    for i in 0..joint.len {
+        for (k, n, by) in joint[i].parts {
+            let .Some(bytes) = s.column_bytes(fields[k]) else { continue }
+            let (by, last) = (by << (i * 16), std.u32.MAX)
+            let done = Column.open(bytes).each_one() { row, p =>
+                visits += 1
+                if row >> 16 != last {
+                    last = row >> 16
+                    if pending() { return false }
+                }
+                if p.to_u64() < n { codes[row.to_u64()] -= ((n - 1 - p.to_u64()) * by).to_u32() }
+                true
+            }
+            if !done { return .None }
+        }
+    }
+    .Some(move codes)
+}
+
+/// How many of the rows given as bits, or of all without bits, have each number: by the lower and by the upper half. `flip` is what
+/// the bits are changed by. Nothing if something else is `pending`.
+priv fn count_codes(codes: [u32], bits: [u64], flip: u64, pending: || -> bool) -> Option<(Vec<u32>, Vec<u32>)> {
+    let (low, high) = (Vec.filled<u32>(JOINT, 0), Vec.filled<u32>(JOINT, 0))
+    for i in 0..(codes.len + 63) / 64 {
+        if i % 1024 == 0 && pending() { return .None }
+        let x = if bits.len == 0 { std.u64.MAX } else { bits[i] ^ flip }
+        let own = codes[i * 64..std.num.min(i * 64 + 64, codes.len)]
+        if own.len < 64 { x &= (1u64 << own.len) - 1 }
+        while x != 0 {
+            let c = own[x.trailing_zeros()]
+            low[(c & 0xffff).to_u64()] += 1
+            high[(c >> 16).to_u64()] += 1
+            x &= x - 1
+        }
+    }
+    .Some((move low, move high))
+}
+
+/// The rows in which two letters are words, one directly after the other in a field, for as many pairs from one on as there's room for.
+/// All lists of single letters are read once for these, not once for each pair.
+struct Splits {
+    lists: Vec<List> = []
+    /// Which words may follow each, by the lowest bits of their numbers.
+    after: Vec<u64>
+    /// The number of each pair by those of its words.
+    at: Map<u64, u64> = Map.new<u64, u64>()
+    /// The first pair whose rows are there.
+    from: u64 = 0
+    rows: Vec<SplitRows> = []
+    room: u64
+    /// Where so many places were found, fewer rows are looked at together.
+    most_found: u64
+}
+
+/// The rows of a pair in order, or as bits if those take less.
+struct SplitRows { few: Vec<u32> = [], many: Vec<u64> = [] }
+
+/// Such a list may have grown to twice what is in it.
+fn SplitRows.bytes(x: SplitRows) -> u64 { 8 * (x.few.len() + x.many.len()) }
+
+/// Adds a row that isn't before those that are there, if it isn't one of them.
+priv fn SplitRows.add(mut x: SplitRows, row: u32, rows: u32) {
+    if x.many.is_empty() {
+        let n = x.few.len()
+        if n > 0 && x.few[n - 1] == row { return }
+        if n < rows.to_u64() / 64 { x.few.push(row); return }
+        x.many = Vec.filled<u64>((rows.to_u64() + 63) / 64, 0)
+        for r in x.few { x.many[(r >> 6).to_u64()] |= 1u64 << (r & 63) }
+        x.few = []
+    }
+    x.many[(row >> 6).to_u64()] |= 1u64 << (row & 63)
+}
+
+priv fn SplitRows.mark(x: SplitRows, mut bits: [u64]) {
+    for i in 0..x.many.len() { bits[i] |= x.many[i] }
+    for row in x.few { bits[(row >> 6).to_u64()] |= 1u64 << (row & 63) }
+}
+
+/// Numbers the pairs of letters that are words too. Two letters that are only often enough as two words aren't counted.
+fn Segment.find_splits(s: Segment, mut letters: Vec<Letter>, shares: Portions) -> Splits {
+    let d = s.dictionary()
+    let out = Splits { after: Vec.filled<u64>(64, 0), room: shares.splits, most_found: shares.found / 24 }
+    let names: Vec<std.bytes.Bytes> = []
+    for x in mut letters {
+        let .Some(a) = d.find(x.key) else { continue }
+        for p in mut x.pairs {
+            let second = own_bytes(p.key.view_of()[x.key.len()..])
+            let .Some(b) = d.find(second) else { continue }
+            let both = [0u64, 0]
+            for (k, name, list) in [(0u64, x.key.clone(), a), (1u64, move second, b)] {
+                both[k] = names.find_index({ n => std.bytes.eq(n, name) }) ?? names.len()
+                if both[k] == names.len() { names.push(name.clone()); out.lists.push(list) }
+            }
+            p.split = .Some(out.at.len())
+            out.at.insert(both[0] << 16 | both[1], out.at.len())
+            out.after[both[0] & 63] |= 1u64 << (both[1] & 63)
+        }
+    }
+    // Their numbers have 16 bits.
+    if names.len() > 65535 { letters.clear() }
+    out
+}
+
+/// Finds the rows of the pairs from this one on. Nothing if something else is `pending`.
+fn Segment.load_splits(s: Segment, mut all: Splits, first: u64, pending: || -> bool) -> Option<()> {
+    all.rows = []
+    let rows: Vec<SplitRows> = [SplitRows {} for _ in first..all.at.len()]
+    let (bytes, from, n) = (0u64, 0u64, 65536u64)
+    while from < s.docs.to_u64() {
+        let done = s.pairs_in(all.lists, all.after, from.to_u32(), n, all.most_found, pending) { pair, row =>
+            let .Some(i) = all.at.lookup(pair) else { return }
+            if i < first || i - first >= rows.len() { return }
+            bytes -= rows[i - first].bytes()
+            rows[i - first].add(row, s.docs)
+            bytes += rows[i - first].bytes()
+            // The last pairs have to wait until the first ones are counted.
+            while bytes > all.room && rows.len() > 1 {
+                let last = rows.len() - 1
+                bytes -= rows[last].bytes()
+                rows.truncate(last)
+            }
+        }?
+        if !done { n /= 2; continue }
+        from += n
+        n = std.num.min(n * 2, 65536)
+    }
+    all.from = first
+    all.rows = move rows
+    .Some(())
+}
+
+/// In a stretch of up to 65,536 rows, where one of these words directly follows another: the numbers of both words and the row, in the
+/// order of the rows. Returns false without any if there are more than `most` places to look at in more than one row.
+fn Segment.pairs_in(s: Segment, lists: [List], after: [u64], from: u32, rows: u64, most: u64, pending: || -> bool, emit: (u64, u32) -> ()) -> Option<bool> {
+    let src = s.words()
+    // Most rows don't have two words that may follow each other, so the places in them aren't read.
+    let asked = Vec.filled<u64>(rows, 0)
+    for k in 0..lists.len {
+        if pending() { return .None }
+        s.each_use(lists[k], from, rows) { row, _ => asked[row] |= 1u64 << (k & 63); true }
+    }
+    for all in mut asked {
+        let (left, some) = (all, 0u64)
+        while left != 0 {
+            let next = after[left.trailing_zeros()] & all
+            if next != 0 { some |= next | (left & ~(left - 1)) }
+            left &= left - 1
+        }
+        all = some
+    }
+    let found: Vec<u64> = []
+    let ends = Vec.filled<u32>(rows + 1, 0)
+    for k in 0..lists.len {
+        if pending() { return .None }
+        s.each_use(lists[k], from, rows) { row, x =>
+            if (asked[row] >> (k & 63)) & 1 == 1 {
+                x.pick(src)
+                x.c.combined(src) { at => found.push((row << 48) | (at.to_u64() << 16) | k); ends[row + 1] += 1 }
+            }
+            rows == 1 || found.len() <= most
+        }
+        if rows > 1 && found.len() > most { return .Some(false) }
+    }
+    // The places of each row next to each other.
+    for i in 1..ends.len() { ends[i] += ends[i - 1] }
+    let spots = Vec.filled<u64>(found.len(), 0)
+    for x in found { let i = x >> 48; spots[ends[i].to_u64()] = x & 0xffff_ffff_ffff; ends[i] += 1 }
+    let (start, some) = (0u64, Vec.new<u64>())
+    for i in 0..rows {
+        if i % 8192 == 0 && pending() { return .None }
+        let end = ends[i].to_u64()
+        if end == start { continue }
+        some.clear()
+        for x in spots.view_of()[start..end] { some.push(x) }
+        start = end
+        put_in_order(mut some)
+        let p = FieldPosition {}
+        for j in 1..some.len() {
+            let (before, x) = (some[j - 1], some[j])
+            if x >> 16 != (before >> 16) + 1 { continue }
+            // The first word of a field follows none.
+            if p.locate(s, from + i.to_u32(), (x >> 16).to_u32(), false) != 0 { emit((before & 0xffff) << 16 | (x & 0xffff), from + i.to_u32()) }
+        }
+    }
+    .Some(true)
+}
+
+/// Usually there are two or three.
+priv fn put_in_order(mut all: Vec<u64>) {
+    if all.len() > 16 { all.sort_unstable(); return }
+    for i in 1..all.len() {
+        let (x, j) = (all[i], i)
+        while j > 0 && all[j - 1] > x { all[j] = all[j - 1]; j -= 1 }
+        all[j] = x
+    }
+}
+
+/// The rows of a list in a stretch from `from`, which they're counted from, until `visit` returns false. The cursor can be put at each.
+priv fn Segment.each_use(s: Segment, list: List, from: u32, rows: u64, visit: (u64, mut BlockRows) -> bool) {
+    let (src, end) = (s.words(), from.to_u64() + rows)
+    let x = BlockRows { c: list.cursor(0) }
+    if !x.seek(src, from) { return }
+    loop {
+        while x.index < x.end {
+            let row = x.ids[x.index].to_u64()
+            if row >= end || !visit(row - from.to_u64(), mut x) { return }
+            x.index += 1
+        }
+        if !x.next(src, x.ids[x.end - 1] + 1) { return }
+    }
+}
+
+/// Counts for each pair of a letter and for the letter itself. Nothing if something else is `pending`.
+priv fn Segment.count_letter(s: Segment, x: Letter, work: Counting, mut splits: Splits, mut made: Making, pending: || -> bool) -> Option<()> {
+    let size = (s.docs.to_u64() + 63) / 64
+    let (all, some) = (Vec.filled<u64>(size, 0), Vec.filled<u64>(size, 0))
+    for p in x.pairs {
+        for i in 0..size { some[i] = 0 }
+        s.mark_beginning(p.key, p.from, [], mut some, pending)?
+        for i in 0..size { all[i] |= some[i] }
+        if p.split is .Some(i) {
+            if i < splits.from || i - splits.from >= splits.rows.len() { s.load_splits(mut splits, i, pending)? }
+            splits.rows[i - splits.from].mark(mut some)
+        }
+        s.count_rows(p.key, some, work, mut made, pending)?
+        if made.size > COUNTS_LIMIT { return .Some(()) }
+    }
+    s.mark_beginning(x.key, x.from, x.pairs, mut all, pending)?
+    s.count_rows(x.key, all, work, mut made, pending)
+}
+
+/// How many rows are looked at between two questions whether something else is pending.
+const LOOK: u64 = 1 << 17
+
+/// Marks the rows of all words with a beginning, whose first is number `from`, but for those of some pairs. Nothing if something else
+/// is `pending`.
+fn Segment.mark_beginning(s: Segment, key: [u8], from: u64, but: [LetterPair], mut bits: [u64], pending: || -> bool) -> Option<()> {
+    let done = s.each_list(key, from, but, pending) { list, from, to => s.mark_rows(list, from, to, mut bits) }
+    if done { .Some(()) } else { .None }
+}
+
+/// The lists of all words with a beginning, whose first is number `from`, but for those of some pairs, each in one or more stretches
+/// from a block up to another. Returns false if something else is `pending`.
+priv fn Segment.each_list(s: Segment, key: [u8], from: u64, but: [LetterPair], pending: || -> bool, visit: (List, u64, u64) -> ()) -> bool {
+    let (d, seen, over, i, k) = (s.dictionary(), LOOK, false, from, 0u64)
+    d.prefix_headers(key) { header, end, _ =>
+        if k < but.len && i >= but[k].to { k += 1 }
+        let left_out = k < but.len && i >= but[k].from
+        i += 1
+        let list = header
+        if !left_out && !list.skips(d, end) { return false }
+        let at = 0u64
+        loop {
+            if seen >= LOOK {
+                seen = 0
+                over = pending()
+                if over { return false }
+            }
+            // A short list takes longer to find than to read.
+            if left_out { seen += 32; return true }
+            let to = std.num.min(at + LOOK / POSTING_BLOCK, list.blocks())
+            visit(list, at, to)
+            seen += (to - at) * POSTING_BLOCK
+            at = to
+            if at == list.blocks() { return true }
+        }
+    }
+    !over
+}
+
+fn ones_in(bits: [u64]) -> u64 {
+    let n = 0u64
+    for x in bits { n += x.popcount() }
+    n
+}
+
+/// Marks the rows in some blocks of a list, removed ones too.
+priv fn Segment.mark_rows(s: Segment, list: List, from: u64, to: u64, mut bits: [u64]) {
+    let b = s.words()
+    if list.single {
+        let at = list.docs
+        let row = read_var(b, mut at)
+        bits[row >> 6] |= 1u64 << (row & 63)
+        return
+    }
+    let rows: [u32; 128] = [0; 128]
+    for block in from..to {
+        let c = list.cursor(0)
+        c.next = block * POSTING_BLOCK
+        let bytes = c.block(b, false)
+        if c.width == DENSE {
+            let (at, row) = (c.at, c.row.to_u64())
+            while bytes != 0 {
+                let x = chunk(b, mut at, mut bytes)
+                if x != 0 {
+                    bits[row >> 6] |= x << (row & 63)
+                    if row & 63 != 0 && (row >> 6) + 1 < bits.len { bits[(row >> 6) + 1] |= x >> (64 - (row & 63)) }
+                }
+                row += 64
+            }
+            continue
+        }
+        let n = c.read_rows(b, block, mut rows)
+        for i in 0..n { bits[(rows[i] >> 6).to_u64()] |= 1u64 << (rows[i] & 63) }
+    }
+}
+
+/// Marks those of the rows, which are in order, in which one word directly follows another in a field, removed ones too.
+priv fn Segment.mark_split(s: Segment, first: List, second: List, among: [u32], mut bits: [u64]) {
+    let src = s.words()
+    let (x, y) = (BlockRows { c: first.cursor(0) }, BlockRows { c: second.cursor(0) })
+    let steps: Vec<u32> = []
+    for row in among {
+        if !x.seek(src, row) || !y.seek(src, row) { return }
+        if x.ids[x.index] != row || y.ids[y.index] != row { continue }
+        x.pick(src)
+        y.pick(src)
+        steps.clear()
+        x.c.combined(src) { at => steps.push(at) }
+        if y.c.follows(s, steps, .None) { bits[(row >> 6).to_u64()] |= 1u64 << (row & 63) }
+        x.index += 1
+        y.index += 1
+    }
+}
+
+/// Counts the fields of a round for a beginning with these rows, if it has enough of them. Nothing if something else is `pending`.
+priv fn Segment.count_rows(s: Segment, key: [u8], bits: [u64], work: Counting, mut made: Making, pending: || -> bool) -> Option<()> {
+    let rows = ones_in(bits)
+    if rows < made.least { return .Some(()) }
+    if made.next == made.all.len() {
+        made.all.push(Beginning { key: own_bytes(key), rows })
+        made.size += key.len
+    }
+    for k in work.apart {
+        s.put_counts(k, s.count_column(work.fields[k], bits, pending)?, bits, work, mut made, pending)?
+        if made.size > COUNTS_LIMIT { return .Some(()) }
+    }
+    // If most rows have it, those without it are counted and taken off.
+    let most = rows > s.docs.to_u64() / 2
+    for pair in work.pairs {
+        let (low, high) = count_codes(pair.codes, bits, if most { std.u64.MAX } else { 0 }, pending)?
+        for i in 0..pair.joint.len() {
+            let (size, table, whole) = if i == 0 { (pair.joint[i].size, low.view_of(), pair.low.view_of()) } else { (pair.joint[i].size, high.view_of(), pair.high.view_of()) }
+            for (k, n, by) in pair.joint[i].parts {
+                // The last number is for rows without a value.
+                let counts = Vec.filled<u32>(n, 0)
+                for code in 0..size {
+                    let x = if most { whole[code] - table[code] } else { table[code] }
+                    if x != 0 { counts[code / by % n] += x }
+                }
+                counts.truncate(n - 1)
+                s.put_counts(k, counts, bits, work, mut made, pending)?
+                if made.size > COUNTS_LIMIT { return .Some(()) }
+            }
+        }
+    }
+    made.next += 1
+    .Some(())
+}
+
+/// Adds the counts of a field to the next beginning, with the first rows of texts that have several spellings.
+priv fn Segment.put_counts(s: Segment, k: u64, counts: [u32], bits: [u64], work: Counting, mut made: Making, pending: || -> bool) -> Option<()> {
+    let firsts: Vec<(u32, u32)> = []
+    if s.column_bytes(work.fields[k]) is .Some(bytes) {
+        for p in work.spelled[k] { if counts[p.to_u64()] != 0 { firsts.push((p, Column.open(bytes).first_among(p, bits, pending)?)) } }
+    }
+    let (i, before) = (made.next, 0u32)
+    let old = made.all[i].data.len()
+    push_counts(mut made.all[i].data, counts)
+    push_var(mut made.all[i].data, firsts.len())
+    for (p, row) in firsts {
+        push_var(mut made.all[i].data, (p - before).to_u64())
+        push_var(mut made.all[i].data, row.to_u64())
+        before = p
+    }
+    made.all[i].ends.push(made.all[i].data.len().to_u32())
+    made.size += made.all[i].data.len() - old + 4
+    .Some(())
+}
+
+/// The first of the rows given as bits that has the value at a place. One has to. Nothing if something else is `pending`.
+priv fn Column.first_among(c: Column, place: u32, bits: [u64], pending: || -> bool) -> Option<u32> {
+    let choice = c.choose([(place, place + 1)])
+    let (from, most, room) = (0u32, 64u64, Room.new())
+    while from < c.docs {
+        if pending() { return .None }
+        let some: Vec<u32> = []
+        from = c.next_rows(choice, from, most, mut room, mut some)
+        for row in some { if bits[(row >> 6).to_u64()] & (1u64 << (row & 63)) != 0 { return .Some(row) } }
+        most = std.num.min(most * 8, LOOK)
+    }
+    .None
+}
+
+/// So many values are counted between two questions at most, unless 128 rows have more.
+priv const MOST_ENTRIES: u64 = 1 << 17
+
+/// Counts the values of some rows from the column itself.
+priv fn Segment.count_column(s: Segment, field: u16, bits: [u64], pending: || -> bool) -> Option<Vec<u32>> {
+    let .Some(bytes) = s.column_bytes(field) else { return .Some([]) }
+    let c = Column.open(bytes)
+    let counts = Vec.filled<u32>(c.values.to_u64() + 1, 0)
+    let (run, room) = (Vec.new<u8>(), Room.new())
+    let from = 0u32
+    while from < s.docs {
+        if pending() { return .None }
+        let n = std.num.min(65536u32, s.docs - from)
+        // A row can have all values.
+        while n > 128 && c.entries_in(from, n) > MOST_ENTRIES { n = std.num.max(128, n / 256 * 128) }
+        run.clear()
+        let any = 0u64
+        for i in 0..run_size(n) / 8 {
+            let at = (from >> 6).to_u64() + i
+            let x = if at < bits.len { bits[at] } else { 0u64 }
+            any |= x
+            for k in 0..8 { run.push(((x >> (8 * k)) & 255).to_u8()) }
+        }
+        if any != 0 { c.tally(run, from, n, mut room, mut counts) }
+        from += n
+    }
+    counts.truncate(c.values.to_u64())
+    .Some(move counts)
+}
+
+// ---- the file ----
+
+/// `order` is that in which the fields were counted.
+priv fn Segment.pack(s: Segment, fields: [u16], order: [u64], all: [Beginning]) -> std.bytes.Bytes {
+    let names = std.bytes.Bytes.new()
+    for x in all {
+        push_var(mut names, x.key.len())
+        names.push_bytes(x.key)
+        push_var(mut names, x.rows)
+    }
+    let blocks: Vec<(u16, u32, u32, std.bytes.Bytes)> = []
+    for k in 0..fields.len {
+        let (ends, data) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let at = order.find_index({ x => x == k }) ?? 0
+        for x in all {
+            data.push_bytes(x.data.view_of()[(if at == 0 { 0u64 } else { x.ends[at - 1].to_u64() })..x.ends[at].to_u64()])
+            ends.push_u32_le(data.len().to_u32())
+        }
+        ends.push_bytes(data)
+        let bytes = s.column_bytes(fields[k]) ?? []
+        blocks.push((fields[k], Column.open(bytes).values, length_mark(bytes), move ends))
+    }
+    assemble(s.docs, all.len, names, blocks)
+}
+
+/// The lower half of a column's length.
+priv fn length_mark(column: [u8]) -> u32 { (column.len & 0xffff_ffff).to_u32() }
+
+priv fn assemble(rows: u32, count: u64, names: [u8], blocks: [(u16, u32, u32, std.bytes.Bytes)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let start = COUNTS_HEADER + COUNTS_FIELD * blocks.len + names.len
+    for x in [COUNTS_FORMAT, rows.to_u64(), count, blocks.len, start] { out.push_u32_le(x.to_u32()) }
+    let end = start
+    for (field, values, length, block) in blocks {
+        end += block.len()
+        out.push_u32_le(field.to_u32())
+        out.push_u32_le(values)
+        out.push_u32_le(length)
+        out.push_u32_le(end.to_u32())
+    }
+    out.push_bytes(names)
+    for x in blocks { out.push_bytes(x.3) }
+    out
+}
+
+priv fn push_counts(mut out: std.bytes.Bytes, counts: [u32]) {
+    let i = 0u64
+    while i < counts.len {
+        push_var(mut out, counts[i].to_u64())
+        i += 1
+        if counts[i - 1] != 0 { continue }
+        let from = i
+        while i < counts.len && counts[i] == 0 { i += 1 }
+        push_var(mut out, i - from)
+    }
+}
+
+/// `read_var`, unless the number doesn't end before `end`.
+priv fn next_var(b: [u8], mut at: u64, end: u64) -> Option<u64> {
+    let (x, shift) = (0u64, 0u32)
+    while at < end && shift < 35 {
+        let c = b[at].to_u64()
+        at += 1
+        x |= (c & 127) << shift
+        if c < 128 { return .Some(x) }
+        shift += 7
+    }
+    .None
+}
+
+/// The counts and the first rows between two places of the file, or none if they aren't for so many values and rows.
+priv fn read_counts(b: [u8], from: u64, end: u64, values: u64, rows: u32) -> Option<(Vec<u32>, Vec<(u32, u32)>)> {
+    let out = Vec.with_capacity<u32>(values)
+    let at = from
+    while out.len() < values {
+        let x = next_var(b, mut at, end)?
+        if x > std.u32.MAX.to_u64() { return .None }
+        out.push(x.to_u32())
+        if x != 0 { continue }
+        let more = next_var(b, mut at, end)?
+        if more > values - out.len() { return .None }
+        for _ in 0..more { out.push(0) }
+    }
+    let firsts: Vec<(u32, u32)> = []
+    let place = 0u64
+    for _ in 0..next_var(b, mut at, end)? {
+        place += next_var(b, mut at, end)?
+        let row = next_var(b, mut at, end)?
+        if place >= values || row >= rows.to_u64() { return .None }
+        firsts.push((place.to_u32(), row.to_u32()))
+    }
+    if at == end { .Some((move out, move firsts)) } else { .None }
+}
+
+@inline
+priv fn word_at(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+/// Whether everything it names is there and the beginnings are in order, for a segment of so many rows.
+priv fn is_sound(b: [u8], rows: u32) -> bool {
+    if b.len < COUNTS_HEADER || word_at(b, 0) != COUNTS_FORMAT || word_at(b, 4) != rows.to_u64() { return false }
+    let (count, fields, start) = (word_at(b, 8), word_at(b, 12), word_at(b, 16))
+    if start > b.len || fields > 65536 || COUNTS_HEADER + COUNTS_FIELD * fields > start { return false }
+    let at = COUNTS_HEADER + COUNTS_FIELD * fields
+    let last: [u8] = []
+    for i in 0..count {
+        let .Some(n) = next_var(b, mut at, start) else { return false }
+        if n == 0 || n > start - at { return false }
+        let key = b[at..at + n]
+        if i > 0 && !(std.bytes.cmp(last, key) is .Less) { return false }
+        last = key
+        at += n
+        let .Some(n) = next_var(b, mut at, start) else { return false }
+        if n > rows.to_u64() { return false }
+    }
+    if at != start { return false }
+    let end = start
+    for k in 0..fields {
+        let next = word_at(b, COUNTS_HEADER + COUNTS_FIELD * k + 12)
+        if next > b.len || next < end || next - end < 4 * count { return false }
+        let (base, before) = (end + 4 * count, 0u64)
+        for i in 0..count {
+            let to = word_at(b, end + 4 * i)
+            if to < before || to > next - base { return false }
+            before = to
+        }
+        if before != next - base { return false }
+        end = next
+    }
+    end == b.len
+}
+
+/// Where the block of a field starts and how many values it's for, unless it's for another column. The file has to be sound.
+priv fn block_of(b: [u8], s: Segment, field: u16) -> Option<(u64, u64)> {
+    // Only the segment's own columns are counted.
+    if s.is_renewed() && s.new_column(field) is .Some(_) { return .None }
+    let start = word_at(b, 16)
+    for k in 0..word_at(b, 12) {
+        let at = COUNTS_HEADER + COUNTS_FIELD * k
+        if word_at(b, at) == field.to_u64() {
+            let column = s.column_bytes(field)?
+            let values = word_at(b, at + 4)
+            if Column.open(column).values.to_u64() != values || length_mark(column).to_u64() != word_at(b, at + 8) { return .None }
+            return .Some((start, values))
+        }
+        start = word_at(b, at + 12)
+    }
+    .None
+}
+
+/// Which of the beginnings it is, and in how many rows.
+priv fn find_beginning(b: [u8], word: [u8]) -> Option<(u64, u64)> {
+    let at = COUNTS_HEADER + COUNTS_FIELD * word_at(b, 12)
+    let end = word_at(b, 16)
+    for i in 0..word_at(b, 8) {
+        let n = next_var(b, mut at, end)?
+        let same = std.bytes.eq(b[at..at + n], word)
+        at += n
+        let rows = next_var(b, mut at, end)?
+        if same { return .Some((i, rows)) }
+    }
+    .None
+}
+
+priv fn without(b: [u8], fields: [u16]) -> std.bytes.Bytes {
+    let n = word_at(b, 12)
+    let blocks: Vec<(u16, u32, u32, std.bytes.Bytes)> = []
+    let start = word_at(b, 16)
+    let names = b[COUNTS_HEADER + COUNTS_FIELD * n..start]
+    for k in 0..n {
+        let at = COUNTS_HEADER + COUNTS_FIELD * k
+        let (field, end) = (word_at(b, at).to_u16(), word_at(b, at + 12))
+        if !fields.any({ f => f == field }) { blocks.push((field, word_at(b, at + 4).to_u32(), word_at(b, at + 8).to_u32(), own_bytes(b[start..end]))) }
+        start = end
+    }
+    assemble(word_at(b, 4).to_u32(), word_at(b, 8), names, blocks)
+}
+
+// ---- using them ----
+
+/// Whether any segment may have counts.
+pub fn Snapshot.has_counts(s: Snapshot) -> bool { s.state.info.assets.any({ a => s.state.info.settings.counts_in(a) }) }
+
+/// What the counts of a segment say about a normalized beginning, without the removed rows. None if they don't cover it or one of
+/// the fields that the segment has.
+pub fn Snapshot.ready(s: Snapshot, i: u64, word: str, fields: [u16]) -> Option<Ready> {
+    if !s.state.info.settings.may_count() { return .None }
+    let seg = s.segment(i)
+    let data = s.state.attachment(counts_name(s.state.info.pieces[i].id))?
+    if seg.removed_rows.to_u64() * WORN > seg.docs.to_u64() || !is_sound(data, seg.docs) { return .None }
+    let (k, rows) = find_beginning(data, word)?
+    let out = Ready { rows, fields: [], firsts: [] }
+    let count = word_at(data, 8)
+    for f in fields {
+        if seg.column_bytes(f) is .None { continue }
+        let (start, values) = block_of(data, seg, f)?
+        let base = start + 4 * count
+        let from = if k == 0 { 0u64 } else { word_at(data, start + 4 * (k - 1)) }
+        let (counts, firsts) = read_counts(data, base + from, base + word_at(data, start + 4 * k), values, seg.docs)?
+        out.fields.push((f, move counts))
+        out.firsts.push(move firsts)
+    }
+    if seg.removed_rows == 0 { return .Some(move out) }
+    // Until it's known how many of just these removed rows have the beginning, the search counts for itself.
+    let (gone, values) = s.lost_rows(i, s.state.info.counts_of(s.state.info.pieces[i].id)?, k, [x.0 for x in out.fields])?
+    if gone.to_u64() > rows { return .None }
+    out.rows -= gone.to_u64()
+    for x in 0..values.len() {
+        if values[x].len() != out.fields[x].1.len() { return .None }
+        for p in 0..values[x].len() {
+            if values[x][p] > out.fields[x].1[p] { return .None }
+            out.fields[x].1[p] -= values[x][p]
+        }
+    }
+    .Some(move out)
+}
+
+/// How many of the removed rows of a segment have each beginning of its counts, and each of the values there. Nothing if something
+/// else is `pending`. All tables and what it takes to make this one have to fit into `room`, so others may have to go.
+fn Snapshot.count_lost(s: Snapshot, i: u64, asset: u64, room: u64, pending: || -> bool) -> Tallied {
+    let seg = s.segment(i)
+    let .Some(data) = s.state.attachment(counts_name(s.state.info.pieces[i].id)) else { return .Never }
+    if !is_sound(data, seg.docs) { return .Never }
+    let .Some(keys) = counted_keys(data) else { return .Never }
+    let out = LostRows { by: seg.removed_rows, asset, rows: Vec.filled<u32>(keys.len(), 0) }
+    for x in 0..word_at(data, 12) {
+        let f = word_at(data, COUNTS_HEADER + COUNTS_FIELD * x).to_u16()
+        if block_of(data, seg, f) is .Some((_, values)) { out.fields.push((f, out.width)); out.width += values }
+    }
+    // The keys, the removed rows and three sets of rows.
+    let needed = out.bytes_for(keys.len()) + 64 * keys.len() + 8 * seg.removed_rows.to_u64() + 3 * ((seg.docs.to_u64() + 63) / 64 * 8)
+    if needed > room { return .Never }
+    Shared.with_mutex(s.pool) { mut p =>
+        // No later search can use the one that's there.
+        let k = p.tally_of(seg.id)
+        p.tallies[k].table = .None
+        p.make_room(room - needed)
+    }
+    out.cells = Vec.filled<u16>(keys.len() * out.width, 0)
+    let gone = seg.removed_list()
+    if seg.with_beginnings(keys, gone, mut out, pending) { .Table(move out) } else { .Later }
+}
+
+/// Counts for beginning number `k` the removed rows that have it. Returns false if something else is `pending`.
+priv fn Segment.put_lost(s: Segment, k: u64, bits: [u64], mut out: LostRows, pending: || -> bool) -> bool {
+    out.rows[k] = ones_in(bits).to_u32()
+    for x in 0..out.fields.len() {
+        let .Some(bytes) = s.column_bytes(out.fields[x].0) else { continue }
+        let (c, start) = (Column.open(bytes), k * out.width + out.fields[x].1)
+        for w in 0..bits.len {
+            if w % 2048 == 0 && pending() { return false }
+            let left = bits[w]
+            while left != 0 {
+                let (from, to) = c.of((w * 64 + left.trailing_zeros()).to_u32())
+                for e in from..to { if c.entry(e) < c.values { out.add(start + c.entry(e).to_u64()) } }
+                left &= left - 1
+            }
+        }
+    }
+    true
+}
+
+/// The beginnings that a file has counts of, in order.
+priv fn counted_keys(b: [u8]) -> Option<Vec<std.bytes.Bytes>> {
+    let out: Vec<std.bytes.Bytes> = []
+    let at = COUNTS_HEADER + COUNTS_FIELD * word_at(b, 12)
+    let end = word_at(b, 16)
+    for _ in 0..word_at(b, 8) {
+        let n = next_var(b, mut at, end)?
+        if n == 0 || n > end - at { return .None }
+        out.push(own_bytes(b[at..at + n]))
+        at += n
+        let _ = next_var(b, mut at, end)?
+    }
+    .Some(move out)
+}
+
+/// Counts for each of these beginnings, which are in order, those of some rows that have it, in one pass over the lists of words. The
+/// rows are in order too. Returns false if something else is `pending`.
+fn Segment.with_beginnings(s: Segment, keys: [std.bytes.Bytes], among: [u32], mut out: LostRows, pending: || -> bool) -> bool {
+    let asked = bits_with(among)
+    let (all, some) = (Vec.filled<u64>(asked.len(), 0), Vec.filled<u64>(asked.len(), 0))
+    let k = 0u64
+    while k < keys.len {
+        // A letter comes before its pairs.
+        let one = letter_end(keys[k], 0)
+        let first = if one == keys[k].len() { k + 1 } else { k }
+        let end = first
+        while end < keys.len && std.bytes.starts_with(keys[end].view_of(), keys[k].view_of()[..one]) { end += 1 }
+        for x in mut all { x = 0 }
+        let pairs: Vec<LetterPair> = []
+        for j in first..end {
+            for x in mut some { x = 0 }
+            let r = Spelling {}
+            r.seek(s.dictionary(), keys[j])
+            let p = LetterPair { key: keys[j].clone(), from: r.i, to: r.i }
+            if !s.mark_among(p.key, p.from, [], among, asked, mut some, mut p.to, pending) { return false }
+            for i in 0..all.len() { all[i] |= some[i] }
+            if !s.mark_splits(p.key, among, mut some, pending) || !s.put_lost(j, some, mut out, pending) { return false }
+            pairs.push(move p)
+        }
+        if first > k {
+            let r = Spelling {}
+            r.seek(s.dictionary(), keys[k])
+            let to = r.i
+            if !s.mark_among(keys[k], r.i, pairs, among, asked, mut all, mut to, pending) || !s.put_lost(k, all, mut out, pending) { return false }
+        }
+        k = end
+    }
+    true
+}
+
+/// Marks those of some rows that have a word with a beginning, whose first is number `from`, but for the words of some pairs. `to`
+/// goes up by the number of these words. Returns false if something else is `pending`.
+priv fn Segment.mark_among(s: Segment, key: [u8], from: u64, but: [LetterPair], among: [u32], asked: [u64], mut bits: [u64], mut to: u64, pending: || -> bool) -> bool {
+    s.each_list(key, from, but, pending) { list, at, _ => if at == 0 { to += 1; s.mark_asked(list, among, asked, mut bits) } }
+}
+
+/// Marks those of some rows in which the two letters of a beginning are words, one after the other. Returns false if something else is
+/// `pending`.
+priv fn Segment.mark_splits(s: Segment, key: [u8], among: [u32], mut bits: [u64], pending: || -> bool) -> bool {
+    let (one, d) = (letter_end(key, 0), s.dictionary())
+    if one == key.len { return true }
+    let (.Some(x), .Some(y)) = (d.find(key[..one]), d.find(key[one..])) else { return true }
+    let from = 0u64
+    while from < among.len {
+        if pending() { return false }
+        let end = std.num.min(from + 8192, among.len)
+        s.mark_split(x, y, among[from..end], mut bits)
+        from = end
+    }
+    true
+}
+
+/// Rows as bits, up to the last one.
+priv fn bits_with(rows: [u32]) -> Vec<u64> {
+    if rows.len == 0 { return [] }
+    let out = Vec.filled<u64>((rows[rows.len - 1] >> 6).to_u64() + 1, 0)
+    for row in rows { out[(row >> 6).to_u64()] |= 1u64 << (row & 63) }
+    out
+}
+
+/// The removed rows in order.
+priv fn Segment.removed_list(s: Segment) -> Vec<u32> {
+    let dead = s.removed()
+    let gone: Vec<u32> = []
+    for i in 0..dead.len {
+        let bits = dead[i]
+        while bits != 0 { gone.push((i * 64 + bits.trailing_zeros()).to_u32()); bits &= bits - 1 }
+    }
+    gone
+}
+
+/// Marks those of some rows that a list has. They are in order, and are given as bits too.
+priv fn Segment.mark_asked(s: Segment, list: List, among: [u32], asked: [u64], mut found: [u64]) {
+    let b = s.words()
+    if list.blocks() <= among.len {
+        let rows: [u32; 128] = [0; 128]
+        let c = list.cursor(0)
+        for block in 0..list.blocks() {
+            let n = c.read_rows(b, block, mut rows)
+            for i in 0..n {
+                let at = (rows[i] >> 6).to_u64()
+                if at < asked.len { found[at] |= asked[at] & (1u64 << (rows[i] & 63)) }
+            }
+        }
+        return
+    }
+    let x = BlockRows { c: list.cursor(0) }
+    for row in among {
+        if !x.seek(b, row) { break }
+        if x.ids[x.index] == row { found[(row >> 6).to_u64()] |= 1u64 << (row & 63) }
+    }
+}
+
+/// Those of some rows, which are in order, that have a word with a normalized beginning, or its two letters as two words one after
+/// the other. Removed ones too.
+pub fn Segment.beginning_so(s: Segment, word: str, among: [u32]) -> Vec<u32> {
+    if among.is_empty() { return [] }
+    let asked = bits_with(among)
+    let found = Vec.filled<u64>(asked.len(), 0)
+    s.dictionary().prefix_lists(word) { list, _ => s.mark_asked(list, among, asked, mut found) }
+    let _ = s.mark_splits(word, among, mut found) { => false }
+    [row for row in among if found[(row >> 6).to_u64()] & (1u64 << (row & 63)) != 0]
+}

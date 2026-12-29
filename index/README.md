@@ -338,6 +338,56 @@ with zeros past the last row. Then come u64s of unary counts, low bit first,
 one terminal bit per hit and zero padding. For counts 2 and 3, bits 1 and 4
 are set. The segment's block checksums cover the whole attachment.
 
+### Counts of common beginnings
+
+A beginning of one or two letters can be in half of all documents. So that a search
+with facets needn't count them, `store.count` does it beforehand for each segment with
+at least 2,097,152 rows, once there's nothing left to join. For every such beginning in
+at least 1/64 of the rows, the file has the number of rows and how many of them have each
+value of each field with at most 1,024 values. If a field has a value in several spellings, it also
+has the first row of each, since a value is called what its first document calls it. Two letters also count as two words, one
+directly after the other. The file has at most 2 MiB, or no beginnings at all.
+
+Besides the segment itself, counting takes at most 128 MiB, or a quarter of `--max-indexing-memory`
+if that's less. The values of several fields are put together in 4 bytes for each row. If all of
+these don't fit at once, the fields are counted in several rounds. If one round can't even have a single
+one, or the beginnings alone take too much, the file has no beginnings either, and so nobody tries again.
+
+First the segment's columns and words are compared with its checksums, as for a join: counts of
+something damaged would stay wrong even once the segment is restored. A damaged segment gets no
+counts and is left alone until the index is opened again.
+
+It's a shared file named `\0counts ` and the number of the segment. The manifest doesn't
+call it the segment's own, because older versions take such files for details of vectors.
+Its bytes are described in beginnings.blood. Another version, number of rows or length of a
+column means no counts. So does a file that's gone or doesn't fit its checksum: unlike other
+shared files it doesn't keep the index from opening, and it's made again.
+
+Removed rows stay in the counts. How many of them have each beginning, and each value there, is a
+table in memory with 2 bytes for each number and a list of those that went past 65,535. A search takes these
+off. The table is for exactly the rows that were removed when it was made: while there's none for
+those of its snapshot, a search counts for itself and leaves word that it missed one. Then
+`store.tally` makes it, in one pass over all lists of words, from the segment's own marks of
+removed rows. So an index without such searches does nothing and keeps nothing. The server makes
+tables in its pauses, for at most a tenth of the time, except that half a minute of it may be used in
+advance, and lets searches go first as below. It only begins once no more rows were removed for a tenth of a second, or for as long as the segment's last
+table took: under steady changes a table would be out of date before a search could use it, so
+searches count for themselves then. All tables of an index take at most a sixteenth of
+`--max-indexing-memory`, and no more than 64 MiB, with what it takes to make one. Above that, the one
+that wasn't used for the longest time goes. They aren't saved, so after a restart they're made once more when a search asks.
+
+A search also counts for itself once more than an eighth of the rows are removed, or if facets come
+in the order of their counts and documents can have several values of one, since the order of equally
+frequent values then depends on the documents. A segment that's written once more because the filterable fields changed keeps the counts of all other fields.
+
+A changed document leaves a removed row behind in a segment this large, also if only a number changed. Numbers get a new
+column in smaller segments only, or when what an older version noted is done again. Such a field has no counts
+from then on, and a search with facets of it counts for itself there. The counts of the other fields stay.
+
+Counting takes one processor, and at most 59 MB for a segment of 9.9 million papers. It asks
+`pending` every few milliseconds. The server lets it wait there while a search runs, and ends
+it when a task comes. What was counted of that segment is lost then.
+
 ## Columns
 
 ```blood
