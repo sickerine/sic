@@ -1,0 +1,145 @@
+namespace sic.rank
+
+/// How many windows a thread goes through before others help. That mostly fills the page.
+priv const ALONE: u64 = 8
+
+/// The window from which on the time tells how long the rest takes, mostly a bit too long. Before that the page is so bad that it tells nothing.
+const TIMED: u64 = 4
+
+/// So many nanoseconds of a search count as one posting when it's about whether another thread pays. That's 21 ms for each, as one costs 1 to
+/// 2 ms of a processor by itself: what it reads isn't in its core's caches yet.
+priv const POSTING_NS: u64 = 80
+
+/// How many threads there are at most. With eight the same work takes 12% more processor time, as they crowd each other's caches, and ends
+/// hardly any sooner.
+priv const MOST: u64 = 4
+
+/// How many windows a thread takes at a time.
+priv const TURN: u64 = 4
+
+/// The same if rows wait for the last word, whose lists are read for so many windows at once, and how many threads there are at most. A better page
+/// saves most of that work, and with more of them each starts from one that's too old.
+priv const LONG_TURN: u64 = 16
+priv const MOST_WAITING: u64 = 2
+
+/// A search that others can help with, as nothing but its words decides. They go through the windows from `from` on.
+pub struct LongSearch {
+    job: view Search
+    disk: view sic.index.Snapshot
+    splitter: view sic.text.Splitter
+    settings: view Settings
+    q: view Query
+    plan: view Plan
+    graph: view Graph
+    base: Candidate
+    start: u64
+    selected: [u32]
+    k: u64
+    requested: u64
+    parts: bool
+    /// The page so far.
+    best: [Candidate]
+    from: u64
+    /// Whether rows wait for the last word.
+    waits: bool
+    /// How many nanoseconds the windows from [[TIMED]] on took.
+    took: u64
+}
+
+/// For a search that stays on its thread.
+fn nobody(x: LongSearch) -> Option<(Vec<Candidate>, u64)> { .None }
+
+/// The page and the greatest position cost covered, from as many threads as pay. None if that's just this one.
+pub fn LongSearch.share(x: LongSearch, searches: std.sync.Atomic<u64>) -> Option<(Vec<Candidate>, u64)> needs { std.tasks.Tasks } {
+    if x.from < ALONE { return .None }
+    let left = x.disk.windows() - x.from
+    let turn = if x.waits { LONG_TURN } else { TURN }
+    let workers = sic.index.sharers(searches, x.took / (x.from - TIMED) * left / POSTING_NS, [(left + turn - 1) / turn])
+    workers = std.num.min(workers, if x.waits { MOST_WAITING } else { MOST })
+    if workers < 2 { return .None }
+    .Some(x.spread(searches, workers, turn))
+}
+
+/// The same from so many threads, which take `turn` windows at a time. As soon as another search runs only one of them goes on.
+fn LongSearch.spread(x: LongSearch, searches: std.sync.Atomic<u64>, workers: u64, turn: u64) -> (Vec<Candidate>, u64) needs { std.tasks.Tasks } {
+    let windows = x.disk.windows()
+    let turns = sic.index.Turns { stretches: [(windows - x.from + turn - 1) / turn], searches }
+    let all = Shown { best: Mutex.new(x.best.to_vec()) }
+    let plain = Plain {}
+    let s: Reader<Plain> = Reader { snapshot: x.disk, tokenizer: x.splitter, columns: plain }
+    let covered = std.tasks.run_workers<u64>(workers) { i =>
+        let (at, seen, begun) = (sic.index.Turn.new(), Traded {}, false)
+        let (top, through) = x.job.contenders(s, x.disk, x.settings, x.q, x.plan, x.graph, x.base, MOST_RULES, x.start, x.selected, x.k, x.requested, { mut best, n, end =>
+            let (from, to) = (n, end)
+            if !begun || n == end {
+                if !turns.next(mut at, i == 0) { return (n, n) }
+                begun = true
+                from = x.from + at.stretch * turn
+                to = std.num.min(from + turn, windows)
+            }
+            all.trade(mut seen, mut best, x.k, from << 16)
+            (from, to)
+        }, nobody, [], 0, x.parts)
+        all.trade(mut seen, mut top.best, x.k, 0)
+        through
+    }
+    let through = GAP
+    for n in covered { through = std.num.min(through, n) }
+    (all.close(), through)
+}
+
+/// The best hits that threads have shown each other, best first, and how often that changed.
+struct Shown {
+    best: Mutex<Vec<Candidate>>
+    changes: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)
+}
+
+/// What a thread knows of them: the changes, and how long its page was after the last trade and which document came last.
+struct Traded {
+    changes: u64 = 0
+    length: u64 = 0
+    last: u32 = 0
+}
+
+fn Shown.close(move all: Shown) -> Vec<Candidate> {
+    let Shown { best, .. } = move all
+    Mutex.into_inner(move best)
+}
+
+/// Shows what's new on a thread's page, and adds the hits of others that come before the document `start`. That's the next one the thread
+/// looks at, so all on its page still come before whatever it goes on to, which decides ties.
+fn Shown.trade(all: Shown, mut seen: Traded, mut page: Vec<Candidate>, k: u64, start: u64) {
+    let fresh = seen.length != page.len() || seen.last != last_doc(page)
+    if !fresh && all.changes.load(.Acquire) == seen.changes { return }
+    let (changes, others) = all.add(page, fresh, k, start)
+    let both = merged(page, others, k)
+    page = move both
+    seen = Traded { changes, length: page.len(), last: last_doc(page) }
+}
+
+/// Adds a page if it's `fresh`. Gives how often the hits have changed, and those before the document `start`. If others are held back it's 0, as
+/// the thread can use them once it has gone further.
+priv fn Shown.add(all: Shown, page: [Candidate], fresh: bool, k: u64, start: u64) -> (u64, Vec<Candidate>) {
+    all.best.with { mut best =>
+        if fresh {
+            let both = merged(best, page, k)
+            best = move both
+            let _ = all.changes.fetch_add(1, .Release)
+        }
+        let some = [c for c in best if c.doc.to_u64() < start]
+        (if some.len() == best.len() { all.changes.load(.Relaxed) } else { 0 }, some)
+    }
+}
+
+/// The `k` best of two pages that aren't sorted by a field, each best first. A hit can be on both.
+fn merged(a: [Candidate], b: [Candidate], k: u64) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let (i, j) = (0u64, 0u64)
+    while out.len() < k && (i < a.len || j < b.len) {
+        let order = if i == a.len { Ordering.Greater } else if j == b.len { Ordering.Less } else { a[i].costs.cmp(b[j].costs).then(a[i].doc.cmp(b[j].doc)) }
+        if order == .Greater { out.push(b[j]) } else { out.push(a[i]) }
+        if order != .Greater { i += 1 }
+        if order != .Less { j += 1 }
+    }
+    out
+}
