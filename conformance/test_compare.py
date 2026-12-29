@@ -1,6 +1,21 @@
+import contextlib
+import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from compare import known
+from compare import Endings, known
+
+
+class Replay(unittest.TestCase):
+    def test_incomplete_character(self):
+        raw = b'["\xf0\x9f"]'
+        steps = [{"method": "PUT", "path": "/indexes/a/documents", "text": raw.decode(errors="surrogateescape")}]
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            Endings(Path(folder)).tell("life", steps, "stopped", "")
+            saved = json.loads(next(Path(folder).glob("*.json")).read_text())
+            self.assertEqual(saved[0]["text"].encode(errors="surrogateescape"), raw)
 
 
 class KnownDifferences(unittest.TestCase):
