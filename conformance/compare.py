@@ -414,7 +414,11 @@ def known(steps, found=(), once=False):
     for name, where, asks, before, then, ones in KNOWN:
         if once and not ones or found and not all(any(one.search(line) for line in told) for one in ones):
             continue
-        if asks.search(last) and all(where.search(place) for place, *_ in found) and came_before(earlier, before, then):
+        if not (asked := asks.search(last)) or not all(where.search(place) for place, *_ in found):
+            continue
+        if word := asked.groupdict().get("word"):
+            before = [re.compile(line.pattern.replace("{word}", re.escape(word))) for line in before]
+        if came_before(earlier, before, then):
             return name
     return None
 
@@ -601,7 +605,7 @@ def describe(steps, found, real, other, most=2000):
         lines += [f"    {path}", f"      expected {short(expected)}", f"      got      {short(got)}"]
     if len(found) > 8:
         lines.append(f"    and {len(found) - 8} more")
-    return "\n".join(lines)
+    return "\n".join(lines).encode("utf-8", "backslashreplace").decode()
 
 
 class Endings:
@@ -619,8 +623,10 @@ class Endings:
             if self.places[place] > 1:
                 return
             path = self.out / f"ended-{len(self.places)}.json"
-            path.write_text(json.dumps([step for step in steps[:-1] if not is_question(step)] + steps[-1:], ensure_ascii=False, indent=1))
-            path.with_suffix(".log").write_text(wrote)
+            # A life can carry a broken UTF-8 sequence as lone surrogates.
+            # Escape them in JSON so replay can read the file as UTF-8.
+            path.write_text(json.dumps([step for step in steps[:-1] if not is_question(step)] + steps[-1:], indent=1))
+            path.with_suffix(".log").write_text(wrote, errors="surrogateescape")
             print(f"\nended: {how}  [{name}, {path}, what it wrote beside it]")
             print(describe(steps[-1:], [], None, None) + f"\n    {place}", flush=True)
 
@@ -744,7 +750,7 @@ class Search:
         with self.lock:
             self.failures += 1
             path = self.options.out / f"{self.failures}.json"
-            path.write_text(json.dumps(steps, ensure_ascii=False, indent=1))
+            path.write_text(json.dumps(steps, indent=1))
             print(f"\n{self.failures}. {kind}  [case {self.options.seed}:{case}, {path}]")
             if last:
                 print(describe(steps, *last))
