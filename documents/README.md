@@ -90,7 +90,7 @@ on the one before it, so the usual order costs next to nothing. A name that the
 sample didn't have, or only once, is spelled out by letters, and its value as
 words. The values follow in the order of the names. Objects inside others are
 written the same way, but as words if more than a quarter of their names are
-new (`names.blood`).
+new and none of the shapes there begins with their first one (`names.blood`).
 
 So it hardly matters which fields a document has. In stores of one upload, in
 bytes a document:
