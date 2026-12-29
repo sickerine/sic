@@ -30,7 +30,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   records needless. Give all others back in order when you open the index again, for most only say what changed since
   the one before. `store.settle()` makes it safe
   without them. While `store.is_large()`, call it before `merge`: files that a large commit made aren't in the records. When a sync has failed, `store.is_lost()` may say that the files of small commits can't be relied on: then
-  close the store, and open it again with the records and `lost` set. See [late.blood](late.blood).
+  close the store, and open it again with the records and what `store.has_failed()` says as `lost`. That has to be
+  asked whenever a store is closed that will be opened again, as the disk may refuse to note it. See [late.blood](late.blood).
 - `store.write(b: Batch, memory: u64) -> Change` also needs `std.tasks.Tasks`. Memory is a working budget
   in bytes, excluding the caller's batch, mapped files and a single oversized record. Use `b.load`
   for bulk writes. Keep its file unchanged until the call returns.
