@@ -36,7 +36,7 @@ So at the quality that comes nearest to sic's, 95% against 99%, half of its answ
 
 What the lists cost: the same 100 uploads, until nothing was left to join, took 1,996 billion instructions with them and 1,838
 billion without, 9% more, and the index 1,633 MB instead of 1,575. In processor time that was 186 s on a busy computer, against
-160 s without. All of them then lay in one segment. An index from before gets them by itself while the server has nothing else to do, and until then compares
+160 s without. All of them then lay in one segment. Since then the joins of less than a million vectors do a little less work. An index from before gets them by itself while the server has nothing else to do, and until then compares
 all vectors as it did.
 
 A damaged file of lists isn't noticed. It can hide a hit until the next join makes the lists anew from the vectors, but
@@ -98,7 +98,9 @@ without and compares 5,000 vectors, whatever the filter. If it leaves at most 65
 and nothing is missed.
 
 While vectors are being loaded they lie in more and smaller segments, and the same rows find a little less. 388,000 rows of 1.25 million vectors
-find 98.2% in ten segments, and 1.35 million of 5 million 97.6% in forty. Once the server has joined them, it's as above.
+find 97.9% in ten segments, 723,000 of 2.5 million 98.4% in four, and 1.35 million of 5 million 97.2% in forty. Once the server has joined them
+into segments of a million or more, it's as above. Moving each row to its nearest list twice in small joins too would find 0.2 to 0.4 points more
+until then, for 9% more work of a load in small uploads.
 
 Passages need fewer rows than papers. These were counted when each row of a list was moved to its nearest list once and not twice, in segments of 625,000 or
 1.25 million vectors. "Before" is the time until it's known which vectors to compare, in memory on one core, with other work going on:

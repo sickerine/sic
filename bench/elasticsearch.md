@@ -2,13 +2,34 @@
 
 10,300,310 works of OpenAlex with title, abstract, authors, source, field, year, type, language and citations, 8.2 GB packed with zstd. Both on the same machine, one at a time, each with 8 GB of memory, cached files included. 27 December 2026.
 
-**Elasticsearch still wins most kinds of search, by less than in the first comparison.** For ordinary questions it takes about a third of sic's time, and about a quarter or less when nothing is in memory. With everything in memory sic wins questions ranked by BM25 without a filter, counting the records of a filter and grouping all records, and it has the lower p95 when typos are allowed. **sic wins the load**: everything can be searched in 73% of the time and is settled in 61%, in less than half the room, for about the same processor time.
+**Elasticsearch still wins most kinds of search, by less than in the first comparison.** For ordinary questions it takes about a third of sic's time. With nothing in memory a newer sic is [typically faster in eight of ten kinds](#with-nothing-in-memory-again), but its slow questions take up to five times as long. With everything in memory sic wins questions ranked by BM25 without a filter, counting the records of a filter and grouping all records, and it has the lower p95 when typos are allowed. **sic wins the load**: everything can be searched in 73% of the time and is settled in 61%, in less than half the room, for about the same processor time.
 
 ## Searches
 
 Milliseconds, over HTTP to both, 200 questions of 2 to 5 words taken from titles, 10 results with their titles. For each question the middle of five rounds, then the middle, the 95th of 100 and the worst over the questions. sic a97d925 is the one of the first comparison, 8839ace is from later the same day. It loaded the records again and was measured by itself, so Elasticsearch's numbers are those of the first comparison. sic ends a search after 1.5 s with what it has, and no reply says so. With nothing in memory and with 16 clients every reply of 8839ace came sooner, the slowest after 1.03 s, so none was cut short. With everything in memory only the middle of each question's five rounds was kept, at most 0.23 s. a97d925 may have cut some short under *Counts, orders and groups*: all records by author took it 3 s, and of the searches with words there the slowest times weren't kept. In the other tables its slowest reply took 1.34 s with 16 clients and 1.06 s with nothing in memory, and with everything in memory the highest of those middles was 1.16 s.
 
 Commits have other names since then: a97d925 is 4e5bcca1 in today's history and 8839ace is f4f8447a, with the same files.
+
+### How long Elasticsearch takes to get warm
+
+Each row above was asked for 5 s before it was measured. That's too short for Java, which compiles what it runs often a little at a time, most of all in the first row after a start. On 28 December both were asked the same 200 questions for 25 s a row, by one client, in the order of this table and after a single start each. Typical times of a round in milliseconds:
+
+| | the first round | after 3 s | the last 10 s |
+|---|---:|---:|---:|
+| Elasticsearch, as people type them | 40.0 | 6.4 | 4.2 |
+| all words, typos allowed | 24.2 | 8.0 | 7.3 |
+| all words, as spelled | 2.6 | 2.2 | 2.0 |
+| the same with a filter | 2.2 | 1.2 | 1.1 |
+| BM25, any word | 4.0 | 3.7 | 3.4 |
+| BM25, any word, with a filter | 27.2 | 6.9 | 6.8 |
+| how many match a filter asked before | 5.4 | 3.9 | 3.7 |
+| sic, as people type them | 22.2 | 7.1 | 7.0 |
+
+After three seconds means the first round that began then, which was after 8.5 s in the first row, for its first round alone took that long. So of the numbers on this page the 5.1 ms of *as it comes* are too high, the first row after a start: warm it's about 4.2, and sic's 14.4 are 3.4 times as much, not 2.8. The 5.9 ms for new filters are too high as well. They were measured right after a start with 20 filters to warm up, and after other rows it was 4.3 ms, so sic's 1.6 ms are 2.7 times faster, not 3.7. The other rows here were as fast as in this check or up to a tenth slower. All words by BM25, the same with all counted and all records by author weren't checked.
+
+The other two columns began with a start of their own. With 16 clients each of them only asked 20 questions before it was measured, so there the same two rows are too low for Elasticsearch: *as it comes* had 2,594 answers a second, and 2,770 to 3,359 on 28 December after all rows with one client. New filters had 2,495, and 3,001 to 3,259 then. That's 3.9 to 4.7 times sic's 716, and level with sic's 2,972. With nothing in memory a row had 3 s of other questions first. How much warmer Elasticsearch would have been in its first row there we haven't checked.
+
+Since then `race.py` asks a row until its typical time changes by less than 3% from one three seconds to the next, for at most 30 s, both engines alike. In this check that would have ended after 7 to 24 s, at most 11% above the last 10 s. Where a row hasn't settled after 30 s it says so.
 
 ### The same work: Elasticsearch's
 
@@ -116,6 +137,28 @@ These are the middle ones of three rounds in turns, for new filters only two of 
 
 With 2 GB of memory instead of 8, and half the heap for Elasticsearch, little changed in these for sic a97d925 or Elasticsearch. 8839ace wasn't measured that way.
 
+### With nothing in memory, again
+
+sic 3c485caa on 28 December 2026, against Elasticsearch measured again on the same evening. Both have the records in one segment and 8 GB of memory. 50 questions of a kind and 10 for authors, the same for both, each asked once in a pass.
+
+| middle / p95 | sic, ms | Elasticsearch, ms | sic reads, MB | Elasticsearch | questions |
+|---|---:|---:|---:|---:|---:|
+| as people type them | 51.4 / 242 | 37.3 / 48.4 | 35 | 16 | 50 |
+| all words, typos allowed | 49.7 / 327 | 54.1 / 137 | 33 | 22 | 49 |
+| all words, as spelled | 23.5 / 134 | 28.8 / 47.3 | 24 | 8 | 48 |
+| the same with a filter | 15.2 / 98.3 | 12.8 / 102 | 22 | 5 | 50 |
+| BM25, all words | 8.5 / 11.3 | 29.3 / 40.0 | 13 | 10 | 49 |
+| BM25, any word | 8.7 / 12.6 | 34.1 / 44.9 | 13 | 16 | 50 |
+| BM25, any word, all counted | 9.2 / 14.1 | 43.9 / 74.0 | 13 | 16 | 50 |
+| BM25, any word, with a filter | 18.3 / 21.7 | 53.1 / 82.1 | 25 | 26 | 48 |
+| how many match a new filter | 9.6 / 10.7 | 23.6 / 32.6 | 12 | 15 | 48 |
+| all records by author | 356 / 389 | 1,442 / 1,613 | 85 | 102 | 8 |
+
+- **What stays in memory.** Before each question the index's files are dropped from memory, and at most 128 KB of sic's stayed, nothing of Elasticsearch's. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models, 27 MB here. The programs stay too, 100 MB of sic's and about 200 of Elasticsearch's.
+- **Left out.** A question during which something else used the disk is left out for both engines, 10 of 460.
+- **Passes.** Elasticsearch had two, from 19:43 and 19:54 UTC, and sic two, from 19:50 and 21:13, of which the first only counts for questions as people type them and BM25. The two of Elasticsearch differ by up to 13% in the middle, so what sic wins with typos and loses with a filter is hardly more than that. The authors have too few questions to say.
+- **Less memory.** With 1 GB instead of 8, sic takes the same time: at most 4% more in the middle in every kind but one, a new filter (10.1 instead of 9.6 ms). Elasticsearch wasn't measured with 1 GB.
+
 ## Loads
 
 | | everything can be searched | settled | processor time | on disk | most on disk | memory besides files |
@@ -153,7 +196,7 @@ Elasticsearch was compared with a97d925. **8839ace finds as many records as a97d
 
 - A way to say that the count isn't needed.
 - Fast filters together with BM25: 1.6 to 6 times slower than Elasticsearch, and with 16 clients 3 to 6 times fewer answers.
-- Reading less for a question when nothing is in memory: 125 MB for the middle one of all words, against 6 MB.
+- Reading less for a question when nothing is in memory: 24 MB for the middle one of all words, against 8 MB. Its slow questions suffer most from that.
 
 ## How it was measured
 
@@ -161,7 +204,7 @@ AMD Ryzen 9 9950X3D2 with Linux (Ubuntu 24.04 under WSL2), 8 cores with 16 threa
 
 - **Tuning.** Before the race Elasticsearch loaded five files with seven settings; heap, number of clients, size of requests and slowing of merges. The one that settled first was taken: 2 GB of heap, 8 clients, 10 MB, merges not slowed. Its searches ran with that heap in the tables of counts and of BM25, and with 4 GB in the others.
 - **Segments.** After its load Elasticsearch was merged into one, which took 533 s and 313 s of processor time that aren't in the table of loads. sic stayed as it was, with 6.
-- **Cold**: all files out of the cache before each question, with the engine running. 43 MB of sic's 6.5 GB stayed in it, probably because they're mapped twice. That helps sic a little.
+- **Cold**, but for the times measured again: all files out of the cache before each question, with the engine running. 43 MB of sic's 6.5 GB stayed in it, probably because they're mapped twice. That helps sic a little.
 - **Others on the disk.** The machine wasn't ours alone, and during the searches of 8839ace others moved some 70 MB/s, which may have slowed its cold ones a little. [engines/disk.py](engines/disk.py) wrote down every 10 s what we moved and what others did. A load counts as disturbed if others moved over 60 MB/s on average, or over 20 while something had to wait for the disk more than 5% of the time.
 - **Clock**: the processor's own counter for all times, and what Linux counts for the group of processes for processor time. Neither was corrected by a factor. Linux's usual clock ran 10% fast on this machine the day before; during the race it agreed with the counter to within 0.4%.
 
