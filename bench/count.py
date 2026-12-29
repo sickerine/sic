@@ -10,7 +10,7 @@ waiting for memory and wrong guesses at branches, and are good to a few percent.
 several threads or stores much larger than the caches. The last line names what got worse. It needs a Linux that lets
 the processor's counters be read: GitHub's ARM machines do, the others don't.
 """
-import argparse, concurrent.futures, ctypes, glob, itertools, json, os, random, struct, tempfile, time
+import argparse, concurrent.futures, ctypes, glob, itertools, json, os, random, struct, sys, tempfile, time
 from bench import SETS, create, disk, questions, start, stop
 
 SEARCHES = 50
@@ -172,6 +172,8 @@ def compared(servers, name, data, processors):
     os.sched_setaffinity(0, processors)
     plan, files, asked = prepared(name, data)
     whole, late = others(name, files, asked, random.Random(2))
+    if missing := [kind for kind, bodies in [*asked.items(), *((k, bodies) for k, (*_, bodies) in late.items())] if not bodies]:
+        sys.exit(f"{name}: no searches for {', '.join(missing)}")
     sides = ([], [])
     for i in range(ROUNDS):
         for side in (0, 1) if i % 2 == 0 else (1, 0):
