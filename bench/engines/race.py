@@ -2,6 +2,7 @@
 """Elasticsearch against sic on many records of OpenAlex, with the same words, the same scores and the same records.
 
     race.py questions FILE...                    make WORK/questions.json from the titles in FILE
+    race.py long WORDS FILE...                   make WORK/questions.json from the abstracts, WORDS words each, as if pasted
     race.py load elastic|plain|sic FILE...       load files (.ndjson or .ndjson.zst)
     race.py merge elastic|plain                  make one segment of it
     race.py check elastic|plain                  compare its answers with those of sic
@@ -22,7 +23,7 @@ Elasticsearch gets nothing new while it takes more than that and still merges. L
 """
 import http.client, json, math, multiprocessing, os, random, statistics, subprocess, sys, threading, time
 import machine
-from engines import Elasticsearch, Http, Sic
+from engines import Elasticsearch, Http, Sic, marked
 
 WORK = os.environ.get("WORK", os.path.expanduser("~/.cache/sic/work/engines/race"))
 LUCENE = os.environ.get("LUCENE", os.path.expanduser("~/.cache/sic/work/engines/lucene/lucene"))
@@ -82,6 +83,25 @@ def make_questions(files):
     print(len(out[:1000]), "questions")
 
 
+def make_long_questions(count, files):
+    """The words of abstracts, one abstract after another, until there are `count`. Each word is there once: of a word that comes
+    again Elasticsearch counts every time for the share of the words that a record needs, sic only one."""
+    chance, texts, out = random.Random(1), [], []
+    for file in files:
+        texts += [a for line in opened(file).stdout if (a := json.loads(line).get("abstract"))]
+    chance.shuffle(texts)
+    words = {}
+    for part in split(b"".join(json.dumps({"title": t}).encode() + b"\n" for t in texts)):
+        words |= dict.fromkeys(w for w in part if w.isascii() and w.isalnum())
+        if len(words) >= count:
+            out.append({"words": list(words)[:count], "filter": []})
+            words = {}
+        if len(out) == 200:
+            break
+    json.dump(out, open(WORK + "/questions.json", "w"), indent=1)
+    print(len(out), "questions")
+
+
 def new_filters(count):
     """Filters that all differ: years, citations and mostly one more. Their parts do come again, most of all the years."""
     chance, seen = random.Random(2), set()
@@ -96,6 +116,7 @@ def new_filters(count):
 
 
 def keep(name, what):
+    """What was measured. Each result has the version that gave it, see `marked`."""
     path = WORK + "/results.json"
     all = json.load(open(path)) if os.path.exists(path) else {}
     all.setdefault(name, {}).update(what)
@@ -200,7 +221,8 @@ class Elastic(Elasticsearch):
         """The path and body for a question. With `tell` the answer has keys, scores and a total."""
         body, parts = {"size": 0 if "groups" in row else 10, "track_total_hits": bool(row.get("total") or tell)}, {}
         if "any" in row:
-            match = {"match": {"text": {**self.words(q), "operator": "or" if row["any"] else "and"}}}
+            share = {"minimum_should_match": f"{row['share']}%"} if "share" in row else {}
+            match = {"match": {"text": {**self.words(q), "operator": "or" if row["any"] else "and", **share}}}
             parts["must" if row.get("top") else "filter"] = [match]
         if row.get("filter"):
             parts.setdefault("filter", []).extend({"range": {f: {"gte": v}}} if op == ">=" else {"range": {f: {"gte": v[0], "lte": v[1]}}} if op == "TO" else {"term": {f: v}} for f, op, v in q["filter"])
@@ -369,7 +391,7 @@ def load(side, files):
     over.set()
     out |= {"disk_peak": peak[0], **{k + "_used": v for k, v in side.stop().items()}}
     side.prepare()
-    keep(side.kind, {f"load {len(files)} files, {CLIENTS} clients, {BULK >> 20} MB, heap {HEAP} {os.environ.get('SETTINGS', '')}".strip(): out})
+    keep(side.kind, marked(side, {f"load {len(files)} files, {CLIENTS} clients, {BULK >> 20} MB, heap {HEAP} {os.environ.get('SETTINGS', '')}".strip(): out}))
     print(json.dumps({k: v for k, v in out.items() if k != "usage"}))
 
 
@@ -384,7 +406,7 @@ def merge(side):
     side.rest()
     out |= {"segments": side.segments(), "disk": sum(machine.sizes(side.files()).values()),
             "usage": side.http.ask("POST", "/docs/_disk_usage?run_expensive_tasks=true")["docs"]}
-    keep(side.kind, {"merge": out})
+    keep(side.kind, marked(side, {"merge": out}))
     print(json.dumps({k: v for k, v in out.items() if k != "usage"}))
 
 
@@ -426,7 +448,7 @@ def check(kind):
         ok = ok and not wrong
         print(name, {k: v for k, v in out[name].items() if k != "examples"}, *map(json.dumps, wrong[:2]), flush=True)
     ours.stop(), theirs.stop()
-    keep("check " + kind, out)
+    keep("check " + kind, {**out, "versions": {"sic": ours.version, kind: theirs.version}})
     sys.exit(not ok)
 
 
@@ -574,6 +596,8 @@ def main():
     step, rest = sys.argv[1], sys.argv[2:]
     if step == "questions":
         return make_questions(rest)
+    if step == "long":
+        return make_long_questions(int(rest[0]), rest[1:])
     if step == "check":
         return check(rest[0])
     side = SIDES[rest[0]]()
@@ -584,12 +608,12 @@ def main():
             return merge(side)
         if step == "once":
             out = once(side, int(rest[1]))
-            return keep(side.kind, {f"once from {rest[1]}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": out})
+            return keep(side.kind, marked(side, {f"once from {rest[1]}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": out}))
         asked = json.load(open(WORK + "/questions.json"))[:200]
         out = {"warm": warm, "cold": cold, "many": many}[step](side, asked)
         if sum("failed" in v for v in out.values() if isinstance(v, dict)) > len(ROWS) / 2:
             raise SystemExit("most questions failed")
-        keep(side.kind, {f"{step}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": {**out, "used": side.stop()}})
+        keep(side.kind, marked(side, {f"{step}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": {**out, "used": side.stop()}}))
     finally:
         side.stop()
 

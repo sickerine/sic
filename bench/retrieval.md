@@ -1,6 +1,6 @@
 # How good the answers are
 
-Public sets of questions with documents that people judged, asked of each engine's own server over HTTP. sic 3d6367af, Meilisearch 1.60.1, Elasticsearch 9.5.5, Quickwit 0.9.3 and Typesense 30.2, 27 and 28 December 2026.
+Public sets of questions with documents that people judged, asked of each engine's own server over HTTP, 27 and 28 December 2026. The versions stand above the tables.
 
 - **With the defaults sic's `/search` is as weak on questions as Meilisearch, because it ranks the same.** It wants the words to be there, all if it can, which suits a few words typed into a box and not a sentence. Asked by words, every question got the same documents in the same order from both.
 - **With words alone sic's `/ask` and Elasticsearch are level.** The mean difference is smaller than what chance can do. sic is ahead in trec-covid and litsearch, Elasticsearch in cqadupstack-gaming.
@@ -11,6 +11,8 @@ Public sets of questions with documents that people judged, asked of each engine
 - **Typesense is weak on whole questions**, like Meilisearch, since it too wants most words to be there. By meaning it loses 11 points in litsearch and at most about one elsewhere, and mixing makes it a little worse on the whole.
 
 <!-- every -->
+sic 3d6367af, Meilisearch 1.60.1, Elasticsearch 9.5.5, Typesense 30.2 and Quickwit 0.9.3.
+
 | set | documents | questions |
 |---|---:|---:|
 | scifact | 5,183 | 300 |

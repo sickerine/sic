@@ -12,6 +12,8 @@ usual     what people get who change nothing. sic wants all words and drops some
 typos     sic's work: all words, with typos from 5 and 9 letters on, and the last one unfinished
 exact     Elasticsearch's work: all words as they are, also with a filter
 ask       `any` and `all` of race.py, but over HTTP: any of the words or all, ranked by BM25 on both sides, 10 whole records
+share     the same with any of the words, but a record needs 10% of them. For the long questions of `race.py long`.
+          Elasticsearch is slower without the count from some length on, 9 times with 2,000 words, so it's asked both ways
 the rest  what race.py asks over HTTP, with the same requests: sic gets each word in quotes
 
 sic counts what it found up to 1,000 by itself, so Elasticsearch does the same in the rows without another word on it. It counts
@@ -19,7 +21,7 @@ up to 10,000 when nobody says otherwise, which is its `usual`. sic can't leave t
 """
 import json, os, re, statistics, shutil, sys
 import machine, race
-from engines import Http
+from engines import Http, marked
 from race import Ours, Plain, WORK
 
 
@@ -32,6 +34,7 @@ ROWS = {r["name"]: r for r in (
     row("usual", None), row("usual, all counted", True), row("typos"), row("typos, all counted", True), row("exact"), row("exact, all counted", True),
     row("exact, not counted", False), row("exact, filter", **FILTER), row("exact, filter, all counted", True, **FILTER),
     row("ask", False), row("ask, all counted", True), row("ask, filter", False, **FILTER),
+    row("ask, share", False, share=10), row("ask, share, all counted", True, share=10),
     row("ask, all words", False), row("ask, all words, all counted", True), row("ask, all words, filter", False, **FILTER))}
 CUT = WORK + "/cut"  # the name of a row for each answer of sic that took as long as a search may take
 # Everything goes back to what sic has by itself, but for the fields that can be searched, filtered and sorted by.
@@ -41,12 +44,13 @@ COUNTS = {name: {**r, "name": name} for name, r in race.ROWS.items() if "top" no
 ROWS |= COUNTS
 # These are asked as in race.py.
 RACE = {**COUNTS, "ask": race.ROWS["any"], "ask, all counted": race.ROWS["any, total"], "ask, filter": race.ROWS["any, filter"],
+        "ask, share": {**race.ROWS["any"], "share": 10}, "ask, share, all counted": {**race.ROWS["any, total"], "share": 10},
         "ask, all words": race.ROWS["all"], "ask, all words, all counted": race.ROWS["all, total"], "ask, all words, filter": race.ROWS["all, filter"]}
 FACETS = {"faceting": {"maxValuesPerFacet": 100, "sortFacetValuesBy": {"*": "count"}}}
 SIC = [("as in race.py", {"rankingRules": ["sort"], **ALL, **FACETS}, list(COUNTS)), ("defaults", {}, ["usual", "typos"]), ("all counted", ALL, ["typos, all counted"]),
        ("exact", EXACT, ["exact", "exact, filter"]), ("exact, all counted", {**EXACT, **ALL}, ["exact, all counted", "exact, filter, all counted"]),
-       ("ask", {}, ["ask", "ask, filter", "ask, all words", "ask, all words, filter"]),
-       ("ask, all counted", ALL, ["ask, all counted", "ask, all words, all counted"])]
+       ("ask", {}, ["ask", "ask, share", "ask, filter", "ask, all words", "ask, all words, filter"]),
+       ("ask, all counted", ALL, ["ask, all counted", "ask, share, all counted", "ask, all words, all counted"])]
 
 
 class Theirs(Plain):
@@ -104,7 +108,8 @@ class Copy(Ours):
         if row["name"] in COUNTS:
             return super().request(row, q)
         if row["name"] in RACE:
-            body = {"q": " ".join(q["words"]), "wordForms": False, "limit": limit, **({"filter": self.filter(q)} if "filter" in row else {})}
+            body = {"q": " ".join(q["words"]), "wordForms": False, "limit": limit, **({"filter": self.filter(q)} if "filter" in row else {}),
+                    **({"matchingShare": row["share"] / 100} if "share" in row else {})}
             if not RACE[row["name"]]["any"]:
                 body["matchingStrategy"] = "all"
             return "POST", "/indexes/docs/ask", json.dumps(body)
@@ -133,7 +138,7 @@ class Copy(Ours):
             self.http.ask("POST", "/indexes/docs/ask", {"q": "a", "wordForms": False})
             out["first question"] = machine.now() - began
             out["its files"] = sum(size for path, size in machine.sizes(self.files()).items() if path.endswith(".ask"))
-        keep(called, "settings", {name: out})
+        keep(called, "settings", marked(self, {name: out}))
         self.stop()
 
 
@@ -157,7 +162,7 @@ def measured(side, called, rows, asked):
         print("==", called, how, flush=True)
         cut()
         try:
-            keep(called, how, getattr(race, how)(side, asked[:200]))
+            keep(called, how, marked(side, getattr(race, how)(side, asked[:200])))
         finally:
             side.stop()
         if times := cut():
