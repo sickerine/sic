@@ -288,35 +288,80 @@ fn ask_rows(trees: [Tree], mut work: Vec<Work>, s: sic.index.Snapshot, finder: O
             let x = Place { part, from: (m << 16).to_u32() }
             a.start(s, finder, i, x)
             work[i].want_rows(t, x, t.top, a.all, false, mut rest, mut wanted)
+            if wanted.full() { s.fetch(i, mut wanted) }
         }
         for j in 0..work[i].sets.len() { work[i].sets[j].rewind() }
-        s.fetch(i, move wanted)
+        s.fetch(i, mut wanted)
     }
 }
 
 /// Asks for the places of words in all rows that can't do without them, so that the search waits for the disk once and not for
-/// one page after another.
-fn scout(trees: [Tree], mut work: Vec<Work>, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, absent: bool = false) needs { std.sys.Fs } {
+/// one page after another. Says of which segments it also asked for the lengths of all documents that can be found.
+fn scout(trees: [Tree], mut work: Vec<Work>, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, ranked: bool, absent: bool = false) -> Vec<bool> needs { std.sys.Fs } {
+    let sized = Vec.filled<bool>(trees.len, false)
     // The store may be cold in other parts only.
     let absent = absent
     for i in 0..trees.len { if trees[i].checks[trees[i].top] && work[i].absent(trees[i], s.segment(i), trees[i].top) { absent = true; break } }
-    if !absent { return }
-    let a = Asker {}
+    if !absent { return sized }
+    let noted: Vec<Noted> = [Noted {} for _ in 0..trees.len]
+    for i in 0..trees.len { if trees[i].checks[trees[i].top] { gather(trees[i], mut work[i], s, i, finder, ranked, mut noted[i]) { mut wanted => s.fetch(i, mut wanted) } } }
     for i in 0..trees.len {
-        let part = s.segment(i)
         let t: view Tree = trees[i]
-        if !t.checks[t.top] { continue }
-        a.begin(s, finder, t)
-        let (wanted, n) = (sic.index.Wanted.new(), 0u64)
-        while a.next(t, mut work[i], part, n) is .Some(m) {
-            n = m + 1
-            let x = Place { part, from: (m << 16).to_u32() }
-            a.start(s, finder, i, x)
-            work[i].want(t, x, t.top, a.all, mut wanted)
-        }
-        for j in 0..work[i].sets.len() { work[i].sets[j].rewind() }
-        s.fetch(i, move wanted)
+        if t.checks[t.top] { sized[i] = noted[i].settle(t, mut work[i], s.segment(i), ranked) { mut wanted => s.fetch(i, mut wanted) } && t.placed(t.top) }
     }
+    sized
+}
+
+/// What a search is going to read of a segment, as far as it's known before the places of words are there.
+struct Noted {
+    wanted: sic.index.Wanted = sic.index.Wanted.new()
+    later: Vec<Unmeasured> = []
+    /// How many rows those have, and how many are too many to wait for the end of the segment.
+    held: u64 = 0
+    most: u64 = MOST_HELD
+}
+
+const MOST_HELD: u64 = 131072
+
+/// Gives what a search is going to read of a segment to `ask`, a part at a time. What depends on the places of words is left for `settle`.
+fn gather(t: Tree, mut w: Work, s: sic.index.Snapshot, i: u64, finder: Option<sic.filter.Finder>, ranked: bool, mut noted: Noted, ask: (mut sic.index.Wanted) -> ()) {
+    let part = s.segment(i)
+    let a = Asker {}
+    a.begin(s, finder, t)
+    let n = 0u64
+    while a.next(t, mut w, part, n) is .Some(m) {
+        n = m + 1
+        let x = Place { part, from: (m << 16).to_u32() }
+        a.start(s, finder, i, x)
+        let before = noted.later.len()
+        w.want(t, x, t.top, a.all, mut noted.wanted, mut noted.later)
+        for k in before..noted.later.len() { noted.held += noted.later[k].rows.len() }
+        if noted.held >= noted.most { let _ = noted.ask(part, ranked, ask); let _ = noted.settle(t, mut w, part, ranked, ask) }
+        else if noted.wanted.full() { let _ = noted.ask(part, ranked, ask) }
+    }
+    for j in 0..w.sets.len() { w.sets[j].rewind() }
+    let _ = noted.ask(part, ranked, ask)
+}
+
+/// True if so few rows are noted so far that the lengths of their documents are among it.
+priv fn Noted.ask(mut noted: Noted, part: sic.index.Segment, ranked: bool, ask: (mut sic.index.Wanted) -> ()) -> bool {
+    // Each lies in another stretch, so the search would wait for one after the other.
+    let sized = ranked && noted.wanted.ranks(part)
+    ask(mut noted.wanted)
+    sized
+}
+
+/// Asks for the lengths of fields in the rows where the words of a NEAR fit, once their places have been asked for. True if the lengths of
+/// all documents that were noted are among what was asked for.
+fn Noted.settle(mut noted: Noted, t: Tree, mut w: Work, part: sic.index.Segment, ranked: bool, ask: (mut sic.index.Wanted) -> ()) -> bool {
+    if !noted.later.is_empty() {
+        for j in 0..w.sets.len() { w.sets[j].rewind() }
+        for u in noted.later { w.measure(t, part, u, mut noted.wanted) }
+        noted.later.clear()
+        noted.held = 0
+        for j in 0..w.sets.len() { w.sets[j].rewind() }
+    }
+    noted.ask(part, ranked, ask)
 }
 
 /// All workers read the same tree, filter and weights. Each has its own cursors and best hits.
@@ -328,6 +373,8 @@ priv struct Scan {
     scale: view Option<Scale>
     points: view Option<Points>
     weights: [f32]
+    /// Of which segments the lengths of all documents that can be found have been asked for.
+    sized: [bool]
     k: u64
     mark: bool
     maximum: u64
@@ -381,9 +428,12 @@ priv const FEW_STRETCHES: u64 = 8
 // So many matches in a stretch are common.
 priv const DENSE_MATCHES: u64 = 256
 
+/// How many matches a segment of `all` stretches has in all, if the others have as many as those `seen`, empty ones included.
+fn expected(matched: u64, seen: u64, all: u64) -> u64 { matched * all / std.num.max(seen, FEW_STRETCHES) }
+
 priv fn Share.begin(mut h: Share, p: Scan, i: u64, w: Work) {
     h.ask.begin(p.snapshot, p.finder, p.trees[i])
-    h.lengths = sic.index.LengthsAhead.new()
+    h.lengths = if p.sized[i] { sic.index.LengthsAhead.done() } else { sic.index.LengthsAhead.new() }
     h.seen = 0
     h.matched = 0
     h.least = if p.points.is_some() && p.maximum < std.u64.MAX { p.trees[i].least_words() } else { 0 }
@@ -415,8 +465,7 @@ priv fn Share.take(mut h: Share, p: Scan, i: u64, n: u64, mut w: Work) {
     let _ = p.total.fetch_add(h.ask.count, .Relaxed)
     if p.mark { h.marked.push((i, n, h.ask.bits.clone())) }
     if p.scale is .Some(scale) {
-        // Other stretches have about as many matches as those so far, empty ones included. The first few say little.
-        h.lengths.reach(p.snapshot, i, x.from, h.matched * ((x.part.docs.to_u64() + 65535) >> 16) / std.num.max(h.seen, FEW_STRETCHES))
+        h.lengths.reach(p.snapshot, i, x.from, expected(h.matched, h.seen, (x.part.docs.to_u64() + 65535) >> 16))
         if p.points is .Some(points) { h.offer_long(x, p.tables[i], scale, points) }
         else { h.rank.offer(p.trees[i], mut w, x, p.tables[i], scale, h.ask.bits, h.ask.count) }
     }
@@ -512,7 +561,7 @@ fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filt
     let Prepared { clause, trees, work, census, times, maximum, first } = move q
     if trees.is_empty() { return Outcome {} }
     if first { ask_rows(trees, mut work, s, finder) }
-    if cold { scout(trees, mut work, s, finder) }
+    let sized = if cold { scout(trees, mut work, s, finder, k > 0) } else { Vec.filled<bool>(trees.len(), false) }
     let (tokens, filled) = (0u64, 0u64)
     for i in 0..tables.len {
         let (n, rows) = tables[i].live(s.segment(i))
@@ -529,7 +578,7 @@ fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filt
     }
     let scale: Option<Scale> = if k > 0 { .Some(Scale.new(tokens, filled, terms)) } else { .None }
     let points: Option<Points> = if scale is .Some(x) { long_points(trees, work, x, weights) } else { .None }
-    let p = Scan { snapshot: s, finder, trees, tables, scale, points, weights, k, mark, maximum }
+    let p = Scan { snapshot: s, finder, trees, tables, scale, points, weights, sized, k, mark, maximum }
     let workers = p.workers(work, searches)
     let turns = sic.index.Turns { stretches: p.stretches(), searches }
     let pieces: Vec<Share> = if workers == 1 { [p.alone(mut work)] } else {

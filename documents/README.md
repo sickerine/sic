@@ -142,7 +142,7 @@ Zero means the allowance is too small for training.
 
 Start `let trainer = sic.documents.Trainer.new(n, expected_rows, budget)` with the
 actual sample count, or `rows_to_learn(expected_rows)` if that's fewer. If the strings don't repeat, it learns only from
-those that fit into the budget. Feed the sample in order with `trainer.add(rows)?` for
+those that fit into the budget, of which the rows that it keeps whole take a quarter at most. Feed the sample in order with `trainer.add(rows)?` for
 each chunk of JSON strings. Read the same rows in the same order again with
 `trainer.replay(rows)?`. The chunk boundaries may differ. Finish with
 `let bytes = sic.documents.Trainer.finish(move trainer, { => false })?`. Each pass must

@@ -397,8 +397,12 @@ KNOWN = read_known()
 
 def came_before(earlier, before, then):
     """Whether some of the requests fit each line of `before`, and one after these each line of `then`."""
-    first = [next((at for at, step in enumerate(earlier) if one.search(step)), None) for one in before]
-    return None not in first and all(any(one.search(step) for step in earlier[max(first) + 1 :]) for one in then)
+    first = [next(((at, fits) for at, step in enumerate(earlier) if (fits := one.search(step))), None) for one in before]
+    if None in first:
+        return False
+    word = next((fits["word"] for _, fits in first if fits.groupdict().get("word")), "")
+    then = [one.pattern.replace("{word}", re.escape(word)) for one in then]
+    return all(any(re.search(one, step) for step in earlier[max((at for at, _ in first), default=-1) + 1 :]) for one in then)
 
 
 def known(steps, found=(), once=False):
@@ -780,7 +784,7 @@ def main():
                         help="two servers that search each other, both of them the program, or only the one that's asked, or only the other")
     parser.add_argument("--case", type=int, help="only the case of this number")
     parser.add_argument("--skip", default="", help="settings, parameters and kinds of words (see cases.py) to leave out, such as embedders,hybrid,chinese")
-    parser.add_argument("--often", default="", help="parameters and settings that most cases should have, such as rankingScoreThreshold,page,stopWords, and languages, federation or settings (see cases.py)")
+    parser.add_argument("--often", default="", help="parameters and settings that most cases should have, such as rankingScoreThreshold,page,stopWords, and languages, beginnings, federation or settings (see cases.py)")
     parser.add_argument("--failures", type=int, default=10, help="stop after reporting so many")
     parser.add_argument("--each", type=int, default=2, help="report at most so many that look the same")
     parser.add_argument("--shrink", type=float, help="seconds for making a case small, 30 or with --large 300")
