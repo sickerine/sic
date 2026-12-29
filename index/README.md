@@ -163,7 +163,7 @@ s.typos(word: str, prefix: bool, max: u8, numbers: bool = true) -> Typos
 s.typo_postings(word: str, prefix: bool, max: u8, numbers: bool = true) -> Postings
 s.postings(word: str) -> Postings
 s.union(words: [str]) -> Postings
-s.prefix_postings(word: str, numbers: bool = true) -> Postings
+s.prefix_postings(word: str, numbers: bool = true, how: Extensions = .Any) -> Postings
 s.positions(word: str, doc: u32) -> Vec<Position>
 s.starts(word: str, visit: (Window, [u64], [u64]) -> bool) -> bool
 s.field_starts(word: str) -> Option<FieldStarts>
@@ -172,6 +172,7 @@ s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16
 
 p.is_empty() -> bool
 p.summarized() -> bool
+p.has_field_set() -> bool
 p.df() -> u64
 p.select(tag: u32)
 p.many() -> bool
@@ -278,15 +279,24 @@ alongside SEG8 files. Readers check all candidates in blocks without these facts
 `frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
 the literal, across the snapshot. A prefix qualifies at 100 spellings and at most four UTF-8 bytes.
 
-`summarized` tells the caller when a broad prefix has stored sets for the extensions.
-These speed up `bitmap`, `first_bitmap(s, w, .None, false)` and `field_bitmap` on the first
-searchable field. The literal retains its own posting list. The writer samples the vocabulary
+`summarized` tells the caller when a broad prefix has stored membership for the extensions.
+`has_field_set` tells whether the first searchable field can be checked from the stored
+sets as well. The literal retains its own posting list. The writer samples the vocabulary
 to choose initial letters, then fills each set exactly as occurrences pass through the merge.
 Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
 The writer budgets 16 bytes per row for initial letters and another two for common literals.
 The sets don't hold positions. The first read that needs them opens the extensions once, and the
 snapshot keeps them until it closes, so reading more windows or fewer rows doesn't open them again.
 Unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
+
+The private SEGX trial stores membership for some two-character prefixes up to four UTF-8 bytes.
+The writer keeps at most 128 candidates by summed document frequency. It chooses among them by
+distinct documents, including the literal, then stores only the extensions and only when they
+take fewer bytes than the row lists. A query can ask for these sets whenever available (`.Any`),
+only when the extensions reach one eighth of the segment (`.Broad`), or never (`.Lists`).
+Each segment makes the choice separately. Missing sets, including every two-character prefix
+in a released segment, use the original lists. Every page of 65,536 rows can use bits, low
+row numbers or packed gaps. A whole set uses the earlier encoding when it is at least as small.
 
 For some common short words, `starts` gives the documents where the literal occurs at
 position zero in any field. A second bitmap narrows these to possible whole-field matches.
@@ -447,7 +457,8 @@ The lists beside exact vectors (near.blood) end with one too, but it only shows 
 to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
 change a score, because those come from the vectors in the segment, and a join makes the lists anew.
 
-A segment's last eight bytes name its format: `SIC.S9.5`, or `SIC.N9.5` if its keys are numbers. When older versions can't
+The private prefix trial writes `SIC.SEGX` and `SIC.NUMX`. Keep its stores separate from released ones.
+The released segment formats are `SIC.S9.5`, or `SIC.N9.5` if the keys are numbers. When older versions can't
 read what a new one writes, the last digit goes up, and after `SIC.S9.9` comes `SIC.SA.1`: the dot stays in its place, by which
 older versions tell a newer segment from one that's too old to read. In other files one character goes up, a digit
 to at most 9 in the log, the manifest and vectors, and a letter in models. So does the number in the file `VERSION`, whichever of them it is.
