@@ -1273,6 +1273,116 @@ test "an index that a kill left with a large commit in the log is safe without i
     }
 }
 
+test "a refused upload leaves the nested fields of the one before it alone" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // Each of the first two files is just over 64 KiB and fits in one read. Together they take more than a run.
+        let e = Engine.open(Options { dir: "/db", memory: (1 << 20) + 2048 })?
+        defer Engine.close(move e)
+        let settings = object_of([("filterableAttributes", texts(["x.y", "z"]))])
+        let _ = e.enqueue(.Configure { index: "films", settings, reset: false, new_index: true }, .None)?
+        assert e.step()?
+        let pad = " ".repeat(65536 + seed % 64)
+        send_line(e, "films", "{\"id\":1,\"x\":{\"y\":1},\"pad\":\"$pad\"}", false)?
+        send_line(e, "films", "{\"pad\":\"$pad\"}", false)?
+        send_line(e, "films", "{\"id\":2,\"z\":1}", false)?
+        assert e.step()? && !e.step()?
+        assert e.task(2, Access {})?.contains("\"code\":\"missing_document_id\"")
+        let _ = e.enqueue(.DeleteBy { index: "films", filter: text("z = 1") }, .None)?
+        assert e.step()?
+        let r = e.read("films")?
+        defer Reader.close(move r)
+        assert r.snapshot.len() == 1 && r.snapshot.number("1") is .Some(_)
+    }
+}
+
+priv fn send_lines(e: Engine, lines: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let file = e.new_file()
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(lines, "\n"))) catch { x => fail from_io(x) }
+    let _ = e.enqueue(.Add { index: "films", file, count: lines.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+}
+
+priv fn filtered_keys(e: Engine, filter: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let r = e.read("films")?
+    defer Reader.close(move r)
+    let found = e.chosen(r.snapshot, "films", r.settings, text(filter))?
+    let .Some(p) = found else { fail internal("empty filter") }
+    let keys: Vec<str> = []
+    for i in 0..p.parts() {
+        for d in documents_in(r.snapshot, found, i) { keys.push(r.snapshot.key(d) ?? fail internal("missing document")) }
+    }
+    keys.sort_by { a, b => a.cmp(b) }
+    keys
+}
+
+priv fn same_uploads(e: Engine, plain: Engine, filters: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    assert contents(e, "films")? == contents(plain, "films")?
+    let a = parsed(e.index_stats("films", false, false)?)
+    let b = parsed(plain.index_stats("films", false, false)?)
+    assert value_of(a, "fieldDistribution") == value_of(b, "fieldDistribution")
+    for f in filters { assert filtered_keys(e, f)? == filtered_keys(plain, f)? }
+}
+
+test "a refused upload leaves nested fields intact across runs, joins and restarts" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let r = std.rand.seeded(seed)
+        let options = Options { dir: "/batch", memory: 2 << 20 }
+        let plain = Engine.open(Options { dir: "/plain" })?
+        defer Engine.close(move plain)
+        let filters: Vec<str> = ["id EXISTS", "x EXISTS", "pad EXISTS", "_geoRadius(2, 3, 100)"]
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let settings = object_of([("filterableAttributes", texts(["id", "x", "pad", "_geo"]))])
+            let configure = Work.Configure { index: "films", settings, reset: false, new_index: true }
+            let _ = e.enqueue(configure, .None)?
+            let _ = plain.enqueue(configure, .None)?
+            assert e.step()? && plain.step()?
+            let files = 4 + r.below(3)
+            let refused: Vec<bool> = []
+            for i in 0..files {
+                // Two files take more than a run. The first may come through the small file reader.
+                let pad = "a".repeat(if i == 0 && r.below(2) == 0 { 60 } else { 84 })
+                let start = 10000 + 1000 * i
+                let lines: Vec<str> = []
+                for k in 0..600 + r.below(32) {
+                    let (id, value) = (start + k, r.below(5))
+                    lines.push("{\"id\":$id,\"x\":{\"f$i\":$value},\"pad\":\"$pad\"}")
+                }
+                filters.push("x.f$i EXISTS")
+                filters.push("x.f$i = 1")
+                // The final refusal leaves no later field to take the number of a lost name.
+                let bad = i + 1 == files || (i > 1 && i + 2 < files && r.below(3) == 0)
+                refused.push(bad)
+                if bad {
+                    lines[r.below(lines.len())] = "{}"
+                } else {
+                    // Only the last place counts. The batch has to try this file twice.
+                    let retry = i == 1 || (i > 1 && r.below(3) == 0)
+                    let id = start + lines.len()
+                    if retry { lines.push("{\"id\":$id,\"_geo\":{\"lat\":2,\"lng\":3}}") }
+                    send_lines(plain, lines)?
+                    assert plain.step()?
+                    if retry { lines.insert(r.below(lines.len() - 1), "{\"id\":$id,\"_geo\":\"here\"}") ?? () }
+                }
+                send_lines(e, lines)?
+            }
+            assert e.step()? && !e.step()?
+            for i in 0..files {
+                let task = parsed(e.task((i + 1).to_u32(), Access {})?)
+                assert text_of(task, "status") == .Some(if refused[i] { "failed" } else { "succeeded" })
+            }
+            same_uploads(e, plain, filters)?
+            let before = segments(e, "films")?
+            idle(e)
+            assert segments(e, "films")? < before
+            same_uploads(e, plain, filters)?
+        }
+        let again = Engine.open(options)?
+        defer Engine.close(move again)
+        same_uploads(again, plain, filters)?
+    }
+}
+
 test "an upload that can't be read fails alone, and all others that waited with it go into one segment" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let r = std.rand.seeded(seed)
@@ -1297,9 +1407,7 @@ test "an upload that can't be read fails alone, and all others that waited with 
             let distinct: Map<u64, bool> = Map.new()
             for d in docs { distinct.insert(d.0, true) }
             wanted.push((code, if wrong == "" { distinct.len() } else { 0 }))
-            let file: str = e.new_file()
-            std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(lines, "\n"))) catch { x => fail from_io(x) }
-            let _ = e.enqueue(.Add { index: "films", file, count: lines.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+            send_lines(e, lines)?
         }
         assert e.step()? && !e.step()?
         for i in 0..wanted.len() {
@@ -2643,15 +2751,20 @@ test "merges in the pauses between uploads aren't begun in vain again and again"
     }
 }
 
+// Two segments that only a long enough pause puts together.
+priv fn uneven_segments(e: Engine, uid: str, seed: u64) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    for docs in [300 + seed % 100, 1] {
+        let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
+        let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        assert e.step()?
+    }
+}
+
 test "a small index is put into one segment, but only once nothing came for long enough" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let e = Engine.open(Options { dir: "/db" })?
         defer Engine.close(move e)
-        for docs in [300 + seed % 100, 1] {
-            let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
-            let _ = e.enqueue(.Add { index: "a", file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
-            assert e.step()?
-        }
+        uneven_segments(e, "a", seed)?
         let rung = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move rung)
         rung.notify_all()
@@ -2694,11 +2807,7 @@ test "a small index is put into one segment in the next pause if a task came whi
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let e = Engine.open(Options { dir: "/db" })?
         defer Engine.close(move e)
-        for docs in [300 + seed % 100, 1] {
-            let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
-            let _ = e.enqueue(.Add { index: "a", file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
-            assert e.step()?
-        }
+        uneven_segments(e, "a", seed)?
         let quiet = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move quiet)
         e.tidy_up(quiet, { _ => true })
@@ -2708,6 +2817,28 @@ test "a small index is put into one segment in the next pause if a task came whi
             true
         }, .Some(std.sys.Clock.now()))
         assert since.is_some() && segments(e, "a")? == 2
+    }
+}
+
+test "an index opened during or just after the last join gets its turn in the same pause" (seed: u64) {
+    for during in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            uneven_segments(e, "b", seed)?
+            close_index(e, (e.entry("b") ?? fail index_missing("b")).dir)
+            uneven_segments(e, "a", seed)?
+            let quiet = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move quiet)
+            e.tidy_up(quiet, { _ => true })
+            let since = e.sleep(quiet, { _ => !during || (segments(e, "b") ?? 0) == 2 }, .Some(std.sys.Clock.now()))
+            assert segments(e, "a")? == 1
+            if !during { assert segments(e, "b")? == 2 }
+            e.tidy_up(quiet, { _ => true })
+            assert e.nap(since).1
+            let next = e.sleep(quiet, { _ => true }, since)
+            assert segments(e, "b")? == 1 && !e.nap(next).1
+        }
     }
 }
 
@@ -3021,11 +3152,15 @@ test "an index is written anew once for its new model, and not again while it gr
             if before > 1 && segments(e, "a")? == 1 { anew += 1; last = largest_segment(e, "a")? }
         }
         assert anew == 1 && largest_segment(e, "a")? == last
+        let models: Vec<str> = names_of("/db/indexes/0").filter({ f => f.ends_with(".part") })
         for _ in 0..40 {
             let (from, n) = (r.below(docs / 2), 3000 + r.below(3000))
             send_prices(e, [from + k * 3 for k in 0..n], mut r, false)?
+            let before = segments(e, "a")?
             e.thin_out() { _ => true }?
-            assert !learns(e, "a")? && largest_segment(e, "a")? == last
+            // Only once there are too many segments the largest one may be joined with the others, as in every index.
+            assert segments(e, "a")? == before || before > 24
+            assert !learns(e, "a")? && models.len() == 1 && names_of("/db/indexes/0").filter({ f => f.ends_with(".part") }) == models
         }
     }
 }
