@@ -98,15 +98,18 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | `VERSION` | how the files are written, as `sic` and a number. A start refuses a higher one than it knows, and changes nothing |
 | `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). One from before 28 December 2026 is written anew by the first start |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
-| `files/N` | the documents of a task that isn't done, packed above 128 KiB if received compressed or if JSON lines arrived while another upload waited |
+| `files/N` | the documents of a task that isn't done, packed above 1 MiB if received compressed or if JSON lines arrived while another upload waited |
 | `models` | what `huggingFace` embedders run |
 | `attempt` | what the current batch is, for the case that the server breaks down with it, and how far the log was safe, and whether the server was stopped in a pause, see [attempt.blood](attempt.blood). After any other end, indexes that have commits in the log get the files of those written again when they're opened, up to 4 MB each. It may be lost when the machine stops, and a hash tells if it's garbled |
 | `scratch`, `log.new`, `attempt.new` | only there while something is made |
 | `importing` | there while a start makes all this from a dump or a snapshot, so that the next one begins anew if that was cut short, or refuses to start if it isn't told to import |
 
-Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 128 KiB, and once
-when its batch ends, with what the index committed if that's at most 256 KiB. After a start, whatever the disk lacks is
-written again from the log. Larger documents and commits are files that are synced themselves before the log names them.
+Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 1 MiB, and once
+when its batch ends, with what the index committed if that's at most 1 MiB. A join goes there only up to
+256 KiB, as the log would grow with the same records again and again. At most 64 MiB of documents wait in the log
+for their batch, and those that come then are files, so that the log stays small however much is sent. After a start,
+whatever the disk lacks is written again from the log. Larger documents and commits are files that are synced themselves
+before the log names them.
 
 What was never synced may be gone or in pieces after a crash, and a start cuts it off the log. After a sync a small record
 says up to where the log is safe, or one of the next does if others are waiting for the disk. If a start finds something
