@@ -107,6 +107,12 @@ What does nothing is named at the start if it was given, except `--no-analytics`
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,
 [config.blood](config.blood) reads the file, and [greeting.blood](greeting.blood) has the text at the start.
 
+On Linux, columns of numbers that changed, such as prices, stay in files without a name in `/dev/shm` for a while. They only go into
+the index's folder in a long pause or once the log has grown. They take at most 256 MB together, and no more than a sixteenth of
+`--max-indexing-memory`. Docker gives a container just 64 MB there, which is enough for two changing fields of about nine million
+documents, and with `--shm-size 256m` it's always enough. If there's no room, the columns go into the index's folder right away:
+nothing is lost, but the disk has more to write.
+
 The log goes to the standard error output, a line for each request and each batch of tasks, in Meilisearch's words
 ([logs.blood](logs.blood)). Threads that answer only leave the head of the request and how it went in memory. The
 first one wakes a thread, which gathers for 50 ms, makes the lines and writes them all at once, so that a server at rest

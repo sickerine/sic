@@ -527,6 +527,21 @@ priv fn Column.enter_at(c: Column, mut w: Walk, place: u32) {
     }
 }
 
+/// Whether the number at a place is another than `x`, which most often shows in the first ones of its group and of the next. Getting to
+/// it takes reading all that's written about those before it.
+fn Column.is_other(c: Column, place: u32, x: f64) -> bool requires place < c.numbers {
+    let (g, k) = (place / RUN, sortable(x))
+    if c.first_number(g) > k || g + 1 < c.number_groups() && c.first_number(g + 1) <= k { return true }
+    sortable(c.walk(place).number) != k
+}
+
+/// The first number of a group, as something to sort by.
+priv fn Column.first_number(c: Column, g: u32) -> u64 {
+    let w = c.walk_group(g)
+    c.read_number(mut w)
+    sortable(w.number)
+}
+
 /// Numbers that are asked for near each other, in whatever order. To get to one, all that's written about those before it in its group
 /// has to be read, which can be much, so the ones on the way are kept.
 pub struct Reached { priv walk: Walk, priv group: u32, priv read: Vec<f64> }
@@ -796,9 +811,7 @@ priv fn Column.seek_number(c: Column, x: f64, beyond: bool) -> Walk {
     let (lo, hi) = (0u32, c.number_groups())
     while hi - lo > 1 {
         let mid: u32 = (lo + hi) / 2
-        let w: Walk = c.walk_group(mid)
-        c.read_number(mut w)
-        let v: u64 = sortable(w.number)
+        let v: u64 = c.first_number(mid)
         if v < k || (beyond && v == k) { lo = mid } else { hi = mid }
     }
     let w: Walk = c.walk_group(lo)
@@ -1280,25 +1293,39 @@ priv fn copy_parts(like: [u8], from: u64, to: u64, mut at: Vec<u64>, mut out: Dr
     }
 }
 
-/// A column in which some documents that had exactly one value have another number instead, or `true` or `false`. `docs` are in
-/// order. What says who has a value stays as it is. For values that several documents have it isn't noted which blocks they're
-/// in, which takes most of the time that writing a column takes.
-fn Column.with_numbers(c: Column, bytes: [u8], docs: [u32], numbers: [f64]) -> std.bytes.Bytes {
-    let groups = (c.entries + GROUP - 1) / GROUP
-    let entries: Vec<u32> = Vec.filled<u32>(groups * GROUP, 0)
-    let some: [u32; 128] = [0u32; 128]
-    for g in 0..groups {
-        c.planes.unpack(g, mut some)
-        let to: [u32] = entries.slice_mut(g * GROUP, (g + 1) * GROUP)
-        for i in 0..128 { to[i] = some[i] }
-    }
-    entries.truncate(c.entries)
+/// What a column becomes in which some documents that had exactly one value have another number instead, or `true` or `false`.
+/// [[Column.renumbered]] makes its entries, some at a time and by as many threads as there are, and `finish` puts it together.
+struct Renumbering {
+    /// Which entries change, in order, and the places of their new values.
+    at: Vec<u64>
+    fresh: Vec<u32>
+    /// The new place of each old one. After the last there's the one that says that a document has no value.
+    places: Vec<u32>
+    counts: Vec<u32>
+    numbers: Vec<f64>
+    texts: Vec<(std.bytes.Bytes, std.bytes.Bytes)>
+    /// One more than the greatest place in the entries.
+    total: u32
+}
+
+/// Some of its entries as they are written.
+struct ManyEntries {
+    planes: std.bytes.Bytes
+    /// The values of those that only one document has, each with its block.
+    alone: Vec<(u32, u32)>
+}
+
+/// How many groups of entries one thread takes at a time.
+const GROUPS_AT_ONCE: u64 = 512
+
+/// `docs` are in order. What says who has a value stays as it is.
+fn Column.renumber(c: Column, docs: [u32], numbers: [f64]) -> Renumbering {
     let gone: Vec<u32> = Vec.filled<u32>(c.values.to_u64() + 1, 0)
     let at: Vec<u64> = Vec.with_capacity<u64>(docs.len())
     let j = Joined { order: Vec.with_capacity<(u64, u64)>(docs.len()), next: 0, fresh: Vec.filled<u32>(docs.len(), 0), counts: Vec.with_capacity<u32>(c.values.to_u64() + docs.len() + 1), numbers: [], texts: [] }
     for i in 0..docs.len() {
         let (from, _) = c.of(docs[i])
-        gone[entries[from].to_u64()] += 1
+        gone[c.entry(from).to_u64()] += 1
         at.push(from)
         j.order.push((sortable(numbers[i]), i))
     }
@@ -1320,24 +1347,46 @@ fn Column.with_numbers(c: Column, bytes: [u8], docs: [u32], numbers: [f64]) -> s
         let _ = c.next(mut w)
     }
     while j.next < docs.len() { j.take(0) }
-
     let Joined { fresh, counts, numbers, texts, .. } = move j
-    let total = counts.len().to_u32()
-    // Entries that say that a document has no value.
-    let missing = c.planes.total > c.values
-    places[c.values.to_u64()] = total
+    places[c.values.to_u64()] = counts.len().to_u32()
+    let total = counts.len().to_u32() + if c.planes.total > c.values { 1 } else { 0 }
+    Renumbering { at: move at, fresh: move fresh, places: move places, counts: move counts, numbers: move numbers, texts: move texts, total }
+}
+
+/// The parts of its entries that one thread takes at a time, as numbers of groups.
+fn Column.renumber_parts(c: Column) -> Vec<(u64, u64)> {
+    let groups = (c.entries + GROUP - 1) / GROUP
+    [(i * GROUPS_AT_ONCE, std.num.min((i + 1) * GROUPS_AT_ONCE, groups)) for i in 0..(groups + GROUPS_AT_ONCE - 1) / GROUPS_AT_ONCE]
+}
+
+/// The entries in the groups from `from` to before `to`.
+fn Column.renumbered(c: Column, r: Renumbering, from: u64, to: u64) -> ManyEntries {
+    let out = ManyEntries { planes: std.bytes.Bytes.new(), alone: [] }
+    let width = flat_width(r.total)
+    let some: [u32; 128] = [0u32; 128]
+    // The next entry that changes.
+    let next = r.at.view_of().partition_point({ x => x < from * GROUP })
+    for g in from..to {
+        c.planes.unpack(g, mut some)
+        let start = g * GROUP
+        let n = std.num.min(c.entries - start, GROUP)
+        for i in 0..n { some[i] = r.places[some[i].to_u64()] }
+        while next < r.at.len() && r.at[next] < start + n {
+            some[r.at[next] - start] = r.fresh[next]
+            next += 1
+        }
+        for i in 0..n { if some[i].to_u64() < r.counts.len() && r.counts[some[i].to_u64()] == 1 { out.alone.push((some[i], ((start + i) / BLOCK.to_u64()).to_u32())) } }
+        push_codes(mut out.planes, some[..n], width)
+    }
+    out
+}
+
+/// The column with all its entries, which come in order. For values that several documents have it isn't noted which blocks they're in,
+/// which takes most of the time that writing a column takes. `bytes` are those of the column before.
+fn Renumbering.finish(r: Renumbering, c: Column, bytes: [u8], parts: [ManyEntries]) -> std.bytes.Bytes {
+    let (counts, numbers, texts) = (r.counts.view_of(), r.numbers.view_of(), r.texts.view_of())
     let blocks: Vec<u32> = Vec.filled<u32>(counts.len() + 1, 0)
-    for i in 0..at.len() { entries[at[i]] = std.u32.MAX }
-    for i in 0..entries.len() {
-        if entries[i] == std.u32.MAX { continue }
-        let p = places[entries[i].to_u64()]
-        entries[i] = p
-        blocks[p.to_u64()] = (i / BLOCK.to_u64()).to_u32()
-    }
-    for i in 0..at.len() {
-        entries[at[i]] = fresh[i]
-        blocks[fresh[i].to_u64()] = (at[i] / BLOCK.to_u64()).to_u32()
-    }
+    for x in parts { for (p, block) in x.alone { blocks[p.to_u64()] = block } }
     let l = Layout {}
     for x in numbers { l.number(x) }
     for (key, text) in texts { l.text(key, text) }
@@ -1350,7 +1399,8 @@ fn Column.with_numbers(c: Column, bytes: [u8], docs: [u32], numbers: [f64]) -> s
     let at: Vec<u64> = []
     copy_parts(bytes, 4, 8, mut at, mut out)
     at.push(out.len())
-    push_flat(mut out.bytes, entries, total + if missing { 1 } else { 0 })
+    push_flat_head(mut out.bytes, c.entries, r.total)
+    for x in parts { out.bytes.push_bytes(x.planes) }
     at.push(out.len())
     if l.repeated { for x in l.firsts { out.bytes.push_u64_le(x) } }
     copy_parts(bytes, 10, 13, mut at, mut out)
@@ -1362,13 +1412,20 @@ fn Column.with_numbers(c: Column, bytes: [u8], docs: [u32], numbers: [f64]) -> s
         l.encoder.text(texts[i].0, texts[i].1, counts[k], only_block(counts, blocks, k))
     }
     l.end_values(index, 0, mut at, mut out)
-    l.fill_head(head, c.docs, std.bytes.load_u64_le(bytes, 8) >> 32, entries.len(), 0, at, mut out)
+    l.fill_head(head, c.docs, std.bytes.load_u64_le(bytes, 8) >> 32, c.entries, 0, at, mut out)
     out.bytes
+}
+
+/// All of it on this thread.
+fn Column.with_numbers(c: Column, bytes: [u8], docs: [u32], numbers: [f64]) -> std.bytes.Bytes {
+    let r = c.renumber(docs, numbers)
+    let parts = [c.renumbered(r, from, to) for (from, to) in c.renumber_parts()]
+    r.finish(c, bytes, parts)
 }
 
 /// The block a value is in if only one document has it.
 @inline
-priv fn only_block(counts: Vec<u32>, blocks: Vec<u32>, i: u64) -> [u32] from { blocks } { blocks.view_of()[i..if counts[i] == 1 { i + 1 } else { i }] }
+priv fn only_block(counts: [u32], blocks: Vec<u32>, i: u64) -> [u32] from { blocks } { blocks.view_of()[i..if counts[i] == 1 { i + 1 } else { i }] }
 
 /// Whether a document can have several values.
 @inline

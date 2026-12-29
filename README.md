@@ -664,6 +664,8 @@ sic is ahead in every row, but right after loading it holds 47 times as much mem
 
 Starting times differ from the older ones in [bench/engines.md](bench/engines.md): the clock now starts with the program instead of the script's own preparations, and stops at the first search that finds something in 1,000,000 records, not at the first sign of life with 31,944.
 
+After a crash sic reads from its log which prices and other numbers changed. In a shop with 2 million products and the longest log, 279,000 changes, the first search by price then took 119 ms instead of 62 ms, once.
+
 [bench/load.md](bench/load.md) says how it was measured and how to repeat it.
 
 ## How good the answers are
