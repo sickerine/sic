@@ -25,6 +25,7 @@ The first start finds the files in memory that loading left there: nothing is ta
 Of the computer grow.json says the model of the processor, the cores and the memory this may use, and nothing else. It needs Linux and Python 3.8.
 """
 import argparse, glob, http.client, json, multiprocessing, os, platform, re, signal, sys, threading, time
+from pathlib import Path
 from bench import Client, NotAtRest, check_count, clock, create, disk, documents, named, processes, questions, settle, start, stop, summary, used
 
 # What is the most since the last mark, besides what is so now.
@@ -68,6 +69,21 @@ def processor():
     return found[1] if found else platform.machine()
 
 
+def write(path, text):
+    """Makes both the file and its name safe before the next step can depend on them."""
+    path = Path(path)
+    with open(f"{path}.new", "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f"{path}.new", path)
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
 class Run:
     """What's known so far, in a file, and what watches the server while it loads."""
 
@@ -81,11 +97,7 @@ class Run:
         self.thread = None
 
     def save(self):
-        with open(self.file + ".new", "w") as f:
-            json.dump(self.state, f, indent=1)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(self.file + ".new", self.file)
+        write(self.file, json.dumps(self.state, indent=1))
 
     def watch(self, process, port, every):
         self.process, self.every, self.client, self.over = process, every, Client(port), threading.Event()

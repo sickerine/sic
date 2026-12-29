@@ -38,7 +38,7 @@ import argparse, collections, glob, itertools, json, multiprocessing, os, random
 from pathlib import Path
 from bench import SETS, clock, create, disk, documents, processes, questions, start, stop, titles
 from count import more, opened
-from grow import Run, load, numbered, processor
+from grow import Run, load, numbered, processor, write
 from openalex import sample
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "conformance/versions"))
@@ -56,9 +56,12 @@ MARK = 3
 LENGTH = 5900
 
 
-def write(path, text):
-    Path(f"{path}.new").write_text(text)
-    os.replace(f"{path}.new", path)
+def configure(client, plan):
+    """A previous run may have stopped between creating the index and setting it up."""
+    if not client.ask("GET", "/indexes")["total"]:
+        create(client, index_settings(plan))
+    else:
+        client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(index_settings(plan)))["taskUid"])
 
 
 def index_settings(plan):
@@ -160,10 +163,7 @@ def loaded(server, about, work, plan, files, cores, expected):
     process, client, _ = start(server, folder, "--max-indexing-memory", "4GiB", "--max-indexing-threads", str(cores))
     guard = tied(process.pid)
     try:
-        if not client.ask("GET", "/indexes")["total"]:
-            create(client, index_settings(plan))
-        else:
-            client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(index_settings(plan)))["taskUid"])
+        configure(client, plan)
         run.watch(process, client.port, 1_000_000)
         load(process, client, files)
         run.note("all can be searched")
@@ -178,8 +178,8 @@ def loaded(server, about, work, plan, files, cores, expected):
         run.save()
         guard.kill(), guard.communicate()
         stop(process)
-    write(known, json.dumps(found))
     write(work / "load.txt", told_load(found, run.state, len(files), sum(map(os.path.getsize, files)), cores) + "\n")
+    write(known, json.dumps(found))
     print((work / "load.txt").read_text(), flush=True)
 
 

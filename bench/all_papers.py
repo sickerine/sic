@@ -12,6 +12,7 @@ files say little about all of them. With 5 it's 93 million papers with the same 
 Files of the snapshot that are in the FOLDER of --files aren't downloaded; with --keep those that are stay there. It has to be on the disk of WORK/papers.
 
 --sorted loads the papers as subject_order/sort.py left them in a FOLDER, in the order it gave them, and downloads nothing. That has to be done with the same --every.
+For the full snapshot it sends two sorted files together, about 200,000 papers. A sample keeps the sorter's file sizes.
 
 After each group it notes how many papers are in segments of 1.5 million and more, and how many of them sic learned from: that should be all. It stops
 when sic broke down, since it doesn't learn again before it's started anew.
@@ -31,9 +32,9 @@ from pathlib import Path
 
 # A process that's started from here also has the folder conformance in its path, with another large.py.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bench import create, disk, start, stop
-from grow import Run, load, numbered, taken
-from large import NEW, OPENALEX, index_settings, program, short, tied, told_load, write, written
+from bench import disk, start, stop, to_merge
+from grow import Run, load, numbered, taken, write
+from large import NEW, OPENALEX, configure, program, short, tied, told_load, written
 from openalex import PLACE, chosen, dealt
 
 GROUP = 7_500_000_000
@@ -57,6 +58,23 @@ def counted(files):
 
 def packed(files):
     return sum(f["meta"]["content_length"] for f in files)
+
+
+def pairs(files):
+    """Keep the order and the group boundaries. The last upload of a group can be a single file."""
+    out = []
+    for i in range(0, len(files), 2):
+        pair = files[i:i + 2]
+        out.append({"meta": {"record_count": counted(pair), "content_length": packed(pair)},
+                    "pieces": [piece for f in pair for piece in f["pieces"]]})
+    return out
+
+
+def check_uploads(tasks, groups):
+    for group in groups:
+        for name in group:
+            if tasks.get(name, {}).get("status") != "succeeded":
+                raise SystemExit(f"no successful task for upload: {name}")
 
 
 def gather(group, out, folder):
@@ -139,31 +157,33 @@ def main():
     picked, (server, known) = chosen(listed, a.every), program(a.sic, work)
     if a.sorted:
         plan = json.loads((a.sorted / "plan.json").read_text())
-        if counted(plan["files"]) != counted(picked):
+        if sorted(plan["order"]) != list(range(len(plan["files"]))) or counted(plan["files"]) != counted(picked):
             raise SystemExit("other papers were sorted than these: --every has to be the same")
         picked = [plan["files"][i] for i in plan["order"]]
         for file in a.sorted.glob("*.ndjson"):
             shutil.copy(file, sample)
     whole = groups(picked)
+    if a.sorted and not a.every:
+        whole = [pairs(group) for group in whole]
     expected = counted(picked)
     names = [[f"{i:04}-{n:04}.ndjson.zst" for n in range(len(group))] if a.sorted else
              [f"{i:04}-{n:04}.ndjson.gz" for n in range(max(1, counted(group) // 100_000))] for i, group in enumerate(whole)]
     print(f"snapshot of {listed['date']}: {sum(map(len, whole)):,} files, {sum(map(counted, whole)):,} records, "
           f"{sum(map(packed, whole)) / 1e9:.1f} GB packed, {len(whole)} groups", flush=True)
     rested = store / "at-rest.json"
-    if rested.exists():
+    if rested.exists() and (work / "load.txt").exists():
         saved = json.loads(rested.read_text())
         if saved["documents"] != expected or saved.get("succeeded") != sum(map(len, names)):
             raise SystemExit("the saved load doesn't account for every file and paper")
-    if not rested.exists():
+    else:
         run = Run(str(store))
         state = run.state
         for name in ("starts", "loaded", "files", "packed"):
             state.setdefault(name, 0)
         state["starts"] += 1
-        # What's here of a group that's in the store already would never be deleted.
+        # A power cut can leave a sorted group with all its names but only part of its contents.
         for path in papers.iterdir():
-            if path.suffix == ".new" or int(path.name) < state["loaded"]:
+            if path.suffix == ".new" or int(path.name) < state["loaded"] or a.sorted:
                 shutil.rmtree(path)
         todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
         fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample, a.sorted and str(a.sorted.resolve())))
@@ -172,14 +192,12 @@ def main():
         try:
             fetching.start()
             guards.append(tied(-fetching.pid))
-            if not client.ask("GET", "/indexes")["total"]:
-                create(client, index_settings(OPENALEX))
+            configure(client, OPENALEX)
+            # Opening the store reclaims an interrupted join's files before the space check.
+            to_merge(client)
             run.watch(process, client.port, sys.maxsize)
             tasks = taken(client)
-            for group in names[:state["loaded"]]:
-                for name in group:
-                    if tasks.get(name, {}).get("status") != "succeeded":
-                        raise SystemExit(f"no successful task for an earlier upload: {name}")
+            check_uploads(tasks, names[:state["loaded"]])
             for i in range(state["loaded"], len(whole)):
                 if shutil.disk_usage(work).free < a.room * 1e9:
                     raise SystemExit(f"less than {a.room:.0f} GB left: {i} of {len(whole)} groups are loaded")
@@ -191,6 +209,10 @@ def main():
                 dealt_out = sorted(map(str, here.iterdir()), key=numbered)
                 if list(map(os.path.basename, dealt_out)) != names[i]:
                     raise SystemExit(f"group {i} has the wrong files")
+                if a.sorted:
+                    for path, file in zip(dealt_out, whole[i]):
+                        if os.path.getsize(path) != sum(size for _, _, size in file["pieces"]):
+                            raise SystemExit(f"{path} doesn't match the sorted plan")
                 load(process, client, dealt_out, tasks)
                 with run.lock:
                     state["loaded"], state["files"] = i + 1, state["files"] + len(dealt_out)
@@ -202,6 +224,7 @@ def main():
                 # Then sic packs all that comes like what it knows, until it's started anew.
                 if run.crashed or "Merging segments:" in (store / "log").read_text(errors="replace"):
                     raise SystemExit("sic broke down or couldn't join, and may have stopped learning: the same command goes on. WORK/store/log says more until then")
+            check_uploads(taken(client), names)
             run.note("all can be searched")
             guards.pop().communicate()
             fetching.join()
@@ -222,10 +245,10 @@ def main():
                 guard.communicate()
             guards[0].kill(), guards[0].communicate()
             stop(process)
-        write(rested, json.dumps(found))
         write(work / "load.txt", told_load(found, state, state["files"], state["packed"], cores) + f"\n\nat rest, for the whole snapshot by the bytes of its files: {found['bytes'] * of_all / 1e9:.0f} GB\n"
             f"learned from {found['learned_from'] / 1e6:.1f} of {found['in_large'] / 1e6:.1f} million papers in large segments, {found['models']} models\n"
             f"all {found['succeeded']:,} uploads succeeded, {count:,} papers as expected, no join pending\n")
+        write(rested, json.dumps(found))
     print((work / "load.txt").read_text(), flush=True)
 
 
