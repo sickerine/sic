@@ -53,7 +53,7 @@ def pick(records):
     return picked, n
 
 
-def deal(out, i, file, shards):
+def deal(out, i, file, shards, level=6):
     """Downloads a file and packs its records, some for each packed file. Tells which piece is for which file, and its length."""
     raw = f"{out}/{i}.part"
     for left in (2, 1, 0):
@@ -69,7 +69,7 @@ def deal(out, i, file, shards):
         def write():
             for n, part in enumerate(parts):
                 if part:
-                    pieces.append((n, f.write(gzip.compress("".join(part).encode("utf-8", "surrogatepass"), 6, mtime=0))))
+                    pieces.append((n, f.write(gzip.compress("".join(part).encode("utf-8", "surrogatepass"), level, mtime=0))))
                     part.clear()
 
         for n, line in enumerate(lines, 1):
@@ -77,15 +77,21 @@ def deal(out, i, file, shards):
             if n % 40_000 == 0:
                 write()
         write()
+    if n != file["meta"]["record_count"]:
+        raise OSError(f"{file['url']} has {n:,} records instead of {file['meta']['record_count']:,}")
     os.remove(raw)
     return pieces
 
 
 def sample(records, out, processes):
+    dealt(*pick(records), out, processes)
+
+
+def dealt(files, n, out, processes, level=6):
+    """Downloads files with n records together and deals these out to packed files of about 100,000."""
     os.makedirs(out)
-    files, n = pick(records)
     with concurrent.futures.ProcessPoolExecutor(processes) as pool:
-        jobs = [pool.submit(deal, out, i, f, max(1, n // 100_000)) for i, f in enumerate(files)]
+        jobs = [pool.submit(deal, out, i, f, max(1, n // 100_000), level) for i, f in enumerate(files)]
         # Joined in the order the files were picked in, so that the same sample has its records in the same order each time.
         for i, job in enumerate(jobs):
             pieces = job.result()

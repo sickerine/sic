@@ -124,10 +124,10 @@ def written(process):
     return {name: found[name] for name in ("write_bytes", "wchar")}
 
 
-def told_load(found, state, files, cores):
+def told_load(found, state, files, packed, cores):
     marks, count = state["marks"], found["documents"]
     ready, rest = (next(m for m in reversed(marks) if m.get("what") == what) for what in ("all can be searched", "at rest"))
-    lines = [f"sic {found['written by']} loads {count:,} papers from {len(files)} files ({sum(map(os.path.getsize, files)) / 1e9:.1f} GB packed) with {cores} cores; {processor()}", "",
+    lines = [f"sic {found['written by']} loads {count:,} papers from {files:,} files ({packed / 1e9:.1f} GB packed) with {cores} cores; {processor()}", "",
              f"until all can be searched  {ready['seconds']:,.0f} s, {ready['cpu_seconds']:,.0f} s of processors",
              f"until it's at rest         {rest['seconds']:,.0f} s, {rest['cpu_seconds']:,.0f} s of processors",
              f"most memory (heap, stacks) {state['most']['memory_bytes'] / 1e9:.2f} GB",
@@ -173,7 +173,7 @@ def loaded(server, about, work, plan, files, cores):
         guard.kill(), guard.communicate()
         stop(process)
     write(known, json.dumps(found))
-    write(work / "load.txt", told_load(found, run.state, files, cores) + "\n")
+    write(work / "load.txt", told_load(found, run.state, len(files), sum(map(os.path.getsize, files)), cores) + "\n")
     print((work / "load.txt").read_text(), flush=True)
 
 
