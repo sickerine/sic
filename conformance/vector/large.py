@@ -49,8 +49,8 @@ class Plan:
             titles = [json.loads(line)[:60] for line, _ in zip(f, range(110_000))]
         r.shuffle(titles)
         self.asked, titles = titles[:60], iter(titles[60:])
-        # Few documents first, as the shared table of the built-in model is made of them.
-        before, after = ([30, 3000, 3000, 3500], [600, 300]) if kind == "builtIn" else ([62_000, 16_000], [9000, 5000])
+        # Few documents first, as the shared table of the built-in model is made of them. After smaller uploads than these no new segment gets lists of its own.
+        before, after = ([30, 3000, 3000, 3500], [1500, 900]) if kind == "builtIn" else ([62_000, 16_000], [9000, 5000])
         self.centers = unit(self.numbers.normal(size=(300, WIDTH[kind])))
         self.questions = self.near(60) if kind == "userProvided" else None
         now, self.first, self.more, self.states = {}, [], [], []
