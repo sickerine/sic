@@ -1,7 +1,9 @@
 """Checks that a server ends when it's told to, whatever it's doing and whichever of its two processes is told, that
-nothing is missing after the next start, and which breakdowns end it for good."""
+nothing is missing after the next start, which breakdowns end it for good, and what it doesn't try again."""
 import argparse
+import glob
 import http.client
+import json
 import os
 import random
 import select
@@ -108,6 +110,60 @@ def broken_down(binary, folder):
         assert (times, code) == ((12, None) if lasts else (5, 128 + signal.SIGKILL)), f"{what}: broke down {times} times, ended with {code}"
         engine.stop()
         print(f"{what}: {'goes on after' if lasts else 'ended after'} {times} breakdowns")
+
+
+def wait_until(what, done):
+    until = time.monotonic() + 30
+    while not done():
+        assert time.monotonic() < until, what
+        time.sleep(0.0005)
+
+
+def learns(folder):
+    """How often in a row a server has begun to learn how to pack the documents of its first index, or 0 if it isn't at it."""
+    try:
+        with open(f"{folder}/data/indexes/0/joining") as file:
+            note = json.load(file)
+            return note["tries"] if 0 in note["now"] else 0
+    except FileNotFoundError:
+        return 0
+
+
+def ended_while_it_learns(binary, folder):
+    """At rest a server learns to pack its documents. If it's killed then, and its parent too, the next one tries again, but not
+    for ever. If it's told to end that's no try."""
+    rng = random.Random(1)
+    papers = [{"id": i, "text": " ".join(f"{rng.getrandbits(40):x}" for _ in range(400))} for i in range(2000)]
+    for story, packs in (("TERM", "KILL"), True), (("KILL", "TERM", "KILL", "KILL"), False):
+        home = tempfile.mkdtemp(dir=folder)
+        engine = Engine(binary, home)
+        for first in range(0, len(papers), 200):
+            Client(engine).call("POST", "/indexes/docs/documents?primaryKey=id", papers[first:first + 200], 202)
+        kills = 0
+        for end in story:
+            child = child_of(engine.process)
+            wait_until(f"{story}: doesn't learn before {end}", lambda: learns(home) == kills + 1)
+            if end == "TERM":
+                ends("TERM while it learns", engine.process, lambda _: engine.process.terminate(), 0)
+                assert not learns(home), "TERM while it learns: left like a breakdown"
+            else:
+                kills += 1
+                engine.process.kill()
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                wait_until("a killed server is still there", lambda: not runs(child))
+            engine.stop()
+            engine = Engine(binary, home)
+            Client(engine).call("POST", "/indexes/docs/search", {}, 200)
+        told = lambda: "times while it learned" in engine.log()
+        models = lambda: glob.glob(f"{home}/data/indexes/0/*.part")
+        wait_until(f"{story}: neither learns nor says why not", lambda: models() or told())
+        assert bool(models()) == packs and told() != packs, story
+        wait_until(f"{story}: segments aren't joined", lambda: len(glob.glob(f"{home}/data/indexes/0/*.seg")) == 1)
+        engine.stop()
+        print(f"{', '.join(story)} while it learns: {'learns after that' if packs else 'gives up learning, and joins segments'}")
 
 
 def start(binary, folder, *options):
@@ -298,6 +354,6 @@ if __name__ == "__main__":
     binary = os.path.abspath(options.server)
     print("seed", options.seed)
     with tempfile.TemporaryDirectory() as root:
-        for check in unreadable_key, opening_one, one_with_tls, open_servers, broken_down:
+        for check in unreadable_key, opening_one, one_with_tls, open_servers, broken_down, ended_while_it_learns:
             check(binary, tempfile.mkdtemp(dir=root))
         long_starts(binary, root, options.seed, options.older and os.path.abspath(options.older), options.documents)
