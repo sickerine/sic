@@ -135,9 +135,11 @@ def told_load(found, state, files, packed, cores):
              f"written to the disk        {state['write_bytes'] / 1e9:.1f} GB, and {state['wchar'] / 1e9:.1f} GB to files",
              f"the store at rest          {found['bytes'] / 1e9:.2f} GB, {found['bytes'] / count:.0f} bytes a paper, {found['segments']} segments",
              f"servers started            {state['starts']}, crashes {state['crashes']}" + (" (what was written before a stop may be missing)" if state["starts"] > 1 else ""),
-             "", "million papers, seconds, seconds of processors, GB of memory since the line before"]
+             "", "million papers, seconds, seconds of processors, GB of memory since the line before, GB on disk, segments"
+              + (", GB on disk for the whole snapshot" if any("of_all" in m for m in marks) else "")]
     step = max(1, len(marks) // 12)
-    lines += [f"{m['documents'] / 1e6:6.1f} {m['seconds']:8,.0f} {m['cpu_seconds']:8,.0f} {m['most'].get('memory_bytes', 0) / 1e9:6.2f}" for m in marks[step - 1::step]]
+    lines += [f"{m['documents'] / 1e6:6.1f} {m['seconds']:8,.0f} {m['cpu_seconds']:8,.0f} {m['most'].get('memory_bytes', 0) / 1e9:6.2f} {m['disk_bytes'] / 1e9:7.1f} {m['segments']:5}"
+              + (f" {m['disk_bytes'] * m['of_all'] / 1e9:7.0f}" if "of_all" in m else "") for m in marks[step - 1::step]]
     return "\n".join(lines)
 
 

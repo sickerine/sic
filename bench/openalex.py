@@ -53,10 +53,13 @@ def pick(records):
     return picked, n
 
 
-def deal(out, i, file, shards, level=6):
-    """Downloads a file and packs its records, some for each packed file. Tells which piece is for which file, and its length."""
+def deal(out, i, file, shards, level=6, kept=None, keep=False):
+    """Downloads a file and packs its records, some for each packed file. Tells which piece is for which file, and its length.
+    A file that's in the folder `kept` isn't downloaded, and with `keep` those that are come there."""
     raw = f"{out}/{i}.part"
-    for left in (2, 1, 0):
+    known = kept and os.path.join(kept, file["url"].split("/works/")[1].replace("/", "_"))
+    here = known if known and os.path.exists(known) else raw
+    for left in (2, 1, 0) if here == raw else ():
         try:
             urllib.request.urlretrieve(file["url"].replace("s3://openalex/", PLACE).replace("=", "%3D"), raw)
             break
@@ -64,7 +67,7 @@ def deal(out, i, file, shards, level=6):
             if not left:
                 raise
     chance, parts, pieces = random.Random(i), [[] for _ in range(shards)], []
-    with gzip.open(raw) as lines, open(f"{out}/{i}.pieces", "wb") as f:
+    with gzip.open(here) as lines, open(f"{out}/{i}.pieces", "wb") as f:
 
         def write():
             for n, part in enumerate(parts):
@@ -79,7 +82,8 @@ def deal(out, i, file, shards, level=6):
         write()
     if n != file["meta"]["record_count"]:
         raise OSError(f"{file['url']} has {n:,} records instead of {file['meta']['record_count']:,}")
-    os.remove(raw)
+    if here == raw:
+        os.replace(raw, known) if keep else os.remove(raw)
     return pieces
 
 
@@ -87,11 +91,11 @@ def sample(records, out, processes):
     dealt(*pick(records), out, processes)
 
 
-def dealt(files, n, out, processes, level=6):
-    """Downloads files with n records together and deals these out to packed files of about 100,000."""
+def dealt(files, n, out, processes, level=6, kept=None, keep=False):
+    """Downloads files with n records together and deals these out to packed files of about 100,000. See `deal` for kept files."""
     os.makedirs(out)
     with concurrent.futures.ProcessPoolExecutor(processes) as pool:
-        jobs = [pool.submit(deal, out, i, f, max(1, n // 100_000), level) for i, f in enumerate(files)]
+        jobs = [pool.submit(deal, out, i, f, max(1, n // 100_000), level, kept, keep) for i, f in enumerate(files)]
         # Joined in the order the files were picked in, so that the same sample has its records in the same order each time.
         for i, job in enumerate(jobs):
             pieces = job.result()

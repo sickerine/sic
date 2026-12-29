@@ -143,14 +143,14 @@ class Run:
         self.save()
         print(json.dumps(line), flush=True)
 
-    def note(self, what, moment=None):
+    def note(self, what, moment=None, **more):
         """A mark for right now, or for a moment since which nothing happened."""
         with self.lock:
             self.look()
             self.measure()
             if moment:
                 self.state["seconds"] = round(self.before[0] + moment - self.began, 1)
-            self.mark(what=what)
+            self.mark(what=what, **more)
 
     def end(self):
         self.over.set()
@@ -215,7 +215,7 @@ def load(process, client, files):
     check()
 
 
-def ask(port, bodies, seconds, gate, results):
+def ask(port, bodies, seconds, gate, results, place):
     """One client: how long each question took, and what it found."""
     took, hits, refused = [], [], None
     try:
@@ -228,20 +228,20 @@ def ask(port, bodies, seconds, gate, results):
             began = clock()
             if began > end:
                 break
-            data = client.send("POST", "/indexes/docs/search", text)
+            data = client.send("POST", f"/indexes/docs/{place}", text)
             took.append(((clock() - began) * 1000, text))
-            hits.append(json.loads(data)["estimatedTotalHits"])
+            hits.append(json.loads(data).get("estimatedTotalHits", 0))
     except (SystemExit, Exception) as e:
         refused = str(e) or type(e).__name__
         gate.abort()
     results.put((took, hits, refused))
 
 
-def together(port, bodies, clients, seconds):
-    """The questions, shared out between so many clients that all begin at once."""
+def together(port, bodies, clients, seconds, place="search"):
+    """The questions, shared out between so many clients that all begin at once. `place` can be `ask` instead."""
     clients = min(clients, len(bodies))
     gate, results = multiprocessing.Barrier(clients), multiprocessing.Queue()
-    running = [multiprocessing.Process(target=ask, args=(port, bodies[i::clients], seconds, gate, results)) for i in range(clients)]
+    running = [multiprocessing.Process(target=ask, args=(port, bodies[i::clients], seconds, gate, results, place)) for i in range(clients)]
     [c.start() for c in running]
     found = [results.get() for _ in running]
     [c.join() for c in running]
