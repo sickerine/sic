@@ -80,6 +80,7 @@ fn Pool.load(mut pool: Pool, p: Plan, disk: sic.index.Snapshot, w: sic.index.Win
 // spellings still compete for proximity, field and position.
 fn Plan.spellings(p: Plan, count: u64, unique: Option<Path>, all: bool) -> Plan {
     let result = Plan { count, together: p.together.clone(), pruned: true }
+    let taken: Vec<u64> = []
     for i in 0..p.terms.len() {
         let t: view Term = p.terms[i]
         if unique is .Some(path) {
@@ -97,6 +98,8 @@ fn Plan.spellings(p: Plan, count: u64, unique: Option<Path>, all: bool) -> Plan 
             for slot in f.words {
                 if slot == GAP { slots.push(GAP); continue }
                 slots.push(result.words.len())
+                result.same.push(taken.index_of(slot) ?? taken.len())
+                taken.push(slot)
                 result.words.push(p.words[slot].clone())
                 result.cursors.push(p.cursors[slot].clone())
             }
@@ -104,8 +107,33 @@ fn Plan.spellings(p: Plan, count: u64, unique: Option<Path>, all: bool) -> Plan 
         }
         result.terms.push(term)
     }
+    if [i for i in 0..result.same.len() if result.same[i] != i].is_empty() { result.same.clear() }
     result.list_uses()
     result
+}
+
+// Whether two terms are the same words.
+priv fn Plan.alike(p: Plan, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let (left, right): (view Term, view Term) = (p.terms[a], p.terms[b])
+    if p.same.is_empty() || left.forms.len() != right.forms.len() { return false }
+    for i in 0..left.forms.len() {
+        let (f, g): (view Form, view Form) = (left.forms[i], right.forms[i])
+        if f.words.len() != 1 || g.words.len() != 1 || p.same[f.words[0]] != p.same[g.words[0]] { return false }
+    }
+    true
+}
+
+// So many of the first terms have every two that follow each other. If the same come again they're as near as before.
+priv fn Plan.different(p: Plan) -> u64 {
+    if p.same.is_empty() { return p.count }
+    let most = 1u64
+    for i in 1..p.count {
+        let known = false
+        for j in 1..i { if p.alike(j - 1, i - 1) && p.alike(j, i) && (p.terms[j - 1].end == p.terms[j].start) == (p.terms[i - 1].end == p.terms[i].start) { known = true; break } }
+        if !known { most = i + 1 }
+    }
+    most
 }
 
 // Trying the best field and position first pays for a common opening
@@ -352,8 +380,39 @@ fn Places.read(mut x: Places, p: Plan, disk: sic.index.Snapshot, w: sic.index.Wi
         x.clear(count)
         sic.filter.push_documents(bits, w, mut x.ids)
     } else { x.clear(65536) }
+    // What's in the list of a word that comes again, by row, and for each word where that begins here and in `positions`.
+    let (lines, begins) = (Vec.new<u32>(), Vec.new<(u64, u64, u64)>())
     for i in 0..std.num.min(end, p.cursors.len()) {
         if stop() { return false }
+        if !p.same.is_empty() {
+            let first = p.same[i]
+            if first != i {
+                begins.push((0, 0, 0))
+                let (line, from, count) = begins[first]
+                for j in 0..count { x.add(lines[line + j].to_u64(), i, x.positions[from + j].at) }
+                continue
+            }
+            if p.same[i + 1..].any({ x => x == i }) {
+                let (line, from) = (lines.len(), x.positions.len())
+                let done = if combined {
+                    p.cursors[i].combined(disk, w, bits, stop) { id, at =>
+                        let row = row_number(rank, bits, (id - w.start).to_u64())
+                        lines.push(row.to_u32())
+                        x.add(row, i, at)
+                    }
+                } else {
+                    p.cursors[i].filtered_until(disk, w, bits, stop) { id, _, field, at =>
+                        let row = row_number(rank, bits, (id - w.start).to_u64())
+                        lines.push(row.to_u32())
+                        x.add(row, i, (field.to_u32() << 16) | at.to_u32())
+                    }
+                }
+                if !done { return false }
+                begins.push((line, from, x.positions.len() - from))
+                continue
+            }
+            begins.push((0, 0, 0))
+        }
         if combined {
             let done = p.cursors[i].combined(disk, w, bits, stop) { id, at => x.add(row_number(rank, bits, (id - w.start).to_u64()), i, at) }
             if !done { return false }
@@ -541,9 +600,45 @@ fn Places.adjacent(x: Places, p: Plan, bits: [u64], limit: u64, count: u64) -> V
 priv fn Plan.within(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, limit: u64, mut bits: Vec<u64>,
     order: [(u64, u64)], primary: Option<u16> = .None) {
     let sums = Vec.filled<u8>(65536, 0)
-    for (_, i) in order {
+    for n in 0..order.len {
+        let i = order[n].1
         if primary.is_some() && i + 1 == p.count { continue }
+        // The places of a word that comes again are gone through once for all of them.
+        if order[..n].any({ x => p.alike(x.1, i) && !(primary.is_some() && x.1 + 1 == p.count) }) { continue }
+        let all = [x.1 for x in order[n..] if p.alike(x.1, i) && !(primary.is_some() && x.1 + 1 == p.count)]
         let t: view Term = p.terms[i]
+        if all.len() > 1 {
+            let costs = [[position_cost(p.terms[m], at).to_u8() for at in 0..64] for m in all]
+            let least = [Vec.filled<u8>(65536, std.u8.MAX) for _ in all]
+            let best: Vec<u64> = if primary.is_some() { Vec.filled<u64>(bits.len(), 0) } else { [] }
+            for f in t.forms {
+                // Far from the beginning the next ones often cost the same.
+                let (far, prices) = (GAP, Vec.filled<u8>(all.len(), 0))
+                p.cursors[f.words[0]].filtered(disk, w, bits) { id, _, field, at =>
+                    let row = (id - w.start).to_u64()
+                    if primary is .Some(first) && field == first { best[row >> 6] |= 1u64 << (row & 63) }
+                    if at < 64 { for m in 0..all.len() { least[m][row] = std.num.min(least[m][row], costs[m][at.to_u64()]) }; return }
+                    if bucket(at.to_u64()) != far {
+                        far = bucket(at.to_u64())
+                        for m in 0..all.len() { prices[m] = position_cost(p.terms[all[m]], far).to_u8() }
+                    }
+                    for m in 0..all.len() { least[m][row] = std.num.min(least[m][row], prices[m]) }
+                }
+            }
+            for j in 0..bits.len() {
+                if primary.is_some() { bits[j] &= best[j] }
+                let mask = bits[j]
+                while mask != 0 {
+                    let bit = mask.trailing_zeros()
+                    mask &= mask - 1
+                    let sum = sums[64 * j + bit].to_u64()
+                    for some in least { sum += some[64 * j + bit].to_u64() }
+                    if sum > limit { bits[j] &= ~(1u64 << bit) } else { sums[64 * j + bit] = sum.to_u8() }
+                }
+            }
+            if !bits.any({ x => x != 0 }) { break }
+            continue
+        }
         let costs = [position_cost(t, at).to_u8() for at in 0..64]
         let least = Vec.filled<u8>(65536, std.u8.MAX)
         let best: Vec<u64> = if primary.is_some() { Vec.filled<u64>(bits.len(), 0) } else { [] }
@@ -916,6 +1011,7 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let need_whole = false
     let check_pair = simple && p.count == 2 && start < job.order.len() && job.order[start] == "proximity" &&
         p.terms[0].end == p.terms[1].start && !settings.by_attribute
+    let different = if simple { p.different() } else { p.count }
     let consecutive = simple && start < job.order.len() && job.order[start] == "proximity" && !settings.by_attribute &&
         (p.count > 2 || check_pair && settings.fields.len() > 1)
     // A prefix summary can retrieve a few positions from the matching
@@ -1065,6 +1161,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         // The rows put off come first, and the rest of the window after them.
         let bits: Vec<u64> = if flush { [] } else { std.mem.replace(mut rest, []) }
         let narrow = false
+        // Whether only the words up to there are read, as the others are the same again.
+        let some_words = false
         if back {
             bits = std.mem.replace(mut later[looked].1, [])
             looked += 1
@@ -1162,6 +1260,8 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 if earlier_only { break }
                 if tested && t.first == 0 { continue }
                 if steps || (again || !known.is_empty() && !first) && !ranked { break }
+                // The same word again is in the same documents.
+                if simple && t.first > 1 && [j for j in 1..t.first if p.alike(j, t.first)].len() != 0 { continue }
                 let wait = partial && t.first + 1 == p.count && !stored
                 if need_position && !repeated && t.first == 1 && (tested || !wait) {
                     literal.second(p, disk, w, mut bits)
@@ -1291,12 +1391,13 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 rows.each(p, disk, w, rows.adjacent(p, some, GAP, p.count), true) { mut d => if d.together(p) { found += 1 } }
                 if found * 8 < need { top = Top {}; through = limit; break }
             }
-            if !rows.read(p, disk, w, bits, narrow, GAP, { => settings.over(job.start) }) { break }
+            some_words = narrow && different < p.count
+            if !rows.read(p, disk, w, bits, narrow, if some_words { p.terms[different].forms[0].words[0] } else { GAP }, { => settings.over(job.start) }) { break }
         }
         let remaining: Vec<u64> = []
         let wait = false
         if narrow {
-            let possible = rows.adjacent(p, bits, top.price(k, start, bound_position, literal_ties), p.count)
+            let possible = rows.adjacent(p, bits, top.price(k, start, bound_position, literal_ties), if some_words { different } else { p.count })
             let found = row_count(possible)
             wait = !first && !within && !back && known.is_empty() && later.len() < MANY_LATER && top.fills(start, k, found, scanned, disk.windows())
             if within { bits = move possible } else if first || wait || found + top.best.len() + top.more.len() >= k {
@@ -1305,6 +1406,11 @@ fn Search.contenders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             }
         }
         while true {
+            if some_words && bits.any({ x => x != 0 }) {
+                if !rows.read(p, disk, w, bits, narrow, GAP, { => settings.over(job.start) }) { expired = true; break }
+                let price = top.price(k, start, bound_position, literal_ties)
+                if price != GAP { bits = rows.adjacent(p, bits, price, p.count) }
+            }
             rows.each(p, disk, w, bits, narrow) { mut d =>
                 if expired || settings.due(s, job.start, mut work) { expired = true; return }
                 if need_whole && d.id > top.best[k - 1].doc && !literal.may_fill(s, d, shortest) { return }
