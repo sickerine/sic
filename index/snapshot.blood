@@ -6,6 +6,8 @@ namespace sic.index
 
 linear struct Pool {
     info: Manifest
+    // With removals, only this immutable copy holds the bits. The mappings carry a share while in use.
+    full: Option<Shared<Manifest>> = .None
     recent: Recent = Recent {}
     idle: Vec<Generation>
     old: Vec<Generation> = []
@@ -87,11 +89,30 @@ pub linear struct Snapshot {
     pub values_from: u64 = 8
 }
 
+fn release_rows(move full: Option<Shared<Manifest>>) {
+    if move full is .Some(x) { Shared.release(move x) }
+}
+
+// Keep one set of bits for all readers. A writer takes a private copy only when it needs a mutable generation.
+fn Pool.install(mut p: Pool, move state: Generation) {
+    if p.info.pieces.any({ x => !x.dead.is_empty() }) {
+        for x in mut state.info.pieces { x.dead = [] }
+        let original = std.mem.replace(mut p.info, state.info.clone())
+        release_rows(std.mem.replace(mut p.full, .Some(Shared.new(move original))))
+    }
+    p.idle.push_linear(move state)
+}
+
+fn Pool.with_rows<R>(p: Pool, f: (Manifest) -> R) -> R {
+    if p.full is .Some(x) { Shared.with(x) { m => f(m) } } else { f(p.info) }
+}
+
 fn drain(move idle: Vec<Generation>) needs { std.sys.Fs } { idle.drain_with { move state => Generation.close(move state) } }
 
 priv fn release(move pool: Shared<Mutex<Pool>>) needs { std.sys.Fs } {
     Shared.release_mutex_with(move pool) { move p =>
-        let Pool { idle, old, kept, checked, .. } = move p
+        let Pool { idle, old, kept, checked, full, .. } = move p
+        release_rows(move full)
         close_checked(move checked)
         drain(move idle)
         drain(move old)
@@ -111,10 +132,10 @@ pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { Error } {
     let state = Generation.open(dir, info.clone())?
     if exists { info.collect(dir, false) }
     let checked = state.checked()
-    let idle: Vec<Generation> = []
-    idle.push_linear(move state)
+    let pool = Pool { info, idle: [], checked }
+    pool.install(move state)
     Store {
-        dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked })
+        dir: dir.clone(), pool: Shared.new_mutex(move pool)
         writer: Shared.new_mutex(Carried {}), stops: Shared.new_atomic<u64>(0), holding: Holding.new()
     }
 }
@@ -154,29 +175,36 @@ pub fn Store.stop(s: Store) {
 
 fn Store.stopped(s: Store) -> u64 { Shared.with(s.stops) { word => word.load(.Acquire) } }
 
-fn Store.acquire(s: Store) -> Generation needs { std.sys.Fs } fails { Error } {
+fn Store.acquire(s: Store, reading: bool = false) -> Generation needs { std.sys.Fs } fails { Error } {
     let state = s.mapped()?
+    if !reading {
+        if std.mem.replace(mut state.full, .None) is .Some(full) {
+            Shared.with(full) { m => for i in 0..m.pieces.len() { state.info.pieces[i].dead = m.pieces[i].dead.clone() } }
+            Shared.release(move full)
+        }
+    }
     state.take_models()
     state
 }
 
 priv fn Store.mapped(s: Store) -> Generation needs { std.sys.Fs } fails { Error } {
     loop {
-        let pick: Result<Generation, (Generation, Manifest, Vec<Checked>)> = Shared.with_mutex(s.pool) { mut p =>
+        let pick: Result<Generation, (Generation, Manifest, Vec<Checked>, Option<Shared<Manifest>>)> = Shared.with_mutex(s.pool) { mut p =>
+            let full: Option<Shared<Manifest>> = match p.full { .Some(m) => .Some(m.share()), .None => .None }
             match try p.idle.pop_linear() {
-                .Ok(state) => .Ok(move state),
+                .Ok(state) => { release_rows(std.mem.replace(mut state.full, move full)); .Ok(move state) },
                 .Err(_) => {
                     let older = match try p.old.pop_linear() { .Ok(g) => move g, .Err(_) => Generation.none(s.dir) }
-                    .Err((move older, p.info.clone(), share_checked(p.checked)))
+                    .Err((move older, p.info.clone(), share_checked(p.checked), move full))
                 }
             }
         }
         match move pick {
             .Ok(state) => return move state,
-            .Err((older, info, checked)) => {
+            .Err((older, info, checked, full)) => {
                 defer close_checked(move checked)
                 let generation = info.generation
-                match try Generation.renew(move older, move info, checked) {
+                match try Generation.renew(move older, move info, checked, move full) {
                     .Ok(state) => return move state,
                     .Err(e) => {
                         // Publication may have unlinked a file before we got to map it.
@@ -190,7 +218,7 @@ priv fn Store.mapped(s: Store) -> Generation needs { std.sys.Fs } fails { Error 
 
 /// Holds the current view until Snapshot.close, without stopping writes.
 pub fn Store.snapshot(s: Store) -> Snapshot needs { std.sys.Fs } fails { Error } {
-    let state = s.acquire()?
+    let state = s.acquire(true)?
     Snapshot { pool: s.pool.share(), state, opened: Shared.new_mutex(Openings {}), hints: share_sink(s.hints), group_after: s.group_after }
 }
 
@@ -210,6 +238,8 @@ pub fn Snapshot.close(move s: Snapshot) needs { std.sys.Fs } {
 /// That's looked at the second time too: the index may have been made safe since the first, and that isn't a new generation.
 fn keep(pool: view Shared<Mutex<Pool>>, move state: Generation, clean: Option<u64> = .None) needs { std.sys.Fs } {
     leave_models(std.mem.replace(mut state.taken, []))
+    release_rows(std.mem.replace(mut state.full, .None))
+    for piece in mut state.info.pieces { piece.dead = [] }
     let back: Option<(Generation, u64, Vec<u64>, Vec<u64>, Vec<u64>)> = Shared.with_mutex(pool) { mut p =>
         let now = p.info.generation
         let late = state.held.any({ h => !p.checked.any({ c => c.id == h.id && c.held is .Some(_) }) })
@@ -349,7 +379,7 @@ pub fn Snapshot.distribution(s: Snapshot) -> Vec<(str, u64)> {
 pub fn Snapshot.bytes(s: Snapshot) -> u64 {
     let m = s.state.info
     let n = s.stored() + std.json.encode(m.settings).len() + std.json.encode(m.names).len() + 8 * m.counts.len()
-    for p in m.pieces { n += 64 + 8 * p.dead.len() }
+    for i in 0..m.pieces.len() { n += 64 + 8 * s.segment(i).removed().len() }
     n
 }
 
