@@ -8,7 +8,7 @@ medians of the rounds, in the order of the servers. The folders go below FOLDER,
 """
 import argparse, json, multiprocessing, os, shutil, signal, socket, statistics, subprocess, tempfile, time
 
-from bench import clock
+from bench import clock, free_port
 
 
 class Line:
@@ -40,9 +40,7 @@ class Server:
 
     def start(self):
         """Starts it and returns how long it took until it answered."""
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         began = clock()
         with open(f"{self.folder}/output", "ab") as out:
             self.process = subprocess.Popen([self.program, "--db-path", "data", "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics", "--log-level", "ERROR"],

@@ -62,11 +62,12 @@ Each failure is made as small as possible and written to a file, which `--replay
 ## Whole lives
 
     ./lives.py MEILISEARCH BINARY --seconds 600
+    ./lives.py MEILISEARCH BINARY --long 3000 --lives 3
     ./lives.py MEILISEARCH BINARY --replay FAILURE.json
     ./lives.py MEILISEARCH BINARY --guides
     ./lives.py MEILISEARCH BINARY --guides tenant_token settings
 
-`compare.py` tries every kind of search on one or two indexes. `lives.py` tries what happens to a server over time: both start empty and get the same long list of requests, with up to four indexes that are swapped, renamed and deleted, documents as JSON, lines and CSV, edits by function, settings before, between and after them, keys and tenant tokens, tasks that wait and are done together, restarts, `kill -9` while sic works, and starts from dumps and snapshots, also from each other's dumps. After each write it compares everything there is, with the numbers of tasks and batches, and in between whole answers. What it leaves out is listed at its top. It makes failures small as `compare.py` does, and says whether one of the two answers otherwise after a start from its own dump, which tells a fault of sic from a Meilisearch that contradicts itself.
+`compare.py` tries every kind of search on one or two indexes. `lives.py` tries what happens to a server over time: both start empty and get the same long list of requests, with up to four indexes that are swapped, renamed and deleted, documents as JSON, lines and CSV, edits by function, settings before, between and after them, keys and tenant tokens, tasks that wait and are done together, restarts, `kill -9` while sic works, and starts from dumps and snapshots, also from each other's dumps. After each write it compares everything there is, with the numbers of tasks and batches, and in between whole answers. What it leaves out is listed at its top. It makes failures small as `compare.py` does, and says whether one of the two answers otherwise after a start from its own dump, which tells a fault of sic from a Meilisearch that contradicts itself. With `--long 3000` a life has one index of about 3,000 documents, which 300 changes come to, and earlier searches are asked again after each.
 
 With `--guides` it goes through [guides.json](guides.json) instead, which isn't random: what Meilisearch's documentation tells people to do, with every value it names, the wrong ones too, and also twice, halfway, before something it needs, or with the names of older versions. `pages/` has the settings and searches that the pages show, the others are written for what the pages say in words. A guide is a list of steps as `--replay` takes them, so what's found elsewhere can be put there. What needs somebody else's server stays out: embedders that are asked for vectors, chats, exports and pages about Meilisearch Cloud.
 
@@ -83,6 +84,12 @@ It asks for more searches at once than may run and wait, and counts who is refus
     server/parked.py BINARY
 
 It holds up the disk while many more uploads wait for it than there are threads, plainly and with TLS. Nobody may hear of a task before it's safe, and everything else has to be answered meanwhile. Then some clients hang up, the disk refuses or is full, or the server is killed or stopped, after which everyone has to have heard of their own task and every task that was promised has to be there. It runs on Linux and needs `cc`, `openssl`, `unshare` and `nsenter`.
+
+## Searches while the index changes
+
+    filter/beside.py BINARY --seconds 60 --seed 1
+
+Six clients search with `distinct` while values move between documents, documents come and go, and two indexes change places or are made again. Every change leaves the same values in the index, so each has to come exactly once, whatever state a search sees. It finds a search that uses what was kept for another state. It needs nothing but the program, and works for Meilisearch too.
 
 ## Memory for joins
 
