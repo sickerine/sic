@@ -54,13 +54,12 @@ fn counted_fields(settings: Settings, q: Query, derived: bool) -> Option<Vec<u16
 fn Slots.word(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, i: u64, derived: bool, keep: bool = false) -> Vec<u64> {
     let k = if derived { 1u64 } else { 0 }
     if x.known[k][i].is_empty() {
-        let bits = if counted_fields(settings, q, derived) is .Some(some) {
-            // Only a joined ending with the same fields as in the bucket pass can share its saved windows.
-            if derived && i != x.ahead.slot && p.words[i].is_empty() && q.fields.is_some() && settings.exact.is_empty() {
-                x.ahead.read(p, i, disk, x.window, { => false }, .Some(some))
-            } else { p.cursors[i].fields_bitmap(disk, x.window, some) }
-        } else if !x.known[1 - k][i].is_empty() && counted_fields(settings, q, !derived).is_none() { x.known[1 - k][i].clone() }
-        else { x.ahead.read(p, i, disk, x.window) { => false } }
+        let fields = counted_fields(settings, q, derived)
+        // Only a joined ending in the same fields can share the bucket pass's saved windows.
+        let bits = if fields is .Some(some) && (!derived || i == x.ahead.slot || !p.words[i].is_empty() || fields != q.fields) {
+            p.cursors[i].fields_bitmap(disk, x.window, some)
+        } else if fields.is_none() && !x.known[1 - k][i].is_empty() && counted_fields(settings, q, !derived).is_none() { x.known[1 - k][i].clone() }
+        else { x.ahead.read(p, i, disk, x.window, { => false }, fields) }
         // Of thousands of words hardly any is asked for again.
         if !keep && !p.uses.is_empty() && p.uses[i].len() == 1 { return bits }
         x.known[k][i] = bits
@@ -145,7 +144,8 @@ priv fn together(spots: [u64], distance: u64, disk: sic.index.Snapshot, start: u
     }
 }
 
-/// The documents with a term in any of its forms, at least all `within` some.
+/// The documents with a term in any of its forms, at least all `within` some. Where words have to be next to each other their places are only
+/// compared in documents that none of the single words found.
 fn Slots.term(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, t: Term, within: [u64] = []) -> Vec<u64> {
     if t.quoted && t.forms.len() == 1 && t.forms[0].words.len() == 1 && q.fields.is_none() {
         let i = t.forms[0].words[0]
@@ -157,19 +157,28 @@ fn Slots.term(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Setting
     }
     let out = Vec.filled<u64>(1024, 0)
     let keeps = x.keeps && t.first == 0 && t.size == 1
-    for f in t.forms {
-        // Forms are in the order of their typos.
-        if keeps && f.edits != 0 {
-            x.plain = out.clone()
-            if x.only_plain { return out }
-            keeps = false
+    let plain: Vec<u64> = if keeps { Vec.filled<u64>(1024, 0) } else { [] }
+    for several in [false, true] {
+        for f in t.forms {
+            if (f.words.len() > 1) != several { continue }
+            // What a typo found can still have several words without one.
+            let own = keeps && f.edits == 0
+            if keeps && x.only_plain && !own { continue }
+            let missing: Vec<u64> = []
+            if several {
+                let had: [u64] = if own { plain } else { out }
+                missing = [if within.len == 0 { ~had[j] } else { within[j] & ~had[j] } for j in 0..1024]
+                if missing.all({ b => b == 0 }) {
+                    if keeps { continue }
+                    break
+                }
+            }
+            let bits = x.form(p, disk, settings, q, f, t.size > 1 || f.edits > 0, missing)
+            for j in 0..1024 { out[j] |= bits[j] }
+            if own { for j in 0..1024 { plain[j] |= bits[j] } }
         }
-        // Only what's left needs the places of several words compared.
-        let left: Vec<u64> = if f.words.len() < 2 { [] } else if within.is_empty() { [~out[j] for j in 0..1024] } else { [within[j] & ~out[j] for j in 0..1024] }
-        let bits = x.form(p, disk, settings, q, f, t.size > 1 || f.edits > 0, left)
-        for j in 0..1024 { out[j] |= bits[j] }
     }
-    if keeps { x.plain = out.clone() }
+    if keeps { x.plain = move plain }
     out
 }
 
@@ -245,6 +254,39 @@ fn narrowed<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, w: sic.index.W
     if !Source.allows(s, w, mut allowed) { return [] }
     for j in 0..allowed.len() { some[j] &= allowed[j] }
     some
+}
+
+/// Whether the rows of the first word come before the filter, as in [[Single.starts]]. If the first word may be missing they can't.
+fn Plan.lead<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot, q: Query) -> Lead {
+    if q.strategy != "last" && q.strategy != "all" { return Lead { words: false } }
+    let entries = 0u64
+    let slots = p.starting()
+    for i in slots { entries += p.cursors[i].df() }
+    Lead { words: !slots.is_empty() && slots.len() <= 64 && entries <= disk.windows() * 512 && waits(s, disk, entries) }
+}
+
+/// The lists that have every document with the first word, whichever way it's spelled, split or joined.
+priv fn Plan.starting(p: Plan) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in p.terms {
+        if t.first != 0 { continue }
+        for f in t.forms { if !out.contains(f.words[0]) { out.push(f.words[0]) } }
+        if out.len() > 64 { break }
+    }
+    out
+}
+
+/// Whether the filter finds something in a window, and what, or nothing in `bits` if that's all of it. No place of a word is read for it.
+/// Documents without the first word are left out if its rows come first.
+fn Plan.passing<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot, w: sic.index.Window, mut lead: Lead, mut bits: Vec<u64>) -> bool {
+    if !lead.words { return Source.allows(s, w, mut bits) }
+    if !reachable(s, disk, w) { return false }
+    let some = Vec.filled<u64>(1024, 0)
+    for i in p.starting() {
+        unite(mut some, p.cursors[i].bitmap(disk, w))
+    }
+    bits = narrowed(s, disk, w, move some, mut lead)
+    !bits.is_empty()
 }
 
 /// The windows that can have a document with all terms of one of these paths, without typos if they have to be `clean`. Only a path with a rare
@@ -385,23 +427,11 @@ fn found<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Setting
     all
 }
 
-/// If the first word as it was typed is in as many documents as may be told, no typo of it and no split can change the total, and they
-/// needn't be looked up. Then these are the first `k` with the word. Only where that word alone is enough to match, which it isn't
-/// with quoted words anywhere, as those always have to be there.
-fn typed<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, k: u64) -> Option<Vec<u32>> {
+/// Whether the first word as typed fills the count by itself. It can't settle the page, as an earlier document may have a join or a typo.
+priv fn fills<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed) -> bool {
     if parsed.parts.is_empty() || parsed.parts.any({ part => part.quoted }) || !parsed.negatives.is_empty() || settings.by_attribute || q.fields.is_some() ||
-        (q.strategy != "last" && parsed.parts.len() > 1) || !(Source.selection(s) is .All) { return .None }
-    let word = parsed.parts[0].words[0].clone()
-    if !disk.reaches(word, std.num.max(settings.maximum, k)) { return .None }
-    let list = disk.postings(word)
-    let ids: Vec<u32> = []
-    for n in 0..disk.windows() {
-        if ids.len() >= k { break }
-        let w = sic.index.Window.new(n)
-        sic.filter.push_documents(list.bitmap(disk, w), w, mut ids)
-    }
-    ids.truncate(k)
-    .Some(ids)
+        (q.strategy != "last" && parsed.parts.len() > 1) || !(Source.selection(s) is .All) { return false }
+    disk.reaches(parsed.parts[0].words[0], settings.maximum)
 }
 
 /// How many match, up to the cap, and the first `k` of them, for when there's no time left to rank. Counting goes by sets alone and
@@ -417,7 +447,10 @@ fn matches_typed<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings:
     let uncounted = q.uncounted && settings.over(start)
     if uncounted && !first { return (total, ids, plain) }
     let parsed = parse(Source.splitter(s), q, settings)
-    if windows == 0 && typed(s, disk, settings, q, parsed, k) is .Some(some) { return (settings.maximum, some.clone(), some) }
+    if windows == 0 && fills(s, disk, settings, q, parsed) {
+        if k == 0 { return (settings.maximum, [], []) }
+        total = settings.maximum
+    }
     let (job, paths) = finding(s, disk, settings, q, parsed, start)
     let x = Slots.through(job.plan)
     x.keeps = first

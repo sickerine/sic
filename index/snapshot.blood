@@ -27,6 +27,8 @@ linear struct Pool {
     records: Vec<std.bytes.Bytes> = []
     // What was committed last is part of a batch that the owner's log doesn't have yet.
     uncounted: bool = false
+    // The owner still serves readers from the pool this write started with.
+    separate: bool = false
     // Files of a large commit are safe, but only the log names them. Those that the manifest on disk names have to stay.
     large: bool = false
     // The generation of this state as the owner's log or a manifest that's safe has it, if one does. The next record builds on it.
@@ -52,6 +54,8 @@ pub linear struct Store {
     priv pool: Shared<Mutex<Pool>>
     priv writer: Shared<Mutex<Carried>>
     priv stops: Shared<std.sync.Atomic<u64>>
+    // What new columns take in memory, of this index and all others that share it.
+    priv holding: Shared<Mutex<Holding>>
     // Whether small commits are left to the owner's log.
     logged: bool = false
     hints: Option<std.sync.Sink<Upcoming>> = .None
@@ -80,11 +84,13 @@ pub linear struct Snapshot {
     /// Of two halves of a word that more rows have, the common rows aren't looked for ahead of the search. Tests set it lower.
     many: u64 = 32768
     group_after: u64
+    /// From how many windows on it can pay to look at the values of a sort before the words. Tests take fewer.
+    pub values_from: u64 = 8
 }
 
-fn drain(move idle: Vec<Generation>) { idle.drain_with { move state => Generation.close(move state) } }
+fn drain(move idle: Vec<Generation>) needs { std.sys.Fs } { idle.drain_with { move state => Generation.close(move state) } }
 
-priv fn release(move pool: Shared<Mutex<Pool>>) {
+priv fn release(move pool: Shared<Mutex<Pool>>) needs { std.sys.Fs } {
     Shared.release_mutex_with(move pool) { move p =>
         let Pool { idle, old, kept, checked, .. } = move p
         close_checked(move checked)
@@ -110,22 +116,36 @@ pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { Error } {
     idle.push_linear(move state)
     Store {
         dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked })
-        writer: Shared.new_mutex(Carried {}), stops: Shared.new_atomic<u64>(0)
+        writer: Shared.new_mutex(Carried {}), stops: Shared.new_atomic<u64>(0), holding: Holding.new()
     }
 }
 
 /// Gives another worker a handle on the same index.
 pub fn Store.share(s: Store) -> Store {
-    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), stops: s.stops.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
+    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), stops: s.stops.share(), holding: s.holding.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
+}
+
+/// Gives the sole writer of a logged index a separate pool for a change of settings.
+/// Keep the original for readers only until the log takes the batch or the writer gives it up.
+pub fn Store.separate(s: Store) -> Store {
+    let pool = Shared.with_mutex(s.pool) { mut p =>
+        Pool {
+            info: p.info.clone(), checked: share_checked(p.checked), idle: [], separate: true
+            behind: p.behind, saved: p.saved, named: p.named, unsynced: p.unsynced.clone(), lost: p.lost, failed: p.failed
+            unjoined: p.unjoined.clone(), large: p.large, told: p.told, records: p.records.clone()
+        }
+    }
+    Store { dir: s.dir.clone(), pool: Shared.new_mutex(move pool), writer: s.writer.share(), stops: s.stops.share(), holding: s.holding.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
 }
 
 /// Releases this handle. Readers can finish on their own snapshots.
-pub fn Store.close(move s: Store) {
-    let Store { pool, writer, stops, hints, .. } = move s
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { pool, writer, stops, holding, hints, .. } = move s
     drop_sink(move hints)
     release(move pool)
     Shared.release_mutex(move writer)
     Shared.release_atomic(move stops)
+    Shared.release_mutex(move holding)
 }
 
 /// Requests cancellation of a write in progress. A later write starts at the new counter.
@@ -176,7 +196,7 @@ pub fn Store.snapshot(s: Store) -> Snapshot needs { std.sys.Fs } fails { Error }
 }
 
 /// Returns current mappings to the pool or closes retired ones.
-pub fn Snapshot.close(move s: Snapshot) {
+pub fn Snapshot.close(move s: Snapshot) needs { std.sys.Fs } {
     let Snapshot { pool, state, opened, opening, hints, missing, .. } = move s
     Shared.release_mutex(move opening)
     Shared.release_atomic(move missing)
@@ -186,17 +206,21 @@ pub fn Snapshot.close(move s: Snapshot) {
     release(move pool)
 }
 
-/// Puts a set of mappings in the pool, without the files that are gone. It has none that are missing in generation `clean`.
-fn keep(pool: view Shared<Mutex<Pool>>, move state: Generation, clean: Option<u64> = .None) {
+/// Puts a set of mappings in the pool, without the files that are gone. It has none that are missing in generation `clean`. New columns
+/// that got a file since it was made have to come from there from now on, or their memory would stay taken for as long as it's here.
+/// That's looked at the second time too: the index may have been made safe since the first, and that isn't a new generation.
+fn keep(pool: view Shared<Mutex<Pool>>, move state: Generation, clean: Option<u64> = .None) needs { std.sys.Fs } {
     leave_models(std.mem.replace(mut state.taken, []))
-    let back: Option<(Generation, u64, Vec<u64>, Vec<u64>)> = Shared.with_mutex(pool) { mut p =>
+    let back: Option<(Generation, u64, Vec<u64>, Vec<u64>, Vec<u64>)> = Shared.with_mutex(pool) { mut p =>
         let now = p.info.generation
-        if state.info.generation == now { p.idle.push_linear(move state); .None }
-        else if clean == .Some(now) { p.old.push_linear(move state); .None }
-        else { .Some((move state, now, [x.id for x in p.info.pieces], [x.id for x in p.info.assets])) }
+        let late = state.held.any({ h => !p.checked.any({ c => c.id == h.id && c.held is .Some(_) }) })
+        if !late && state.info.generation == now { p.idle.push_linear(move state); .None }
+        else if !late && clean == .Some(now) { p.old.push_linear(move state); .None }
+        else { .Some((move state, now, [x.id for x in p.info.pieces], [x.id for x in p.info.assets], [c.id for c in p.checked if c.held is .Some(_)])) }
     }
-    let .Some((own, now, pieces, assets)) = move back else { return }
+    let .Some((own, now, pieces, assets, held)) = move back else { return }
     own.shed(pieces, assets)
+    if !own.let_go(held) { return Generation.close(move own) }
     keep(pool, move own, .Some(now))
 }
 

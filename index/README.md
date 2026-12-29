@@ -208,7 +208,7 @@ p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
 in byte order, up to 1,000 other words except for indexed prefixes (up to four bytes with at
-least 100 words). `prefix_postings` includes the exact word and avoids allocating the list of
+least 100 words outside exact-only fields). `prefix_postings` includes the exact word and avoids allocating the list of
 spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
 live documents containing the two words in order one position apart. In attribute mode
 it only requires both words to occur in one field. Counting stops at `limit`.
@@ -506,7 +506,11 @@ before writing. Returning false postpones the job. The estimate covers the large
 of the output with a new manifest and the unfinished segment with its temporary
 streams. Training uses the size of the new model. Both include a 10% allowance.
 Compression and other writers can still change what fits. A failed write or
-merge releases its unpublished files before returning `no_space_left_on_device`.
+`merge` releases its unpublished files before returning `no_space_left_on_device`.
+With `join_for`, a waiting batch can start as soon as the mappings and files are
+closed. The caller gives the temporary names in `Abandoned` to a disk worker to
+remove. If space runs short, the writer finishes that cleanup before trying again.
+The next open removes any temporary files left by a process exit.
 
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large
