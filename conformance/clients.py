@@ -2,15 +2,21 @@
 """Runs the test suites of Meilisearch's other clients and integrations against a program.
 
     clients.py PATH_TO_BINARY [CLIENT ...] [--out FOLDER]
+    clients.py --table FOLDER
 
 Without a client it runs all of them, one after the other. Each has a server of its own on port 7700,
 where some expect it, and runs in a container the way its authors run it, at a fixed commit. This
-needs Docker Desktop, whose containers reach a server that listens on this machine only. Sources
+needs Docker: Docker Desktop, whose containers reach a server that listens on this machine only, or
+Linux, where they share the machine's network. Sources
 come from GitHub, and what they need from the package servers of each language, into
 the folder that js.py uses and Docker volumes named sic-clients-*.
+
+--table prints the README's table from what was written to FOLDER/meilisearch and FOLDER/sic, with
+js.py's results in the folder javascript of each. The workflow clients.yml makes it for a nightly.
 """
 
 import argparse
+import json
 import os
 import re
 import socket
@@ -21,9 +27,10 @@ import time
 from pathlib import Path
 
 from engine import Engine
-from score import WORK, program
+from score import WORK, program, version
 
-PORT = 7700
+PORT, SECOND = 7700, 7701
+LINUX = sys.platform == "linux"
 NODE = {
     "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0", "COREPACK_HOME": "/cache/corepack", "CI": "1",
     "npm_config_store_dir": "/cache/store", "YARN_CACHE_FOLDER": "/cache/yarn",
@@ -121,6 +128,14 @@ CLIENTS = {
 }
 
 
+# In the order and with the names of the README.
+TITLES = {
+    "javascript": "JavaScript", "python": "Python", "php": "PHP", "ruby": "Ruby", "go": "Go", "java": "Java", "dotnet": ".NET",
+    "rust": "Rust", "swift": "Swift", "dart": "Dart", "cli": "command line", "instantsearch": "InstantSearch, autocomplete",
+    "rails": "Rails", "laravel": "Laravel Scout", "symfony": "Symfony",
+}
+
+
 def count(text):
     """How many tests passed, failed and were skipped, from what the suite printed."""
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
@@ -191,13 +206,14 @@ def run(binary, client, folder):
     ways = [(PORT, PORT)]
     try:
         if client == "dotnet":  # its second server, which nginx stands before
-            engines.append(Engine(binary, f"{folder}/second", *options))
-            ways.append((7701, engines[1].port))
+            engines.append(Engine(binary, f"{folder}/second", *options, port=SECOND if LINUX else None))
+            ways.append((SECOND, engines[1].port))
         ways = [f"socat tcp-listen:{here},fork,reuseaddr tcp:host.docker.internal:{there}" for here, there in ways]
         hosts = ["--add-host", "meilisearch:127.0.0.1", "--add-host", "nginx:127.0.0.1"]
-        network = ["--network", f"container:{name}"]
+        network = ["--network", "host", *hosts] if LINUX else ["--network", f"container:{name}"]
         quiet = {"stdout": subprocess.DEVNULL}
-        docker("run", "-d", "--rm", "--name", name, *hosts, "--entrypoint", "sh", "alpine/socat", "-c", " & ".join([*ways, "wait"]), **quiet)
+        if not LINUX:
+            docker("run", "-d", "--rm", "--name", name, *hosts, "--entrypoint", "sh", "alpine/socat", "-c", " & ".join([*ways, "wait"]), **quiet)
         if beside:
             (folder / "nginx.conf").write_text(NGINX)
             mount = ["-v", f"{folder}/nginx.conf:/etc/nginx/nginx.conf:ro"] if client == "dotnet" else []
@@ -212,12 +228,43 @@ def run(binary, client, folder):
             engine.stop()
 
 
+def table(folder):
+    """The README's table. Fails if a client wasn't tested with both servers, or with several versions of one."""
+    found, versions, missing = {}, {"meilisearch": set(), "sic": set()}, []
+    for client in TITLES:
+        for server, said in versions.items():
+            of = folder / server / ("javascript/results.json" if client == "javascript" else f"{client}.json")
+            result = json.loads(of.read_text()) if of.exists() else {"passed": 0}
+            if states := [*result.get("tests", {}).values()]:
+                result |= {state: states.count(state) for state in ("passed", "failed", "skipped")}
+            if not result["passed"]:
+                missing.append(f"{TITLES[client]} with {server}")
+                continue
+            said.add(result["version"])
+            found[client, server] = result
+    print("| Client | tests | pass with Meilisearch | pass with sic |\n|---|---:|---:|---:|")
+    for client, title in TITLES.items():
+        theirs, ours = found.get((client, "meilisearch")), found.get((client, "sic"))
+        tests = max((r["passed"] + r["failed"] for r in (theirs, ours) if r), default=0)
+        mark = "**" if theirs and ours and ours["passed"] >= theirs["passed"] else ""
+        print(f"| {title} | {tests:,} | {theirs['passed'] if theirs else 0:,} | {mark}{ours['passed'] if ours else 0:,}{mark} |")
+    print("\nWith " + " and ".join(", ".join(sorted(said)) or f"no {server}" for server, said in versions.items()) + f", {time.strftime('%Y-%m-%d')}.")
+    if missing:
+        print("\nNo result: " + ", ".join(missing))
+    sys.exit(bool(missing) or any(len(said) > 1 for said in versions.values()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("binary", type=Path)
+    parser.add_argument("binary", type=Path, nargs="?")
     parser.add_argument("clients", nargs="*", metavar="CLIENT", help=", ".join(CLIENTS))
     parser.add_argument("--out", type=Path, help="where to write what the suites print")
+    parser.add_argument("--table", type=Path, metavar="FOLDER", help="print the README's table instead")
     options = parser.parse_args()
+    if options.table:
+        table(options.table)
+    if not options.binary:
+        parser.error("which program?")
     if unknown := set(options.clients) - set(CLIENTS):
         parser.error(f"there's no {', '.join(sorted(unknown))}, only {', '.join(CLIENTS)}")
     binary = program(options.binary)
@@ -226,7 +273,9 @@ def main():
             sys.exit(f"something else listens on port {PORT}, which these tests need")
     out = options.out or WORK / "runs" / f"{time.strftime('%m%d-%H%M%S')}-clients-{os.getpid()}"
     out.mkdir(parents=True, exist_ok=True)
-    (WORK / "tmp").mkdir(exist_ok=True)
+    (WORK / "tmp").mkdir(parents=True, exist_ok=True)
+    said = version(binary)
+    print(said)
     print(f"{'':16}{'passed':>8}{'failed':>8}{'skipped':>8}{'seconds':>9}")
     broken = False
     for client in options.clients or CLIENTS:
@@ -236,6 +285,8 @@ def main():
         (out / f"{client}.txt").write_text(printed)
         passed, failed, skipped = count(printed)
         broken |= failed > 0 or not passed
+        result = {"version": said, "passed": passed, "failed": failed, "skipped": skipped}
+        (out / f"{client}.json").write_text(json.dumps(result))
         print(f"{client:16}{passed:8}{failed:8}{skipped:8}{time.monotonic() - started:9.0f}", flush=True)
     print(f"\n{out} has what each of them printed.")
     sys.exit(broken)
