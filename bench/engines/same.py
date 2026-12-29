@@ -92,9 +92,6 @@ class Copy(Ours):
         super(Ours, self).__init__("openalex", folder)
         self.command += options
 
-    def prepare(self):
-        pass
-
     def send(self, http, row, method, path, body):
         """Remembers which answers may have been cut short. Neither sic nor Meilisearch says that a search ran out of time, but then
         it took at least as long as the index allows. A whole answer that took as long counts too. /ask has no limit for words."""
@@ -149,7 +146,6 @@ class Copy(Ours):
             began = machine.now()
             self.http.ask("POST", "/indexes/docs/ask", {"q": "a", "wordForms": False})
             out["first question"] = machine.now() - began
-            out["its files"] = sum(size for path, size in machine.sizes(self.files()).items() if path.endswith(".ask"))
         keep(called, "settings", marked(self, {name: out}))
         self.stop()
 
