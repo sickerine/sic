@@ -16,7 +16,7 @@ Meilisearch's authors have switched off nine more (`#[ignore]`): `settings::vect
 
 [js-left-out.txt](js-left-out.txt) has the tests of the JavaScript SDK that need the Enterprise Edition, which the SDK's authors test with, and those that need a key for Voyage.
 
-Four tests of the Go SDK, those of `TestIndex_GetStats`, expect the few documents of an index to take 4,096 bytes, a page of Meilisearch's database on most machines. sic gives the size of its own files, 1,381 bytes there. (Meilisearch fails them too where a page has 16 KiB, as on a Mac.)
+Four tests of the Go SDK, those of `TestIndex_GetStats`, expect the few documents of an index to take 4,096 bytes, a page of Meilisearch's database on most machines. sic gives the size of its own files, about 1,500 bytes there. (Meilisearch fails them too where a page has 16 KiB, as on a Mac.)
 
 ## 2. Changed or not built
 
@@ -175,4 +175,9 @@ Lists that are sorted by time have another order then, such as rules in `dynamic
 
 ## Tests that fail when the server is quick
 
-Two tests of the JavaScript SDK named `Get task documents` add documents and then ask for them by the number of the task, which only works until the task is done. With its databases in memory sic is done before that, and they fail. On a disk they pass.
+Some tests of clients count on a task taking a while. sic is done sooner, and they fail, on some machines and disks and not on others. These did with sic nightly.1 on GitHub's Linux machines, where they pass with Meilisearch:
+
+- JavaScript: two named `Get task documents` add documents and then ask for them by the number of the task, which only works until the task is done.
+- Python: `test_wait_for_task_interval_custom` looks at a task every second and expects to have waited at least one. sic is done at the first look.
+- Ruby: four of `wait_for_task` expect to run out of time, one millisecond in two of them and a tenth of a second in the others.
+- Java: `testGetTasksInReverse` asks for the tasks since a moment, newest first and oldest first, and expects the same ones. Its client leaves out the fraction of the second, and an answer has 20 tasks. sic had done more than 20 in that second, so the newest 20 aren't the oldest 20.
