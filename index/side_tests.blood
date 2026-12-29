@@ -1,0 +1,223 @@
+namespace sic.index
+
+// Several segments whose words are too many for a join with 1 MiB to do in memory. In some the rows lie between each other's.
+priv fn fill_side(store: Store, mut all: std.OrderedMap<str, str>, mut r: std.rand.Rng, fields: u64, mixed: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let parts = 3 + r.below(3)
+    for part in 0..parts {
+        let b = Batch.new()
+        if part == 0 { b.settings = .Some(Settings { searchable: ["f0", "f1", "f2"][0..fields].to_vec() }) }
+        for i in 0..500 {
+            let id = if mixed && part > 0 && r.below(3) == 0 { r.below(part * 500) } else { part * 500 + i }
+            let text = std.bytes.Bytes.new()
+            // Documents come back with their fields in the order they were first seen, so the first one has all of them.
+            for f in 0..3 {
+                if r.below(4) == 0 && part + i > 0 { continue }
+                let words: Vec<str> = ["${["al", "be", "ca", "dor", "é", "fu"][r.below(6)]}${r.below(if r.below(3) == 0 { 6 } else { 4000 })}" for _ in 0..1 + r.below(30)]
+                // The word that's everywhere has so many places that they go to the file before it's over.
+                text.push_bytes(",\"f$f\":\"common ${std.text.join(words, " common ")}\"")
+            }
+            let json = "{\"id\":$id${text.view_of().to_str() ?? ""}}"
+            b.put(json)
+            all.insert("$id", json)
+        }
+        let _ = store.write(b, 1 << 30)?
+    }
+    if r.below(2) == 0 {
+        let b = Batch.new()
+        for _ in 0..150 {
+            let key = "${r.below(parts * 500)}"
+            b.delete(key)
+            let _ = all.remove(key)
+        }
+        let _ = store.write(b, 1 << 30)?
+    }
+}
+
+// The first document that isn't what was written, or an empty text.
+priv fn unlike(store: Store, all: std.OrderedMap<str, str>) -> str needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    for (key, json) in all.entries() {
+        let .Some(n) = s.number(key) else { return "${s.segments()} segments, ${s.len()} of ${all.len()}: $key is gone, was $json" }
+        let got = s.document(n)? ?? "nothing"
+        if got != json {
+            let at = 0u64
+            while at < std.num.min(got.len(), json.len()) && got.byte(at) == json.byte(at) { at += 1 }
+            return "$key at $n: ${got.len()} and ${json.len()} bytes, alike up to $at"
+        }
+    }
+    if s.len() == all.len() { "" } else { "${s.segments()} segments, ${s.len()} of ${all.len()}, but all are there" }
+}
+
+priv fn side_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let names: Vec<str> = [x.name.clone() for x in std.sys.Fs.list(dir) catch { e => fail io(e) }]
+    names.retain { x => x.contains("blood-tmp") }
+    names
+}
+
+priv fn only_segment(store: Store) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    assert s.segments() == 1
+    s.segment(0).file.to_vec()
+}
+
+test "whatever stops a join that puts words in a side file, nothing is lost or left over and the next one makes the same" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (fields, mixed, kills) = (1 + r.below(3), r.below(2) == 0, r.below(3) == 0)
+    let disk: Shared<Mutex<Illness>> = Illness.new(r.below(3), kills)
+    defer Shared.release_mutex(move disk)
+    provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+        let (start, never) = (r.next(), std.sync.WaitFlag.new())
+        defer std.sync.WaitFlag.close(move never)
+        // First without any trouble: with much memory, and with little. With more than that a model would be learned.
+        let (requests, asked) = (0u64, 0u64)
+        let want: Vec<Vec<u8>> = []
+        for memory in [16u64 << 20, 1 << 20] {
+            let x = std.rand.seeded(start)
+            let (dir, all): (str, std.OrderedMap<str, str>) = ("/easy$memory", std.OrderedMap.new())
+            let store = Store.open(dir)?
+            defer Store.close(move store)
+            fill_side(store, mut all, mut x, fields, mixed)?
+            requests = requests_of(disk)
+            asked = 0
+            let early = unlike(store, all)?
+            if early != "" { std.test.fail_msg("before any join: $early") }
+            while store.merge_if(memory, never, { _ => true }, { => asked += 1; false })? {}
+            requests = requests_of(disk) - requests
+            let late = unlike(store, all)?
+            if late != "" { std.test.fail_msg("joined with $memory: $late") }
+            want.push(only_segment(store)?)
+        }
+        assert want[0] == want[1]
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let failed = 0u64
+        {
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            let x = std.rand.seeded(start)
+            fill_side(store, mut all, mut x, fields, mixed)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            for round in 0..12 {
+                let way = round % 3
+                let used: u64 = 0
+                for d in ["/easy${16u64 << 20}", "/easy${1u64 << 20}", "/db"] { for f in std.sys.Fs.list(d)? { used += std.sys.Fs.stat("$d/${f.name}")?.len } }
+                if way == 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 + r.below(2 * want[0].len()) }) }
+                if way == 1 { fail_after(disk, 1 + r.below(requests)) }
+                let left = if way == 2 { r.below(asked) } else { std.u64.MAX }
+                let done = try store.merge_if(1 << 20, never, { _ => true }, { => if left == 0 { true } else { left -= 1; false } })
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if done is .Err(e) {
+                    failed += 1
+                    assert e.code == "io_error" || e.code == "no_space_left_on_device"
+                }
+                if Shared.with_mutex(disk, { mut d => d.killed }) { break }
+                heal(disk)
+                assert side_files("/db")?.is_empty()
+                assert stored(store, all)?
+                if done is .Ok(true) { break }
+            }
+        }
+        if kills || r.below(2) == 0 { cut_power(disk, r.next())? } else { heal(disk) }
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        assert stored(store, all)?
+        while store.merge(1 << 20)? {}
+        assert stored(store, all)?
+        assert side_files("/db")?.is_empty()
+        assert only_segment(store)? == want[0]
+    }
+}
+
+test "each write of a join that puts words in a side file may fail, and what the join leaves is right or as before" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (fields, mixed, start) = (1 + r.below(3), r.below(2) == 0, r.next())
+    let disk: Shared<Mutex<Illness>> = Illness.new()
+    defer Shared.release_mutex(move disk)
+    provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+        let never = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move never)
+        let want: Vec<u8> = []
+        let (at, failed, joined) = (0u64, 0u64, 0u64)
+        // The first join has much memory and no trouble. The others have little, so that they write to the side file often.
+        for turn in 0..40u64 {
+            let (all, x): (std.OrderedMap<str, str>, std.rand.Rng) = (std.OrderedMap.new(), std.rand.seeded(start))
+            let dir: str = "/db$turn"
+            let store = Store.open(dir)?
+            defer Store.close(move store)
+            fill_side(store, mut all, mut x, fields, mixed)?
+            let whole = false
+            while !whole {
+                let before = requests_of(disk)
+                if turn > 0 { at += 1; fail_after(disk, at) }
+                let done = try store.merge_if(if turn == 0 { 16 << 20 } else { 1 << 20 }, never, { _ => true }, { => false })
+                heal(disk)
+                match done {
+                    .Err(e) => {
+                        failed += 1
+                        if e.code != "io_error" { std.test.fail_msg("write $at: ${e.code}, ${e.message}") }
+                        if unlike(store, all)? != "" || !side_files(dir)?.is_empty() { std.test.fail_msg("write $at left something: ${unlike(store, all)?}") }
+                    },
+                    .Ok(some) => {
+                        assert some
+                        // With little memory several segments may be left. What they have wrong would stay wrong in the last one.
+                        while store.merge(16 << 20)? {}
+                        whole = true
+                        joined += 1
+                        if turn == 0 { want = only_segment(store)? }
+                        if only_segment(store)? != want { std.test.fail_msg("write $at was refused, and the join says nothing but is wrong") }
+                        if requests_of(disk) - before < at { assert failed > 5; return }
+                    },
+                }
+            }
+        }
+        std.test.fail_msg("$joined joins didn't mind a refused write, up to $at")
+    }
+}
+
+test "a join through the side file stores the same beginnings and rows as a join in memory" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let keys = ["al", "be", "ма", "pe"]
+        let n = 1280u64
+        let picked: Vec<str> = []
+        for memory in [16u64 << 20, 1 << 20] {
+            let r = std.rand.seeded(seed)
+            let dir = "db$memory"
+            let store = Store.open(dir)?
+            defer Store.close(move store)
+            store.group_after = 0
+            let rows: Vec<u64> = []
+            for half in 0..2 {
+                let batch = Batch.new()
+                for i in n * half / 2..n * (half + 1) / 2 {
+                    let k = r.below(keys.len())
+                    rows.push(k)
+                    // A literal of another beginning must never enter its extension set.
+                    let words = ["${keys[k]}${i + j * n}" for j in 0..14]
+                    let title = "${keys[(k + 1) % keys.len()]} ${std.text.join(words, " ")}"
+                    batch.put("{\"id\":$i,\"title\":\"$title\"}")
+                }
+                let _ = store.write(batch, 32 << 20)?
+            }
+            let before = store.snapshot()?
+            defer Snapshot.close(move before)
+            assert before.segments() == 2
+            let bytes = before.segment(0).words().len() + before.segment(1).words().len()
+            assert spill_words(bytes, memory) == (memory == 1 << 20)
+            assert store.merge(memory)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1
+            let kept: Vec<str> = []
+            for k in 0..keys.len() {
+                let p = s.prefix_postings(keys[k])
+                p.select(1)
+                if p.summarized() { kept.push(keys[k].clone()) }
+                let bits = p.bitmap(s, Window { start: 0, end: n })
+                for i in 0..n { assert (bits[i >> 6] >> (i & 63) & 1 != 0) == (rows[i] == k) }
+            }
+            assert !kept.is_empty() && kept.len() < keys.len()
+            if picked.is_empty() { picked = move kept } else { assert kept == picked }
+        }
+    }
+}

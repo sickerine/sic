@@ -448,9 +448,14 @@ can skip that work. Merges copy the live vector rows in document order.
 
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
-from a bounded sample. Smaller writes use the codec without a learned model. Once there is one,
-their segments are written with it, by a join or, if nothing is left to join, one by one. Only those of an index that can filter by
-`_geojson` stay as they are, for they are never joined.
+from a bounded sample. Smaller writes use the codec without a learned model. From 512 documents
+and 512 KB of them on, `merge` learns one if it may take its time (`full`, and `learn` is `.First`). Then their segments are
+written with it, by a join or, if nothing is left to join, one by one. Only those of an index that can filter by
+`_geojson` stay as they are, for they are never joined. `snapshot.learns(memory)`
+tells that learning is due, so that a caller can wait until nothing has been written for a moment. It takes seconds, but
+ends within a few hundredths of one when the flag is set. If the process ends meanwhile, however that comes, the next one tries
+again, but after three times in a row none does ([joining.blood](joining.blood)): learning may be what it's killed for. Segments
+are joined all the same.
 The immutable model file belongs to the generation and all its segments.
 
 A segment has a checksum of each 16 KB of it. A join compares all it copies and fails with
