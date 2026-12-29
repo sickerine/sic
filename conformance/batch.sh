@@ -64,7 +64,8 @@ compare() {
     everything) more=(--skip german);;
     marks) more=(--often attributesToHighlight,attributesToCrop,showMatchesPosition --skip german,_geojson);;
     federated) more=(--often federation,facetsByIndex,rankingScoreThreshold --skip $far);;
-    nested) more=(--nested) cases=$((cases / 5 + 1));; # Each with some thousand documents.
+    # Each has some thousand documents, so making a failure small takes long. The others are counted.
+    nested) more=(--nested --failures 8 --shrink 5) cases=$((cases / 5 + 1));;
     fields) more=(--often attributesToSearchOn,matchingStrategy --skip $far);;
     stop-words) more=(--often stopWords,separatorTokens,nonSeparatorTokens,dictionary --skip $far);;
   esac
