@@ -10,6 +10,7 @@
 #   RESULTS                       where the programs and the results stay, a few files: sic-conformance/batch in ~/.cache
 #   TMPDIR                        for databases, which are gone afterwards: a disk of the machine itself
 #   CORES                         how many cores to use, otherwise all. Each needs 1 to 2 GB of memory
+#   KINDS                         only these of the comparisons, such as "rivals fields"
 #   CASES                         how many cases a round of `random` has, 100. Fewer end sooner, for a trial
 #   MEILISEARCH_BINARY, SIC_BINARY    programs to take. Otherwise it downloads Meilisearch, and builds sic
 #   COMMIT                        which one this is, if there's neither git nor a commit that's checked out by its number
@@ -21,7 +22,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 job=${1:-help} seed=${2:-1} began=$SECONDS
-case $job in random) kinds="everything marks federated fields nested stop-words rivals lives long-lives";; large) kinds="sorts distinct";; *) sed -n '2,21p' "$0"; exit 2;; esac
+case $job in random) kinds="everything marks federated fields nested stop-words rivals lives long-lives";; large) kinds="sorts distinct";; *) sed -n '2,22p' "$0"; exit 2;; esac
+kinds=${KINDS:-$kinds}
 results=${RESULTS:-${XDG_CACHE_HOME:-$HOME/.cache}/sic-conformance/batch}; mkdir -p "$results"; results=$(cd "$results" && pwd)
 commit=${COMMIT:-$(git rev-parse HEAD 2>/dev/null || grep -xE '[0-9a-f]{40}' .git/HEAD)} || { echo "say with COMMIT which commit this is" >&2; exit 2; }
 real=${MEILISEARCH_BINARY:-$results/meilisearch-1.60.1} sic=${SIC_BINARY:-$results/sic-$commit}
