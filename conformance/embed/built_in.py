@@ -51,9 +51,9 @@ class Client:
         return float(task['duration'][2:-1].split('M')[-1]) + 60 * float(task['duration'][2:-1].split('M')[0] if 'M' in task['duration'] else 0)
 
     def search(self, index, question, **more):
-        began = time.perf_counter()
+        began = time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
         reply = self.ask('POST', f'/indexes/{index}/search', dict(q=question, limit=20, attributesToRetrieve=['id'], **more))
-        return [int(h['id']) for h in reply['hits']], 1000 * (time.perf_counter() - began)
+        return [int(h['id']) for h in reply['hits']], 1000 * (time.clock_gettime(time.CLOCK_MONOTONIC_RAW) - began)
 
 
 def size(folder):
