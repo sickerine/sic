@@ -6,7 +6,7 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
         if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
-            std.sys.Stdio.write_out("sic 1.60.1\n") ?? ()
+            std.sys.Stdio.write_out(version_page()) ?? ()
             return 0
         }
         if asks_for_help(args) {
@@ -52,6 +52,16 @@ priv layer Alarms: std.Log needs { std.os.Libc } {
     fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
 }
 
+/// Lends each thread the variables that all of them share. A copy for each took longer than all else at the start.
+priv layer Variables(all: std.sync.Shared<std.sys.EnvMap>): std.sys.Env {
+    fn var(name: str) -> Option<str> { std.sync.Shared.with(all) { m => m.get(name) } }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { std.sync.Shared.with(all) { m => m.get_bytes(name) } }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sync.Shared.with(all) { m => m.entries_bytes() } }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str { "" }
+}
+
 /// How many patient threads there are.
 priv const THREADS: u64 = 10
 
@@ -60,6 +70,10 @@ priv const SPEAKERS: u64 = 4
 
 /// How many threads ask the disk for what searches say they'll read.
 priv const READERS: u64 = 4
+
+/// At least as many as the threads of which there's only one: those for the duties that `serve` lists first, the one that saves
+/// snapshots, and the one that starts all the others.
+priv const SINGLE: u64 = 16
 
 /// The addresses a text such as `localhost:7700` stands for.
 priv fn addresses(text: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Refusal } {
@@ -84,7 +98,7 @@ priv fn start(move options: Options) -> u8
     defer std.sync.Shared.release_with(move ending) { move e => Ending.close(move e) }
     let made = std.sys.Thread.spawn((move options, std.sys.Env.snapshot(), ending.share()), std.sys.Thread.Options {}, { move x => {
         let (options, variables, ending) = move x
-        let code = run_server(move options, variables, ending)
+        let code = run_server(move options, move variables, ending)
         std.sync.Shared.release_with(move ending) { move e => Ending.close(move e) }
         std.os.exit(code)
     } })
@@ -107,11 +121,13 @@ priv fn start(move options: Options) -> u8
 }
 
 /// A thread's work: serves, or says why not. The layers have to be the thread's own.
-priv fn run_server(move options: Options, variables: std.sys.EnvMap, ending: std.sync.Shared<Ending>) -> u8
+priv fn run_server(move options: Options, move variables: std.sys.EnvMap, ending: std.sync.Shared<Ending>) -> u8
     needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
 {
-    provide { std.sys.Env.Fixed(variables.clone()) } {
-        try { serve(move options, ending)? } catch {
+    let shared = std.sync.Shared.new(move variables)
+    defer std.sync.Shared.release(move shared)
+    provide { Variables(shared) } {
+        try { serve(move options, shared, ending)? } catch {
             Refusal { message, status } => give_up(message, status)
             std.sys.IoError { kind, .. } => give_up(kind.message(), 1)
             sic.tasks.Error { message, .. } => give_up("Error: $message", 1)
@@ -120,7 +136,7 @@ priv fn run_server(move options: Options, variables: std.sys.EnvMap, ending: std
 }
 
 /// Opens everything, answers, and ends in order after a signal.
-priv fn serve(move options: Options, ending: std.sync.Shared<Ending>) -> u8
+priv fn serve(move options: Options, variables: std.sync.Shared<std.sys.EnvMap>, ending: std.sync.Shared<Ending>) -> u8
     needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
     fails { std.sys.IoError, sic.tasks.Error, Refusal }
 {
@@ -141,7 +157,8 @@ priv fn serve(move options: Options, ending: std.sync.Shared<Ending>) -> u8
     if listeners.len() == 0 { fail failed ?? std.sys.IoError { path: "", kind: .Invalid } }
     sic.tasks.claim(options.engine.dir)?
     std.sys.Fs.make_dir_all(options.engine.dumps)?
-    let variables = std.sys.Env.snapshot()
+    // All that are started below, and those of the chats.
+    options.engine.threads = quick_threads(std.tasks.Tasks.width()) + THREADS + READERS + sic.tasks.CALLERS + SPEAKERS * listeners.len() + TALKS + SINGLE
     // A dump may have embedders that have to be asked for something.
     let engine = provide {
         std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(options.reach.clone()), Narrow(options.load_threads)
@@ -173,13 +190,14 @@ priv fn serve(move options: Options, ending: std.sync.Shared<Ending>) -> u8
         } else { duties.push(.Accept { listener }) }
     }
     // Said before any task is begun, for a breakdown in the first one is a reason to start again.
-    tell_parent()
+    tell_parent(READY)
+    std.sync.Shared.with(app) { a => a.unasked.store(true, .SeqCst) }
     std.os.write_stderr(greeting)
     for duty in duties {
         let own = engine.share()
         own.hurries = duty is .Quick || duty is .Patient
         let post = Post {
-            app: app.share(), engine: move own, put: jobs.sink(), take: jobs.with_receiver({ r => r.share() }), variables: variables.clone(), duty
+            app: app.share(), engine: move own, put: jobs.sink(), take: jobs.with_receiver({ r => r.share() }), variables: variables.share(), duty
             tls: if duty is .Speak { .. } { match try secure.swap_remove(0) { .Ok(t) => .Some(move t), .Err(_) => .None } } else { .None }
         }
         if start_thread(move post) is .Some(t) { threads.push_linear(move t) }
@@ -218,7 +236,7 @@ priv linear struct Post {
     engine: sic.tasks.Engine
     put: std.sync.Sink<Job>
     take: std.sync.Receiver<Job>
-    variables: std.sys.EnvMap
+    variables: std.sync.Shared<std.sys.EnvMap>
     duty: Duty
     talk: Option<Talk> = .None
     /// What a thread that speaks TLS needs. Each has its own.
@@ -226,9 +244,9 @@ priv linear struct Post {
 }
 
 /// The state of the layers has to be the thread's own, so each thread has its own way out.
-priv fn App.run(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log } {
+priv fn App.run(a: App, post: Post) needs { std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log } {
     provide {
-        std.sys.Env.Fixed(post.variables.clone()), std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(a.options.reach.clone())
+        Variables(post.variables), std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, Within(a.options.reach.clone())
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), http.Client.Redirects(http.RedirectConfig { allow_https_downgrade: true })
     } {
         match post.duty {
@@ -258,7 +276,7 @@ priv fn App.run(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net
 }
 
 /// Gives each chat a thread as it comes. It doesn't return.
-priv fn App.host(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log } {
+priv fn App.host(a: App, post: Post) needs { std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log } {
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
     defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
     while true {
@@ -270,7 +288,7 @@ priv fn App.host(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Ne
         }
         let socket = talk.socket
         let next = Post {
-            app: post.app.share(), engine: post.engine.share(), put: post.put.share(), take: post.take.share(), variables: post.variables.clone(), duty: .Talk, talk: .Some(move talk)
+            app: post.app.share(), engine: post.engine.share(), put: post.put.share(), take: post.take.share(), variables: post.variables.share(), duty: .Talk, talk: .Some(move talk)
         }
         if start_thread(move next) is .Some(t) { threads.push_linear(move t) } else {
             a.stand_up()
@@ -280,7 +298,7 @@ priv fn App.host(a: App, post: Post) needs { std.sys.Fs, std.sys.Dns, std.sys.Ne
 }
 
 priv fn start_thread(move post: Post) -> Option<std.sys.Thread<()>>
-    needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.sys.Threads, std.tasks.Tasks, std.Log }
 {
     let made = std.sys.Thread.spawn(move post, std.sys.Thread.Options {}, { move post => { std.sync.Shared.with(post.app) { a => a.run(post) }; Post.close(move post) } })
     match move made {
@@ -294,10 +312,11 @@ priv fn start_thread(move post: Post) -> Option<std.sys.Thread<()>>
 }
 
 priv fn Post.close(move p: Post) needs { std.sys.Fs } {
-    let Post { app, engine, put, take, tls: secure, .. } = move p
+    let Post { app, engine, put, take, variables, tls: secure, .. } = move p
     if move secure is .Some(t) { tls.TlsServer.close(move t) }
     sic.tasks.Engine.close(move engine)
     std.sync.Sink.release(move put)
     std.sync.Receiver.release(move take)
+    std.sync.Shared.release(move variables)
     std.sync.Shared.release_with(move app) { move a => App.close(move a) }
 }

@@ -24,7 +24,7 @@ fn Sorter.classes<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: 
                 if !x.starting(job, s, disk, settings, q, parsed, mut t, step + 1, exact, forms, literal) { return false }
                 if x.page.full(q) || t.count == 0 { return true }
             }
-            let groups = t.by_position(p, disk, [0], [forms], settings, job.start)
+            let (groups, _) = t.by_position(p, disk, [0], [forms], settings, job.start)
             if groups.is_empty() { return false }
             for cost in 0..groups.len() {
                 if x.page.full(q) { return true }
@@ -37,7 +37,7 @@ fn Sorter.classes<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: 
         let words = rule == "exactWords"
         if whole {
             if literal == GAP || !settings.position || (position != GAP && position != 0) { continue }
-            let groups = t.exactness(disk, p.cursors[literal], settings, job.start)
+            let groups = t.exactness(disk, p.cursors[literal], settings, q, job.start)
             if groups.is_empty() { return false }
             for some in mut groups {
                 if x.page.full(q) { return true }
@@ -58,12 +58,12 @@ fn Sorter.classes<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: 
                 if field {
                     for slot in forms {
                         for k in 0..settings.fields.len() {
-                            if settings.weight(k) != weights[i] { continue }
+                            if settings.weight(k) != weights[i] || !allowed(q, settings.fields[k]) { continue }
                             let has = p.cursors[slot].field_bitmap(disk, w, settings.fields[k], t.windows[n])
                             for j in 0..1024 { bits[j] |= has[j] }
                         }
                     }
-                } else { bits = p.cursors[literal].bitmap(disk, w) }
+                } else { bits = if q.fields is .Some(some) { p.cursors[literal].fields_bitmap(disk, w, some) } else { p.cursors[literal].bitmap(disk, w) } }
                 for j in 0..1024 {
                     let part = bits[j] & t.windows[n][j]
                     if part == 0 { continue }
@@ -102,18 +102,28 @@ fn Sorter.positions<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk
         job.plan.terms[0].forms.all({ f => f.edits == 0 }) {
         return x.classes(job, s, disk, settings, q, parsed, mut t, 0, false)
     }
-    let groups = t.by_position(job.plan, disk, terms, forms, settings, job.start)
-    if groups.is_empty() { return false }
-    for group in mut groups {
-        if x.page.full(q) { return true }
-        if group.count == 0 { continue }
-        if settings.over(job.start) { return false }
-        if group.count <= job.capacity {
-            if !x.read(job, s, disk, settings, q, members_of(group.windows), t.dropped == 0, .None) { return false }
-            continue
+    // A page rarely needs more than the first groups, unless there are few distinct values.
+    let want = x.page.offset + x.page.limit
+    let enough = if terms.len() == 1 || (q.distinct.is_some() && x.page.seen.largest(disk) < 64 * want) { GAP } else { std.num.max(1024, 4 * want) }
+    while true {
+        let (groups, more) = t.by_position(job.plan, disk, terms, forms, settings, job.start, enough)
+        if groups.is_empty() { return false }
+        for group in mut groups {
+            if x.page.full(q) { return true }
+            if group.count == 0 { continue }
+            if settings.over(job.start) { return false }
+            if group.count <= job.capacity {
+                if !x.read(job, s, disk, settings, q, members_of(group.windows), t.dropped == 0, .None) { return false }
+                continue
+            }
+            if terms.any({ k => job.plan.terms[k].forms.len() != 1 }) { return false }
+            if !x.best_class(job, s, disk, settings, q, parsed, group, paths[0]) { return false }
         }
-        if terms.any({ k => job.plan.terms[k].forms.len() != 1 }) { return false }
-        if !x.best_class(job, s, disk, settings, q, parsed, group, paths[0]) { return false }
+        if !more || x.page.full(q) { return true }
+        for group in groups {
+            for n in 0..group.windows.len() { for j in 0..group.windows[n].len() { t.windows[n][j] &= ~group.windows[n][j] } }
+        }
+        enough = GAP
     }
     true
 }
@@ -162,7 +172,8 @@ priv fn Sorter.starting<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, 
     let rules: Vec<str> = job.order.slice(later, job.order.len())
     // Then only having the word as it is, or nothing else in a field, still matters, and the first few of those equal in that do.
     let equal = rules.all({ r => r == "words" || r == "proximity" || r == "exactness" || r == "exactWords" })
-    let groups: Vec<Openers> = if !equal { [.All] } else if literal == GAP { [.Start] }
+    // With chosen fields the word as it is can start another field than the one it's searched in.
+    let groups: Vec<Openers> = if !equal || (q.fields.is_some() && literal != GAP) { [.All] } else if literal == GAP { [.Start] }
         else if forms.len > 1 && rules.contains("exactWords") { [.With, .Start] }
         else if settings.position && rules.contains("exactness") { [.Only, .Literal, .Start] } else { [.Start] }
     for group in groups {
@@ -233,63 +244,125 @@ priv fn Tier.take_starts(mut t: Tier, p: Plan, disk: sic.index.Snapshot, forms: 
     out
 }
 
+/// Terms that the same spellings match, with what each position costs the term.
+struct Alike {
+    slots: Vec<u64>
+    terms: Vec<u64>
+    prices: Vec<Vec<u8>>
+}
+
+/// Costs of later positions are worked out one by one.
+const PRICED: u64 = 256
+
+fn grouped(p: Plan, terms: [u64], forms: [Vec<u64>]) -> Vec<Alike> {
+    let all: Vec<Alike> = []
+    for k in 0..terms.len {
+        let term: view Term = p.terms[terms[k]]
+        let prices: Vec<u8> = [position_cost(term, at).to_u8() for at in 0..PRICED]
+        let same = GAP
+        for i in 0..all.len() { if all[i].slots == forms[k] { same = i } }
+        if same == GAP { all.push(Alike { slots: forms[k].clone(), terms: [terms[k]], prices: [move prices] }) }
+        else {
+            all[same].terms.push(terms[k])
+            all[same].prices.push(move prices)
+        }
+    }
+    all
+}
+
 // Only the first query word is closest at the first occurrence.
 // A later word can improve as far as its own position in the query.
-priv fn Tier.by_position(t: Tier, p: Plan, disk: sic.index.Snapshot, terms: [u64], forms: [Vec<u64>], settings: Settings, start: u64) -> Vec<Tier> {
+// With `enough` the groups after the first ones with that many documents are
+// left out, and true says that there are some. Their later words aren't read.
+priv fn Tier.by_position(t: Tier, p: Plan, disk: sic.index.Snapshot, terms: [u64], forms: [Vec<u64>], settings: Settings, start: u64, enough: u64 = GAP) -> (Vec<Tier>, bool) {
     let groups: Vec<Tier> = []
     for i in 0..10 * terms.len + 1 { groups.push(Tier { dropped: t.dropped, edits: t.edits, windows: [] }) }
-    let costs = Vec.filled<u8>(65536, 11)
+    let words = grouped(p, terms, forms)
+    let most = groups.len() - 1
+    let cut = false
+    let costs: Vec<Vec<u8>> = []
+    for x in words { while costs.len() < x.terms.len() { costs.push(Vec.filled<u8>(65536, 11)) } }
     let totals = Vec.filled<u8>(65536, 0)
     for n in 0..t.windows.len() {
-        if t.windows[n].is_empty() { continue }
+        if t.windows[n].all({ b => b == 0 }) { continue }
         let w = sic.index.Window.new(n)
-        for k in 0..terms.len {
-            if settings.over(start) { return [] }
-            let term: view Term = p.terms[terms[k]]
-            for slot in forms[k] {
+        let left = t.windows[n].clone()
+        for x in words {
+            if settings.over(start) { return ([], false) }
+            let size = x.terms.len()
+            for slot in x.slots {
                 let cursor: view sic.index.Postings = p.cursors[slot]
-                if settings.fields.len() == 1 && term.start == 0 {
-                    cursor.first_in(disk, w, settings.fields[0], t.windows[n]) { id, _, at =>
+                if settings.fields.len() == 1 && size == 1 && p.terms[x.terms[0]].start == 0 {
+                    cursor.first_in(disk, w, settings.fields[0], left) { id, _, at =>
                         let row = (id - w.start).to_u64()
-                        costs[row] = std.num.min(costs[row], position_cost(term, at.to_u64()).to_u8())
+                        costs[0][row] = std.num.min(costs[0][row], x.price(p, 0, at.to_u64()))
                     }
                 } else {
-                    cursor.filtered(disk, w, t.windows[n]) { id, _, _, at =>
+                    cursor.filtered(disk, w, left) { id, _, _, at =>
                         let row = (id - w.start).to_u64()
-                        costs[row] = std.num.min(costs[row], position_cost(term, at.to_u64()).to_u8())
+                        for i in 0..size { costs[i][row] = std.num.min(costs[i][row], x.price(p, i, at.to_u64())) }
                     }
                 }
             }
             for j in 0..1024 {
-                let bits = t.windows[n][j]
+                let bits = left[j]
                 while bits != 0 {
                     let bit = bits.trailing_zeros()
                     let row = 64 * j + bit
-                    if costs[row] == 11 { return [] }
-                    totals[row] += costs[row]
-                    if k + 1 == terms.len {
-                        groups[totals[row].to_u64()].put(disk, n, j, 1u64 << bit)
+                    for i in 0..size {
+                        if costs[i][row] == 11 { return ([], false) }
+                        totals[row] += costs[i][row]
+                        costs[i][row] = 11
+                    }
+                    if totals[row].to_u64() > most {
+                        cut = true
+                        left[j] &= ~(1u64 << bit)
                         totals[row] = 0
                     }
-                    costs[row] = 11
                     bits &= bits - 1
                 }
             }
         }
+        for j in 0..1024 {
+            let bits = left[j]
+            while bits != 0 {
+                let bit = bits.trailing_zeros()
+                let row = 64 * j + bit
+                groups[totals[row].to_u64()].put(disk, n, j, 1u64 << bit)
+                totals[row] = 0
+                bits &= bits - 1
+            }
+        }
+        let count = 0u64
+        for i in 0..most {
+            count += groups[i].count
+            if count >= enough { most = i; break }
+        }
     }
-    groups
+    if most + 1 < groups.len() {
+        for i in most + 1..groups.len() { cut = cut || groups[i].count != 0 }
+        groups.truncate(most + 1)
+    }
+    (groups, cut)
+}
+
+@inline
+priv fn Alike.price(x: Alike, p: Plan, i: u64, at: u64) -> u8 {
+    if at < PRICED { x.prices[i][at] } else { position_cost(p.terms[x.terms[i]], at).to_u8() }
 }
 
 // First and whole are independent tests. A literal may be first in
-// one field and the only indexed word in another. Read it once.
-priv fn Tier.exactness(t: Tier, disk: sic.index.Snapshot, literal: sic.index.Postings, settings: Settings, start: u64) -> Vec<Tier> {
+// one field and the only indexed word in another. Read it once. With
+// restricted fields any field can have it first, but it has to be in
+// one of those searched.
+priv fn Tier.exactness(t: Tier, disk: sic.index.Snapshot, literal: sic.index.Postings, settings: Settings, q: Query, start: u64) -> Vec<Tier> {
     let groups: Vec<Tier> = []
     for i in 0..3 { groups.push(Tier { dropped: t.dropped, edits: t.edits, windows: [] }) }
     for n in 0..t.windows.len() {
         if t.windows[n].is_empty() { continue }
         if settings.over(start) { return [] }
         let w = sic.index.Window.new(n)
-        let found = literal_starts(disk, literal, w, t.windows[n], { _, _, _ => () })
+        let found = literal_starts(disk, literal, w, t.windows[n], { _, _, _ => () }, q.fields)
         for j in 0..1024 {
             let whole = found.whole(j)
             let parts = [whole, found.zero[j] & ~whole, t.windows[n][j] & ~found.zero[j]]
