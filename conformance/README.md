@@ -57,7 +57,7 @@ Each failure is made as small as possible and written to a file, which `--replay
     CORES=8 MINUTES=60 ./batch.sh random 7001
     CORES=8 MINUTES=60 ./batch.sh large 7001
 
-[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in five ways, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases.
+[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in five ways and with `lives.py`, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases. If the machine is held still during a round, what differs in it is asked again, up to twice.
 
 ## Whole lives
 

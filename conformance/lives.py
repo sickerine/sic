@@ -796,6 +796,7 @@ class Search:
                     self.one(pair, life)
                 except Exception:
                     print(f"\nlife {self.options.seed}:{life} broke this program:\n{traceback.format_exc()}", flush=True)
+                    self.wants("this program broke")
                 for ending in pair.endings:
                     self.ended.tell(f"life {self.options.seed}:{life}", *ending)
                 pair.endings = []
@@ -925,6 +926,7 @@ def main():
         print(f"{search.panics} requests made Meilisearch panic, and don't count")
     for name, times in sorted(search.known.items(), key=lambda item: -item[1]):
         print(f"{times:6}  known: {name}")
+    print(f"{sum(search.seen.values()):6}  new")
     for kind, times in sorted(search.seen.items(), key=lambda item: -item[1]):
         print(f"{times:6}  {kind}")
     search.ended.sum_up()
