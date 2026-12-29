@@ -131,10 +131,10 @@ priv fn Store.would_save(store: Store, rows: u64) -> i64 needs { std.sys.Fs } fa
     defer Snapshot.close(move s)
     let st: view Generation = s.state
     let end = st.info.pieces.len()
-    let some = st.some_rows(0, end)?
-    let new = st.learn_from(0, end, rows, { => false })? ?? fail damaged("model")
+    let (now, long, count) = st.priced(0, end, st.model(st.writing_model())?)?
+    let new = st.learn_from(0, end, rows, long / count, { => false })? ?? fail damaged("model")
     let model = try { sic.documents.Model.open(new)? } catch { _ => fail damaged("model") }
-    100 - (100 * size_with(model, some)? / size_with(st.model(st.writing_model())?, some)?).to_i64()
+    100 - (100 * st.priced(0, end, model)?.0 / now).to_i64()
 }
 
 test "a join doesn't take a new model that saves something, but less than a fifth" (seed: u64) {
@@ -180,6 +180,92 @@ test "a join takes the model that makes its records smaller, the latest or the o
     }
 }
 
+// Writes documents that are ten times as long as the others.
+priv fn Store.send_long(store: Store, mut all: std.OrderedMap<str, str>, n: u64, mut r: std.rand.Rng) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let texts: Vec<str> = [phrase(2, i) for i in 0..40]
+    let b = Batch.new()
+    for i in 0..n {
+        let json = "{\"id\":\"long$i\",\"text\":\"${std.text.join([texts[r.below(40)].clone() for _ in 0..25], " ")} $i\"}"
+        b.put(json)
+        all.insert("long$i", json)
+    }
+    let _ = store.write(b, 1 << 30)?
+}
+
+test "a join writes its records with the older model if that one was chosen, and every document can be read" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let each = 1000 + r.below(200)
+        store.send(mut all, 2 * each, 1)?
+        for kind in [1u64, 1, 1, 2, 2] { store.send(mut all, each, kind)? }
+        let st = store.acquire()?
+        let first = st.writing_model()
+        // Most documents are of the first kind, and what's learned from the last two uploads is worse for those.
+        let refit = try st.refit("/db", 4, 6, 1 << 30, { _ => true }, { => false })
+        let (latest, chosen) = (st.writing_model(), try st.join_model(0, 6))
+        st.info.generation += 1
+        if store.save(move st)? is .Some(e) { fail e }
+        assert refit is .Ok(true) && latest != first && chosen? == first
+        while store.merge(1 << 30)? {}
+        let (_, segments, model) = store.sizes()?
+        assert segments == 1 && model == latest
+        assert stored(store, all)?
+        Store.close(std.mem.replace(mut store, Store.open("/db")?))
+        assert stored(store, all)?
+    }
+}
+
+test "learning again goes by how long the documents are now, and doesn't come back if too few fit" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        store.send(mut all, 3000 + r.below(400), 1)?
+        store.send_long(mut all, 3000 + r.below(400), mut r)?
+        let st = store.acquire()?
+        defer store.discard(move st)
+        let (short, first) = (st.info.mean(), st.writing_model())
+        let little = (48u64 << 20) + 800_000
+        assert st.info.sample(little, true) > 0
+        assert st.relearn("/db", little, true, { _ => true }, { => false })?
+        assert st.writing_model() == first && st.info.mean() > 3 * short && st.info.sample(little, true) == 0
+        st.info.mean_bytes = short
+        // Enough for most of them if they were as short as the first.
+        let more = (48u64 << 20) + 8_000_000
+        assert st.info.sample(more, true) > 4000
+        assert st.relearn("/db", more, true, { _ => true }, { => false })?
+        assert st.writing_model() != first && st.info.training_rows >= 512 && st.info.training_rows < 3000
+        assert stored(store, all)?
+    }
+}
+
+test "a join of longer documents than those learned from before learns from fewer, as its memory allows" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        store.send(mut all, 3000 + r.below(400), 1)?
+        let first = store.sizes()?.1
+        let n = 3000 + r.below(400)
+        store.send_long(mut all, n, mut r)?
+        let st = store.acquire()?
+        let asked = 0u64
+        // Enough for all of them if they were as short as the first.
+        let memory = (48u64 << 20) + 6_000_000
+        assert sample_room(n, st.info.mean(), memory) == n
+        let done = try st.refit("/db", first, st.info.pieces.len(), memory, { _ => true }, { => asked += 1; false })
+        store.discard(move st)
+        assert done is .Ok(true)
+        // It asks at every 64th whether to stop, in two passes over a tenth and over all that there's room for, 500 to 1,000.
+        assert asked > 15 && asked < 50
+    }
+}
+
 // The segments and how often the documents of each were written again for a new model, at most.
 priv struct Rewritten { times: std.OrderedMap<u64, u64> = std.OrderedMap.new(), learned: bool = false, model: u64 = 0 }
 
@@ -198,6 +284,11 @@ priv fn Rewritten.follow(mut r: Rewritten, store: Store) needs { std.sys.Fs } fa
     r.learned = !new && st.writing_model() != r.model
     r.model = st.writing_model()
     r.times = move now
+}
+
+test "the joins that a load without a pause makes are large enough to learn from" {
+    // Papers count for 430 to 600 bytes each. With 1 GiB for indexing and uploads of 100,000 these are the largest joins until it's over.
+    assert join_limit(1 << 30) >= 600 * LARGE_JOIN
 }
 
 test "however long small documents come in, none is written again for a new model more than twice" (seed: u64) {
@@ -296,4 +387,66 @@ test "a stop while a join learns loses nothing, and it learns again afterwards" 
             assert stored(store, all)?
         }
     }
+}
+
+test "whatever stops a join that learns first, every document is still there and can be joined later" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (learned, failed) = (0u64, 0u64)
+    for round in 0..8u64 {
+        let disk: Shared<Mutex<Illness>> = Illness.new(r.below(3), r.below(3) == 0)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+            let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let each = 1500 + r.below(200)
+            {
+                let store = Store.open("/db")?
+                defer Store.close(move store)
+                store.send(mut all, 2 * each, 1)?
+                for _ in 0..5 { store.send(mut all, each, 2)? }
+                if r.below(2) == 0 {
+                    let b = Batch.new()
+                    for _ in 0..200 {
+                        let key = "d${r.below(7 * each)}"
+                        b.delete(key)
+                        let _ = all.remove(key)
+                    }
+                    let _ = store.write(b, 1 << 30)?
+                }
+                store.large_join = 3 * each
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+                let model = store.sizes()?.2
+                let used: u64 = 0
+                for x in std.sys.Fs.list("/db")? { used += std.sys.Fs.stat("/db/${x.name}")?.len }
+                // The disk is full, or refuses something, or the join is only asked to stop.
+                let way = round % 3
+                if way == 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + r.below(if r.below(2) == 0 { 200_000 } else { 6_000_000 }) }) }
+                if way == 1 { fail_after(disk, 1 + r.below(40)) }
+                for _ in 0..10 {
+                    let left = if way == 2 { r.below(400) } else { std.u64.MAX }
+                    match try store.merge_if(1 << 30, std.sync.WaitFlag.new(), { _ => true }, { => if left == 0 { true } else { left -= 1; false } }) {
+                        .Ok(more) => if !more && way != 2 { break },
+                        .Err(e) => {
+                            failed += 1
+                            assert e.code == "io_error" || e.code == "no_space_left_on_device"
+                        },
+                    }
+                    if (try store.sizes()) is .Ok(now) && now.2 != model { learned += 1 }
+                }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            cut_power(disk, r.next())?
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            store.large_join = 3 * each
+            assert stored(store, all)?
+            while store.merge(1 << 30)? {}
+            assert stored(store, all)?
+            assert store.sizes()?.1 < 6
+            // Nothing is left that no manifest names.
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            for p in s.state.info.pieces { assert p.model != 0 && s.state.info.assets.any({ a => a.id == p.model }) }
+        }
+    }
+    assert learned > 0 && failed > 0
 }

@@ -22,7 +22,11 @@ namespace sic.index
 // written for a state that counts, which the owner tells with `Store.accept`.
 
 /// Up to how many bytes of segments and manifest a commit is small.
-priv const SMALL: u64 = 256 << 10
+const SMALL: u64 = 1 << 20
+
+/// The same for a join. What it writes was in the log before, and nobody waits for it, so a sync costs less than a log
+/// that grows as fast as records are joined again and again.
+const SMALL_JOIN: u64 = 256 << 10
 
 /// Marks the length of a manifest that's a change.
 priv const CHANGED: u32 = 1 << 31
@@ -147,8 +151,9 @@ fn Manifest.apply(mut m: Manifest, move c: Delta, generation: u64) fails { Error
 /// `Store.records` that the log has, oldest first. It may have some that a later durable commit made needless. The names
 /// of the directories next to this one have to be safe already. `lost` is what `has_failed` said about the store before, and
 /// `after` its `marks`, if it was open in this process and had something that doesn't count. `brief` allows records that
-/// versions before 28 December 2026 can't read.
-pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false, after: Option<(u64, u64)> = .None, brief: bool = true) -> Store needs { std.sys.Fs } fails { Error } {
+/// versions before 28 December 2026 can't read. If the log isn't `sure` to keep the newest record, no file is removed, for an
+/// older one may need it.
+pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = false, after: Option<(u64, u64)> = .None, brief: bool = true, sure: bool = true) -> Store needs { std.sys.Fs } fails { Error } {
     let saved = try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.Fs.exists("$dir/manifest")?
@@ -176,7 +181,7 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
     for (_, id) in made { unsynced.push(id) }
     let large = behind && (info.pieces.any({ p => p.id >= old.next && !unsynced.contains(p.id) }) || info.assets.any({ a => a.id >= old.next && !unsynced.contains(a.id) }))
     // Files of a batch that doesn't count are in the way of the next ones, and readers may know them by their numbers.
-    if !(lost && behind) { info.collect(dir, false, .Some(old.clone())) }
+    if sure && !(lost && behind) { info.collect(dir, false, .Some(old.clone())) }
     // The manifest on disk may be one that a killed process didn't get to make safe, but what the log says it has.
     let told: Option<u64> = if behind { .Some(info.generation) } else { .None }
     info.next = std.num.max(info.next, free_number(dir))
@@ -249,7 +254,11 @@ pub fn Store.has_failed(s: Store) -> bool { Shared.with_mutex(s.pool) { mut p =>
 pub fn Store.is_lost(s: Store) -> bool { Shared.with_mutex(s.pool) { mut p => p.lost } }
 
 // Whether a small commit may be left to the log. It has only the new segments, so the others have to be safe.
-fn Store.can_wait(s: Store) -> bool { s.logged && Shared.with_mutex(s.pool) { mut p => p.named || !p.saved } }
+fn Store.can_wait(s: Store, most: u64) -> u64 { if s.logged && (Shared.with_mutex(s.pool) { mut p => p.named || !p.saved }) { most } else { 0 } }
+
+// The same for a join. Only small commits have their files in the log. Those of others may go once a join has replaced them, and if
+// then its record is lost, which isn't synced, nothing has them any more. So first a manifest has to be written.
+fn Store.can_join_late(s: Store) -> u64 { if (Shared.with_mutex(s.pool) { mut p => p.large }) { 0 } else { s.can_wait(SMALL_JOIN) } }
 
 // Writes the files of a record that are still part of the index, unless they made it to the disk. If they were `lost` it
 // writes all of them, and if the disk doesn't take one that can be read, that's `refused`. Notes the new numbers of records
@@ -313,7 +322,7 @@ priv fn Store.catch_up(s: Store) -> Option<Error> needs { std.sys.Fs } fails { E
 
 // Whether the next file, of this size, may go without a sync, which is noted.
 fn Generation.is_late(mut st: Generation, bytes: u64) -> bool {
-    let late = st.late && bytes <= SMALL
+    let late = bytes <= st.late
     if late { st.unsynced.push(st.info.next) }
     late
 }
@@ -374,7 +383,7 @@ priv fn push_state(mut out: std.bytes.Bytes, generation: u64, state: str, change
 
 // The record of a small commit.
 priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
-    if !st.late { return .None }
+    if st.late == 0 { return .None }
     let next = Shared.with_mutex(s.pool) { mut p => p.info.next }
     let size = 0u64
     for a in st.info.assets {
@@ -388,10 +397,10 @@ priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
         size += p.bytes
     }
     for x in st.renewed { size += x.size() }
-    if size > SMALL { return .None }
+    if size > st.late { return .None }
     let (state, changed) = s.state_of(st)
     size += state.len()
-    if size > SMALL { return .None }
+    if size > st.late { return .None }
     let out = std.bytes.Bytes.with_capacity(size + 64)
     push_state(mut out, st.info.generation, state, changed)
     for i in 0..st.info.pieces.len() {
@@ -517,4 +526,27 @@ priv fn Store.publish(s: Store, move state: Generation, move record: Option<std.
     old.drain_with { move g => keep(s.pool, move g) }
     // No manifest names these and the log can do without them. There may be some for every commit.
     for id in replaced { let _ = try std.sys.Fs.remove(asset_path(s.dir, id)) }
+}
+
+/// A record of the last batch without the files it has, for a log that has no room for them. They're made safe under their
+/// names, as those of a large commit are. If that fails, the store has to be closed and opened again from what the log has.
+pub fn Store.lighten(s: Store, record: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let info = Shared.with_mutex(s.pool) { mut p => p.info.clone() }
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = record
+    let at = 12 + (std.bytes.load_u32_le(bytes, 8) & ~CHANGED).to_u64()
+    out.push_bytes(bytes[0..at])
+    while at < bytes.len() {
+        let size = std.bytes.load_u32_le(bytes, at + 8)
+        let end = at + 12 + (size & ~CHANGED).to_u64()
+        // New numbers are nowhere else.
+        if size & CHANGED != 0 { out.push_bytes(bytes[at..end]) } else if info.path(s.dir, std.bytes.load_u64_le(bytes, at)) is .Some(path) { sync_part(path)? }
+        at = end
+    }
+    for dir in [s.dir.clone(), std.path.parent(s.dir) ?? "."] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io(e) } }
+    Shared.with_mutex(s.pool) { mut p =>
+        p.named = true
+        p.large = true
+    }
+    out
 }

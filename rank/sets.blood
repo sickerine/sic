@@ -492,6 +492,16 @@ fn Term.members(t: Term, ids: [u32], p: Plan, disk: sic.index.Snapshot, w: sic.i
             some[j] = bits
             found |= bits
         }
+        if found != 0 && ids.is_empty() && !f.listed.is_empty() {
+            let matched = Vec.filled<u64>(width, 0)
+            for (k, list) in f.listed { list.narrow(disk.segment(k), w, mut some, mut matched) }
+            found = 0
+            for j in 0..width {
+                result.any[j] |= matched[j]
+                result.one[j] |= matched[j]
+                found |= some[j]
+            }
+        }
         if found == 0 { continue }
         p.cursors[i].followed(disk, p.cursors[other], w.start, ids, some) { at =>
             result.any[at >> 6] |= 1u64 << (at & 63)
@@ -787,6 +797,12 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     let paths = job.reachable(q)
     for path in paths { choices[path.dropped] += 1 }
     let wins = Vec.filled<bool>(paths.len(), false)
+    // If typos come first, a full page of documents needs no spelling with more of them than its last one has. Those with every word
+    // and no typo at all are told apart from the ones that only have two words joined.
+    let first = if q.strategy == "all" { 0u64 } else { 1u64 }
+    let leading = !together && job.order.len() > first && job.order[first] == "typo" && !job.plan.needs_visible(settings, q)
+    let clean = Bucket {}
+    let cleans = leading && seen.windows == 0 && choices[0] > 1 && !paths.is_empty() && paths[0].dropped == 0 && !job.plan.joined(paths[0])
     // Retain just the requested unranked page. On expiry membership
     // still determines filters, totals and facets. Never start the same
     // query again with a traversal that expands every prefix spelling.
@@ -936,6 +952,14 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 for i in 1..words.len() { mask &= members[words[i]].any[j] }
                 if !allowed.is_empty() { mask &= allowed[j] }
                 if mask == 0 { continue }
+                if cleans && index == 0 && !count_only {
+                    let some = mask
+                    for t in words {
+                        if !members[t].one.is_empty() { some &= ~members[t].one[j] }
+                        if !members[t].two.is_empty() { some &= ~members[t].two[j] }
+                    }
+                    if some != 0 { clean.add(some, (if sparse.is_empty() { w.start } else { 0u32 }) + (j * 64).to_u32(), job.capacity, sparse) }
+                }
                 wins[index] = true
                 used[j] |= mask
                 total += mask.popcount()
@@ -974,6 +998,12 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         }
         for cost in 0..COSTS { spelled[cost] = cost == 0 || spellings[cost].paths.len() > SPELLINGS || spellings[cost].paths.len() == spreads[cost] }
     }
+    let alone = cleans && clean.count >= k && k != 0
+    if alone {
+        buckets[0] = std.mem.replace(mut clean, Bucket {})
+        choices[0] = 1
+        for i in 0..paths.len() { if paths[i].dropped == 0 { wins[i] = i == 0 } }
+    }
     if seen.tie is .Some((drop, tie)) {
         // The path without joins comes first and has the most typos to allow.
         for i in 0..paths.len() { if paths[i].dropped == drop && !job.plan.joined(paths[i]) { wins[i] = true } }
@@ -1008,6 +1038,8 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     let known: Vec<u32> = []
     let wide: u64 = GAP
     let complete: u64 = 0
+    // The most typos that one of the selected has, if it's known.
+    let highest: u64 = if leading && choices[0] == 1 { 0 } else { GAP }
     for i in 0..buckets.len() {
         if selected.len() >= k { break }
         // A page much smaller than the unedited tie can use the same
@@ -1037,9 +1069,11 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             break
         }
         for doc in buckets[i].ids { selected.push(doc) }
+        if buckets[i].count != 0 && highest != GAP { highest = if i < COSTS { i } else { GAP } }
         if i < COSTS { complete = selected.len() }
     }
-    let .Some(pool) = job.pooled(disk, settings, q, selected, complete) else { return .Some(page.late(s, q, job.known(settings, q, buckets, paths, wins, choices, together, seen, unranked))) }
+    let only: Vec<u64> = if highest == GAP { [] } else { job.plan.spelled_within(highest, !alone) }
+    let .Some(pool) = job.pooled(disk, settings, q, selected, complete, only) else { return .Some(page.late(s, q, job.known(settings, q, buckets, paths, wins, choices, together, seen, unranked))) }
     let details: Vec<Detail> = []
     if settings.over(job.start) { return .Some(page.late(s, q, job.known(settings, q, buckets, paths, wins, choices, together, seen, unranked))) }
     // Cut short, ranking tells less about some of these than the walk did.
@@ -1210,11 +1244,25 @@ priv fn filled(rows: [u32]) -> bool {
     seen * 4 >= windows * 3
 }
 
-// The places of the words in some documents, of which the first ones dropped no word. None if time ran out.
-fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, some: [u32], complete: u64) -> Option<Pool> {
+/// The words that a document with at most so many typos can have, with those that are two words joined or without.
+fn Plan.spelled_within(p: Plan, typos: u64, joined: bool) -> Vec<u64> {
+    let any = Vec.filled<bool>(p.cursors.len(), false)
+    for t in p.terms {
+        if t.size != 1 && !joined { continue }
+        for f in t.forms { if f.edits.to_u64() <= typos { for i in f.words { if i != GAP { any[i] = true } } } }
+    }
+    [i for i in 0..any.len() if any[i]]
+}
+
+fn Plan.these_or_all(p: Plan, only: [u64]) -> Vec<u64> { if only.len == 0 { [i for i in 0..p.cursors.len()] } else { only.to_vec() } }
+
+// The places of the words in some documents, of which the first ones dropped no word. With `only` no other words are looked for.
+// None if time ran out.
+fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, some: [u32], complete: u64, only: [u64] = []) -> Option<Pool> {
     let pool = Pool {}
     let bulk = false
-    for i in 0..job.plan.cursors.len() {
+    let words = job.plan.these_or_all(only)
+    for i in words {
         if job.plan.words[i].is_empty() && job.plan.cursors[i].df() > 2048 { bulk = true }
     }
     // When trailing terms are optional, a document that dropped one
@@ -1225,14 +1273,14 @@ fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Q
     if terminal != GAP { for i in 0..complete { let _ = full.insert(some[i]) } }
     let selected = some.to_vec()
     selected.sort_unstable()
-    let _ = disk.expect_lists(job.plan.cursors, [], selected, true, true)
+    let _ = disk.expect_lists(job.plan.cursors, only, selected, true, true)
     if bulk {
-        let many = job.plan.cursors.any({ c => c.many() })
-        let together = crowded(selected) && job.plan.cursors.any({ c => c.summarized() && c.long(disk) })
+        let many = words.any({ i => job.plan.cursors[i].many() })
+        let together = crowded(selected) && words.any({ i => job.plan.cursors[i].summarized() && job.plan.cursors[i].long(disk) })
         // Each 64 documents need a mask, a row number and sometimes a
         // second mask for documents that kept the terminal prefix.
         let bytes = if terminal == GAP { 12u64 } else { 20u64 }
-        let windows = if job.plan.cursors.any({ c => c.broad() }) && filled(selected) {
+        let windows = if words.any({ i => job.plan.cursors[i].broad() }) && filled(selected) {
             sic.index.MASK_BUDGET / (1024 * bytes)
         } else { BATCH }
         let i: u64 = 0
@@ -1250,14 +1298,14 @@ fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Q
                 if terminal != GAP && full.contains(selected[i]) { ends[at >> 6] |= 1u64 << (at & 63) }
                 i += 1
             }
-            if !pool.load(job.plan, disk, w, bits, terminal, ends, settings, q, job.start) { return .None }
+            if !pool.load(job.plan, disk, w, bits, terminal, ends, settings, q, job.start, only) { return .None }
         }
     } else {
         let cursors = job.plan.cursors.clone()
         for id in selected {
             if settings.over(job.start) { return .None }
             let d = Document.new(id, job.plan)
-            for i in 0..cursors.len() {
+            for i in words {
                 let positions: Vec<sic.index.Position> = []
                 if cursors[i].seek(disk, id) == .Some(id) { cursors[i].positions(disk, mut positions) }
                 if !d.sparse { d.positions[i] = positions } else { for place in positions { d.put(i, place) } }
@@ -1275,6 +1323,7 @@ fn bucket_plan<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: S
     if !q.again { for c in mut p.cursors { c.forget() } }
     let _ = disk.expect_lists(p.cursors, [])
     p.list_uses()
+    p.list_pairs(disk)
     let graph = initial(s, p, settings, q)
     Search { start, plan: p, initial: graph, order: order.clone(), anchors: [], capacity }
 }
