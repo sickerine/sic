@@ -151,9 +151,10 @@ large tasks, which can take ten seconds. It only does so after one that made it 
 Up to 100,000 documents are then written anew with what it has learned, all in one segment.
 Changes to documents that are there, such as prices, don't wait for it, unless the index has been due for an hour without a pause that
 was long enough. Then it learns once between two tasks, whatever they are. Searches go on meanwhile, and new tasks are taken and wait.
-If that fails, the next try is an hour later. The hour begins anew when the server starts. If the server went down by itself while an
-index learned, it was perhaps short of memory. Then that index doesn't learn again until somebody starts the server, or it might
-go down every hour.
+After such a stop no index learns between tasks for ten times as long as it took. If learning fails, the next try is an hour
+later. The hour begins anew when the server starts. If the server went down by itself while an index learned, it was perhaps short
+of memory. Then that index doesn't learn again until somebody starts the server, or it might go down every hour. After three such
+ends in a row a start doesn't help either, until the file `joining` in the index's folder is removed.
 
 ## Webhooks and exports
 
