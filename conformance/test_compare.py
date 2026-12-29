@@ -4,8 +4,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from compare import Endings, known
+from compare import Endings, changed, differences, known
 
 
 class Replay(unittest.TestCase):
@@ -19,6 +20,23 @@ class Replay(unittest.TestCase):
 
 
 class KnownDifferences(unittest.TestCase):
+    def test_hybrid_retry(self):
+        step = {"method": "POST", "path": "/indexes/a/search", "body": {"q": "moon", "hybrid": {"semanticRatio": 0.2}}}
+
+        def answer(n, hit):
+            return {"status": 200, "body": {"semanticHitCount": n, "hits": [{"id": hit}]}}
+
+        first, ours, third = answer(0, 1), answer(1, 2), answer(1, 3)
+        found = differences(first, ours)
+        self.assertIsNone(known([step], found, once=True))
+        for real, other in [(first, ours), (third, ours), (third, third), (ours, ours)]:
+            pair = SimpleNamespace(ask=lambda query: (real, other, differences(real, other)))
+            self.assertEqual(bool(changed(pair, step, found, ours)), real == other == ours)
+        for other in [answer(0, 2), answer(1, 2)]:
+            pair = SimpleNamespace(ask=lambda query: (other, other, []))
+            self.assertIsNone(changed(pair, {**step, "body": {"q": "moon"}}, differences(first, other), other))
+            self.assertIsNone(changed(pair, step, differences(third, other), other))
+
     def test_sort_after_edit(self):
         fetch = {"method": "POST", "path": "/indexes/a/documents/fetch", "body": {"sort": ["rank:desc"]}}
         missing = [("body.results[0]", "<missing>", {"id": 1})]

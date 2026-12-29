@@ -87,6 +87,7 @@ Not looked at: the unit tests of the other crates (the task scheduler, the parse
 
 What it lets differ, because Meilisearch itself isn't consistent there:
 
+- missing semantic hits in a hybrid search, only when the same request immediately gives sic's full answer on both servers. In 400 searches over 20 starts, Meilisearch gave sic's answer 291 times and found no semantic hits 109 times. sic gave one answer throughout;
 - times and durations, `requestUid`, `showPerformanceDetails`, and the version's commit;
 - the numbers of tasks, and how many there are, because they differ from the first request on that only one of the two accepts;
 - the order of equally good hits when documents are deleted and added without waiting for each task. A new document takes the lowest place that was free when its batch began, in both, but which tasks share a batch depends on timing. `compare.py` waits for every task, and then the order has to be the same. With a million documents, of which three rounds replaced a tenth and deleted a twentieth, it was;
