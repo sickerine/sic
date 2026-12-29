@@ -12,8 +12,12 @@ priv fn compare_rounds(seed: u64, count: u64, values: u64, sure: bool) needs { s
             // Few values are frequent, so the first documents show those and leave out the others.
             let one = if r.below(4) != 0 { r.below(std.num.min(values, 4)) } else { r.below(values) }
             let value = match r.below(8) { 0 => "", 1 => ",\"g\":[$one,${r.below(values)}]", 2 => ",\"g\":[]", _ => ",\"g\":$one" }
-            let title = if r.below(3) == 0 { some_words(mut r, 1 + r.below(3)) } else { ["red", "reds", "map red"][r.below(3)].clone() }
-            batch.put("{\"id\":${part * count + i},\"title\":\"$title\",\"body\":\"${some_words(mut r, r.below(2))}\"$value}")
+            // In some of the stores hardly any starts with the word in any field, and the page ends among those that have it further back.
+            let back = seed % 4 == 1 && r.below(100) != 0
+            let body = if back { ["", "blue", "sky red"][r.below(3)].clone() } else { some_words(mut r, r.below(2)) }
+            let title = if back { ["map red", "sea reds", "map red"][r.below(3)].clone() }
+                else if r.below(3) == 0 { some_words(mut r, 1 + r.below(3)) } else { ["red", "reds", "map red"][r.below(3)].clone() }
+            batch.put("{\"id\":${part * count + i},\"title\":\"$title\",\"body\":\"$body\"$value}")
         }
         let _ = store.write(batch, 64_000_000)?
     }
@@ -90,6 +94,62 @@ test "a page that one word's distinct values don't fill has as many hits as ther
     }
 }
 
+test "a page that ends among documents with the word further back counts each of their values once" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["g"] })
+        // Ten start with the word, and all others come out equal.
+        for i in 0..6000u64 { batch.put("{\"id\":$i,\"title\":\"${if i % 600 == 7 { "map red" } else { "red map" }}\",\"g\":${i * 7919 % 300}}") }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, []) } }
+        for word in ["map", "ma"] {
+            for limit in [5u64, 10, 11, 20, 200] {
+                let q = Query { q: word.clone(), limit, distinct: .Some("g") }
+                let parsed = parse(s.tokenizer, q, settings)
+                let want = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), 0).collect(s, settings, q, true) { _, ids => () }
+                assert want.hits.len() == limit
+                for all in [false, true] {
+                    let .Some((got, _)) = unlike(s, settings, q, parsed, 4096, 0, all, mut Sure {}, true) else { assert false; return }
+                    assert told(s, got) == told(s, want)
+                    if std.num.min(got.total, 1000) != std.num.min(want.total, 1000) { std.test.fail_msg("${got.total} and not ${want.total} for $word with limit $limit, all $all") }
+                }
+            }
+        }
+    }
+}
+
+test "one word with distinct values gives up after a number of rounds where documents with the same value lie together" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Each round brings one value more, so twenty are found and forty-four are left to the ways that come after.
+        for (values, enough) in [(20u64, true), (44, false)] {
+            let store = sic.index.Store.open("db$values")?
+            defer sic.index.Store.close(move store)
+            let batch = sic.index.Batch.new()
+            batch.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["g"] })
+            for i in 0..values * 1024 { batch.put("{\"id\":$i,\"title\":\"red\",\"g\":${i / 1024}}") }
+            let _ = store.write(batch, 64_000_000)?
+            let snapshot = store.snapshot()?
+            defer sic.index.Snapshot.close(move snapshot)
+            let settings = Settings.of(snapshot)
+            let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+            let q = Query { q: "red ", limit: 10, distinct: .Some("g") }
+            let parsed = parse(s.tokenizer, q, settings)
+            for all in [false, true] {
+                let found = unlike(s, settings, q, parsed, 4096, 0, all, mut Sure {}, true)
+                assert found.is_some() == enough
+                if found is .Some((got, _)) { assert got.total == values && [h.doc for h in got.hits] == [i.to_u32() * 1024 for i in 0..10u64] }
+            }
+            let got = search(s, settings, q)
+            assert got.total == values && [h.doc for h in got.hits] == [i.to_u32() * 1024 for i in 0..10u64]
+        }
+    }
+}
+
 test "no more documents can count than there are values where each has one, and any may where some have none" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         for (blank, least, most) in [(0u64, 12u64, 24u64), (400, 412, 3012), (1500, 1512, 3012), (3000, std.u64.MAX, std.u64.MAX)] {
@@ -107,6 +167,60 @@ test "no more documents can count than there are values where each has one, and 
             let seen = sic.filter.Seen.new(snapshot, "g")
             let bound = seen.bound(snapshot)
             if bound < least || bound > most { std.test.fail_msg("$bound for $blank without a value") }
+        }
+    }
+}
+
+// Seldom a document starts with the word, or many do, and documents with a value can lie together. So the last hit that's wanted can be
+// behind all that start with it, and then those equal to it have to be gone through all the same.
+test "one word with distinct values counts right wherever the page ends among those that start with it and the others" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let count = [900u64, 1500, 4000][r.below(3)]
+        let values = [3u64, 40, 300, 900][r.below(4)]
+        let openers = [0u64, 5, 50, 1000][r.below(4)]
+        let blank = [0u64, 0, 5, 300][r.below(4)]
+        let twice = [0u64, 100][r.below(2)]
+        let together = r.below(2) == 0
+        // A word at the start of the second field counts as well, if it's in the first one too.
+        let begun = r.below(3) == 0
+        let parts = 1 + r.below(2)
+        for part in 0..parts {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], filterable: ["g"] }) }
+            for i in 0..count {
+                let one = if together { i * values / count } else { r.below(values) }
+                let value = if r.below(1000) < blank { "" } else if r.below(1000) < twice { ",\"g\":[$one,${r.below(values)}]" } else { ",\"g\":$one" }
+                let title = if r.below(1000) < openers { ["red", "reds", "red map", "reds red"][r.below(4)].clone() } else { ["map red", "sky map red", "map reds", "map"][r.below(4)].clone() }
+                batch.put("{\"id\":${part * count + i},\"title\":\"$title\",\"body\":\"${["", "sky red", "sky", if begun { "red" } else { "map" }][r.below(4)]}\"$value}")
+            }
+            if part > 0 { for _ in 0..r.below(count / 4) { batch.delete("${r.below(count)}") } }
+            let _ = store.write(batch, 64_000_000)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        if r.below(2) == 0 { settings.one = 3; settings.two = 5 }
+        let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, []) } }
+        for word in ["red", "red ", "re", "r"] {
+            settings.maximum = [100_000u64, 1000, 1 + r.below(60)][r.below(3)]
+            let q = Query { q: word.clone(), offset: r.below(2) * r.below(40), limit: 1 + r.below(20), distinct: .Some("g") }
+            let parsed = parse(s.tokenizer, q, settings)
+            let expected: Vec<u32> = []
+            let want = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), 0).collect(s, settings, q, true) { _, ids => for d in ids { expected.push(d) } }
+            for frequent in [false, true] {
+                if unlike(s, settings, q, parsed, 4096, 0, true, mut Sure {}, frequent) is .Some((_, .Some(finder))) {
+                    let counted: Vec<u32> = []
+                    finder.each(snapshot) { _, ids => for d in ids { counted.push(d) } }
+                    if counted != expected { std.test.fail_msg("${counted.len()} and not ${expected.len()} count for facets, ${std.json.encode(q)}, frequent $frequent, $count in $parts, $values values, $openers start") }
+                }
+                let .Some((got, _)) = unlike(s, settings, q, parsed, 4096, 0, false, mut Sure {}, frequent) else { continue }
+                let asked = "${std.json.encode(q)} up to ${settings.maximum}, frequent $frequent, $count in $parts, $values values, $openers start, $blank blank, $twice twice, together $together"
+                if told(s, got) != told(s, want) { std.test.fail_msg("${first_apart(s, got, want)}\n$asked") }
+                if std.num.min(got.total, settings.maximum) != std.num.min(want.total, settings.maximum) { std.test.fail_msg("${got.total} and not ${want.total} in all\n$asked") }
+            }
         }
     }
 }
