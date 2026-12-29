@@ -94,6 +94,51 @@ unpacked along the way, in steps of 1 MB ([source.blood](source.blood)). A Brotl
 whole, so a large one waits in a file, and at most as many as there are processors, and never more than 4,
 are unpacked at once. Any other JSON body is kept in memory.
 
+## Memory
+
+What can grow in a server, and what stops it. Files of the indexes are mapped: the system counts their pages too, but takes
+them back when it needs room, so they aren't in here. *At once* is the number of searches that run at the same time, which is one
+for each processor and at least 10 (`QUICK`), however many clients ask, and up to 10 more on the patient threads.
+
+| What | At most | For each | Set by |
+| --- | --- | --- | --- |
+| Indexing and joins | 1 GiB, a budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
+| An upload of documents | its longest document and some MB, the rest is a file | upload | `PIECE`, `STEP` and `WINDOW` in [upload.blood](upload.blood) and [source.blood](source.blood) |
+| A packed body that has to be whole | twice the largest body, and at most 4 at a time | server | `UNPACKED` in [serve.blood](serve.blood) |
+| Any other JSON body | 100 MB, **with no limit for all together** | connection | `--http-payload-size-limit` |
+| Answers that a client doesn't take | 1 MiB and one answer | connection | `MUCH` in [serve.blood](serve.blood) |
+| Rows with a word in some fields | 4 MiB | search at once | `MOST_KEPT` in [kept.blood](../index/kept.blood) |
+| Rows with a beginning of a word | 8 MiB in a segment | search at once | `MOST_HELD` in [postings.blood](../index/postings.blood) |
+| Which documents a filter finds | 8 MB | search at once | `KEEP` in [find.blood](../filter/find.blood) |
+| Tables to count facets | 4 bytes for each value of the fields asked for, **with no limit** | thread that counts | `Part.counts` in [facets.blood](../filter/facets.blood) |
+| A long question | 60 bytes for each list and 5.4 MB for blocks | search at once | `HELD` in [long.blood](../bm25/long.blood) |
+| Buffers left for the next search | 32 of each of two kinds, about 3 MB each, and no more than searches ran at once in the index | index | `MOST_SPARE`, `MOST_LINKED` and `MOST_OPENED` in [spare.blood](../index/spare.blood) |
+| Open indexes | 64 | server | `OPEN` in [shelf.blood](../tasks/shelf.blood) |
+| Models of documents | 256 MiB, but at most 1/16 of `--max-indexing-memory`. Those of a single index always stay | server | `MODELS` in [shelf.blood](../tasks/shelf.blood) |
+| Remembered counts of filters | 4 MiB | server | `MOST` in [counted.blood](../filter/counted.blood) |
+| Remembered numbers of facet values | 32 MiB | server | `MOST_KEPT` in [numbered.blood](../filter/numbered.blood) |
+| Remembered vectors of questions | none, unless asked for | embedder, 64 of them | `--experimental-embedding-cache-entries`, [recent.blood](recent.blood) |
+| Tasks | about 80 bytes each, and some 200 for each batch, for 1,000,000 tasks | server | `max_tasks` in [tasks.blood](../tasks/tasks.blood) |
+| Log lines that nobody takes | 64 MiB for the error output, 64 MiB for `/logs/stream` | server | `MOST` in [logs.blood](logs.blood) |
+| Tasks a webhook hasn't been told of | 16 MiB and one batch | webhook | `MOST_WAITING` in [calls.blood](../tasks/calls.blood) |
+
+These limits come from the code. Measured on Linux with 12 processors, nightly.14, 29 December 2026: 100 clients that search
+without a pause, in one to three common words of chosen fields, one run of 14 s a row with a million papers and 22 s with 10.3 million.
+*Own* is the most memory that only the server has. *Mapped* are pages of the files shortly after the run, each counted once.
+
+| Each search also asks for | 1M papers, own | mapped | 10.3M papers, own | mapped |
+| --- | --- | --- | --- | --- |
+| nothing | 99 MB | 371 MB | 128 MB | 453 MB |
+| facets of a few values: type, year, language | 126 MB | 374 MB | 238 MB | 540 MB |
+| facets of type, journal and author | 173 MB | 361 MB | 566 MB | 587 MB |
+| these, distinct journals and a threshold | 197 MB | 202 MB | 397 MB | 594 MB |
+| facets of the DOI, which hardly two papers share | 198 MB | 269 MB | 846 MB | 566 MB |
+
+The rows were measured one after the other in the same server, so a later one includes what an earlier one left. More processors
+mean more searches at once, and more memory. What threads have freed can stay with the server, so it may hold more than it uses.
+That's also why indexing goes over its budget: a load of 10.3 million papers with the usual 1 GiB took up to 1,328 MB (nightly.12,
+16 threads, one run).
+
 ## Adding things
 
 - A route: a `Page`, a line in `all_places`, and an arm in `App.answer`. Set `quick` only if it never waits
