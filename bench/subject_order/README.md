@@ -26,7 +26,7 @@ The tokenizer case-folds Unicode and splits at punctuation and whitespace. The p
 
 ## Compare both orders
 
-`pair.py` compares searches in arrival order and in the global order, for the 10,300,310 papers of `openalex.py --sample 10000000`. It needs the 103 packed files in `arrival/papers`, `bench` in `PYTHONPATH`, and a server.
+`pair.py` compares searches in arrival order and in the global order, for the 10,300,310 papers of `openalex.py --sample 10000000`. It needs the 103 packed files in `arrival/papers`, a server, and `bench` in `PYTHONPATH` with the folder `conformance` beside it, whose `engine.py` it uses too.
 
 ```sh
 gzip -dc arrival/papers/*.ndjson.gz | python3 order.py --labels-only leaves.bin -
