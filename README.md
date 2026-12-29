@@ -239,7 +239,7 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28. With nothing in 
 | 2 to 4 words joined by AND | **2.1× faster** | **2.9× faster** | **1.7× faster** |
 | groups of OR joined by AND | **2.3× faster** | **4.1× faster** | **1.8× faster** |
 | NOT a common word | **2.9× faster** | **3.3× faster** | **2.1× faster** |
-| a phrase | **3.3× faster** | 1.9× slower † | **2.2× faster** |
+| a phrase | **3.3× faster** | **3.6× faster** | **2.2× faster** |
 | two words with NEAR/3 | **2.3× faster** | 1.9× slower | **1.9× faster** |
 | a beginning of a word and a word | **2.4× faster** | **4.3× faster** | **1.9× faster** |
 | phrases of common words | **6.3× faster** | **1.8× faster** | **3.1× faster** |
@@ -250,8 +250,6 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28. With nothing in 
 | the same, newest 100 | **2.8× faster** | **3.7× faster** | **2.7× faster** |
 | searches of other databases | **3.4× faster** | **2.7× faster** | **3.2× faster** |
 | a phrase of two words, none stored as a pair | **2.6× faster** | **1.7× faster** | – |
-
-† Still sic c9d9038f, from earlier that day. When all kinds were measured again, other programs disturbed 36 of the 50 phrases, so this one waits for another round.
 
 | sic takes |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -284,7 +282,7 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28. With nothing in 
 | 2 to 4 words joined by AND | 30.7 | **10.4** | 59.6 | **22.4** |
 | groups of OR joined by AND | 47.6 | **11.7** | 65.8 | **17.3** |
 | NOT a common word | 34.4 | **10.4** | 51.9 | **14.3** |
-| a phrase † | 32.7 | 62.3 | 98.2 | 277 |
+| a phrase | 21.8 | **6.07** | 98.2 | **40.4** |
 | two words with NEAR/3 | 18.4 | 35.0 | 65.3 | **63.4** |
 | a beginning of a word and a word | 38.1 | **8.84** | 52.0 | **17.1** |
 | phrases of common words | 146 | **80.8** | 466 | **94.4** |
@@ -319,7 +317,7 @@ Both had 8 cores. Elasticsearch was measured in one segment and in the 14 that i
 
 The last row isn't among these 13. sic stores which records have some pairs of very common words side by side, as in `of the`, and finds such phrases quicker. So we also drew 200 phrases of two words from titles at random, none of them stored that way, and asked them of Elasticsearch in one segment only. With files in memory and on 8 cores sic is quicker with 199 of them. On one core it's quicker with 186, and typically takes 2.06 ms against 3.89, but its slow time is no better: 28.2 ms against 27.5, or 20.6 if Elasticsearch stops counting at 10,000 records.
 
-With nothing in memory sic leads in 12 of the 14 kinds, by 1.7 to 4.3 times. Elasticsearch leads in NEAR, where sic reads three times as much from the disk, and in the one kind that still has its old number. Those times come from 50 searches a kind and 12 *phrases of common words*. The ones that other programs disturbed are left out for both engines, which leaves 34 to 50 a kind and 8 of the 12. Elasticsearch still got faster after 30 s of warming up in *a beginning of a word and a word*. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](bench/boolean.md). There are also the worst times, the slowest phrases and how all this was measured.
+With nothing in memory sic leads in 13 of the 14 kinds, by 1.7 to 4.3 times. Elasticsearch leads in NEAR, where sic reads three times as much from the disk. Those times come from 50 searches a kind and 12 *phrases of common words*. The ones that other programs disturbed are left out for both engines, which leaves 34 to 50 a kind and 8 of the 12. Elasticsearch still got faster after 30 s of warming up in *a beginning of a word and a word*. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](bench/boolean.md). There are also the worst times, the slowest phrases and how all this was measured.
 
 **With other forms of the words** (`"wordForms": true`, so `trial` also finds `trials`) sic is faster in all seven kinds measured, on one core too. Elasticsearch was given the same forms, joined by OR. Its own `english` analyzer, which stores stems, wasn't measured. Files in memory, sic 66653138, 28 December 2026. Elasticsearch had 4 cores in both columns:
 
