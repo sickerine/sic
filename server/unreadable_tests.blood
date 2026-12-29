@@ -1,0 +1,226 @@
+namespace sic.server
+
+// What a request says if something it needs can't be read. An answer without it would look like any other.
+
+/// How many documents there are in `films`: so many that its file is too large to be checked as a whole when it's opened.
+priv const FILMS: u64 = 2500
+
+priv fn add(e: sic.tasks.Engine, uid: str, settings: str, docs: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Env, std.tasks.Tasks, std.Log } fails { sic.tasks.Error, std.sys.IoError, std.json.Bad } {
+    let file = e.new_file()
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(docs, "\n")))?
+    let _ = e.enqueue(.Configure { index: uid.clone(), settings: std.json.Value.parse(settings)?, reset: false, new_index: true }, .None)?
+    let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs.len(), primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+    while e.step()? {}
+}
+
+/// Makes the index `films`, and one whose documents have its keys. Returns the file of the only segment of `films`.
+priv fn make_films(displayed: str = "[\"*\"]") -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Env, std.tasks.Tasks, std.Log } fails { sic.tasks.Error, std.sys.IoError, std.json.Bad } {
+    let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+    defer sic.tasks.Engine.close(move e)
+    e.set_features(sic.tasks.Features { foreign_keys: true, network: true, multimodal: true })?
+    let r = std.rand.seeded(1)
+    let docs: Vec<str> = []
+    for i in 0..FILMS {
+        let text = ""
+        for _ in 0..40 { text.push("${r.next()} ") }
+        let vector: Vec<f32> = [r.below(1000).to_f32() for _ in 0..16]
+        docs.push("{\"id\":$i,\"n\":$i,\"text\":\"$text\",\"_vectors\":{\"e\":{\"embeddings\":${std.json.encode(vector)},\"regenerate\":true},\"f\":${std.json.encode(vector)}}}")
+    }
+    add(e, "films", "{\"displayedAttributes\":$displayed,\"filterableAttributes\":[\"n\"],\"sortableAttributes\":[\"n\"],\"embedders\":{\"e\":{\"source\":\"userProvided\",\"dimensions\":16},\"f\":{\"source\":\"userProvided\",\"dimensions\":16}}}", docs)?
+    add(e, "shops", "{\"filterableAttributes\":[\"id\"],\"foreignKeys\":[{\"foreignIndexUid\":\"films\",\"fieldName\":\"film\"}]}", ["{\"id\":1,\"film\":5}", "{\"id\":2,\"film\":1250}"])?
+    let reader = e.read("films")?
+    defer sic.tasks.Reader.close(move reader)
+    assert reader.snapshot.segments() == 1
+    reader.snapshot.segment_name(0)
+}
+
+/// Where the documents of a segment, its columns, its words and its vectors start.
+priv fn starts(file: [u8]) -> Vec<u64> { [std.bytes.load_u64_le(file, file.len() - 40 + i * 8) for i in 0..4u64] }
+
+/// The same file with nothing of the vectors of the embedder "f" that can be read. That only shows when they're needed: opening the
+/// index looks at what's before those of the first embedder and after those of the last.
+priv fn without_vectors(path: str) -> Vec<u8> needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Env, std.tasks.Tasks, std.Log } fails { sic.tasks.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+    defer sic.tasks.Engine.close(move e)
+    let reader = e.read("films")?
+    defer sic.tasks.Reader.close(move reader)
+    let .Some(part) = reader.snapshot.segment(0).attachment("f") else { std.test.fail_msg("no vectors"); return bytes }
+    let from = starts(bytes)[3] + 40_000
+    while !std.bytes.eq(bytes[from..from + 256], part[..256]) { from += 1 }
+    for i in from..from + 64 { bytes[i] ^= 0x55 }
+    bytes
+}
+
+priv fn code_of(answer: std.json.Value) -> str { member(answer, "code").as_str() ?? "" }
+
+test "a document that can't be read makes each request fail that needs it, also if it isn't on the page" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let path = make_films()?
+        let bytes = std.sys.Fs.read(path)?
+        let (from, to) = (starts(bytes)[0], starts(bytes)[1])
+        // Those of the documents in the middle, and nothing that's read when the index is opened.
+        for i in from + (to - from) / 3..from + (to - from) / 3 * 2 { bytes[i] ^= 0x55 }
+        for damaged in [false, true] {
+            if damaged { std.sys.Fs.write(path, bytes)? }
+            let app = App.new(Options {})?
+            defer App.close(move app)
+            let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+            defer sic.tasks.Engine.close(move e)
+            let code: str = if damaged { "invalid_store_file" } else { "" }
+            assert code_of(answer_to(app, e, "/indexes/films/documents/1250", "", "", .Get)) == code
+            assert member(answer_to(app, e, "/indexes/films/documents/5", "", "", .Get), "n").as_u64() == .Some(5)
+            // The first hit is before the page, and only its value has to be another one.
+            let page = answer_to(app, e, "/multi-search", "{\"federation\":{\"distinct\":\"n\",\"offset\":1,\"limit\":1},\"queries\":[{\"indexUid\":\"films\",\"filter\":\"n IN [5, 1250]\",\"sort\":[\"n:desc\"]}]}")
+            assert code_of(page) == code
+            if !damaged { assert member(items_of(member(page, "hits"))[0], "n").as_u64() == .Some(5) }
+            // The same for another instance, which is told more of a hit than it shows.
+            let told = answer_to(app, e, "/multi-search", "{\"federation\":{\"distinct\":\"n\",\"facetsByIndex\":{\"films\":[\"n\"]}},\"queries\":[{\"indexUid\":\"films\",\"filter\":\"n IN [5, 1250]\",\"sort\":[\"n:desc\"],\"attributesToRetrieve\":[\"id\"]}]}", "", .Post, "", true)
+            assert code_of(told) == code
+            if !damaged { assert member(member(member(items_of(member(told, "hits"))[0], "_federation"), "extra_document"), "n").as_u64() == .Some(1250) }
+            for id in [5u64, 1250] {
+                let listed = answer_to(app, e, "/indexes/films/documents/fetch", "{\"ids\":[$id],\"sort\":[\"n:asc\"],\"fields\":[\"id\"]}", "", .Post, "", true)
+                assert code_of(listed) == (if id == 5 { "" } else { code })
+                if code_of(listed) == "" { assert member(member(items_of(member(listed, "results"))[0], "_federation"), "id").as_u64() == .Some(id) }
+            }
+            // It's in the place of a key in a hit of another index.
+            for (shop, film, why) in [(1u64, 5u64, ""), (2, 1250, code)] {
+                let got = answer_to(app, e, "/indexes/shops/search", "{\"filter\":\"id = $shop\"}")
+                assert code_of(got) == why
+                if why == "" { assert member(member(items_of(member(got, "hits"))[0], "film"), "n").as_u64() == .Some(film) }
+            }
+        }
+    }
+}
+
+test "vectors that can't be read aren't shown as none" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let path = make_films()?
+        let bytes = without_vectors(path)?
+        for damaged in [false, true] {
+            if damaged { std.sys.Fs.write(path, bytes)? }
+            let app = App.new(Options {})?
+            defer App.close(move app)
+            let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+            defer sic.tasks.Engine.close(move e)
+            let near = answer_to(app, e, "/indexes/films/similar", "{\"id\":5,\"embedder\":\"f\",\"limit\":3}")
+            let shown = answer_to(app, e, "/indexes/films/documents/fetch", "{\"ids\":[5],\"retrieveVectors\":true}")
+            let having = answer_to(app, e, "/indexes/films/search", "{\"filter\":\"_vectors.f EXISTS\",\"limit\":1}")
+            let lacking = answer_to(app, e, "/indexes/films/documents/fetch", "{\"filter\":\"NOT _vectors.f EXISTS\",\"limit\":1}")
+            if damaged {
+                assert code_of(having) != ""
+                assert code_of(lacking) != ""
+                assert code_of(near) != ""
+                assert code_of(shown) != ""
+                // Without them there's nothing wrong with the document.
+                assert member(answer_to(app, e, "/indexes/films/documents/5", "", "", .Get), "n").as_u64() == .Some(5)
+            } else {
+                assert items_of(member(having, "hits")).len() == 1
+                assert code_of(lacking) == "" && items_of(member(lacking, "results")).is_empty()
+                assert items_of(member(near, "hits")).len() == 3
+                let vector = member(member(member(items_of(member(shown, "results"))[0], "_vectors"), "f"), "embeddings")
+                assert items_of(items_of(vector)[0]).len() == 16
+            }
+        }
+    }
+}
+
+test "a search fails if it can't read whether documents came with vectors, which says whether hits show them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let path = make_films("[\"id\"]")?
+        let bytes = without_vectors(path)?
+        for damaged in [false, true] {
+            if damaged { std.sys.Fs.write(path, bytes)? }
+            let app = App.new(Options {})?
+            defer App.close(move app)
+            let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+            defer sic.tasks.Engine.close(move e)
+            assert code_of(answer_to(app, e, "/indexes/films/search", "{\"limit\":1}")) == ""
+            let got = answer_to(app, e, "/indexes/films/search", "{\"limit\":1,\"retrieveVectors\":true}")
+            if damaged { assert code_of(got) != "" } else { assert !member(items_of(member(got, "hits"))[0], "_vectors").is_null() }
+        }
+    }
+}
+
+test "a rule that hides documents by a filter doesn't let them be seen if that can't be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let path = make_films()?
+        {
+            let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+            defer sic.tasks.Engine.close(move e)
+            e.set_features(sic.tasks.Features { rules: true, multimodal: true })?
+            // The second one is about a field that this index can't be filtered by, which is no error.
+            for (uid, filter) in [("all", "_vectors.f EXISTS"), ("none", "text = 1")] {
+                let change = std.json.Value.parse("{\"active\":true,\"actions\":{\"scale\":[{\"filter\":\"$filter\",\"weight\":0}]}}")?
+                let _ = e.enqueue(.Rule { uid: uid.clone(), change: .Some(change) }, .None)?
+            }
+            while e.step()? {}
+        }
+        let bytes = without_vectors(path)?
+        for damaged in [false, true] {
+            if damaged { std.sys.Fs.write(path, bytes)? }
+            let app = App.new(Options {})?
+            defer App.close(move app)
+            let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+            defer sic.tasks.Engine.close(move e)
+            assert e.rules().len() == 2
+            let got = answer_to(app, e, "/indexes/films/search", "{\"limit\":1}")
+            if damaged { assert code_of(got) != "" } else { assert code_of(got) == "" && items_of(member(got, "hits")).is_empty() }
+        }
+    }
+}
+
+test "facets of another instance need the index that says how they're ordered, which has to be read unless only others have it" {
+    let facets = "{\"distribution\":{\"n\":{\"b\":1,\"a\":2}},\"stats\":{}}"
+    let routes = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Url { url: "http://here/multi-search" }, 200, "{\"hits\":[],\"processingTimeMs\":1,\"estimatedTotalHits\":0,\"facetsByIndex\":{\"elsewhere\":$facets}}"))
+        .with_route(http.StubRoute.text(.Post, .Url { url: "http://films/multi-search" }, 200, "{\"hits\":[],\"processingTimeMs\":1,\"estimatedTotalHits\":0,\"facetsByIndex\":{\"films\":$facets}}"))
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(move routes), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let path = make_films()?
+        let whole = std.sys.Fs.read(path)?
+        for damaged in [false, true] {
+            // Without its end it can't be opened.
+            if damaged { std.sys.Fs.write(path, whole[..whole.len() - 1].to_vec())? }
+            let app = App.new(Options {})?
+            defer App.close(move app)
+            let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+            defer sic.tasks.Engine.close(move e)
+            let _ = e.change_network(std.json.Value.parse("{\"self\":\"me\",\"remotes\":{\"me\":{\"url\":\"http://me\"},\"here\":{\"url\":\"http://here\"},\"films\":{\"url\":\"http://films\"}}}")?)?
+            for (name, uid, code) in [("here", "elsewhere", ""), ("films", "films", if damaged { "invalid_store_file" } else { "" })] {
+                let got = answer_to(app, e, "/multi-search", "{\"federation\":{},\"queries\":[{\"indexUid\":\"shops\",\"federationOptions\":{\"remote\":\"$name\"}}]}")
+                assert code_of(got) == code
+                if code == "" {
+                    let all = member(member(member(member(got, "facetsByIndex"), uid), "distribution"), "n")
+                    assert all.encode() == (if uid == "films" { "{\"a\":2,\"b\":1}" } else { "{\"b\":1,\"a\":2}" })
+                }
+            }
+        }
+    }
+}
+
+test "a stream of tasks ends if one can't be read, and doesn't go on without it" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        // The clock stands at 0 before this, and a batch that ended then would count as one that goes on.
+        std.sys.Clock.sleep(std.time.seconds(1))
+        for batches in [false, true] {
+            let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db$batches" })?
+            defer sic.tasks.Engine.close(move e)
+            let (client, served) = std.os.unix_pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move client)
+            defer std.sys.Net.close_quiet(move served)
+            let f = Follower { batches, query: sic.tasks.Query { limit: .Some(100) }, access: sic.tasks.Access.all(), at: e.changes(std.u64.MAX, 0).at, plain: true, out: std.bytes.Bytes.new(), socket: served.borrow().raw_fd() }
+            let got = std.bytes.Bytes.new()
+            let _ = e.enqueue(.CreateIndex { index: "first", primary: .None }, .None)?
+            while e.step()? {}
+            assert f.goes_on(e, false)
+            let _ = std.sys.Net.recv_upto(client, mut got, 100_000)?
+            assert std.text.from_utf8_lossy(got.view_of()).contains("indexCreation")
+            let _ = e.enqueue(.CreateIndex { index: "second", primary: .None }, .None)?
+            while e.step()? {}
+            // Taking this one on makes what's before it safe, and then nothing of the log is in memory.
+            let _ = e.enqueue(.CreateIndex { index: "third", primary: .None }, .None)?
+            std.sys.Fs.close_quiet(move std.sys.Fs.open("/db$batches/log", .Truncate)?)
+            assert !f.goes_on(e, false)
+        }
+    }
+}

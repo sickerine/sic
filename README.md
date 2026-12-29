@@ -4,7 +4,7 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** The format of its files may still change. To try it, take the [nightly](https://github.com/sickerine/sic/releases) with the highest number, for Linux, macOS or Docker.
+**Don't use it for real work yet.** The format of its files changes, and a new version needn't open the folder of an older one. To try it, take the [nightly](https://github.com/sickerine/sic/releases) with the highest number, for Linux, macOS or Docker.
 
 **Changing over from Meilisearch 1.60.1:** make a dump there with `POST /dumps`, and start sic with the same master key, a folder of its own and `--import-dump FILE`. It can't read Meilisearch's own files.
 Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](conformance/not-tested.md#4-where-sic-differs-on-purpose).
@@ -26,7 +26,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 ## Where it stands
 
-27 and 28 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
+27 to 29 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
 
 | The same as Meilisearch 1.60.1 | now | goal |
 |---|---:|---:|
@@ -52,6 +52,22 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s. The machine's clock ran fast that day, so these times are up to 6% too long.
 
+**100 million papers** of Semantic Scholar, with title, year, fields, citations and, where there is one, abstract, on 18 cores and 64 GB with sic nightly.16. They loaded in 32 minutes with 1.9 GB of memory. For 6 minutes after that sic merged files, with up to 4.5 GB of memory at a limit of 4 GiB. At rest they take 42.5 GB on the disk, and for a while it was 74 GB. A version of two days before took only 27 minutes, and we're finding out why. Each question was asked for the first time, by one client, and the goal is less than 50 ms for each kind:
+
+| 100 million papers | typical | 95 of 100 take less |
+|---|---:|---:|
+| one word | 10 ms | 39 ms |
+| several words | 35 ms | 689 ms |
+| a quoted phrase | 48 ms | 233 ms |
+| while typing | 104 ms | 972 ms |
+| misspelled words | 106 ms | 1,007 ms |
+| with a filter | 113 ms | 790 ms |
+| a whole title | 134 ms | 507 ms |
+| sorted | 167 ms | 1,504 ms |
+| with counts per value | 296 ms | 1,523 ms |
+
+As in Meilisearch, a search stops after 1.5 s and answers with what it has, unless you set another limit.
+
 All of OpenAlex, with all fields, would take about 375 GB. That's an estimate from these 50 million, which take 809 bytes each: they're whole files picked by chance, and 55% of them have an abstract, against 53% of all works. The 10.3 million above are smaller records, and 46% have one.
 
 - ¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors.
@@ -59,7 +75,7 @@ All of OpenAlex, with all fields, would take about 375 GB. That's an estimate fr
 - ³ 95 of 100 take less. These are searches asked for the first time, on one core.
 - ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. `/ask` is in the next row, and exact words are 17% slower in the middle but 2% on average. For both rows hundreds of questions were asked once each, of a server started anew for every hundred or so, which is the harder case: asked again, a question to `/ask` costs 1% more.
 - ⁵ On 8 cores with 16 threads, sent as 100 uploads of 103,000 papers, one after another.
-- **Which sic was measured.** Meilisearch's own tests: b03da3a4. Those of its JavaScript SDK: nightly.1. Hard searches: c2b819ed. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6.
+- **Which sic was measured.** Meilisearch's own tests: b03da3a4. Those of its JavaScript SDK: nightly.1. Hard searches: c2b819ed. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.
 
 ## What each can do
 
@@ -94,12 +110,11 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | systems | Linux and macOS |
 | processors | Arm, or x86-64 with AVX2 |
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
-| data of an older sic | opens as it is, see below |
-| data of a newer sic | refused if its files are written differently. Nothing is changed then |
+| data of another version of sic | don't count on it: files may change with any nightly. Load your documents again |
 | checksums | of each 16 KB of the files with documents and words, compared when they're joined and before a document in them is changed, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. A document that's damaged can't be updated anymore, but replaced or deleted. `fieldDistribution` still counts it then, until a change of settings makes the index anew. Not of the lists that find your own vectors |
-| after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in files without checksums, which are those of older versions of sic and the lists that find your own vectors |
+| after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in the lists that find your own vectors, which have no checksums |
 
-**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was, unless it has its documents as plain JSON, from before the index had enough of them to learn from. That one is written again. To have all of it in the new form at once, load a dump into an empty folder. Older versions open the folder too, unless the notes of a version say otherwise. To be sure that you can go back, **copy the folder before you start a newer version**.
+**A new version of sic** needn't open the folder of an older one. For speed and size, the files may change with any nightly. Start it with an empty folder and load your documents again, or make a dump with the old version (`POST /dumps`) and start the new one with `--import-dump FILE`.
 
 ### Clients that work unchanged
 
