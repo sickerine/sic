@@ -1,14 +1,14 @@
 """How to load and ask each engine. Settings follow what its documentation recommends for speed and size.
 
 An engine starts with `start`, takes a file of flat.py with `load`, has everything searchable after `refresh` and nothing
-left to merge after `settle`. `ask` gives (keys, count or None, milliseconds or None for the caller to time).
+left to merge after `settle`. Once it runs, `version` is what it says it is, for whoever keeps a result: `marked` writes it down. `ask` gives (keys, count or None, milliseconds or None for the caller to time).
 """
 import http.client, json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from questions import SETS
 import machine
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from bench import free_port, to_merge
+from bench import free_port, named, to_merge
 
 APPS = os.environ.get("ENGINES", os.path.expanduser("~/.cache/sic/work/engines/app"))
 PORTS = int(os.environ.get("PORTS", 0))  # added to all ports but those of Vespa, to run beside others who use this
@@ -49,8 +49,14 @@ def batches(file, size):
             yield part
 
 
+def marked(side, what):
+    """The results in `what`, each with the version that gave it."""
+    return {k: {**v, "version": side.version} if isinstance(v, dict) else v for k, v in what.items()}
+
+
 class Engine:
     command, port, ready, able = None, 7900, "/", set()
+    version, tells = None, ("/version", "")  # where it says its version, and how
     headers = {}
     cold = True  # whether its files are taken out of the cache before it starts
 
@@ -86,6 +92,16 @@ class Engine:
                 raise SystemExit(f"{type(self).__name__} doesn't answer at port {self.port} after five minutes")
             time.sleep(0.001)
         self.took = machine.now() - began
+        self.version = self.says()
+
+    def says(self):
+        """Its version, as the running server says it."""
+        path, how = self.tells
+        status, data = self.http.raw("GET", path)
+        if status != 200 or not (found := re.search(how, data.decode())):
+            self.stop()
+            raise SystemExit(f"{type(self).__name__} doesn't say its version: {status} {data[:300]!r}")
+        return found[1]
 
     def env(self):
         return {}
@@ -171,6 +187,7 @@ ALL = {"word", "documents", "all", "any", "phrase", "prefix", "misspelled", "fil
 
 class Elasticsearch(Engine):
     port, able, home = 7901, ALL, f"{APPS}/es/elasticsearch-9.5.5"
+    tells = "/", r'"number"\s*:\s*"([^"]+)"'
 
     def __init__(self, *a):
         super().__init__(*a)
@@ -268,6 +285,7 @@ class Tantivy(Engine):
         self.process = self.run([self.program, "serve", self.data], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.process.stdout.readline()
         self.took = machine.now() - began
+        self.version = subprocess.run([self.program, "version"], capture_output=True, text=True, check=True).stdout.strip()
 
     def bulk(self, files):
         said, used = self.whole([self.program, "load", self.data, *files])
@@ -288,6 +306,7 @@ class Tantivy(Engine):
 
 class Quickwit(Engine):
     port, able, ready, home = 7902, ALL - {"misspelled"}, "/health/readyz", f"{APPS}/quickwit/quickwit-v0.9.3"
+    tells = "/api/v1/version", r'"version"\s*:\s*"v?([^"]+)"'
 
     def __init__(self, *a):
         super().__init__(*a)
@@ -351,6 +370,7 @@ class Quickwit(Engine):
 
 class Typesense(Engine):
     port, able, ready = 7903, ALL - {"any"}, "/health"
+    tells = "/debug", r'"version"\s*:\s*"([^"]+)"'
     headers = {"X-TYPESENSE-API-KEY": "k"}
 
     def __init__(self, *a):
@@ -401,6 +421,9 @@ class Typesense(Engine):
 
 class Manticore(Engine):
     port, able = 7904, ALL - {"misspelled"}
+
+    def says(self):
+        return re.search(r"\d+\.\d+\.\d+", json.dumps(self.sql("SHOW STATUS LIKE 'version'")))[0]
 
     def __init__(self, *a):
         super().__init__(*a)
@@ -469,6 +492,7 @@ class Manticore(Engine):
 class Vespa(Engine):
     """Its build for Linux wants the system it's made for, so it runs inside the unpacked files of its image."""
     port, able, ready, root = 8080 - PORTS, ALL - {"prefix", "misspelled"}, False, f"{APPS}/vespa/root"
+    tells = "/state/v1/version", r'"version"\s*:\s*"([^"]+)"'
 
     def start(self):
         new = not os.path.exists(self.data)
@@ -495,6 +519,7 @@ class Vespa(Engine):
             time.sleep(0.05)
         self.ready = True
         self.took = machine.now() - began
+        self.version = self.says()
 
     def inside(self, *command, **how):
         """Runs one of its own programs next to it."""
@@ -594,6 +619,7 @@ class Vespa(Engine):
 class Meilisearch(Engine):
     """Takes the original documents. Always looks for typos, and the last word is always the start of one."""
     port, able, ready, raw = 7906, ALL, "/health", True
+    tells = "/version", r'"pkgVersion"\s*:\s*"([^"]+)"'
     program = f"{APPS}/meilisearch/meilisearch"
     names = {"openalex": {"year": "publication_year", "cited": "cited_by_count", "oa": "open_access.is_oa", "field": "primary_topic.field.display_name"},
              "movies": {"date": "release_date"}, "hackernews": {}}
@@ -639,6 +665,10 @@ class Meilisearch(Engine):
 
 class Sic(Meilisearch):
     port, program = None, f"{APPS}/sic/sic"  # a free port, so that several can be measured at once
+
+    def says(self):
+        """The program says it. SIC_NAME is for one from before they had names."""
+        return os.environ.get("SIC_NAME") or named(self.program)
 
     def settle(self, limit=600):
         """Waits until the server has done next to nothing for two seconds, and returns the moment that began. It can pause before it
