@@ -163,8 +163,8 @@ def count(text):
         return passed, failed, skipped
     if "Test Case '" in text:  # Swift
         return total_of(text, "' passed ("), total_of(text, "' failed ("), total_of(text, "' skipped (")
-    if "> Task :test" in text:  # Gradle
-        return total_of(text, " PASSED"), total_of(text, " FAILED"), total_of(text, " SKIPPED")
+    if "> Task :test" in text:  # Gradle, which also says so of its own tasks and of the whole
+        return tuple(len(re.findall(rf"^[^>\n]+ > .* {state}$", text, re.M)) for state in ("PASSED", "FAILED", "SKIPPED"))
     states = ("passed", "failed", "skipped")  # Vitest, then pytest
     lines = r"^(?:.*[: ])? +Tests  .*?" if re.search(r" Tests  ", text) else r"^(?:.*, )?"
     return tuple(total(rf"{lines}\b(\d+) {state}") for state in states)
