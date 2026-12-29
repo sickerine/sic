@@ -593,13 +593,18 @@ class Maker:
             for query in queries:
                 if self.chance(0.4):
                     query["federationOptions"] = self.parts({"weight": self.pick(0, 0.5, 1, 2.5)}, 0.95)
+                if self.chance(self.wanted(0.12 if self.network else 0.02, "queryPosition")):
+                    query.setdefault("federationOptions", {})["queryPosition"] = self.pick(0, 1, 8)
                 if self.network and self.chance(0.8):
                     query.setdefault("federationOptions", {})["remote"] = "nope" if self.chance(0.02) else self.pick("near", "far", "far")
             if self.network and self.chance(0.3):
                 for query in queries:
                     query.get("federationOptions", {}).pop("remote", None)
                     query["useNetwork"] = True
-        return {"method": "POST", "path": "/multi-search", "body": body}
+        step = {"method": "POST", "path": "/multi-search", "body": body}
+        if self.chance(self.wanted(0.25, "metadata")):
+            step["metadata"] = True
+        return step
 
     def facet_search(self):
         path = self.path("filterableAttributes")
