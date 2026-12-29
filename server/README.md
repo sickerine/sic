@@ -4,8 +4,88 @@ The program people run. It reads the options, takes requests, checks them the wa
 hands them to [`tasks`](../tasks/README.md) or, for searches, to `rank`, `filter`, `format` and `vector`.
 Nothing depends on this package, so it has no interface other than HTTP.
 
-    sh version.sh -- blood build --release sic.server.main -o sic
-    ./sic --db-path data --http-addr 127.0.0.1:7700
+[Download sic and try a search](../README.md#running-it). The examples use `data` for the database. Run the start command from the same folder each time.
+
+## Moving from Meilisearch
+
+A dump misses any writes that come later. Keep Meilisearch serving reads until you switch.
+
+Run these commands in one terminal with `curl` and `jq`. Put the unpacked `sic` program in the folder where you started Meilisearch. Work from there with its master key exported as `MEILI_MASTER_KEY`. This example uses port 7700 and the default `dumps` folder.
+
+**Pause writes** from the shop, importers and background jobs. Count the tasks still queued or running.
+
+```sh
+meili_request() {
+  curl -fsS -H "Authorization: Bearer ${MEILI_MASTER_KEY:?Set the existing master key}" "$@"
+}
+old=http://127.0.0.1:7700
+meili_request "$old/tasks?statuses=enqueued,processing&limit=1" | jq .total
+```
+
+Repeat the last line until it prints `0`. Check that the last changes succeeded.
+
+**Make the dump.** This prints the filename when the task succeeds or the task details if it fails.
+
+```sh
+dump=
+uid=$(meili_request -X POST "$old/dumps" | jq -er .taskUid) &&
+while task=$(meili_request "$old/tasks/$uid"); do
+  case $(printf '%s' "$task" | jq -r .status) in
+    enqueued|processing) sleep 1 ;;
+    succeeded)
+      dump=$(printf '%s' "$task" | jq -r '"dumps/" + .details.dumpUid + ".dump"')
+      printf '%s\n' "$dump"
+      break ;;
+    *) printf '%s\n' "$task" | jq .; break ;;
+  esac
+done
+```
+
+**Import once.** When the filename appears, start sic on port 7701. Let it create a new `data` folder. Using the same master key keeps the shop's API keys working.
+
+```sh
+./sic --db-path data --http-addr 127.0.0.1:7701 --env production --import-dump "${dump:?Wait for the dump}"
+```
+
+**Check the result.** Once sic is listening, try the same search on both servers with the shop's usual key. Check the last item you changed, too.
+
+**Switch the shop and every writer** to sic at `http://127.0.0.1:7701`. Resume writes only after they all point to sic.
+
+On later starts, leave out `--import-dump`.
+
+```sh
+./sic --db-path data --http-addr 127.0.0.1:7701 --env production
+```
+
+## Your own file
+
+You can upload directly to a new index. If you know which fields to search, filter or sort by, set them first so sic can build the index once. This example searches names, filters on category and sorts by price.
+
+```sh
+url=http://127.0.0.1:7700
+uid=$(curl -sS -X PATCH "$url/indexes/products/settings" \
+  -H 'Content-Type: application/json' \
+  -d '{"searchableAttributes":["name"],"filterableAttributes":["category"],"sortableAttributes":["price"]}' |
+  jq -er '.taskUid // error(.message)') && curl -fsS "$url/tasks/$uid" | jq .
+```
+
+If the status is `enqueued` or `processing`, repeat `curl -fsS "$url/tasks/$uid" | jq .` until it says `succeeded`. If it says `failed`, read `error.message`.
+
+In the [upload example](../README.md#running-it), skip the line that writes the sample. Replace `@products.json` with `@` followed by your filename. If the key is `sku`, use `"$url/indexes/products/documents?primaryKey=sku"` for the upload. Replace `boots` in the search with a word from your file.
+
+For `Content-Type`, use `application/json` for a JSON array, `application/x-ndjson` for one object per line or `text/csv` for CSV with a header. In CSV, write `price:number` in the header to sort prices as numbers.
+
+Send a day's changes in one upload if they fit. Updating 100,000 of 10.3 million papers in nightly.22 wrote 0.26 GB and took 17.9 seconds of processor time. The same changes in 100 uploads, with a pause after each for merging, wrote 0.81 GB and took 29.1 seconds of processor time.
+
+The default limit is **100 MiB per request after unpacking**. For a larger file, send smaller batches to the same index. Keep whole records together. Give each JSON batch its own brackets and each CSV batch its header. Once an upload's task succeeds, send the next batch. Merging can continue in the meantime.
+
+## Docker
+
+```sh
+docker run --rm -p 127.0.0.1:7700:7700 -v sic-data:/meili_data ghcr.io/sickerine/sic:nightly --db-path data
+```
+
+The volume keeps `data` when the container stops. Run the same command to start it again.
 
 ## Starting
 
@@ -33,9 +113,9 @@ does nothing. `--log-level OFF` turns it off.
 
 ## HTTPS
 
-    sic-server --ssl-cert-path chain.pem --ssl-key-path key.pem
+    ./sic --db-path data --http-addr 127.0.0.1:7700 --ssl-cert-path chain.pem --ssl-key-path key.pem
 
-The first file has the server's certificate and then those of its issuers, each followed by its own issuer, in PEM. Keys
+The first file has the server's X.509 v3 certificate and then those of its issuers, each followed by its own issuer, in PEM. Keys
 can be Ed25519, P-256, P-384 or RSA with 2,048 to 4,096 bits. Both files are read once, at the start.
 
 Blood's TLS, which sic uses, is early pre-alpha and unaudited. Use a proxy that speaks TLS, such as nginx or Caddy, for

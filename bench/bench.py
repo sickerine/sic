@@ -152,10 +152,14 @@ def to_merge(client):
     return 0 if "main" in parts else parts["segmentsToMerge"]
 
 
+class NotAtRest(SystemExit):
+    pass
+
+
 def settle(process, client=None, limit=1800):
     """Waits until a server has done nothing for three seconds, and returns the moment it finished working. sic can pause before
     it merges what is left: its stats say how many bytes that will be, if there is a client to ask with. It may never happen when
-    the disk has no room, so after `limit` seconds without any work it is over anyway."""
+    the disk has no room, so after `limit` seconds without any work a pending join fails the run."""
     quiet, before, asked, left = clock(), used(process), 0, 0
     while clock() - quiet < (limit if left else 3):
         time.sleep(0.1)
@@ -166,7 +170,31 @@ def settle(process, client=None, limit=1800):
             left = to_merge(client)
             # Being asked is work too.
             asked, before = clock(), used(process)
+    if client and (left := to_merge(client)):
+        raise NotAtRest(f"not at rest: {left} bytes still to merge")
     return quiet
+
+
+def check_count(client, expected):
+    count = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
+    if count != expected:
+        raise SystemExit(f"expected {expected:,} documents, found {count:,}")
+    return count
+
+
+def documents(files, changes=False):
+    """Count input records outside the timing. Only shapes.py's changes set replaces and deletes ids."""
+    total, ids = 0, set()
+    for file in files:
+        with (gzip.open if str(file).endswith(".gz") else open)(file, "rb") as source:
+            if changes:
+                if str(file).endswith(".delete.json"):
+                    ids.difference_update(json.load(source))
+                else:
+                    ids.update(json.loads(line)["id"] for line in source)
+            else:
+                total += sum(1 for line in source if not line.isspace())
+    return len(ids) if changes else total
 
 
 def disk(folder):
@@ -289,22 +317,34 @@ def main():
     files = sorted(glob.glob(os.path.join(a.data, plan["files"])), key=lambda f: int(re.sub(r"\D", "", os.path.basename(f)) or 0))[:a.files]
     if not files:
         raise SystemExit(f"no {plan['files']} in {a.data}")
+    if a.files is not None and len(files) != a.files:
+        p.error(f"expected {a.files} files, found {len(files)}")
     folder = os.path.abspath(a.keep) if a.keep else tempfile.mkdtemp()
     result = {"set": a.set, "input_bytes": sum(map(os.path.getsize, files))}
     if not os.path.exists(folder + "/data"):
         os.makedirs(folder, exist_ok=True)
+        if a.set == "movies":
+            with open(files[0]) as source:
+                expected = len(json.load(source))
+        else:
+            expected = documents(files, a.set == "changes")
         process, client, _ = start(os.path.abspath(a.server), folder)
-        create(client, plan["settings"])
-        began = clock()
-        for file in files:
-            with open(file, "rb") as body:
-                last = client.ask("POST", "/indexes/docs/documents" + ("/delete-batch" if file.endswith(".delete.json") else ""), body,
-                                  "application/json" if file.endswith(".json") else "application/x-ndjson")
-        result["received_seconds"] = round(clock() - began, 3)
-        client.wait(last["taskUid"])
-        result["load_seconds"] = round(clock() - began, 3)
-        result["settled_seconds"] = round(max(settle(process, client) - began, result["load_seconds"]), 3)
-        result["load_cpu_seconds"], result["load_memory_bytes"] = stop(process)
+        try:
+            create(client, plan["settings"])
+            began, tasks = clock(), []
+            for file in files:
+                with open(file, "rb") as body:
+                    reply = client.ask("POST", "/indexes/docs/documents" + ("/delete-batch" if file.endswith(".delete.json") else ""), body,
+                                       "application/json" if file.endswith(".json") else "application/x-ndjson")
+                tasks.append(reply["taskUid"])
+            result["received_seconds"] = round(clock() - began, 3)
+            for uid in tasks:
+                client.wait(uid)
+            result["load_seconds"] = round(clock() - began, 3)
+            result["settled_seconds"] = round(max(settle(process, client) - began, result["load_seconds"]), 3)
+            check_count(client, expected)
+        finally:
+            result["load_cpu_seconds"], result["load_memory_bytes"] = stop(process)
     process, client, result["start_seconds"] = start(os.path.abspath(a.server), folder)
     result["documents"] = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
     result["disk_bytes"] = disk(folder)
