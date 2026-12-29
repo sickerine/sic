@@ -44,9 +44,9 @@ A Boolean search keeps a set of rows for each list, which is too much for a past
 
 For a question requiring all words, the scorer normally intersects the word lists first and checks the filter on surviving rows. If even the rarest word occurs in more than 65,536 records, it samples the filter. A smaller estimate lets the scorer start with the filter's rows and look each one up in the word lists. The estimate only chooses the order of the checks. It never contributes to the reported total.
 
-New and merged segments carry the lengths and bounds in the segment itself. For segments through SEG8 the first question builds a missing or invalid `.seg.ask` file using each block's shortest length and greatest frequency. If writing fails, the scorer can still use memory. These files can be discarded when the server is stopped. They are excluded from snapshots and dumps. To find other spellings, the scorer walks a range of the segment dictionary and checks each candidate's stem. For each segment it remembers the 2,048 words last asked for, and up to as many from before.
+Segments carry the lengths and bounds themselves. To find other spellings, the scorer walks a range of the segment dictionary and checks each candidate's stem. For each segment it remembers the 2,048 words last asked for, and up to as many from before.
 
-Concurrent questions borrow separate read-only mappings to the same files. The operating system shares their pages. A question holds a lock only while looking up or updating cached entries. Dictionary scans, opening files and scoring run outside the lock. When an upload retires a segment, its outstanding readers can finish on their own snapshot.
+A question holds a lock only while looking up or updating what's remembered of the words. Dictionary scans and scoring run outside the lock. When an upload retires a segment, its outstanding readers can finish on their own snapshot.
 
 ## Boolean searches
 
@@ -56,7 +56,7 @@ A segment is gone through in stretches of 65,536 rows, with a bit for each. What
 
 A large search can use idle threads. The server estimates how many postings it will visit, allowing at most one block per candidate row in each list. Each thread takes a stretch at a time and keeps its own cursors, count and best hits. The counts add up because the stretches don't overlap. A hit outside a thread's best `k` already has `k` hits ahead of it, so only those short lists need merging. When another search arrives, the helpers finish their current stretches and the first thread takes the rest.
 
-The score is the sum of the leaves' points, as for a question. A phrase weighs as much as its words together and counts as often as it's there. What's under a `Not` adds nothing. Bounds of blocks and stretches rule out records that can't come among the best, which never changes the order or the number. Without records to list, no `.seg.ask` file is read or made.
+The score is the sum of the leaves' points, as for a question. A phrase weighs as much as its words together and counts as often as it's there. What's under a `Not` adds nothing. Bounds of blocks and stretches rule out records that can't come among the best, which never changes the order or the number.
 
 There's no limit on the spellings of a beginning. A question holds the lists of its words open, 8 KB for each step of the way through the clause, the rows of short lists, up to a million entries per word, beginning or group of spellings and segment, and for one of those with many long lists half a megabyte of counts per segment.
 
@@ -67,23 +67,10 @@ Segments without a list use positions, as do longer phrases after that check.
 A phrase restricted to a field or with several spellings, a word beginning
 or a gap uses positions throughout.
 
-## Memory and the first question
-
-For the older format, the storage benchmark alternated building the lengths and bounds in memory with mapping and verifying a prepared file. Each time it opened fresh statistics and ranked the same ten hits on an existing OpenAlex index. These are medians of six release runs per method, before concurrent scoring was added. They include ranking and exclude HTTP, indexing and the cost of writing the prepared file. The operating system could keep pages between runs.
-
-| Records | Statistics | Bytes per record | Build and rank | Map and rank |
-| ---: | ---: | ---: | ---: | ---: |
-| 1,031,095 | 2,174,067 bytes | 2.109 | 194.3 ms | 0.77 ms |
-| 10,300,310 | 21,015,884 bytes | 2.040 | 1,860.4 ms | 6.46 ms |
-
-At **465 million records**, length codes alone take **465 MB**. At the larger sample's density, the directory, bounds and file headers would add about **484 MB**, for **949 MB** in total (905 MiB). This is a projection. Vocabulary, document lengths and the number of segments affect the size.
-
-The prepared files take that space on disk. If all pages are resident, readers share about 949 MB of file data that the OS can reclaim. Building the same tables in memory would keep about 949 MB of private data per complete set, or about 15.2 GB for 16 separate sets. These figures exclude the main index, mapping metadata, allocator overhead, the family cache and temporary scoring buffers. With the option off there are no question statistics to build or load.
-
 ## Checks
 
 Run `blood test --release -k question` for the independent scan over changing collections. Use `python3 conformance/ask.py /path/to/sic` for HTTP, tenant filtering and recovery checks.
 
-For an isolated benchmark, run `bench/ask/build.sh "$tmp"` with a fresh scratch directory, then `"$tmp/measure" "$copy" "$tmp/files" "environmental and economic impacts"`. Use a private copy of an index directory containing a durable manifest. The benchmark alternates computing and mapping statistics six times, prints the first page and byte counts, then checks the prefix lookup against every spelling.
+For an isolated benchmark, run `bench/ask/build.sh "$tmp"` with a fresh scratch directory, then `"$tmp/measure" "$copy" "environmental and economic impacts"`. Use a private copy of an index directory containing a durable manifest. The benchmark asks six times, prints the first page, then checks the prefix lookup against every spelling.
 
-For the Elasticsearch comparison, `bench/bm25/build.sh "$tmp"` builds `"$tmp/lucene"` with that same scorer. Use a fresh folder. The benchmark supports requiring all terms, counting every match and repeating terms to reproduce the reference query. Its `prepare` command writes fresh statistics to a separate directory. The old benchmark files have a different layout and must be regenerated.
+For the Elasticsearch comparison, `bench/bm25/build.sh "$tmp"` builds `"$tmp/lucene"` with that same scorer. Use a fresh folder. The benchmark supports requiring all terms, counting every match and repeating terms to reproduce the reference query.

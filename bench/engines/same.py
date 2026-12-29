@@ -80,9 +80,6 @@ class Copy(Ours):
         super(Ours, self).__init__("openalex", folder)
         self.command += options
 
-    def prepare(self):
-        pass
-
     def send(self, http, row, method, path, body):
         """Remembers which answers may have been cut short. Neither sic nor Meilisearch says that a search ran out of time, but then
         it took at least as long as the index allows. A whole answer that took as long counts too. /ask has no limit for words."""
