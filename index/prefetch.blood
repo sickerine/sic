@@ -40,22 +40,25 @@ fn Generation.small_parts(st: Generation, page: bool, ranks: bool) -> [bool; 4] 
     small
 }
 
-// Finds out whether pages are missing after one took long, at places that nobody has asked for yet. Meanwhile the disk reads what was.
-fn Generation.confirm(st: Generation, whole: bool, mut a: Ahead) needs { std.sys.Fs } {
-    if !std.os.linux() || st.files.is_empty() { return }
-    for _ in 1..ENOUGH {
-        let now = std.perf.now_ns() >> 4
-        let r = st.files[now % st.files.len()].sections
-        let heads = st.files[now % st.files.len()].heads_size()
-        // The heads of a small index were asked for as a whole.
-        let (from, size) = if !whole { (r.heads, heads) } else { (r.lists, r.entries - r.lists) }
-        if size == 0 { continue }
-        if a.watch.sees(st.files[now % st.files.len()].file.view_of(), from + (now * 4096 + now) % size) { break }
+// Asks for all of these after a page took long, since most likely they're missing too, and asking for pages that are in memory takes
+// microseconds. How much the disk has to read for them tells whether they were. Where the system doesn't say, nothing happens.
+fn Generation.request_unsure(st: Generation, mut reads: Vec<Read>, mut a: Ahead) needs { std.sys.Fs } {
+    if reads.is_empty() { return }
+    let .Some(before) = fetched() else { return }
+    st.request(mut reads, mut a, 4096)
+    let read = std.u64.saturating_sub(fetched() ?? before, before)
+    let (pages, piece, next) = (0u64, 0u64, 0u64)
+    for r in reads {
+        if r.end <= r.start { continue }
+        let from = if r.piece == piece { std.num.max(r.start >> 12, next) } else { r.start >> 12 }
+        let to = (r.end - 1 >> 12) + 1
+        if to > from { pages += to - from; next = to }
+        piece = r.piece
     }
-    let missing = a.watch.missing()
-    if missing < 2 { return }
+    reads.clear()
+    if read == 0 { return }
     a.cold = true
-    a.empty = 3 * missing >= a.watch.looked
+    a.empty = SHARE * read >= pages << 12
 }
 
 // A page that comes from the disk takes this long at least. One that's in memory takes less, even the first time it's mapped,
@@ -66,11 +69,13 @@ priv const LOOKS: u64 = 48
 priv const PAGES: u64 = 128
 // How many pages in a row tell whether others are missing, once one took long.
 priv const ENOUGH: u64 = 4
+// Much is missing if one in so many pages is.
+priv const SHARE: u64 = 6
 
 /// What a search asks the disk for. Nothing until it has to wait for pages that it's about to read, then all of them.
 struct Ahead {
     cold: bool = false
-    // Whether at least a third of what it looked at was missing. A read brings some of its neighbours along. Only then does it pay to go through lists or spellings ahead of the
+    // Whether at least a sixth of what it looked at was missing. A read brings some of its neighbours along. Only then does it pay to go through lists or spellings ahead of the
     // search, which takes about as long as the search itself takes for them.
     empty: bool = false
     // The most bytes to ask for in one step. Each step reads what it asked for, so with many segments the later ones get theirs too.
@@ -79,7 +84,7 @@ struct Ahead {
 }
 
 /// After a page that took long, so that one more is enough to know.
-fn Ahead.after_one() -> Ahead needs { std.sys.Fs } { Ahead { watch: Watch { looked: 1, late: 1, first: 1, before: waited() } } }
+fn Ahead.after_one() -> Ahead needs { std.sys.Fs } { Ahead { watch: Watch { looked: 1, late: 1, first: 1, before: waited(), doubt: true } } }
 
 // Whether this byte's page took long to come.
 fn late(b: [u8], at: u64) -> bool {
@@ -88,11 +93,26 @@ fn late(b: [u8], at: u64) -> bool {
     std.perf.now_ns() - began > WAIT
 }
 
+// Where the k-th look goes in this range. A clock gives where the first goes, and the others are as far from each other as possible.
+fn look_at(clock: u64, k: u64, from: u64, end: u64) -> u64 { from + (clock * 4096 + clock + k * ((end - from) / SAMPLES)) % (end - from) }
+
 // Whether one of a few pages took long, of the dictionaries and of what's small as a whole. Going through the words of a
 // search only to see whether their pages are in memory would cost it 5%. If only others are missing, ranking says so itself.
 fn Generation.gaps(st: Generation) -> bool {
-    if st.files.is_empty() { return false }
-    for _ in 0..SAMPLES / 2 { if st.slow() { return true } }
+    if !std.os.linux() || st.files.is_empty() { return false }
+    let last = std.perf.now_ns()
+    let clock = last >> 4
+    for k in 0..SAMPLES {
+        let i = (clock + k) % st.files.len()
+        let r = st.files[i].sections
+        // Every search reads heads, so when memory runs short they stay the longest. Of the spellings it reads only those near its words.
+        let (from, end) = if k % 2 == 0 { (r.heads, r.heads + st.files[i].heads_size()) } else { (r.entries, r.heads) }
+        if end <= from { continue }
+        let _ = std.u8.black_box(st.files[i].file.view_of()[look_at(clock, k, from, end)])
+        let now = std.perf.now_ns()
+        if now - last > 8000 { return true }
+        last = now
+    }
     // The few heads of a small index may have stayed when nothing else has.
     let small = st.small_parts(true, true)
     for k in 1..4u64 {
@@ -144,6 +164,8 @@ struct Watch {
     late: u64 = 0
     priv first: u64 = 0
     priv before: Option<u64> = .None
+    // Whether a page took long before it was made. Then it's in doubt until the system says that another was waited for.
+    priv doubt: bool = false
     // How many pages in a row tell that no others are missing. That some are is certain as soon as a second one took long.
     priv row: u64 = ENOUGH
 }
@@ -164,6 +186,7 @@ fn Watch.sees(mut w: Watch, b: [u8], at: u64) -> bool needs { std.sys.Fs } {
         }
     }
     if w.late == 0 { return false }
+    if w.doubt { return slow && w.missing() > 1 }
     let ended = w.looked - w.first >= w.row - 1
     if !ended && !slow { return false }
     if w.missing() > 1 { return true }
@@ -210,7 +233,7 @@ fn Generation.look(st: Generation, reads: [Read], mut a: Ahead) needs { std.sys.
     let missing = a.watch.missing()
     if missing < 2 { return }
     a.cold = true
-    a.empty = 3 * missing >= a.watch.looked
+    a.empty = SHARE * missing >= a.watch.looked
 }
 
 // The next level of a search in all segments. Neighbours are read together.
@@ -342,13 +365,9 @@ fn Snapshot.read_ahead(s: Snapshot, words: [ReadWord], page: u64, maximum: u64, 
                 reads.push(Read { piece: i, start: st.info.pieces[i].bytes - TAIL, end: st.info.pieces[i].bytes })
                 reads.push(Read { piece: i, start: end - WORD_FOOTER, end })
             }
-            // One page took long, so most likely these are missing too. If not, asking for them takes microseconds.
-            if !a.cold && a.watch.late == 1 {
-                st.request(mut reads, mut a, 4096)
-                st.confirm(small[0], mut a)
-                if a.cold { reads.clear() }
-            }
+            if !a.cold && a.watch.doubt { st.request_unsure(mut reads, mut a) }
         }
+        if a.cold && !a.empty { st.request_unsure(mut reads, mut a) }
         st.step(mut reads, mut a, 4096)
     }
     if a.empty && positions && page != 0 && words.len() == 1 && !words[0].word.is_empty() {
