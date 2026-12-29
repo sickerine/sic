@@ -33,7 +33,7 @@ HOUSE = {"indexUid": "v", "q": "red house"}
 # Six searches that are cut, and a request that's refused.
 CUT = [("GET", "/indexes/v/search?q=red+house", None), ("POST", "/indexes/v/search", {"q": "red house"}), ("POST", "/multi-search", {"queries": [HOUSE, HOUSE]}),
        ("POST", "/multi-search", {"federation": {}, "queries": [HOUSE, HOUSE]}), ("POST", "/multi-search", {"queries": [HOUSE, {"indexUid": "nope", "q": ""}]})]
-UNLIKE = re.compile(r"meilisearch_(db_size|used_db|task_queue|last_update|last_finished|last_indexed_documents_duration|http_response_time_seconds_(sum|bucket)).*")
+UNLIKE = re.compile(r"process_(?!max_fds).*|meilisearch_(db_size|used_db|task_queue|last_update|last_finished|last_indexed_documents_duration|http_response_time_seconds_(sum|bucket)).*")
 
 
 class Model(Answers):
