@@ -1110,6 +1110,52 @@ test "an index that a kill left with a large commit in the log is safe without i
     }
 }
 
+test "an upload that can't be read fails alone, and all others that waited with it go into one segment" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let r = std.rand.seeded(seed)
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let last: std.OrderedMap<str, str> = std.OrderedMap.new()
+        // What's wrong with each upload, if anything, and how many documents it has.
+        let wanted: Vec<(str, u64)> = []
+        let pad = "far ".repeat(200)
+        for i in 0..2 + r.below(8) {
+            let docs: Vec<(u64, str)> = []
+            for _ in 0..90 + r.below(200) {
+                let id = r.below(600)
+                docs.push((id, "{\"id\":$id,\"n\":$i,\"text\":\"$pad\"${if r.below(40) == 0 { ",\"new$i\":{\"a\":1}" } else { "" }}}"))
+            }
+            let lines: Vec<str> = [d.1.clone() for d in docs]
+            let (wrong, code): (str, str) = if r.below(3) > 0 { ("", "") } else {
+                [("{\"id\":7,\"text\":", "malformed_payload"), ("{\"text\":\"$pad\"}", "missing_document_id"), ("{\"id\":[1]}", "invalid_document_id"), ("{\"id\":\"a b\"}", "invalid_document_id")][r.below(4)]
+            }
+            // A key is only told apart from other fields by the first document, so that one is right.
+            if wrong != "" { lines[1 + r.below(lines.len() - 1)] = wrong.clone() } else { for (id, json) in docs { last.insert("$id", json.clone()) } }
+            let distinct: Map<u64, bool> = Map.new()
+            for d in docs { distinct.insert(d.0, true) }
+            wanted.push((code, if wrong == "" { distinct.len() } else { 0 }))
+            let file: str = e.new_file()
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(lines, "\n"))) catch { x => fail from_io(x) }
+            let _ = e.enqueue(.Add { index: "films", file, count: lines.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+        }
+        assert e.step()? && !e.step()?
+        for i in 0..wanted.len() {
+            let (code, n) = wanted[i]
+            let said = e.task(i.to_u32(), Access {})?
+            assert said.contains("\"batchUid\":0,") && said.contains("\"indexedDocuments\":$n}")
+            if code == "" { assert said.contains("\"status\":\"succeeded\"") } else { assert said.contains("\"status\":\"failed\"") && said.contains("\"code\":\"$code\"") }
+        }
+        let found = contents(e, "films") ?? []
+        assert found.len() == last.len()
+        for (id, json) in found { assert json == by_name(std.json.Value.parse(last.get(id) ?? "null")?) }
+        if !last.is_empty() {
+            let held = e.read("films")?
+            defer Reader.close(move held)
+            assert held.snapshot.segments() == 1
+        }
+    }
+}
+
 test "an edit that leaves the documents as they were changes when the index was updated" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let e = Engine.open(Options { dir: "/data" })?
@@ -2432,6 +2478,143 @@ test "merges in the pauses between uploads aren't begun in vain again and again"
     }
 }
 
+test "a small index is put into one segment, but only once nothing came for long enough" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for docs in [300 + seed % 100, 1] {
+            let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: "a", file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let rung = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move rung)
+        rung.notify_all()
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.tidy_up(quiet, { _ => true })
+        // It can take long until it's time for that, so the statistics don't tell of it.
+        assert e.index_stats("a", false, true)?.contains("\"segmentsToMerge\":0}")
+        let now: Option<u64> = .Some(std.sys.Clock.now())
+        assert e.sleep(rung, { _ => true }, now).is_some() && segments(e, "a")? == 2
+        let (began, bytes) = (std.perf.now_ns(), e.scattered_bytes())
+        // Without room it's tried again later in the same pause.
+        assert e.sleep(quiet, { _ => false }, now).is_some() && segments(e, "a")? == 2
+        std.sys.Clock.sleep(std.time.seconds(61))
+        assert e.sleep(quiet, { _ => true }, .Some(std.sys.Clock.now())).is_none() && segments(e, "a")? == 1
+        assert bytes > 0 && std.perf.now_ns() - began >= 2 * bytes * FOR_A_BYTE
+    }
+}
+
+test "a tiny index isn't put into one segment between two changes that come shortly after each other either" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for docs in [40u64, 1] {
+            let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox"))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: "a", file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.tidy_up(quiet, { _ => true })
+        let (began, bytes) = (std.perf.now_ns(), e.scattered_bytes())
+        assert segments(e, "a")? == 2 && bytes > 0 && bytes * FOR_A_BYTE < LULL
+        assert e.sleep(quiet, { _ => true }, .Some(std.sys.Clock.now())).is_none() && segments(e, "a")? == 1
+        assert std.perf.now_ns() - began >= LULL
+    }
+}
+
+test "a small index is put into one segment in the next pause if a task came while that was done" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for docs in [300 + seed % 100, 1] {
+            let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: "a", file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.tidy_up(quiet, { _ => true })
+        // It comes right when the join begins.
+        let since = e.sleep(quiet, { _ =>
+            quiet.notify_all()
+            true
+        }, .Some(std.sys.Clock.now()))
+        assert since.is_some() && segments(e, "a")? == 2
+    }
+}
+
+test "a small index is put into one segment though there's no room to merge another" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for (uid, docs) in [("large", 2000u64), ("large", 2000), ("small", 60 + seed % 40), ("small", 1)] {
+            let file = write_lines(e, [object_of([("id", text("$docs-${e.next_uid()}-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        let r = e.read("large")?
+        let least: u64 = r.snapshot.stored()
+        Reader.close(move r)
+        e.tidy_up(quiet, { bytes => bytes < least })
+        assert segments(e, "large")? == 2 && segments(e, "small")? == 2
+        // It isn't waited for the other's bytes as well.
+        assert e.scattered_bytes() > 0 && e.scattered_bytes() < least / 4
+        let _ = e.sleep(quiet, { bytes => bytes < least }, .Some(std.sys.Clock.now()))
+        assert segments(e, "large")? == 2 && segments(e, "small")? == 1
+    }
+}
+
+test "small indexes don't wait for one whose segments are never joined" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "shapes", settings: object_of([("filterableAttributes", texts(["_geojson"]))]), reset: false, new_index: true }, .None)?
+        assert e.step()?
+        for (uid, docs) in [("shapes", 300u64), ("shapes", 1), ("small", 300), ("small", 1)] {
+            let file = write_lines(e, [object_of([("id", text("$docs-$k")), ("name", text("a fox and ${k * 7919 % 1009}"))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let r = e.read("small")?
+        let small: u64 = r.snapshot.stored()
+        Reader.close(move r)
+        assert segments(e, "shapes")? == 2 && segments(e, "small")? == 2 && e.scattered_bytes() == small
+    }
+}
+
+test "an index that there was no room for is looked at again each minute, also while a small one waits for longer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for (uid, docs) in [("large", 2000u64), ("large", 2000), ("small", 24), ("small", 1)] {
+            let file = write_lines(e, [object_of([("id", text("${e.next_uid()}-$k")), ("name", text(if docs == 24 { long_text(k) } else { "a fox" }))]) for k in 0..docs])?
+            let _ = e.enqueue(.Add { index: uid.clone(), file, count: docs, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+        }
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        let quiet: Option<u64> = .Some(std.sys.Clock.now())
+        let (needs, slept) = (0u64, 0u64)
+        loop {
+            // The small one isn't to be joined yet, so nobody asks whether there's room for it.
+            e.tidy_up(bell, { _ => false })
+            assert segments(e, "large")? == 2 && segments(e, "small")? == 2
+            let (wait, enough) = e.nap(quiet)
+            if slept == 0 { needs = e.scattered_bytes() * FOR_A_BYTE }
+            assert wait <= AGAIN && slept + wait <= needs && enough == (slept + wait == needs)
+            if enough { break }
+            std.sys.Clock.sleep(std.time.nanos(wait))
+            slept += wait
+        }
+        assert needs > 2 * AGAIN
+    }
+}
+
 /// Sends so many documents of about 700 bytes, each of which has a lot in common with the others, and gives their bytes.
 priv fn send_alike(e: Engine, uid: str, mut r: std.rand.Rng, from: u64, n: u64) -> u64 needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     let lines: Vec<std.json.Value> = []
@@ -2608,6 +2791,147 @@ test "a server that's told to stop while it learns between large batches begins 
     }
 }
 
+test "an index that has outgrown its model learns a new one while uploads keep coming, and only a small one is then joined at once" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for large in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            let docs = 1000u64
+            let _ = send_alike(e, "a", mut r, 0, docs)?
+            let left = 1u64
+            while docs < 20_000 {
+                assert !learns(e, "a")? && segments(e, "a")? == left
+                let n: u64 = if large { 100_000 } else { 4000 + r.below(1500) }
+                let file = write_lines(e, [object_of([("id", text("$k")), ("name", text("a fox"))]) for k in docs..docs + n])?
+                let _ = e.enqueue(.Add { index: "a", file, count: n, primary: .None, partial: false, create: true, new_index: true }, .None)?
+                assert e.step()?
+                left = segments(e, "a")?
+                e.thin_out() { _ => true }?
+                docs += n
+            }
+            assert left > 1 && !learns(e, "a")? && segments(e, "a")? == if large { left } else { 1 }
+        }
+    }
+}
+
+/// Adds so many documents with a price in one upload, or only changes the prices of these.
+priv fn send_prices(e: Engine, ids: Vec<u64>, mut r: std.rand.Rng, new: bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let lines: Vec<std.json.Value> = []
+    for k in ids {
+        let fields: Vec<(str, std.json.Value)> = [("id", text("$k")), ("price", number(r.below(100_000)))]
+        if new { fields.push(("name", text("a fox"))) }
+        lines.push(object_of(move fields))
+    }
+    let file = write_lines(e, lines)?
+    let _ = e.enqueue(.Add { index: "a", file, count: lines.len(), primary: .Some("id"), partial: !new, create: true, new_index: true }, .None)?
+    assert e.step()?
+}
+
+/// The segment with the most documents, by its number.
+priv fn largest_segment(e: Engine, uid: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let r = e.read(uid)?
+    defer Reader.close(move r)
+    let (most, found) = (0u64, 0u64)
+    for i in 0..r.snapshot.segments() {
+        let n = r.snapshot.segment(i).docs.to_u64()
+        if n > most { most = n; found = r.snapshot.state_of(i).0 }
+    }
+    found
+}
+
+test "an index is written anew once for its new model, and not again while it grows or its prices change" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let (docs, anew, last) = (1000u64, 0u64, 0u64)
+        let _ = send_alike(e, "a", mut r, 0, docs)?
+        while docs < 45_000 {
+            let n = 4000 + r.below(3000)
+            send_prices(e, [k for k in docs..docs + n], mut r, true)?
+            docs += n
+            let before = segments(e, "a")?
+            e.thin_out() { _ => true }?
+            if before > 1 && segments(e, "a")? == 1 { anew += 1; last = largest_segment(e, "a")? }
+        }
+        assert anew == 1 && largest_segment(e, "a")? == last
+        for _ in 0..40 {
+            let (from, n) = (r.below(docs / 2), 3000 + r.below(3000))
+            send_prices(e, [from + k * 3 for k in 0..n], mut r, false)?
+            e.thin_out() { _ => true }?
+            assert !learns(e, "a")? && largest_segment(e, "a")? == last
+        }
+    }
+}
+
+test "an index that can't learn between batches isn't written anew each time it tries" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let ill: Shared<Mutex<bool>> = Shared.new_mutex(false)
+    defer Shared.release_mutex(move ill)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Unlearning(ill) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let _ = send_alike(e, "a", mut r, 0, 1000)?
+        Shared.with_mutex(ill) { mut i => i = true }
+        let docs = 1000u64
+        for turn in 0..3 {
+            send_prices(e, [k for k in docs..docs + 20_000], mut r, true)?
+            docs += 20_000
+            e.thin_out() { _ => true }?
+            assert e.puts_learning_off() && segments(e, "a")? == turn + 2
+            std.sys.Clock.sleep(std.time.seconds(61))
+        }
+        Shared.with_mutex(ill) { mut i => i = false }
+        send_prices(e, [k for k in docs..docs + 5000], mut r, true)?
+        e.thin_out() { _ => true }?
+        assert !learns(e, "a")? && segments(e, "a")? == 1
+    }
+}
+
+test "a kill while an index is written anew for its new model loses nothing and leaves nothing behind" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let own = r.next()
+    // The first pass finds out which writes, syncs and new names are those of writing it anew, and each of the others is killed at one.
+    let (first, last) = (0u64, 0u64)
+    for pass in 0..5 {
+        let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(0, true)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, sic.index.Ill(disk), std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/db" }
+            let before: Vec<(str, str)> = []
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                let x = std.rand.seeded(own)
+                let _ = send_alike(e, "a", mut x, 0, 1000)?
+                send_prices(e, [k for k in 1000..21_000], mut x, true)?
+                before = contents(e, "a")?
+                let (asked, start) = (0u64, sic.index.requests_of(disk))
+                if pass > 0 { sic.index.fail_after(disk, first + r.below(last - first) + 1) }
+                // Room is asked for twice: for the model and for the new segment.
+                let done = try e.thin_out() { _ =>
+                    asked += 1
+                    if pass == 0 && asked == 2 { first = sic.index.requests_of(disk) - start }
+                    true
+                }
+                if pass == 0 { last = sic.index.requests_of(disk) - start }
+                assert asked == 2 && (pass > 0 || (done is .Ok(_) && last > first && segments(e, "a")? == 1))
+                assert Shared.with_mutex(disk, { mut d => d.killed }) == (pass > 0)
+            }
+            if r.below(2) == 0 { sic.index.cut_power(disk, r.next())? } else { sic.index.heal(disk) }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert !e.step()? && contents(e, "a")? == before
+            // The second time files go that the first one replaced.
+            for _ in 0..2 { idle(e) }
+            assert contents(e, "a")? == before && segments(e, "a")? == 1
+            let left: Vec<str> = [f.name.clone() for f in std.sys.Fs.list("/db/indexes/0")? if f.name.ends_with(".seg") || f.name.contains("blood-tmp")]
+            assert left == ["${largest_segment(e, "a")?}.seg"]
+        }
+    }
+}
+
 test "between batches an index only learns after one of which at least half was new" (seed: u64) {
     let r = std.rand.seeded(seed)
     for grows in [false, true] {
@@ -2684,6 +3008,34 @@ test "segments are merged while their index can't learn, which it does a minute 
             idle(e)
             assert segments(e, "a")? == 1 && stored_bytes(e, "a")? < bytes / 2
         }
+    }
+}
+
+test "a small index that couldn't learn in a pause is put into one segment at its end, and learns later" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let bell = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move bell)
+    let ill: Shared<Mutex<bool>> = Shared.new_mutex(true)
+    defer Shared.release_mutex(move ill)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Unlearning(ill) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let quiet: Option<u64> = .Some(std.sys.Clock.now())
+        let bytes = 0u64
+        for i in 0..5 {
+            bytes += send_alike(e, "a", mut r, i * 1000, if i < 4 { 250 } else { 1 })?
+            // The last one comes when the others have been joined without a model.
+            if i >= 3 { for chore in e.chores() { e.rest(bell, { _ => true }, chore) } }
+        }
+        // It's tried again after a minute.
+        assert e.puts_learning_off() && e.nap(.None) == (AGAIN, false) && segments(e, "a")? == 2
+        std.sys.Clock.sleep(std.time.seconds(61))
+        assert learns(e, "a")? && !e.puts_learning_off() && e.nap(quiet) == (0, true)
+        assert e.sleep(bell, { _ => true }, quiet).is_none()
+        assert segments(e, "a")? == 1 && stored_bytes(e, "a")? > bytes
+        Shared.with_mutex(ill) { mut i => i = false }
+        idle(e)
+        assert segments(e, "a")? == 1 && stored_bytes(e, "a")? < bytes / 2
     }
 }
 

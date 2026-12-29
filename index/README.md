@@ -39,6 +39,9 @@ store. A snapshot and its segment views must stay together with any cursors made
   merges a group of segments. Pass a `std.sync.WaitFlag` as the second argument to
   interrupt the merge when a write arrives. It returns false if interrupted or no
   group can merge. Document numbers and old snapshots stay valid.
+  An index of up to 100,000 documents ends up in one segment if there's memory for it. That copies all of it, so
+  `merge_with_room` can leave it out in short pauses, unless it has just got its first model and is written anew anyway.
+  In others no segment stays before a larger one.
   After ninefold growth, training samples live rows across every segment
   once the new sample fits at least four times as many rows as the last one.
   A sample has at most 200,000 rows, so after one of more than 50,000 only large merges learn again.
@@ -448,7 +451,8 @@ can skip that work. Merges copy the live vector rows in document order.
 
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
-from a bounded sample. Smaller writes use the codec without a learned model. From 512 documents
+from a bounded sample. Smaller writes use the codec without a learned model, and so do files of fewer than 512 documents
+each, however many of them go into one segment. From 512 documents
 and 512 KB of them on, `merge` learns one if it may take its time (`full`, and `learn` is `.First`). Then their segments are
 written with it, by a join or, if nothing is left to join, one by one. Only those of an index that can filter by
 `_geojson` stay as they are, for they are never joined. `snapshot.learns(memory)`
