@@ -54,4 +54,4 @@ Each of these was found by counting instructions, and gave the same replies afte
 
 - [DESIGN.md](DESIGN.md) says what sic is for and what each folder does.
 - [AGENTS.md](AGENTS.md) has the rules, for people too: no code from other search engines, the same answers first and speed second, and numbers for every claim about speed.
-- Other people's data needs a licence that goes with MIT, and an entry in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+- Other people's data needs a licence that goes with the [AGPL, version 3](LICENSE), and an entry in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

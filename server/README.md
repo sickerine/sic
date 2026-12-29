@@ -14,7 +14,7 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 
 | Option | In sic |
 | --- | --- |
-| `--upgrade-db` | does nothing: sic opens the data of its older versions as it is |
+| `--upgrade-db` | does nothing: sic doesn't open the data of other versions |
 | `--experimental-reduce-indexing-memory-usage` | does nothing: use `--max-indexing-memory` |
 | `--no-analytics` | does nothing: sic never sends any |
 | `--ssl-cert-path`, `--ssl-key-path` | turn on HTTPS, with TLS 1.3 only, see [below](#https) |
@@ -57,8 +57,7 @@ until the tab is closed.
 1. `accept` takes a connection. Its socket goes into the kernel's queue ([queue.blood](queue.blood)).
 2. One of the quick threads, 10 or one for each processor, reads what's there. If that's a whole request which needs no waiting, as most
    searches are, it answers at once ([serve.blood](serve.blood)).
-3. What waits for a disk or another server, or has a long body, goes to one of 10 patient threads. So does the first question
-   (`/ask`) to an index of an older version, for which the lengths of the records have to be made.
+3. What waits for a disk or another server, or has a long body, goes to one of 10 patient threads.
 4. `App.answer` finds the place and the door ([routes.blood](routes.blood)), asks whether the key opens
    it, and goes to the page ([pages.blood](pages.blood)).
 5. The body is checked against its form ([forms.blood](forms.blood), [check.blood](check.blood)). The
