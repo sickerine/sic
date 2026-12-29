@@ -138,6 +138,9 @@ mean more searches at once, and more memory. What threads have freed can stay wi
 That's also why indexing goes over its budget: a load of 10.3 million papers with the usual 1 GiB took up to 1,328 MB (nightly.12,
 16 threads, one run).
 
+Where Linux gives huge pages to all memory (`always` in `/sys/kernel/mm/transparent_hugepage/enabled`), a thread can take 2 MB more:
+its stack of 28 KB gets a whole one. With `madvise` only programs that ask get any, and sic doesn't.
+
 ## Adding things
 
 - A route: a `Page`, a line in `all_places`, and an arm in `App.answer`. Set `quick` only if it never waits
