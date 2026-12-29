@@ -1,0 +1,288 @@
+namespace sic.tasks
+
+/// Holds the syncs of one thread for as long as it's shut, and may make them fail.
+priv struct Hold { shut: bool = false, waits: bool = false, fails: bool = false }
+
+priv layer Holding(hold: Shared<Mutex<Hold>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        while Shared.with_mutex(hold, { mut h =>
+            h.waits = h.shut
+            h.shut
+        }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        if Shared.with_mutex(hold, { mut h => h.fails }) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv linear struct Helper { engine: Engine, hold: Shared<Mutex<Hold>> }
+
+priv fn Helper.close(move h: Helper) needs { std.sys.Fs } {
+    let Helper { engine, hold } = move h
+    Engine.close(move engine)
+    Shared.release_mutex(move hold)
+}
+
+priv fn Helper.run(move h: Helper) needs { std.sys.Fs, std.sys.Clock } {
+    provide { Holding(h.hold), std.Log.Null } { h.engine.write_ends() }
+    Helper.close(move h)
+}
+
+/// Starts the thread that writes down how batches end, and waits until it's there.
+priv fn help(e: Engine, hold: Shared<Mutex<Hold>>, mut all: Vec<std.sys.Thread<()>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let made = std.sys.Thread.spawn(Helper { engine: e.share(), hold: hold.share() }, std.sys.Thread.Options {}, { move h => Helper.run(move h) })
+    match move made {
+        .Ok(t) => all.push_linear(move t)
+        .Err(x) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move x
+            Helper.close(move arg)
+        }
+    }
+    assert comes({ => Shared.with_mutex(e.busy) { mut b => b.helped } })
+}
+
+priv fn keep_shut(hold: Shared<Mutex<Hold>>, shut: bool) { Shared.with_mutex(hold) { mut h => h.shut = shut } }
+
+priv fn is_waiting(hold: Shared<Mutex<Hold>>) -> bool { Shared.with_mutex(hold) { mut h => h.waits } }
+
+priv fn status(e: Engine, uid: u32) -> Status { Shared.with_mutex(e.ledger.queue) { mut q => match q.find(uid) { .Some(i) => q.rows[i].status, .None => Status.Canceled } } }
+
+/// Does all there is, also what has been left to the other thread.
+priv fn finish_all(e: Engine) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    loop {
+        while e.step()? { }
+        if !e.is_ending() { return }
+        let _ = e.await_end()
+    }
+}
+
+priv fn ids_in_films(e: Engine) -> Vec<str> needs { std.sys.Fs } fails { Error } { contents(e, "films")?.map({ x => x.0.clone() }) }
+
+test "a batch that fails while the one before is being written down takes nothing of it away" {
+    let hold: Shared<Mutex<Hold>> = Shared.new_mutex(Hold {})
+    defer Shared.release_mutex(move hold)
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let options = Options { dir: dir.join("db")?, batch_tasks: 2 }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+            defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+            defer e.stop()
+            defer keep_shut(hold, false)
+            send(e, "films", 0, "word")?
+            finish_all(e)?
+            help(e, hold, mut threads)
+            // Two batches: documents 1 and 2, then document 3 with a deletion that nobody can do, and document 4.
+            for i in 1..4u64 { send(e, "films", i, "word")? }
+            let bad: u32 = e.next_uid()
+            let _ = e.enqueue(.DeleteBy { index: "films", filter: text("price > 1") }, .None)?
+            send(e, "films", 4, "word")?
+            keep_shut(hold, true)
+            assert e.step()? && e.is_ending()
+            assert comes({ => is_waiting(hold) })
+            // The next one fails before it has to wait, and by then somebody has looked at the index and the end is still being written.
+            let other: Shared<Mutex<Vec<str>>> = Shared.new_mutex(Vec.new<str>())
+            defer Shared.release_mutex(move other)
+            let watch = std.sys.Thread.spawn(Watcher { engine: e.share(), hold: hold.share(), seen: other.share() }, std.sys.Thread.Options {}, { move w => Watcher.run(move w) })
+            match move watch {
+                .Ok(t) => threads.push_linear(move t)
+                .Err(x) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move x
+                    Watcher.close(move arg)
+                }
+            }
+            assert e.step()?
+            assert Shared.with_mutex(other) { mut o => o.clone() } == ["0", "1", "2"]
+            assert !e.is_ending() && status(e, 1) == .Succeeded && status(e, 2) == .Succeeded && status(e, 3) == .Enqueued
+            finish_all(e)?
+            assert ids_in_films(e)? == ["0", "1", "2", "3", "4"]
+            assert status(e, bad) == .Failed && status(e, 3) == .Succeeded && status(e, 5) == .Succeeded
+        }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        assert !e.step()? && ids_in_films(e)? == ["0", "1", "2", "3", "4"]
+    }
+}
+
+/// Looks at the index after the second batch had time to fail, and only then lets the end of the first be written.
+priv linear struct Watcher { engine: Engine, hold: Shared<Mutex<Hold>>, seen: Shared<Mutex<Vec<str>>> }
+
+priv fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+    let Watcher { engine, hold, seen } = move w
+    Engine.close(move engine)
+    Shared.release_mutex(move hold)
+    Shared.release_mutex(move seen)
+}
+
+priv fn Watcher.run(move w: Watcher) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = comes({ => Shared.with_mutex(w.engine.busy) { mut b => b.beside is .Some(_) } })
+    std.sys.Clock.sleep(std.time.millis(100))
+    let keys: Vec<str> = ids_in_films(w.engine) ?? []
+    Shared.with_mutex(w.seen) { mut s => s = keys }
+    keep_shut(w.hold, false)
+    Watcher.close(move w)
+}
+
+test "a batch isn't shown or searched before the one ahead of it is safe, and is given up if that can't be" {
+    for fails in [false, true] {
+        let hold: Shared<Mutex<Hold>> = Shared.new_mutex(Hold {})
+        defer Shared.release_mutex(move hold)
+        provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let options = Options { dir: dir.join("db")?, batch_tasks: 1 }
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+                defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+                defer e.stop()
+                defer keep_shut(hold, false)
+                send(e, "films", 0, "word")?
+                finish_all(e)?
+                help(e, hold, mut threads)
+                for i in 1..4u64 { send(e, "films", i, "word")? }
+                Shared.with_mutex(hold) { mut h => { h.shut = true; h.fails = fails } }
+                assert e.step()? && status(e, 1) == .Processing
+                assert comes({ => is_waiting(hold) })
+                // A start has to know both, for it can be either that the server breaks down with.
+                let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex(Vec.new<str>())
+                defer Shared.release_mutex(move seen)
+                let watch = std.sys.Thread.spawn(Watcher { engine: e.share(), hold: hold.share(), seen: seen.share() }, std.sys.Thread.Options {}, { move w => Watcher.run(move w) })
+                match move watch {
+                    .Ok(t) => threads.push_linear(move t)
+                    .Err(x) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = move x
+                        Watcher.close(move arg)
+                    }
+                }
+                assert e.step()?
+                assert Shared.with_mutex(seen) { mut o => o.clone() } == ["0", "1"]
+                assert options.last_attempt().doing == [1, 2]
+                if fails {
+                    // Nothing of the second is left, and the first is still to be written down.
+                    assert !e.is_ending() && status(e, 1) == .Processing && status(e, 2) == .Enqueued && ids_in_films(e)? == ["0", "1"]
+                    Shared.with_mutex(hold) { mut h => h.fails = false }
+                    assert e.step()? && status(e, 1) == .Succeeded && status(e, 2) == .Enqueued
+                } else { assert status(e, 1) == .Succeeded && ids_in_films(e)? == ["0", "1", "2"] }
+                finish_all(e)?
+                assert ids_in_films(e)? == ["0", "1", "2", "3"]
+                Shared.with_mutex(e.ledger.queue) { mut q =>
+                    assert q.batches.map({ b => b.uid }) == [0, 1, 2, 3] && q.rows.map({ r => r.batch }) == [0, 1, 2, 3]
+                }
+            }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert !e.step()? && ids_in_films(e)? == ["0", "1", "2", "3"]
+        }
+    }
+}
+
+/// Has the end of the batch before written down when a file of the index is named for the nth time.
+priv layer Between(other: Shared<Mutex<Other>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        // What's written with a lock held isn't in an index.
+        if (to.to_str() ?? "").contains("/indexes/") {
+            Shared.with_mutex(other) { mut o =>
+                o.left = o.left.saturating_sub(1)
+                if o.left == 0 { let _ = o.engine.write_left() }
+            }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+priv linear struct Other { engine: Engine, left: u64 }
+
+test "batches that overlap leave all that was acknowledged and nothing else, wherever the power is cut" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (at, edges, own): (u64, u64, u64) = (0, 0, rng.next())
+    // The first pass only counts how many writes and syncs there are.
+    for pass in 0..24 {
+        if pass > 0 { at = 1 + rng.below(edges) }
+        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } { provide { std.sys.SimFs } {
+            let r = std.rand.seeded(own)
+            let options = Options { dir: "/data/db", batch_tasks: 1 + r.below(3) }
+            // Which task has which document, and whether that one is told to be safe.
+            let sent: Vec<(u64, u32)> = []
+            let told: Vec<u64> = []
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 0, "word")?
+                finish_all(e)?
+                sent.push((0, 0))
+                told.push(0)
+                Shared.with_mutex(e.busy) { mut b => b.helped = true }
+                let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })?
+                let off: bool = false
+                for _ in 0..5 {
+                    if off { break }
+                    for _ in 0..1 + r.below(5) {
+                        let (id, uid): (u64, u32) = (sent.len(), e.next_uid())
+                        let safe: bool = (try send(e, "films", id, "word ".repeat(1 + r.below(40)))) is .Ok(_)
+                        sent.push((id, uid))
+                        off = std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. }
+                        assert safe || off
+                        // Nobody sends anything to a machine without power. The next one would get the number of the one it refused.
+                        if off { break }
+                        told.push(id)
+                    }
+                    let other: Shared<Mutex<Other>> = Shared.new_mutex(Other { engine: e.share(), left: r.below(5) })
+                    defer Shared.release_mutex_with(move other) { move o =>
+                        let Other { engine, .. } = move o
+                        Engine.close(move engine)
+                    }
+                    for _ in 0..1 + r.below(4) {
+                        let end = provide { Between(other) } { try e.step() }
+                        if end is .Err(_) { e.recover() }
+                    }
+                }
+                if at == 0 {
+                    if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n }
+                    finish_all(e)?
+                    assert ids_in_films(e)?.len() == sent.len()
+                }
+            }
+            if at > 0 { let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })? }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert unlike_told(e, sent, [])? == ""
+            finish_all(e)?
+            assert unlike_told(e, sent, [])? == ""
+            let keys: Vec<str> = ids_in_films(e)?
+            for id in told { assert keys.contains("$id") }
+        } }
+    }
+}
+
+test "only a batch that's light and about the same index is done beside the end of another" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data", batch_tasks: 1 })?
+        defer Engine.close(move e)
+        for uid in ["films", "books"] { send(e, uid, 0, "word")? }
+        finish_all(e)?
+        for way in 0..5 {
+            Shared.with_mutex(e.busy) { mut b => b.helped = way != 0 }
+            // The first of the two is only left to the other thread if there's one, and if it's small.
+            send(e, "films", 1, if way == 1 { long_text(1) } else { "word" })?
+            match way {
+                2 => send(e, "books", 1, "word")?,
+                3 => { let _ = e.enqueue(searching("text"), .None)? },
+                _ => send(e, "films", 2, "word")?,
+            }
+            assert e.step()? && e.is_ending() == (way > 1)
+            let g = e.next_group()? ?? fail internal("no group")
+            if way > 1 { assert e.fits_beside(g) == (way == 4) }
+            // What doesn't fit waits for the end and is done then.
+            assert e.step()?
+            finish_all(e)?
+            let failed: u64 = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.filter({ r => r.status != .Succeeded }).len() }
+            assert failed == 0
+        }
+    }
+}
