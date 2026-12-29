@@ -180,15 +180,18 @@ WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 a
 
 
 def against(searches):
-    """sic and Elasticsearch: how they compare in each kind of search, and all numbers. A way that a kind doesn't have is left out."""
+    """sic and Elasticsearch: how they compare in each kind of search, and all numbers. A way that a kind doesn't have is left out. A `mark` stands beside a number that a note explains."""
     rows = searches.items()
     ways = {w: text for w, text in WAYS.items() if any(w in r["sic"] for r in searches.values())}
 
     def cell(r, w):
         if w not in r["sic"]:
             return "–"
-        return than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed")
-    numbers = [pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in ways.items() if w != "clients"]
+        return than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") + mark(r, w) if r["elasticsearch"][w] else bold("Elasticsearch failed")
+
+    def mark(r, w):
+        return f" {r['mark'][w]}" if w in r.get("mark", {}) else ""
+    numbers = [pairs(f"{text}, ms", "Elasticsearch", [(n + mark(r, w), r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in ways.items() if w != "clients"]
     if "clients" in ways:
         numbers.append(table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows if "clients" in r["sic"])]))
     return table(["sic answers a typical search", *ways.values()], [[name, *(cell(r, w) for w in ways)] for name, r in rows]), folded("All numbers", *numbers)
@@ -218,9 +221,11 @@ def boolean():
         return [max(typical), None] if way == "clients" else [min(typical), min(slow)]
     compared, numbers = against({name: {**row, "elasticsearch": {way: best(row, way) for way in row["sic"]}} for name, row in all["searches"].items()})
     space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory besides cached files, {who}, Elasticsearch with {heap} GB of heap", "MB", "most memory", all["memory_mb"][who]) for who, heap in (("one client", 2), ("16 clients", 4)) if who in all["memory_mb"])]
+    cold = all.get("nothing in memory")
     return "\n\n".join([
-        f"{versions(all, 'sic', 'elasticsearch')}, {' to '.join(sorted({min(days), max(days)}))}.",
+        f"{versions(all, 'sic', 'elasticsearch')}, {' to '.join(sorted({min(days), max(days)}))}." + (f" With nothing in memory: {versions(cold, 'sic', 'elasticsearch')}." if cold else ""),
         compared,
+        *([cold["note"]] if cold and "note" in cold else []),
         table(["sic takes", "", "Elasticsearch", "sic"],
               [[name, than(x["sic"], x["elasticsearch"], WORDS[words]), f"{number(x['elasticsearch'])} {unit}", f"{number(x['sic'])} {unit}"] for name, unit, words, x in space]),
         numbers])
