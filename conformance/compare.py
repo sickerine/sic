@@ -89,7 +89,7 @@ def normal(path, body):
         if isinstance(body.get("indexes"), dict):
             body["indexes"] = {name: hide(index, SIZES) for name, index in body["indexes"].items()}
     elif path == "/version":
-        body = hide(body, {"commitSha", "commitDate"})
+        body = {k: v for k, v in hide(body, {"commitSha", "commitDate"}).items() if k != "sicVersion"}
     if "taskUid" in body:
         body = hide(body, NUMBERS)
     return body
