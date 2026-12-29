@@ -66,3 +66,7 @@ class KnownDifferences(unittest.TestCase):
             ask = {"method": "POST", "path": "/indexes/a/search", "body": {"q": q}}
             for field in ("_rankingScore", "_rankingScoreDetails.proximity.score"):
                 self.assertIsNone(known([change, ask], [(f"body.hits[0].{field}", 1, 0.75)]))
+
+    def test_index_time_is_compared_after_an_edit(self):
+        edit = {"method": "POST", "path": "/indexes/a/documents/edit", "body": {"function": 'doc.remove("b")'}}
+        self.assertIsNone(known([edit], [("after./indexes.body.results[0].updatedAt", 2, 1)]))
