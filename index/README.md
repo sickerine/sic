@@ -452,7 +452,7 @@ The lists beside exact vectors (near.blood) end with one too, but it only shows 
 to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
 change a score, because those come from the vectors in the segment, and a join makes the lists anew.
 
-A segment's last eight bytes name its format: `SIC.S9.5`, or `SIC.N9.5` if its keys are numbers. When older versions can't
+A segment's last eight bytes name its format: `SIC.S9.6`, or `SIC.N9.6` if its keys are numbers. When older versions can't
 read what a new one writes, the last digit goes up, and after `SIC.S9.9` comes `SIC.SA.1`: the dot stays in its place, by which
 older versions tell a newer segment from one that's too old to read. In other files one character goes up, a digit
 to at most 9 in the log, the manifest and vectors, and a letter in models. So does the number in the file `VERSION`, whichever of them it is.
@@ -503,6 +503,9 @@ letters and list header are together. They stay readable next to new ones, and j
 
 Lists of more than 128 rows start with skips. Each skip holds the last row, the ends of the two
 blocks and a byte bounding the word's BM25 score, as described in [lists.blood](lists.blood).
+If a segment has two to eight searchable fields, always in the same order, each block of rows also says which
+of them each row has the word in, as described in [in_fields.blood](in_fields.blood). So a field can be asked
+for without its positions. On 10.3 million OpenAlex records with three such fields that's 1.6% of the segment.
 The rounded lengths and segment totals come just before the count table, as described in
 [word_stats.blood](word_stats.blood).
 
