@@ -171,9 +171,13 @@ test "a task of an old dump that took impossibly long is refused" {
     for (end, took) in impossible { assert before(end, took) == .None }
 }
 
+/// The folders whose names a power cut may take, how many were made or synced, and at which of those the server is killed.
+priv struct Faded { new: Vec<str> = [], steps: u64 = 0, last: u64 = 0 }
+
 /// Notes each new folder until the one above it is synced, for the simulated disks keep them all. A real one may lose them.
-priv layer Fading(new: Shared<Mutex<Vec<str>>>): std.sys.Fs needs { std.sys.Fs } {
+priv layer Fading(all: Shared<Mutex<Faded>>): std.sys.Fs needs { std.sys.Fs } {
     fn make_dir_all(path: str) fails { std.sys.IoError } {
+        go_on(all)?
         let made: Vec<str> = []
         let p: str = path.clone()
         while p != "" && !(std.sys.Fs.exists(p) ?? true) {
@@ -181,42 +185,102 @@ priv layer Fading(new: Shared<Mutex<Vec<str>>>): std.sys.Fs needs { std.sys.Fs }
             p = std.path.parent(p) ?? ""
         }
         std.sys.Fs.make_dir_all(path)?
-        Shared.with_mutex(new) { mut n => n.append_cloned(made) }
+        Shared.with_mutex(all) { mut f => f.new.append_cloned(made) }
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        go_on(all)?
         std.sys.Fs.sync_dir_os(dir)?
-        Shared.with_mutex(new) { mut n => n.retain { x => std.path.OsPath.from_str(std.path.parent(x) ?? "") != dir } }
+        Shared.with_mutex(all) { mut f => f.new.retain { x => std.path.OsPath.from_str(std.path.parent(x) ?? "") != dir } }
+    }
+    // The lock of a process ends with it, but here the next one is the same.
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } { }
+    ..
+}
+
+/// Nothing is made or synced any more once the server was killed.
+priv fn go_on(all: Shared<Mutex<Faded>>) fails { std.sys.IoError } {
+    let killed: bool = Shared.with_mutex(all) { mut f => if f.last > 0 && f.steps >= f.last { true } else { f.steps += 1; false } }
+    if killed { fail std.sys.IoError { path: "", kind: .TimedOut } }
+}
+
+/// A life of a server, as `serve` begins it, that takes a film and makes both backups. Tells which films were acknowledged.
+priv fn live_once(options: Options, film: u64, mut told: Vec<str>) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    claim(options.dir)?
+    keep_dir(options.dumps, false)?
+    let e = Engine.open(options)?
+    defer Engine.close(move e)
+    send(e, "films", film, "word")?
+    told.push("$film")
+    for work in [Work.Snapshot, .Dump] {
+        let uid: u32 = e.next_uid()
+        let _ = e.enqueue(work, .None)?
+        while e.step()? { }
+        if !e.task(uid, Access {})?.contains("\"status\":\"succeeded\"") { fail internal("a backup failed") }
+    }
+}
+
+test "what was acknowledged and every backup survive a power cut that takes each new folder it can, also after a kill" {
+    let (at, steps): (u64, u64) = (0, 0)
+    // The first pass counts. In the others the server is killed after so many folders were made or synced, and starts again.
+    while at <= steps {
+        let all: Shared<Mutex<Faded>> = Shared.new_mutex(Faded { last: at })
+        defer Shared.release_mutex(move all)
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Fading(all) } {
+            let options = Options { dir: "/a/b/data", snapshots: "/c/d/snapshots", dumps: "/e/f/dumps" }
+            let told: Vec<str> = []
+            let first: Option<()> = try live_once(options, 1, mut told)
+            if at == 0 {
+                assert first is .Some(_)
+                steps = Shared.with_mutex(all) { mut f => f.steps }
+            } else {
+                Shared.with_mutex(all) { mut f => f.last = 0 }
+                std.sys.Clock.sleep(std.time.seconds(1))
+                live_once(options, 2, mut told)?
+            }
+            let gone: Vec<str> = Shared.with_mutex(all) { mut f => std.mem.take(mut f.new) }
+            for dir in gone { let _ = try std.sys.Fs.remove_tree(dir) }
+            assert names_of(options.snapshots).contains("data.snapshot") && names_of(options.dumps).any({ n => n.ends_with(".dump") })
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let kept: Vec<str> = contents(e, "films")?.map({ x => x.0.clone() })
+            if !told.all({ x => kept.contains(x) }) { std.test.fail_msg("killed after $at of $steps: acknowledged $told, there are $kept") }
+        }
+        at += 1
+    }
+    assert steps > 12
+}
+
+/// A disk that can't sync one folder.
+priv layer Unsynced(dir: str, kind: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if path == std.path.OsPath.from_str(dir) { fail std.sys.IoError { path: dir.clone(), kind } }
+        std.sys.Fs.sync_dir_os(path)?
     }
     ..
 }
 
-test "what was acknowledged and every backup survive a power cut that takes each new folder it can" {
-    // The second time a server was killed right after it had made the folders of the backups.
-    for left in [false, true] {
-        let new: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
-        defer Shared.release_mutex(move new)
-        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Fading(new) } {
-            let options = Options { dir: "/a/b/data", snapshots: "/c/d/snapshots", dumps: "/e/f/dumps" }
-            if left {
-                for dir in ["/c", "/c/d", "/e", "/e/f"] { make_dir(dir)?; sync_dir(dir)? }
-                for dir in [options.snapshots.clone(), options.dumps.clone()] { make_dir(dir)? }
-            }
-            claim(options.dir)?
-            {
-                let e = Engine.open(options)?
-                defer Engine.close(move e)
-                send(e, "films", 1, "word")?
-                let _ = e.enqueue(.Snapshot, .None)?
-                let _ = e.enqueue(.Dump, .None)?
-                while e.step()? { }
-                assert !e.tasks(Query {}, Access {})?.contains("\"status\":\"failed\"")
-            }
-            let gone: Vec<str> = Shared.with_mutex(new) { mut n => std.mem.take(mut n) }
-            for dir in gone { let _ = try std.sys.Fs.remove_tree(dir) }
-            assert names_of(options.snapshots) == ["data.snapshot"] && names_of(options.dumps).len() == 1
-            let e = Engine.open(options)?
+test "a backup fails if the disk can't sync the folder above, but not if that folder can't be synced at all" {
+    let cases: [(std.sys.IoKind, bool); 7] = [
+        (.Denied, true), (.NotPermitted, true), (.Invalid, true), (.Other { code: std.os.EROFS }, true), (.Other { code: std.os.ENOTSUP }, true)
+        (.Other { code: std.os.EIO }, false), (.Other { code: std.os.ENOSPC }, false)
+    ]
+    for (kind, works) in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Unsynced("/kept", kind) } {
+            let e = Engine.open(Options { dir: "/data", snapshots: "/kept/snapshots", dumps: "/kept/dumps" })?
             defer Engine.close(move e)
-            assert contents(e, "films")?.map({ x => x.0.clone() }) == ["1"]
+            for work in [Work.Snapshot, .Dump] {
+                let uid: u32 = e.next_uid()
+                let _ = e.enqueue(work, .None)?
+                while e.step()? { }
+                assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"") == works
+            }
         }
+    }
+}
+
+test "a file in the place of a folder stops a start" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/dumps", [])?
+        for again in [false, true] { assert (try keep_dir("/dumps", again)) is .Err(_) }
     }
 }
