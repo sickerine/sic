@@ -70,6 +70,7 @@ The reply then says how it was read:
 - **A search counts as another database's only by signs that our own language can't have**, such as `[tiab]`, `[All: heart]`, `.ti,ab.`, `TITLE-ABS-KEY(`, `TS=`, `/exp` or lines that name each other. Two are needed if one could be chance. `heart and lung` stays what it is above. If a search fits two databases and would find something else in the other, a note says so.
 - **What can't be read is an error** that names the place, as above. That goes for lines without anything that joins them, a line that isn't there, and a bracket that's never closed.
 - **Everything left out or widened has a note.** Limits by year, language or kind of publication are left out, because `filter` is for them. In a `NOT` they take along what stands with them, which would leave out more alone. Headings are searched as a phrase in all attributes, and those about humans and animals are left out. A limit to an attribute that the index doesn't have is left out too. `title`, `abstract` and `keywords` are the names it looks for.
+- **Words without quotes find less than in some databases.** Web of Science, Scopus and the search tab of the Cochrane Library also find their plurals and other forms. Here `"wordForms": true` does that, and a note says so where it matters.
 
 | | Goes first without brackets | Words side by side | `adj3`, `N3`, `NEAR/3` |
 |---|---|---|---|

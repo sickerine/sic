@@ -174,8 +174,8 @@ def pasted(c, path):
         ("(heart or lung).mp. not cancer.ti.", "Ovid", "(heart OR lung) NOT title:cancer", 0),
         ("1. exp Heart/\n2. lung$.mp.\n3. or/1-2\n4. limit 3 to english", "Ovid", "\"Heart\" OR lung*", 2),
         ("heart[ti] OR lung[tiab] AND care", "PubMed", "(title:heart OR lung) AND care", 2),
-        ("TITLE(heart OR lung AND care) AND PUBYEAR > 2004", "Scopus", "title:((heart OR lung) AND care)", 2),
-        ("TS=(heart NEAR/2 care)", "Web of Science", "heart NEAR/2 care", 1),
+        ("TITLE(heart OR lung AND care) AND PUBYEAR > 2004", "Scopus", "title:((heart OR lung) AND care)", 3),
+        ("TS=(heart NEAR/2 care)", "Web of Science", "heart NEAR/2 care", 2),
     ]:
         for page, more in ("/search", {}), ("/search", {"filter": "year > 2004"}), ("/search", {"page": 1}):
             a = c.call("POST", path + page, {"boolean": text, **more})
