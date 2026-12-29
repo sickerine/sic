@@ -9,7 +9,7 @@ only the points that weren't there for the one before, of the others all. A poin
 - Documents with many fields are searched up to five times faster since 0.1.0-nightly.9.
 - Mended in 0.1.0-nightly.13: if the server was killed and started again, and the power went soon after, a document could be lost although its upload had been accepted (202). In a test that simulated this 64 times, 0.1.0-nightly.12 lost a document in 17 of them, and 0.1.0-nightly.13 in none. Earlier nightlies start the same way as 0.1.0-nightly.12.
 - Mended in 0.1.0-nightly.15: `_geoRadius` could miss documents whose longitude is outside -180 to 180 or whose latitude is outside -90 to 90, and a sort by distance could leave them off the first page.
-- Mended in 0.1.0-nightly.15: if the disk was full or reported an error while a batch was saved, and also refused to clear what had been written of it, a later start could read a part of that again. Tasks could then say `succeeded` while their documents were missing. Now whatever is written next clears it. We found this by reading and haven't seen it happen.
+- Mended in 0.1.0-nightly.15: if the disk reported an error although it had written the end of a batch, and refused to have it erased as well, that end could stay in the log behind later records. If their lengths happened to match, the next start read it, and tasks could say `succeeded` while their documents were missing. Now the next write to the log clears it. We found this by reading and haven't seen it happen.
 
 ## What got slower
 
@@ -17,6 +17,7 @@ only the points that weren't there for the one before, of the others all. A poin
 
 - A file that was damaged on the disk isn't noticed by searches, only when it's joined with others, changed, or read through after a crash. That leaves out what was found right within the last hour. Until then documents can be missing or garbled in the answers without an error.
 - A power cut can still lose a confirmed document if its index was closed and opened again before its last save was safe on the disk. That can happen with more than 64 indexes in use, for example. All nightlies so far have this.
+- If the disk reports an error although it wrote the end of a batch, refuses to have it erased as well, and the server ends before it could write anything else to its log, tasks can say `succeeded` after the next start while their documents are missing. We found this by reading and haven't seen it happen.
 - Two answers aren't Meilisearch's yet: with `proximityPrecision` set to `byAttribute`, a search that repeats a word with and without a typo gets other scores, and an edit by function that changes no document leaves the index's `updatedAt` as it was.
 - With `proximityPrecision` set to `byAttribute`, a search for a word that has synonyms can give a document too low a score. All nightlies so far have this.
 - With a score threshold and a sort by distance as the first ranking rule, a search for one word takes about 2 seconds for every million documents that have the word, and `searchCutoffMs` doesn't stop it in time. That's so since 0.1.0-nightly.4.
