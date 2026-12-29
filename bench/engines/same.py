@@ -162,7 +162,7 @@ def measured(side, called, rows, asked):
         print("==", called, how, flush=True)
         cut()
         try:
-            keep(called, how, marked(side, getattr(race, how)(side, asked[:200])))
+            keep(called, how, marked(side, getattr(race, how)(side, asked)))
         finally:
             side.stop()
         if times := cut():
@@ -207,13 +207,13 @@ def main(called, folder=None):
     asked = json.load(open(WORK + "/questions.json"))
     theirs = Theirs() if os.path.exists(f"{WORK}/plain/data") else None
     if called == "elasticsearch":
-        return measured(theirs, called, ROWS, asked)
+        return measured(theirs, called, ROWS, asked[:200])
     shutil.rmtree(folder, ignore_errors=True)
     shutil.copytree(f"{WORK}/sic", folder + "/sic", ignore=shutil.ignore_patterns("side"))
     for name, settings, rows in SIC:
         ours = Copy(folder + "/sic", *(["--experimental-ask"] if name.startswith("ask") else []))
         ours.arrange(called, name, settings)
-        measured(ours, called, rows, asked)
+        measured(ours, called, rows, asked[:200])
         for row in rows:
             if row not in RACE or row.startswith("ask") and ROWS[row]["total"]:
                 totals(ours, theirs, called, row, asked)
