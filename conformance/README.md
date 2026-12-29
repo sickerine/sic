@@ -9,7 +9,7 @@ Four ways to find out how close a program is to Meilisearch 1.60.1. All take the
 | `./clients.py BINARY [CLIENT ...]` | the tests of the other SDKs and of integrations | [the README's table](../README.md#clients-that-work-unchanged), an hour |
 | `./compare.py BINARY` | the same random questions to Meilisearch and the program | no new differences |
 
-They need Python 3.9, git, and `cargo` (for `run.sh`), Node and `pnpm` (for `js.py`) or Docker Desktop (for `clients.py`). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
+They need Python 3.9, git, and `cargo` (for `run.sh`), Node and `pnpm` (for `js.py`) or Docker (for `clients.py`: Docker Desktop, or Docker on Linux). The first run fetches the tests and builds them, which takes several minutes and 10 GB for `run.sh`. It does so again after a change in `official/`, in a new folder; old ones can be deleted.
 
 | Variable | For |
 |---|---|
@@ -39,6 +39,12 @@ How it works: [official/prepare.py](official/prepare.py) takes a checkout of Mei
 
 Each client's tests run in a container, at the commit and with the command and settings that [clients.py](clients.py) lists, which are those of the client's own checks on GitHub. The server gets port 7700, because some tests have it send documents to itself there. Ruby's client waits only a second for an answer, so its failed tests run again, twice at most, for every server alike. It prints how many passed; what the tests said is in the folder it names. Some fail against Meilisearch too: their authors test with the Enterprise Edition. `docker volume ls -q -f name=sic-clients-` lists what it leaves in Docker besides images.
 
+[clients.yml](../.github/workflows/clients.yml) does this on GitHub for a nightly as people download it, and for Meilisearch 1.60.1, with a machine for each client and the JavaScript SDK too. It's started by hand:
+
+    gh workflow run clients.yml -f version=0.1.0-nightly.1
+
+Its summary is the README's table with both versions. What the tests said is kept for 30 days with the run.
+
 ## Random comparison
 
     ./compare.py BINARY --seconds 60
@@ -57,7 +63,7 @@ Each failure is made as small as possible and written to a file, which `--replay
     CORES=8 MINUTES=60 ./batch.sh random 7001
     CORES=8 MINUTES=60 ./batch.sh large 7001
 
-[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in five ways, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases.
+[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in five ways and with `lives.py` in short and long lives, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases. If the machine is held still during a round, what differs in it is asked again, up to twice.
 
 ## Whole lives
 
@@ -67,7 +73,7 @@ Each failure is made as small as possible and written to a file, which `--replay
     ./lives.py MEILISEARCH BINARY --guides
     ./lives.py MEILISEARCH BINARY --guides tenant_token settings
 
-`compare.py` tries every kind of search on one or two indexes. `lives.py` tries what happens to a server over time: both start empty and get the same long list of requests, with up to four indexes that are swapped, renamed and deleted, documents as JSON, lines and CSV, edits by function, settings before, between and after them, keys and tenant tokens, tasks that wait and are done together, restarts, `kill -9` while sic works, and starts from dumps and snapshots, also from each other's dumps. After each write it compares everything there is, with the numbers of tasks and batches, and in between whole answers. What it leaves out is listed at its top. It makes failures small as `compare.py` does, and says whether one of the two answers otherwise after a start from its own dump, which tells a fault of sic from a Meilisearch that contradicts itself. With `--long 3000` a life has one index of about 3,000 documents, which 300 changes come to, and earlier searches are asked again after each.
+`compare.py` tries every kind of search on one or two indexes. `lives.py` tries what happens to a server over time: both start empty and get the same long list of requests, with up to four indexes that are swapped, renamed and deleted, documents as JSON, lines and CSV, edits by function, settings before, between and after them, keys and tenant tokens, tasks that wait and are done together, restarts, `kill -9` while sic works, and starts from dumps and snapshots, also from each other's dumps. After each write it compares everything there is, with the numbers of tasks and batches, and in between whole answers. What it leaves out is listed at its top. It makes failures small as `compare.py` does, and says whether one of the two answers otherwise after a start from its own dump, which tells a fault of sic from a Meilisearch that contradicts itself. If only Meilisearch changes its answer to a question, and then to sic's, that's counted under a name of its own, and only the first one is written to a file. A server that breaks down is reported as `compare.py` does it. With `--long 3000` a life has one index of about 3,000 documents, which 300 changes come to, and earlier searches are asked again after each.
 
 With `--guides` it goes through [guides.json](guides.json) instead, which isn't random: what Meilisearch's documentation tells people to do, with every value it names, the wrong ones too, and also twice, halfway, before something it needs, or with the names of older versions. `pages/` has the settings and searches that the pages show, the others are written for what the pages say in words. A guide is a list of steps as `--replay` takes them, so what's found elsewhere can be put there. What needs somebody else's server stays out: embedders that are asked for vectors, chats, exports and pages about Meilisearch Cloud.
 

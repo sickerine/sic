@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -27,6 +28,11 @@ def program(path):
     if not os.access(path, os.X_OK) or path.is_dir():
         sys.exit(f"{path} isn't a program")
     return path
+
+
+def version(binary):
+    """What a program says it is, such as `sic 0.1.0-nightly.1`. It's kept with every result."""
+    return subprocess.run([str(binary), "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
 
 
 def cause(failure):
@@ -66,7 +72,7 @@ def report(suite, options, states, area, failures, seconds, notes=(), logs=None)
     for name, log in (logs or {}).items():
         (out / "logs" / (name.replace("::", ".") + ".txt")).write_text(log)
     (out / "failures.jsonl").write_text("".join(json.dumps(f, ensure_ascii=False) + "\n" for f in failures))
-    summary = {"binary": str(options.binary), "filter": options.filter, "seconds": round(seconds), "tests": states}
+    summary = {"binary": str(options.binary), "version": version(options.binary), "filter": options.filter, "seconds": round(seconds), "tests": states}
     (out / "results.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
 
     counts = collections.defaultdict(collections.Counter)

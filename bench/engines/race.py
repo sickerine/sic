@@ -23,7 +23,7 @@ Elasticsearch gets nothing new while it takes more than that and still merges. L
 """
 import http.client, json, math, multiprocessing, os, random, statistics, subprocess, sys, threading, time
 import machine
-from engines import Elasticsearch, Http, Sic
+from engines import Elasticsearch, Http, Sic, marked
 
 WORK = os.environ.get("WORK", os.path.expanduser("~/.cache/sic/work/engines/race"))
 LUCENE = os.environ.get("LUCENE", os.path.expanduser("~/.cache/sic/work/engines/lucene/lucene"))
@@ -116,6 +116,7 @@ def new_filters(count):
 
 
 def keep(name, what):
+    """What was measured. Each result has the version that gave it, see `marked`."""
     path = WORK + "/results.json"
     all = json.load(open(path)) if os.path.exists(path) else {}
     all.setdefault(name, {}).update(what)
@@ -390,7 +391,7 @@ def load(side, files):
     over.set()
     out |= {"disk_peak": peak[0], **{k + "_used": v for k, v in side.stop().items()}}
     side.prepare()
-    keep(side.kind, {f"load {len(files)} files, {CLIENTS} clients, {BULK >> 20} MB, heap {HEAP} {os.environ.get('SETTINGS', '')}".strip(): out})
+    keep(side.kind, marked(side, {f"load {len(files)} files, {CLIENTS} clients, {BULK >> 20} MB, heap {HEAP} {os.environ.get('SETTINGS', '')}".strip(): out}))
     print(json.dumps({k: v for k, v in out.items() if k != "usage"}))
 
 
@@ -405,7 +406,7 @@ def merge(side):
     side.rest()
     out |= {"segments": side.segments(), "disk": sum(machine.sizes(side.files()).values()),
             "usage": side.http.ask("POST", "/docs/_disk_usage?run_expensive_tasks=true")["docs"]}
-    keep(side.kind, {"merge": out})
+    keep(side.kind, marked(side, {"merge": out}))
     print(json.dumps({k: v for k, v in out.items() if k != "usage"}))
 
 
@@ -447,7 +448,7 @@ def check(kind):
         ok = ok and not wrong
         print(name, {k: v for k, v in out[name].items() if k != "examples"}, *map(json.dumps, wrong[:2]), flush=True)
     ours.stop(), theirs.stop()
-    keep("check " + kind, out)
+    keep("check " + kind, {**out, "versions": {"sic": ours.version, kind: theirs.version}})
     sys.exit(not ok)
 
 
@@ -607,12 +608,12 @@ def main():
             return merge(side)
         if step == "once":
             out = once(side, int(rest[1]))
-            return keep(side.kind, {f"once from {rest[1]}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": out})
+            return keep(side.kind, marked(side, {f"once from {rest[1]}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": out}))
         asked = json.load(open(WORK + "/questions.json"))[:200]
         out = {"warm": warm, "cold": cold, "many": many}[step](side, asked)
         if sum("failed" in v for v in out.values() if isinstance(v, dict)) > len(ROWS) / 2:
             raise SystemExit("most questions failed")
-        keep(side.kind, {f"{step}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": {**out, "used": side.stop()}})
+        keep(side.kind, marked(side, {f"{step}, {machine.MEMORY / (1 << 30):g} GB, {side.segments()} segments": {**out, "used": side.stop()}}))
     finally:
         side.stop()
 

@@ -89,7 +89,7 @@ def normal(path, body):
         if isinstance(body.get("indexes"), dict):
             body["indexes"] = {name: hide(index, SIZES) for name, index in body["indexes"].items()}
     elif path == "/version":
-        body = hide(body, {"commitSha", "commitDate"})
+        body = {k: v for k, v in hide(body, {"commitSha", "commitDate"}).items() if k != "sicVersion"}
     if "taskUid" in body:
         body = hide(body, NUMBERS)
     return body
@@ -599,6 +599,33 @@ def describe(steps, found, real, other, most=2000):
     return "\n".join(lines)
 
 
+class Endings:
+    """How often a server broke down, by where."""
+
+    def __init__(self, out):
+        self.out, self.places, self.lock = out, {}, threading.Lock()
+
+    def tell(self, name, steps, how, wrote):
+        """Reports the first one in each place."""
+        traps = re.findall(r"blood trap: .*|thread .* panicked at .*", wrote)
+        place = traps[-1] if traps else how
+        with self.lock:
+            self.places[place] = self.places.get(place, 0) + 1
+            if self.places[place] > 1:
+                return
+            path = self.out / f"ended-{len(self.places)}.json"
+            path.write_text(json.dumps([step for step in steps[:-1] if not is_question(step)] + steps[-1:], ensure_ascii=False, indent=1))
+            path.with_suffix(".log").write_text(wrote)
+            print(f"\nended: {how}  [{name}, {path}, what it wrote beside it]")
+            print(describe(steps[-1:], [], None, None) + f"\n    {place}", flush=True)
+
+    def sum_up(self):
+        if self.places:
+            print(f"a server broke down {sum(self.places.values())} times:")
+        for place, times in self.places.items():
+            print(f"{times:6}  {place}")
+
+
 class Search:
     """Goes through cases until time, cases or patience run out."""
 
@@ -609,8 +636,7 @@ class Search:
         self.next = self.asked = self.differing = self.taken = 0
         # How many differences of each kind are new, and how many of each entry of known.txt there were.
         self.seen, self.known, self.failures, self.panics = {}, {}, 0, 0
-        # How often a server broke down, by where.
-        self.ended = {}
+        self.ended = Endings(options.out)
         # Too many documents to load them again and again.
         self.big = options.large > 20000
 
@@ -680,24 +706,10 @@ class Search:
             if not (told and self.excused(small, told, kind, taken, not sure)) and (taken or self.wants(kind)):
                 self.report(case, kind, small, first, last if sure else None)
         for ending in pair.endings:
-            self.tell_ending(case, *ending)
+            self.ended.tell(f"case {self.options.seed}:{case}", *ending)
         pair.endings = []
         if differed:
             pair.fresh()
-
-    def tell_ending(self, case, steps, how, wrote):
-        """Reports a server that broke down, once for each place that it did so in."""
-        traps = re.findall(r"blood trap: .*|thread .* panicked at .*", wrote)
-        place = traps[-1] if traps else how
-        with self.lock:
-            self.ended[place] = self.ended.get(place, 0) + 1
-            if self.ended[place] > 1:
-                return
-            path = self.options.out / f"ended-{len(self.ended)}.json"
-            path.write_text(json.dumps([step for step in steps[:-1] if not is_question(step)] + steps[-1:], ensure_ascii=False, indent=1))
-            path.with_suffix(".log").write_text(wrote)
-            print(f"\nended: {how}  [case {self.options.seed}:{case}, {path}, what it wrote beside it]")
-            print(describe(steps[-1:], [], None, None) + f"\n    {place}", flush=True)
 
     def wants(self, kind):
         """Counts a new difference, and says whether to report it."""
@@ -809,16 +821,13 @@ def main():
     print(f"\nseed {options.seed}: {search.next} cases with {search.asked} requests in {seconds:.0f} seconds, {search.differing} differ")
     if search.panics:
         print(f"{search.panics} requests made Meilisearch panic, and don't count")
-    if search.ended:
-        print(f"a server broke down {sum(search.ended.values())} times:")
-        for place, times in search.ended.items():
-            print(f"{times:6}  {place}")
+    search.ended.sum_up()
     for name, times in sorted(search.known.items(), key=lambda item: -item[1]):
         print(f"{times:6}  known: {name}")
     print(f"{sum(search.seen.values()):6}  new")
     for kind, times in sorted(search.seen.items(), key=lambda item: -item[1])[:30]:
         print(f"{times:6}  {kind}")
-    sys.exit(1 if search.seen or search.ended else 0)
+    sys.exit(1 if search.seen or search.ended.places else 0)
 
 
 if __name__ == "__main__":
