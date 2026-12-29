@@ -98,7 +98,7 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | checksums | of each 16 KB of the files with documents and words, compared when they're joined and before a document in them is changed, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. A document that's damaged can't be updated anymore, but replaced or deleted. `fieldDistribution` still counts it then, until a change of settings makes the index anew. Not of the lists that find your own vectors |
 | after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in files without checksums, which are those of older versions of sic and the lists that find your own vectors |
 
-**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it. Some of them say that there's something in it that isn't sic's, which then means that a newer version wrote it. So **copy the folder before you start a newer version** if you may want to go back.
+**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was, unless it has its documents as plain JSON, from before the index had enough of them to learn from. That one is written again. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it. Some of them say that there's something in it that isn't sic's, which then means that a newer version wrote it. So **copy the folder before you start a newer version** if you may want to go back.
 
 ### Clients that work unchanged
 
@@ -466,6 +466,16 @@ Looking for values of a field with `/facet-search`, here for authors by what's t
 | nothing | 43.4 | **18.7** | 453 | **35.9** |
 <!-- end -->
 
+<!-- fetch -->
+Returning stored documents over HTTP, on one local connection and one request at a time: 100,000 papers with 8,716 bytes of JSON each on average. sic 0.1.0-nightly.1 and Meilisearch 1.60.1, 2026-12-29, on 4 cores with 8 GB of memory, files in memory. Medians of 5 rounds in turns. Both give the same documents, but Meilisearch changes the last digit of some long numbers.
+
+| milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
+|---|---:|---:|---:|---:|
+| one paper by its ID | 0.72 | **0.26** | 1.01 | **0.37** |
+| 1,000 whole papers | 261 | **21.0** | 294 | **27.6** |
+| 1,000 papers, three fields of each | 4.07 | **2.31** | 4.96 | **2.86** |
+<!-- end -->
+
 ### Other engines, 31,944 movies
 
 16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory, 26 and 27 December 2026.
@@ -699,18 +709,18 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 
 | | without | `english` | `multilingual` |
 |---|---|---|---|
-| 1,000 abstracts on one core | 0.43 s | 58 s (140×) | 37 s (86×) |
-| 1,000 abstracts on eight cores | 0.11 s | 8.2 s (77×) | 5.4 s (51×) |
-| a question | 1.0 ms | 8.4 ms (8×) | 5.5 ms (6×) |
-| a question, nothing in memory yet | 6.9 ms | 47 ms (7×) | 76 ms (11×) |
+| 1,000 abstracts on one core | 0.43 s | 54 s (130×) | 42 s (99×) |
+| 1,000 abstracts on eight cores | 0.06 s | 7.6 s (130×) | 5.0 s (82×) |
+| a question | 0.7 ms | 7.5 ms (11×) | 6.0 ms (9×) |
+| a question, nothing in memory yet | 7.1 ms | 49 ms (7×) | 67 ms (9×) |
 | more on disk per document | | 200 bytes | 200 bytes |
 | nDCG@10, words alone | 17.3 | | |
-| nDCG@10, `semanticRatio` 0.5 | | 41.9 (2.4×) | 40.5 (2.3×) |
-| nDCG@10, by meaning alone | | 44.0 (2.5×) | 41.9 (2.4×) |
+| nDCG@10, `semanticRatio` 0.5 | | 42.0 (2.4×) | 40.5 (2.3×) |
+| nDCG@10, by meaning alone | | 44.2 (2.6×) | 42.0 (2.4×) |
 
-- The program is the one that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on, 27 December 2026. It was a trial build, 38d36f27, which today's history doesn't have; its code came in with b2f8019f. The machine's clock ran fast that day, so the times are up to 6% too long. The factors aren't affected. Which version took the 200 bytes per document isn't recorded. Loading: medians of five runs, over 150 abstracts on one core and 1,000 on eight. A question: the median of 100, and of 15 with nothing in memory.
-- [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts take 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight.
-- The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens takes 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
+- sic nightly.1 on 29 December 2026, the program that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on. Loading on one core: medians of ten runs over 150 abstracts, from 51 to 61 s with `english` and from 36 to 56 s with `multilingual`. On eight cores: medians of five runs over 1,000 abstracts, from 7.2 to 7.9 s and from 4.8 to 5.3 s. Without a model a load is so short that the factors are rough. A question has `semanticRatio` 0.5: the median of 100, and of 15 with nothing in memory. With a model a document takes 185 to 223 bytes more, depending on the set.
+- [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts took 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight. That was on 27 December with 38d36f27, a trial build, as were the times in the next line.
+- The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens took 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
 - `documentTemplateMaxBytes` is 400 unless you set it, as in Meilisearch: about 100 tokens, so a third of the time, and most of an abstract isn't read. `english` reads at most 512 tokens and `multilingual` 8,192.
 - Of the 200 bytes, 72 are read to find documents and 100 more for the best 200 of them. The rest is overhead.
 - nDCG@10 goes from 0 to 100 and is the mean over four public sets of questions with judged papers. The words are ranked by Meilisearch's rules, which want most words of a question to be there. [embed/quality.md](embed/quality.md) has every set, other languages and larger collections.

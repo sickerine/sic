@@ -126,7 +126,8 @@ own sync failed may be done nevertheless.
 The indexes that were open then are read through and compared with their checksums, see [doubts.blood](doubts.blood). A file
 that was found right isn't read again for an hour, so damage that comes after that is noticed by the next merge, after an hour or
 after a restart of the machine. Searches compare nothing. If the server breaks down again before that reading is over, whoever
-wants the index waits for it, and so do the tasks behind one for that index, also those of other indexes.
+wants the index waits for it, and so do the tasks behind one for that index, also those of other indexes. What's open is noted
+through a mapping, so on file systems that write every change to a new place, as btrfs and ZFS do, a full disk may end the server.
 
 ## Webhooks and exports
 
