@@ -1,28 +1,28 @@
 # sic and the other engines on a small set
 
-31,944 movies with title, overview, genres and release date, 16 MB of JSON. Each engine ran by itself on the same machine, 26 and 27 December 2026, sic at 9dda27a, which is b48bcbf8 in today's history. The larger sets aren't measured for all engines yet; for 10 million documents see [elasticsearch.md](elasticsearch.md).
+31,944 movies with title, overview, genres and release date, 16 MB of JSON. sic is at 3c485caa. Loading and searching with nothing in memory were measured on 28 and 29 December 2026: the middle of five rounds, with the engines in another order each time and other work going on on the machine. With everything in memory it's one run of each engine, sic on 28 December and the others on 26 and 27 December. The larger sets aren't measured for all engines yet; for 10 million documents see [elasticsearch.md](elasticsearch.md).
 
-**Among the engines asked over HTTP sic has the shortest middle time for nine of ten kinds of question** and ties with Typesense in the tenth, all words. It settles first and uses the least processor time for loading. It isn't first everywhere:
+**Among the engines asked over HTTP sic has the shortest middle time for all ten kinds of question when everything is in memory.** It can be searched and settles first after a load, for which it uses the least processor time. It isn't first everywhere:
 
-- **Manticore** can be searched sooner after a load, and 95 of 100 questions stay within a shorter time in all nine kinds it can do.
-- **Quickwit** takes the least disk and memory, though on disk only by a little.
-- **Typesense** is faster in seven of ten kinds when nothing is in the cache, because it holds its index in memory. sic is faster there than all others, but for Quickwit with all words.
-- **Tantivy**, a library asked without HTTP, is faster than every server when everything is in memory.
+- **Manticore** answers 95 of 100 questions within a shorter time in eight of the nine kinds it can do. With nothing in memory it's faster than sic in seven of them.
+- **Quickwit** takes the least memory for loading. On disk it's level with sic.
+- **Typesense** is faster than sic in all nine kinds it can do when nothing is in the cache, because it holds its index in memory of its own.
+- **Tantivy**, a library asked without HTTP, is faster than every server when everything is in memory, and than sic in five of ten kinds when nothing is.
 
 ## Loading
 
 |  | searchable, s | settled, s | processor, s | memory, MB | on disk, MB | start, s |
 |---|---:|---:|---:|---:|---:|---:|
-| **sic** | 0.46 | 0.46 | 1.07 | 162 | 11.2 | 0.08 |
-| Meilisearch | 2.32 | 2.32 | 8.64 | 1167 | 155 | 0.23 |
-| Elasticsearch | 1.39 | 2.41 | 57.4 | 2874 | 14.9 | – |
-| Tantivy ¹ | 1.61 | 2.14 | 1.71 | 147 | 13.7 | 0.06 |
-| Quickwit | 2.82 | 2.82 | 1.29 | 85.5 | 10.9 | 0.97 |
-| Manticore | 0.31 | 1.02 | 1.26 | 118 | 19.7 | 0.27 |
-| Typesense | 1.80 | 53.4 | 2.93 | 450 | 118 | 1.17 |
-| Vespa | 8.49 | 9.49 | 125 | 2381 | 49.0 | 19.6 |
+| **sic** | 0.27 | 0.27 | 0.68 | 140 | 10.8 | 0.01 |
+| Meilisearch | 2.57 | 2.57 | 10.7 | 1168 | 156 | 0.14 |
+| Elasticsearch | 1.62 | 2.66 | 65.6 | 2856 | 14.9 | 14.3 |
+| Tantivy ¹ | 0.83 | 1.28 | 1.89 | 125 | 13.7 | 0.05 |
+| Quickwit | 3.09 | 3.09 | 1.58 | 75.4 | 10.9 | 1.02 |
+| Manticore | 0.41 | 1.17 | 1.71 | 118 | 19.7 | 0.05 |
+| Typesense | 2.72 | 57.4 | 3.79 | 460 | 122 | 1.51 |
+| Vespa | 9.74 | 10.6 | 143 | 2255 | 49.2 | 20.8 |
 
-*Searchable* is when a question finds everything, *settled* when merging is done. Each engine loaded once. Memory is the most used besides cached files. Disk includes the documents. Typesense's 53 s are mostly waiting for its next snapshot. Elasticsearch's start isn't given, because it spent about seven seconds of it asking Amazon's cloud where it is, which we now switch off.
+*Searchable* is when a question finds everything, *settled* when merging is done. Memory is the most used besides cached files. Disk includes the documents. Typesense's 57 s are mostly waiting for its next snapshot. Elasticsearch doesn't ask Amazon's cloud where it is when it starts, which would take about seven seconds more: we switched that off.
 
 ## Searching, everything in memory
 
@@ -30,7 +30,7 @@ Milliseconds for the whole request, half of 100 questions within / 95 of 100 wit
 
 |  | nothing | one word | whole records | all words | any word | phrase | beginning | misspelled | filter | sort | groups |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **sic** | 0.19 | 0.55 / 0.92 | 0.61 / 1.02 | 0.57 / 1.05 | 0.68 / 1.29 | 0.36 / 0.76 | 0.64 / 2.23 | 0.51 / 1.31 | 0.55 / 1.34 | 0.54 / 1.31 | 0.64 / 3.11 |
+| **sic** | 0.20 | 0.45 / 1.03 | 0.49 / 1.05 | 0.53 / 1.03 | 0.61 / 1.17 | 0.33 / 0.58 | 0.50 / 1.76 | 0.46 / 1.12 | 0.46 / 1.37 | 0.46 / 0.96 | 0.52 / 1.88 |
 | Meilisearch | 0.22 | 1.04 / 1.45 | 1.10 / 1.32 | 1.30 / 2.18 | 1.53 / 2.30 | 0.90 / 1.01 | 1.16 / 1.97 | 1.18 / 2.11 | 1.21 / 2.12 | 1.39 / 2.11 | 1.40 / 2.48 |
 | Elasticsearch | 0.73 | 2.95 / 3.30 | 2.33 / 2.50 | 1.25 / 2.30 | 2.19 / 2.40 | 1.46 / 2.31 | 2.04 / 2.39 | 1.97 / 2.29 | 1.66 / 2.33 | 1.79 / 2.04 | 2.06 / 3.04 |
 | Tantivy ¹ | 0.00 | 0.16 / 0.20 | 0.16 / 0.20 | 0.08 / 0.22 | 0.21 / 0.29 | 0.11 / 0.33 | 0.17 / 0.42 | 0.20 / 0.29 | 0.17 / 0.46 | 0.12 / 0.19 | 0.18 / 1.10 |
@@ -41,18 +41,18 @@ Milliseconds for the whole request, half of 100 questions within / 95 of 100 wit
 
 ## Searching, nothing in memory
 
-Milliseconds, half of 15 questions within. All files were out of the cache before each question, with the engine running but freshly started. That's hard on Elasticsearch and Vespa, whose Java is slow at first: on 100,000 larger documents Elasticsearch needed only about 20 ms, so don't read much into its row. 0.6 MB of sic's files couldn't be taken out of the cache, and nothing or little of the others'.
+Milliseconds, half of 15 questions within, the middle of five rounds. All files were taken out of the cache before each question. The engine was running and warm from about three seconds of other questions of each kind, so that Java, slow at first, isn't what is measured. Up to 0.13 MB of sic's files and 0.12 MB of Vespa's couldn't be taken out, and nothing of the others'.
 
 |  | one word | whole records | all words | any word | phrase | beginning | misspelled | filter | sort | groups |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **sic** | 3.38 | 3.58 | 7.05 | 7.31 | 3.16 | 5.55 | 5.05 | 4.64 | 4.90 | 5.67 |
-| Meilisearch | 38.3 | 48.0 | 54.2 | 74.5 | 29.8 | 35.9 | 53.2 | 38.9 | 35.6 | 74.3 |
-| Elasticsearch | 190 | 179 | 59.1 | 202 | 125 | 98.0 | 119 | 95.9 | 143 | 129 |
-| Tantivy ¹ | 24.3 | 21.2 | 12.6 | 27.2 | 22.2 | 22.9 | 19.4 | 13.5 | 12.2 | 24.4 |
-| Quickwit | 6.87 | 10.0 | 5.84 | 10.8 | 9.97 | 11.4 | – | 10.3 | 8.90 | 9.83 |
-| Manticore | 6.01 | 15.7 | 9.07 | 11.2 | 12.0 | 12.4 | – | 8.97 | 6.05 | 8.67 |
-| Typesense | 2.67 | 2.12 | 1.91 | – | 3.88 | 4.78 | 2.91 | 5.25 | 3.22 | 2.30 |
-| Vespa | 12.4 | 16.3 | 10.9 | 15.4 | 16.9 | – | – | 10.3 | 17.7 | 15.4 |
+| **sic** | 4.55 | 4.75 | 5.80 | 4.95 | 3.23 | 4.99 | 5.32 | 5.19 | 5.01 | 4.84 |
+| Meilisearch | 17.5 | 17.3 | 29.8 | 27.8 | 15.1 | 19.6 | 21.6 | 21.5 | 23.3 | 34.3 |
+| Elasticsearch | 30.4 | 29.9 | 10.6 | 31.4 | 20.1 | 17.2 | 29.5 | 26.5 | 28.4 | 32.6 |
+| Tantivy ¹ | 4.82 | 5.14 | 4.13 | 5.53 | 4.94 | 4.37 | 4.38 | 4.84 | 4.43 | 5.58 |
+| Quickwit | 6.94 | 6.55 | 6.49 | 7.51 | 6.85 | 7.54 | – | 7.03 | 7.15 | 7.45 |
+| Manticore | 3.43 | 5.74 | 3.18 | 3.95 | 4.06 | 4.24 | – | 3.14 | 2.79 | 3.58 |
+| Typesense | 1.91 | 2.07 | 1.47 | – | 2.52 | 3.24 | 2.68 | 4.88 | 2.91 | 2.67 |
+| Vespa | 4.47 | 8.22 | 5.77 | 6.14 | 5.66 | – | – | 5.36 | 5.44 | 7.34 |
 
 ¹ Tantivy is a library. It was asked inside a small program of ours, without HTTP, which saves about 0.2 ms, and more for larger answers.
 
@@ -71,7 +71,7 @@ Milliseconds, half of 15 questions within. All files were out of the cache befor
 
 | | version | set up as |
 |---|---|---|
-| sic | 9dda27a | defaults |
+| sic | 3c485caa | defaults |
 | Meilisearch | 1.60.1 | defaults |
 | Elasticsearch | 9.5.5 | 2 GB heap, `best_compression`, asynchronous translog, merged to one segment |
 | Tantivy | 0.27.0 | stored documents with zstd, merged to one segment |
@@ -86,5 +86,31 @@ Milliseconds, half of 15 questions within. All files were out of the cache befor
 - **Everything in memory** means the same questions for 3 s first, then the middle of 5 to 9 rounds for each. Repeating helps engines that remember something: sic keeps the spellings it found for a word.
 - **Elasticsearch's** log of writes isn't counted in its size.
 - **Clock**: the processor's own counter for sic. Some of the other engines ran while Linux's clock was 10% fast; those times were divided by 1.1.
+
+## Settings that aren't their own
+
+sic and Meilisearch ran with their defaults, except that they take uploads of any size. For the others this differs from what they do by themselves, as far as we know their manuals:
+
+| engine | setting | by itself | here | why, and whom it helps |
+|---|---|---|---|---|
+| Elasticsearch | everything | | | The same as [for 10 million records](elasticsearch.md#settings-that-arent-elasticsearchs-own). `translog.durability: async` helps it load, but isn't as safe. Merges are slowed as they are by itself. |
+| Tantivy | documents | LZ4 | zstd | Helps its size, may cost time. |
+| Tantivy | merging | while it loads | once, into one segment | Helps its searches. |
+| Quickwit | `partial_request_cache_capacity` | 64 MB | 0 | Helps the others: it would answer a question that comes again partly from memory. |
+| Quickwit | `commit_timeout_secs` | 60 | 3,600 | Helps its searches: everything ends up in one split. |
+| Typesense | `--snapshot-interval-seconds` | 3,600 | 20 | Helps its size: the log of writes goes sooner. May cost time while loading. |
+| Typesense | `max_candidates` | 4 | 10,000 | Helps the others: it has to try as many spellings and beginnings as they do. |
+| Manticore | `rt_mem_limit` | 128 MB | 1 GB | Helps it load. |
+| Manticore | `docstore_compression` | `lz4` | `lz4hc` | Helps its size, may cost time while loading. |
+| Manticore | `min_prefix_len` | 0 | 2 | Needed for beginnings of words. Costs it space and time while loading. |
+| Manticore | `qcache_max_bytes` | 16 MB | 0 | Meant to keep it from answering out of memory. Helps the others, if anybody. |
+| Manticore | Buddy, its helper | on | off | Helps its memory, but it can't search for misspelled words without it. |
+| Vespa | compression of summaries | zstd 3 | zstd 9 | Helps its size, may cost time while loading. |
+| Vespa | `fast-search` on fields to filter by | off | on | Helps its filters, costs memory. |
+| Vespa | heap of its container | not looked up | 512 MB | Helps its memory. |
+| Vespa | `targetHits` for any word | 100 | 10 | Helps it: it looks for no more than are asked for. |
+| Vespa | `ranking.softtimeout.enable` | on | off | Helps the others: it may not stop early and leave records out. |
+
+**When an upload is answered.** sic has each upload on the disk before it answers. Meilisearch writes its list of tasks to the disk first, but not the file with the documents: [uploads.md](uploads.md) shows its system calls and how to see them. If the power fails in the next moments, it can know of an upload whose documents are gone. It has no setting for that. We didn't look at the others.
 
 To repeat it: [setup.sh](engines/setup.sh) fetches the engines, [flat.py](engines/flat.py) prepares the files, [run.py](engines/run.py) measures one engine and [table.py](engines/table.py) writes the tables.
