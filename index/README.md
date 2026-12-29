@@ -297,8 +297,9 @@ distinct documents, including the literal, then stores only the extensions and o
 take fewer bytes than the row lists. A query can ask for these sets whenever available (`.Any`),
 only when the extensions reach one eighth of the segment (`.Broad`), or never (`.Lists`).
 Each segment makes the choice separately. Missing sets, including every two-character prefix
-in a released segment, use the original lists. Every page of 65,536 rows can use bits, low
-row numbers or packed gaps. A whole set uses the earlier encoding when it is at least as small.
+in a released segment, use the original lists. Dense maps stay directly addressable.
+Sparse maps can use bits, low row numbers or packed gaps per page of 65,536 rows
+when that saves space over the list of low row numbers.
 
 For some common short words, `starts` gives the documents where the literal occurs at
 position zero in any field. A second bitmap narrows these to possible whole-field matches.
