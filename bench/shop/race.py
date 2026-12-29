@@ -26,15 +26,18 @@ class Lucene(Elasticsearch):
     refreshes, asked = "100ms", False
 
     def env(self):
-        """It doesn't start where the machine's own name leads nowhere, as in a container without a network. Then Java is told."""
+        """Half of its memory is for the heap, as its documentation advises. And it doesn't start where the machine's own name leads nowhere, as
+        in a container without a network. Then Java is told."""
         out, name = super().env(), socket.gethostname()
+        out["ES_JAVA_OPTS"] = f"-Xms{machine.MEMORY >> 21}m -Xmx{machine.MEMORY >> 21}m"
         try:
             socket.getaddrinfo(name, None)
         except OSError:
             hosts = self.folder + "/hosts"
             with open(hosts, "w") as f:
                 f.write(f"127.0.0.1 localhost {name}\n")
-            out["ES_JAVA_OPTS"] = out["CLI_JAVA_OPTS"] = f"-Djdk.net.hosts.file={hosts}"
+            out["CLI_JAVA_OPTS"] = f"-Djdk.net.hosts.file={hosts}"
+            out["ES_JAVA_OPTS"] += " " + out["CLI_JAVA_OPTS"]
         return out
 
     def searched(self):
@@ -184,15 +187,89 @@ class Own(Tasks, Sic):
 ENGINES = {"elasticsearch": Lucene, "meilisearch": Meili, "sic": Own}
 
 
+def siblings(core):
+    """The threads of the same core of the processor, which are given to the same side."""
+    try:
+        return open(f"/sys/devices/system/cpu/cpu{core}/topology/thread_siblings_list").read().strip()
+    except OSError:
+        return str(core)
+
+
 # A start leaves this process only the clients' cores, so what there is to share out is noted before the first one.
 CORES = sorted(os.sched_getaffinity(0))
+FIRST = {}
+for core in CORES:
+    FIRST.setdefault(siblings(core), core)
+CORES.sort(key=lambda core: (FIRST[siblings(core)], core))
 
 
 def cores():
-    """The server gets three quarters of the cores this was given, the clients the rest, or as many as CLIENTS says."""
-    all = CORES
-    n = int(os.environ.get("CLIENTS", 0)) or max(1, len(all) // 4)
-    return set(all[:-n] or all), set(all[-n:])
+    """The server gets three quarters of the cores this was given and the clients the rest, or as many as SERVER and CLIENTS say. Then some
+    may be left to nobody."""
+    n = int(os.environ.get("CLIENTS", 0)) or max(1, len(CORES) // 4)
+    m = int(os.environ.get("SERVER", 0)) or len(CORES) - n
+    if m + n > len(CORES) > 1:
+        raise SystemExit(f"there are only {len(CORES)} cores for {m} and {n}")
+    return set(CORES[:m] or CORES), set(CORES[-n:])
+
+
+class Watch:
+    """What an engine uses while it runs, and what else runs on the cores of this race. A group's limit isn't needed for it, nor root."""
+
+    def __init__(self, engine):
+        self.engine, self.over, self.high, self.user, self.system = engine, threading.Event(), {}, {}, {}
+        self.pss, self.disk, self.loads, self.looks, self.slowest = 0, 0, [], 0, 0
+        self.began, self.first, self.mine = now(), self.ticks(), os.times()
+        self.look(True)
+        self.base = sum(self.user.values()), sum(self.system.values())
+        self.thread = threading.Thread(target=self.follow, daemon=True)
+        self.thread.start()
+
+    def ticks(self):
+        """Of our cores together: programs, the kernel with interrupts, and what the machine's host took."""
+        x = [list(map(int, line.split()[1:9])) for line in open("/proc/stat") if line.startswith("cpu") and line[3].isdigit() and int(line[3:].split()[0]) in CORES]
+        return [sum(c[0] + c[1] for c in x), sum(c[2] + c[5] + c[6] for c in x), sum(c[7] for c in x)]
+
+    def look(self, files=False):
+        began, pss, disk = now(), 0, sum(machine.sizes(self.engine.files()).values()) if files else 0
+        for pid in self.engine.group.processes():
+            try:
+                x = open(f"/proc/{pid}/stat").read().rpartition(")")[2].split()
+                self.user[pid], self.system[pid] = int(x[11]), int(x[12])
+                high = [line for line in open(f"/proc/{pid}/status") if line.startswith("VmHWM")]
+                self.high[pid] = int(high[0].split()[1]) << 10 if high else 0
+                pss += next(int(line.split()[1]) << 10 for line in open(f"/proc/{pid}/smaps_rollup") if line.startswith("Pss:"))
+                if files:
+                    # Files without a name any more take room as well.
+                    for f in os.scandir(f"/proc/{pid}/fd"):
+                        if os.readlink(f.path).startswith("/") and os.readlink(f.path).endswith(" (deleted)"):
+                            disk += os.stat(f.path).st_blocks * 512
+            except (OSError, StopIteration):
+                pass
+        self.pss, self.disk = max(self.pss, pss), max(self.disk, disk)
+        self.loads.append(float(open("/proc/loadavg").read().split()[0]))
+        self.looks += 1
+        self.slowest = max(self.slowest, now() - began)
+        return now() - began
+
+    def follow(self):
+        # Each second, but going through the pages of a large engine may take long. It shouldn't take more than a hundredth of the time.
+        while not self.over.wait(max(1, 100 * self.look(self.looks % 10 == 0))):
+            pass
+
+    def result(self):
+        self.over.set()
+        self.thread.join()
+        self.look(True)
+        t, mine = os.times(), self.mine
+        all = (now() - self.began) * os.sysconf("SC_CLK_TCK") * len(CORES)
+        programs, kernel, stolen = (b - a for a, b in zip(self.first, self.ticks()))
+        hz = os.sysconf("SC_CLK_TCK")
+        ours = sum(self.user.values()) - self.base[0] + (t.user + t.children_user - mine.user - mine.children_user) * hz
+        own = sum(self.system.values()) - self.base[1] + (t.system + t.children_system - mine.system - mine.children_system) * hz
+        return {"PSS": self.pss, "VmHWM": sum(self.high.values()), "disk": self.disk, "looks": self.looks, "slowest look": round(self.slowest, 3),
+                "load": {"mean": round(sum(self.loads) / len(self.loads), 1), "most": max(self.loads)}, "cores": len(CORES), "of the processor": len(FIRST),
+                "others": round((programs - ours) / all, 4), "kernel besides ours": round((kernel - own) / all, 4), "stolen": round(stolen / all, 4)}
 
 
 class Loose:
@@ -604,6 +681,7 @@ def load(a):
     engine.named = a.searched == "texts"
     try:
         start(engine)
+        watch = Watch(engine)
         engine.setup()
         began = now()
         engine.fill(f"{a.folder}/products-{a.products}.ndjson")
@@ -611,7 +689,7 @@ def load(a):
         engine.open_up()
         quiet(engine, 120)
         engine.group.look()
-        say(load=a.engine, products=a.products, searched=engine.searched(), seconds=round(ready, 1), cpu=round(engine.group.cpu()), memory=engine.group.peak, disk=sum(machine.sizes(engine.files()).values()))
+        say(load=a.engine, products=a.products, searched=engine.searched(), seconds=round(ready, 1), cpu=round(engine.group.cpu()), memory=engine.group.peak, disk=sum(machine.sizes(engine.files()).values()), used=watch.result())
     finally:
         engine.stop()
 
@@ -638,6 +716,7 @@ def run(a):
             list(pool.map(warm, range(8)))
         print(f"{now() - began:.0f} s: 1,000 searches to warm up", file=sys.stderr, flush=True)
         quiet(engine)
+        watch = Watch(engine)
         result["searched"] = engine.searched()
         if isinstance(engine, Lucene):
             if a.refresh == "asked":
@@ -665,6 +744,7 @@ def run(a):
                 result.setdefault("both", []).append({"a second": rate, **go(seconds=a.seconds, rate=rate, searches=True, probe=True)})
                 if "fell behind after" in result["both"][-1]:
                     break
+        result["used"] = watch.result()
         # Nobody waits for what an engine that fell behind still has to do, so there's nothing to compare.
         if "both" in result and "fell behind after" in result["both"][-1] and engine.waiting(engine.http):
             result["wrong"] = "not compared, changes still wait"

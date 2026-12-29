@@ -58,10 +58,16 @@ It takes 500,000 products and three rounds of six runs: each engine with the fou
 
 Three of the 12 cores are for the clients. In a try with sic and Elasticsearch they were busy for at most 49% of the time while an engine got as many changes as it took, without searches, and for at most 13% with 10,000 changes and 100 searches a second. The most changes with searches beside them weren't tried, nor was Meilisearch. The clients held at most 0.9 GB of memory with 500,000 products and 2.7 GB with two million. Building sic took 2.7 GB, before any engine started. The summary tells how busy the clients were.
 
-The big shop has two million products and 10,000 changes a second, for ten minutes with each engine. `fetch` needs the same `--products`. It needs 150 GB on the disk, and each round has to fit into the four hours, so give it one round at a time:
+The big shop has two million products and 10,000 changes a second, for ten minutes with each engine. `fetch` needs the same `--products`:
 
     whole.py fetch FOLDER --products 2000000
-    whole.py race FOLDER --products 2000000 --rates 10000 --seconds 600 --hold 0 --rounds 1 --limit 2400
+    whole.py race FOLDER --products 2000000 --rates 10000 --seconds 600 --hold 0 --rounds 1 --limit 2400 --cores 8 4
+
+- **Cores:** 16, of which the engine gets 8 and the clients 4, the same for all. 4 are left to nobody. Threads of the same core go to the same side.
+- **Memory:** 32 GB. Each engine is meant to have 8 GB, by its own setting: sic and Meilisearch may use two thirds of it for indexing, Elasticsearch half of it for its heap. Where control groups can be made they also hold it to that.
+- **Used:** while an engine runs, the summary's figures for memory, disk, the machine's load, and what else ran on its cores are looked at each second, or less often if looking takes long.
+- **A round counts** if every engine came to the end of its run or fell behind by the rule, everything that was read back is right, the clients used under 80% of their cores, and others took under 5% of the time of its cores in each run. The summary says so for each round. `race` ends with 0 only if all of them count.
+- **After a stop** the same command goes on after the last finished run.
 
 One engine at a time:
 
@@ -69,7 +75,7 @@ One engine at a time:
     race.py load ENGINE STORE FOLDER 100000
     race.py run ENGINE STORE FOLDER 100000 --batch 100 --rates 1000 10000
 
-The server gets three quarters of the cores given with `taskset`, the clients the rest, and 8 GB of memory with cached files included.
+The server gets three quarters of the cores given with `taskset` and the clients the rest, or as many as `SERVER` and `CLIENTS` say. With control groups the server gets 8 GB of memory with cached files included.
 
 `load --searched all` leaves `searchableAttributes` at `["*"]`, as sic and Meilisearch have it by themselves. Then prices and stock are words that can be searched too, and each change of them changes the lists of words. Without it only the four texts are searched. Elasticsearch has one way: its numbers aren't searched as words.
 
