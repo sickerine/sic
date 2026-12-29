@@ -145,6 +145,10 @@ learning is given up, about ten milliseconds, and the next try needs a pause twi
 that come steadily aren't held up again and again. An index that takes longer to learn than the pauses between them does so when
 they stop, and its segments are merged meanwhile.
 
+A load may bring no pauses at all. An index that has nine times as many documents as when it last learned then learns between two
+large tasks, which can take ten seconds. It only does so after one that made it grow, by at least half as many documents as the task wrote.
+Changes to documents that are there, such as prices, don't wait for it.
+
 ## Webhooks and exports
 
 `e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on `CALLERS` threads of its
