@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from compare import Endings, changed, differences, known
+from compare import Ended, Endings, changed, differences, known
 
 
 class Replay(unittest.TestCase):
@@ -38,6 +38,11 @@ class KnownDifferences(unittest.TestCase):
         first, ours, third = answer(0, 1), answer(1, 2), answer(1, 3)
         found = differences(first, ours)
         self.assertIsNone(known([step], found, once=True))
+
+        def stopped(query):
+            raise Ended(found, first, ours)
+
+        self.assertIsNone(changed(SimpleNamespace(ask=stopped), step, found, ours))
         for real, other in [(first, ours), (third, ours), (third, third), (ours, ours)]:
             pair = SimpleNamespace(ask=lambda query: (real, other, differences(real, other)))
             self.assertEqual(bool(changed(pair, step, found, ours)), real == other == ours)

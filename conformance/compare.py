@@ -389,7 +389,7 @@ def read_known(path=Path(__file__).resolve().parent / "known.txt"):
             entries.append((line.split(":")[0], {}))
     for name, lines in entries:
         if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before", "then", "one", "again"} or len(lines["where"]) + len(lines["asks"]) != 2 or "then" in lines and "before" not in lines:
-            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before, then (only with before) and one")
+            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before, then (only with before), one and again")
     return [(name, lines["where"][0], lines["asks"][0], lines.get("before", []), lines.get("then", []),
              lines.get("one", []) + lines.get("again", []), "again" in lines) for name, lines in entries]
 
@@ -433,7 +433,10 @@ def changed(pair, step, found, ours):
         return None
 
     def retry():
-        real, other, differences_now = pair.ask(step)
+        try:
+            real, other, differences_now = pair.ask(step)
+        except Ended:
+            return False
         return not differences_now and not differences(real, ours) and not differences(other, ours)
 
     return known([step], found, retry=retry)
