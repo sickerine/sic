@@ -32,7 +32,6 @@ from score import WORK, program
 
 # What can't be the same twice, by where it is. The rest of an answer has to agree.
 TIMES = {"processingTimeMs", "enqueuedAt", "startedAt", "finishedAt", "duration", "createdAt", "updatedAt", "lastUpdate"}
-RANDOM = {"requestUid"}
 # Numbers of tasks differ from the first request on that only one of the two accepts.
 NUMBERS = {"taskUid", "batchUid", "uid", "from", "next", "total"}
 # How much room something takes is up to the program.
@@ -65,15 +64,29 @@ def hide(value, names):
     return value
 
 
+def search_ids(body):
+    """Number IDs by first use in this answer. Reuse and distinctness survive comparison."""
+    ids = {}
+    for part in [body, *(body.get("results") or [])]:
+        if not isinstance(part, dict):
+            continue
+        if isinstance(part.get("requestUid"), str):
+            part["requestUid"] = ids.setdefault(part["requestUid"], len(ids))
+        meta = part.get("metadata")
+        for item in meta if isinstance(meta, list) else [meta]:
+            if isinstance(item, dict) and isinstance(item.get("queryUid"), str):
+                item["queryUid"] = ids.setdefault(item["queryUid"], len(ids))
+
+
 def normal(path, body):
     """An answer without what may differ."""
     if not isinstance(body, dict):
         return body
     body = hide(body, TIMES)
     if path == "/multi-search" or path.endswith("/search"):
-        body = hide(body, RANDOM)
         if isinstance(body.get("results"), list):
-            body["results"] = [hide(part, TIMES | RANDOM) for part in body["results"]]
+            body["results"] = [hide(part, TIMES) for part in body["results"]]
+        search_ids(body)
         for part in [body, *(body.get("results") or [])]:
             if isinstance(part, dict) and "performanceDetails" in part:
                 part["performanceDetails"] = "<timings>"
@@ -146,9 +159,11 @@ class Side:
         if self.far:
             self.far.stop()
 
-    def send(self, method, path, body=None, kind="application/json"):
+    def send(self, method, path, body=None, kind="application/json", metadata=False):
         try:
             headers = {"Content-Type": kind} if body is not None and kind else {}
+            if metadata:
+                headers["Meili-Include-Metadata"] = "true"
             self.connection.request(method, path, body, headers)
             response = self.connection.getresponse()
             answer = response.read()
@@ -179,7 +194,7 @@ class Side:
         elif "text" in step:
             body = step["text"].encode("utf-8", "surrogatepass")
         started = time.monotonic()
-        answer = self.send(step["method"], path, body, step.get("type", "application/json"))
+        answer = self.send(step["method"], path, body, step.get("type", "application/json"), step.get("metadata"))
         self.took = time.monotonic() - started
         task = answer["body"].get("taskUid") if isinstance(answer.get("body"), dict) and answer["status"] == 202 else None
         answer["body"] = normal(step["path"], answer.get("body"))

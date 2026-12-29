@@ -160,6 +160,15 @@ It starts both programs some 480 times, with each option, variable and entry of 
 
 The first sends some 1,500 heads that are unusual or wrong, with every byte in each place, two hosts or two lengths, and compares the status and whether the connection ends. The second compares what `/logs/stream` tells of the same requests in both forms and for many targets.
 
+## What clients and receivers see
+
+    tasks/answers.py MEILISEARCH BINARY --seed 1
+    tasks/answers.py MEILISEARCH BINARY --large
+
+This compares headers, errors and new tasks for requests with repeated encoding offers, refused responses and uploads around a 64-byte limit. It tries fixed lengths and chunks with plain, gzip, deflate and Brotli bodies. With `--large` it also sends a gzipped request one byte over the default limit.
+
+It subscribes while a task runs, takes date bounds from real tasks and compares the pages before and after cancellation and deletion. It checks document counts and average sizes after settings changes and deletes. A receiver refuses the first document upload and delays the first webhook response through an edit. It records the export sizes and IDs on every attempt, and the address, headers and tasks of each webhook call.
+
 ## Networks
 
     server/network.py MEILISEARCH BINARY
