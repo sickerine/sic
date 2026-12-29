@@ -1,0 +1,292 @@
+namespace sic.tasks
+
+/// One of the two threads of the server: the worker, or the one for the ends of batches.
+priv linear struct Part { engine: Engine, hold: Shared<Mutex<Hold>>, back: Shared<std.sync.Atomic<u64>>, works: bool }
+
+priv fn Part.close(move p: Part) needs { std.sys.Fs } {
+    let Part { engine, hold, back, .. } = move p
+    Engine.close(move engine)
+    Shared.release_mutex(move hold)
+    Shared.release_atomic(move back)
+}
+
+priv fn Part.run(move p: Part) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { Holding(p.hold), std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        if p.works { p.engine.work() { _ => true } } else { p.engine.write_ends() }
+    }
+    p.back.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
+    Part.close(move p)
+}
+
+priv fn start_part(e: Engine, hold: Shared<Mutex<Hold>>, back: Shared<std.sync.Atomic<u64>>, works: bool, mut all: Vec<std.sys.Thread<()>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Threads } {
+    let made = std.sys.Thread.spawn(Part { engine: e.share(), hold: hold.share(), back: back.share(), works }, std.sys.Thread.Options {}, { move p => Part.run(move p) })
+    match move made {
+        .Ok(t) => all.push_linear(move t)
+        .Err(x) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move x
+            Part.close(move arg)
+        }
+    }
+}
+
+priv fn last_uid(e: Engine) -> u32 { Shared.with_mutex(e.ledger.queue) { mut q => q.rows[q.rows.len() - 1].uid } }
+
+priv fn ids_in(e: Engine, uid: str) -> Vec<str> needs { std.sys.Fs } {
+    if e.entry(uid) is .None { return [] }
+    match try contents(e, uid) { .Ok(all) => all.map({ x => x.0.clone() }), .Err(_) => [] }
+}
+
+test "the worker and the thread for ends get along, whatever others do meanwhile, and nothing shows too early" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let own: Shared<Mutex<Hold>> = Shared.new_mutex(Hold {})
+    defer Shared.release_mutex(move own)
+    let ends: Shared<Mutex<Hold>> = Shared.new_mutex(Hold {})
+    defer Shared.release_mutex(move ends)
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let options = Options { dir: dir.join("db")?, batch_tasks: 1 }
+        let told: Vec<(u32, str, u64)> = []
+        let (id, early, stuck, late): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        for _ in 0..5 {
+            let back: Shared<std.sync.Atomic<u64>> = Shared.new_atomic<u64>(0)
+            defer Shared.release_atomic(move back)
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+            defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+            start_part(e, ends, back, false, mut threads)
+            start_part(e, own, back, true, mut threads)
+            for _ in 0..40 {
+                let uid: str = if rng.below(4) == 0 { "books" } else { "films" }
+                // One that the disk refused isn't told.
+                if (try send(e, uid, id, "word ".repeat(1 + rng.below(30)))) is .Ok(_) { told.push((last_uid(e), uid.clone(), id)) }
+                id += 1
+                match rng.below(24) {
+                    0 | 1 => { let _ = try e.compact() },
+                    2 => { let _ = try e.cancel(Query { statuses: .Some([.Enqueued]) }, "?statuses=enqueued", Access {}) },
+                    3 => Shared.with_mutex(ends) { mut h => h.fails = true },
+                    _ => Shared.with_mutex(ends) { mut h => h.fails = false },
+                }
+                if rng.below(3) == 0 { std.sys.Clock.sleep(std.time.millis(rng.below(4).to_i64())) }
+                // What can be found is looked at first. Of all that, only the last batch may not be over by now.
+                let (films, books) = (ids_in(e, "films"), ids_in(e, "books"))
+                let open: u64 = 0
+                for (task, index, doc) in told {
+                    let there: bool = if index == "films" { films.contains("$doc") } else { books.contains("$doc") }
+                    if there && (status(e, task) == .Enqueued || status(e, task) == .Processing) { open += 1 }
+                }
+                if open > 1 { early += 1 }
+            }
+            Shared.with_mutex(ends) { mut h => h.fails = false }
+            if rng.below(2) == 0 && !comes({ => Shared.with_mutex(e.ledger.queue) { mut q => q.open.is_empty() } }) { late += 1 }
+            e.stop()
+            if !comes({ => back.with { a => a.load(.Acquire) } == 2 }) {
+                stuck += 1
+                // Or the test would never end.
+                e.ends.with { c => { let _ = c.try_send(()) } }
+            }
+        }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        finish_all(e)?
+        let (films, books) = (ids_in(e, "films"), ids_in(e, "books"))
+        let there: u64 = 0
+        for (task, index, doc) in told {
+            let has: bool = if index == "films" { films.contains("$doc") } else { books.contains("$doc") }
+            assert has == (status(e, task) == .Succeeded)
+            assert has || status(e, task) == .Canceled
+            if has { there += 1 }
+        }
+        assert films.len() + books.len() == there
+        if early + stuck + late > 0 { std.test.fail_msg("$early times two batches showed that weren't over, $stuck times a thread didn't come back, $late times tasks weren't done") }
+    }
+}
+
+/// Stops the engine once the worker waits, and then lets the disk go on.
+priv linear struct Stopper { engine: Engine, hold: Shared<Mutex<Hold>>, beside: bool }
+
+priv fn Stopper.close(move s: Stopper) needs { std.sys.Fs } {
+    let Stopper { engine, hold, .. } = move s
+    Engine.close(move engine)
+    Shared.release_mutex(move hold)
+}
+
+priv fn Stopper.run(move s: Stopper) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = comes({ => if s.beside { Shared.with_mutex(s.engine.busy) { mut b => b.beside is .Some(_) } } else { is_waiting(s.hold) } })
+    std.sys.Clock.sleep(std.time.millis(50))
+    s.engine.stop()
+    std.sys.Clock.sleep(std.time.millis(50))
+    keep_shut(s.hold, false)
+    Stopper.close(move s)
+}
+
+priv fn stop_later(e: Engine, hold: Shared<Mutex<Hold>>, beside: bool, mut all: Vec<std.sys.Thread<()>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    match move std.sys.Thread.spawn(Stopper { engine: e.share(), hold: hold.share(), beside }, std.sys.Thread.Options {}, { move s => Stopper.run(move s) }) {
+        .Ok(t) => all.push_linear(move t)
+        .Err(x) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move x
+            Stopper.close(move arg)
+        }
+    }
+}
+
+test "a stop while a batch waits for the one before gives up that batch only" {
+    for fails in [false, true] {
+        let hold: Shared<Mutex<Hold>> = Shared.new_mutex(Hold {})
+        defer Shared.release_mutex(move hold)
+        provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let options = Options { dir: dir.join("db")?, batch_tasks: 1 }
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+                defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+                defer e.stop()
+                defer keep_shut(hold, false)
+                send(e, "films", 0, "word")?
+                finish_all(e)?
+                help(e, hold, mut threads)
+                for i in 1..3u64 { send(e, "films", i, "word")? }
+                Shared.with_mutex(hold) { mut h => { h.shut = true; h.fails = fails } }
+                assert e.step()? && comes({ => is_waiting(hold) })
+                stop_later(e, hold, true, mut threads)
+                assert e.step()?
+                assert e.await_end() == !fails
+                assert status(e, 2) == .Enqueued && ids_in_films(e)? == ["0", "1"]
+                assert (status(e, 1) == .Succeeded) == !fails
+            }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            finish_all(e)?
+            assert ids_in_films(e)? == ["0", "1", "2"] && status(e, 1) == .Succeeded && status(e, 2) == .Succeeded
+        }
+    }
+}
+
+test "the thread for ends comes back after a stop, also if the worker writes the last end itself" {
+    let ends: Shared<Mutex<Hold>> = Shared.new_mutex(Hold {})
+    defer Shared.release_mutex(move ends)
+    let own: Shared<Mutex<Hold>> = Shared.new_mutex(Hold { shut: true })
+    defer Shared.release_mutex(move own)
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let e = Engine.open(Options { dir: dir.join("db")?, batch_tasks: 1 })?
+        defer Engine.close(move e)
+        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        defer Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+        send(e, "films", 0, "word")?
+        finish_all(e)?
+        help(e, ends, mut threads)
+        stop_later(e, own, false, mut threads)
+        let tries: u64 = 0
+        // Until the worker is the first to begin with an end that it left to the other.
+        while tries < 2000 && !is_waiting(own) && !(Shared.with_mutex(e.busy) { mut b => b.over }) {
+            tries += 1
+            send(e, "films", tries, "word")?
+            assert e.step()?
+            provide { Holding(own) } { let _ = e.await_end() }
+        }
+        assert Shared.with_mutex(e.busy) { mut b => b.over }
+        let back: bool = comes({ => Shared.with_mutex(e.busy) { mut b => !b.helped } })
+        // Or the test would never end.
+        e.ends.with { c => { let _ = c.try_send(()) } }
+        if !back { std.test.fail_msg("the worker was first after $tries tries, and the thread for ends still waits 10 s after the stop") }
+    }
+}
+
+test "why documents are refused reads the same beside another batch" {
+    let said: Vec<str> = []
+    for beside in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/data", batch_tasks: 1 })?
+            defer Engine.close(move e)
+            let _ = e.enqueue(.CreateIndex { index: "films", primary: .Some("id") }, .None)?
+            finish_all(e)?
+            Shared.with_mutex(e.busy) { mut b => b.helped = beside }
+            send(e, "films", 1, "word")?
+            let many: Vec<(str, std.json.Value)> = [("id", number(2))]
+            for i in 0..70_000 { many.push(("f$i", number(1))) }
+            let file: str = write_lines(e, [object_of(move many)])?
+            let _ = e.enqueue(.Add { index: "films", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+            assert e.step()? && e.is_ending() == beside
+            finish_all(e)?
+            let parts: Vec<str> = e.task(2, Access {})?.split("\"message\":\"")
+            said.push(parts[1].split("\"")[0].clone())
+        }
+    }
+    assert said[0] == said[1]
+}
+
+test "the power goes while a batch that the log has no room for is made lighter, with another beside it" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words: str = ""
+    for _ in 0..12_000 { words.push("${rng.next()} ") }
+    let place: u64 = 1 + rng.below(3)
+    let (extra, found, at, edges, cuts): (u64, bool, u64, u64, u64) = (rng.below(64 << 10), false, 0, 0, 0)
+    // First it looks for a disk on which the first batch only counts once it's lighter, then it cuts the power at each write and sync.
+    while if found { at <= edges } else { extra < 1600 << 10 } {
+        let before: bool = rng.below(2) == 0
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data", batch_tasks: 1 }
+            let first: u32 = 0
+            // What others were told by the last moment before the cut.
+            let seen: Vec<(u32, Status)> = []
+            let good: bool = false
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                for uid in ["films", "books"] { send(e, uid, 0, "word")? }
+                finish_all(e)?
+                for dir in 0..2u32 { e.settle_index(dir)? }
+                Shared.with_mutex(e.busy) { mut b => b.helped = true }
+                first = e.next_uid()
+                send(e, "films", 1, words)?
+                send(e, "films", 2, "word")?
+                while std.sys.Fs.stat("/data/log")?.len - e.ledger.size().0 > KEPT + (32 << 10) {
+                    let _ = e.enqueue(.Delete { index: "books", keys: ["${rng.next()}" for _ in 0..500] }, .None)?
+                }
+                let used: u64 = 0
+                for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + extra })
+                let _ = std.sim.Disk.run(.Cut { at, before })?
+                if (try e.step()) is .Err(_) { e.recover() }
+                let beside: bool = e.is_ending()
+                let other: Shared<Mutex<Other>> = Shared.new_mutex(Other { engine: e.share(), left: place })
+                defer Shared.release_mutex_with(move other) { move o =>
+                    let Other { engine, .. } = move o
+                    Engine.close(move engine)
+                }
+                if (provide { Between(other) } { try e.step() }) is .Err(_) { e.recover() }
+                let met: bool = beside && Shared.with_mutex(e.busy) { mut b => b.unfinished is .Some(_) }
+                for _ in 0..100 {
+                    if std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. } { break }
+                    seen = [(first, status(e, first)), (first + 1, status(e, first + 1))]
+                    if seen.all({ x => x.1 == .Succeeded || x.1 == .Failed }) { break }
+                    if e.is_ending() { let _ = e.await_end(); continue }
+                    if (try e.step()) is .Err(_) { e.recover() }
+                }
+                good = met && status(e, first) == .Succeeded && status(e, first + 1) == .Succeeded
+                if !found && good { if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n } }
+            }
+            if found { cuts += 1 }
+            let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let sent: Vec<(u64, u32)> = [(0, 0), (1, first), (2, first + 1)]
+            let e = Engine.open(Options { dir: "/data", batch_tasks: 1000 })?
+            defer Engine.close(move e)
+            assert unlike_told(e, sent, [])? == ""
+            for (uid, s) in seen { if s == .Succeeded || s == .Failed { assert status(e, uid) == s } }
+            // The second one never counts without the first being over.
+            assert status(e, first) != .Enqueued || status(e, first + 1) == .Enqueued
+            finish_all(e)?
+            assert unlike_told(e, sent, [])? == ""
+            for uid in [first, first + 1] { assert status(e, uid) == .Succeeded || e.task(uid, Access {})?.contains("no_space_left_on_device") }
+            if found { at += 1 } else if good { found = true; at = 1 } else { extra += 64 << 10 }
+        }
+    }
+    if !found || cuts < 10 { std.test.fail_msg("found $found, $cuts cuts") }
+}
