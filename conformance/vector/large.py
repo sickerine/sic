@@ -274,9 +274,10 @@ class Rounds:
         self.server, self.folder = server, whole
         print(f"{self.changes:,} changes of files, of which {sum(b - a + 1 for a, b in self.windows):,} up to {len(self.windows)} new segments with lists of their own;",
               f"at the end {len(self.plan.states[-1]):,} documents, {own(whole, MARK[self.kind])} such segments, {share:.1f}% found", flush=True)
-        assert self.windows, "no segment got lists of its own, so nothing would be tested"
+        assert own(whole, MARK[self.kind]), "no segment has lists of its own, so nothing would be tested"
 
     def kills(self, seconds):
+        assert self.windows, "no new segment got lists of its own, so no kill would hit one: take another seed"
         r, trial, until = self.r, self.here / "trial", time.monotonic() + seconds
         while time.monotonic() < until:
             aimed = r.random() < 0.5
