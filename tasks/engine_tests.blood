@@ -298,7 +298,8 @@ priv fn send_some(options: Options, rng_seed: u64, mut told: Vec<str>) needs { s
     for _ in 0..3 + rng.below(6) {
         let i: u64 = told.len()
         // Few documents go into the log, others stay in a file.
-        let word: str = std.text.repeat("word$i ", 1 + rng.below(if rng.below(4) == 0 { 40_000 } else { 400 }))
+        let word: str = std.text.repeat("word$i ", 1 + rng.below(400))
+        if rng.below(8) == 0 { word.push(std.text.repeat("x", rng.below(2 * IN_LOG))) }
         send(e, "index${rng.below(3)}", i, word)?
         told.push(word)
         if rng.below(3) == 0 { let _ = e.step()? }
@@ -312,6 +313,137 @@ priv fn idle(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.
     let quiet = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move quiet)
     e.rest(quiet) { _ => true }
+    if e.has_spare_log() { e.shorten_log(quiet) }
+}
+
+priv fn close_index(e: Engine, dir: u32) { Shared.with_mutex(e.shelf) { mut s => if s.numbers().find_index({ n => n == dir }) is .Some(i) { s.remove(i) } } }
+
+test "a pause leaves of the log what counts, once, and makes only indexes safe that are open" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bell = std.sync.WaitFlag.new()
+    // The settings of an index stay in the log. If they're large, a new one hardly gets shorter than the old one.
+    for large in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data" }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            if large { let _ = e.enqueue(.Configure { index: "films", settings: object_of([("stopWords", texts(["${rng.next()}" for _ in 0..40_000]))]), reset: false, new_index: true }, .None)? }
+            send(e, "films", 0, "word")?
+            while e.step()? { }
+            // Without their task the settings are only in the catalog.
+            if large { let _ = e.ledger.add(.None, []) { _, _ => Job.Forget { query: "?uids=0", tasks: runs_of([0]) } }? }
+            while e.step()? { }
+            e.shorten_log(bell)
+            assert !e.has_spare_log()
+            let least: u64 = e.ledger.size().0
+            assert (least > TRIFLE) == large
+            // An index that's closed keeps its commits in the log, also if they're more than would be worth a new one.
+            send(e, "books", 0, std.text.join(["${rng.next()}" for _ in 0..9000], " "))?
+            while e.step()? { }
+            let books: u32 = (e.entry("books") ?? fail index_missing("books")).dir
+            close_index(e, books)
+            let kept: u64 = Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size(.Some([books])) }
+            assert kept > TRIFLE && !e.has_spare_log()
+            let count: u64 = 1
+            while !e.has_spare_log() {
+                assert count < 100
+                send(e, "films", count, std.text.join(["${rng.next()}" for _ in 0..1000 + rng.below(2000)], " "))?
+                while e.step()? { }
+                count += 1
+            }
+            let before: u64 = e.ledger.size().0
+            let (films, others) = (all_texts(e, "films")?, all_texts(e, "books")?)
+            close_index(e, books)
+            let open: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+            // Whoever sends something doesn't wait for it.
+            let rung = Shared.with_mutex(e.ledger.queue) { mut q => q.bell.share() }
+            Shared.with_mutex(e.ledger.queue) { mut q => q.tell([]) }
+            rung.with { f => e.shorten_log(f) }
+            assert e.ledger.size().0 == before && e.has_spare_log()
+            // Nor if no index is open that would have to be made safe first.
+            close_index(e, open)
+            rung.with { f => e.shorten_log(f) }
+            Shared.release_with(move rung) { move f => std.sync.WaitFlag.close(move f) }
+            assert e.ledger.size().0 == before && all_texts(e, "films")? == films && e.has_spare_log()
+            e.shorten_log(bell)
+            assert !e.has_spare_log()
+            assert e.ledger.size().0 < least + kept + (64 << 10)
+            assert Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size() } == kept
+            assert !is_there("/data/log.new") && !is_there("/data/indexes/$books/manifest")
+            // Whoever comes next has as much room for a full disk as before.
+            assert std.sys.Fs.stat("/data/log")?.len >= e.ledger.size().0 + KEPT
+            let next = Engine.open(options)?
+            defer Engine.close(move next)
+            assert films.len() == count && others.len() == 1
+            assert all_texts(e, "films")? == films && all_texts(e, "books")? == others
+            assert all_texts(next, "films")? == films && all_texts(next, "books")? == others
+        }
+    }
+}
+
+/// Finds out whenever something is made safe whether a search that comes at that moment could read the catalog.
+priv layer Searching(catalog: Shared<Mutex<Catalog>>, times: Shared<Mutex<[u64; 2]>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let known: Option<u64> = Shared.try_with_mutex(catalog) { mut c => c.names().len() }
+        Shared.with_mutex(times) { mut n => n[if known is .Some(_) { 1 } else { 0 }] += 1 }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a pause leaves searches alone while it writes the log anew" {
+    let times: Shared<Mutex<[u64; 2]>> = Shared.new_mutex([0, 0])
+    defer Shared.release_mutex(move times)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "word")?
+        while e.step()? { }
+        let catalog = e.ledger.catalog.share()
+        defer Shared.release_mutex_with(move catalog) { move _ => () }
+        provide { Searching(catalog, times) } { e.rewrite_log()? }
+        let (locked, free) = Shared.with_mutex(times) { mut n => (n[0], n[1]) }
+        assert locked == 0 && free > 1
+        assert all_texts(e, "films")? == ["{\"id\":1,\"text\":\"word\"}"]
+    }
+}
+
+test "a pause leaves the old log if there's no room for a new one, and it's tried again after a minute" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bell = std.sync.WaitFlag.new()
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let count: u64 = 0
+        while !e.has_spare_log() {
+            assert count < 100
+            send(e, "films", count, std.text.join(["${rng.next()}" for _ in 0..1000 + rng.below(2000)], " "))?
+            while e.step()? { }
+            count += 1
+        }
+        e.settle_index((e.entry("films") ?? fail index_missing("films")).dir)?
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        // A log without the room that it keeps for a full disk would fit, too.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + rng.below(KEPT) })
+        let before: u64 = e.ledger.size().0
+        e.shorten_log(bell)
+        assert e.ledger.size().0 >= before
+        assert !is_there("/data/log.new")
+        assert !e.has_spare_log()
+        // Segments of indexes may be merged meanwhile.
+        assert !e.crowded() && !e.lacks_room(.Some(0))
+        std.sys.Clock.sleep(std.time.seconds(61))
+        assert e.has_spare_log()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        e.shorten_log(bell)
+        assert !e.has_spare_log() && e.ledger.size().0 < TRIFLE
+        std.sim.Disk.crash(rng.next())
+        let next = Engine.open(options)?
+        defer Engine.close(move next)
+        assert all_texts(next, "films")?.len() == count
+    }
 }
 
 test "an index that's opened wakes a worker that sleeps, and no other" {
@@ -640,7 +772,7 @@ test "a batch that fails, is canceled or is cut off leaves the index as it was b
 }
 
 /// A disk that makes nothing safe while there's a file `/refuse`, and maps no file while there's `/unread`.
-priv layer Refusing: std.sys.Fs needs { std.sys.Fs } {
+layer Refusing: std.sys.Fs needs { std.sys.Fs } {
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
         if std.sys.Fs.exists("/refuse") ?? false { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
         std.sys.Fs.sync(fd, how)?
@@ -677,7 +809,7 @@ priv layer Grabbing(shelf: Shared<Mutex<Shelf>>, taken: Shared<Mutex<Vec<sic.ind
 fn long_text(seed: u64) -> str {
     let rng = std.rand.seeded(seed)
     let out = ""
-    for _ in 0..16_000 { out.push("${rng.next()} ") }
+    for _ in 0..70_000 { out.push("${rng.next()} ") }
     out
 }
 
@@ -853,7 +985,11 @@ test "a batch only has tasks that are safe, whatever kind the others are, and wa
             let d = e.outcome(g) ?? fail internal("no outcome")
             Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
             while e.step()? { }
-            Shared.with_mutex(e.ledger.queue) { mut q => assert q.open.is_empty() && q.rows.len() == 1 && q.rows[0].status == .Succeeded }
+            Shared.with_mutex(e.ledger.queue) { mut q =>
+                assert q.open.is_empty() && q.rows.len() == 1 && q.rows[0].status == .Succeeded
+                // The room that its documents took in the log is there for others.
+                assert q.documents == 0
+            }
             if !cancels || !first { assert all_texts(e, "films")?.len() == 1 }
         }
     }
@@ -1074,6 +1210,251 @@ test "on a full disk an index can be deleted, however many deletions of document
         while e.step()? { }
         assert e.task(uid, Access {})?.contains("\"status\":\"succeeded\"") && e.entry("films") is .None && e.entry("books") is .Some(_)
     }
+}
+
+/// Works as the worker does, which tries again after an error. Tells the error if there's no end to it.
+priv fn work_off(e: Engine) -> str needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let (failures, last): (u64, str) = (0, "")
+    while failures < 16 {
+        match try e.step() {
+            .Ok(did) => { if !did { return "" }; failures = 0 },
+            .Err(x) => { e.recover(); failures += 1; last = "${x.code}: ${x.message}" },
+        }
+    }
+    last
+}
+
+test "on a full disk every batch ends, however little room is left, and an index can be deleted after it" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (done, refused): (u64, u64) = (0, 0)
+    let stuck: Vec<str> = []
+    // What the disk has to take is a small commit, or one of an index whose settings alone are more than the log keeps room for.
+    for way in 0..2 {
+        let extra: u64 = rng.below(96 << 10)
+        while extra < 2600 << 10 {
+            extra += 96 << 10
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let options = Options { dir: "/data" }
+                let (words, taken): (str, bool) = ("", false)
+                for _ in 0..20_000 { words.push("${rng.next()} ") }
+                {
+                    let e = Engine.open(options)?
+                    defer Engine.close(move e)
+                    if way > 0 {
+                        let some: Vec<str> = ["${rng.next()}" for _ in 0..30_000]
+                        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("stopWords", texts(some))]), reset: false, new_index: true }, .None)?
+                    }
+                    for i in 0..3u64 {
+                        send(e, if i == 2 { "books" } else { "films" }, i, "word$i")?
+                        while e.step()? { }
+                    }
+                    // The next commit tells the whole state, for the index was opened anew and needs nothing from the log.
+                    for dir in 0..2u32 { e.settle_index(dir)? }
+                }
+                {
+                    let e = Engine.open(options)?
+                    defer Engine.close(move e)
+                    let sent: u32 = e.next_uid()
+                    send(e, "films", 3, words)?
+                    // Until the log has hardly more room than it keeps.
+                    while std.sys.Fs.stat("/data/log")?.len - e.ledger.size().0 > KEPT + (32 << 10) {
+                        let _ = e.enqueue(.Delete { index: "books", keys: ["${rng.next()}" for _ in 0..500] }, .None)?
+                    }
+                    let used: u64 = 0
+                    for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + extra })
+                    let gone: u32 = e.next_uid()
+                    let _ = e.enqueue(.DropIndex { index: "books" }, .None)?
+                    let why: str = work_off(e)
+                    if why != "" { stuck.push("$way with $extra: $why"); continue }
+                    assert e.task(gone, Access {})?.contains("\"status\":\"succeeded\"") && e.entry("books") is .None
+                    let task: str = e.task(sent, Access {})?
+                    taken = task.contains("\"status\":\"succeeded\"")
+                    if taken { done += 1 } else { refused += 1; assert task.contains("no_space_left_on_device") }
+                    assert all_texts(e, "films")?.len() == (if taken { 3 } else { 2 })
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                std.sim.Disk.crash(rng.next())
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                assert all_texts(e, "films")?.len() == (if taken { 3 } else { 2 }) && e.entry("books") is .None
+                send(e, "films", 4, "word")?
+                while e.step()? { }
+                idle(e)
+                assert all_texts(e, "films")?.len() == (if taken { 4 } else { 3 })
+            }
+        }
+    }
+    assert stuck == Vec<str>.new()
+    assert done > 0 && refused > 0
+}
+
+test "on a full disk no batch waits for a join that the log has no room for" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let waited: u64 = 0
+    let bell = std.sync.WaitFlag.new()
+    // Tasks about an index with a long name take more room than how they end does.
+    let books: str = "books".repeat(60)
+    // What comes next is a batch about another index, one that finds nothing to do in the same, or one that writes to it.
+    for way in 0..3 {
+        let extra: u64 = (128 << 10) + rng.below(16 << 10)
+        while extra < 416 << 10 {
+            extra += 16 << 10
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let options = Options { dir: "/data" }
+                let count: u64 = 2
+                {
+                    let e = Engine.open(options)?
+                    defer Engine.close(move e)
+                    send(e, books, 0, "word")?
+                    for i in 0..2u64 {
+                        send(e, "films", i, std.text.join(["${rng.next()}" for _ in 0..2500], " "))?
+                        while e.step()? { }
+                    }
+                    let sent: u32 = e.next_uid()
+                    if way == 1 { let _ = e.enqueue(.Delete { index: "films", keys: ["nothing"] }, .None)? }
+                    if way == 2 { send(e, "films", 2, "word")? }
+                    let used: u64 = 0
+                    for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used })
+                    // Deletions may use up most of what the log keeps for a full disk.
+                    for keys in [500u64, 20] { while (try e.enqueue(.Delete { index: books.clone(), keys: ["${rng.next()}" for _ in 0..keys] }, .None)) is .Ok(_) { } }
+                    while (try e.enqueue(.Clear { index: books.clone() }, .None)) is .Ok(_) { }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + (8 << 10) })
+                    let gone: u32 = e.next_uid()
+                    let _ = e.enqueue(.DropIndex { index: books.clone() }, .None)?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + extra })
+                    e.rest(bell) { _ => true }
+                    if (Shared.with_mutex(e.ledger.queue) { mut q => q.commits.new.any({ x => !x.1.is_empty() }) }) { waited += 1 }
+                    let why: str = work_off(e)
+                    if why != "" { why = "$way with $extra; log ${e.ledger.size().0}: $why" }
+                    assert why == ""
+                    assert e.task(gone, Access {})?.contains("\"status\":\"succeeded\"") && e.entry(books) is .None
+                    if way > 0 {
+                        let done: bool = e.task(sent, Access {})?.contains("\"status\":\"succeeded\"")
+                        assert done || way == 2
+                        if done && way == 2 { count += 1 }
+                    }
+                    assert all_texts(e, "films")?.len() == count
+                    // There's room again, and the next batch must not build on a join that the log doesn't have.
+                    if rng.below(2) == 0 {
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                        send(e, "films", 4, "word")?
+                        while e.step()? { }
+                        count += 1
+                        assert all_texts(e, "films")?.len() == count
+                    }
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                std.sim.Disk.crash(rng.next())
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                assert all_texts(e, "films")?.len() == count && e.entry(books) is .None
+                send(e, "films", 3, "word")?
+                while e.step()? { }
+                idle(e)
+                assert all_texts(e, "films")?.len() == count + 1
+            }
+        }
+    }
+    assert waited > 3
+}
+
+test "what a batch wrote on a full disk counts only if it was made safe" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words: str = ""
+    for _ in 0..20_000 { words.push("${rng.next()} ") }
+    // The first pass finds out what the batch needs, the second what it asks of a disk that has room for its files, but not for the
+    // log to have them too. Each of the others has one of those things fail.
+    let (needs_room, at, edges): (u64, u64, u64) = (0, 0, 0)
+    for pass in 0..200u64 {
+        if pass > 1 { at += 1 }
+        if at > edges { break }
+        let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(rng.below(3), rng.below(3) == 0)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.SimFs, sic.index.Ill(disk) } {
+            let options = Options { dir: "/data" }
+            let (uid, told): (u32, str) = (0, "")
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 0, "word")?
+                while e.step()? { }
+                uid = e.next_uid()
+                send(e, "films", 1, words)?
+                while std.sys.Fs.stat("/data/log")?.len - e.ledger.size().0 > KEPT + (32 << 10) {
+                    let _ = e.enqueue(.Delete { index: "books", keys: ["${rng.next()}" for _ in 0..500] }, .None)?
+                }
+                let (used, before): (u64, u64) = (0, 0)
+                for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+                for bytes in whole_tree("/data/indexes")?.values() { before += bytes.len() }
+                if pass > 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + needs_room + (32 << 10) }) }
+                let asked: u64 = sic.index.requests_of(disk)
+                sic.index.fail_after(disk, at)
+                if pass == 0 { let _ = e.step()? } else { let why: str = work_off(e); assert why == "" || at > 0 }
+                if pass == 0 { for bytes in whole_tree("/data/indexes")?.values() { needs_room += bytes.len() }; needs_room -= before }
+                if pass == 1 { edges = sic.index.requests_of(disk) - asked }
+                if (try e.task(uid, Access {})) is .Ok(task) { told = task }
+                assert at > 0 || told.contains("\"status\":\"succeeded\"")
+            }
+            sic.index.cut_power(disk, rng.next())?
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert work_off(e) == ""
+            let task: str = e.task(uid, Access {})?
+            let done: bool = task.contains("\"status\":\"succeeded\"")
+            assert done || task.contains("\"status\":\"failed\"")
+            if told.contains("\"status\":\"succeeded\"") { assert done }
+            assert all_texts(e, "films")?.len() == (if done { 2 } else { 1 })
+        }
+    }
+    // Otherwise the log had room for all of it.
+    assert needs_room > KEPT + (64 << 10) && needs_room < sic.index.SMALL && edges > 5
+}
+
+test "on a full disk a batch whose index was closed since counts whole or not at all" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (done, refused): (u64, u64) = (0, 0)
+    let words: str = ""
+    for _ in 0..20_000 { words.push("${rng.next()} ") }
+    for step in 0..8u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data" }
+            let taken: bool = false
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 0, "word")?
+                while e.step()? { }
+                let uid: u32 = e.next_uid()
+                send(e, "films", 1, words)?
+                let g = e.next_group()? ?? fail internal("no group")
+                let d = e.outcome(g) ?? fail internal("no outcome")
+                // The log can't take it, or the next step would write it down with no more ado.
+                let used: u64 = 0
+                for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + step * (256 << 10) + rng.below(64 << 10) })
+                close_index(e, d.dir ?? fail internal("no index"))
+                if rng.below(2) == 0 { assert all_texts(e, "films")?.len() == 2 }
+                Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
+                assert work_off(e) == ""
+                let task: str = e.task(uid, Access {})?
+                taken = task.contains("\"status\":\"succeeded\"")
+                if taken { done += 1 } else { refused += 1; assert task.contains("no_space_left_on_device") }
+                assert all_texts(e, "films")?.len() == (if taken { 2 } else { 1 })
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            std.sim.Disk.crash(rng.next())
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert all_texts(e, "films")?.len() == (if taken { 2 } else { 1 })
+            send(e, "films", 2, "word")?
+            while e.step()? { }
+            idle(e)
+            assert all_texts(e, "films")?.len() == (if taken { 3 } else { 2 })
+        }
+    }
+    assert done > 0 && refused > 0
 }
 
 /// Puts back what `whole_tree` found in `/data`.
@@ -1328,6 +1709,44 @@ test "documents that the log has need no file, also when their batch is given up
     }
 }
 
+test "the log stays small however many documents wait, and those it doesn't take are done as well" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let sent: Vec<str> = []
+        for round in 0..3 {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let (waiting, files) = (0u64, 0u64)
+            while files < 3 {
+                let id: u64 = sent.len()
+                let line: str = "{\"id\":$id,\"text\":\"${std.text.repeat("${id % 10}", (IN_LOG - 100) / (1 + rng.below(2)))}\"}\n"
+                let file: str = e.new_file()
+                // They come in memory, or in a file if they were slow.
+                let slow: bool = rng.below(3) == 0
+                if slow { std.sys.Fs.write(file, std.bytes.of_str(line))? }
+                let _ = e.enqueue(.Add { index: "books", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None, std.bytes.of_str(if slow { "" } else { line }))?
+                let fits: bool = waiting + line.len() <= MOST_LOGGED
+                if fits { waiting += line.len() } else { files += 1 }
+                assert e.logged_size(id.to_u32()) == if fits { line.len() } else { 0 }
+                sent.push(line)
+                assert names_of("/data/files").len() == files
+                assert e.ledger.size().0 <= 3 * MOST_LOGGED
+            }
+            assert waiting > MOST_LOGGED - IN_LOG
+            for id in sent.len() - 5..sent.len() { assert std.text.from_utf8_lossy(e.task_documents(id.to_u32(), Access {})?) == sent[id] }
+            if round == 1 { e.rewrite_log()? }
+            if round == 2 { continue }
+            while e.step()? { assert e.ledger.size().0 <= 3 * MOST_LOGGED }
+            assert names_of("/data/files").is_empty()
+        }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        while e.step()? {}
+        assert names_of("/data/files").is_empty() && all_texts(e, "books")?.len() == sent.len()
+    }
+}
+
 test "a start takes a log that was written anew, whatever failed on the way" {
     let failed: u64 = 0
     // Fail every write, sync and change of a name in turn. They count from before.
@@ -1446,7 +1865,7 @@ test "an index whose manifest the disk never kept has what the log says, and can
     // More than a commit may have that goes into the log.
     let rng = std.rand.seeded(1)
     let words: str = ""
-    for _ in 0..60_000 { words.push("${rng.next()} ") }
+    for _ in 0..200_000 { words.push("${rng.next()} ") }
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let options = Options { dir: "/data" }
         provide { Forgetful("/data/indexes/0") } {
@@ -1652,6 +2071,8 @@ test "nothing is written to an index if it's damaged where it says which documen
             let docs: Vec<std.json.Value> = [parsed("{\"id\":$id,\"_vectors\":{\"own\":[1,$id]}}") for id in 0..n]
             let _ = e.enqueue(.Add { index: "books", file: write_lines(e, docs)?, count: n, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
             while e.step()? { }
+            // Otherwise the next start would write the files again from the log.
+            e.settle_index(0)?
         }
         let dir = "/data/indexes/0"
         let path: str = ""
@@ -2362,6 +2783,53 @@ test "an index that a start finds dropped is whole or gone after a power cut" {
             if e.entry("films") is .Some(_) { assert all_texts(e, "films")?.len() == 1 }
             while e.step()? { }
             assert e.entry("films") is .None
+        }
+    }
+}
+
+test "opening an index keeps the files that it needs if the log loses the last batch" {
+    for seed in 0..48u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Refusing } {
+            let options = Options { dir: "/data/db" }
+            // Opened again in the same process after a batch or after a commit without one, as a join is, or by a start on a disk
+            // that makes nothing safe.
+            let way: u64 = seed % 3
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                // The log only has the names of its files, and the process ends before the index is safe by itself.
+                send(e, "films", 1, long_text(seed))?
+                let g = e.next_group()? ?? fail internal("no group")
+                let first = e.outcome(g) ?? fail internal("no outcome")
+                e.ledger.finish(first.result.endings, first.result.effects, 1, object_of(first.result.stats.clone()))?
+                Shared.with_mutex(e.shelf) { mut s => s.accept(0) }
+                let _ = e.enqueue(.Delete { index: "films", keys: ["1"] }, .None)?
+                g = e.next_group()? ?? fail internal("no group")
+                let d = e.outcome(g) ?? fail internal("no outcome")
+                // This is written, but not safe.
+                if way == 1 { e.ledger.note { _ => [] }? } else {
+                    Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
+                }
+                if way < 2 {
+                    // Others were asked for in between.
+                    Shared.with_mutex(e.shelf) { mut s => while s.held.len() > 0 { s.remove(0) } }
+                } else {
+                    std.sys.Fs.write_atomic("/refuse", std.bytes.of_str(""))?
+                    let next = Engine.open(options)?
+                    std.mem.swap(mut next, mut e)
+                    Engine.close(move next)
+                }
+                assert all_texts(e, "films")?.is_empty()
+                if way == 2 { std.sys.Fs.remove("/refuse")? }
+            }
+            std.sim.Disk.crash(seed)
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let deleted: bool = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.any({ r => r.uid == 1 && r.status == .Succeeded }) }
+            let left: u64 = all_texts(e, "films")?.len()
+            assert if way == 1 { left <= 1 } else { left == (if deleted { 0 } else { 1 }) }
+            while e.step()? { }
+            assert all_texts(e, "films")?.is_empty()
         }
     }
 }

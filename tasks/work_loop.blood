@@ -19,6 +19,13 @@ fn Result.failed(mut r: Result, uid: u32, move details: Option<std.json.Value>, 
     r.endings.push(Ending { uid, status: .Failed, details, error: .Some(e.clone()) })
 }
 
+/// All tasks of a batch fail together. Only a new index stays, as it was before anything was written to it.
+priv fn Result.all_failed(mut r: Result, g: Group, x: Error) {
+    r.effects = Effects { changes: if r.made is .Some(_) { [r.effects.changes[0].clone()] } else { [] } }
+    r.endings.clear()
+    for i in 0..g.uids.len() { r.failed(g.uids[i], failed_details(g.jobs[i].details()), x) }
+}
+
 /// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes.
 pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     if (Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unswept) }) is .Some(why) {
@@ -50,6 +57,7 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
             bell.with { f =>
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
                 e.tidy_up(f, room)
+                if e.has_spare_log() && !f.wait_timeout(QUIET) { e.shorten_log(f) }
                 let _ = f.wait_timeout(if e.crowded() || e.lacks_room() { AGAIN } else { 3_600_000_000_000 })
                 Shared.with_mutex(e.shelf) { mut s => s.asleep = false }
             }
@@ -82,13 +90,13 @@ priv const AGAIN: u64 = 60_000_000_000
 
 /// Whether that's still to come. A merge may be what the server broke down with, and if it did so again and again within
 /// seconds of its start, it wouldn't be started anymore.
-priv fn Engine.crowded(e: Engine) -> bool needs { std.sys.Clock } {
+fn Engine.crowded(e: Engine) -> bool needs { std.sys.Clock } {
     let t: u64 = std.sys.Clock.now()
     Shared.with_mutex(e.busy) { mut b => match b.refused { .Some(at) => t < at + AGAIN, .None => false } }
 }
 
 /// The same for an index that there was no room for, or any. Others may need less.
-priv fn Engine.lacks_room(e: Engine, dir: Option<u32> = .None) -> bool needs { std.sys.Clock } {
+fn Engine.lacks_room(e: Engine, dir: Option<u32> = .None) -> bool needs { std.sys.Clock } {
     let t: u64 = std.sys.Clock.now()
     Shared.with_mutex(e.busy) { mut b =>
         b.no_room.retain { x => t < x.1 + AGAIN }
@@ -228,7 +236,7 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
                 Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() }
                 return .None
             }
-            let own: bool = e.lies_in_a_task(x)
+            let own: bool = e.lies_in_a_task(g, x)
             if own && g.uids.len() > 1 {
                 // None of the others may fail with it. Nothing of the batch is left, so each of them is done as if it had come alone.
                 // While an embedder doesn't answer each would wait for it, and halves find the one with fewer waits.
@@ -245,10 +253,7 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
                     b.hindered = true
                 }
             }
-            // All of them fail together. Only a new index stays, as it was before anything was written to it.
-            r.effects = Effects { changes: if r.made is .Some(_) { [r.effects.changes[0].clone()] } else { [] } }
-            r.endings.clear()
-            for i in 0..g.uids.len() { r.failed(g.uids[i], failed_details(g.jobs[i].details()), x) }
+            r.all_failed(g, x)
         },
     }
     r.stats.append_move(move e.asked_so_far())
@@ -256,12 +261,48 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
 }
 
 /// Whether a batch failed because of what one of its tasks asks for, and not because of the disk, an embedder or ourselves.
-priv fn Engine.lies_in_a_task(e: Engine, x: Error) -> bool {
+priv fn Engine.lies_in_a_task(e: Engine, g: Group, x: Error) -> bool needs { std.sys.Fs } {
+    if x.code == "io_error" && e.lacks_documents(g) { return true }
     if x.group() == "system" { return false }
     if documents_damaged(x) { return true }
     let misasked: bool = Shared.with_mutex(e.asked) { mut t => t.misasked }
     misasked || (x.group() != "internal" && x.code != "vector_embedding_error" && x.code != "index_not_found")
 }
+
+/// Whether the file with the documents of one of its tasks is gone.
+priv fn Engine.lacks_documents(e: Engine, g: Group) -> bool needs { std.sys.Fs } {
+    for i in 0..g.jobs.len() {
+        if g.jobs[i].file() is .Some(f) { if e.logged_size(g.uids[i]) == 0 && !(std.sys.Fs.exists(e.file_path(f)) ?? true) { return true } }
+    }
+    false
+}
+
+/// Writes down how a batch ended, and tells the directories of the indexes that go. On a full disk the log may have no room for
+/// what the batch left in its index. Then the files of that are made safe where they are, and if what's left to write is still
+/// too much, nothing of the batch stays and its tasks fail. If it couldn't end, no task that makes room would get its turn.
+priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if (try e.end(d, mut gone)) is .Err(x) {
+        if !e.is_too_much(x) { fail x }
+        if e.lighten(d.dir) {
+            let again = try e.end(d, mut gone)
+            if again is .Ok(_) { return }
+            if again is .Err(y) { if !e.is_too_much(y) { fail y } }
+        }
+        e.take_back(d.dir)
+        d.result.all_failed(d.group, x)
+        e.end(d, mut gone)?
+    }
+}
+
+priv fn Engine.end(e: Engine, d: Done, mut gone: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    // Afterwards the catalog doesn't know them any more.
+    gone = e.dropped(d.result.effects)
+    // The clock may have been set back.
+    e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()))?
+}
+
+/// Whether the log had no room for the end of a batch, of which nothing is written then.
+priv fn Engine.is_too_much(e: Engine, x: Error) -> bool { x.code == FULL && (Shared.with_mutex(e.ledger.queue) { mut q => q.ended is .None }) }
 
 /// Does the next batch, if there is one.
 fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
@@ -281,11 +322,8 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
             d
         },
     }
-    // Afterwards the catalog doesn't know them any more.
-    let gone: Vec<u32> = e.dropped(d.result.effects)
-    // The clock may have been set back.
-    let finished = try e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()))
-    if finished is .Err(x) {
+    let gone: Vec<u32> = []
+    if (try e.write_down(mut d, mut gone)) is .Err(x) {
         // What was done isn't done again. The next step tries once more to write down how it ended.
         Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
         fail x
@@ -315,6 +353,43 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
 
 /// How many bytes of the log may be dead without being worth a new one.
 priv const SLACK: u64 = 16 << 20
+
+/// The same in a pause, once it has lasted so many nanoseconds. A load that goes on doesn't get there.
+priv const TRIFLE: u64 = 256 << 10
+priv const QUIET: u64 = 5_000_000_000
+
+/// Stands for the log among the indexes that there was no room for.
+priv const THE_LOG: u32 = 0xffff_ffff
+
+/// Whether it's worth to write the log anew in a pause. The open indexes can do without what it has of them.
+fn Engine.has_spare_log(e: Engine) -> bool needs { std.sys.Clock } {
+    if e.crowded() || e.lacks_room(.Some(THE_LOG)) { return false }
+    let open: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    let others: u64 = Shared.with_mutex(e.busy) { mut b => b.others }
+    Shared.with_mutex(e.ledger.queue) { mut q => q.log.end > (q.living() - q.commits.size(.Some(open)) + others) * 2 + TRIFLE }
+}
+
+/// Makes the open indexes safe without the log, and writes it anew. The others would have to be opened for it, so the new
+/// one has their commits too.
+fn Engine.shorten_log(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let open: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    for dir in open {
+        if bell.is_set() { return }
+        if (Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size(.Some([dir])) }) == 0 { continue }
+        if (try e.settle_index(dir)) is .Err(x) {
+            std.Log.error("Making an index safe: ${x.message}")
+            return e.leave_the_disk()
+        }
+    }
+    if bell.is_set() { return }
+    if (try e.rewrite_log(KEPT)) is .Err(x) {
+        // The old one still has everything, and what there is of the new one takes room.
+        let _ = try std.sys.Fs.remove("${e.options.dir}/log.new")
+        std.Log.error("Writing the log anew: ${x.message}")
+        let t: u64 = std.sys.Clock.now()
+        Shared.with_mutex(e.busy) { mut b => b.no_room.push((THE_LOG, t)) }
+    }
+}
 
 /// The directories of the indexes that go, while they're still in the catalog.
 priv fn Engine.dropped(e: Engine, effects: Effects) -> Vec<u32> {
@@ -601,7 +676,7 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
     let written: u64 = 0
     for o in change.outcomes { written += o.documents }
     Shared.with_mutex(e.busy) { mut b => b.written = written }
-    e.keep_commits(entry.dir, store)
+    e.keep_commits(entry.dir, store, true)
     let new: Entry = entry.clone()
     new.updated = now()
     let counted: Vec<Counted> = Shared.with_mutex(e.shelf) { mut s => s.swap_counted(entry.dir, []) }
@@ -766,6 +841,7 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
     let named: Vec<u64> = []
     let first: bool = true
     let logged: Map<str, u32> = Map.new()
+    let ahead: u64 = FETCHED
     for i in 0..g.jobs.len() {
         let .Do { work } = g.jobs[i] else { continue }
         match work {
@@ -773,7 +849,7 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
                 if first { b.primary = primary.clone() }
                 first = false
                 let path: str = e.file_path(file)
-                if e.logged_size(g.uids[i]) > 0 { logged.insert(path.clone(), g.uids[i]) }
+                if e.logged_size(g.uids[i]) > 0 { logged.insert(path.clone(), g.uids[i]) } else { fetch(path, mut ahead) }
                 b.load(path, partial, create)
                 steps.push(1)
                 named.push(0)

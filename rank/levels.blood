@@ -268,11 +268,13 @@ fn Search.cut_levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         let details: Vec<Detail> = if words { [Detail { rule: "words", rank: job.initial.words - level.dropped, maximum: job.initial.words }] } else { [] }
         let graph = Graph { words: job.initial.words, shared: job.initial.shared, paths: if words { [job.initial.paths[i] for i in level.paths] } else { job.initial.paths.clone() } }
         let maximum = graph.maximum(job.plan, settings, "typo")
+        // The windows that are left may have documents on another path, and one that allows more typos.
+        let known_most = level.sure || !words || maximum == Graph { words: graph.words, paths: [path for path in job.initial.paths if path.dropped == level.dropped] }.maximum(job.plan, settings, "typo")
         for group in level.groups {
             if group.count == 0 { continue }
             let some = details.clone()
             // What may have fewer typos on another path stays in this order, but the page doesn't say how many.
-            if level.sure || group.typos == 0 { some.push(Detail { rule: "typo", rank: maximum - group.typos, maximum }) }
+            if level.sure || (group.typos == 0 && known_most) { some.push(Detail { rule: "typo", rank: maximum - group.typos, maximum }) }
             known.push(Known { details: some, ids: group.ids(most) })
         }
         known.push(Known { details, ids: level.whole.ids(most) })
@@ -896,16 +898,20 @@ fn Path.each_cost(path: Path, p: Plan, members: [Membership], mask: [u64], emit:
     for j in 0..mask.len { if mask[j] != 0 { distribute(members, terms, mask[j], j) { cost, bits => emit(joins + cost, j, bits) } } }
 }
 
-// The rows of up to sixteen windows at once, by the first of these, so that thousands of lists are opened less often.
-fn several(move parts: Vec<(u64, Vec<u64>)>, most: u64) -> Vec<(u64, Vec<u64>)> {
-    let out: Vec<(u64, Vec<u64>)> = []
+// The rows of up to sixteen windows at once, by the first of these, so that thousands of lists are opened less often. It begins with
+// so many windows, and each time it's twice as many.
+fn several(move parts: Vec<(u64, Vec<u64>)>, most: u64, begin: u64 = std.u64.MAX) -> Vec<(u64, Vec<u64>)> {
+    let (out, width) = (Vec.new<(u64, Vec<u64>)>(), std.num.min(begin, most))
     for (n, bits) in move parts {
         let last = out.len()
-        if last != 0 && n < out[last - 1].0 + most {
+        if last != 0 && n < out[last - 1].0 + width {
             let first = out[last - 1].0
             while out[last - 1].1.len() < (n - first) * 1024 { out[last - 1].1.push(0) }
             out[last - 1].1.append_move(move bits)
-        } else { out.push((n, move bits)) }
+        } else {
+            if last != 0 { width = std.num.min(width * 2, most) }
+            out.push((n, move bits))
+        }
     }
     out
 }
@@ -934,6 +940,8 @@ struct Kinds {
     /// them has to be read.
     settled: sic.filter.Seen = sic.filter.Seen.none()
     best: sic.filter.Seen = sic.filter.Seen.none()
+    /// How many values there are, if there are few.
+    few: Option<u64> = .None
 }
 
 /// Which of the best documents has this value.
@@ -1054,7 +1062,8 @@ fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     // Once the page is full of documents whose best field has the only word that counts in its place, no other can get on it.
     let best: Option<(u64, u64)> = if !kinds.short && p.terms.len() == 1 && p.terms[0].size == 1 && p.words.len() <= MANY && group.count > job.capacity { placed } else { .None }
     // Later documents have to cost less than the last hit, and none can cost less than this.
-    let floor = p.least(settings, job.order, start, base, literal)
+    let least = p.least(settings, job.order, start, base, literal)
+    let floor = least
     let (whole_rule, shortest) = (MOST_RULES, GAP)
     if sort == MOST_RULES && !literal.words.is_empty() && settings.position {
         for i in start..job.order.len() { if job.order[i] == "exactness" { whole_rule = i } }
@@ -1062,6 +1071,28 @@ fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     }
     // A few rows may be enough to see that.
     let stretch = if sort == MOST_RULES && group.count / 1024 > k { 64 * std.num.max(k, 1) } else { 65536 }
+    // With few values those with all words near their places settle most of them. So documents are read by how far their words are from these.
+    let place = MOST_RULES
+    for i in start..job.order.len() {
+        if job.order[i].contains(":") || job.order[i] == "exactness" || job.order[i] == "exactWords" { break }
+        if job.order[i] == "wordPosition" { place = i }
+    }
+    let staged = kinds.few is .Some(values) && sort == MOST_RULES && place != MOST_RULES && p.words.len() <= MANY &&
+        p.terms.all({ t => t.size == 1 && t.start < 16 }) && group.count > job.capacity && group.count / 256 >= values && group.count * 8 >= job.capacity * disk.windows() && q.fields.is_none() && p.together.is_none()
+    if staged {
+        for i in start..place {
+            if job.order[i] != "attributeRank" { continue }
+            if p.lowest(disk, settings, group, { => settings.over(job.start) }) is .Some(cost) { floor[i] = cost.to_u32() } else { staged = false }
+        }
+    }
+    if staged { best = .None }
+    // How far that goes in the next stage, or everything that's left.
+    let reaches: [u64; 3] = [1, 4, 11]
+    let (stage, reach, left, near_by) = (0u64, reaches[0], Vec.new<Vec<u64>>(), Vec.new<Vec<Vec<u64>>>())
+    // The values whose best document so far can only be bettered within the second reach.
+    let fair = if staged { kinds.settled.clone() } else { sic.filter.Seen.none() }
+    // Documents looked at for that, and after the first ones how many of them, and how many of these probably needn't be read at all.
+    let (looked, tried, spared) = (0u64, 0u64, 0u64)
     let done = false
     let fields = WholeField { shortest }
     let twin = Twin {}
@@ -1080,9 +1111,16 @@ fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         }
         others.push((n, move bits))
     }
-    if best.is_none() && p.cursors.any({ c => c.many() }) { others = several(move others, job.stretch); stretch = 65536 }
+    // Opening thousands of lists takes longer than reading a few documents too many.
+    let many = p.cursors.any({ c => c.many() })
+    if best.is_none() && many { others = several(move others, job.stretch, if staged { 2 } else { job.stretch }); stretch = 65536 }
     let full = parts.len()
     parts.append_move(move others)
+    if staged {
+        stretch = 65536
+        left = Vec.filled<Vec<u64>>(group.windows.len(), [])
+        near_by = [left.clone() for _ in reaches]
+    }
     let room = sic.filter.Room.new()
     // The words before a beginning with thousands of lists. With a page of neighbours most documents are ruled out by these alone.
     let tail = p.extension()
@@ -1097,7 +1135,33 @@ fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     // Those that are left wait for more, so that the lists are gone through less often.
     let waiting: Vec<u64> = []
     let from = 0u64
-    for i in 0..parts.len() {
+    let i = 0u64
+    while true {
+        if i == parts.len() {
+            if reach == GAP || !staged || expired || settings.over(job.start) { break }
+            // Each that's left has a word farther from its place, so it can't come before one that's as good as can be up to there and costs less
+            // than that. Nothing with the value of such a one is of interest any more.
+            let bound = floor[place].to_u64() + penalty(reach + 1)
+            let (worst, over) = (GAP, false)
+            for c in top.best {
+                if c.costs[start..place] != floor[start..place] { over = false; continue }
+                let cost = (c.costs[place] - floor[place]).to_u64()
+                worst = if worst == GAP { cost } else { std.num.max(worst, cost) }
+                over = c.costs[place].to_u64() < bound
+                if over { let _ = kinds.settled.add(disk, c.doc) }
+            }
+            if over && top.best.len() == k { break }
+            kinds.settled.strike_all(disk, mut left)
+            // As far as it takes for all of these.
+            stage += 1
+            while stage < reaches.len && (worst == GAP || reaches[stage] < REACH[std.num.min(worst, 9)]) { stage += 1 }
+            if count_of(left) <= job.capacity { stage = reaches.len }
+            i = 0
+            if stage < reaches.len { reach = reaches[stage]; parts = next_stage(mut left, near_by[stage]) }
+            else { reach = GAP; let all = left.clone(); parts = next_stage(mut left, all) }
+            if many { parts = several(move parts, job.stretch) }
+            continue
+        }
         if i == full && best.is_some() {
             kinds.settle(s, disk, job.order, sort, mut top, k)
             // Others may have fewer typos if those count before a word's place.
@@ -1109,9 +1173,39 @@ fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
         while more {
             if done || expired || settings.over(job.start) { break }
             let bits = std.mem.replace(mut rest, [])
+            let w = sic.index.Window { start: (n << 16).to_u32(), end: (n << 16) + bits.len() * 64 }
+            // Where most are read in the end anyway, looking how far their words are doesn't pay. And few are read just as fast.
+            let enough = std.num.max(job.capacity * std.num.max(bits.len() / 1024, 1) / 8, 1)
+            // Those of a value that isn't settled, if that was looked up.
+            let unsettled: Vec<u64> = []
+            if staged && stage == 0 && (tried < 2 * job.capacity || spared * 3 >= tried) && row_count(bits) >= enough {
+                // Only of values that aren't settled it's of interest how far the words are.
+                let open = bits.clone()
+                kinds.settled.strike(disk, w, mut room, mut open)
+                unsettled = open.clone()
+                let count = row_count(open)
+                if count >= enough {
+                    for c in top.best { if c.costs[start..place] == floor[start..place] && c.costs[place].to_u64() < floor[place].to_u64() + penalty(reaches[1] + 1) && !fair.has(disk, c.doc) { let _ = fair.add(disk, c.doc) } }
+                    let others = open.clone()
+                    fair.strike(disk, w, mut room, mut others)
+                    let several = others.any({ b => b != 0 })
+                    let some = p.in_reach(disk, w, open, reaches[0..if several { reaches.len } else { 2 }])
+                    for j in 0..bits.len() { bits[j] &= ~open[j] | some[0][j] }
+                    if looked >= job.capacity {
+                        for j in 0..others.len() { others[j] |= some[1][j] }
+                        tried += count
+                        spared += count - row_count(others)
+                    }
+                    looked += count
+                    if !several { open = some[1].clone() }
+                    for j in 0..open.len() { open[j] &= ~some[0][j] }
+                    by_window(mut left, n, open)
+                    // The next stage can be left out, so what's within its reach is also in those after it.
+                    for r in 1..reaches.len { by_window(mut near_by[r], n, some[std.num.min(r, some.len() - 1)]) }
+                }
+            }
             if stretch < 65536 { rest = part(mut bits, stretch); stretch *= 4 }
             more = rest.any({ b => b != 0 })
-            let w = sic.index.Window { start: (n << 16).to_u32(), end: (n << 16) + bits.len() * 64 }
             // Putting a few in their place takes as long as a whole page.
             if (k < LARGE_PAGE || kinds.follow) && top.more.len() >= k / 8 { kinds.settle(s, disk, job.order, sort, mut top, k) }
             // Only what they're sorted by still counts if the page can't be better by the rules before it.
@@ -1120,14 +1214,15 @@ fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 let last = top.best[k - 1]
                 let whole = if kinds.follow { whole_rule != MOST_RULES && last.costs == floor } else { last.needs_whole(start, whole_rule, job.order.len(), floor) }
                 if whole { literal.only_whole(p, disk, w, mut fields, false, mut bits) }
-                else if placed is .Some((field, position)) && best.is_none() && q.fields.is_none() { p.only_placed(disk, w, settings.fields[0], last, floor, start, field, position, job.order.len(), mut bits, kinds.follow) }
+                else if placed is .Some((field, position)) && best.is_none() && q.fields.is_none() { p.only_placed(disk, w, settings.fields[0], last, least, start, field, position, job.order.len(), mut bits, kinds.follow) }
             }
-            // Of equals the first is the best. All others come later or don't have the only word that counts in its place.
+            // Of equals the first is the best. All others come later or don't have the only word that counts in its place. After the first
+            // stage no whole field can be better either.
             if !kinds.settled.docs.is_empty() && bits.any({ b => b != 0 }) {
                 let others = bits.clone()
-                kinds.settled.strike(disk, w, mut room, mut others)
+                if unsettled.is_empty() { kinds.settled.strike(disk, w, mut room, mut others) } else { for j in 0..others.len() { others[j] &= unsettled[j] } }
                 for j in 0..bits.len() { bits[j] &= ~others[j] }
-                if whole_rule == MOST_RULES { bits.clear() } else if bits.any({ b => b != 0 }) {
+                if whole_rule == MOST_RULES || stage != 0 { bits.clear() } else if bits.any({ b => b != 0 }) {
                     literal.only_whole(p, disk, w, mut fields, false, mut bits)
                     kinds.best.strike(disk, w, mut room, mut bits)
                 }
@@ -1168,6 +1263,7 @@ fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                     if kinds.holder(value) is .Some(i) {
                         // Then it only has to be better than the best one of its value.
                         let held = top.best[i]
+                        if near && held.costs[start].to_u64() < cost { return }
                         if d.id > held.doc && (held.costs == floor || held.needs_whole(start, whole_rule, job.order.len(), floor) && !literal.may_fill(s, d, shortest)) { return }
                         among = i + 1
                     }
@@ -1196,10 +1292,34 @@ fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
                 }
             }
         }
+        i += 1
     }
     kinds.settle(s, disk, job.order, sort, mut top, k)
     rows.leave(disk)
     .Some(top)
+}
+
+// Puts rows of one or several windows from this one on in their windows.
+fn by_window(mut windows: Vec<Vec<u64>>, first: u64, bits: [u64]) {
+    let (n, from) = (first, 0u64)
+    while from < bits.len {
+        let end = std.num.min(from + 1024, bits.len)
+        windows[n] = bits[from..end].to_vec()
+        n += 1
+        from = end
+    }
+}
+
+// Takes these out of what's left, by their windows.
+fn next_stage(mut left: Vec<Vec<u64>>, some: [Vec<u64>]) -> Vec<(u64, Vec<u64>)> {
+    let out: Vec<(u64, Vec<u64>)> = []
+    for n in 0..left.len() {
+        if left[n].is_empty() || some[n].is_empty() { continue }
+        let bits = Vec.filled<u64>(left[n].len(), 0)
+        for j in 0..bits.len() { bits[j] = left[n][j] & some[n][j]; left[n][j] &= ~bits[j] }
+        if bits.any({ b => b != 0 }) { out.push((n, bits)) }
+    }
+    out
 }
 
 // What a document costs at least by the rules from `start` on.
@@ -1255,6 +1375,56 @@ fn no_later<S: ?Discard + Source>(s: S, rule: str, last: u32, w: sic.index.Windo
             mask &= mask - 1
         }
     }
+}
+
+// What the fields of all terms cost at least. None if it isn't known: it goes by the first documents, and one read of a word that's in many
+// has to show that no better field has it.
+fn Plan.lowest(p: Plan, disk: sic.index.Snapshot, settings: Settings, group: Group, stop: () -> bool) -> Option<u64> {
+    if settings.fields.len() > 16 { return .None }
+    let n = 0u64
+    while n < group.windows.len() && group.windows[n].is_empty() { n += 1 }
+    if n == group.windows.len() { return .None }
+    let (some, left) = (group.windows[n].clone(), 1024u64)
+    for bits in mut some { if left == 0 { bits = 0 } else { left = left.saturating_sub(bits.popcount()) } }
+    let total = 0u64
+    for t in p.terms {
+        let (words, least) = (t.first_words(), GAP)
+        for k in 0..settings.fields.len() {
+            if settings.weight(k) < least && words.any({ w => p.cursors[w].field_bitmap(disk, sic.index.Window.new(n), settings.fields[k], some).any({ b => b != 0 }) }) { least = settings.weight(k) }
+        }
+        if least == GAP { return .None }
+        let better: Vec<u16> = [settings.fields[k] for k in 0..settings.fields.len() if settings.weight(k) < least]
+        if !better.is_empty() && words.any({ w => p.cursors[w].found(disk, better, stop) != .Some(false) }) { return .None }
+        total += least
+    }
+    .Some(total)
+}
+
+// The first word of each form.
+fn Term.first_words(t: Term) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in t.forms { for w in f.words { if w != GAP { out.push(w); break } } }
+    out
+}
+
+// For each reach those of some documents that have every term at most so many words behind its place in the query, whatever field it's in.
+fn Plan.in_reach(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], reaches: [u64]) -> Vec<Vec<u64>> requires reaches.len != 0 {
+    let last = reaches.len - 1
+    let words = [t.first_words() for t in p.terms]
+    // The rarest one first.
+    let amounts: Vec<u64> = []
+    for some in words { let n = 0u64; for i in some { n += p.cursors[i].df() }; amounts.push(n) }
+    let order: Vec<u64> = [i for i in 0..words.len()]
+    order.sort_by { a, b => amounts[a].cmp(amounts[b]) }
+    let out = [bits.to_vec() for _ in reaches]
+    for i in order {
+        if out[last].all({ b => b == 0 }) { break }
+        let limits: Vec<u16> = [(p.terms[i].start + r).to_u16() for r in reaches]
+        let some = [Vec.filled<u64>(bits.len, 0) for _ in reaches]
+        for word in words[i] { p.cursors[word].earliest(disk, w, limits, out[last], mut some) }
+        for r in 0..reaches.len { for j in 0..bits.len { out[r][j] &= some[r][j] } }
+    }
+    out
 }
 
 // Those of some documents with a word that begins a form in this field, and one, maybe another, no later in any field than its

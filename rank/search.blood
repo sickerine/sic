@@ -770,7 +770,12 @@ fn reached<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         once.offset = page.offset
         once.limit = page.limit
         let .Some((answer, _, _)) = passing(both, settings, once, parsed, capacity, start, mut Given {}) else { return .None }
-        if !places.is_empty() && !apart(s, places, members_of(found(s, disk, settings, q, parsed, start)), answer.hits) { return .None }
+        if !places.is_empty() {
+            let known = apart(s, disk, settings, start, places, mut found(s, disk, settings, q, parsed, start), answer.hits)
+            if known == .Some(false) { return .None }
+            // All of the page reaches it, and only which of those within a metre come first isn't sure.
+            answer.degraded = known.is_none()
+        }
         answer.total = std.num.min(ids.len(), settings.maximum)
         return .Some((answer, .Some(sic.filter.Finder.of(disk, ids))))
     }
@@ -805,30 +810,55 @@ fn reached<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
     let short = page.whole || few || answer.hits.len() < page.limit
     if short && places.is_empty() { return .Some((answer, .Some(only))) }
     let windows = found(s, disk, settings, q, parsed, start)
-    if !places.is_empty() && !apart(s, places, members_of(windows), answer.hits) { return .None }
-    if short { return .Some((answer, .Some(only))) }
     let rest = windows.clone()
+    if !places.is_empty() {
+        let known = apart(s, disk, settings, start, places, mut rest, answer.hits)
+        if known == .Some(false) { return .None }
+        answer.degraded = known.is_none()
+    }
+    if short || answer.degraded { return .Some((answer, .Some(only))) }
+    // Only those before the last hit are left out. If they are sorted by one place first, `apart` found them.
+    if places.len() != 1 || order[0] != places[0] {
+        rest = windows.clone()
+        leave_later(s, disk, settings, start, order[0], answer.hits[page.limit - 1].doc, mut rest)
+    }
     let _ = strike_out(mut rest, ids)
-    let _ = strike_out(mut windows, earlier(s, order.slice(0, sorts), members_of(rest), answer.hits[page.limit - 1].doc))
+    let .Some(gone) = earlier(s, settings, start, order.slice(0, sorts), members_of(rest), answer.hits[page.limit - 1].doc) else {
+        // Then only what reaches it counts.
+        answer.degraded = true
+        return .Some((answer, .Some(only)))
+    }
+    let _ = strike_out(mut windows, gone)
     answer.total = std.num.min(count_of(windows), settings.maximum)
     .Some((answer, if all { .Some(sic.filter.Finder.among(disk, windows)) } else { .None }))
 }
 
-/// Those of the documents that come before the last hit by these rules, which sort.
-fn earlier<S: ?Discard + Source>(s: S, sorts: [str], move docs: Vec<u32>, last: u32) -> Vec<u32> {
+/// Those of the documents that come before the last hit by these rules, which sort. None if time ran out before that was known.
+fn earlier<S: ?Discard + Source>(s: S, settings: Settings, start: u64, sorts: [str], move docs: Vec<u32>, last: u32) -> Option<Vec<u32>> {
     let docs = docs
     docs.push(last)
     let before = Vec.filled<Ordering>(docs.len(), .Equal)
     for rule in sorts {
         if rule.starts_with("_geoPoint(") {
-            let far = [Source.distance(s, rule, id) for id in docs]
+            let far: Vec<Option<f64>> = []
+            for i in 0..docs.len() {
+                if i % 1024 == 1023 && settings.up(s, start) { return .None }
+                far.push(Source.distance(s, rule, docs[i]))
+            }
             for i in 0..docs.len() { if before[i] == .Equal { before[i] = nearer(far[i], far[docs.len() - 1], rule.ends_with(":desc")) } }
             continue
         }
-        let keys = Source.ranks(s, rule, docs)
-        for i in 0..docs.len() { if before[i] == .Equal { before[i] = keys[i].cmp(keys[docs.len() - 1]) } }
+        // Only ranks asked for together can be compared, so the last hit is in every piece.
+        for piece in 0..(docs.len() + 4095) / 4096 {
+            if docs.len() > 1024 && settings.up(s, start) { return .None }
+            let from = piece * 4096
+            let some = docs.slice(from, std.num.min(from + 4096, docs.len()))
+            some.push(last)
+            let keys = Source.ranks(s, rule, some)
+            for i in 0..some.len() - 1 { if before[from + i] == .Equal { before[from + i] = keys[i].cmp(keys[some.len() - 1]) } }
+        }
     }
-    [docs[i] for i in 0..docs.len() if before[i] == .Less]
+    .Some([docs[i] for i in 0..docs.len() if before[i] == .Less])
 }
 
 /// Whether a rule can leave documents out, see `Graph.loses`.
@@ -926,7 +956,12 @@ fn passing<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         if every && !low.is_empty() { return .None }
         // Whatever matches and isn't a hit was left out by a rule. It counts only if the rules before that one reach the threshold.
         let complete = all && q.distinct.is_none() && answer.hits.len() == answer.total
-        if !complete && (sorted || !low.is_empty() || (all && page.visited < want)) && loses(s, settings, plain, parsed) { return .None }
+        if !complete && (sorted || !low.is_empty() || (all && page.visited < want)) && loses(s, settings, plain, parsed) {
+            // Unless none that a rule left out counts.
+            if sorted || q.distinct.is_some() || !none_else(s, settings, plain, parsed, threshold, [h.doc for h in answer.hits], start) { return .None }
+            page.answer.total = page.visited
+            return .Some((page.answer, .Some(ids), []))
+        }
         // Otherwise the first differing rule orders the
         // scores. Once one falls short, the rest fall short too.
         if !low.is_empty() && !sorted {
@@ -1210,7 +1245,8 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
     let page = Page.new(s, q, settings.maximum)
     page.start = job.start
     if q.strategy != "last" { page.pairs.probed = std.u64.MAX }
-    let distinct_tail = page.exhaustive && q.distinct.is_some() && !page.whole
+    // Documents that a rule left out show each value once, too, if a page has a number.
+    let distinct_tail = page.exhaustive && q.distinct.is_some()
     page.replay = q.distinct.is_some() || (facets && q.threshold.is_some())
     let details: Vec<Detail> = []
     let pool = Pool {}
@@ -1265,10 +1301,14 @@ fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q
             page.answer.total += count_of(low)
             let sorts = 0u64
             while job.order[sorts].contains(":") { sorts += 1 }
-            let gone = if page.taken.is_empty() { [] } else { earlier(s, job.order.slice(0, sorts), members_of(low), page.taken[page.taken.len() - 1]) }
+            let gone: Option<Vec<u32>> = .Some([])
+            if !page.taken.is_empty() { gone = earlier(s, settings, job.start, job.order.slice(0, sorts), members_of(low), page.taken[page.taken.len() - 1]) }
+            // Without time to tell, none of them count.
+            if gone.is_none() { page.answer.degraded = true }
+            let out = gone ?? members_of(low)
             low = Vec.filled<Vec<u64>>(low.len(), [])
-            for id in gone { mark(mut low, id) }
-            page.answer.total -= gone.len()
+            for id in out { mark(mut low, id) }
+            page.answer.total -= out.len()
         }
         if page.replay { page.fall_short(low) }
     }
