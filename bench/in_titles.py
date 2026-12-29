@@ -6,8 +6,9 @@
 
 The numbers are the lowest of all rounds. It ends with 0 for yes, 1 for no and 2 if it isn't clear or can't be told. For `titles` a yes is that the middle one of
 the 20 ordinary searches gets at least 3 times cheaper: the middle of the 20 ratios. The two middles compared are only told beside it. The replies may differ,
-for fewer words let limits on spellings and endings cut elsewhere. For `bit` a yes is 8% fewer instructions for each of the two kinds together, and all
-replies have to be the same."""
+for fewer words let limits on spellings and endings cut elsewhere. For `bit` a yes is 8% fewer instructions for each of the two kinds together, none of the ten
+searches that take most without the bits over 5% dearer with them, and all replies the same. The kind `dear`, two common words in titles that an earlier
+form of the bits made dearer, only counts among those ten."""
 import json, statistics, sys
 
 what, result = sys.argv[1], json.load(open(sys.argv[2]))
@@ -51,6 +52,10 @@ if what == "titles":
     sys.exit(not yes)
 if different:
     print("NOT CLEAR: replies differ, and they have to be the same"), sys.exit(2)
-yes = all(x <= 0.92 for x in share.values())
-print("YES: at least 8% fewer for each kind" if yes else "NO: less than 8% for a kind")
-sys.exit(not yes)
+slowest = sorted(range(len(asked)), key=lambda n: -counts[n][0])[:10]
+dearer = [f"{asked[n][1]['q']} {(counts[n][1] / counts[n][0] - 1) * 100:+.1f}%" for n in slowest if counts[n][1] > counts[n][0] * 1.05]
+print("the ten that take most: " + ", ".join(f"{asked[n][1]['q']} {(counts[n][1] / counts[n][0] - 1) * 100:+.1f}%" for n in slowest))
+fewer = all(share[kind] <= 0.92 for kind in kinds if kind != "dear")
+print("YES: at least 8% fewer for each kind, and none of the ten slowest over 5% dearer" if fewer and not dearer else
+      "NO: " + " and ".join([*(["less than 8% for a kind"] if not fewer else []), *(["dearer by over 5%: " + ", ".join(dearer)] if dearer else [])]))
+sys.exit(not fewer or bool(dearer))
