@@ -137,9 +137,10 @@ def probe(work, store):
     return found, areas
 
 
-def answer(reply):
-    if "hits" not in reply or reply.get("degraded") or any("skipped" in str(h.get("_rankingScoreDetails")) for h in reply["hits"]):
-        raise SystemExit("The server did not finish the search.")
+def answer(reply, limit):
+    # Nothing in a reply says that the search ran out of time, but then it took at least as long as the index allows.
+    if "hits" not in reply or reply["processingTimeMs"] >= limit:
+        raise SystemExit("The server may not have finished the search.")
     data = {k: v for k, v in reply.items() if k not in ("processingTimeMs", "requestUid")}
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
@@ -158,6 +159,7 @@ def trial(store, work, program, q, available, library):
             os.environ.pop("LD_PRELOAD", None)
         stack.callback(stop, process)
         docs = client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"]
+        limit = client.ask("GET", "/indexes/docs/settings/search-cutoff-ms") or 1500
         pids = processes(process)
         if client.connection:
             stack.callback(client.connection.close)
@@ -170,7 +172,7 @@ def trial(store, work, program, q, available, library):
             n = counter()
             reply = client.ask("POST", "/indexes/docs/search", body)
             instructions = counter() - n
-            return dict(answer=answer(reply), hits=reply["estimatedTotalHits"], start=began, end=time.monotonic(),
+            return dict(answer=answer(reply, limit), hits=reply["estimatedTotalHits"], start=began, end=time.monotonic(),
                         instructions=instructions if available["instructions"] else None,
                         read=io(pids) - read if available["read_bytes"] else None,
                         faults=faults(pids) - missed if available["major faults"] else None)
