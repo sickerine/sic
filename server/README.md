@@ -77,7 +77,7 @@ For `Content-Type`, use `application/json` for a JSON array, `application/x-ndjs
 
 Send a day's changes in one upload if they fit. Updating 100,000 of 10.3 million papers in nightly.22 wrote 0.26 GB and took 17.9 seconds of processor time. The same changes in 100 uploads, with a pause after each for merging, wrote 0.81 GB and took 29.1 seconds of processor time.
 
-The default limit is **100 MiB per request after unpacking**. For a larger file, send smaller batches to the same index. Keep whole records together. Give each JSON batch its own brackets and each CSV batch its header. Once an upload's task succeeds, send the next batch. Merging can continue in the meantime.
+The default limit is **100 MB (100,000,000 bytes) per request after unpacking**. For a larger file, send smaller batches to the same index. Keep whole records together. Give each JSON batch its own brackets and each CSV batch its header. Once an upload's task succeeds, send the next batch. Merging can continue in the meantime.
 
 ## Docker
 
@@ -190,7 +190,7 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 | --- | --- | --- | --- |
 | Indexing and joins | 1 GiB, a budget and no hard limit: the peak can be higher, see below | server | `--max-indexing-memory`, `working_memory` in [write.blood](../index/write.blood), `join_limit` in [merge.blood](../index/merge.blood) |
 | An upload of documents | its longest document and some MB, the rest is a file | upload | `PIECE`, `STEP` and `WINDOW` in [upload.blood](upload.blood) and [source.blood](source.blood) |
-| A packed body that has to be whole | twice the largest body, and at most 4 at a time | server | `UNPACKED` in [serve.blood](serve.blood) |
+| A Brotli body | the unpacked body plus a mapped file for large inputs, at most 4 at a time | server | `UNPACKED` in [serve.blood](serve.blood) |
 | Any other JSON body | 100 MB, **with no limit for all together** | connection | `--http-payload-size-limit` |
 | Answers that a client doesn't take | 1 MiB and one answer | connection | `MUCH` in [serve.blood](serve.blood) |
 | Rows with a word in some fields | 4 MiB | search at once | `MOST_KEPT` in [kept.blood](../index/kept.blood) |
