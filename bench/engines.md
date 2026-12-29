@@ -111,6 +111,6 @@ sic and Meilisearch ran with their defaults, except that they take uploads of an
 | Vespa | `targetHits` for any word | 100 | 10 | Helps it: it looks for no more than are asked for. |
 | Vespa | `ranking.softtimeout.enable` | on | off | Helps the others: it may not stop early and leave records out. |
 
-**When an upload is answered.** sic has each upload on the disk before it answers. Meilisearch writes its list of tasks to the disk first, but not the file with the documents: we watched its system calls during ten uploads. If the power fails in the next moments, it can know of an upload whose documents are gone. It has no setting for that. We didn't look at the others.
+**When an upload is answered.** sic has each upload on the disk before it answers. Meilisearch writes its list of tasks to the disk first, but not the file with the documents: [uploads.md](uploads.md) shows its system calls and how to see them. If the power fails in the next moments, it can know of an upload whose documents are gone. It has no setting for that. We didn't look at the others.
 
 To repeat it: [setup.sh](engines/setup.sh) fetches the engines, [flat.py](engines/flat.py) prepares the files, [run.py](engines/run.py) measures one engine and [table.py](engines/table.py) writes the tables.
