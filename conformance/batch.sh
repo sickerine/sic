@@ -23,7 +23,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 job=${1:-help} seed=${2:-1} began=$SECONDS
-case $job in random) kinds="everything marks federated fields nested stop-words rivals lives long-lives hurried";; large) kinds="sorts distinct";; *) sed -n '2,23p' "$0"; exit 2;; esac
+case $job in random) kinds="everything marks federated fields nested changes stop-words rivals lives long-lives hurried";; large) kinds="sorts distinct";; *) sed -n '2,23p' "$0"; exit 2;; esac
 kinds=${KINDS:-$kinds}
 results=${RESULTS:-${XDG_CACHE_HOME:-$HOME/.cache}/sic-conformance/batch}; mkdir -p "$results"; results=$(cd "$results" && pwd)
 commit=${COMMIT:-$(git rev-parse HEAD 2>/dev/null || grep -xE '[0-9a-f]{40}' .git/HEAD)} || { echo "say with COMMIT which commit this is" >&2; exit 2; }
@@ -69,6 +69,7 @@ compare() {
     federated) more=(--often federation,facetsByIndex,rankingScoreThreshold --skip $far);;
     # Each has some thousand documents, so making a failure small takes long. The others are counted.
     nested) more=(--nested --failures 8 --shrink 5) cases=$((cases / 5 + 1));;
+    changes) more=(--changes --shrink 5) cases=$((cases / 5 + 1));;
     fields) more=(--often attributesToSearchOn,matchingStrategy --skip $far);;
     stop-words) more=(--often stopWords,separatorTokens,nonSeparatorTokens,dictionary --skip $far);;
   esac
