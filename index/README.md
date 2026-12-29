@@ -450,7 +450,8 @@ can skip that work. Merges copy the live vector rows in document order.
 ## Stored documents and shared tables
 
 Each row can be read on its own. A compact list of lengths locates it in the
-segment. On the first substantial write the index learns a document model
+segment. A document may have any fields. If the model hasn't seen them together,
+its record [lists them](../documents/README.md#record-layout). On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model, and so do files of fewer than 512 documents
 each, however many of them go into one segment. From 512 documents
 and 512 KB of them on, `merge` learns one if it may take its time (`full`, and `learn` is `.First`). Then their segments are
