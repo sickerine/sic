@@ -234,7 +234,8 @@ fn Generation.join_memory(st: Generation, i: u64, mixed: bool, passed: [str]) ->
     let b: view Sections = st.files[i].sections
     let s = st.segment(i)
     let rows = p.docs.to_u64()
-    let column = 0u64
+    // Also of a column that only others have, see `Planned`.
+    let column = rows
     s.each_column { _, bytes => column = std.num.max(column, Column.open(bytes).join_cost()) }
     // Number keys keep their ranks and links. Text keys take nothing, unless those that are left might all be numbers.
     let keys = if s.numeric_keys() is .Some(_) { 6 * rows } else if p.removed == 0 && rows > 1024 { 0u64 } else { b.records + 8 * rows }
@@ -550,7 +551,7 @@ fn Generation.compare_part(st: Generation, i: u64, from: u64, to: u64) fails { E
 }
 
 /// How much memory the columns that are joined at the same time may take, or a large one besides what it takes for its size.
-priv fn column_room(memory: u64) -> u64 { std.num.min(join_limit(memory) / 4, 128 << 20) }
+fn column_room(memory: u64) -> u64 { std.num.min(join_limit(memory) / 4, 128 << 20) }
 
 /// How many of the first columns with these costs fit into so much memory together. At least one.
 fn as_many(costs: [u64], room: u64) -> u64 {
@@ -562,50 +563,121 @@ fn as_many(costs: [u64], room: u64) -> u64 {
     n
 }
 
-// Writes the columns in the order of their fields. Small ones are made in memory, as many at a time as there's room for. A large
-// one is written while it's made.
-priv fn Generation.combine_columns(st: Generation, start: u64, end: u64, runs: [Stretch], memory: u64,
+/// A column to join, and what that takes in memory without what it makes, for finding the blocks of its values, and if all of it is
+/// made in memory.
+struct Planned {
+    field: u16
+    entries: u64 = 0
+    values: u64 = 0
+    /// Rows of inputs that have no such column.
+    lacking: u64 = 0
+    join: u64 = 0
+    parts: u64 = 0
+    whole: u64 = 0
+}
+
+/// Counts an input with so many rows and this column, which is empty if it has none.
+fn Planned.add(mut p: Planned, rows: u64, bytes: [u8]) {
+    if bytes.is_empty() { p.lacking += rows; return }
+    let c = Column.open(bytes)
+    p.entries += c.entries
+    p.values += c.values.to_u64()
+    p.join += c.join_cost()
+    p.parts += c.parts_cost()
+    p.whole += c.whole_cost(bytes.len())
+}
+
+/// Counts the rows without the column once all inputs are known, if any has it. The bits for documents that have a value, are marked
+/// or end in an entry are over all rows, so to join these takes a byte each, as with all others. Made whole they take at least a bit
+/// more each, and up to as much as an entry. They can also put the entries of the others into more blocks.
+fn Planned.finish(mut p: Planned) -> bool {
+    if p.values == 0 && p.join == 0 { return false }
+    let n = p.lacking
+    let more = n + 4 * std.num.min(n, p.entries) + 4 * std.num.min(p.entries, p.values * blocks_for(n))
+    p.join += n
+    p.parts += more
+    p.whole += n + more
+    true
+}
+
+/// How many of the first of these columns are made at the same time, at least one, and which of them is written while it's made if
+/// they don't all fit: the most expensive. Those before it are written by then and take nothing any more. No more than `most` is taken
+/// at any time.
+fn beside(columns: [Planned], room: u64, most: u64) -> (u64, Option<u64>) {
+    let (n, large, all, before, whole) = (0u64, 0u64, 0u64, 0u64, true)
+    for i in 0..columns.len() {
+        let (next, ahead) = if columns[i].whole > columns[large].whole { (i, all) } else { (large, before) }
+        let c: view Planned = columns[next]
+        let together = all + columns[i].whole
+        let fits = together <= most
+        let others = together - c.whole
+        if n > 0 && !fits && std.num.max(others, others - ahead + std.num.min(c.parts, room)) + c.join > most { break }
+        n = i + 1
+        large = next
+        before = ahead
+        all = together
+        whole = fits
+    }
+    (n, if whole { .None } else { .Some(large) })
+}
+
+// What there is to join of columns.
+fn Generation.planned(st: Generation, start: u64, end: u64, rows: u64) -> Vec<Planned> fails { Error } {
+    let columns: Vec<Planned> = []
+    for f in 0..st.info.names.len() {
+        let c = Planned { field: f.to_u16() }
+        for i in start..end { c.add(st.info.pieces[i].docs.to_u64(), st.segment(i).column_bytes(c.field) ?? []) }
+        if c.finish() {
+            check_count(c.entries + rows)?
+            columns.push(c)
+        }
+    }
+    columns
+}
+
+/// The most memory that joining columns may take, which `JoinCost.most` counts on.
+fn most_for(columns: [Planned], room: u64) -> u64 {
+    let most = room
+    for c in columns { most = std.num.max(most, room + c.join) }
+    most
+}
+
+// Writes the columns in the order of their fields. Some that follow each other are made at the same time in memory. If
+// they don't fit, only the values of the most expensive one get their places then, and the rest is made while it's written.
+fn Generation.combine_columns(st: Generation, start: u64, end: u64, runs: [Stretch], memory: u64,
     bell: std.sync.WaitFlag, pending: || -> bool, mut out: Output)
     -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
-    let fields: Vec<(u16, u64)> = []
-    for f in 0..st.info.names.len() {
-        let (cost, found) = (0u64, false)
-        for i in start..end {
-            if st.segment(i).column_bytes(f.to_u16()) is .Some(bytes) {
-                cost += Column.open(bytes).whole_cost(bytes.len())
-                found = true
-            }
-        }
-        if found { fields.push((f.to_u16(), cost)) }
-    }
+    let columns = st.planned(start, end, row_count(runs))?
     let list = ColumnList {}
     let next = 0u64
     let room = column_room(memory)
-    while next < fields.len() {
-        if fields[next].1 > room {
-            let field = fields[next].0
-            let column = st.column_merge(start, end, runs, field, bell)
-            check_count(column.entries() + row_count(runs))?
-            let .Some(size) = out.column(move column, room)? else { return .None }
-            list.add(field, size)
-            next += 1
-            continue
-        }
-        let n = as_many([f.1 for f in fields.slice(next, fields.len())], room)
-        let some: Vec<u16> = [f.0 for f in fields.slice(next, next + n)]
-        next += n
-        let columns = std.tasks.par_map_dynamic(some, 1, { field =>
-            let made = Draft {}
-            let column = st.column_merge(start, end, runs, field, bell)
-            let _ = (move column).write(room, mut made) { _ => true }
-            made
+    let most = most_for(columns, room)
+    while next < columns.len() {
+        let (n, large) = beside(columns[next..], room, most)
+        let some: [Planned] = columns[next..next + n]
+        let order: Vec<u64> = [i for i in 0..n]
+        order.sort_by({ a, b => some[b].whole.cmp(some[a].whole) })
+        let made = std.tasks.par_map_dynamic(order, 1, { i =>
+            let column = st.column_merge(start, end, runs, some[i].field, bell)
+            if large == .Some(i) { return (Draft {}, column.numbered()) }
+            let draft = Draft {}
+            let _ = (move column).write(room, mut draft) { _ => true }
+            (draft, .None)
         })
         if pending() { return .None }
-        for i in 0..some.len() {
-            check_entries(columns[i].bytes)?
-            list.add(some[i], columns[i].len())
-            out.write(columns[i].bytes)?
+        for i in 0..n {
+            let k = order.index_of(i) ?? 0
+            if large == .Some(i) {
+                let .Some(numbered) = std.mem.replace(mut made[k].1, .None) else { return .None }
+                let .Some(size) = out.column(st.column_merge(start, end, runs, some[i].field, bell), move numbered, room)? else { return .None }
+                list.add(some[i].field, size)
+            } else {
+                list.add(some[i].field, made[k].0.len())
+                out.write(made[k].0.bytes)?
+                made[k].0 = Draft {}
+            }
         }
+        next += n
     }
     let bytes = std.bytes.Bytes.new()
     list.finish(mut bytes)
@@ -613,7 +685,7 @@ priv fn Generation.combine_columns(st: Generation, start: u64, end: u64, runs: [
     .Some(list.size + bytes.len())
 }
 
-priv fn Generation.column_merge(st: Generation, start: u64, end: u64, runs: [Stretch], field: u16, bell: std.sync.WaitFlag) -> ColumnMerge from { st, runs, bell } {
+fn Generation.column_merge(st: Generation, start: u64, end: u64, runs: [Stretch], field: u16, bell: std.sync.WaitFlag) -> ColumnMerge from { st, runs, bell } {
     let column = ColumnMerge.new(start, end - start, runs, bell)
     for i in start..end {
         if st.segment(i).column_bytes(field) is .Some(bytes) { column.add(i, Column.open(bytes), st.info.pieces[i].removed != 0) }
