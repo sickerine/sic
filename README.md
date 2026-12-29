@@ -699,18 +699,19 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 
 | | without | `english` | `multilingual` |
 |---|---|---|---|
-| 1,000 abstracts on one core | 0.43 s | 58 s (140×) | 37 s (86×) |
-| 1,000 abstracts on eight cores | 0.11 s | 8.2 s (77×) | 5.4 s (51×) |
-| a question | 1.0 ms | 8.4 ms (8×) | 5.5 ms (6×) |
-| a question, nothing in memory yet | 6.9 ms | 47 ms (7×) | 76 ms (11×) |
+| 1,000 abstracts on one core | 0.43 s | 54 s (130×) | 42 s (99×) |
+| 1,000 abstracts on eight cores | 0.08 s | 26 s (330×) | 17 s (210×) |
+| a question | 0.7 ms | 7.5 ms (11×) | 6.0 ms (9×) |
+| a question, nothing in memory yet | 7.1 ms | 49 ms (7×) | 67 ms (9×) |
 | more on disk per document | | 200 bytes | 200 bytes |
 | nDCG@10, words alone | 17.3 | | |
-| nDCG@10, `semanticRatio` 0.5 | | 41.9 (2.4×) | 40.5 (2.3×) |
-| nDCG@10, by meaning alone | | 44.0 (2.5×) | 41.9 (2.4×) |
+| nDCG@10, `semanticRatio` 0.5 | | 42.0 (2.4×) | 40.5 (2.3×) |
+| nDCG@10, by meaning alone | | 44.2 (2.6×) | 42.0 (2.4×) |
 
-- The program is the one that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on, 27 December 2026. It was a trial build, 38d36f27, which today's history doesn't have; its code came in with b2f8019f. The machine's clock ran fast that day, so the times are up to 6% too long. The factors aren't affected. Which version took the 200 bytes per document isn't recorded. Loading: medians of five runs, over 150 abstracts on one core and 1,000 on eight. A question: the median of 100, and of 15 with nothing in memory.
-- [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts take 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight.
-- The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens takes 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
+- **On eight cores it's slower than it should be.** Loading keeps only two threads busy with a model, however many it may use. An older build, 38d36f27, took 8.2 s and 5.4 s on 27 December. We're looking for the cause.
+- sic nightly.1 on 29 December 2026, the program that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on. Loading on one core: medians of ten runs over 150 abstracts, from 51 to 61 s with `english` and from 36 to 56 s with `multilingual`. On eight cores: medians of five runs over 1,000 abstracts. Without a model a load is so short that the factors are rough. A question has `semanticRatio` 0.5: the median of 100, and of 15 with nothing in memory. With a model a document takes 185 to 223 bytes more, depending on the set.
+- [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts took 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight. That was on 27 December with the older build, as were the times in the next line.
+- The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens took 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
 - `documentTemplateMaxBytes` is 400 unless you set it, as in Meilisearch: about 100 tokens, so a third of the time, and most of an abstract isn't read. `english` reads at most 512 tokens and `multilingual` 8,192.
 - Of the 200 bytes, 72 are read to find documents and 100 more for the best 200 of them. The rest is overhead.
 - nDCG@10 goes from 0 to 100 and is the mean over four public sets of questions with judged papers. The words are ranked by Meilisearch's rules, which want most words of a question to be there. [embed/quality.md](embed/quality.md) has every set, other languages and larger collections.
