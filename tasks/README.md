@@ -125,7 +125,8 @@ own sync failed may be done nevertheless.
 `Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
 The indexes that were open then are read through and compared with their checksums, see [doubts.blood](doubts.blood). A file
 that was found right isn't read again for an hour, so damage that comes after that is noticed by the next merge, after an hour or
-after a restart of the machine. Searches compare nothing.
+after a restart of the machine. Searches compare nothing. If the server breaks down again before that reading is over, whoever
+wants the index waits for it, and so do the tasks behind one for that index, also those of other indexes.
 
 ## Webhooks and exports
 
