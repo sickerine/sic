@@ -48,6 +48,13 @@ def children_in(folder):
     return subprocess.run(["pgrep", "-f", f"^[^ ]* --kept.*{folder}/data"], stdout=subprocess.DEVNULL).returncode == 0
 
 
+def wait_for(done, what):
+    until = time.monotonic() + PATIENCE
+    while not done():
+        assert time.monotonic() < until, what
+        time.sleep(0.005)
+
+
 def ends(what, process, tell, code):
     """Tells it, and checks that both processes end in time, with this code."""
     child = child_of(process)
@@ -110,12 +117,12 @@ def broken_down(binary, folder):
         print(f"{what}: {'goes on after' if lasts else 'ended after'} {times} breakdowns")
 
 
-def start(binary, folder, *options):
+def start(binary, folder, *options, **how):
     """A server that can't answer yet, or not in plain HTTP."""
     port = free_port()
     command = [str(binary), "--http-addr", f"127.0.0.1:{port}", "--no-analytics", "--db-path", f"{folder}/data", *options]
     with open(f"{folder}/log", "ab") as log:
-        return port, spawn(command, stdout=log, stderr=log)
+        return port, spawn(command, stdout=log, stderr=log, **how)
 
 
 def make_papers(folder):
@@ -126,6 +133,33 @@ def make_papers(folder):
                     "-addext", "subjectAltName=DNS:localhost"], check=True, stderr=subprocess.DEVNULL)
     os.mkfifo(pipe)
     return chain, key, pipe
+
+
+def told_together(binary, folder):
+    """A signal to a whole group reaches both processes, and the parent passes its own on. That's not somebody who asks again."""
+    for name, sent, code in ("INT", signal.SIGINT, 130), ("TERM", signal.SIGTERM, 0), ("HUP", signal.SIGHUP, 129):
+        home = tempfile.mkdtemp(dir=folder)
+        port, process = start(binary, home, start_new_session=True)
+        assert answer(process, port, time.monotonic() + PATIENCE), "didn't start"
+        child = child_of(process)
+        # The last thing it writes goes nowhere, so that it can't end in order.
+        os.mkfifo(f"{home}/data/attempt.new")
+        os.killpg(process.pid, sent)
+        time.sleep(0.5)
+        assert runs(child), f"{name} to the group: ended at once, and not in order"
+        began = time.monotonic()
+        ends(f"{name} to the group, and once more after half a second", process, lambda _: process.send_signal(sent), code)
+        assert time.monotonic() - began < 2, f"{name}: a second one didn't end it at once"
+    home = tempfile.mkdtemp(dir=folder)
+    port, process = start(binary, home, start_new_session=True, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+    assert answer(process, port, time.monotonic() + PATIENCE), "didn't start"
+    child = child_of(process)
+    os.killpg(process.pid, signal.SIGHUP)
+    time.sleep(0.5)
+    assert runs(child), "one that's to outlive its terminal has ended with it"
+    os.kill(child, signal.SIGKILL)
+    wait_for(lambda: process.poll() is not None or child_of(process) != child, "one that has outlived its terminal isn't started again")
+    ends("TERM to one that has outlived its terminal", process, lambda _: process.terminate(), 0)
 
 
 def unreadable_key(binary, folder):
@@ -298,6 +332,6 @@ if __name__ == "__main__":
     binary = os.path.abspath(options.server)
     print("seed", options.seed)
     with tempfile.TemporaryDirectory() as root:
-        for check in unreadable_key, opening_one, one_with_tls, open_servers, broken_down:
+        for check in unreadable_key, opening_one, one_with_tls, open_servers, told_together, broken_down:
             check(binary, tempfile.mkdtemp(dir=root))
         long_starts(binary, root, options.seed, options.older and os.path.abspath(options.older), options.documents)
