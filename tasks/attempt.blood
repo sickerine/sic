@@ -3,8 +3,12 @@ namespace sic.tasks
 // A task that kills the server must not do so at every start. The file `attempt` tells which tasks
 // the current batch has, so that a start knows what the last run died with. A batch that the server
 // broke down with twice is taken apart, and a task that it broke down with twice, or once more alone, fails. The
-// file isn't synced: a power cut may lose it, and no task is to blame for that. Nor is one to blame if
-// somebody killed the server, so only a start that's told of a breakdown counts.
+// file isn't synced: a power cut may lose it, and no task is to blame for that.
+//
+// Only a start that's told of a breakdown counts one. If the whole server was killed, nobody knows whether the batch is to blame,
+// as with one that takes more memory than there is, or somebody else. So the file also counts for each task how often it was begun,
+// before the work on it begins, and an end in order takes that back. Tasks that were begun three times in vain are done one at a
+// time, and one that was begun three more times fails. If the batch gets further than ever before, that starts afresh.
 //
 // The file also tells up to where the log was safe then. A log that ends before that was cut short, or is an old copy.
 // And it tells how long the log was if the server was stopped while it had nothing to do and the disk had taken everything.
@@ -16,8 +20,10 @@ struct Attempt {
     doing: Vec<u32> = []
     /// How often the server has broken down with them.
     deaths: u64 = 0
-    /// Tasks that are to be done one at a time, as runs.
-    apart: Vec<u32> = []
+    /// How far they've come at most, see [[Course]], or 0 if that isn't known.
+    far: u32 = 0
+    /// Which of the tasks that aren't over were begun how often. Those of the current batch are the last.
+    begun: Vec<Begun> = []
     /// Up to where the log was safe.
     safe: u64 = 0
     /// How long the log was when the server was stopped in a pause, or 0.
@@ -29,8 +35,20 @@ struct Attempt {
     boot: str = ""
 }
 
+/// Tasks, as runs, and how often a server has begun them that ended neither them nor itself in order. Each task is only in one.
+@derive(std.Json)
+struct Begun {
+    tasks: Vec<u32> = []
+    times: u64 = 0
+    /// Whether they're done one at a time because the server broke down with their batch.
+    apart: bool = false
+}
+
 /// How often the server may break down with the same tasks before something is done about it.
 priv const DEATHS: u64 = 2
+
+/// How often a task may be begun in vain before it's done alone, and then once more before it fails.
+priv const TIMES: u64 = 3
 
 fn Options.attempt_path(o: Options) -> str { "${o.dir}/attempt" }
 
@@ -55,13 +73,41 @@ fn Options.last_attempt(o: Options) -> Attempt needs { std.sys.Fs } {
     std.json.decode<Attempt>(std.text.from_utf8_slice(bytes[from..to]) ?? return Attempt {}) ?? Attempt {}
 }
 
-/// Notes that nothing is left to do, unless there is.
+/// Takes back that this process has begun its batch, and forgets the tasks that are over. What was counted before that stays.
+priv fn Busy.unbegin(mut b: Busy, queue: Shared<Mutex<Queue>>) {
+    let n: u64 = b.attempt.begun.len()
+    for i in n - b.began..n { b.attempt.begun[i].times -= 1 }
+    b.began = 0
+    b.attempt.forget([], queue)
+}
+
+/// Forgets what doesn't count, the tasks that are over, and those in some runs.
+priv fn Attempt.forget(mut a: Attempt, runs: [u32], queue: Shared<Mutex<Queue>>) {
+    a.begun.retain { x => x.times > 0 || x.apart }
+    if a.begun.is_empty() { return }
+    Shared.with_mutex(queue) { mut q => for x in mut a.begun { x.tasks = runs_of([u for u in q.still_open(x.tasks) if !in_runs(runs, u)]) } }
+    a.begun.retain { x => !x.tasks.is_empty() }
+}
+
+/// Puts what's known of some tasks last, apart from the others, and tells in how many parts. None of them is missing there.
+priv fn Attempt.single_out(mut a: Attempt, uids: [u32], queue: Shared<Mutex<Queue>>) -> u64 {
+    let mine: Vec<Begun> = [Begun { tasks: runs_of([u for u in uids if in_runs(x.tasks, u)]), times: x.times, apart: x.apart } for x in a.begun]
+    mine.push(Begun { tasks: runs_of([u for u in uids if !a.begun.any({ x => in_runs(x.tasks, u) })]) })
+    mine.retain { x => !x.tasks.is_empty() }
+    a.forget(runs_of(uids), queue)
+    let n: u64 = mine.len()
+    a.begun.append_move(move mine)
+    n
+}
+
+/// Notes that the server ends in order, and whether nothing is left to do.
 fn Engine.note_stop(e: Engine) needs { std.sys.Fs } {
-    if !(Shared.with_mutex(e.shelf) { mut s => s.is_settled() }) { return }
+    let settled: bool = Shared.with_mutex(e.shelf) { mut s => s.is_settled() }
     let end: u64 = e.ledger.size().0
     Shared.with_mutex(e.busy) { mut b =>
-        if b.rewrites > 0 { return }
-        b.attempt.stopped = end
+        b.unbegin(e.ledger.queue)
+        // While the log is written anew its length means nothing.
+        if settled && b.rewrites == 0 { b.attempt.stopped = end }
         e.options.save(b.attempt)
     }
 }
@@ -92,17 +138,19 @@ fn Engine.look_back(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
         Shared.with_mutex(e.busy) { mut b => b.refused = .Some(t) }
     }
     let a: Attempt = e.options.last_attempt()
-    let (doing, apart) = Shared.with_mutex(e.ledger.queue) { mut q => (q.still_open(a.doing), q.still_open(a.apart)) }
+    let doing: Vec<u32> = Shared.with_mutex(e.ledger.queue) { mut q => q.still_open(a.doing) }
     if doing.len() == 0 { a.deaths = 0 } else if e.options.broke_down { a.deaths += 1 }
-    if a.deaths >= DEATHS {
-        apart.append_copy(doing)
-        apart.sort()
-        apart.dedup()
-    }
     a.doing = runs_of(doing)
-    a.apart = runs_of(apart)
     a.recall(e.options.boot())
-    let open: Vec<u32> = Shared.with_mutex(e.marks) { mut m => std.mem.take(mut m.left) }
+    let (open, far): (Vec<u32>, u32) = Shared.with_mutex(e.marks) { mut m => (std.mem.take(mut m.left), m.far) }
+    let further: bool = a.far > 0 && far > a.far
+    a.far = std.num.max(a.far, far)
+    let parts: u64 = a.single_out(doing, e.ledger.queue)
+    for i in a.begun.len() - parts..a.begun.len() {
+        if a.deaths >= DEATHS { a.begun[i].apart = true }
+        if further { a.begun[i].times = if a.begun[i].times >= TIMES { TIMES } else { 0 } }
+    }
+    a.forget([], e.ledger.queue)
     let doubts = doubts_after(a.doubts, open, e.options.broke_down)
     // From now on a sync may fail again.
     a.stopped = 0
@@ -112,37 +160,69 @@ fn Engine.look_back(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     e.doubt { mut all => all = [d.clone() for d in doubts if there.contains(d.dir)] }
 }
 
-/// Those of some tasks that aren't over.
-priv fn Queue.still_open(q: Queue, runs: [u32]) -> Vec<u32> { [u for u in q.open if in_runs(runs, u)] }
+/// Those of some tasks that aren't over. Mostly they're the first in the queue, and none is looked at behind the last.
+priv fn Queue.still_open(q: Queue, runs: [u32]) -> Vec<u32> {
+    let (out, at): (Vec<u32>, u64) = ([], 0)
+    for u in q.open {
+        while at < runs.len() && runs[at + 1] < u { at += 2 }
+        if at == runs.len() { break }
+        if runs[at] <= u { out.push(u) }
+    }
+    out
+}
 
-/// Writes down that a group is begun. Tells whether it's a task that the server has broken down with too often.
-fn Engine.note(e: Engine, uids: [u32]) -> bool needs { std.sys.Fs } fails { Error } {
+/// Counts for each of some tasks that it's begun once more.
+priv fn Busy.begin(mut b: Busy, uids: [u32], queue: Shared<Mutex<Queue>>) {
+    b.began = b.attempt.single_out(uids, queue)
+    let n: u64 = b.attempt.begun.len()
+    for i in n - b.began..n { b.attempt.begun[i].times += 1 }
+}
+
+/// What the owner of a task is told that the server was killed with too often.
+priv fn Queue.killed_with(q: Queue, uid: u32) -> str {
+    let kind: Option<Kind> = match q.find(uid) { .Some(i) => .Some(q.rows[i].kind), .None => .None }
+    let (left, parts): (str, str) = match kind {
+        .Some(.Addition | .Edition) => (" Nothing of it was stored.", ", or send the task in smaller parts"),
+        .Some(.Export) => (" The other server may have a part of it.", ""),
+        _ => ("", ""),
+    }
+    "The server was killed ${2 * TIMES} times while it worked on this task, so it isn't tried again.$left It can be sent again. If the server ran out of memory, give it more$parts."
+}
+
+/// Writes down that a group is begun. If it's a task that the server has broken down or was killed with too often, this tells what
+/// its owner is to know.
+fn Engine.note(e: Engine, uids: [u32]) -> Option<str> needs { std.sys.Fs } fails { Error } {
     Shared.with_mutex(e.busy) { mut b =>
         if b.over { fail aborted() }
+        b.unbegin(e.ledger.queue)
         let deaths: u64 = 0
         for u in uids { if in_runs(b.attempt.doing, u) { deaths = b.attempt.deaths } }
         let one: bool = uids.len() == 1
-        if one && deaths >= DEATHS && b.attempt.doing == runs_of(uids) { return true }
+        if one && deaths >= DEATHS && b.attempt.doing == runs_of(uids) { return .Some("An unexpected crash occurred when processing the task: the server stopped every time it was tried") }
+        if one && b.attempt.begun.any({ x => x.times >= 2 * TIMES && in_runs(x.tasks, uids[0]) }) {
+            return .Some(Shared.with_mutex(e.ledger.queue) { mut q => q.killed_with(uids[0]) })
+        }
         // Alone, a task of a batch that was taken apart has one more try.
-        if one && in_runs(b.attempt.apart, uids[0]) { deaths = DEATHS - 1 }
+        if one && b.attempt.begun.any({ x => x.apart && in_runs(x.tasks, uids[0]) }) { deaths = DEATHS - 1 }
+        if b.attempt.doing != runs_of(uids) { b.attempt.far = 0 }
         b.attempt.doing = runs_of(uids)
         b.attempt.deaths = deaths
+        b.begin(uids, e.ledger.queue)
         b.attempt.safe = if b.rewrites > 0 { 0 } else { Shared.with_mutex(e.ledger.queue) { mut q => q.log.safe } }
         e.options.save(b.attempt)
-        false
+        .None
     }
 }
 
-/// How many tasks may be done at a time for now, if that's limited.
+/// How many tasks may be done at a time for now, if that's limited. This is asked once the batch before is over, or was given up.
 fn Engine.at_a_time(e: Engine) -> Option<u64> {
-    let (apart, parted, most): (Vec<u32>, Vec<u32>, u64) = Shared.with_mutex(e.busy) { mut b => (b.attempt.apart.clone(), b.parted.clone(), b.most) }
-    if apart.len() == 0 && parted.len() == 0 { return .None }
-    let (one, some): (bool, bool) = Shared.with_mutex(e.ledger.queue) { mut q => (q.still_open(apart).len() > 0, q.still_open(parted).len() > 0) }
-    if one { return .Some(1) }
-    if some { return .Some(most) }
-    Shared.with_mutex(e.busy) { mut b =>
-        b.attempt.apart = []
-        b.parted = []
+    let (one, parted, most): (bool, Vec<u32>, u64) = Shared.with_mutex(e.busy) { mut b =>
+        b.unbegin(e.ledger.queue)
+        (b.attempt.begun.any({ x => x.apart || x.times >= TIMES }), b.parted.clone(), b.most)
     }
+    if one { return .Some(1) }
+    if parted.is_empty() { return .None }
+    if (Shared.with_mutex(e.ledger.queue) { mut q => q.still_open(parted).len() }) > 0 { return .Some(most) }
+    Shared.with_mutex(e.busy) { mut b => b.parted = [] }
     .None
 }
