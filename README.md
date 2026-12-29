@@ -466,6 +466,16 @@ Looking for values of a field with `/facet-search`, here for authors by what's t
 | nothing | 43.4 | **18.7** | 453 | **35.9** |
 <!-- end -->
 
+<!-- fetch -->
+Returning stored documents over HTTP, on one local connection and one request at a time: 100,000 papers with 8,716 bytes of JSON each on average. sic 0.1.0-nightly.1 and Meilisearch 1.60.1, 2026-12-29, on 4 cores with 8 GB of memory, files in memory. Medians of 5 rounds in turns. Both give the same documents, but Meilisearch changes the last digit of some long numbers.
+
+| milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
+|---|---:|---:|---:|---:|
+| one paper by its ID | 0.72 | **0.26** | 1.01 | **0.37** |
+| 1,000 whole papers | 261 | **21.0** | 294 | **27.6** |
+| 1,000 papers, three fields of each | 4.07 | **2.31** | 4.96 | **2.86** |
+<!-- end -->
+
 ### Other engines, 31,944 movies
 
 16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory, 26 and 27 December 2026.
