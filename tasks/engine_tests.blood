@@ -313,6 +313,129 @@ priv fn idle(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.
     let quiet = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move quiet)
     e.rest(quiet) { _ => true }
+    if e.has_spare_log() { e.shorten_log(quiet) }
+}
+
+priv fn close_index(e: Engine, dir: u32) { Shared.with_mutex(e.shelf) { mut s => if s.numbers().find_index({ n => n == dir }) is .Some(i) { s.remove(i) } } }
+
+test "a pause leaves of the log what counts, once, and makes only indexes safe that are open" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bell = std.sync.WaitFlag.new()
+    // The settings of an index stay in the log. If they're large, a new one hardly gets shorter than the old one.
+    for large in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data" }
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            if large { let _ = e.enqueue(.Configure { index: "films", settings: object_of([("stopWords", texts(["${rng.next()}" for _ in 0..40_000]))]), reset: false, new_index: true }, .None)? }
+            send(e, "films", 0, "word")?
+            while e.step()? { }
+            e.shorten_log(bell)
+            assert !e.has_spare_log()
+            let least: u64 = e.ledger.size().0
+            assert (least > TRIFLE) == large
+            // An index that's closed keeps its commits in the log, also if they're more than would be worth a new one.
+            send(e, "books", 0, std.text.join(["${rng.next()}" for _ in 0..9000], " "))?
+            while e.step()? { }
+            let books: u32 = (e.entry("books") ?? fail index_missing("books")).dir
+            close_index(e, books)
+            let kept: u64 = Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size(.Some([books])) }
+            assert kept > TRIFLE && !e.has_spare_log()
+            let count: u64 = 1
+            while !e.has_spare_log() {
+                assert count < 100
+                send(e, "films", count, std.text.join(["${rng.next()}" for _ in 0..1000 + rng.below(2000)], " "))?
+                while e.step()? { }
+                count += 1
+            }
+            let before: u64 = e.ledger.size().0
+            let (films, others) = (all_texts(e, "films")?, all_texts(e, "books")?)
+            close_index(e, books)
+            // Whoever sends something doesn't wait for it.
+            let rung = Shared.with_mutex(e.ledger.queue) { mut q => q.bell.share() }
+            Shared.with_mutex(e.ledger.queue) { mut q => q.tell([]) }
+            rung.with { f => e.shorten_log(f) }
+            Shared.release_with(move rung) { move f => std.sync.WaitFlag.close(move f) }
+            assert e.ledger.size().0 == before && e.has_spare_log()
+            e.shorten_log(bell)
+            assert !e.has_spare_log()
+            assert e.ledger.size().0 < least + kept + (64 << 10)
+            assert Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size() } == kept
+            assert !is_there("/data/log.new") && !is_there("/data/indexes/$books/manifest")
+            // Whoever comes next has as much room for a full disk as before.
+            assert std.sys.Fs.stat("/data/log")?.len >= e.ledger.size().0 + KEPT
+            let next = Engine.open(options)?
+            defer Engine.close(move next)
+            assert films.len() == count && others.len() == 1
+            assert all_texts(e, "films")? == films && all_texts(e, "books")? == others
+            assert all_texts(next, "films")? == films && all_texts(next, "books")? == others
+        }
+    }
+}
+
+/// Reads the catalog whenever something is made safe, as a search does that comes at that moment.
+priv layer Searching(catalog: Shared<Mutex<Catalog>>, times: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let known: u64 = Shared.with_mutex(catalog) { mut c => c.names().len() }
+        Shared.with_mutex(times) { mut n => n += known }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a pause leaves searches alone while it writes the log anew" {
+    let times: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    defer Shared.release_mutex(move times)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "word")?
+        while e.step()? { }
+        let catalog = e.ledger.catalog.share()
+        defer Shared.release_mutex_with(move catalog) { move _ => () }
+        // If the catalog were locked meanwhile, this would never end.
+        provide { Searching(catalog, times) } { e.rewrite_log()? }
+        assert Shared.with_mutex(times) { mut n => n } > 1
+        assert all_texts(e, "films")? == ["word"]
+    }
+}
+
+test "a pause leaves the old log if there's no room for a new one, and it's tried again after a minute" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bell = std.sync.WaitFlag.new()
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let count: u64 = 0
+        while !e.has_spare_log() {
+            assert count < 100
+            send(e, "films", count, std.text.join(["${rng.next()}" for _ in 0..1000 + rng.below(2000)], " "))?
+            while e.step()? { }
+            count += 1
+        }
+        e.settle_index((e.entry("films") ?? fail index_missing("films")).dir)?
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        // A log without the room that it keeps for a full disk would fit, too.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + rng.below(KEPT) })
+        let before: u64 = e.ledger.size().0
+        e.shorten_log(bell)
+        assert e.ledger.size().0 >= before
+        assert !is_there("/data/log.new")
+        assert !e.has_spare_log()
+        // Segments of indexes may be merged meanwhile.
+        assert !e.crowded() && !e.lacks_room(.Some(0))
+        std.sys.Clock.sleep(std.time.seconds(61))
+        assert e.has_spare_log()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        e.shorten_log(bell)
+        assert !e.has_spare_log() && e.ledger.size().0 < TRIFLE
+        std.sim.Disk.crash(rng.next())
+        let next = Engine.open(options)?
+        defer Engine.close(move next)
+        assert all_texts(next, "films")?.len() == count
+    }
 }
 
 test "an index that's opened wakes a worker that sleeps, and no other" {
@@ -1161,6 +1284,7 @@ test "on a full disk every batch ends, however little room is left, and an index
 test "on a full disk no batch waits for a join that the log has no room for" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let waited: u64 = 0
+    let bell = std.sync.WaitFlag.new()
     // Tasks about an index with a long name take more room than how they end does.
     let books: str = "books".repeat(60)
     // What comes next is a batch about another index, one that finds nothing to do in the same, or one that writes to it.
@@ -1192,7 +1316,7 @@ test "on a full disk no batch waits for a join that the log has no room for" (se
                     let gone: u32 = e.next_uid()
                     let _ = e.enqueue(.DropIndex { index: books.clone() }, .None)?
                     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + extra })
-                    idle(e)
+                    e.rest(bell) { _ => true }
                     if (Shared.with_mutex(e.ledger.queue) { mut q => q.commits.new.any({ x => !x.1.is_empty() }) }) { waited += 1 }
                     let why: str = work_off(e)
                     if why != "" { why = "$way with $extra; log ${e.ledger.size().0}: $why" }
