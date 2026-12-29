@@ -28,7 +28,9 @@ struct Least {
     // Whether a field can begin like the query at all.
     opens: bool = true
     // The places of each term in the rows of a window, in order: 16 bits for which row it is, 32 for the offset and 16 for the word.
+    // And where those of each row end.
     places: Vec<Vec<u64>> = []
+    ends: Vec<Vec<u32>> = []
     // Those of the row that's looked at.
     from: Vec<u64> = []
     to: Vec<u64> = []
@@ -40,8 +42,9 @@ struct Least {
     // document has as it was typed.
     whole: u32 = 0
     typing: u64 = 0
-    // The rows that the places are of, and of how many terms they were read.
+    // The rows that the places are of, the first document of their window, and of how many terms they were read.
     rows: Vec<u64> = []
+    window: u32 = 0
     read: u64 = 0
     before: Vec<u64> = []
     after: Vec<u64> = []
@@ -70,6 +73,7 @@ fn Least.new(p: Plan, literal: Literal, settings: Settings, order: [str], start:
         x.spots.push(spot)
         for at in 0..64 { x.costs.push(position_cost(t, at).to_u8()) }
         x.places.push([])
+        x.ends.push([])
         x.from.push(0)
         x.to.push(0)
     }
@@ -77,12 +81,15 @@ fn Least.new(p: Plan, literal: Literal, settings: Settings, order: [str], start:
     x
 }
 
-/// Leaves the rows that can still come before the last hit of a full page, going by the first `count` words. If it goes `on` after fewer
-/// words of the same rows, those aren't read again. False if stopped.
-fn Least.keep(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, count: u64, on: bool, last: Candidate, start: u64, stop: () -> bool, mut bits: Vec<u64>) -> bool {
-    if !on { x.read = 0; x.rows = bits.clone() }
-    let rows = std.mem.replace(mut x.rows, [])
-    let rank = row_numbers(rows)
+// Reads the places of the first `count` words in these rows, if they aren't there yet. After fewer words the others are only read in the
+// rows that are left. False if stopped.
+priv fn Least.load(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], count: u64, stop: () -> bool) -> bool {
+    let known = x.read != 0 && x.window == w.start
+    for j in 0..bits.len { if known && bits[j] & ~x.rows[j] != 0 { known = false } }
+    if !known { x.read = 0; x.window = w.start; x.rows = bits.to_vec() }
+    if x.read >= count { return true }
+    let rank = row_numbers(x.rows)
+    let size = row_count(x.rows)
     for i in x.read..count {
         let list = std.mem.replace(mut x.places[i], [])
         list.clear()
@@ -92,52 +99,97 @@ fn Least.keep(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Wind
             let doc = std.u32.MAX
             let row = 0u64
             let done = p.cursors[word].combined(disk, w, bits, stop) { id, at =>
-                if id != doc { doc = id; row = (row_number(rank, rows, (id - w.start).to_u64()) << 48) | word }
+                if id != doc { doc = id; row = (row_number(rank, x.rows, (id - w.start).to_u64()) << 48) | word }
                 let place = row | (at.to_u64() << 16)
                 if place < end { sorted = false }
                 end = place
                 list.push(place)
             }
-            if !done { return false }
+            if !done { x.read = 0; return false }
         }
         if !sorted { list.sort_unstable() }
+        let ends = std.mem.replace(mut x.ends[i], [])
+        ends.clear()
+        for n in 0..list.len() {
+            let row = list[n] >> 48
+            while ends.len() < row { ends.push(n.to_u32()) }
+        }
+        while ends.len() < size { ends.push(list.len().to_u32()) }
         x.places[i] = list
+        x.ends[i] = ends
     }
     x.read = count
-    for i in 0..count { x.to[i] = 0 }
+    // Then the places of other rows aren't all there.
+    for j in 0..bits.len { if bits[j] != x.rows[j] { x.window = std.u32.MAX } }
+    true
+}
+
+// Goes to the places of a row.
+@inline
+priv fn Least.turn(mut x: Least, row: u64, count: u64) {
+    for i in 0..count {
+        x.from[i] = if row == 0 { 0 } else { x.ends[i][row - 1].to_u64() }
+        x.to[i] = x.ends[i][row].to_u64()
+    }
+}
+
+/// Leaves the rows that can still come before the last hit of a full page, going by the first `count` words. False if stopped.
+fn Least.keep(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, count: u64, last: Candidate, start: u64, stop: () -> bool, mut bits: Vec<u64>) -> bool {
+    if !x.load(p, disk, w, bits, count, stop) { return false }
     let row = 0u64
-    for j in 0..rows.len() {
-        let mask = rows[j]
+    for j in 0..x.rows.len() {
+        let (first, mask) = (row, bits[j])
+        row += x.rows[j].popcount()
         while mask != 0 {
             let bit = mask.trailing_zeros()
             mask &= mask - 1
-            for i in 0..count {
-                let list: view Vec<u64> = x.places[i]
-                let n = x.to[i]
-                x.from[i] = n
-                while n < list.len() && list[n] >> 48 == row { n += 1 }
-                x.to[i] = n
-            }
-            row += 1
-            if bits[j] & (1u64 << bit) != 0 && !x.may_beat(p, disk, w.start + (j * 64 + bit).to_u32(), count, last, start) { bits[j] &= ~(1u64 << bit) }
+            x.turn(first + (x.rows[j] & ((1u64 << bit) - 1)).popcount(), count)
+            if !x.may_beat(p, disk, w.start + (j * 64 + bit).to_u32(), count, last, start) { bits[j] &= ~(1u64 << bit) }
         }
     }
-    x.rows = rows
     true
+}
+
+/// Leaves the rows whose words may all be side by side and gives the others. None if stopped.
+fn Least.beside(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, stop: () -> bool, mut bits: Vec<u64>) -> Option<Vec<u64>> {
+    if !x.load(p, disk, w, bits, p.count, stop) { return .None }
+    let others = Vec.filled<u64>(bits.len(), 0)
+    let row = 0u64
+    for j in 0..x.rows.len() {
+        let (first, mask) = (row, bits[j])
+        row += x.rows[j].popcount()
+        while mask != 0 {
+            let bit = mask.trailing_zeros()
+            mask &= mask - 1
+            x.turn(first + (x.rows[j] & ((1u64 << bit) - 1)).popcount(), p.count)
+            if x.nearness(p, p.count, 0).0 != 0 { others[j] |= 1u64 << bit }
+        }
+        bits[j] &= ~others[j]
+    }
+    .Some(others)
+}
+
+// What nearness costs at the least, as if the fields were one, which can only make words nearer. More than the limit if it's over that.
+// And what it can cost at the most.
+priv fn Least.nearness(x: Least, p: Plan, count: u64, limit: u64) -> (u64, u64) {
+    let (sum, most) = (0u64, 0u64)
+    for i in 1..count {
+        if p.terms[i - 1].end != p.terms[i].start { continue }
+        most += 3
+        if sum <= limit { sum += nearest(x.places[i - 1][x.from[i - 1]..x.to[i - 1]], x.places[i][x.from[i]..x.to[i]]) }
+    }
+    (sum, most)
 }
 
 // Whether the rules leave the document a chance.
 priv fn Least.may_beat(mut x: Least, p: Plan, disk: sic.index.Snapshot, doc: u32, count: u64, last: Candidate, start: u64) -> bool {
     let limit = last.costs[start].to_u64()
-    // As if the fields were one, which can only make words nearer.
-    let (sum, most) = (0u64, 0u64)
-    for i in 1..count {
-        if p.terms[i - 1].end != p.terms[i].start { continue }
-        most += 3
-        sum += nearest(x.places[i - 1][x.from[i - 1]..x.to[i - 1]], x.places[i][x.from[i]..x.to[i]])
-        if sum > limit { return false }
-    }
-    disk.borders(doc, mut x.starts, mut x.sizes)
+    let (sum, most) = x.nearness(p, count, limit)
+    if sum > limit { return false }
+    // Fields behind the last place don't matter.
+    let until = 0u64
+    for i in 0..count { if x.to[i] > x.from[i] { until = std.num.max(until, (x.places[i][x.to[i] - 1] >> 16) & 0xffffffff) } }
+    disk.borders(doc, until.to_u32(), mut x.starts, mut x.sizes)
     let tie = sum == limit
     if tie && !x.wins(p, doc, count, last, start) { return false }
     if sum < most {
