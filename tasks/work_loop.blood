@@ -60,7 +60,7 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
             bell.with { f =>
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
                 e.tidy_up(f, room)
-                if e.has_spare_log() && !f.wait_timeout(QUIET) { e.shorten_log(f) }
+                if e.has_spare_log() && !f.wait_timeout(e.quiet()) { e.shorten_log(f) }
                 quiet = e.sleep(f, room, quiet)
             }
         }
@@ -531,6 +531,11 @@ priv const SLACK: u64 = 16 << 20
 priv const TRIFLE: u64 = 256 << 10
 priv const QUIET: u64 = 5_000_000_000
 
+/// How long a pause has to last for it. Each time a task came before the new log was there it's twice as long, up to about five
+/// minutes, or tasks that come just then again and again would each cost most of a log. Once more than [[SLACK]] is dead, the log
+/// is written anew after a batch, and that isn't given up.
+fn Engine.quiet(e: Engine) -> u64 { QUIET << std.num.min(Shared.with_mutex(e.busy) { mut b => b.gave_way }, 6) }
+
 /// Stands for the log among the indexes that there was no room for.
 priv const THE_LOG: u32 = 0xffff_ffff
 
@@ -543,7 +548,7 @@ fn Engine.has_spare_log(e: Engine) -> bool needs { std.sys.Clock } {
 }
 
 /// Makes the open indexes safe without the log, and writes it anew. The others would have to be opened for it, so the new
-/// one has their commits too.
+/// one has their commits too. A task that comes doesn't wait for that: the old log is still whole.
 fn Engine.shorten_log(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.Log } {
     let open: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
     for dir in open {
@@ -555,13 +560,14 @@ fn Engine.shorten_log(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, st
         }
     }
     if bell.is_set() { return }
-    if (try e.rewrite_log(KEPT)) is .Err(x) { e.leave_the_log(x) }
+    if (try e.rewrite_log_unless(KEPT) { => bell.is_set() }) is .Err(x) {
+        if x.code == "aborted" { return Shared.with_mutex(e.busy) { mut b => b.gave_way += 1 } }
+        e.leave_the_log(x)
+    }
 }
 
 /// Notes that the log couldn't be written anew. If it's damaged it stays so, and each try reads all up to there while tasks wait.
 priv fn Engine.leave_the_log(e: Engine, x: Error) needs { std.sys.Fs, std.sys.Clock, std.Log } {
-    // The old one still has everything, and what there is of the new one takes room.
-    let _ = try std.sys.Fs.remove("${e.options.dir}/log.new")
     std.Log.error("Writing the log anew: ${x.message}")
     let t: u64 = std.sys.Clock.now()
     Shared.with_mutex(e.busy) { mut b => b.no_room.all.push((THE_LOG, t + AGAIN)) }
@@ -694,7 +700,7 @@ priv fn Engine.has_rules(e: Engine) -> bool { Shared.with_mutex(e.ledger.catalog
 
 /// Does what the tasks of a group ask for, unless the server has died of it too often.
 priv fn Engine.attempt(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
-    if e.note(g.uids)? { fail internal("An unexpected crash occurred when processing the task: the server stopped every time it was tried") }
+    if e.note(g.uids)? is .Some(why) { fail internal(why) }
     e.carry_out(g, mut r)?
 }
 
@@ -839,8 +845,8 @@ fn write_filled(store: sic.index.Store, batch: sic.index.Batch, settings: std.js
 
 priv fn Engine.lenient(e: Engine) -> Lenient { if e.features().ignore_embedder_failure { Lenient { texts: true, vectors: true } } else { e.options.lenient } }
 
-/// Writes to an index and notes what's in it now.
-priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch, entry: Entry, settings: std.json.Value, mut r: Result, logged: Map<str, u32> = Map.new()) -> sic.index.Change needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { Error } {
+/// Writes to an index and notes what's in it now. Documents to load are `logged`, or in files that have so many bytes of them.
+priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch, entry: Entry, settings: std.json.Value, mut r: Result, logged: Map<str, u32> = Map.new(), filed: u64 = 0) -> sic.index.Change needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { Error } {
     e.go_on()?
     let before: u64 = e.stored_before(entry, store)?
     let (read, sampled) = (Shared.new_mutex(Stored {}), Shared.new_mutex(Stored {}))
@@ -848,7 +854,9 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
     defer Shared.release_mutex_with(move sampled) { move _ => () }
     let queue = e.ledger.queue.share()
     defer Shared.release_mutex_with(move queue) { move q => Queue.close(move q) }
-    let change = provide { StoredFiles(read, sampled, queue, logged) } { write_filled(store, batch, settings, e.lenient(), e.asked, e.options) catch { x => fail about(entry.uid, x) } }
+    let course = Shared.new_mutex(e.desk.course(filed))
+    defer Shared.release_mutex(move course)
+    let change = provide { StoredFiles(read, sampled, queue, logged, course) } { write_filled(store, batch, settings, e.lenient(), e.asked, e.options) catch { x => fail about(entry.uid, x) } }
     let written: u64 = 0
     for o in change.outcomes { written += o.documents }
     let grew: bool = written > 0 && 2 * change.documents.saturating_sub(entry.documents) >= written
@@ -1020,7 +1028,7 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
     let steps: Vec<u64> = []
     let named: Vec<u64> = []
     let first: bool = true
-    let logged: Map<str, u32> = Map.new()
+    let (logged, filed): (Map<str, u32>, u64) = (Map.new(), 0)
     let ahead: u64 = FETCHED
     for i in 0..g.jobs.len() {
         let .Do { work } = g.jobs[i] else { continue }
@@ -1029,7 +1037,10 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
                 if first { b.primary = primary.clone() }
                 first = false
                 let path: str = e.file_path(file)
-                if e.logged_size(g.uids[i]) > 0 { logged.insert(path.clone(), g.uids[i]) } else { fetch(path, mut ahead) }
+                if e.logged_size(g.uids[i]) > 0 { logged.insert(path.clone(), g.uids[i]) } else {
+                    fetch(path, mut ahead)
+                    filed += stored_size(path) ?? 0
+                }
                 b.load(path, partial, create)
                 steps.push(1)
                 named.push(0)
@@ -1056,7 +1067,7 @@ priv fn Engine.do_write(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, 
             },
         }
     }
-    let change = e.commit(store, b, entry, settings, mut r, logged)?
+    let change = e.commit(store, b, entry, settings, mut r, logged, filed)?
     let at: u64 = 0
     let some: bool = false
     // Nothing counts as deleted before it's known what the documents go by.
