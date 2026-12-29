@@ -2,7 +2,7 @@
 """Compares versions of sic in one large store of papers: the instructions and milliseconds each search takes, and what it answers.
 
     large.py WORK BASE[,NEW] [BASE,NEW ...] [--papers FOLDER] [--files N] [--records N] [--searches N] [--rounds N] [--kinds KIND,KIND...]
-                                    [--cores N] [--questions FILE] [--new-work WORK2]
+                                    [--cores N] [--questions FILE] [--new-work WORK2] [--searchable FIELD,FIELD...] [--new-without NAME]
 
 A version is a finished server, a folder with a commit checked out, which needs no git, or a commit of this repository. A server at
 WORK/programs/COMMIT, with all 40 digits, is called by its commit. count.py does the same with small sets, but some slowdowns only show in large stores.
@@ -26,6 +26,9 @@ Searches without kinds are told one by one, and those of kinds that begin with "
 
 Versions that can't read each other's stores each load their own, BASE into WORK and NEW into WORK2: with --new-work, NEW searches the store in WORK2.
 There has to be memory for both.
+
+With --searchable a store is loaded in which only these fields can be searched. With --new-without, NEW gets each search without what has this name,
+such as attributesToSearchOn: so one store of some fields can be compared with one of all of them. The replies may differ then, and that's no failure.
 
 It needs Linux on x86-64 or ARM that lets the processor's counters be read, and Python 3.8. 10 million of OpenAlex's papers take 16 GB of memory and
 60 GB of disk.
@@ -250,7 +253,7 @@ def difference(a, b):
     return "only _formatted" if plain[0] == plain[1] else "other fields"
 
 
-def compared(servers, stores, work, asked, settings, turn):
+def compared(servers, stores, work, asked, settings, turn, without=None):
     """One round: what both take for each question, and where they answer differently."""
     for store in dict.fromkeys(stores):
         for path in glob.glob(store + "/**", recursive=True):
@@ -282,7 +285,7 @@ def compared(servers, stores, work, asked, settings, turn):
         for n, (kind, body) in enumerate(asked):
             got = [None, None]
             for i in (0, 1) if (n + turn) % 2 == 0 else (1, 0):
-                sides[i][1].send((kind, body))
+                sides[i][1].send((kind, {k: v for k, v in body.items() if i == 0 or k != without}))
                 got[i] = get(sides[i][1])
             found["counts"].append([g[0][0] for g in got])
             found["cycles"].append([g[0][1] for g in got])
@@ -372,6 +375,7 @@ def main():
     p.add_argument("--papers", type=Path), p.add_argument("--records", type=int, default=10_000_000), p.add_argument("--files", type=int)
     p.add_argument("--searches", type=int, default=20), p.add_argument("--rounds", type=int, default=3), p.add_argument("--cores", type=int, default=8)
     p.add_argument("--kinds", type=lambda text: text.split(","), default=[]), p.add_argument("--questions", type=Path), p.add_argument("--new-work", type=Path)
+    p.add_argument("--searchable", type=lambda text: text.split(",")), p.add_argument("--new-without")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside; the same command goes on"))
     pairs = [pair.split(",") for pair in a.pairs]
@@ -384,6 +388,8 @@ def main():
     (work / "pairs").mkdir(parents=True, exist_ok=True)
     first, by = program(pairs[0][0], work)
     plan = PAPERS if a.papers else OPENALEX
+    if a.searchable:
+        plan = {**plan, "settings": {**plan["settings"], "searchableAttributes": a.searchable}}
     if not ((work / "store/at-rest.json").exists() and (work / "questions.json").exists()):
         if not a.papers and not (work / "papers").exists():
             download(a.records, work, cores)
@@ -417,11 +423,11 @@ def main():
             while len(result["rounds"]) < a.rounds:
                 began = time.time()
                 turn, some = len(result["rounds"]), [[q] for q in asked] if fresh else [asked]
-                result["rounds"].append(joined([compared(servers, stores, work, few, changed, turn + n) for n, few in enumerate(some)]))
+                result["rounds"].append(joined([compared(servers, stores, work, few, changed, turn + n, a.new_without) for n, few in enumerate(some)]))
                 write(f"{out}.json", json.dumps(result, ensure_ascii=False))
                 write(f"{out}.txt", told(result, abouts, asked) + "\n")
                 print(f"\nround {len(result['rounds'])} of {a.rounds} in {time.time() - began:.0f} s\n{Path(f'{out}.txt').read_text()}", flush=True)
-            failed |= any(r["different"] for r in result["rounds"])
+            failed |= not a.new_without and any(r["different"] for r in result["rounds"])
         except (RuntimeError, OSError, subprocess.CalledProcessError) as error:
             # The others can still be compared, and the same command tries this one again.
             print(f"\n{' against '.join(reversed(pair))} broke off: {str(error)[-1500:]}", flush=True)
