@@ -110,6 +110,8 @@ A number of four digits or more that no alphabet has is written as a symbol for
 the text around its digits, followed by the digits (`numbers.blood`). Where the
 first digits aren't evenly spread, as in ids and scores, learning makes them
 part of the symbol. In a time like `2026-10-14T06:00:48` all digits count.
+The pattern of a time is kept even if all times of the sample are common and have
+their own symbols, and so is one that two common strings share: others may come.
 Models learned before that was so don't have such symbols, and with them a time is
 written as it always was.
 

@@ -32,6 +32,7 @@ Seven in ten are a new price, the others a new stock, which can sell out or come
 
 - **Visible:** 18 times a second the change of a single product is due, at times fixed before. It counts from then until a search shows the new price, for all engines alike. An answer to the change itself doesn't count. One search asks for all products that weren't seen yet, and is repeated without a pause.
 - **Held:** the rate at which the engine is never more than five seconds behind. Some gather changes for seconds and do them together, so give `--hold` a minute: in less, one that slowly falls behind isn't noticed. This rule was chosen after first results had been seen. The one before was at most one second behind at the end; by it Meilisearch held none of the rates tried on it, since it does many changes together. The result by that rule is given too, as `one second at the end`.
+- **Fell behind:** while people search, a run ends early once the changes that wait have grown for five minutes in a row, each minute's average above the one before, and are more than five seconds' worth. It also ends if the last changes aren't done five minutes after they were due. Then nothing more is sent, and what waits has fifteen minutes to be done. The result is the rate reached until the last changes that were done. If some still wait, it says "or more", as a batch in the works doesn't count, and nothing is compared. This was set before any engine had run with it. A run has to be longer than six minutes for the first part.
 - **Processor time and bytes** are those of the whole server until it's at rest, joins included.
 
 ## The same promises
@@ -57,13 +58,24 @@ It takes 500,000 products and three rounds of six runs: each engine with the fou
 
 Three of the 12 cores are for the clients. In a try with sic and Elasticsearch they were busy for at most 49% of the time while an engine got as many changes as it took, without searches, and for at most 13% with 10,000 changes and 100 searches a second. The most changes with searches beside them weren't tried, nor was Meilisearch. The clients held at most 0.9 GB of memory with 500,000 products and 2.7 GB with two million. Building sic took 2.7 GB, before any engine started. The summary tells how busy the clients were.
 
+The big shop has two million products and 10,000 changes a second, for ten minutes with each engine. `fetch` needs the same `--products`:
+
+    whole.py fetch FOLDER --products 2000000
+    whole.py race FOLDER --products 2000000 --rates 10000 --seconds 600 --hold 0 --rounds 1 --limit 2400 --cores 8 4
+
+- **Cores:** 16, of which the engine gets 8 and the clients 4, the same for all. 4 are left to nobody. Threads of the same core go to the same side.
+- **Memory:** 32 GB. Each engine is meant to have 8 GB, by its own setting: sic and Meilisearch may use two thirds of it for indexing, Elasticsearch half of it for its heap. Where control groups can be made they also hold it to that.
+- **Used:** while an engine runs, the summary's figures for memory, disk, the machine's load, and what else ran on its cores are looked at each second, or less often if looking takes long.
+- **A round counts** if every engine came to the end of its run or fell behind by the rule, everything that was read back is right, the clients used under 80% of their cores, and others took under 5% of the time of its cores in each run. The summary says so for each round. `race` ends with 0 only if all of them count.
+- **After a stop** the same command goes on after the last finished run.
+
 One engine at a time:
 
     prepare.py FOLDER 100000
     race.py load ENGINE STORE FOLDER 100000
     race.py run ENGINE STORE FOLDER 100000 --batch 100 --rates 1000 10000
 
-The server gets three quarters of the cores given with `taskset`, the clients the rest, and 8 GB of memory with cached files included.
+The server gets three quarters of the cores given with `taskset` and the clients the rest, or as many as `SERVER` and `CLIENTS` say. With control groups the server gets 8 GB of memory with cached files included.
 
 `load --searched all` leaves `searchableAttributes` at `["*"]`, as sic and Meilisearch have it by themselves. Then prices and stock are words that can be searched too, and each change of them changes the lists of words. Without it only the four texts are searched. Elasticsearch has one way: its numbers aren't searched as words.
 

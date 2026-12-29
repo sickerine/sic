@@ -59,11 +59,14 @@ An index is a few immutable files, plus a manifest that says which of them count
 - **Positions**: fields lie end to end, starting with the first searchable field. Lengths include holes left by punctuation, stop words and arrays, so the index keeps the word count separately when it differs. With several searchable fields a byte per row gives the first field's length or marks a longer value in the row. A search can then check the highest priority field with just the first occurrence, even if a word appears many times.
 - **Columns**: per filterable or sortable field, the distinct values in order and which documents have them.
 - **Documents**: compressed, and readable one at a time.
+- **Vectors**: lists of short codes, each list with rows near each other, and not a graph with links from vector to vector. Among a million vectors of papers the lists found 99.0% of the nearest 20 and read 18 MB for a question, while a graph (HNSW) found 96.2% at the most, reads 30 MB for that one step after another, takes 312 bytes a vector instead of 58 beside the original, and about 60 times as long to build.
 - **Keys**: a segment of consecutive decimal keys needs only the first number, the count and any shared prefix. Otherwise the index stores sorted numbers in Elias–Fano form and a permutation relating the sorted order to the rows. Sparse links let a lookup follow that permutation backwards. Keys with leading zeros, mixed prefixes or longer numbers keep their exact text. Small segments use the shorter representation.
 
 ## Ranking
 
 Meilisearch goes through its ranking rules bucket by bucket: a rule splits the documents still tied into buckets, best first, and the next rule splits each of those. In effect every document gets a list of costs, one per rule, and documents are in the order of those lists. We compute that per document, and only as far as it can still matter: a document whose first costs are already worse than the worst of the best so far needs no more work.
+
+A search that turns out long goes on with cores that have nothing to do. One thread goes through the first windows, which fill the page and tell how long the rest takes. Then each takes a few windows at a time, and they show each other their best hits. A thread only uses hits of documents before its own window, because ties go to the earlier document. So each page is one that a single thread could have too, and the best of all pages are the same every time.
 
 What matches at all has to be exactly the same too, including the limits Meilisearch has on typos, prefixes, synonyms and joined words, because they're visible in the results.
 

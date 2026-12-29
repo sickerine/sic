@@ -9,20 +9,67 @@ namespace sic.tasks
 // A merge compares what it copies, so it may find damage that no search has come across. Then only the log says so, and the
 // index is used as before. Once the server has broken down with it open, the damage counts without another reading.
 //
-// The file `attempt` keeps all this, segment by segment, so that the next start goes on where this one ended.
+// The file `attempt` keeps all this, and for an hour up to where each file was found to be right, about once a second, so that the
+// next start goes on where this one ended. Whatever breaks the server down again and again then isn't damage to those, and nobody
+// has to wait until gigabytes are read once more.
 
 @derive(std.Json)
 struct Doubt {
     /// The directory of the index.
     dir: u32
-    /// The segments that are as they were written.
-    sound: Vec<u64> = []
     /// Whether nobody may open it before the rest is read.
     waits: bool = false
     /// Where the damage is.
     damage: Option<str> = .None
     /// Where a merge found damage. If nobody has to wait either, that's all there is: it isn't to be read through.
     found: Option<str> = .None
+}
+
+/// A file that was read through, or the first part of it, and is as it was written.
+@derive(std.Json)
+struct Right {
+    /// The directory of the index, and the number of the segment.
+    dir: u32
+    file: u64
+    /// `Snapshot.identity`: files that were changed by hand or come from a backup aren't taken for this one.
+    size: u64
+    end: u64
+    /// Up to where it was read, and when that was begun, in nanoseconds since 1970.
+    to: u64
+    at: i64
+}
+
+/// How often it's noted how far a file has been read, in nanoseconds.
+priv const OFTEN: u64 = 1_000_000_000
+
+/// How long such a file isn't read again.
+priv const HOUR: i64 = 3_600_000_000_000
+
+/// Whether that's still worth something. If the clock was put back nobody knows how long ago it was.
+fn Right.counts(r: Right, now: i64) -> bool { r.at <= now && now - r.at < HOUR }
+
+/// Tells one run of the machine from the next: after a power cut a file may not be what was read before. Empty if that can't be told.
+fn Options.boot(_o: Options) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if std.os.target() is .Linux {
+        let bytes: Vec<u8> = std.sys.Fs.read("/proc/sys/kernel/random/boot_id") ?? return ""
+        return std.text.from_utf8_lossy(bytes).trim().clone()
+    }
+    // When it started, in seconds.
+    "${(now() - std.sys.Clock.now().to_i64()) / 1_000_000_000}"
+}
+
+/// Whether two of those are the same run. Two clocks aren't read at the same moment.
+fn same_boot(one: str, other: str) -> bool {
+    if one == "" || other == "" { return false }
+    if one == other { return true }
+    let (a, b) = (std.num.parse_i64(one) ?? return false, std.num.parse_i64(other) ?? return false)
+    a - b <= 2 && b - a <= 2
+}
+
+/// Forgets what was read before the machine went down.
+fn Attempt.recall(mut a: Attempt, boot: str) {
+    if !same_boot(a.boot, boot) { a.right = [] }
+    a.boot = boot.clone()
 }
 
 /// What to read through, after what the last run left of that and what was `open` when it broke down.
@@ -33,7 +80,7 @@ fn doubts_after(left: [Doubt], open: [u32], broke_down: bool) -> Vec<Doubt> {
         // After an end in order the next merge finds it again, unless somebody has put the file back.
         if only_found && !broke_down { continue }
         let waits = if only_found { open.any({ n => n == d.dir }) } else { broke_down || d.damage.is_some() }
-        out.push(Doubt { dir: d.dir, sound: d.sound.clone(), waits, found: if broke_down { d.found.clone() } else { .None } })
+        out.push(Doubt { dir: d.dir, waits, found: if broke_down { d.found.clone() } else { .None } })
     }
     if broke_down { for n in open { if !out.any({ d => d.dir == n }) { out.push(Doubt { dir: n }) } } }
     out
@@ -54,11 +101,25 @@ fn Engine.forget_doubt(e: Engine, dir: u32) needs { std.sys.Fs } {
     if (Shared.with_mutex(e.busy) { mut b => b.attempt.doubts.any({ d => d.dir == dir }) }) { e.doubt { mut all => all.retain { d => d.dir != dir } } }
 }
 
+/// Notes how far a file was found to be right. Without a sync: if that's lost it's read again.
+priv fn Engine.trust(e: Engine, r: Right) needs { std.sys.Fs, std.sys.Clock } {
+    let t = now()
+    Shared.with_mutex(e.busy) { mut b =>
+        b.attempt.right.retain { x => x.counts(t) && !(x.dir == r.dir && x.file == r.file) }
+        b.attempt.right.push(r.clone())
+        e.options.save(b.attempt)
+    }
+}
+
+/// Once damage has shown in an index it doesn't count anymore what was found right before.
+priv fn Engine.mistrust(e: Engine, dir: u32) { Shared.with_mutex(e.busy) { mut b => b.attempt.right.retain { r => r.dir != dir } } }
+
 /// Keeps where a merge found damage, unless the index is being read through anyway.
 fn Engine.found(e: Engine, dir: u32, x: Error) needs { std.sys.Fs } {
     let place = place_of(x)
     if !place.starts_with("segment ") { return }
     let known: bool = Shared.with_mutex(e.busy) { mut b => b.attempt.doubts.any({ d => d.dir == dir && (d.waits || d.found is .None || d.found == .Some(place.clone())) }) }
+    e.mistrust(dir)
     if known { return }
     e.doubt { mut all =>
         all.retain { d => d.dir != dir }
@@ -78,7 +139,7 @@ fn Engine.pass(e: Engine, dir: u32) fails { Error } {
         if d.damage is .Some(place) {
             let uid = ""
             Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { if x.dir == dir { uid = x.uid.clone() } } }
-            fail Error.new("invalid_store_file", "The database file is in an invalid state. Index `$uid`: $place.")
+            fail damaged_file("The database file is in an invalid state. Index `$uid`: $place.")
         }
         if !d.waits { return }
         if over { fail aborted() }
@@ -88,7 +149,7 @@ fn Engine.pass(e: Engine, dir: u32) fails { Error } {
 }
 
 /// Reads the next index through that there's a doubt about. False if there's none.
-pub fn Engine.look_on(e: Engine) -> bool needs { std.sys.Fs, std.Log } {
+pub fn Engine.look_on(e: Engine) -> bool needs { std.sys.Fs, std.sys.Clock, std.Log } {
     // Those that somebody may wait for come first.
     let left: Vec<Doubt> = Shared.with_mutex(e.busy) { mut b => if b.over { [] } else { [d.clone() for d in b.attempt.doubts if d.damage is .None && (d.waits || d.found is .None)] } }
     if left.is_empty() { return false }
@@ -98,6 +159,7 @@ pub fn Engine.look_on(e: Engine) -> bool needs { std.sys.Fs, std.Log } {
         .Ok(false) => return false,
         .Err(x) => {
             let place = place_of(x)
+            e.mistrust(d.dir)
             e.doubt { mut all => for i in 0..all.len() { if all[i].dir == d.dir { all[i].damage = .Some(place.clone()); all[i].found = .None } } }
             std.Log.error("The server may have broken down because of a damaged index: ${if (try e.pass(d.dir)) is .Err(y) { y.message.clone() } else { place.clone() }}")
         }
@@ -106,7 +168,7 @@ pub fn Engine.look_on(e: Engine) -> bool needs { std.sys.Fs, std.Log } {
 }
 
 /// Reads an index through. False if the engine stops.
-priv fn Engine.look_through(e: Engine, d: Doubt) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn Engine.look_through(e: Engine, d: Doubt) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     // What can't be opened is refused each time anyway.
     let store = e.open_unasked(d.dir, false) catch { _ => return true }
     defer sic.index.Store.close(move store)
@@ -114,11 +176,21 @@ priv fn Engine.look_through(e: Engine, d: Doubt) -> bool needs { std.sys.Fs } fa
     defer sic.index.Snapshot.close(move s)
     let files = s.files()
     // A segment that's gone since has taken its damage along.
-    if d.found is .Some(place) { if files.any({ n => place.starts_with("segment $n ") }) { fail internal("Invalid index $place.") } }
+    if d.found is .Some(place) { if files.any({ n => place.starts_with("segment $n ") }) { fail damaged_file("Invalid index $place.") } }
     for i in 0..files.len() {
-        if d.sound.contains(files[i]) { continue }
-        if !(s.read_through(i, { => !(Shared.with_mutex(e.busy) { mut b => b.over }) }) catch { x => fail from_index(x) }) { return false }
-        e.doubt { mut all => for k in 0..all.len() { if all[k].dir == d.dir { all[k].sound.push(files[i]) } } }
+        let made = s.identity(i)
+        let at = now()
+        // What's read on keeps the time of its beginning, or an hour could last for days.
+        let (from, since): (u64, i64) = Shared.with_mutex(e.busy) { mut b => if b.attempt.right.find_index({ r => r.dir == d.dir && r.file == files[i] && made == Option.Some((r.size, r.end)) && r.counts(at) }) is .Some(k) { (b.attempt.right[k].to, b.attempt.right[k].at) } else { (0, at) } }
+        let noted = std.sys.Clock.now()
+        let whole = s.read_through(i, from) { to =>
+            if made is .Some((size, end)) && to > from && (to == size || std.sys.Clock.now() - noted >= OFTEN) {
+                e.trust(Right { dir: d.dir, file: files[i], size, end, to, at: since })
+                noted = std.sys.Clock.now()
+            }
+            !(Shared.with_mutex(e.busy) { mut b => b.over })
+        } catch { x => fail from_index(x) }
+        if !whole { return false }
     }
     true
 }

@@ -16,6 +16,8 @@ from bench import SETS, create, disk, questions, start, stop
 SEARCHES = 50
 ROUNDS = 2
 MARK = 2
+# Every document pays for it, and rounds of the same build are at most 0.3% apart.
+MARKS = {"load": 1}
 YEARS = {"openalex": "publication_year", "changes": "year"}
 EVENTS = (1, 0)  # instructions, cycles
 
@@ -120,9 +122,8 @@ def run(server, plan, files, asked):
     return found
 
 
-def compared(servers, name, data, processors):
-    """Both builds with one set: a row's text for each part, what got worse, and how far apart rounds of the same build were."""
-    os.sched_setaffinity(0, processors)
+def prepared(name, data):
+    """How a set is loaded, its files, and the searches of each kind."""
     plan = SETS[name]
     # So that it can be filtered by what it's sorted by.
     settings = plan["settings"]
@@ -130,6 +131,13 @@ def compared(servers, name, data, processors):
     files = sorted(glob.glob(os.path.join(data, plan["files"])), key=lambda f: int(os.path.basename(f).split(".")[0]))
     asked = questions(plan, files, SEARCHES)
     asked.update(more(plan, YEARS[name], asked, random.Random(1)))
+    return plan, files, asked
+
+
+def compared(servers, name, data, processors):
+    """Both builds with one set: a row's text for each part, what got worse, and how far apart rounds of the same build were."""
+    os.sched_setaffinity(0, processors)
+    plan, files, asked = prepared(name, data)
     sides = ([], [])
     for i in range(ROUNDS):
         for side in (0, 1) if i % 2 == 0 else (1, 0):
@@ -139,7 +147,7 @@ def compared(servers, name, data, processors):
         was, now = ([min(r[kind][i] for r in side) for i in range(len(values))] for side in sides)
         change, *cycles = ((b / a - 1) * 100 for a, b in zip(was, now))
         # Memory depends on when joins happen to run.
-        mark = abs(change) > MARK and kind != "bytes in memory"
+        mark = abs(change) > MARKS.get(kind, MARK) and kind != "bytes in memory"
         rows[kind] = f"{was[0] / 1000:11,.0f}{now[0] / 1000:11,.0f}{change:+7.1f}%{'!' if mark else ' '}" + (f"{cycles[0]:+6.1f}%" if cycles else " " * 7)
         if mark and change > 0:
             worse.append(f"{kind} {change:+.1f}%")
@@ -160,7 +168,7 @@ def main():
     print(f"{'thousands of instructions':26}{'papers':>11}{'now':>11}{'change':>8} {'cycles':>7}  {'made up':>11}{'now':>11}{'change':>8} {'cycles':>7}")
     for kind, row in papers[0].items():
         print(f"{kind:26}{row}  {made[0][kind]}")
-    print(f"! is more than {MARK}%. Rounds of the same build were at most {papers[2][0]:.1f}% ({papers[2][1]}) and {made[2][0]:.1f}% ({made[2][1]}) apart.")
+    print(f"! is more than {MARK}%, for load more than {MARKS['load']}%. Rounds of the same build were at most {papers[2][0]:.1f}% ({papers[2][1]}) and {made[2][0]:.1f}% ({made[2][1]}) apart.")
     worse = [f"{what} ({name})" for name, side in (("papers", papers), ("made up", made)) for what in side[1]]
     print(f"More than {MARK}% worse: {', '.join(worse) or 'nothing'}")
 
