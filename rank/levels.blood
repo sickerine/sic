@@ -83,21 +83,31 @@ fn levelled<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
     // There's a shorter way for a single phrase.
     if parsed.parts.is_empty() || !parsed.negatives.is_empty() || (parsed.parts.len() == 1 && parsed.parts[0].quoted && !apart) { return .None }
     let order = rules(settings, q, false)
-    if settings.by_attribute || !words_first(settings, q, order, parsed.parts.len()) || order.any({ rule => rule.starts_with("_geoPoint(") }) || settings.over(start) { return .None }
+    if !by_groups(settings, q, order, parsed.parts.len()) || order.any({ rule => rule.starts_with("_geoPoint(") }) || settings.over(start) { return .None }
     let tells = q.tells_typos_apart(settings, order, parsed.parts.len())
     let p = if !tells && known is .Some(same) { same.clone() } else { prepared(s, settings, parsed, Plan {}, true, tells) }
     bucket_plan(s, disk, settings, q, move p, order, capacity, start).by_level(s, disk, settings, q, Suffix {}, apart)
 }
 
-fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, move read: Suffix, apart: bool = false) -> Option<Answer> {
-    if settings.by_attribute || !words_first(settings, q, job.order, job.plan.count) || job.plan.terms.is_empty() || job.few(disk) { return .None }
+/// Whether documents are told apart by missing words first and then by any rule about words.
+priv fn by_groups(settings: Settings, q: Query, order: [str], words: u64) -> bool {
+    if words_first(settings, q, order, words) { return !settings.by_attribute }
     let at: u64 = if q.strategy == "all" { 0 } else { 1 }
+    basic(settings, q, true) && order.len > at && order.len <= MOST_RULES && (at == 0 || order[0] == "words") && !order[at].contains(":") &&
+        (words == 1 || !settings.limits(q) && (!settings.by_attribute || !order.any({ rule => rule == "proximity" })))
+}
+
+fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, move read: Suffix, apart: bool = false) -> Option<Answer> {
+    if !by_groups(settings, q, job.order, job.plan.count) || job.plan.terms.is_empty() || job.few(disk) { return .None }
+    let at: u64 = if q.strategy == "all" { 0 } else { 1 }
+    let typos_first = job.order[at] == "typo"
+    if apart && !typos_first { return .None }
     let page = Page.new(s, q, settings.maximum)
     page.start = job.start
     let k = page.offset + page.limit
     // Of documents with the same distinct value only one gets on the page, and with a threshold all pages count.
     let quick: Option<(Level, u64, bool)> = .None
-    if !page.whole && q.distinct.is_none() { quick = job.clean(s, disk, settings, q, k) }
+    if typos_first && !page.whole && q.distinct.is_none() { quick = job.clean(s, disk, settings, q, k) }
     let (levels, total, enough) = (Vec.new<Level>(), 0u64, false)
     // Those without a typo if they're too few for the page. If time runs out later, they're still the best.
     let few: Option<Level> = .None
@@ -128,6 +138,17 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
         let most = graph.maximum(job.plan, settings, "typo")
         let several = graph.paths.len() > 1
         if several && at == 1 && apart { return .None }
+        if !typos_first {
+            // Typos only count later, so until then a word may have any of its spellings.
+            level.groups.clear()
+            let details: Vec<Detail> = if at == 1 { [Detail { rule: "words", rank: job.initial.words - level.dropped, maximum: job.initial.words }] } else { [] }
+            level.whole.ways = [Winner { index: i, path: graph.paths[i] } for i in 0..graph.paths.len()]
+            if !job.descend(s, disk, settings, q, level.whole, mut page, mut details, k) {
+                if settings.over(job.start) { break }
+                return .None
+            }
+            continue
+        }
         if several {
             level.groups = job.typos(disk, settings, q, graph, level.whole, mut looked_up)
             level.sure = true
@@ -571,12 +592,15 @@ fn several(move parts: Vec<(u64, Vec<u64>)>, most: u64) -> Vec<(u64, Vec<u64>)> 
 // The cost of proximity can't be less than what the last six bits of the positions allow. So in each window the documents that
 // may be near come first, and once the page is full none are read that are too far.
 fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, details: [Detail], k: u64, whole: Option<view Group> = .None, short: bool = false) -> Option<Top> {
-    let p = job.plan.spellings(job.plan.count, .Some(group.ways[0].path), false)
+    let taken = group.ways[0].path
+    // Then no rule has told apart yet how a word is spelled.
+    let open = job.plan.terms.len() != 0 && !taken.list().is_empty() && taken.modes.all({ mode => mode == 0 })
+    let p = job.plan.spellings(job.plan.count, .Some(taken), open)
     if p.terms.is_empty() { return .None }
     let path = Path {}
     for i in 0..p.terms.len() {
         path.terms[p.terms[i].first] = (i + 1).to_u8()
-        path.modes[p.terms[i].first] = 2 + p.terms[i].forms[0].edits
+        path.modes[p.terms[i].first] = if open { 0 } else { 2 + p.terms[i].forms[0].edits }
     }
     let graph = Graph { paths: [path] }
     let base = Candidate { doc: 0 }
@@ -587,7 +611,9 @@ fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             base.costs[i] = (details[i].maximum - details[i].rank).to_u32()
             continue
         }
-        if job.order[i] == "exactWords" && !only_sorts(job.order.slice(i + 1, job.order.len())) && p.terms.any({ t => t.forms.len() > 1 }) { return .None }
+        // A single word is near nothing.
+        if job.order[i] == "exactWords" && p.terms.any({ t => t.forms.len() > 1 }) &&
+            !job.order.slice(i + 1, job.order.len()).all({ rule => rule.contains(":") || rule == "proximity" && p.terms.len() == 1 }) { return .None }
         if job.order[i].contains(":") { sort = std.num.min(sort, i) }
         base.maxima[i] = graph.maximum(p, settings, job.order[i]).to_u32()
     }
@@ -602,6 +628,10 @@ fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     words.dedup()
     if words.len() < forms { return .None }
     let literal = graph.literal(p)
+    // From the typo rule on, a document only goes by the spellings with as few typos as it has. What's exact is up to all that are left then.
+    let typo = if open { job.order.index_of("typo") ?? MOST_RULES } else { MOST_RULES }
+    if typo != MOST_RULES && p.terms.len() > 1 && p.terms.any({ t => t.forms.any({ f => f.edits != 0 }) }) &&
+        job.order[typo..].any({ rule => rule == "exactness" }) { return .None }
     let top = Top {}
     let steps = 0u64
     let expired = false
@@ -687,15 +717,17 @@ fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 let c = base
                 c.doc = d.id
                 let tied = top.best.len() == k
+                let (way, exact) = (graph.clone(), literal.clone())
                 for i in start..job.order.len() {
                     if i == sort { tied = false }
-                    let win = evaluate(s, settings, q, p, graph, d, job.order[i], literal, pairs)
+                    let win = evaluate(s, settings, q, p, way, d, job.order[i], exact, pairs)
                     // Then the rule leaves it out.
                     if win.cost >= base.maxima[i].to_u64() { return }
                     let cost = win.cost.to_u32()
                     if tied && cost > top.best[k - 1].costs[i] { return }
                     if tied && cost < top.best[k - 1].costs[i] { tied = false }
                     c.costs[i] = cost
+                    if i == typo { way.paths[0] = win.path; exact = way.literal(p) }
                 }
                 if sort == MOST_RULES || k >= LARGE_PAGE { top.offer(s, job.order, sort, k, c); return }
                 top.more.push(c)
