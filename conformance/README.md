@@ -89,7 +89,11 @@ Some faults need thousands of documents of one shape, or a search and an index t
     CORES=8 MINUTES=60 ./batch.sh random 7001
     CORES=8 MINUTES=60 ./batch.sh large 7001
 
-[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in six ways, `aimed.py rivals`, and `lives.py` in short and long lives, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases. If the machine is held still during a round, what differs in it is asked again, up to twice.
+[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in six ways, `aimed.py rivals`, `lives.py` in short and long lives, and `hurried.py`, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases. If the machine is held still during a round, what differs in it is asked again, up to twice.
+
+    ./hurried.py BINARY --seed 1 --indexes 4 --seconds 120
+
+[hurried.py](hurried.py) needs no Meilisearch. It fills indexes of 70,000 to 200,000 documents and asks 13 kinds of searches when little of what they need is at hand: from many clients at once, while the time limit changes between 1 and 60 ms, and then each right after a start, with the server's files put out of memory. Nothing says what a search that's cut off has to find, so it only counts servers that go away and answers that are errors. A search that waited for the disk has to give the same answer when it's asked again. The databases are in `TMPDIR`, which has to be on a disk for that.
 
 ## Whole lives
 
