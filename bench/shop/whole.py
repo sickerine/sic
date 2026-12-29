@@ -237,10 +237,10 @@ def summary(a, lines, last=False):
                 continue
             fell = [b["fell behind after"] for b in both if "fell behind after" in b]
             behind.extend(f"- {name}, {rate:,} a second: ended after {t} seconds" for t in fell)
-            out.append(f"| {name}{', fell behind' if fell else ''} | {middle([b['done a second'] for b in both])} | {seen(both, 'p50', '{:,.1f}')} | {seen(both, 'p99', '{:,.0f}')} | {sum(b['visible']['of'] for b in both):,} | {middle([b['most behind'] / rate for b in both], '{:,.1f}')} | "
+            out.append(f"| {name}{', fell behind' if fell else ''} | {middle([b['done a second'] for b in both])}{' or more' if any(b.get('still waiting') for b in both) else ''} | {seen(both, 'p50', '{:,.1f}')} | {seen(both, 'p99', '{:,.0f}')} | {sum(b['visible']['of'] for b in both):,} | {middle([b['most behind'] / rate for b in both], '{:,.1f}')} | "
                        f"{middle([b['written until done'] / b['changes'] for b in both])} | {middle([b['searches']['all'].get('p99') for b in both], '{:,.1f}')} | {middle([r['memory'] / 1e6 for r in rs if 'memory' in r])} |")
     if behind:
-        out += ["", "Fell behind, by the rule in the README that was set before these runs. *Done a second* is what they reached until then:", "", *behind]
+        out += ["", "Fell behind, by the rule in the README that was set before these runs. *Done a second* is what they reached until the last change that was done. A batch that was still in the works doesn't count, hence \"or more\":", "", *behind]
     out += ["", "*Visible* is from when a change was due until a search shows the new number. One that isn't seen within a minute counts as that. The memory is without cached files.", "", "## Changes a second, without searches", "",
             "| | most | keeps up: never more than 5 s behind | keeps up by the rule before: at most 1 s behind at the end |", "|---|---:|---:|---:|"]
     for name, rs in by.items():

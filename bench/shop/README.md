@@ -32,7 +32,7 @@ Seven in ten are a new price, the others a new stock, which can sell out or come
 
 - **Visible:** 18 times a second the change of a single product is due, at times fixed before. It counts from then until a search shows the new price, for all engines alike. An answer to the change itself doesn't count. One search asks for all products that weren't seen yet, and is repeated without a pause.
 - **Held:** the rate at which the engine is never more than five seconds behind. Some gather changes for seconds and do them together, so give `--hold` a minute: in less, one that slowly falls behind isn't noticed. This rule was chosen after first results had been seen. The one before was at most one second behind at the end; by it Meilisearch held none of the rates tried on it, since it does many changes together. The result by that rule is given too, as `one second at the end`.
-- **Fell behind:** while people search, a run ends early once the changes that wait have grown for five minutes in a row, each minute's average above the one before, and are more than five seconds' worth. It also ends if the last changes aren't done five minutes after they were due. Then nothing more is sent, and what waits has five minutes to be done. The result is the rate reached until the last changes that were done. If some still wait, nothing is compared. This was set before any engine had run with it. A run has to be longer than six minutes for the first part.
+- **Fell behind:** while people search, a run ends early once the changes that wait have grown for five minutes in a row, each minute's average above the one before, and are more than five seconds' worth. It also ends if the last changes aren't done five minutes after they were due. Then nothing more is sent, and what waits has fifteen minutes to be done. The result is the rate reached until the last changes that were done. If some still wait, it says "or more", as a batch in the works doesn't count, and nothing is compared. This was set before any engine had run with it. A run has to be longer than six minutes for the first part.
 - **Processor time and bytes** are those of the whole server until it's at rest, joins included.
 
 ## The same promises
@@ -61,7 +61,7 @@ Three of the 12 cores are for the clients. In a try with sic and Elasticsearch t
 The big shop has two million products and 10,000 changes a second, for ten minutes with each engine. `fetch` needs the same `--products`. It needs 150 GB on the disk, and each round has to fit into the four hours, so give it one round at a time:
 
     whole.py fetch FOLDER --products 2000000
-    whole.py race FOLDER --products 2000000 --rates 10000 --seconds 600 --hold 0 --rounds 1 --limit 1800
+    whole.py race FOLDER --products 2000000 --rates 10000 --seconds 600 --hold 0 --rounds 1 --limit 2400
 
 One engine at a time:
 

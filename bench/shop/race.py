@@ -440,6 +440,8 @@ LATE = 5
 # LATE seconds' worth. Then its run ends. So it does if the last changes aren't done so many minutes after they were due.
 # This was set before any engine had run with it.
 GROWS = 5
+# So many minutes it has to do what was sent until then, which only counts for the rate it reached: a batch in the works counts once it's done.
+FINISH = 15
 MINUTE = float(os.environ.get("MINUTE", 60))  # shorter only for trying the rule
 
 # After so many seconds a changed product is no longer looked for.
@@ -519,7 +521,7 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
     if ruled and not ended:
         giving_up = threading.Timer(max(0, begin + seconds + GROWS * MINUTE - now()), stop.set)
         giving_up.start()
-    while ended and still() and now() < ended + GROWS * MINUTE:
+    while ended and still() and now() < ended + FINISH * MINUTE:
         time.sleep(0.002)
     got = {k: [] for k in "usp"}
     for k, _ in jobs:
@@ -529,17 +531,18 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
     over = now()
     took = [spent.get() for _ in jobs]
     result["clients"] = {"cores": len(cores()[1]), "busy": round(sum(took) / (over - begin) / len(cores()[1]), 3), "busiest": round(max(took) / (over - begin), 3), "memory": memory}
-    # What was sent may still be done, or an engine that does many changes at once would seem slower than it is.
-    last = (ended or begin + seconds) + GROWS * MINUTE
-    while still():
-        if ruled and now() > last:
+    over = ended or begin + seconds
+    while left := still():
+        if ruled and not ended and now() > over + GROWS * MINUTE:
+            ended = now()
             stop.set()
+        if ended and now() > over + FINISH * MINUTE:
             break
         time.sleep(0.002)
     if giving_up:
         giving_up.cancel()
     if stop.is_set():
-        result["fell behind after"] = round((ended or last) - begin)
+        result["fell behind after"], result["still waiting"] = round((ended or now()) - begin), left * a.batch
         result["done"], result["done a second"] = reached[1], round(reached[1] / max(1, reached[0] - begin))
     if updates:
         result["changes"], result["seconds until done"] = sent.value, round(now() - begin, 2)
