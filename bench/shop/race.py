@@ -589,7 +589,7 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
 
 
 def check(engine, table, r):
-    """Compares what the engine has with what was sent."""
+    """Compares what the engine has with what was loaded and sent."""
     if (w := engine.waiting(engine.http)) != 0:
         raise SystemExit(f"{w} still wait")
     wrong = 0
@@ -639,6 +639,9 @@ def run(a):
         start(engine)
         if a.changed and os.path.exists(a.changed):
             table = {k: tuple(v) for k, v in json.load(open(a.changed)).items()}
+        # Changes from an earlier run leave other prices and more segments, and then its times would be those of another race.
+        if wrong := check(engine, table, random.Random(a.seed)):
+            raise SystemExit(f"The store doesn't have what it was loaded with ({wrong} differences found): load it anew, or name the file of the run before with --changed")
         began = now()
 
         def warm(i):
