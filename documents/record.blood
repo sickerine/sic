@@ -93,7 +93,7 @@ fn reader(data: [u8], room: u64) -> Reader fails { Error } {
     r
 }
 
-priv fn Reader.recover(r: Reader, b: [u8], data: [u8], path: u64, code: u64, seen: Seen, limit: u64, mut out: std.bytes.Bytes) fails { Error } {
+priv fn Reader.recover(mut r: Reader, b: [u8], data: [u8], path: u64, code: u64, mut seen: Seen, limit: u64, mut out: std.bytes.Bytes) fails { Error } {
     let dir = directory(path)
     if code == 1 {
         let source = word16(b, dir + 26)
@@ -114,9 +114,16 @@ priv fn Reader.recover(r: Reader, b: [u8], data: [u8], path: u64, code: u64, see
         out.push_bytes(b[at + 6..at + 5 + n])
         let start = out.len()
         if ahead(mode) {
-            let peek = Reader { x: r.x, left: r.left, room: 0, recent: r.recent, known: r.known }
-            let (symbol, _) = peek.choose(b, data, source, seen)?
-            peek.scalar(b, data, symbol, limit, mut out)?
+            // The writer only does this if that value comes next, so it can be read for good.
+            let words = r.recent.next
+            let (symbol, number) = r.choose(b, data, source, seen)?
+            seen.paths[source].symbol = number.to_u32() + 1
+            r.scalar(b, data, symbol, limit, mut out)?
+            r.early.path = source
+            r.early.from = start
+            r.early.words = r.recent.next - words
+            r.early.text.clear()
+            r.early.text.push_bytes(out.view_range(start, out.len()))
         } else {
             let .Some(prev) = seen.get(path, source, 0) else { fail Error.Record }
             let size = prev.to.to_u64() - prev.from.to_u64()
@@ -171,6 +178,16 @@ priv fn Reader.skip_words(mut r: Reader, b: [u8], data: [u8], limit: u64, mut ou
     }
 }
 
+// Appends the value that was read before its turn, which has to be this one.
+priv fn Reader.late(mut r: Reader, b: [u8], path: u64, limit: u64, wanted: bool, mut seen: Seen, mut out: std.bytes.Bytes) fails { Error } {
+    let start = out.len()
+    if r.early.path != path || r.early.text.len() > limit - start { fail Error.Record }
+    r.early.path = 0
+    out.push_bytes(r.early.text)
+    r.recent.shift(r.early.words, r.early.from, start - r.early.from)
+    if wanted && word16(b, directory(path) + 18) >= TRACK { seen.add(path, start, out.len()) }
+}
+
 priv fn Reader.scalar(mut r: Reader, b: [u8], data: [u8], code: u64, limit: u64, mut out: std.bytes.Bytes) fails { Error } {
     if code == QUOTED {
         punctuation(mut out, '"', limit)?
@@ -186,57 +203,155 @@ priv fn Reader.scalar(mut r: Reader, b: [u8], data: [u8], code: u64, limit: u64,
     }
 }
 
-priv fn Reader.value(mut r: Reader, b: [u8], data: [u8], limit: u64, path: u64, depth: u64,
-    show: bool, need: [u8], mut seen: Seen, mut out: std.bytes.Bytes) fails { Error } {
+// An object, a template or a list of which not all has been read.
+@derive(Copy)
+priv struct Level {
+    path: u64
+    // Where it begins in the output.
+    start: u64
+    // What's left of an object's shape or of a template in the model. A list has the path of its values and how many
+    // are to come.
+    at: u64
+    end: u64
+    kind: Around
+}
+
+@derive(Copy, Eq)
+priv enum Around { Object, Template, List }
+
+// How many values a list has. They come off what the record's lists may still have.
+@inline
+priv fn Reader.values(mut r: Reader, data: [u8], code: u64) -> u64 fails { Error } {
+    let n = code - ARRAY
+    if code == LONG_ARRAY {
+        n = r.plain(data)?
+        n |= r.plain(data)? << 16
+    }
+    if n > r.room { fail Error.Record }
+    r.room -= n
+    n
+}
+
+// Appends one value of a path with all that's in it. Goes through it without calling itself, for a paper has 200 values
+// and each call would pass on a dozen things. Whatever reads a value relies on not being past the limit yet. Names and
+// brackets may go past it, but by no more than a model can hold.
+fn Reader.whole(mut r: Reader, b: [u8], data: [u8], limit: u64, first: u64, depth: u64, mut seen: Seen, mut out: std.bytes.Bytes) fails { Error } {
+    let open: Vec<Level> = []
+    let path = first
+    while true {
+        let start = out.len()
+        if start > limit || depth + open.len() > std.json.MAX_DEPTH { fail Error.Record }
+        // Whether the next thing to read is inside of this value.
+        let inside = false
+        if r.early.path != 0 { r.late(b, path, limit, true, mut seen, mut out)? }
+        else {
+            let (code, number) = r.choose(b, data, path, seen)?
+            seen.paths[path].symbol = number.to_u32() + 1
+            if code >= TEXT {
+                let at = code - TEXT + 4
+                let end = at + word16(b, at - 4)
+                if at == end { fail Error.Record }
+                let c = b[at]
+                if c == '{' {
+                    out.push_byte('{')
+                    open.push(Level { path, start, at: at + 1, end, kind: .Object })
+                    inside = true
+                } else if c == 1 {
+                    open.push(Level { path, start, at: at + HEAD, end, kind: .Template })
+                    inside = true
+                } else if c == 0 { r.number(data, b[at..end], limit, true, mut out)? }
+                else { out.push_bytes(b[at..end]) }
+            } else if code >= ARRAY && code < QUOTED {
+                let n = r.values(data, code)?
+                out.push_byte('[')
+                open.push(Level { path, start, at: word16(b, directory(path) + 16), end: n, kind: .List })
+                inside = true
+            } else { r.simple(b, data, path, code, limit, mut seen, mut out)? }
+            if !inside { seen.keep(b, path, start, out) }
+        }
+        // Go on in what's around, and close what ends here.
+        while true {
+            let depth = open.len()
+            if depth == 0 { if out.len() > limit { fail Error.Record }; return }
+            let at = open[depth - 1].at
+            let kind = open[depth - 1].kind
+            if kind == .Object {
+                if at < open[depth - 1].end {
+                    let n = word16(b, at + 2)
+                    if !inside { out.push_byte(',') }
+                    out.push_bytes(b[at + 4..at + 4 + n])
+                    path = word16(b, at)
+                    open[depth - 1].at = at + 4 + n
+                    break
+                }
+                out.push_byte('}')
+            } else if kind == .List {
+                let left = open[depth - 1].end
+                if left != 0 {
+                    if !inside { out.push_byte(',') }
+                    path = at
+                    open[depth - 1].end = left - 1
+                    break
+                }
+                out.push_byte(']')
+            } else {
+                let p = part_at(b, at)
+                out.push_bytes(b[p.from..p.value])
+                if p.path != CLOSING {
+                    open[depth - 1].at = p.next
+                    if p.path & FIXED == 0 { path = p.path; break }
+                    let from = out.len()
+                    out.push_bytes(b[p.value..p.to])
+                    seen.add(p.path & (FIXED - 1), from, out.len())
+                    continue
+                }
+            }
+            let (above, from) = (open[depth - 1].path, open[depth - 1].start)
+            if word16(b, directory(above) + 18) & WHOLE != 0 { seen.add(above, from, out.len()) }
+            open.truncate(depth - 1)
+            inside = false
+        }
+    }
+}
+
+// Remembers a value that was just appended if later ones need it.
+@inline(always)
+priv fn Seen.keep(mut h: Seen, b: [u8], path: u64, start: u64, out: std.bytes.Bytes) {
+    let flags = word16(b, directory(path) + 18)
+    if flags >= TRACK && (flags & WHOLE != 0 || (out.byte(start) != '{' && out.byte(start) != '[')) { h.add(path, start, out.len()) }
+}
+
+// Appends a value that isn't made of others.
+priv fn Reader.simple(mut r: Reader, b: [u8], data: [u8], path: u64, code: u64, limit: u64, mut seen: Seen, mut out: std.bytes.Bytes) fails { Error } {
+    let start = out.len()
+    if code > 0 && code < ARRAY { r.recover(b, data, path, code, mut seen, limit, mut out)? }
+    else { r.scalar(b, data, code, limit, mut out)? }
+    if out.len() == start { fail Error.Record }
+}
+
+// Goes past one value of a path. What's needed for others is appended and remembered, objects and lists as a whole.
+fn Reader.skip(mut r: Reader, b: [u8], data: [u8], limit: u64, path: u64, depth: u64, need: [u8], mut seen: Seen, mut out: std.bytes.Bytes) fails { Error } {
     if depth > std.json.MAX_DEPTH { fail Error.Record }
+    let wanted = need[path] != 0
+    if r.early.path != 0 { return r.late(b, path, limit, wanted, mut seen, mut out)? }
+    if wanted && word16(b, directory(path) + 18) & WHOLE != 0 { return r.whole(b, data, limit, path, depth, mut seen, mut out)? }
     let (code, number) = r.choose(b, data, path, seen)?
     seen.paths[path].symbol = number.to_u32() + 1
-    let start = out.len()
-    // An object or list that's copied later is needed as a whole.
-    let whole = word16(b, directory(path) + 18) & WHOLE != 0
-    let emit = show || (whole && need[path] != 0)
     if code >= ARRAY && code < QUOTED {
-        if emit { punctuation(mut out, '[', limit)? }
         let child = word16(b, directory(path) + 16)
-        let n = code - ARRAY
-        if code == LONG_ARRAY {
-            n = r.plain(data)?
-            n |= r.plain(data)? << 16
-        }
-        if n > r.room { fail Error.Record }
-        r.room -= n
-        for i in 0..n {
-            if emit && i != 0 { punctuation(mut out, ',', limit)? }
-            r.value(b, data, limit, child, depth + 1, emit, need, mut seen, mut out)?
-        }
-        if emit { punctuation(mut out, ']', limit)? }
-        if emit && whole { seen.add(path, start, out.len()) }
+        for _ in 0..r.values(data, code)? { r.skip(b, data, limit, child, depth + 1, need, mut seen, mut out)? }
         return
     }
     if code >= TEXT {
         let raw = spelling(b, code)
         if raw.len() == 0 { fail Error.Record }
+        if raw[0] == '[' { return }
         if raw[0] == '{' {
-            if emit { punctuation(mut out, '{', limit)? }
             let at: u64 = 1
             while at < raw.len() {
-                let child = word16(raw, at)
-                let n = word16(raw, at + 2)
-                if emit {
-                    if at > 1 { punctuation(mut out, ',', limit)? }
-                    if n > limit - out.len() { fail Error.Record }
-                    out.push_bytes(b[code - TEXT + 8 + at..code - TEXT + 8 + at + n])
-                }
-                at += 4 + n
-                r.value(b, data, limit, child, depth + 1, emit, need, mut seen, mut out)?
+                r.skip(b, data, limit, word16(raw, at), depth + 1, need, mut seen, mut out)?
+                at += 4 + word16(raw, at + 2)
             }
-            if emit { punctuation(mut out, '}', limit)? }
-            if emit && whole { seen.add(path, start, out.len()) }
-            return
-        }
-        if raw[0] == '[' {
-            if emit { append(b, code, limit, mut out)? }
-            if emit && whole { seen.add(path, start, out.len()) }
             return
         }
         if raw[0] == 1 {
@@ -244,43 +359,31 @@ priv fn Reader.value(mut r: Reader, b: [u8], data: [u8], limit: u64, path: u64, 
             while true {
                 let p = part_at(raw, at)
                 at = p.next
-                if emit {
-                    if p.value - p.from > limit - out.len() { fail Error.Record }
-                    out.push_bytes(b[code - TEXT + 4 + p.from..code - TEXT + 4 + p.value])
-                }
-                if p.path == CLOSING { break }
-                if p.path & FIXED == 0 { r.value(b, data, limit, p.path, depth + 1, emit, need, mut seen, mut out)?; continue }
+                if p.path == CLOSING { return }
+                if p.path & FIXED == 0 { r.skip(b, data, limit, p.path, depth + 1, need, mut seen, mut out)?; continue }
                 let child = p.path & (FIXED - 1)
-                if !emit && need[child] == 0 { continue }
+                if need[child] == 0 { continue }
                 if p.to - p.value > limit - out.len() { fail Error.Record }
                 let from = out.len()
-                out.push_bytes(b[code - TEXT + 4 + p.value..code - TEXT + 4 + p.to])
+                out.push_bytes(raw[p.value..p.to])
                 seen.add(child, from, out.len())
             }
-            if emit && whole { seen.add(path, start, out.len()) }
-            return
         }
     }
-    if !emit && need[path] == 0 {
-        if code == 0 || code == QUOTED { r.skip_words(b, data, limit, mut out)? }
-        else if code >= TEXT {
-            let raw = spelling(b, code)
-            if raw[0] == 0 {
-                r.number(data, raw, limit, false, mut out)?
-            }
-        }
-        return
+    if wanted {
+        let start = out.len()
+        r.simple(b, data, path, code, limit, mut seen, mut out)?
+        seen.keep(b, path, start, out)
+    } else if code == 0 || code == QUOTED { r.skip_words(b, data, limit, mut out)? }
+    else if code >= TEXT {
+        let raw = spelling(b, code)
+        if raw[0] == 0 { r.number(data, raw, limit, false, mut out)? }
     }
-    if code > 0 && code < ARRAY { r.recover(b, data, path, code, seen, limit, mut out)? }
-    else { r.scalar(b, data, code, limit, mut out)? }
-    if out.len() == start { fail Error.Record }
-    let c = out.byte(start)
-    if word16(b, directory(path) + 18) >= TRACK && (whole || (c != '{' && c != '[')) { seen.add(path, start, out.len()) }
 }
 
-// A reader ends in the state that says how long the JSON was.
+// A reader ends in the state that says how long the JSON was, and has used what it read before its turn.
 priv fn Body.finished(body: Body, r: Reader, n: u64) fails { Error } {
-    if r.left != 0 || r.x != 65536 + (if body.known { 0u64 } else { n & 65535 }) || (body.known && n != body.most) { fail Error.Record }
+    if r.early.path != 0 || r.left != 0 || r.x != 65536 + (if body.known { 0u64 } else { n & 65535 }) || (body.known && n != body.most) { fail Error.Record }
 }
 
 fn Body.expand(body: Body, b: [u8], mut out: std.bytes.Bytes) fails { Error } {
@@ -289,7 +392,7 @@ fn Body.expand(body: Body, b: [u8], mut out: std.bytes.Bytes) fails { Error } {
     let seen = Seen.new(word32(b, 0))
     let start = out.len()
     out.reserve(if body.known { body.most + 32 } else { 4 * body.data.len() })
-    r.value(b, body.data, start + body.most, ROOT, 0, true, b[..0], mut seen, mut out)?
+    r.whole(b, body.data, start + body.most, ROOT, 0, mut seen, mut out)?
     let n = out.len() - start
     body.finished(r, n)?
     if out.byte(start) != 123 || out.byte(out.len() - 1) != 125 { fail Error.Record }
@@ -307,7 +410,7 @@ fn Body.holds(body: Body, b: [u8], json: [u8]) -> bool fails { Error } {
         let end = at + 4 + word16(shape, at + 2)
         out.push_byte(if at == 1 { '{' } else { ',' })
         out.push_bytes(shape[at + 4..end])
-        r.value(b, body.data, body.most, word16(shape, at), 1, true, b[..0], mut seen, mut out)?
+        r.whole(b, body.data, body.most, word16(shape, at), 1, mut seen, mut out)?
         if out.len() >= json.len() || !out.view_range(from, out.len()).eq(json[from..out.len()]) { return false }
         at = end
     }
@@ -395,11 +498,11 @@ fn select_field(b: [u8], data: [u8], limit: u64, name: str, mut out: std.bytes.B
     let seen = Seen.new(need.len())
     let j: u64 = 1
     while j < at {
-        r.value(b, data, limit, word16(shape, j), 1, false, need, mut seen, mut out)?
+        r.skip(b, data, limit, word16(shape, j), 1, need, mut seen, mut out)?
         j += 4 + word16(shape, j + 2)
     }
     let start = out.len()
-    r.value(b, data, limit, word16(shape, at), 1, true, need, mut seen, mut out)?
+    r.whole(b, data, limit, word16(shape, at), 1, mut seen, mut out)?
     out.consume(start)
     true
 }
@@ -412,6 +515,7 @@ pub struct Selection {
     priv offsets: Vec<u64> = []
     priv need: Vec<u8> = []
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv seen: Seen = Seen.new(0)
 }
 
 /// Selects exact names. Missing and duplicate names add no fields.
@@ -452,16 +556,16 @@ fn Selection.read(mut pick: Selection, b: [u8], hash: u64, data: [u8], limit: u6
     let shape = spelling(b, code)
     pick.resolve(b, hash, code, shape)?
     if pick.offsets.is_empty() { return }
-    let seen = Seen.new(pick.need.len())
+    pick.seen.clear(pick.need.len())
     pick.scratch.clear()
     let at: u64 = 1
     for pos in pick.offsets {
         while at < pos {
-            r.value(b, data, limit, word16(shape, at), 1, false, pick.need, mut seen, mut pick.scratch)?
+            r.skip(b, data, limit, word16(shape, at), 1, pick.need, mut pick.seen, mut pick.scratch)?
             at += 4 + word16(shape, at + 2)
         }
         let start = pick.scratch.len()
-        r.value(b, data, limit, word16(shape, pos), 1, true, pick.need, mut seen, mut pick.scratch)?
+        r.whole(b, data, limit, word16(shape, pos), 1, mut pick.seen, mut pick.scratch)?
         if out.len() > 1 { out.push_byte(',') }
         at = pos + 4 + word16(shape, pos + 2)
         out.push_bytes(shape[pos + 4..at])
