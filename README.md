@@ -145,6 +145,8 @@ sic 23d108fb and Elasticsearch 9.5.5. With nothing in memory: sic 3c485caa and E
 | BM25, any word | **2.2× faster** | **3.9× faster** | **2.1× faster** |
 | BM25, any word, all counted | **5.1× faster** | **4.8× faster** | **6.1× faster** |
 | BM25, any word, with a filter | **3.0× faster** | **2.9× faster** | **1.6× faster** |
+| BM25, a question of 40 words | **22× faster** | – | **3.4× faster** |
+| BM25, a question of 200 words | **24× faster** | – | **2.6× faster** |
 | how many match a filter asked before | **18× faster** | – | **2.0× faster** |
 | how many match a new filter | **2.4× faster** | **2.5× faster** | 1.1× slower |
 | all records by author | **4.7× faster** | **4.1× faster** | **Elasticsearch failed** |
@@ -152,6 +154,8 @@ sic 23d108fb and Elasticsearch 9.5.5. With nothing in memory: sic 3c485caa and E
 *By default* isn't the same work: Elasticsearch takes records with any of the words, sic wants all of them and drops some from the end until it has enough. With 16 at once the mean time decides and not the typical one, so sic's slow searches weigh more: for *all words, as spelled* its typical time is the same as Elasticsearch's, its mean twice as long.
 
 Each kind is asked until its typical time stays within 3%, for at most 30 seconds. It hadn't settled by then in one of the five runs of Elasticsearch for *BM25, any word, all counted* and for *a filter asked before*, and in one of sic's for *all words, as spelled* and for *all records by author*. *BM25, any word, with a filter* was measured by itself: with files in memory and with 16 at once it's sic 0.1.0-nightly.1, five runs of each engine in turns from 04:14 to 04:20 UTC on 29 December.
+
+The two long questions were measured by themselves too, with sic 23d108fb, five runs of each engine in turns from 03:38 to 05:12 UTC on 29 December: 50 questions of 40 words and 30 of 200. A paper needs a tenth of the words. With one client sic spreads such a question over 10 to 12 threads and Elasticsearch uses one, so the processor time is the fairer comparison: 56 ms against 121 for a question of 40 words, 215 against 351 for 200. Elasticsearch hadn't settled after 30 seconds in one of its five runs at each length.
 
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -177,6 +181,8 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 | BM25, any word | 3.84 | **1.71** | 10.8 | **6.45** |
 | BM25, any word, all counted | 15.5 | **3.03** | 51.7 | **9.53** |
 | BM25, any word, with a filter | 7.85 | **2.62** | 18.4 | **4.79** |
+| BM25, a question of 40 words | 110 | **5.09** | 198 | **7.34** |
+| BM25, a question of 200 words | 363 | **15.1** | 398 | **22.1** |
 | how many match a filter asked before | 4.61 | **0.25** | 15.0 | **0.29** |
 | how many match a new filter | 4.30 | **1.81** | 10.4 | **2.90** |
 | all records by author | 1,740 | **369** | 1,897 | **372** |
@@ -204,6 +210,8 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 | BM25, any word | 3,244 | **6,693** |
 | BM25, any word, all counted | 608 | **3,696** |
 | BM25, any word, with a filter | 1,521 | **2,439** |
+| BM25, a question of 40 words | 122 | **414** |
+| BM25, a question of 200 words | 36.3 | **93.0** |
 | how many match a filter asked before | 20,388 | **39,936** |
 | how many match a new filter | 3,075 | 2,681 |
 | all records by author | failed | **11.1** |

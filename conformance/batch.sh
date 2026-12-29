@@ -1,7 +1,7 @@
 #!/bin/bash
 # Compares sic with Meilisearch 1.60.1 on a machine of its own, such as a node of a cluster, and only counts what's right and wrong.
 #
-#   batch.sh random [SEED]    random settings, documents and searches: everything, marks, federated, chosen fields, stop words, whole lives
+#   batch.sh random [SEED]    random settings, documents and searches: everything, marks, federated, chosen fields, fields inside others, stop words, whole lives
 #   batch.sh large [SEED]     sorts, distinct values and changes of settings in indexes of 200,000 documents
 #
 # Goes on with SEED, SEED + 1, … until $MINUTES are over (60), prints a summary and ends with 1 if something new differs. The same
@@ -21,7 +21,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 job=${1:-help} seed=${2:-1} began=$SECONDS
-case $job in random) kinds="everything marks federated fields stop-words lives long-lives";; large) kinds="sorts distinct";; *) sed -n '2,21p' "$0"; exit 2;; esac
+case $job in random) kinds="everything marks federated fields nested stop-words lives long-lives";; large) kinds="sorts distinct";; *) sed -n '2,21p' "$0"; exit 2;; esac
 results=${RESULTS:-${XDG_CACHE_HOME:-$HOME/.cache}/sic-conformance/batch}; mkdir -p "$results"; results=$(cd "$results" && pwd)
 commit=${COMMIT:-$(git rev-parse HEAD 2>/dev/null || grep -xE '[0-9a-f]{40}' .git/HEAD)} || { echo "say with COMMIT which commit this is" >&2; exit 2; }
 real=${MEILISEARCH_BINARY:-$results/meilisearch-1.60.1} sic=${SIC_BINARY:-$results/sic-$commit}
@@ -58,12 +58,14 @@ beat() {
 
 # One comparison, such as marks-7. It's one line of `done` in the end, and leaves files only if something new differs.
 compare() {
-  local kind=${1%-*} number=${1##*-} far=german,chinese,japanese,korean,thai,arabic,hebrew more=() log=$TMPDIR/$1.txt found=$TMPDIR/$1.found beat=$TMPDIR/$1.beat code asked new try pulse
+  local kind=${1%-*} number=${1##*-} far=german,chinese,japanese,korean,thai,arabic,hebrew more=() cases=${CASES:-100} log=$TMPDIR/$1.txt found=$TMPDIR/$1.found beat=$TMPDIR/$1.beat code asked new try pulse
   grep -q "^$1 " "$out/done" && return
   case $kind in
     everything) more=(--skip german);;
     marks) more=(--often attributesToHighlight,attributesToCrop,showMatchesPosition --skip german,_geojson);;
     federated) more=(--often federation,facetsByIndex,rankingScoreThreshold --skip $far);;
+    # Each has some thousand documents, so making a failure small takes long. The others are counted.
+    nested) more=(--nested --failures 8 --shrink 5) cases=$((cases / 5 + 1));;
     fields) more=(--often attributesToSearchOn,matchingStrategy --skip $far);;
     stop-words) more=(--often stopWords,separatorTokens,nonSeparatorTokens,dictionary --skip $far);;
   esac
@@ -75,7 +77,7 @@ compare() {
       distinct) python3 conformance/filter/distinct.py "$sic" "$real" 1 200000 300 "$number";;
       lives) python3 conformance/lives.py "$real" "$sic" --seed "$number" --lives "${LIVES:-25}" --jobs 1 --each 99 --failures 99 --out "$found";;
       long-lives) python3 conformance/lives.py "$real" "$sic" --seed "$number" --lives 1 --long 800 --jobs 1 --each 99 --failures 99 --out "$found";;
-      *) python3 conformance/compare.py "$sic" --real "$real" --seed "$1" --cases "${CASES:-100}" --jobs 2 --each 99 --failures 99 --any-time --out "$found" "${more[@]}";;
+      *) python3 conformance/compare.py "$sic" --real "$real" --seed "$1" --cases $cases --jobs 2 --each 99 --failures 99 --any-time --out "$found" "${more[@]}";;
     esac > "$log" 2>&1 || code=$?
     # How many were asked and how many differ in a new way, from the last lines of each program.
     case $kind in
