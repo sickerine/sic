@@ -698,6 +698,9 @@ class Maker:
     def add(self, count, index="a"):
         documents = [self.document(self.new_id()) for _ in range(count)]
         self.learn(self.random.sample(documents, min(count, 1000)))
+        if index == "a":
+            documents += self.crowds
+            self.crowds = []
         step = {"method": self.pick("POST", "POST", "PUT"), "path": f"/indexes/{index}/documents", "body": documents}
         if self.chance(0.3):
             step["query"] = {"primaryKey": "id"}
@@ -755,7 +758,7 @@ class Maker:
         self.texts = []
         self.geo = self.chance(0.3)
         self.ids = self.pick("numbers", "numbers", "words")
-        self.fields, documents = {}, []
+        self.fields, self.crowds, documents = {}, [], []
         if self.given:
             count = len(self.given) if self.whole else self.large or self.random.randint(5, 400)
             documents = self.given if self.whole else self.random.sample(self.given, min(count, len(self.given)))
@@ -769,11 +772,22 @@ class Maker:
             self.words += [LONG] if self.chance(0.1) else []
             self.categories = [self.word() for _ in range(4)] + ["Red", "red"]
             self.fields = self.make_fields()
+            if "beginnings" in self.often:
+                self.crowd()
         self.names = list(self.fields) or list(self.known)
         for name in list(self.names):
             self.names += {"author": ["author.name", "author.born.year", "author.born.city"],
                            "cast": ["cast.name", "cast.age"], "mixed": ["mixed.deep.er"]}.get(name, [])
         return documents
+
+    def crowd(self):
+        """Beginnings that 100 words or more have: Meilisearch looks those up in another way than others.
+        No other document gets the ids of these: it keeps a beginning as it was once fewer words have it."""
+        texts = [name for name in ("title", "overview", "description", "tags") if name in self.fields] or ["title"]
+        for word in self.some(self.words, 1, 3):
+            beginning = word[: self.random.randint(1, 4)]
+            self.words.append(beginning)
+            self.crowds.append({"id": 10**7 + len(self.crowds), self.pick(*texts): " ".join(f"{beginning}{number}" for number in range(100, 200))})
 
     def questions(self, count):
         for _ in range(count):
@@ -781,10 +795,11 @@ class Maker:
             self.steps.append(self.spoil(step) if self.chance(0.08) else step)
 
     def renew_prefixes(self):
-        """Meilisearch keeps what it knows of the beginnings of 100 words or more when settings change what words there are.
+        """Meilisearch keeps what it knows of the beginnings of 100 words or more when settings change what words there are,
+        or when documents go and leave fewer words.
 
         In languages with few letters, or without spaces, a few hundred documents have that many."""
-        if "/settings" in self.steps[-1]["path"] and self.current.get("prefixSearch") != "disabled":
+        if ("/settings" in self.steps[-1]["path"] or "beginnings" in self.often) and self.current.get("prefixSearch") != "disabled":
             path = "/indexes/a/settings/prefix-search"
             self.steps += [{"method": "PUT", "path": path, "body": value} for value in ("disabled", "indexingTime")]
 
@@ -838,6 +853,7 @@ def make(seed, documents=None, whole=False, skip=(), large=0, network=False, oft
     """`skip` has names of WORDS to do without, `large` is about how many documents to have, or 0.
     With `network`, some requests are for another server, which has an index `a` of its own.
     `often` has names of parameters that most searches should have, and of settings that most indexes should.
-    It may also have `languages` for words of many languages together, `federation` for searches in several
-    indexes, and `settings` for changes of settings with the same questions before and after."""
+    It may also have `languages` for words of many languages together, `beginnings` for ones that 100 words
+    have, `federation` for searches in several indexes, and `settings` for changes of settings with the same
+    questions before and after."""
     return Maker(seed, documents, whole, skip, large, network, often).make()
