@@ -142,8 +142,8 @@ through a mapping, so on file systems that write every change to a new place, as
 An index learns how to pack its documents once no task has come for two seconds. If tasks keep coming, it tries in a shorter
 pause as soon as it has waited for four seconds in vain, in all pauses since together. A task that comes then waits until
 learning is given up, about ten milliseconds, and the next try needs a pause twice as long as all that was given up. So changes
-that come steadily aren't held up again and again, and with one every 50 ms an index only learns when they stop. Its segments
-are merged meanwhile.
+that come steadily aren't held up again and again. An index that takes longer to learn than the pauses between them does so when
+they stop, and its segments are merged meanwhile.
 
 ## Webhooks and exports
 
