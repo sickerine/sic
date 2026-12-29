@@ -772,7 +772,7 @@ test "a batch that fails, is canceled or is cut off leaves the index as it was b
 }
 
 /// A disk that makes nothing safe while there's a file `/refuse`, and maps no file while there's `/unread`.
-priv layer Refusing: std.sys.Fs needs { std.sys.Fs } {
+layer Refusing: std.sys.Fs needs { std.sys.Fs } {
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
         if std.sys.Fs.exists("/refuse") ?? false { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
         std.sys.Fs.sync(fd, how)?
@@ -2448,7 +2448,7 @@ priv fn pause(e: Engine, gap: u64, room: (u64) -> bool) needs { std.sys.Fs, std.
     }
 }
 
-test "documents that come a few at a time are packed once nothing has come for a moment, and not before" (seed: u64) {
+test "documents that come a few at a time are packed once nothing has come for a moment, or that was waited for in vain" (seed: u64) {
     let r = std.rand.seeded(seed)
     for gap in [5u64, 1000, 3000] {
         provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
@@ -2462,9 +2462,9 @@ test "documents that come a few at a time are packed once nothing has come for a
                 pause(e, gap, { _ => true })
                 most = std.num.max(most, segments(e, "a")?)
                 // A record that isn't packed takes a few bytes more than its document.
-                assert stored_bytes(e, "a")? > bytes || (gap == 3000 && docs >= 512 && bytes + 32 * docs >= 512 * 1024)
+                assert stored_bytes(e, "a")? > bytes || (gap != 5 && docs >= 512 && bytes + 32 * docs >= 512 * 1024)
             }
-            assert (stored_bytes(e, "a")? < bytes / 2) == (gap == 3000)
+            assert (stored_bytes(e, "a")? < bytes / 2) == (gap != 5)
             // They aren't joined before, which would write them twice, unless somebody keeps sending.
             assert if gap == 5 { most > 12 } else { most < 10 }
             idle(e)
@@ -2497,6 +2497,8 @@ test "an index learns in a pause whichever others are open, and those are merged
 test "learning that uploads keep cutting off isn't begun again and again, and segments are merged meanwhile" (seed: u64) {
     let r = std.rand.seeded(seed)
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // Pauses that are shorter than the moment it waits for, and longer.
+        let gap = [1500u64, 5000][r.below(2)] * 1_000_000
         let e = Engine.open(Options { dir: "/db" })?
         defer Engine.close(move e)
         let bytes = 0u64
@@ -2504,15 +2506,24 @@ test "learning that uploads keep cutting off isn't begun again and again, and se
         let begun = 0u64
         for i in 1..30 {
             bytes += send_alike(e, "a", mut r, i * 1000, 5)?
-            pause(e, 5000, { more =>
-                // Learning asks for room once it's done. Joining these takes less than a megabyte.
-                let learned: bool = Shared.with_mutex(e.busy) { mut b => b.in_vain } < 4_000_000_000
-                if learned {
-                    begun += 1
-                    std.sys.Clock.sleep(std.time.millis(1000 + r.below(500).to_i64()))
+            let bell = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move bell)
+            for chore in e.chores() {
+                if e.patience(chore) >= gap {
+                    if chore == .Learning { e.give_up(gap) }
+                    break
                 }
-                !learned
-            })
+                e.rest(bell, { _ =>
+                    // Learning asks for room once it's done, and then the next upload is there.
+                    if chore == .Learning {
+                        begun += 1
+                        std.sys.Clock.sleep(std.time.millis(1000 + r.below(500).to_i64()))
+                        bell.notify_all()
+                    }
+                    true
+                }, chore)
+                if bell.is_set() { break }
+            }
         }
         assert begun > 0 && begun <= 3
         assert segments(e, "a")? < 10 && stored_bytes(e, "a")? > bytes
@@ -2521,7 +2532,7 @@ test "learning that uploads keep cutting off isn't begun again and again, and se
     }
 }
 
-test "an index that has outgrown its model learns once nothing comes for a moment, and is merged meanwhile" (seed: u64) {
+test "an index that has outgrown its model learns once that was waited for in vain, not right after each upload" (seed: u64) {
     let r = std.rand.seeded(seed)
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let e = Engine.open(Options { dir: "/db" })?
@@ -2538,15 +2549,46 @@ test "an index that has outgrown its model learns once nothing comes for a momen
             docs += n
         }
         assert learns(e, "a")?
-        for i in 0..8 {
-            let n = 1 + r.below(5)
-            let _ = send_alike(e, "a", mut r, 100_000 + 10 * i, n)?
-            pause(e, 1000 + r.below(900), { _ => true })
+        let (i, waited) = (0u64, 0u64)
+        while waited < 4000 {
             assert learns(e, "a")?
+            let (n, gap) = (1 + r.below(5), 1000 + r.below(900))
+            let _ = send_alike(e, "a", mut r, 100_000 + 10 * i, n)?
+            pause(e, gap, { _ => true })
+            i += 1
+            waited += gap
         }
-        assert segments(e, "a")? < 4
-        pause(e, 2500, { _ => true })
+        assert learns(e, "a")?
+        let _ = send_alike(e, "a", mut r, 200_000, 1)?
+        pause(e, 1000, { _ => true })
         assert !learns(e, "a")? && segments(e, "a")? < 4
+    }
+}
+
+test "a server that's told to stop while it learns between large batches begins nothing more" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for i in 0..3 { let _ = send_alike(e, "a", mut r, i * 250, 250)? }
+        idle(e)
+        let docs = 1000u64
+        // The last one is large enough for the memory that learning takes.
+        for i in 0..35 {
+            let n = if i == 34 { 4500u64 } else { 600 + r.below(100) }
+            let file = write_lines(e, [object_of([("id", text("$k")), ("name", text("a fox"))]) for k in docs..docs + n])?
+            let _ = e.enqueue(.Add { index: "a", file, count: n, primary: .None, partial: false, create: true, new_index: true }, .None)?
+            assert e.step()?
+            docs += n
+        }
+        let (asked, before) = (0u64, segments(e, "a")?)
+        assert before > 32 && learns(e, "a")?
+        e.thin_out() { _ =>
+            asked += 1
+            e.stop()
+            true
+        }?
+        assert asked == 1 && segments(e, "a")? == before && learns(e, "a")?
     }
 }
 
