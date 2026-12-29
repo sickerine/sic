@@ -4,7 +4,7 @@ namespace sic.bm25
 pub struct Found {
     /// The best, best first.
     pub hits: Vec<Hit> = []
-    /// How many records match, exactly.
+    /// How many records match, exactly unless a search was content with fewer.
     pub total: u64 = 0
 }
 
@@ -31,8 +31,9 @@ pub fn Cache.find(c: Cache, s: sic.index.Snapshot, clause: Clause, finder: Optio
     Prepared.run(move q, s, finder, cold, [set.files[i].table(s, i) for i in 0..set.files.len()], k, false, searches).found
 }
 
-/// Like `find`, for a clause whose parts are the words of a question, one after another, with the scores that `ask` gives them.
-pub fn Cache.find_words(c: Cache, s: sic.index.Snapshot, words: Question, clause: Clause, finder: Option<sic.filter.Finder>, k: u64, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+/// Like `find`, for a clause whose parts are the words of a question, one after another, with the scores that `ask` gives them. If more than
+/// `maximum` match, the total can be any number from there on.
+pub fn Cache.find_words(c: Cache, s: sic.index.Snapshot, words: Question, clause: Clause, finder: Option<sic.filter.Finder>, k: u64, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64), maximum: u64 = std.u64.MAX) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
     if k == 0 { return c.find(s, clause, finder, 0, searches) }
     let cold = s.prefetch_rows() { => clause.words() }
     if clause.many() is .Some(least) {
@@ -45,6 +46,7 @@ pub fn Cache.find_words(c: Cache, s: sic.index.Snapshot, words: Question, clause
     defer held.put(move set)
     let q = Prepared.new(s, clause, .Some(held))
     q.times = words.times.clone()
+    q.maximum = maximum
     let roots = words.words.keys_view()
     if clause is .All { parts } | .Any { parts } | .Least { parts, .. } {
         let list = Posting {}
@@ -104,7 +106,8 @@ priv fn marked(s: sic.index.Snapshot, clause: Clause, least: u64, finder: Option
         let (bits, from): (Vec<u64>, u32) = ([], 0)
         while from < part.docs {
             let n = std.num.min(WIDE.to_u32(), part.docs - from)
-            eligible(finder, s, i, from, n, mut room, mut within)
+            within.clear()
+            if finder is .Some(f) { eligible(f, s, i, from, n, mut room, mut within) }
             let _ = long.enough(part, least, from, n, mut within, mut tally)
             for w in 0..(n.to_u64() + 63) / 64 { bits.push(std.bytes.load_u64_le(within, w * 8)) }
             from += n
@@ -147,6 +150,8 @@ struct Prepared {
     census: Census = Census {}
     /// How often a question has each of the words, if these are its own.
     times: Vec<u32> = []
+    /// How many matches are enough to have counted.
+    maximum: u64 = std.u64.MAX
     /// Whether only the first rows have been asked for.
     first: bool = false
 }
@@ -205,6 +210,7 @@ struct Asker {
     before: bool = false
     room: sic.filter.Room = sic.filter.Room.new()
     run: Vec<u8> = []
+    rows: Vec<u32> = []
     all: Vec<u64> = Vec.filled<u64>(1024, 0)
     /// The rows found in the last stretch, and how many.
     bits: Vec<u64> = Vec.filled<u64>(1024, 0)
@@ -248,16 +254,15 @@ fn Asker.ask(mut a: Asker, s: sic.index.Snapshot, finder: Option<sic.filter.Find
     a.count = 0
     for word in a.bits { a.count += word.popcount() }
     if a.count > 0 && !a.before && finder is .Some(f) {
-        let rows: Vec<u32> = []
-        list_rows(a.bits, x.from, mut rows)
-        f.keep_rows(s, segment, mut rows)
-        clear(mut a.bits)
-        set_rows(rows, x.from, mut a.bits)
-        a.count = rows.len()
+        let most = if a.count < MATCHES { MATCHES } else if f.simple(s, segment) is .Some(each) { each * MATCHES } else { std.u64.MAX }
+        a.count = sift(f, s, segment, x.from, std.num.min(65536, x.part.docs - x.from), most, mut a.bits, mut a.room, mut a.rows, mut a.run)
     }
 }
 
 priv const STEP: u32 = 65536
+/// From so many matches in a stretch on, for each comparison that a simple filter takes, it's quicker to go through its columns than to
+/// ask it about each.
+priv const MATCHES: u64 = 4096
 
 /// Finds what a clause and the filter find, for asking about it in other ways.
 pub fn matches(s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)) -> sic.filter.Finder needs { std.sys.Fs, std.tasks.Tasks } {
@@ -325,6 +330,9 @@ priv struct Scan {
     weights: [f32]
     k: u64
     mark: bool
+    maximum: u64
+    /// How many matches all workers have counted.
+    total: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 }
 
 priv struct Share {
@@ -336,6 +344,11 @@ priv struct Share {
     /// How many stretches of the segment it has looked at or passed over, and how many rows it found in them.
     seen: u64 = 0
     matched: u64 = 0
+    /// How many of its words a row of the segment needs, if that can be checked when it's scored, and whether that's quicker.
+    least: u64 = 0
+    sparing: bool = true
+    /// Whether enough rows match for that. A few narrow down the scoring so much that it pays to find them.
+    common: bool = false
     total: u64 = 0
     marked: Vec<(u64, u64, Vec<u64>)> = []
 }
@@ -365,12 +378,15 @@ priv fn Scan.stretches(p: Scan) -> Vec<u64> {
 
 // Of fewer stretches it can't tell how many matches the others have.
 priv const FEW_STRETCHES: u64 = 8
+// So many matches in a stretch are common.
+priv const DENSE_MATCHES: u64 = 256
 
 priv fn Share.begin(mut h: Share, p: Scan, i: u64, w: Work) {
     h.ask.begin(p.snapshot, p.finder, p.trees[i])
     h.lengths = sic.index.LengthsAhead.new()
     h.seen = 0
     h.matched = 0
+    h.least = if p.points.is_some() && p.maximum < std.u64.MAX { p.trees[i].least_words() } else { 0 }
     if p.points is .Some(points) {
         let part = p.snapshot.segment(i)
         let long = std.mem.replace(mut h.long, .None) ?? Long { matched: true }
@@ -387,10 +403,16 @@ priv fn Share.begin(mut h: Share, p: Scan, i: u64, w: Work) {
 
 priv fn Share.take(mut h: Share, p: Scan, i: u64, n: u64, mut w: Work) {
     let x = Place { part: p.snapshot.segment(i), from: (n << 16).to_u32() }
+    if h.least > 0 && h.sparing && h.common && h.rank.best.floor > 0.0 && p.total.load(.Relaxed) >= p.maximum && p.scale is .Some(scale) && p.points is .Some(points) {
+        h.offer_unfound(p, i, mut w, x, scale, points)
+        return
+    }
     h.ask.ask(p.snapshot, p.finder, i, p.trees[i], mut w, x)
+    h.common = h.matched + h.ask.count >= h.seen * DENSE_MATCHES
     if h.ask.count == 0 { return }
     h.total += h.ask.count
     h.matched += h.ask.count
+    let _ = p.total.fetch_add(h.ask.count, .Relaxed)
     if p.mark { h.marked.push((i, n, h.ask.bits.clone())) }
     if p.scale is .Some(scale) {
         // Other stretches have about as many matches as those so far, empty ones included. The first few say little.
@@ -410,6 +432,33 @@ priv fn Share.offer_long(mut h: Share, x: Place, table: Table, scale: Scale, poi
     long.search(x.part, table, scale, points, x.from, x.from + std.num.min(65536, x.part.docs - x.from), within) { _ => }
     std.mem.swap(mut long.best, mut h.rank.best)
     h.long = .Some(move long)
+}
+
+/// Scores the rows of a stretch without finding first who has enough of the words, once enough are counted and the page is full. Few
+/// have the points to get on it, and scoring those shows how many words they have.
+@inline(never)
+priv fn Share.offer_unfound(mut h: Share, p: Scan, i: u64, mut w: Work, x: Place, scale: Scale, points: Points) {
+    let long = std.mem.replace(mut h.long, .None) ?? Long { matched: true }
+    let ask = std.mem.replace(mut h.ask, Asker {})
+    ask.start(p.snapshot, p.finder, i, x)
+    let within: [u8; 8192] = [0; 8192]
+    for j in 0..1024 { std.bytes.store_u64_le_slice(mut within, 8 * j, ask.all[j]) }
+    std.mem.swap(mut long.best, mut h.rank.best)
+    long.least = h.least.to_u32()
+    let tries = 0u64
+    long.search(x.part, p.tables[i], scale, points, x.from, x.from + std.num.min(65536, x.part.docs - x.from), within) { mut docs =>
+        let before = tries
+        tries += docs.len()
+        if tries > TRIES {
+            if before <= TRIES { ask.ask(p.snapshot, p.finder, i, p.trees[i], mut w, x) }
+            docs.retain { d => (ask.bits[((d - x.from) >> 6).to_u64()] >> ((d - x.from) & 63).to_u64()) & 1 == 1 }
+        } else if !ask.before && p.finder is .Some(f) { f.keep_rows(p.snapshot, i, mut docs) }
+    }
+    long.least = 0
+    h.sparing = tries <= TRIES
+    std.mem.swap(mut long.best, mut h.rank.best)
+    h.long = .Some(move long)
+    h.ask = move ask
 }
 
 priv fn Scan.alone(p: Scan, mut work: Vec<Work>) -> Share {
@@ -435,6 +484,8 @@ priv fn Scan.help(p: Scan, work: [Work], turns: sic.index.Turns, main: bool) -> 
         let i = at.segment
         if at.fresh {
             w = work[i].clone()
+            // The stretches around it are for others.
+            w.ahead = 1
             h.begin(p, i, w)
         }
         h.seen += 1
@@ -458,7 +509,7 @@ priv fn long_points(trees: [Tree], work: [Work], scale: Scale, weights: [f32]) -
 }
 
 fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, cold: bool, tables: [Table], k: u64, mark: bool, searches: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
-    let Prepared { clause, trees, work, census, times, first } = move q
+    let Prepared { clause, trees, work, census, times, maximum, first } = move q
     if trees.is_empty() { return Outcome {} }
     if first { ask_rows(trees, mut work, s, finder) }
     if cold { scout(trees, mut work, s, finder) }
@@ -478,7 +529,7 @@ fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filt
     }
     let scale: Option<Scale> = if k > 0 { .Some(Scale.new(tokens, filled, terms)) } else { .None }
     let points: Option<Points> = if scale is .Some(x) { long_points(trees, work, x, weights) } else { .None }
-    let p = Scan { snapshot: s, finder, trees, tables, scale, points, weights, k, mark }
+    let p = Scan { snapshot: s, finder, trees, tables, scale, points, weights, k, mark, maximum }
     let workers = p.workers(work, searches)
     let turns = sic.index.Turns { stretches: p.stretches(), searches }
     let pieces: Vec<Share> = if workers == 1 { [p.alone(mut work)] } else {

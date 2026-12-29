@@ -1,0 +1,136 @@
+namespace sic.index
+
+// Which model the records of a joined segment are written with. Nothing else decides that.
+//
+// Documents that come sorted, as OpenAlex's files do, become unlike those that the first models learned from, and are then stored
+// twice as large as need be. So a join that makes a large segment learns from what it's about to join, and takes the new
+// model if that's clearly better. Such segments are hardly ever joined again.
+
+/// From how many documents on a join is worth learning for. To try takes about as long as loading 10,000 papers, and all of it as
+/// long as loading 100,000. While uploads keep coming, joins of papers end at 1.6 to 4.3 million, as `join_limit` counts them.
+const LARGE_JOIN: u64 = 1_500_000
+
+// More rows made records of papers little smaller, but take more memory.
+priv const REFIT_ROWS: u64 = 56_500
+
+// By how many percent a new model has to make records smaller, since all that are joined are written again for it.
+priv const REFIT_WORTH: u64 = 20
+
+// Learning from one in so many of the rows first tells whether these documents are any different, and takes a tenth of the time.
+// All of them are only learned from if that model already makes records so many percent smaller.
+priv const TRIED: u64 = 10
+priv const TRIED_WORTH: u64 = 5
+
+// How many times as many documents it takes to learn again, in halves.
+priv const REFIT_GROWTH: u64 = 9
+
+// How many documents tell which model is better.
+priv const PRICED: u64 = 1000
+
+// The documents of some segments that are still there.
+fn Generation.live(st: Generation, start: u64, end: u64) -> u64 {
+    let n = 0u64
+    for i in start..end { n += (st.info.pieces[i].docs - st.info.pieces[i].removed).to_u64() }
+    n
+}
+
+/// Whether to learn before a join. What was already learned from has to have grown enough, whether or not that gave a better
+/// model. So a document is written again for a new model at most twice until there are 20 times `large`.
+fn Generation.learns_first(st: Generation, start: u64, end: u64, large: u64) -> bool {
+    let (docs, before) = (st.live(start, end), 0u64)
+    for i in start..end { before = std.num.max(before, st.info.pieces[i].fitted) }
+    docs >= large && docs * 2 >= before * REFIT_GROWTH
+}
+
+/// The model for the records of a join: the one that new records are written with, or that most of these have, whichever makes
+/// them smaller.
+fn Generation.join_model(st: Generation, start: u64, end: u64, pending: || -> bool) -> u64 fails { Error } {
+    let latest = st.writing_model()
+    if latest == 0 { return st.info.pieces[start].model }
+    let most = st.usual_model(start, end)
+    if most == latest || most == 0 { return latest }
+    if st.priced(start, end, st.model(most)?, pending)?.0 < st.priced(start, end, st.model(latest)?, pending)?.0 { most } else { latest }
+}
+
+// The model that most of these documents have, of those that can still be written with. Zero if there's none.
+priv fn Generation.usual_model(st: Generation, start: u64, end: u64) -> u64 {
+    let (best, most) = (0u64, 0u64)
+    for i in start..end {
+        let id = st.info.pieces[i].model
+        if id == 0 || id == best || !st.is_writable(id) { continue }
+        let n = 0u64
+        for k in start..end { if st.info.pieces[k].model == id { n += st.live(k, k + 1) } }
+        if n > most { most = n; best = id }
+    }
+    best
+}
+
+// How many bytes about a thousand documents from all over some segments take with a model, how long their JSON is and how many
+// they are. They're always the same ones, and only one is in memory at a time, as they may be long. While something is `pending`
+// it stops early, and what it says is of no use.
+fn Generation.priced(st: Generation, start: u64, end: u64, with: sic.documents.Model, pending: || -> bool) -> (u64, u64, u64) fails { Error } {
+    let encoder = sic.documents.Encoder.new()
+    let symbols = sic.documents.Symbols.new()
+    let (json, record) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (size, long, count) = (0u64, 0u64, 0u64)
+    let step = st.live(start, end) / PRICED + 1
+    let turn = 0u64
+    for i in start..end {
+        let s = st.segment(i)
+        let model = st.model_for(i)?
+        for from in 0..(s.docs.to_u64() + step - 1) / step {
+            let row = from * step + sic.documents.by_chance(turn, step)
+            turn += 1
+            if pending() { return (size, long, count) }
+            if row >= s.docs.to_u64() || !s.alive(row.to_u32()) { continue }
+            let (old, bytes) = s.stored(row.to_u32(), model)?
+            json.clear()
+            record.clear()
+            try { old.decode(bytes, mut json)? } catch { _ => fail damaged("model sample") }
+            try { encoder.encode(with, symbols, json, mut record)? } catch { _ => fail damaged("document transcoding") }
+            size += record.len()
+            long += json.len()
+            count += 1
+        }
+    }
+    (size, long, count)
+}
+
+/// Learns from the documents that a join is about to put together, and adds the model if it makes them that much smaller than
+/// the one that the join would take otherwise. New records are written with it then too. Either way it notes how many documents
+/// it learned from, so the join is the next step. False if it was stopped.
+fn Generation.refit(mut st: Generation, dir: str, start: u64, end: u64, memory: u64, room: (u64) -> bool, pending: || -> bool)
+    -> bool needs { std.sys.Fs } fails { Error } {
+    let docs = st.live(start, end)
+    let learned: Option<std.bytes.Bytes> = .None
+    let (now, long, count) = if st.writing_model() == 0 { (0u64, 0u64, 0u64) } else { st.priced(start, end, st.model(st.join_model(start, end, pending)?)?, pending)? }
+    // These may be much longer than the documents that were learned from before.
+    let mean = long / std.num.max(1u64, count)
+    let rows = std.num.min(std.num.min(sample_room(docs, mean, memory), sic.documents.rows_to_learn(docs)), REFIT_ROWS)
+    if rows >= 512 && count > 0 {
+        for (n, worth) in [(rows / TRIED, TRIED_WORTH), (rows, REFIT_WORTH)] {
+            let new = st.learn_from(start, end, n, mean, memory, pending)? ?? return false
+            let model = try { sic.documents.Model.open(new)? } catch { _ => fail damaged("model training") }
+            if st.priced(start, end, model, pending)?.0 * 100 >= now * (100 - worth) { break }
+            if n == rows { learned = .Some(move new) }
+        }
+    }
+    let more = if learned is .Some(m) { m.len() } else { 0u64 }
+    if pending() || !room(st.additional(more)) || pending() { return false }
+    if learned is .Some(m) {
+        st.attach(dir, .None, m)?
+        st.info.trained_for = std.num.max(st.info.trained_for, st.info.docs)
+        st.info.training_rows = std.num.max(st.info.training_rows, rows)
+    }
+    for i in start..end { st.info.pieces[i].fitted = docs }
+    true
+}
+
+// A model of so many documents from all over some segments. None if it was stopped.
+fn Generation.learn_from(st: Generation, start: u64, end: u64, rows: u64, mean: u64, memory: u64, pending: || -> bool) -> Option<std.bytes.Bytes>
+    fails { Error } {
+    let trainer = sic.documents.Trainer.new(rows, st.live(start, end), memory.saturating_sub(SAMPLE_BUFFER))
+    for replay in [false, true] { if st.feed(mut trainer, start, end, rows, mean, replay, pending)? == 0 { return .None } }
+    let new = try { sic.documents.Trainer.finish(move trainer, pending)? } catch { _ => fail damaged("model training") }
+    if new.is_empty() || pending() { .None } else { .Some(move new) }
+}

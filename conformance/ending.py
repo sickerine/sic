@@ -25,9 +25,12 @@ def child_of(process):
     until = time.monotonic() + PATIENCE
     while time.monotonic() < until and process.poll() is None:
         for pid in subprocess.run(["pgrep", "-P", str(process.pid)], capture_output=True, text=True).stdout.split():
-            with open(f"/proc/{pid}/cmdline", "rb") as command:
-                if b"--kept" in command.read():
-                    return int(pid)
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as command:
+                    if b"--kept" in command.read():
+                        return int(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
         time.sleep(0.02)
     raise SystemExit("the server has no child")
 
@@ -36,7 +39,7 @@ def runs(pid):
     try:
         with open(f"/proc/{pid}/stat") as stat:
             return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
 
 

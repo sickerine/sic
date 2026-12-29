@@ -211,14 +211,16 @@ priv struct Source {
     to: u64
 }
 
+// How much JSON each thread packs before the next look at whether something else is to be done. That takes about ten milliseconds.
+priv const PACK_ROUND: u64 = 1 << 20
+
 // Limit both bytes and rows in flight. In particular, a batch of large
-// records must not allocate a full buffer for every worker. And `pending` is only asked before each batch, which takes each worker
-// about ten milliseconds if it packs a megabyte of JSON.
+// records must not allocate a full buffer for every worker.
 fn Generation.recode(st: Generation, runs: [Stretch], target: u64, memory: u64, pending: || -> bool, mut out: Output)
     -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let width = std.tasks.Tasks.width()
-    let limit = std.num.min(memory / 16, std.num.min(width, 8u64) << 20)
-    let most = width * std.num.min(512u64, (1 << 20) / st.mean() + 1)
+    let limit = std.num.min(memory / 16, std.num.min(width, 8u64) * PACK_ROUND)
+    let most = width * std.num.min(512u64, PACK_ROUND / st.info.mean() + 1)
     let symbols = sic.documents.Symbols.new()
     let batch = Vec.with_capacity<Source>(most)
     let rows = row_count(runs)
@@ -261,7 +263,7 @@ fn Generation.recode(st: Generation, runs: [Stretch], target: u64, memory: u64, 
             for part in batch { lengths.push((part.to - part.from).to_u32()) }
             bytes += total
         } else {
-            symbols.prepare(st.model(target)?, rows * st.mean())
+            symbols.prepare(st.model(target)?, rows * st.info.mean())
             let n = std.num.min(width, (size + 63) / 64)
             let done = std.tasks.run_workers(n) { i =>
                 try st.recode_block(batch[i * size / n..(i + 1) * size / n], target, symbols)
@@ -315,54 +317,52 @@ priv fn Generation.recode_block(st: Generation, batch: [Source], target: u64, sy
     records
 }
 
-// How many bytes of documents are stored as they are, for there was no model yet, and how many documents those are.
-priv fn Generation.unpacked_bytes(st: Generation) -> (u64, u64) {
-    let (bytes, docs) = (0u64, 0u64)
-    for i in 0..st.info.pieces.len() {
-        if st.info.pieces[i].model != 0 { continue }
-        bytes += st.segment(i).record_size()
-        docs += st.info.pieces[i].docs.to_u64()
-    }
-    (bytes, docs)
+// Whether a model is needed, however few documents there are to learn from. An index that never got enough at once has none, and
+// learns one when it's `idle`: until then small uploads would wait for it.
+fn Generation.needs_model(st: Generation, idle: bool) -> bool {
+    if st.writing_model() != 0 || !st.info.pieces.any({ p => p.model == 0 }) { return false }
+    // One of an earlier version can't write what's new.
+    if st.info.latest_model() != 0 { return true }
+    let plain = 0u64
+    for i in 0..st.info.pieces.len() { if st.info.pieces[i].model == 0 { plain += st.segment(i).record_size() } }
+    idle && plain >= LEAST
 }
 
-// The usual size of a document's JSON. A guess that's too small would make learning take more memory than it may.
-priv fn Generation.mean(st: Generation) -> u64 {
-    if st.info.mean_bytes != 0 { return st.info.mean_bytes }
-    let (bytes, docs) = st.unpacked_bytes()
-    if st.info.latest_model() != 0 || docs == 0 { 8192u64 } else { bytes / docs + 1 }
-}
-
-// From how many rows a model should be learned now, or zero. Nothing else decides that once documents are stored. An index
-// that never got enough at once has no model, and learns one when it's `idle`: until then small uploads would wait for it.
-fn Generation.learns(st: Generation, memory: u64, idle: bool) -> u64 {
-    let needed = false
-    if st.writing_model() == 0 && st.info.pieces.any({ p => p.model == 0 }) {
-        // One of an earlier version can't write what's new.
-        needed = st.info.latest_model() != 0 || (idle && st.unpacked_bytes().0 >= LEAST)
-    }
-    st.info.sample(memory, st.mean(), needed)
-}
+// The usual size of a document's JSON, or a guess before anything was learned.
+fn Manifest.mean(m: Manifest) -> u64 { if m.mean_bytes == 0 { 8192u64 } else { m.mean_bytes } }
 
 // Growth alone doesn't make a new model better. What's there may be sorted, and then a model that wins on all of it can lose on
 // what comes. So it takes four times the rows. A sample has 200,000 at most, so nothing is learned after one of more than 50,000.
 // Without a model to write with, any sample will do.
-fn Manifest.sample(m: Manifest, memory: u64, mean: u64, needed: bool = false) -> u64 {
+fn Manifest.sample(m: Manifest, memory: u64, needed: bool = false) -> u64 {
     if memory <= SAMPLE_BUFFER || (!needed && (m.docs < 20_000 || m.docs / 9 < m.trained_for)) { return 0 }
-    let n = sic.documents.sample_size(m.docs, mean, memory - SAMPLE_BUFFER)
+    let n = sample_room(m.docs, m.mean(), memory)
     if !needed && n / 4 < m.training_rows { return 0 }
     if n < 512 { 0u64 } else { n }
 }
 
-priv const SAMPLE_BUFFER: u64 = 16 << 20
+// What reading a sample takes besides learning from it.
+const SAMPLE_BUFFER: u64 = 16 << 20
 
-// Learns from the rows that are worth it of a sample of n.
-fn Generation.relearn(mut st: Generation, dir: str, n: u64, memory: u64, room: (u64) -> bool, pending: || -> bool)
+/// How many of so many documents that are `mean` bytes long can be learned from in this memory.
+fn sample_room(docs: u64, mean: u64, memory: u64) -> u64 { sic.documents.sample_size(docs, mean, memory.saturating_sub(SAMPLE_BUFFER)) }
+
+// Learns from the rows that are worth it of the sample that there's memory for. Documents may have become longer or shorter since
+// something was last learned, so that comes from how long they are now. If too few of them fit then, it only notes the length, and
+// the next step is something else.
+fn Generation.relearn(mut st: Generation, dir: str, memory: u64, needed: bool, room: (u64) -> bool, pending: || -> bool)
     -> bool needs { std.sys.Fs } fails { Error } {
+    let (_, long, count) = st.priced(0, st.info.pieces.len(), st.model()?, pending)?
+    if pending() { return false }
+    if count > 0 { st.info.mean_bytes = std.num.max(1u64, long / count) }
+    let n = st.info.sample(memory, needed)
+    if n == 0 { return true }
     let rows = std.num.min(n, sic.documents.rows_to_learn(st.info.docs))
     let trainer = sic.documents.Trainer.new(rows, st.info.docs, memory - SAMPLE_BUFFER)
-    let bytes = st.feed(mut trainer, rows, false, pending)?
-    if bytes == 0 || st.feed(mut trainer, rows, true, pending)? == 0 || pending() { return false }
+    let all = st.info.pieces.len()
+    let mean = st.info.mean()
+    let bytes = st.feed(mut trainer, 0, all, rows, mean, false, pending)?
+    if bytes == 0 || st.feed(mut trainer, 0, all, rows, mean, true, pending)? == 0 || pending() { return false }
     let learned = try { sic.documents.Trainer.finish(move trainer, pending)? } catch { _ => fail damaged("model training") }
     if learned.is_empty() || pending() || !room(st.additional(learned.len())) || pending() { return false }
     st.attach(dir, .None, learned)?
@@ -372,19 +372,20 @@ fn Generation.relearn(mut st: Generation, dir: str, n: u64, memory: u64, room: (
     true
 }
 
-// Take the middle live row of each equal interval, first some from everywhere and then the others. The two passes visit
+// Takes one live row of each equal share of some segments, first some from everywhere and then the others. The two passes visit
 // exactly the same documents even with holes and overlapping segments.
-priv fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, n: u64, replay: bool,
+fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, start: u64, stop: u64, n: u64, mean: u64, replay: bool,
     pending: || -> bool) -> u64 fails { Error } {
     let scratch = std.bytes.Bytes.new()
-    let turns = sic.documents.Turns.new(n, st.mean())
+    let turns = sic.documents.Turns.new(n, mean)
+    let docs = st.live(start, stop)
     let total = 0u64
     let taken = 0u64
     for until in [turns.first(), n] {
         if taken == until { continue }
         let seen = 0u64
-        let next = (2 * turns.row(taken) + 1) * st.info.docs / (2 * n)
-        for i in 0..st.info.pieces.len() {
+        let next = turns.place(taken, docs)
+        for i in start..stop {
             let s = st.segment(i)
             let model = st.model_for(i)?
             let end = seen + (s.docs - st.info.pieces[i].removed).to_u64()
@@ -412,7 +413,7 @@ priv fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, n: u
                 total += scratch.len()
                 taken += 1
                 if taken == until { break }
-                next = (2 * turns.row(taken) + 1) * st.info.docs / (2 * n)
+                next = turns.place(taken, docs)
             }
             seen = end
             let _ = try st.files[i].file.advise(.DontNeed)
