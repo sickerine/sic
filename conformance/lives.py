@@ -73,8 +73,8 @@ HIDDEN = {"processingTimeMs", "requestUid", "dumpUid", "performanceDetails", "co
           # The room something takes, and how a batch went about its work.
           "databaseSize", "usedDatabaseSize", "rawDocumentDbSize", "avgDocumentSize", "indexSize", "usedIndexSize",
           "preCompactionSize", "postCompactionSize", "progress", "progressTrace"}
-# These aren't even there in the same batches, see not-tested.md.
-ABSENT = {"writeChannelCongestion", "internalDatabaseSizes"}
+# These aren't there in both, or not in the same batches, see not-tested.md.
+ABSENT = {"writeChannelCongestion", "internalDatabaseSizes", "sicVersion"}
 # Seconds to wait for an answer, and for a task.
 SLOW, SLOW_TASK = 60, 120
 UIDS = "abcd"
