@@ -148,7 +148,7 @@ def compare(server):
         folder = Path(side,'store')
         info = json.loads((folder/'at-rest.json').read_text())
         assert info['documents'] == N
-        meta['stores'].append([info, [(str(p),p.stat().st_size,p.stat().st_mtime_ns)
+        meta['stores'].append([info, [[str(p),p.stat().st_size,p.stat().st_mtime_ns]
                               for p in sorted((folder/'data').rglob('*')) if p.suffix in ('.seg','.part')]])
     # A store's name for its version is large.py's, which isn't what the server says of itself.
     assert len({info['written by'] for info,_ in meta['stores']}) == 1
