@@ -96,17 +96,25 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | In the directory | |
 |---|---|
 | `VERSION` | how the files are written, as `sic` and a number. A start refuses a higher one than it knows, and changes nothing |
-| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). One from before 28 December 2026 is written anew by the first start |
+| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). It's written anew once more than half of it and 16 MB are over, or 256 KB after five seconds in which nothing came. |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
-| `files/N` | the documents of a task that isn't done, as gzip in pieces if they came packed and are more than 128 KiB |
+| `files/N` | the documents of a task that isn't done, packed above 1 MiB if received compressed or if JSON lines arrived while another upload waited |
 | `models` | what `huggingFace` embedders run |
-| `attempt` | what the current batch is, for the case that the server breaks down with it, and how far the log was safe, and whether the server was stopped in a pause, see [attempt.blood](attempt.blood). After any other end, indexes that have commits in the log get the files of those written again when they're opened, up to 4 MB each. It may be lost when the machine stops, and a hash tells if it's garbled |
-| `scratch`, `log.new` | only there while something is made |
+| `attempt` | what the current batch is and how often its tasks were begun in vain, for the case that the server breaks down or is killed with it, and how far the log was safe, and whether the server was stopped in a pause, see [attempt.blood](attempt.blood). After any other end, indexes that have commits in the log get the files of those written again when they're opened, up to 4 MB each. It may be lost when the machine stops, and a hash tells if it's garbled |
+| `scratch`, `log.new`, `attempt.new` | only there while something is made |
 | `importing` | there while a start makes all this from a dump or a snapshot, so that the next one begins anew if that was cut short, or refuses to start if it isn't told to import |
 
-Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 128 KiB, and once
-when its batch ends, with what the index committed if that's at most 256 KiB. After a start, whatever the disk lacks is
-written again from the log. Larger documents and commits are files that are synced themselves before the log names them.
+Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 1 MiB, and once
+when its batch ends, with what the index committed if that's at most 1 MiB. A join goes there only up to
+256 KiB, as the log would grow with the same records again and again. At most 64 MiB of documents wait in the log
+for their batch, and those that come then are files, so that the log stays small however much is sent. After a start,
+whatever the disk lacks is written again from the log. Larger documents and commits are files that are synced themselves
+before the log names them.
+
+The log always keeps some room for the ends of batches, which a commit may not use up. If a full disk leaves no more than
+that, the files of the commit are synced where they are and the log only gets the manifest. If that's still too much, which it can be with
+hundreds of kilobytes of settings, nothing of the batch stays and its tasks fail with `no_space_left_on_device`. So
+the deletion of an index behind it, which makes room, gets its turn.
 
 What was never synced may be gone or in pieces after a crash, and a start cuts it off the log. After a sync a small record
 says up to where the log is safe, or one of the next does if others are waiting for the disk. If a start finds something
@@ -123,6 +131,23 @@ fails too, new tasks and changes are refused until it succeeds, and searches go 
 own sync failed may be done nevertheless.
 
 `Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
+The indexes that were open then are read through and compared with their checksums, see [doubts.blood](doubts.blood). A file
+that was found right isn't read again for an hour, so damage that comes after that is noticed by the next merge, after an hour or
+after a restart of the machine. Searches compare nothing. If the server breaks down again before that reading is over, whoever
+wants the index waits for it, and so do the tasks behind one for that index, also those of other indexes. What's open is noted
+through a mapping, so on file systems that write every change to a new place, as btrfs and ZFS do, a full disk may end the server.
+
+## Learning between tasks
+
+An index learns how to pack its documents once no task has come for two seconds. If tasks keep coming, it tries in a shorter
+pause as soon as it has waited for four seconds in vain, in all pauses since together. A task that comes then waits until
+learning is given up, about ten milliseconds, and the next try needs a pause twice as long as all that was given up. So changes
+that come steadily aren't held up again and again. An index that takes longer to learn than the pauses between them does so when
+they stop, and its segments are merged meanwhile.
+
+A load may bring no pauses at all. An index that has nine times as many documents as when it last learned then learns between two
+large tasks, which can take ten seconds. It only does so after one that made it grow, by at least half as many documents as the task wrote.
+Changes to documents that are there, such as prices, don't wait for it.
 
 ## Webhooks and exports
 

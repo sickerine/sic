@@ -1,13 +1,13 @@
 namespace sic.tasks
 
 // Documents that wait on disk for their task, one JSON object a line. Packed files start with a mark and two u64,
-// the bytes of documents and the bytes of the file. Each piece has two u32, its size packed and unpacked, and a gzip stream.
+// the bytes of documents and the bytes of the file. Each piece has three u32, the sum of all that follows in it and its size
+// packed and unpacked, and a deflate stream. The sum is taken over what's packed, as that's a tenth of the documents.
 
 /// Text can't begin like this.
-priv const MARK: [u8; 8] = [0, 'p', 'a', 'c', 'k', 'e', 'd', '2']
-priv const OLD_MARK: [u8; 8] = [0, 'p', 'a', 'c', 'k', 'e', 'd', '\n']
+priv const MARK: [u8; 8] = [0, 'p', 'a', 'c', 'k', 'e', 'd', '3']
 priv const FILE_HEAD: u64 = 24
-priv const PIECE_HEAD: u64 = 8
+priv const PIECE_HEAD: u64 = 12
 /// The most bytes of documents in a piece.
 priv const STORED_PIECE: u64 = 1 << 20
 
@@ -33,11 +33,10 @@ pub fn PackedDocuments.write(mut p: PackedDocuments, fd: std.os.Fd, lines: [u8])
         let end: u64 = std.num.min(lines.len(), at + STORED_PIECE)
         let head: u64 = out.len()
         for _ in 0..PIECE_HEAD { out.push(0) }
-        let n: u64 = std.compress.gzip.compress_level_with_scratch_into(lines[at..end], 1, mut scratch, mut out)
-        for i in 0..4u32 {
-            out[head + i.to_u64()] = (n >> (i * 8) & 255).to_u8()
-            out[head + 4 + i.to_u64()] = ((end - at) >> (i * 8) & 255).to_u8()
-        }
+        let n: u64 = std.compress.deflate.deflate_level_with_scratch_into(lines[at..end], 1, mut scratch, mut out)
+        put_u32(mut out, head + 4, n.to_u32())
+        put_u32(mut out, head + 8, (end - at).to_u32())
+        put_u32(mut out, head, piece_sum(out[head..]))
         at = end
     }
     write_all_at(fd, p.written, out)?
@@ -45,6 +44,11 @@ pub fn PackedDocuments.write(mut p: PackedDocuments, fd: std.os.Fd, lines: [u8])
     p.written += out.len()
     p.written
 }
+
+priv fn put_u32(mut out: Vec<u8>, at: u64, x: u32) { for i in 0..4u32 { out[at + i.to_u64()] = (x >> (i * 8) & 255).to_u8() } }
+
+/// The sum that a piece begins with, of its sizes and what's packed.
+priv fn piece_sum(piece: [u8]) -> u32 { std.hash.crc32(piece[4..]) }
 
 /// Fills in both lengths before the file is synced with its task.
 pub fn PackedDocuments.finish(p: PackedDocuments, fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
@@ -54,15 +58,13 @@ pub fn PackedDocuments.finish(p: PackedDocuments, fd: std.os.Fd) needs { std.sys
     write_all_at(fd, MARK.len(), sizes)?
 }
 
-fn is_packed(bytes: [u8]) -> bool {
-    bytes.len() >= MARK.len() && (bytes[..MARK.len()] == MARK || bytes[..MARK.len()] == OLD_MARK)
-}
+fn is_packed(bytes: [u8]) -> bool { bytes.len() >= MARK.len() && bytes[..MARK.len()] == MARK }
 
 /// A file of documents that's read from the front to the back.
 struct Stored {
     path: str = ""
     packed: bool = false
-    /// Both sizes in the header. Older files have neither.
+    /// Both sizes in the header.
     file: u64 = 0
     plain: u64 = 0
     /// Where the current piece starts in the file and in the documents, and how long it is in both.
@@ -74,20 +76,18 @@ struct Stored {
     piece: Vec<u8> = []
 }
 
-/// Goes to the first piece and returns the size if the file tells it.
-priv fn Stored.begin(mut s: Stored, path: str, fd: std.os.Fd) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+/// Goes to the first piece.
+priv fn Stored.begin(mut s: Stored, path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
     let mark = std.bytes.Bytes.new()
     let n = std.sys.Fs.read_at(fd, 0, FILE_HEAD, mut mark) catch { e => fail from_io(e) }
     if n > 0 && mark.byte(0) == 0 && !is_packed(mark) { fail damaged_documents() }
-    s = Stored { path: path.clone(), packed: is_packed(mark), at: MARK.len() }
-    if !s.packed || mark.view_range(0, MARK.len()) == OLD_MARK { return .None }
+    s = Stored { path: path.clone(), packed: is_packed(mark), at: FILE_HEAD }
+    if !s.packed { return }
     let size = std.sys.Fs.size(fd) catch { e => fail from_io(e) }
     if n < FILE_HEAD || std.bytes.load_u64_le(mark, 16) != size { fail damaged_documents() }
-    s.at = FILE_HEAD
     s.file = size
     s.plain = std.bytes.load_u64_le(mark, 8)
     if (s.plain == 0) != (size == FILE_HEAD) || s.plain / STORED_PIECE > (size - FILE_HEAD) / PIECE_HEAD { fail damaged_documents() }
-    .Some(s.plain)
 }
 
 /// Reads how long the piece is that starts here. False at the end.
@@ -98,19 +98,17 @@ priv fn Stored.measure(mut s: Stored, fd: std.os.Fd) -> bool needs { std.sys.Fs 
     s.size = 0
     s.len = 0
     if n == 0 {
-        if s.file > 0 && s.at != s.file { fail damaged_documents() }
+        if s.at != s.file { fail damaged_documents() }
         return false
     }
     if n < PIECE_HEAD { fail damaged_documents() }
-    s.size = PIECE_HEAD + std.bytes.load_u32_le(head, 0).to_u64()
-    s.len = std.bytes.load_u32_le(head, 4).to_u64()
+    s.size = PIECE_HEAD + std.bytes.load_u32_le(head, 4).to_u64()
+    s.len = std.bytes.load_u32_le(head, 8).to_u64()
     if s.len == 0 || s.len > STORED_PIECE { fail damaged_documents() }
-    if s.file > 0 {
-        // Both counts must run out on the same piece, even if the caller stops at the stated length.
-        let end = s.at + s.size
-        let total = s.start + s.len
-        if end > s.file || total > s.plain || (end == s.file) != (total == s.plain) { fail damaged_documents() }
-    }
+    // Both counts must run out on the same piece, even if the caller stops at the stated length.
+    let end = s.at + s.size
+    let total = s.start + s.len
+    if end > s.file || total > s.plain || (end == s.file) != (total == s.plain) { fail damaged_documents() }
     true
 }
 
@@ -121,30 +119,57 @@ priv fn Stored.advance(mut s: Stored, fd: std.os.Fd) -> bool needs { std.sys.Fs 
 }
 
 /// Adds up to `size` bytes of the documents in a file from `at` on, and none only at the end. It's quick if that's not before the last ones.
-fn Stored.read(mut s: Stored, path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+fn Stored.read(mut s: Stored, path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let fd = std.sys.Fs.open(path, .Read) catch { e => fail from_io(e) }
     defer std.sys.Fs.close_quiet(move fd)
     // A failed look ahead must leave the error for the task itself.
     errdefer { s = Stored {} }
     if s.path != path || at < s.start {
-        let _ = s.begin(path, fd)?
+        s.begin(path, fd)?
         if s.packed { let _ = s.measure(fd)? }
     }
     if !s.packed { return std.sys.Fs.read_at(fd, at, size, mut out) catch { e => fail from_io(e) } }
     let done: u64 = 0
     while done < size {
         while at + done >= s.start + s.len { if s.len == 0 || !s.advance(fd)? { return done } }
-        if s.piece.is_empty() {
-            let packed: Vec<u8> = std.sys.Fs.read_exact_at(fd, s.at + PIECE_HEAD, s.size - PIECE_HEAD) catch { e => fail from_io(e) }
-            s.piece = std.compress.gzip.decompress(packed, s.len) catch { _ => fail damaged_documents() }
-            if s.piece.len() != s.len { fail damaged_documents() }
+        let start = s.start
+        let pieces: Vec<Vec<u8>> = if s.piece.is_empty() { s.unpack(fd, at + size)? } else { [std.mem.replace(mut s.piece, [])] }
+        for piece in pieces {
+            let from: u64 = at + done - start
+            let n: u64 = std.num.min(size - done, piece.len() - from)
+            out.push_bytes(piece[from..from + n])
+            done += n
+            start += piece.len()
         }
-        let from: u64 = at + done - s.start
-        let n: u64 = std.num.min(size - done, s.len - from)
-        out.push_bytes(s.piece[from..from + n])
-        done += n
+        // The next call can want the rest of the last one.
+        if s.len > 0 { s.piece = pieces.pop() ?? [] }
     }
     done
+}
+
+/// Unpacks the current piece and those behind it that are needed up to `end`, each on a thread of its own and never more than there are
+/// threads. The last of them is the current one afterwards.
+fn Stored.unpack(mut s: Stored, fd: std.os.Fd, end: u64) -> Vec<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let places: Vec<(u64, u64, u64)> = [(s.at, s.size, s.len)]
+    let found = try { while places.len() < std.tasks.Tasks.width() && s.start + s.len < end && s.advance(fd)? { places.push((s.at, s.size, s.len)) } }
+    let done = std.tasks.par_map_dynamic(places, 1, { p => try read_piece(fd, p.0, p.1, p.2) })
+    let pieces: Vec<Vec<u8>> = []
+    for x in move done { match move x { .Ok(piece) => pieces.push(move piece), .Err(e) => fail e } }
+    // What's wrong first in the file is told first: damage fails one task, and a disk that can't be read all of them.
+    found?
+    pieces
+}
+
+/// The documents in the piece that starts at `at`. Nothing is unpacked before its sum is right, and it has to
+/// come out at its size with nothing left over.
+priv fn read_piece(fd: std.os.Fd, at: u64, size: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let packed: Vec<u8> = std.sys.Fs.read_exact_at(fd, at, size) catch { e => fail from_io(e) }
+    if piece_sum(packed) != std.bytes.load_u32_le(packed, 0) { fail damaged_documents() }
+    let piece: Vec<u8> = Vec.with_capacity<u8>(len)
+    let options = std.compress.deflate.Options { max_out: len }
+    let got = std.compress.deflate.inflate_consumed_into(packed[PIECE_HEAD..], options, std.compress.deflate.WINDOW, mut piece) catch { _ => fail damaged_documents() }
+    if got.consumed != size - PIECE_HEAD || piece.len() != len { fail damaged_documents() }
+    piece
 }
 
 priv fn damaged_documents() -> Error { damaged_file("The documents of a task are damaged.") }
@@ -160,15 +185,26 @@ fn stored_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
     let fd = std.sys.Fs.open(path, .Read) catch { e => fail from_io(e) }
     defer std.sys.Fs.close_quiet(move fd)
     let s = Stored {}
-    if s.begin(path, fd)? is .Some(size) { return size }
-    if !s.packed { return std.sys.Fs.size(fd) catch { e => fail from_io(e) } }
-    // A packed file queued by an older server has no lengths at the front.
-    while s.advance(fd)? {}
-    s.start
+    s.begin(path, fd)?
+    if s.packed { s.plain } else { std.sys.Fs.size(fd) catch { e => fail from_io(e) } }
+}
+
+/// How many bytes of files a batch asks the disk for before it begins. Where memory is short, more would leave it again before its
+/// turn and take what searches need with it.
+const FETCHED: u64 = 32 << 20
+
+/// Has the disk read such a file while others are written, as far as there's `room`. It can have left memory while it waited.
+fn fetch(path: str, mut room: u64) needs { std.sys.Fs } {
+    // What's wrong with it is told by whoever needs it.
+    let fd = std.sys.Fs.open(path, .Read) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = std.num.min(room, std.sys.Fs.size(fd) ?? 0)
+    sic.index.ask(fd, 0, size)
+    room -= size
 }
 
 /// All documents in such a file.
-pub fn stored_documents(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+pub fn stored_documents(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let (s, out) = (Stored {}, std.bytes.Bytes.new())
     let _ = s.read(path, 0, stored_size(path)?, mut out)?
     out
@@ -176,13 +212,16 @@ pub fn stored_documents(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails
 
 /// The documents of tasks, for an index to load. For those that the log has, `logged` tells the task by the path that a file
 /// would have.
-layer StoredFiles(read: Shared<Mutex<Stored>>, sampled: Shared<Mutex<Stored>>, queue: Shared<Mutex<Queue>>, logged: Map<str, u32>): sic.index.Files needs { std.sys.Fs } {
+layer StoredFiles(read: Shared<Mutex<Stored>>, sampled: Shared<Mutex<Stored>>, queue: Shared<Mutex<Queue>>, logged: Map<str, u32>, course: Shared<Mutex<Course>>): sic.index.Files needs { std.sys.Fs, std.tasks.Tasks } {
     fn size(path: str) -> u64 fails { sic.index.Error } {
         if logged.get_cloned(path) is .Some(uid) { return Shared.with_mutex(queue) { mut q => match q.find(uid) { .Some(i) => q.rows[i].body.to_u64(), .None => 0 } } }
         stored_size(path) catch { e => fail for_index(e) }
     }
     fn read(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
-        Shared.with_mutex(read) { mut s => s.read_any(queue, logged, path, at, size, mut out) catch { e => fail for_index(e) } }
+        let n: u64 = Shared.with_mutex(read) { mut s => s.read_any(queue, logged, path, at, size, mut out) catch { e => fail for_index(e) } }
+        // What the log has isn't in the total. It's little, and small ones may be read twice.
+        if !logged.contains(path) { Shared.with_mutex(course) { mut c => c.go(n) } }
+        n
     }
     fn sample(path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 fails { sic.index.Error } {
         Shared.with_mutex(sampled) { mut s => s.read_any(queue, logged, path, at, size, mut out) catch { e => fail for_index(e) } }
@@ -190,7 +229,7 @@ layer StoredFiles(read: Shared<Mutex<Stored>>, sampled: Shared<Mutex<Stored>>, q
 }
 
 priv fn Stored.read_any(mut s: Stored, queue: Shared<Mutex<Queue>>, logged: Map<str, u32>, path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64
-    needs { std.sys.Fs } fails { Error } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let .Some(uid) = logged.get_cloned(path) else { return s.read(path, at, size, mut out)? }
     if s.path != path {
         let body: std.bytes.Bytes = Shared.with_mutex(queue) { mut q => match q.find(uid) { .Some(i) => q.body(q.rows[i])?, .None => std.bytes.Bytes.new() } }

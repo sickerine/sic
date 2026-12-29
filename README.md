@@ -4,18 +4,18 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** The format of its files may still change. To try it, take the newest numbered [nightly](https://github.com/sickerine/sic/releases), for Linux, macOS or Docker.
+**Don't use it for real work yet.** The format of its files changes, and a new version needn't open the folder of an older one. To try it, take the [nightly](https://github.com/sickerine/sic/releases) with the highest number, for Linux, macOS or Docker.
 
 **Changing over from Meilisearch 1.60.1:** make a dump there with `POST /dumps`, and start sic with the same master key, a folder of its own and `--import-dump FILE`. It can't read Meilisearch's own files.
 Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](conformance/not-tested.md#4-where-sic-differs-on-purpose).
 A dump of 1 million papers took sic 25 s, 0.4 GB of memory of its own and at most 1.3 GB of disk, and Meilisearch 187 s, 5.3 GB and 24 GB (medians of three).
 
 <!-- short -->
-| 100,000 papers | Meilisearch 1.60.1 | sic 3c485caa | sic is |
+| 100,000 papers | Meilisearch 1.60.1 | sic nightly.19 | sic is |
 |---|---:|---:|---:|
-| a typical search for 2 to 4 words | 4.04 ms | 1.48 ms | **2.7× faster** |
-| ready to search | 16.5 s | 2.29 s | **7.2× faster** |
-| on disk | 1,597 MB | 59.0 MB | **27× smaller** |
+| a typical search for 2 to 4 words | 4.32 ms | 1.53 ms | **2.8× faster** |
+| ready to search | 21.8 s | 3.62 s | **6.0× faster** |
+| on disk | 1,610 MB | 58.9 MB | **27× smaller** |
 <!-- end -->
 
 It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead in ordinary searches, and some unusual searches take much longer than in Meilisearch.
@@ -26,12 +26,13 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 ## Where it stands
 
-27 and 28 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
+27 to 29 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
 
 | The same as Meilisearch 1.60.1 | now | goal |
 |---|---:|---:|
 | Meilisearch's own tests¹ | 1,172 of 1,179 | all but the [differences on purpose](conformance/not-tested.md) |
 | tests of its JavaScript SDK | 1,763 of 1,765 | the same |
+| [ordinary searches](conformance/README.md#ordinary-searches), sic nightly.13 | 54,000 of 54,000 | the same |
 | random hard searches, right and in time² | 1,125 of 1,128 | 1,128 |
 
 | Small and fast, 10.3 million papers | now | goal | still to go |
@@ -51,14 +52,30 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s. The machine's clock ran fast that day, so these times are up to 6% too long.
 
-All of OpenAlex, with all fields, would take about 375 GB. That's an estimate from these 50 million, which take 809 bytes each: they're whole files picked by chance, and 55% of them have an abstract, against 53% of all works. The 10.3 million above are smaller records, and 46% have one.
+**100 million papers** of Semantic Scholar, with title, year, fields, citations and, where there is one, abstract, on 18 cores and 64 GB with sic nightly.16. They loaded in 32 minutes with 1.9 GB of memory. For 6 minutes after that sic merged files, with up to 4.5 GB of memory at a limit of 4 GiB. At rest they take 42.5 GB on the disk, and for a while it was 74 GB. A version of two days before took only 27 minutes, and we're finding out why. Each question was asked for the first time, by one client, and the goal is less than 50 ms for each kind:
+
+| 100 million papers | typical | 95 of 100 take less |
+|---|---:|---:|
+| one word | 10 ms | 39 ms |
+| several words | 35 ms | 689 ms |
+| a quoted phrase | 48 ms | 233 ms |
+| while typing | 104 ms | 972 ms |
+| misspelled words | 106 ms | 1,007 ms |
+| with a filter | 113 ms | 790 ms |
+| a whole title | 134 ms | 507 ms |
+| sorted | 167 ms | 1,504 ms |
+| with counts per value | 296 ms | 1,523 ms |
+
+As in Meilisearch, a search stops after 1.5 s and answers with what it has, unless you set another limit.
+
+All of OpenAlex, with all fields, would take about 310 GB at rest, and up to 360 GB while it's being joined. Both are estimates. 50 million papers from whole files picked by chance take 697 bytes each with a version shortly before nightly.1, and 55% of them have an abstract, against 53% of all works. Loaded in OpenAlex's own order they pack a little better. The 10.3 million above are smaller records, and 46% have an abstract.
 
 - ¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors.
 - ² Many features at once, on a million books, with sic c2b819ed. None is wrong: in the other 3 Meilisearch is the slow one, so that there's no whole answer to compare with.
 - ³ 95 of 100 take less. These are searches asked for the first time, on one core.
 - ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. `/ask` is in the next row, and exact words are 17% slower in the middle but 2% on average. For both rows hundreds of questions were asked once each, of a server started anew for every hundred or so, which is the harder case: asked again, a question to `/ask` costs 1% more.
 - ⁵ On 8 cores with 16 threads, sent as 100 uploads of 103,000 papers, one after another.
-- **Which sic was measured.** Meilisearch's own tests and those of its SDK: b03da3a4. Hard searches: c2b819ed. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6.
+- **Which sic was measured.** Meilisearch's own tests: nightly.13. Those of its JavaScript SDK: nightly.1. Hard searches: c2b819ed. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.
 
 ## What each can do
 
@@ -93,25 +110,24 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | systems | Linux and macOS |
 | processors | Arm, or x86-64 with AVX2 |
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
-| data of an older sic | opens as it is, see below |
-| data of a newer sic | refused if its files are written differently. Nothing is changed then |
+| data of another version of sic | don't count on it: files may change with any nightly. Load your documents again |
 | checksums | of each 16 KB of the files with documents and words, compared when they're joined and before a document in them is changed, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. A document that's damaged can't be updated anymore, but replaced or deleted. `fieldDistribution` still counts it then, until a change of settings makes the index anew. Not of the lists that find your own vectors |
-| after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in files without checksums, which are those of older versions of sic and the lists that find your own vectors |
+| after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in the lists that find your own vectors, which have no checksums |
 
-**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was. To have all of it in the new form at once, load a dump into an empty folder. From its first start on, older versions refuse the folder and change nothing in it. Some of them say that there's something in it that isn't sic's, which then means that a newer version wrote it. So **copy the folder before you start a newer version** if you may want to go back.
+**A new version of sic** needn't open the folder of an older one. For speed and size, the files may change with any nightly. Start it with an empty folder and load your documents again, or make a dump with the old version (`POST /dumps`) and start the new one with `--import-dump FILE`.
 
 ### Clients that work unchanged
 
-The tests that Meilisearch's SDKs and integrations bring along, [run against both servers](conformance/README.md#other-clients) on 27 December 2026, sic's version not recorded. **Bold** is where as many pass with sic.
+The tests that Meilisearch's SDKs and integrations bring along, [run against both servers](conformance/README.md#other-clients): sic nightly.1 as published and Meilisearch 1.60.1, on GitHub's Linux machines, 29 December 2026. **Bold** is where as many pass with sic.
 
 | Client | tests | pass with Meilisearch | pass with sic |
 |---|---:|---:|---:|
 | JavaScript | 1,765 | 1,765 | 1,763 |
-| Python | 407 | 405 | **405** |
+| Python | 407 | 405 | 404 |
 | PHP | 734 | 720 | **720** |
-| Ruby | 467 | 467 | **467** |
-| Go | 955 | 946 | **946** |
-| Java | 358 | 358 | **358** |
+| Ruby | 467 | 467 | 463 |
+| Go | 955 | 951 | 946 |
+| Java | 358 | 358 | 357 |
 | .NET | 580 | 580 | **580** |
 | Rust | 406 | 406 | **406** |
 | Swift | 273 | 273 | **273** |
@@ -122,7 +138,7 @@ The tests that Meilisearch's SDKs and integrations bring along, [run against bot
 | Laravel Scout | 17 | 17 | **17** |
 | Symfony | 500 | 500 | **500** |
 
-Those that fail with both need the Enterprise Edition or a feature that 1.60.1 doesn't have, and four in Go expect [another size of the database](conformance/not-tested.md#1-skipped-when-running). JavaScript's tests that need the Enterprise Edition or a paid service [aren't counted](conformance/js-left-out.txt) at all.
+Those that fail with both need the Enterprise Edition or a feature that 1.60.1 doesn't have. Those that only fail with sic: four in Go, and the test they belong to, expect [another size of the database](conformance/not-tested.md#1-skipped-when-running). Two in JavaScript, one in Python, four in Ruby and one in Java count on a task taking a while, and [sic is done too soon](conformance/not-tested.md#tests-that-fail-when-the-server-is-quick) for them. JavaScript's tests that need the Enterprise Edition or a paid service [aren't counted](conformance/js-left-out.txt) at all.
 
 ## How fast it is
 
@@ -144,14 +160,18 @@ sic 23d108fb and Elasticsearch 9.5.5. With nothing in memory: sic 3c485caa and E
 | BM25, all words | **2.3× faster** | **3.4× faster** | **2.2× faster** |
 | BM25, any word | **2.2× faster** | **3.9× faster** | **2.1× faster** |
 | BM25, any word, all counted | **5.1× faster** | **4.8× faster** | **6.1× faster** |
-| BM25, any word, with a filter | 1.6× slower | **2.9× faster** | 3.0× slower |
+| BM25, any word, with a filter | **3.0× faster** | **2.9× faster** | **1.6× faster** |
+| BM25, a question of 40 words | **22× faster** | **6.0× faster** | **3.4× faster** |
+| BM25, a question of 200 words | **24× faster** | **12× faster** | **2.6× faster** |
 | how many match a filter asked before | **18× faster** | – | **2.0× faster** |
 | how many match a new filter | **2.4× faster** | **2.5× faster** | 1.1× slower |
 | all records by author | **4.7× faster** | **4.1× faster** | **Elasticsearch failed** |
 
 *By default* isn't the same work: Elasticsearch takes records with any of the words, sic wants all of them and drops some from the end until it has enough. With 16 at once the mean time decides and not the typical one, so sic's slow searches weigh more: for *all words, as spelled* its typical time is the same as Elasticsearch's, its mean twice as long.
 
-Each kind is asked until its typical time stays within 3%, for at most 30 seconds. It hadn't settled by then in one of the five runs of Elasticsearch for *BM25, any word, all counted* and for *a filter asked before*, and in one of sic's for *all words, as spelled* and for *all records by author*. *BM25, any word, with a filter* wasn't measured again: with files in memory and with 16 at once it's sic f4f8447a of 27 December, against Elasticsearch with words of its own.
+Each kind is asked until its typical time stays within 3%, for at most 30 seconds. It hadn't settled by then in one of the five runs of Elasticsearch for *BM25, any word, all counted* and for *a filter asked before*, and in one of sic's for *all words, as spelled* and for *all records by author*. *BM25, any word, with a filter* was measured by itself: with files in memory and with 16 at once it's sic 0.1.0-nightly.1, five runs of each engine in turns from 04:14 to 04:20 UTC on 29 December.
+
+The two long questions were measured by themselves too, with sic 23d108fb, five runs of each engine in turns from 03:38 to 05:12 UTC on 29 December: 50 questions of 40 words and 30 of 200. A paper needs a tenth of the words. With one client sic spreads such a question over 10 to 12 threads and Elasticsearch uses one, so the processor time is the fairer comparison: 56 ms against 121 for a question of 40 words, 215 against 351 for 200. Elasticsearch hadn't settled after 30 seconds in one of its five runs at each length. With nothing in memory it's sic 1e0f8c1a, three runs of each in turns from 05:20 to 05:43 UTC the same day, 50 questions of each length.
 
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -162,7 +182,7 @@ Each kind is asked until its typical time stays within 3%, for at most 30 second
 | most on disk while loading | **3.0× less** | 42.6 GB | 14.2 GB |
 | most memory | **2.1× less** | 3.0 GB | 1.4 GB |
 
-sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 01:56 to 02:14 UTC on 29 December 2026. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six. The papers weren't sent alike: sic got 100 uploads of 103,000 papers, one after another, and Elasticsearch uploads of about 1,160 papers from 8 clients at once.
+sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 01:56 to 02:14 UTC on 29 December 2026. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six. The papers weren't sent alike: sic got 100 uploads of 103,000 papers, one after another, and Elasticsearch uploads of about 1,160 papers from 8 clients at once. Elasticsearch had `translog.durability: async`, which isn't its default and favours it: it answers an upload before that is safe on the disk, and a failure can cost it the last five seconds. sic writes each upload to the disk first.
 
 <details>
 <summary>All numbers</summary>
@@ -176,7 +196,9 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 | BM25, all words | 2.15 | **0.94** | 5.49 | **3.39** |
 | BM25, any word | 3.84 | **1.71** | 10.8 | **6.45** |
 | BM25, any word, all counted | 15.5 | **3.03** | 51.7 | **9.53** |
-| BM25, any word, with a filter | 6.2 | 9.9 | 17.8 | 30.7 |
+| BM25, any word, with a filter | 7.85 | **2.62** | 18.4 | **4.79** |
+| BM25, a question of 40 words | 110 | **5.09** | 198 | **7.34** |
+| BM25, a question of 200 words | 363 | **15.1** | 398 | **22.1** |
 | how many match a filter asked before | 4.61 | **0.25** | 15.0 | **0.29** |
 | how many match a new filter | 4.30 | **1.81** | 10.4 | **2.90** |
 | all records by author | 1,740 | **369** | 1,897 | **372** |
@@ -191,6 +213,8 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 | BM25, any word | 34.1 | **8.7** | 44.9 | **12.6** |
 | BM25, any word, all counted | 43.9 | **9.2** | 74.0 | **14.1** |
 | BM25, any word, with a filter | 53.1 | **18.3** | 82.1 | **21.7** |
+| BM25, a question of 40 words | 113 | **18.9** | 253 | **23.0** |
+| BM25, a question of 200 words | 486 | **41.2** | 537 | **46.3** |
 | how many match a new filter | 23.6 | **9.6** | 32.6 | **10.7** |
 | all records by author | 1,442 | **356** | 1,613 | **389** |
 
@@ -203,7 +227,9 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 | BM25, all words | 4,871 | **10,842** |
 | BM25, any word | 3,244 | **6,693** |
 | BM25, any word, all counted | 608 | **3,696** |
-| BM25, any word, with a filter | 2,168 | 713 |
+| BM25, any word, with a filter | 1,521 | **2,439** |
+| BM25, a question of 40 words | 122 | **414** |
+| BM25, a question of 200 words | 36.3 | **93.0** |
 | how many match a filter asked before | 20,388 | **39,936** |
 | how many match a new filter | 3,075 | 2,681 |
 | all records by author | failed | **11.1** |
@@ -211,9 +237,9 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 </details>
 <!-- end -->
 
-With nothing in memory sic is typically faster in eight of ten kinds, but its slow searches take longer in three: by default five times as long as with Elasticsearch, as spelled almost three times and with typos more than twice. Two typical times are close to what differs from one pass to the next, with typos and with a filter, so take them as about level.
+With nothing in memory sic is typically faster in ten of twelve kinds, but its slow searches take longer in three: by default five times as long as with Elasticsearch, as spelled almost three times and with typos more than twice. Two typical times are close to what differs from one pass to the next, with typos and with a filter, so take them as about level.
 
-Before each question the index's files are dropped from memory. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models, 27 MB here. These times come from 50 searches a kind, and all records by author from 10. Ten of the 460 are left out for both, because something else used the disk, two of them by author. With 1 GB instead of 8, sic takes the same time: at most 4% more typically in every kind but one, a new filter (10.1 instead of 9.6 ms). Elasticsearch wasn't measured with 1 GB.
+Before each question the index's files are dropped from memory. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models, 27 MB here. These times come from 50 searches a kind, and all records by author from 10. Without the long questions, ten of the 460 are left out for both, because something else used the disk, two of them by author. With 1 GB instead of 8, sic takes the same time: at most 4% more typically in every kind but one, a new filter (10.1 instead of 9.6 ms). Elasticsearch wasn't measured with 1 GB.
 
 Where Elasticsearch failed it ran out of its 2 GB of heap, in all five runs. With 4 GB it gave 8 answers a second on 27 December. sic got slower at all records by author: f4f8447a took 215 ms and gave 26 answers a second with 16 at once. We don't know why yet.
 
@@ -224,24 +250,24 @@ Where Elasticsearch failed it ran out of its 2 GB of heap, in all five runs. Wit
 sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Science, EBSCO, the Cochrane Library or the ACM Digital Library. Of 1,208 that reviews published it reads 1,052, and [90 of 100 looked at](boolean/README.md#searches-from-other-databases) were read as they were meant.
 
 <!-- boolean -->
-sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28.
+sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28. With nothing in memory: sic 23d108fb and Elasticsearch 9.5.5.
 
 | sic answers a typical search | files in memory | nothing in memory | 16 at once |
 |---|---:|---:|---:|
-| 2 to 4 words joined by AND | **2.1× faster** | 1.8× slower | **1.7× faster** |
-| groups of OR joined by AND | **2.3× faster** | 1.3× slower | **1.8× faster** |
-| NOT a common word | **2.9× faster** | 1.8× slower | **2.1× faster** |
-| a phrase | **3.3× faster** | 1.9× slower | **2.2× faster** |
-| two words with NEAR/3 | **2.3× faster** | 3.8× slower | **1.9× faster** |
-| a beginning of a word and a word | **2.4× faster** | 2.3× slower | **1.9× faster** |
-| phrases of common words | **6.3× faster** | **the same** | **3.1× faster** |
-| search for a review, 5 to 19 terms | **2.1× faster** | 1.4× slower | **1.7× faster** |
-| search for a review, 20 to 183 terms | **3.6× faster** | **1.2× faster** | **1.8× faster** |
-| the same, only counted | **3.5× faster** | **3.2× faster** | **2.8× faster** |
-| the same with a filter | **3.4× faster** | **1.9× faster** | **2.2× faster** |
-| the same, newest 100 | **2.8× faster** | 1.09× slower | **2.7× faster** |
-| searches of other databases | **3.4× faster** | 1.7× slower | **3.2× faster** |
-| a phrase of two words, none stored as a pair | **2.6× faster** | – | – |
+| 2 to 4 words joined by AND | **2.1× faster** | **2.9× faster** | **1.7× faster** |
+| groups of OR joined by AND | **2.3× faster** | **4.1× faster** | **1.8× faster** |
+| NOT a common word | **2.9× faster** | **3.3× faster** | **2.1× faster** |
+| a phrase | **3.3× faster** | **3.6× faster** | **2.2× faster** |
+| two words with NEAR/3 | **2.3× faster** | 1.9× slower | **1.9× faster** |
+| a beginning of a word and a word | **2.4× faster** | **4.3× faster** | **1.9× faster** |
+| phrases of common words | **6.3× faster** | **1.8× faster** | **3.1× faster** |
+| search for a review, 5 to 19 terms | **2.1× faster** | **3.5× faster** | **1.7× faster** |
+| search for a review, 20 to 183 terms | **3.6× faster** | **3.1× faster** | **1.8× faster** |
+| the same, only counted | **3.5× faster** | **4.2× faster** | **2.8× faster** |
+| the same with a filter | **3.4× faster** | **2.4× faster** | **2.2× faster** |
+| the same, newest 100 | **2.8× faster** | **3.7× faster** | **2.7× faster** |
+| searches of other databases | **3.4× faster** | **2.7× faster** | **3.2× faster** |
+| a phrase of two words, none stored as a pair | **2.6× faster** | **1.7× faster** | – |
 
 | sic takes |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -271,19 +297,20 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28.
 
 | nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| 2 to 4 words joined by AND | 34.6 | 62.4 | 115 | **98.8** |
-| groups of OR joined by AND | 57.5 | 76.9 | 92.2 | 108 |
-| NOT a common word | 38.3 | 68.5 | 54.2 | 220 |
-| a phrase | 32.7 | 62.3 | 98.2 | 277 |
-| two words with NEAR/3 | 21.8 | 82.3 | 65.3 | 343 |
-| a beginning of a word and a word | 42.9 | 97.5 | 64.9 | 137 |
-| phrases of common words | 146 | **144** | 1,493 | **240** |
-| search for a review, 5 to 19 terms | 45.0 | 63.2 | 150 | **94.5** |
-| search for a review, 20 to 183 terms | 106 | **87.5** | 200 | **180** |
-| the same, only counted | 62.0 | **19.3** | 154 | **71.2** |
-| the same with a filter | 101 | **52.8** | 193 | 215 |
-| the same, newest 100 | 94.3 | 103 | 269 | 803 |
-| searches of other databases | 65.1 | 112 | 375 | 403 |
+| 2 to 4 words joined by AND | 30.7 | **10.4** | 59.6 | **22.4** |
+| groups of OR joined by AND | 47.6 | **11.7** | 65.8 | **17.3** |
+| NOT a common word | 34.4 | **10.4** | 51.9 | **14.3** |
+| a phrase | 21.8 | **6.07** | 98.2 | **40.4** |
+| two words with NEAR/3 | 18.4 | 35.0 | 65.3 | **63.4** |
+| a beginning of a word and a word | 38.1 | **8.84** | 52.0 | **17.1** |
+| phrases of common words | 146 | **80.8** | 466 | **94.4** |
+| search for a review, 5 to 19 terms | 32.3 | **9.17** | 76.9 | **26.3** |
+| search for a review, 20 to 183 terms | 56.1 | **18.1** | 154 | **43.9** |
+| the same, only counted | 39.3 | **9.35** | 122 | **36.4** |
+| the same with a filter | 44.3 | **18.4** | 110 | **45.7** |
+| the same, newest 100 | 87.3 | **23.7** | 197 | **49.2** |
+| searches of other databases | 51.8 | **19.0** | 243 | **61.1** |
+| a phrase of two words, none stored as a pair | 33.5 | **20.2** | 65.1 | **47.8** |
 
 | 16 at once, answers a second | Elasticsearch | sic |
 |---|---:|---:|
@@ -306,9 +333,9 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28.
 
 Both had 8 cores. Elasticsearch was measured in one segment and in the 14 that its load leaves, and the better time of the two counts here. Its memory and disk are those of one segment. sic spreads a warm search over up to 8 cores. On a single one it still wins every median against one segment, and 12 of 13 against the better time: phrases of common words take 124 ms there, in 14 segments 72. The slow time, which 95 of 100 searches stay under, is ahead of one segment in all 13 kinds as well, but behind the 14, which Elasticsearch searches on several cores, in six: words joined by AND (6.95 ms against 5.63), groups of OR (13.2 against 12.6), NEAR/3 (27.8 against 18.2) and long searches for a review, ranked (34.6 against 20.7), only counted (15.4 against 14.7) or with a filter (29.3 against 18.7).
 
-The last row isn't among these 13. sic stores which records have some pairs of very common words side by side, as in `of the`, and finds such phrases quicker. So we also drew 200 phrases of two words from titles at random, none of them stored that way, and asked them with files in memory, Elasticsearch in one segment only. On 8 cores sic is quicker with 199 of them. On one core it's quicker with 186, and typically takes 2.06 ms against 3.89, but its slow time is no better: 28.2 ms against 27.5, or 20.6 if Elasticsearch stops counting at 10,000 records.
+The last row isn't among these 13. sic stores which records have some pairs of very common words side by side, as in `of the`, and finds such phrases quicker. So we also drew 200 phrases of two words from titles at random, none of them stored that way, and asked them of Elasticsearch in one segment only. With files in memory and on 8 cores sic is quicker with 199 of them. On one core it's quicker with 186, and typically takes 2.06 ms against 3.89, but its slow time is no better: 28.2 ms against 27.5, or 20.6 if Elasticsearch stops counting at 10,000 records.
 
-With nothing in memory Elasticsearch leads in 9 of 13 kinds, most in NEAR, where sic reads five times as much from the disk. Those times come from 50 searches a kind, and all of *phrases of common words* from 12. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](bench/boolean.md). There are also the worst times, the slowest phrases and how all this was measured.
+With nothing in memory sic leads in 13 of the 14 kinds, by 1.7 to 4.3 times. Elasticsearch leads in NEAR, where sic reads three times as much from the disk. Those times come from 50 searches a kind and 12 *phrases of common words*. The ones that other programs disturbed are left out for both engines, which leaves 34 to 50 a kind and 8 of the 12. Elasticsearch still got faster after 30 s of warming up in *a beginning of a word and a word*. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](bench/boolean.md). There are also the worst times, the slowest phrases and how all this was measured.
 
 **With other forms of the words** (`"wordForms": true`, so `trial` also finds `trials`) sic is faster in all seven kinds measured, on one core too. Elasticsearch was given the same forms, joined by OR. Its own `english` analyzer, which stores stems, wasn't measured. Files in memory, sic 66653138, 28 December 2026. Elasticsearch had 4 cores in both columns:
 
@@ -327,58 +354,58 @@ The time that 95 of 100 searches stay under is shorter as well, by 2.6 to 6.1 ti
 ### Meilisearch
 
 <!-- meilisearch -->
-sic 3c485caa and Meilisearch 1.60.1, 2026-12-28, on 4 cores with 8 GB of memory. Medians of 5 rounds in turns.
+sic nightly.19 and Meilisearch 1.60.1, 2026-12-29, on 4 cores with 8 GB of memory. Medians of 5 rounds in turns.
 
 | sic answers a typical search | papers | Hacker News | movies |
 |---|---:|---:|---:|
-| one word | **2.6× faster** | **2.4× faster** | **2.2× faster** |
-| 2 to 4 words | **2.7× faster** | **2.6× faster** | **2.7× faster** |
-| 2 to 4 words, all needed | **2.7× faster** | **2.5× faster** | **2.6× faster** |
-| while typing | **2.0× faster** | **2.4× faster** | **2.1× faster** |
-| a misspelled word | **2.3× faster** | **2.5× faster** | **2.4× faster** |
-| a whole title | **2.6× faster** | **2.4× faster** | **2.7× faster** |
-| a phrase | **2.8× faster** | **2.8× faster** | **2.8× faster** |
-| with a very common word | **2.2× faster** | **2.8× faster** | **2.4× faster** |
-| with a filter | **2.7× faster** | **1.4× faster** | **2.0× faster** |
-| sorted | **2.4× faster** | **1.9× faster** | **2.3× faster** |
-| with facet counts | **2.1× faster** | **1.6× faster** | **2.1× faster** |
-| no words: filter, sort, facets | **4.9× faster** | **2.1× faster** | **2.2× faster** |
+| one word | **3.1× faster** | **2.4× faster** | **2.2× faster** |
+| 2 to 4 words | **2.8× faster** | **2.4× faster** | **2.5× faster** |
+| 2 to 4 words, all needed | **3.0× faster** | **2.6× faster** | **2.7× faster** |
+| while typing | **2.6× faster** | **2.2× faster** | **2.1× faster** |
+| a misspelled word | **2.6× faster** | **2.4× faster** | **2.3× faster** |
+| a whole title | **2.9× faster** | **2.3× faster** | **2.4× faster** |
+| a phrase | **3.0× faster** | **2.4× faster** | **2.6× faster** |
+| with a very common word | **2.4× faster** | **2.8× faster** | **2.3× faster** |
+| with a filter | **2.9× faster** | **1.7× faster** | **2.1× faster** |
+| sorted | **2.5× faster** | **2.0× faster** | **2.3× faster** |
+| with facet counts | **2.3× faster** | **1.7× faster** | **2.1× faster** |
+| no words: filter, sort, facets | **5.8× faster** | **2.7× faster** | **2.1× faster** |
 
 | sic loads | papers | Hacker News | movies |
 |---|---:|---:|---:|
-| ready to search | **7.2× faster** | **3.5× faster** | **11× faster** |
-| processor time | **7.0× less** | **2.5× less** | **14× less** |
-| most memory | **13× less** | **6.5× less** | **6.1× less** |
-| on disk | **27× smaller** | **7.9× smaller** | **15× smaller** |
+| ready to search | **6.0× faster** | **2.7× faster** | **8.8× faster** |
+| processor time | **8.4× less** | **2.2× less** | **13× less** |
+| most memory | **14× less** | **6.0× less** | **6.2× less** |
+| on disk | **27× smaller** | **7.6× smaller** | **15× smaller** |
 
-Processor time, memory and disk are taken when a server has nothing left to do. sic then still merged for 0.4 s with papers and 0.5 s with Hacker News, which isn't counted in its time to be ready. Meilisearch was busy for 0.1 s with papers.
+Processor time, memory and disk are taken when a server has nothing left to do. sic then still merged for 0.3 s with papers and 0.8 s with Hacker News, which isn't counted in its time to be ready. Meilisearch was busy for 0.1 s with papers.
 
-Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases, and in 34 for the slow ones (95 of 100 searches take less).
+Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases, and in 35 for the slow ones (95 of 100 searches take less).
 
 <details>
 <summary>All numbers for papers: 100,000 records, 872 MB of JSON</summary>
 
 | milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| one word | 3.06 | **1.18** | 5.07 | **3.08** |
-| 2 to 4 words | 4.04 | **1.48** | 6.98 | **3.43** |
-| 2 to 4 words, all needed | 2.73 | **1.01** | 5.89 | **3.07** |
-| while typing | 3.56 | **1.80** | 6.60 | **6.03** |
-| a misspelled word | 3.87 | **1.69** | 7.00 | **4.91** |
-| a whole title | 5.64 | **2.14** | 9.65 | **4.36** |
-| a phrase | 1.24 | **0.44** | 3.76 | **2.56** |
-| with a very common word | 3.41 | **1.57** | 5.5 | 5.97 |
-| with a filter | 4.42 | **1.62** | 7.40 | **4.14** |
-| sorted | 4.50 | **1.91** | 7.94 | **6.11** |
-| with facet counts | 4.33 | **2.07** | 7.60 | **5.75** |
-| no words: filter, sort, facets | 8.75 | **1.77** | 12.1 | **2.27** |
+| one word | 3.60 | **1.18** | 5.79 | **3.06** |
+| 2 to 4 words | 4.32 | **1.53** | 7.29 | **3.26** |
+| 2 to 4 words, all needed | 2.76 | **0.92** | 6.15 | **2.53** |
+| while typing | 3.98 | **1.55** | 7.12 | **5.03** |
+| a misspelled word | 4.37 | **1.70** | 7.27 | **5.30** |
+| a whole title | 6.15 | **2.12** | 10.7 | **4.33** |
+| a phrase | 1.31 | **0.43** | 3.79 | **2.45** |
+| with a very common word | 3.79 | **1.58** | 5.81 | **5.75** |
+| with a filter | 4.91 | **1.66** | 7.99 | **3.92** |
+| sorted | 4.83 | **1.97** | 8.27 | **5.95** |
+| with facet counts | 4.46 | **1.98** | 8.22 | **5.88** |
+| no words: filter, sort, facets | 9.71 | **1.66** | 12.3 | **2.19** |
 
 | loading | Meilisearch | sic |
 |---|---:|---:|
-| ready to search | 16.5 s | **2.29 s** |
-| processor time | 60.3 s | **8.60 s** |
-| most memory | 4,727 MB | **364 MB** |
-| on disk | 1,597 MB | **59.0 MB** |
+| ready to search | 21.8 s | **3.62 s** |
+| processor time | 60.4 s | **7.16 s** |
+| most memory | 4,547 MB | **316 MB** |
+| on disk | 1,610 MB | **58.9 MB** |
 
 </details>
 
@@ -387,25 +414,25 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 | milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| one word | 1.31 | **0.56** | 3.13 | **1.13** |
-| 2 to 4 words | 1.65 | **0.64** | 2.6 | **1.33** |
-| 2 to 4 words, all needed | 1.20 | **0.48** | 1.81 | **1.09** |
-| while typing | 1.60 | **0.68** | 2.80 | **1.89** |
-| a misspelled word | 1.52 | **0.61** | 2.28 | **1.03** |
-| a whole title | 2.20 | **0.92** | 3.61 | **1.56** |
-| a phrase | 0.93 | **0.34** | 1.29 | **0.59** |
-| with a very common word | 1.66 | **0.58** | 3.15 | **1.86** |
-| with a filter | 0.89 | **0.63** | 1.32 | 1.82 |
-| sorted | 1.95 | **1.02** | 3.08 | **2.70** |
-| with facet counts | 2.15 | **1.31** | 4.00 | **2.69** |
-| no words: filter, sort, facets | 1.74 | **0.81** | 2.69 | **1.42** |
+| one word | 1.35 | **0.57** | 2.98 | **1.15** |
+| 2 to 4 words | 1.6 | **0.66** | 2.60 | **1.27** |
+| 2 to 4 words, all needed | 1.18 | **0.45** | 1.78 | **1.00** |
+| while typing | 1.60 | **0.71** | 2.84 | **1.69** |
+| a misspelled word | 1.53 | **0.64** | 2.37 | **1.12** |
+| a whole title | 2.17 | **0.96** | 3.82 | **1.7** |
+| a phrase | 0.86 | **0.36** | 1.22 | **0.64** |
+| with a very common word | 1.69 | **0.6** | 3.13 | **1.75** |
+| with a filter | 0.91 | **0.54** | 1.34 | 1.45 |
+| sorted | 2.00 | **1.02** | 3.24 | **2.60** |
+| with facet counts | 2.23 | **1.30** | 4.22 | **2.47** |
+| no words: filter, sort, facets | 1.91 | **0.70** | 2.83 | **1.12** |
 
 | loading | Meilisearch | sic |
 |---|---:|---:|
-| ready to search | 7.00 s | **2.00 s** |
-| processor time | 25.3 s | **9.96 s** |
-| most memory | 2,886 MB | **447 MB** |
-| on disk | 1,153 MB | **146 MB** |
+| ready to search | 7.43 s | **2.77 s** |
+| processor time | 22.2 s | **10.0 s** |
+| most memory | 2,923 MB | **487 MB** |
+| on disk | 1,099 MB | **145 MB** |
 
 </details>
 
@@ -414,25 +441,25 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 | milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| one word | 1.23 | **0.56** | 1.59 | **1.26** |
-| 2 to 4 words | 1.76 | **0.66** | 2.88 | **1.27** |
-| 2 to 4 words, all needed | 1.36 | **0.52** | 2.49 | **1.64** |
-| while typing | 1.40 | **0.68** | 2.34 | **1.83** |
-| a misspelled word | 1.57 | **0.65** | 2.43 | **1.53** |
-| a whole title | 1.93 | **0.70** | 3.38 | **1.17** |
-| a phrase | 0.90 | **0.32** | 1.20 | **0.86** |
-| with a very common word | 1.34 | **0.56** | 2.00 | **1.55** |
-| with a filter | 1.44 | **0.71** | 2.43 | **1.68** |
-| sorted | 1.75 | **0.76** | 3.02 | **2.06** |
-| with facet counts | 1.54 | **0.73** | 2.86 | **2.06** |
-| no words: filter, sort, facets | 1.19 | **0.53** | 1.52 | **0.69** |
+| one word | 1.19 | **0.53** | 1.61 | **1.17** |
+| 2 to 4 words | 1.65 | **0.66** | 2.64 | **1.27** |
+| 2 to 4 words, all needed | 1.36 | **0.51** | 2.42 | **1.58** |
+| while typing | 1.45 | **0.71** | 2.35 | **1.83** |
+| a misspelled word | 1.59 | **0.69** | 2.65 | **1.55** |
+| a whole title | 1.81 | **0.76** | 3.29 | **1.36** |
+| a phrase | 0.91 | **0.35** | 1.25 | **0.88** |
+| with a very common word | 1.31 | **0.56** | 2.03 | **1.81** |
+| with a filter | 1.51 | **0.73** | 2.42 | **1.57** |
+| sorted | 1.81 | **0.80** | 3.24 | **2.12** |
+| with facet counts | 1.60 | **0.77** | 2.99 | **1.99** |
+| no words: filter, sort, facets | 1.13 | **0.54** | 1.42 | **0.74** |
 
 | loading | Meilisearch | sic |
 |---|---:|---:|
-| ready to search | 2.71 s | **0.26 s** |
-| processor time | 8.24 s | **0.57 s** |
-| most memory | 904 MB | **149 MB** |
-| on disk | 158 MB | **10.8 MB** |
+| ready to search | 2.90 s | **0.33 s** |
+| processor time | 8.08 s | **0.63 s** |
+| most memory | 903 MB | **145 MB** |
+| on disk | 159 MB | **10.8 MB** |
 
 </details>
 <!-- end -->
@@ -455,61 +482,73 @@ Looking for values of a field with `/facet-search`, here for authors by what's t
 | nothing | 43.4 | **18.7** | 453 | **35.9** |
 <!-- end -->
 
+<!-- fetch -->
+Returning stored documents over HTTP, on one local connection and one request at a time: 100,000 papers with 8,716 bytes of JSON each on average. sic 0.1.0-nightly.1 and Meilisearch 1.60.1, 2026-12-29, on 4 cores with 8 GB of memory, files in memory. Medians of 5 rounds in turns. Both give the same documents, but Meilisearch changes the last digit of some long numbers.
+
+| milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
+|---|---:|---:|---:|---:|
+| one paper by its ID | 0.72 | **0.26** | 1.01 | **0.37** |
+| 1,000 whole papers | 261 | **21.0** | 294 | **27.6** |
+| 1,000 papers, three fields of each | 4.07 | **2.31** | 4.96 | **2.86** |
+<!-- end -->
+
 ### Other engines, 31,944 movies
 
-16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory, 26 and 27 December 2026.
+16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory, 26 to 29 December 2026.
 
 <!-- engines -->
-sic b48bcbf8, and the others in the versions beside their names.
+sic 3c485caa, and the others in the versions beside their names.
 
 | to load, sic is | ready to search | processor time | on disk |
 |---|---:|---:|---:|
-| Meilisearch 1.60.1 | **5.0× faster** | **8.1× less** | **14× smaller** |
-| Elasticsearch 9.5.5 | **3.0× faster** | **54× less** | **1.3× smaller** |
-| Manticore 32.1.3 | 1.5× slower | **1.2× less** | **1.8× smaller** |
-| Quickwit 0.9.3 | **6.1× faster** | **1.2× less** | **the same** |
-| Typesense 30.2 | **3.9× faster** | **2.7× less** | **11× smaller** |
-| Vespa 8.804.15 | **18× faster** | **117× less** | **4.4× smaller** |
-| Tantivy 0.27.0 | **3.5× faster** | **1.6× less** | **1.2× smaller** |
+| Meilisearch 1.60.1 | **9.5× faster** | **16× less** | **14× smaller** |
+| Elasticsearch 9.5.5 | **6.0× faster** | **96× less** | **1.4× smaller** |
+| Manticore 32.1.3 | **1.5× faster** | **2.5× less** | **1.8× smaller** |
+| Quickwit 0.9.3 | **11× faster** | **2.3× less** | **the same** |
+| Typesense 30.2 | **10× faster** | **5.5× less** | **11× smaller** |
+| Vespa 8.804.15 | **36× faster** | **209× less** | **4.6× smaller** |
+| Tantivy 0.27.0 | **3.1× faster** | **2.8× less** | **1.3× smaller** |
 
 | to answer, sic is | one word | all words | misspelled | one word, nothing in memory |
 |---|---:|---:|---:|---:|
-| Meilisearch 1.60.1 | **1.9× faster** | **2.3× faster** | **2.3× faster** | **11× faster** |
-| Elasticsearch 9.5.5 | **5.4× faster** | **2.2× faster** | **3.9× faster** | **56× faster** |
-| Manticore 32.1.3 | **1.2× faster** | **1.2× faster** | – | **1.8× faster** |
-| Quickwit 0.9.3 | **7.6× faster** | **6.4× faster** | – | **2.0× faster** |
-| Typesense 30.2 | **1.2× faster** | **the same** | **1.6× faster** | 1.3× slower |
-| Vespa 8.804.15 | **4.7× faster** | **3.2× faster** | – | **3.5× faster** |
-| Tantivy 0.27.0 | 3.4× slower | 7.1× slower | 2.5× slower | **7.1× faster** |
+| Meilisearch 1.60.1 | **2.3× faster** | **2.5× faster** | **2.6× faster** | **3.8× faster** |
+| Elasticsearch 9.5.5 | **6.6× faster** | **2.4× faster** | **4.3× faster** | **6.7× faster** |
+| Manticore 32.1.3 | **1.5× faster** | **1.3× faster** | – | 1.3× slower |
+| Quickwit 0.9.3 | **9.3× faster** | **6.8× faster** | – | **1.5× faster** |
+| Typesense 30.2 | **1.5× faster** | **1.08× faster** | **1.8× faster** | 2.4× slower |
+| Vespa 8.804.15 | **5.7× faster** | **3.5× faster** | – | **the same** |
+| Tantivy 0.27.0 | 2.8× slower | 6.6× slower | 2.3× slower | **1.06× faster** |
+
+Loading, and searching with nothing in memory: the middle of five rounds on 28 and 29 December, the engines in another order each time and with other work going on. With files in memory: one run of each engine, sic on 28 December and the others on 26 and 27 December. With nothing in memory, a round has 15 searches of a kind. Before each one the files are dropped from memory, and the engine is warm from other searches. What an engine keeps in memory of its own stays: Typesense holds its index there and hardly reads from the disk.
 
 <details>
 <summary>All numbers</summary>
 
 | loading | ready to search | processor time | on disk |
 |---|---:|---:|---:|
-| sic | 0.46 s | **1.07 s** | **11.2 MB** |
-| Meilisearch 1.60.1 | 2.32 s | 8.64 s | 155 MB |
-| Elasticsearch 9.5.5 | 1.39 s | 57.4 s | 14.9 MB |
-| Manticore 32.1.3 | 0.31 s | 1.26 s | 19.7 MB |
-| Quickwit 0.9.3 | 2.82 s | 1.29 s | 10.9 MB |
-| Typesense 30.2 | 1.8 s | 2.93 s | 118 MB |
-| Vespa 8.804.15 | 8.49 s | 125 s | 49.0 MB |
-| Tantivy 0.27.0 | 1.61 s | 1.71 s | 13.7 MB |
+| sic | **0.27 s** | **0.68 s** | **10.8 MB** |
+| Meilisearch 1.60.1 | 2.57 s | 10.7 s | 156 MB |
+| Elasticsearch 9.5.5 | 1.62 s | 65.6 s | 14.9 MB |
+| Manticore 32.1.3 | 0.41 s | 1.71 s | 19.7 MB |
+| Quickwit 0.9.3 | 3.09 s | 1.58 s | 10.9 MB |
+| Typesense 30.2 | 2.72 s | 3.79 s | 122 MB |
+| Vespa 8.804.15 | 9.74 s | 143 s | 49.2 MB |
+| Tantivy 0.27.0 | 0.83 s | 1.89 s | 13.7 MB |
 
 | typical time, ms | one word | all words | misspelled | one word, nothing in memory |
 |---|---:|---:|---:|---:|
-| sic | 0.55 | 0.57 | 0.51 | 3.4 |
-| Meilisearch 1.60.1 | 1.04 | 1.3 | 1.18 | 38.0 |
-| Elasticsearch 9.5.5 | 2.95 | 1.25 | 1.97 | 190 |
-| Manticore 32.1.3 | 0.66 | 0.68 | – | 6.0 |
-| Quickwit 0.9.3 | 4.18 | 3.62 | – | 6.9 |
-| Typesense 30.2 | 0.66 | 0.57 | 0.83 | 2.7 |
-| Vespa 8.804.15 | 2.57 | 1.84 | – | 12.0 |
-| Tantivy 0.27.0 | 0.16 | 0.08 | 0.2 | 24.0 |
+| sic | 0.45 | 0.53 | 0.46 | 4.55 |
+| Meilisearch 1.60.1 | 1.04 | 1.3 | 1.18 | 17.5 |
+| Elasticsearch 9.5.5 | 2.95 | 1.25 | 1.97 | 30.4 |
+| Manticore 32.1.3 | 0.66 | 0.68 | – | 3.43 |
+| Quickwit 0.9.3 | 4.18 | 3.62 | – | 6.94 |
+| Typesense 30.2 | 0.66 | 0.57 | 0.83 | 1.91 |
+| Vespa 8.804.15 | 2.57 | 1.84 | – | 4.47 |
+| Tantivy 0.27.0 | 0.16 | 0.08 | 0.2 | 4.82 |
 
 | slow time, ms | one word | all words | misspelled |
 |---|---:|---:|---:|
-| sic | 0.92 | 1.05 | 1.31 |
+| sic | 1.03 | 1.03 | 1.12 |
 | Meilisearch 1.60.1 | 1.45 | 2.18 | 2.11 |
 | Elasticsearch 9.5.5 | 3.3 | 2.3 | 2.29 |
 | Manticore 32.1.3 | 0.7 | 0.71 | – |
@@ -522,7 +561,6 @@ sic b48bcbf8, and the others in the versions beside their names.
 <!-- end -->
 
 - Tantivy is a library and was asked without HTTP, which the others weren't.
-- Elasticsearch had only just started when nothing was in memory, and Java is slow then. On 100,000 larger documents it needed about 20 ms instead of 190, so 56× says little.
 - sic and Meilisearch always look for misspellings, the others only under *misspelled*. A dash is what an engine can't do the way it was set up. Manticore has an option for misspelled words that wasn't.
 
 [bench/engines.md](bench/engines.md) has the other kinds of search, the settings and what isn't the same work.
@@ -688,18 +726,18 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 
 | | without | `english` | `multilingual` |
 |---|---|---|---|
-| 1,000 abstracts on one core | 0.43 s | 58 s (140×) | 37 s (86×) |
-| 1,000 abstracts on eight cores | 0.11 s | 8.2 s (77×) | 5.4 s (51×) |
-| a question | 1.0 ms | 8.4 ms (8×) | 5.5 ms (6×) |
-| a question, nothing in memory yet | 6.9 ms | 47 ms (7×) | 76 ms (11×) |
+| 1,000 abstracts on one core | 0.43 s | 54 s (130×) | 42 s (99×) |
+| 1,000 abstracts on eight cores | 0.06 s | 7.6 s (130×) | 5.0 s (82×) |
+| a question | 0.7 ms | 7.5 ms (11×) | 6.0 ms (9×) |
+| a question, nothing in memory yet | 7.1 ms | 49 ms (7×) | 67 ms (9×) |
 | more on disk per document | | 200 bytes | 200 bytes |
 | nDCG@10, words alone | 17.3 | | |
-| nDCG@10, `semanticRatio` 0.5 | | 41.9 (2.4×) | 40.5 (2.3×) |
-| nDCG@10, by meaning alone | | 44.0 (2.5×) | 41.9 (2.4×) |
+| nDCG@10, `semanticRatio` 0.5 | | 42.0 (2.4×) | 40.5 (2.3×) |
+| nDCG@10, by meaning alone | | 44.2 (2.6×) | 42.0 (2.4×) |
 
-- The program is the one that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on, 27 December 2026. It was a trial build, 38d36f27, which today's history doesn't have; its code came in with b2f8019f. The machine's clock ran fast that day, so the times are up to 6% too long. The factors aren't affected. Which version took the 200 bytes per document isn't recorded. Loading: medians of five runs, over 150 abstracts on one core and 1,000 on eight. A question: the median of 100, and of 15 with nothing in memory.
-- [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts take 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight.
-- The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens takes 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
+- sic nightly.1 on 29 December 2026, the program that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on. Loading on one core: medians of ten runs over 150 abstracts, from 51 to 61 s with `english` and from 36 to 56 s with `multilingual`. On eight cores: medians of five runs over 1,000 abstracts, from 7.2 to 7.9 s and from 4.8 to 5.3 s. Without a model a load is so short that the factors are rough. A question has `semanticRatio` 0.5: the median of 100, and of 15 with nothing in memory. With a model a document takes 185 to 223 bytes more, depending on the set.
+- [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts took 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight. That was on 27 December with 38d36f27, a trial build, as were the times in the next line.
+- The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens took 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
 - `documentTemplateMaxBytes` is 400 unless you set it, as in Meilisearch: about 100 tokens, so a third of the time, and most of an abstract isn't read. `english` reads at most 512 tokens and `multilingual` 8,192.
 - Of the 200 bytes, 72 are read to find documents and 100 more for the best 200 of them. The rest is overhead.
 - nDCG@10 goes from 0 to 100 and is the mean over four public sets of questions with judged papers. The words are ranked by Meilisearch's rules, which want most words of a question to be there. [embed/quality.md](embed/quality.md) has every set, other languages and larger collections.
@@ -710,4 +748,4 @@ Vectors that you send, or that any other embedder makes, are compared with every
 
 ## Licence
 
-sic is under the [MIT licence](LICENSE). The word lists, the tables of characters and some other parts come from others and keep their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+sic is under the [GNU Affero General Public License](LICENSE), version 3 only (`AGPL-3.0-only`). Its source is in [this repository](https://github.com/sickerine/sic). Whoever lets others use a changed sic over a network has to offer them the source of the changed one. Versions up to 0.1.0-nightly.22 were published under the [MIT licence](NOTICE-MIT.md) and stay under it. The word lists, the tables of characters and some other parts come from others and keep their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

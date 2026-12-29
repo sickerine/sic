@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Checks the answers of `lucene` against BM25 written out plainly, over a small set.
 
-    check.py LUCENE STORE SIDE FILE [QUESTIONS]
+    check.py LUCENE STORE FILE [QUESTIONS]
 
 FILE has the records of the index, one per line. Questions are pieces of titles and abstracts, with and without a filter. Totals have to be the same, scores the same within a hundred-thousandth, and every document that
 scores more than the tenth has to be there.
 """
 import collections, json, math, random, subprocess, sys
 
-lucene, store, side, file = sys.argv[1:5]
-count = int(sys.argv[5]) if len(sys.argv) > 5 else 300
+lucene, store, file = sys.argv[1:4]
+count = int(sys.argv[4]) if len(sys.argv) > 4 else 300
 
 
 def split(lines):
-    text = subprocess.run([lucene, "words"], input=lines, stdout=subprocess.PIPE, check=True).stdout
+    text = subprocess.run([lucene, "words", "title", "abstract", "authorships.author.display_name"], input=lines, stdout=subprocess.PIPE, check=True).stdout
     return [json.loads(l) for l in text.split(b"\n")[:-1]]
 
 
@@ -60,7 +60,7 @@ while len(questions) < count:
         at = chance.randrange(len(text))
         questions.append({"title": " ".join(text[at:at + chance.choice([1, 2, 3, 5, 12])])})
 questions = [(q["title"], [w for w in q["text"].split("\n")[:-1] if w != "."]) for q in split("\n".join(map(json.dumps, questions)).encode() + b"\n")]
-program = subprocess.Popen([lucene, "answer", store, side, '["publication_year","type","cited_by_count"]'],
+program = subprocess.Popen([lucene, "answer", store, '["publication_year","type","cited_by_count"]'],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 program.stdout.readline()
 wrong = ties = 0

@@ -178,7 +178,7 @@ def main():
             whole = server.ask("POST", "/indexes/a/documents/fetch", {"ids": [h["id"] for h in hits], "limit": 5})["results"]
             whole = {d["id"]: json.dumps(cut(d, shown, every), ensure_ascii=False) for d in whole}
             of = {"*": locales["locales"]} if locales else {k: v for k in every if k.startswith("a") for v in languages.values()}
-            row = {"locales": of, "documents": [whole[h["id"]] for h in hits], "displayed": shown, "terms": terms, "stop": stop, **wish,
+            row = {"locales": of, "documents": [whole[h["id"]] for h in hits], "names": every, "displayed": shown, "terms": terms, "stop": stop, **wish,
                    "retrieved": shown if "*" in wanted else [x for x in shown if x in wanted + ["id"]]}
             for h, x in zip(hits, lines([a.format], [row])[0]):
                 asked += 1
@@ -186,7 +186,7 @@ def main():
                 same_one = json.dumps(h, sort_keys=True) == json.dumps(x, sort_keys=True)
                 right += same_one
                 if not same_one and asked - right <= a.show:
-                    print("query", repr(q), {k: v for k, v in row.items() if k not in ("documents", "terms")})
+                    print("query", repr(q), {k: v for k, v in row.items() if k not in ("documents", "names", "terms")})
                     for name, theirs, ours in list(differences(h, x))[:3]:
                         print(f"  {name}\n    theirs {str(theirs)[:600]!r}\n    ours   {str(ours)[:600]!r}")
         print(f"{right} of {asked} documents are the same")

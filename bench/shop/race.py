@@ -272,73 +272,6 @@ class Watch:
                 "others": round((programs - ours) / all, 4), "kernel besides ours": round((kernel - own) / all, 4), "stolen": round(stolen / all, 4)}
 
 
-class Loose:
-    """Does what machine.Group does where control groups can't be made: a session of its own, whose processes are looked up. No limits."""
-
-    def __init__(self, name):
-        self.born, self.tell = os.pipe()
-        self.session, self.peak, self.over, self.one = None, 0, False, threading.Lock()
-        threading.Thread(target=self.follow, daemon=True).start()
-
-    def enter(self):
-        os.setsid()
-        os.write(self.tell, b"%d" % os.getpid())
-
-    def stats(self):
-        """What /proc says of each process: its number, state, session, and time with that of the children it waited for."""
-        with self.one:
-            if self.session is None:
-                self.session = int(os.read(self.born, 20))
-                os.close(self.born), os.close(self.tell)
-        for pid in filter(str.isdigit, os.listdir("/proc")):
-            try:
-                x = open(f"/proc/{pid}/stat").read().rpartition(")")[2].split()
-            except OSError:
-                continue
-            if int(x[3]) == self.session and x[0] not in "ZX":
-                yield int(pid), sum(map(int, x[11:15])) / os.sysconf("SC_CLK_TCK")
-
-    def processes(self):
-        return [pid for pid, _ in self.stats()]
-
-    def cpu(self):
-        return sum(t for _, t in self.stats())
-
-    def look(self):
-        now_ = 0
-        for pid in self.processes():
-            try:
-                now_ += sum(int(line.split()[1]) << 10 for line in open(f"/proc/{pid}/status") if line.startswith(("RssAnon", "RssShmem")))
-            except OSError:
-                pass
-        self.peak = max(self.peak, now_)
-
-    def follow(self):
-        # The process is started right after this, and nobody else reads the pipe before it is.
-        time.sleep(1)
-        while not self.over:
-            self.look()
-            time.sleep(0.5)
-
-    def result(self):
-        self.look()
-        return {"cpu": self.cpu(), "peak": self.peak, "resident": self.peak}
-
-    def close(self):
-        self.over = True
-        while left := self.processes():
-            for pid in left:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            time.sleep(0.01)
-
-
-if os.environ.get("LOOSE"):
-    machine.Group = Loose
-
-
 def make(name, folder):
     return ENGINES[name]("shop", os.path.abspath(folder))
 
@@ -656,7 +589,7 @@ def phase(engine, a, table, questions, seconds, rate=None, updates=True, searche
 
 
 def check(engine, table, r):
-    """Compares what the engine has with what was sent."""
+    """Compares what the engine has with what was loaded and sent."""
     if (w := engine.waiting(engine.http)) != 0:
         raise SystemExit(f"{w} still wait")
     wrong = 0
@@ -706,6 +639,9 @@ def run(a):
         start(engine)
         if a.changed and os.path.exists(a.changed):
             table = {k: tuple(v) for k, v in json.load(open(a.changed)).items()}
+        # Changes from an earlier run leave other prices and more segments, and then its times would be those of another race.
+        if wrong := check(engine, table, random.Random(a.seed)):
+            raise SystemExit(f"The store doesn't have what it was loaded with ({wrong} differences found): load it anew, or name the file of the run before with --changed")
         began = now()
 
         def warm(i):

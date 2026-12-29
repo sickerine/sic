@@ -103,7 +103,7 @@ def main():
             for index in ('plain', 'both'):
                 os.makedirs(f'{folder}/{index}/data')
                 # Not before: sic takes only an empty folder or its own.
-                engine = Engine(o.sic, f'{folder}/{index}')
+                engine = Engine(o.sic, f'{folder}/{index}', '--max-indexing-threads', o.threads)
                 os.symlink(os.path.abspath(o.models), f'{folder}/{index}/data/models')
                 client = Client(engine)
                 settings = dict(searchableAttributes=['title', 'abstract'], searchCutoffMs=60000)

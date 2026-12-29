@@ -6,11 +6,13 @@
 
 DATA is the folder that bench.py takes. A round loads and searches each set in a new database. A kind of search that an engine didn't
 finish in every round, because it took too long or refused one, has no times for any of them. With DIR every run is kept there, and one
-that's there already isn't done again. Each file has the `versions` that were measured, and they stand beside each table. Nothing is written if one is
-missing, or if sic was a trial build. A sic from before they had names goes by its commit. The numbers in
+that's there already isn't done again. Each file has the `versions` that were measured, and they stand beside each table. Nothing
+is written if one is missing, or if sic was a trial build. sic here is the program that people download, which is built with
+`--lto thin` as its `--version` says, while tests, daily work and count.py use the usual build, and no comparison has both.
+A sic from before they had names goes by its commit. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
 facet_search.json is written by hand from a race of its own.
-boolean.json is written by boolean/race.py, retrieval.json by retrieval.py and load.json by load.py.
+boolean.json is written by boolean/race.py, retrieval.json by retrieval.py, load.json by load.py and fetch.json by fetch.py.
 """
 import argparse, datetime, json, os, re, statistics, subprocess, sys, tempfile
 from bench import named
@@ -165,6 +167,20 @@ def facet_search():
               [[f"`{typed}`" if typed else "nothing", *(cell for o, m in zip(row["meilisearch"], row["sic"]) for cell in (number(o), ours(m, [o])))] for typed, row in all["ms"].items()])])
 
 
+def fetch():
+    """Returning stored documents."""
+    all = json.load(open(kept("fetch")))
+    kinds, records = all["kinds"], all["documents"]
+    rows = {"one": "one paper by its ID", "many": "1,000 whole papers", "fields": "1,000 papers, three fields of each"}
+    other, rounded = (sum(k[x] for k in kinds.values()) for x in ("other_replies", "other_digits"))
+    return "\n\n".join([
+        f"Returning stored documents over HTTP, on one local connection and one request at a time: {records:,} papers with {all['input_bytes'] / records:,.0f} bytes of JSON each on average. sic {all['sic']} and "
+        f"Meilisearch 1.60.1, {all['date']}, on 4 cores with 8 GB of memory, files in memory. Medians of {all['rounds']} rounds in turns. " +
+        (f"{other} of {sum(k['asked'] for k in kinds.values())} replies differ." if other else "Both give the same documents" +
+         (", but Meilisearch changes the last digit of some long numbers." if rounded else ".")),
+        pairs("milliseconds", "Meilisearch", [(text, kinds[k]["meilisearch"], kinds[k]["sic"]) for k, text in rows.items()])])
+
+
 def short():
     """The few numbers at the top of the README."""
     all = json.load(open(kept("meilisearch")))
@@ -180,15 +196,18 @@ WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 a
 
 
 def against(searches):
-    """sic and Elasticsearch: how they compare in each kind of search, and all numbers. A way that a kind doesn't have is left out."""
+    """sic and Elasticsearch: how they compare in each kind of search, and all numbers. A way that a kind doesn't have is left out. A `mark` stands beside a number that a note explains."""
     rows = searches.items()
     ways = {w: text for w, text in WAYS.items() if any(w in r["sic"] for r in searches.values())}
 
     def cell(r, w):
         if w not in r["sic"]:
             return "–"
-        return than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") if r["elasticsearch"][w] else bold("Elasticsearch failed")
-    numbers = [pairs(f"{text}, ms", "Elasticsearch", [(n, r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in ways.items() if w != "clients"]
+        return than(r["sic"][w][0], r["elasticsearch"][w][0], more=w == "clients") + mark(r, w) if r["elasticsearch"][w] else bold("Elasticsearch failed")
+
+    def mark(r, w):
+        return f" {r['mark'][w]}" if w in r.get("mark", {}) else ""
+    numbers = [pairs(f"{text}, ms", "Elasticsearch", [(n + mark(r, w), r["elasticsearch"][w], r["sic"][w]) for n, r in rows if w in r["sic"]]) for w, text in ways.items() if w != "clients"]
     if "clients" in ways:
         numbers.append(table(["16 at once, answers a second", "Elasticsearch", "sic"], [[n, number(o[0]) if o else "failed", ours(m[0], [o and o[0]], more=True)] for n, o, m in ((n, r["elasticsearch"]["clients"], r["sic"]["clients"]) for n, r in rows if "clients" in r["sic"])]))
     return table(["sic answers a typical search", *ways.values()], [[name, *(cell(r, w) for w in ways)] for name, r in rows]), folded("All numbers", *numbers)
@@ -218,9 +237,11 @@ def boolean():
         return [max(typical), None] if way == "clients" else [min(typical), min(slow)]
     compared, numbers = against({name: {**row, "elasticsearch": {way: best(row, way) for way in row["sic"]}} for name, row in all["searches"].items()})
     space = [("on disk", "GB", "on disk", all["disk_gb"]), *((f"most memory besides cached files, {who}, Elasticsearch with {heap} GB of heap", "MB", "most memory", all["memory_mb"][who]) for who, heap in (("one client", 2), ("16 clients", 4)) if who in all["memory_mb"])]
+    cold = all.get("nothing in memory")
     return "\n\n".join([
-        f"{versions(all, 'sic', 'elasticsearch')}, {' to '.join(sorted({min(days), max(days)}))}.",
+        f"{versions(all, 'sic', 'elasticsearch')}, {' to '.join(sorted({min(days), max(days)}))}." + (f" With nothing in memory: {versions(cold, 'sic', 'elasticsearch')}." if cold else ""),
         compared,
+        *([cold["note"]] if cold and "note" in cold else []),
         table(["sic takes", "", "Elasticsearch", "sic"],
               [[name, than(x["sic"], x["elasticsearch"], WORDS[words]), f"{number(x['elasticsearch'])} {unit}", f"{number(x['sic'])} {unit}"] for name, unit, words, x in space]),
         numbers])
@@ -228,7 +249,7 @@ def boolean():
 
 def engines():
     all = json.load(open(kept("engines")))
-    said = versions({"versions": all.pop("versions", {})}, "sic")
+    said, note = versions({"versions": all.pop("versions", {})}, "sic"), all.pop("note")
     mine, others = all["sic"], {n: e for n, e in all.items() if n != "sic"}
     loads = {"ready to search": "s", "processor time": "s", "on disk": "MB"}
     kinds = ["one word", "all words", "misspelled"]
@@ -245,6 +266,7 @@ def engines():
         f"{said}, and the others in the versions beside their names.",
         table(["to load, sic is", *loads], [[n, *(than(mine[k], e[k], WORDS[k]) for k in loads)] for n, e in others.items()]),
         table(["to answer, sic is", *kinds, cold], [[n, *(than(mine[k][0], first(e[k])) for k in kinds), than(mine[cold], e[cold])] for n, e in others.items()]),
+        note,
         folded("All numbers",
                table(["loading", *loads], [[n, *(cell(n, e, lambda e: e[k], f" {unit}") for k, unit in loads.items())] for n, e in all.items()]),
                *(table([f"{which} time, ms", *kinds, *([cold] if i == 0 else [])],
@@ -315,7 +337,7 @@ def load():
 
 
 def write():
-    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "facet_search": facet_search, "engines": engines, "retrieval": retrieval, "load": load},
+    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "facet_search": facet_search, "fetch": fetch, "engines": engines, "retrieval": retrieval, "load": load},
               "retrieval.md": {"every": every}}
     for file, parts in blocks.items():
         text = open(os.path.join(HERE, file)).read()

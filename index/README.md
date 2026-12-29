@@ -41,8 +41,16 @@ store. A snapshot and its segment views must stay together with any cursors made
   group can merge. Document numbers and old snapshots stay valid.
   After ninefold growth, training samples live rows across every segment
   once the new sample fits at least four times as many rows as the last one.
-  A sample has at most 200,000 rows, so after one of more than 50,000 it doesn't learn again, however large the store gets.
+  A sample has at most 200,000 rows, so after one of more than 50,000 only large merges learn again.
   Each segment keeps its model until a merge rewrites its records.
+- A merge of 1.5 million documents or more first learns from up to 56,500 of them, from all over. It takes the new model if that
+  makes a thousand of them at least 20% smaller. To find out cheaply, it learns from a tenth of these first, and stops there
+  unless that already saves 5%. That's a call of its own: it publishes the model, the next one merges. So an
+  interrupted merge doesn't learn again, and learning has given its memory back before the merge takes any. Documents that come
+  sorted need this, since the first ones say little about the last. What was already learned from this way has to grow 4.5-fold
+  before it's learned from again, so up to 30 million documents each is rewritten for a new model at most twice.
+- Every merge writes its records with one model: the latest, or the one most of them have, whichever makes a thousand of them
+  smaller. [refit.blood](refit.blood) decides all of this.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
   or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
@@ -155,7 +163,9 @@ s.typos(word: str, prefix: bool, max: u8, numbers: bool = true) -> Typos
 s.typo_postings(word: str, prefix: bool, max: u8, numbers: bool = true) -> Postings
 s.postings(word: str) -> Postings
 s.union(words: [str]) -> Postings
-s.prefix_postings(word: str, numbers: bool = true) -> Postings
+s.prefix_postings(word: str, numbers: bool = true, how: Extensions = .Stored) -> Postings
+s.opening_minimum() -> u64
+s.prefix_use(word: str, earlier: u64, common: () -> bool) -> Extensions
 s.positions(word: str, doc: u32) -> Vec<Position>
 s.starts(word: str, visit: (Window, [u64], [u64]) -> bool) -> bool
 s.field_starts(word: str) -> Option<FieldStarts>
@@ -164,6 +174,7 @@ s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16
 
 p.is_empty() -> bool
 p.summarized() -> bool
+p.has_field_set() -> bool
 p.df() -> u64
 p.select(tag: u32)
 p.many() -> bool
@@ -259,26 +270,44 @@ spellings in one piece. `keep_whole` keeps exactly the rows with all of
 these. A different occurrence can supply each one. With `sized` the caller
 says that every row has a field of that length.
 
-For lists of at least 128 documents, SEG8 uses spare codes in each block's
+For lists of at least 128 documents, the writer uses spare codes in each block's
 width byte. With one searchable field a block can rule out position zero.
 With more fields a block can rule out whole fields, or matches in both the
 first field and at position zero. When row ranges don't overlap, a new
 block inherits each exclusion shared by all contributing blocks with the
-same field layout. The writer checks the rest again. SEG7 files can stay
-alongside SEG8 files. Readers check all candidates in blocks without these facts.
+same field layout. The writer checks the rest again. Readers check all candidates in
+blocks without these facts.
 
 `frequent_prefix` answers the proximity rule. It counts distinct live spellings, including
 the literal, across the snapshot. A prefix qualifies at 100 spellings and at most four UTF-8 bytes.
 
-`summarized` tells the caller when a broad prefix has stored sets for the extensions.
-These speed up `bitmap`, `first_bitmap(s, w, .None, false)` and `field_bitmap` on the first
-searchable field. The literal retains its own posting list. The writer samples the vocabulary
+`summarized` tells the caller when a broad prefix has stored membership for the extensions.
+`has_field_set` tells whether the first searchable field can be checked from the stored
+sets as well. The literal retains its own posting list. The writer samples the vocabulary
 to choose initial letters, then fills each set exactly as occurrences pass through the merge.
 Dense maps use one bit per row. Sparse maps use 16-bit row numbers within pages of 65,536 rows.
 The writer budgets 16 bytes per row for initial letters and another two for common literals.
 The sets don't hold positions. The first read that needs them opens the extensions once, and the
 snapshot keeps them until it closes, so reading more windows or fewer rows doesn't open them again.
 Unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
+
+Joins with more than 1,048,576 live rows also store some two-character prefixes
+of at most four UTF-8 bytes. The writer considers up to 128 candidates by summed
+document frequency and chooses among them by distinct rows, including the literal.
+The longer spellings alone must cover at least one eighth of the rows and cost
+more as lists than as a bitmap. Each bitmap holds only these longer spellings.
+It takes one bit per row, rounded up to a whole u64, plus 12 bytes in the directory.
+At most three fit in the budget of 38 bytes per hundred rows.
+
+By default each segment uses its bitmap where present and the ordinary lists elsewhere.
+After two or more common terms the search may need positions right away. Both ranking
+and read-ahead call `prefix_use` to choose the lists in that case. The callback tests
+the preceding terms against `opening_minimum`. Passing `.Lists` also asks for the lists
+when the search needs them for a phrase.
+
+A sparse single-letter set can choose between bits, low row numbers and packed gaps
+for each page of 65,536 rows. The writer keeps this form only when the pages and
+their directory together are smaller than the plain list of low row numbers.
 
 For some common short words, `starts` gives the documents where the literal occurs at
 position zero in any field. A second bitmap narrows these to possible whole-field matches.
@@ -419,11 +448,14 @@ can skip that work. Merges copy the live vector rows in document order.
 
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
-from a bounded sample. Smaller writes use the codec without a learned model.
-A model written before SIC.S9.5 is only read. New records do without one until
-there are enough of them, or until the next quiet moment, when the index learns a
-new model once. Merges then write older records with it too, and the older model
-goes when no segment has it anymore.
+from a bounded sample. Smaller writes use the codec without a learned model. From 512 documents
+and 512 KB of them on, `merge` learns one if it may take its time (`full`, and `learn` is `.First`). Then their segments are
+written with it, by a join or, if nothing is left to join, one by one. Only those of an index that can filter by
+`_geojson` stay as they are, for they are never joined. `snapshot.learns(memory)`
+tells that learning is due, so that a caller can wait until nothing has been written for a moment. It takes seconds, but
+ends within a few hundredths of one when the flag is set. If the process ends meanwhile, however that comes, the next one tries
+again, but after three times in a row none does ([joining.blood](joining.blood)): learning may be what it's killed for. Segments
+are joined all the same.
 The immutable model file belongs to the generation and all its segments.
 
 A segment has a checksum of each 16 KB of it. A join compares all it copies and fails with
@@ -431,16 +463,15 @@ the segment's number and the damaged place, so damage never gets into a new segm
 damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
 one compares its end, the checksums themselves and the starts of its directories, not the rest:
 that would mean reading the whole index. Searches don't compare anything, so a damaged segment
-can still give wrong answers or end the server. Segments of SIC.SEG8 and before have no
-checksums, and a join copies what's damaged in them. Shared files and the manifest have one each.
+can still give wrong answers or end the server. Shared files and the manifest have one checksum each.
 The lists beside exact vectors (near.blood) end with one too, but it only shows that the file belongs
 to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
 change a score, because those come from the vectors in the segment, and a join makes the lists anew.
 
-A segment's last eight bytes name its format: `SIC.S9.5`, or `SIC.N9.5` if its keys are numbers. When older versions can't
-read what a new one writes, the last digit goes up, and after `SIC.S9.9` comes `SIC.SA.1`: the dot stays in its place, by which
-older versions tell a newer segment from one that's too old to read. In other files one character goes up, a digit
-to at most 9 in the log, the manifest and vectors, and a letter in models. So does the number in the file `VERSION`, whichever of them it is.
+One number says how all files of a folder are written, `FORMAT` in [manifest.blood](manifest.blood). It goes up with every
+change to a file that the version before can't read, and is in the file `VERSION`, in the title of the log and in the checksum of a
+manifest. A folder, a snapshot or an index with another number isn't opened, and the documents have to be loaded again. The
+titles within the files only tell what kind they are: a segment ends in `SIC.S9.6`, or in `SIC.N9.6` if its keys are numbers.
 
 Use `b.attach(name, bytes)` to supply a shared table before writing lists.
 The built-in embedder trains one automatically when none has been supplied.
@@ -483,8 +514,7 @@ counts per field, or 4,294,967,295 values in a column ([together.blood](together
 ## Dictionaries
 
 In each group of 32 spellings the lengths come first, then the letters, then the list headers, as
-[dictionary.blood](dictionary.blood) describes bit by bit. In SIC.SEG8 and before, each spelling's lengths,
-letters and list header are together. They stay readable next to new ones, and joining always writes the new layout.
+[dictionary.blood](dictionary.blood) describes bit by bit.
 
 Lists of more than 128 rows start with skips. Each skip holds the last row, the ends of the two
 blocks and a byte bounding the word's BM25 score, as described in [lists.blood](lists.blood).

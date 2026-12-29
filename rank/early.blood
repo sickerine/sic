@@ -1,0 +1,177 @@
+namespace sic.rank
+
+// Ranks a large group by a rule that comes before typos. Until then a word may have any of its spellings, and mostly the index knows
+// which documents have one in a field or near its place in the query, so that few have to be read.
+
+/// How much more than the least the places of words may cost, one try after the other.
+priv const FARTHER: [u64; 4] = [0, 1, 2, 4]
+
+/// The parts of a group by one rule up to the cost with which there are `most`, with the ways that each part takes. None if the documents
+/// have to be read.
+fn Search.early<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, rule: str, maximum: u64, most: u64) -> Option<Vec<Group>> {
+    let p: view Plan = job.plan
+    if q.fields.is_some() || p.quoted != 0 || p.words.len() > MANY || job.initial.paths.any({ path => path.modes.any({ mode => mode != 0 }) }) { return .None }
+    if rule == "attributeRank" { return .Some(job.by_fields(disk, settings, q, group, maximum, most)) }
+    if rule == "wordPosition" { return .Some(job.by_places(s, disk, settings, q, group, maximum, most)) }
+    if rule != "typo" { return .None }
+    let out = job.typos(disk, settings, q, job.initial, group, mut job.slots())
+    while out.len() < maximum { out.push(Group.new(0, 0, disk)) }
+    out.truncate(maximum)
+    .Some(out)
+}
+
+// By what the best field of each word costs.
+priv fn Search.by_fields(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, maximum: u64, most: u64) -> Vec<Group> {
+    let p: view Plan = job.plan
+    let order: Vec<(u64, u64)> = [(settings.weight(i), i) for i in 0..settings.fields.len()]
+    order.sort_unstable()
+    let out: Vec<Group> = [Group.new(0, 0, disk) for _ in 0..maximum]
+    for n in 0..group.windows.len() {
+        if group.windows[n].is_empty() { continue }
+        if settings.over(job.start) { break }
+        let bits = group.windows[n].clone()
+        let x = Slots.new(p, sic.index.Window.new(n))
+        // For each term the documents that have it, by what their best field costs.
+        let terms: Vec<Vec<(u64, Vec<u64>)>> = []
+        for t in p.terms {
+            // A phrase is where its first word is.
+            let (words, whole) = (Vec.new<u64>(), Vec.new<Vec<u64>>())
+            for f in t.forms {
+                let .Some(word) = f.words.find({ w => w != GAP }) else { continue }
+                words.push(word)
+                whole.push(if f.words.len() == 1 { bits.clone() } else { x.form(p, disk, settings, q, f, false, bits[..]) })
+            }
+            let (rest, some) = (bits.clone(), Vec.new<(u64, Vec<u64>)>())
+            for (weight, i) in order {
+                let here = Vec.filled<u64>(1024, 0)
+                for k in 0..words.len() {
+                    let among = [rest[j] & whole[k][j] for j in 0..1024]
+                    let found = p.cursors[words[k]].field_bitmap(disk, x.window, settings.fields[i], among)
+                    for j in 0..found.len() { here[j] |= found[j] }
+                }
+                for j in 0..1024 { rest[j] &= ~here[j] }
+                some.push((weight * t.size, move here))
+                if rest.all({ b => b == 0 }) { break }
+            }
+            terms.push(move some)
+        }
+        let ways: Vec<Vec<Vec<u64>>> = []
+        for path in job.initial.paths {
+            let costs: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(out.len(), [])
+            costs[0] = bits.clone()
+            for t in path.list() {
+                let next: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(out.len(), [])
+                for (more, some) in terms[t] {
+                    for cost in 0..out.len() {
+                        if costs[cost].is_empty() || cost + more >= out.len() { continue }
+                        for j in 0..1024 {
+                            let both = some[j] & costs[cost][j]
+                            if both == 0 { continue }
+                            if next[cost + more].is_empty() { next[cost + more] = Vec.filled<u64>(1024, 0) }
+                            next[cost + more][j] |= both
+                        }
+                    }
+                }
+                costs = move next
+            }
+            ways.push(move costs)
+        }
+        // Each document takes the first of its cheapest ways.
+        let left = bits.clone()
+        for cost in 0..out.len() {
+            for i in 0..ways.len() {
+                let taken = false
+                for j in 0..ways[i][cost].len() {
+                    let some = ways[i][cost][j] & left[j]
+                    if some == 0 { continue }
+                    left[j] &= ~some
+                    out[cost].add(n, j, some)
+                    taken = true
+                }
+                if taken { collect(mut out[cost].ways, Winner { cost, index: i, path: job.initial.paths[i] }) }
+            }
+        }
+        up_to(mut out, most)
+    }
+    out
+}
+
+// By how far each word is from its place. Where the first of a word's places is too far, all of them are, so what's near comes first.
+priv fn Search.by_places<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, maximum: u64, most: u64) -> Vec<Group> {
+    let p: view Plan = job.plan
+    let floors: Vec<u64> = []
+    for path in job.initial.paths {
+        let sum = 0u64
+        for t in path.list() { sum += p.terms[t].least_place() }
+        floors.push(sum)
+    }
+    let least = GAP
+    for floor in floors { least = std.num.min(least, floor) }
+    let out: Vec<Group> = [Group.new(0, 0, disk) for _ in 0..maximum]
+    let rest = [bits.clone() for bits in group.windows]
+    let rows = Places.of(disk)
+    let steps = 0u64
+    let expired = false
+    for turn in 0..=FARTHER.len() {
+        let bound = if turn == FARTHER.len() { GAP } else { least + FARTHER[turn] }
+        for n in 0..rest.len() {
+            if rest[n].is_empty() { continue }
+            if expired || settings.over(job.start) { rows.leave(disk); return out }
+            let count = 0u64
+            for cost in 0..std.num.min(maximum, bound.saturating_add(1)) { count += out[cost].count }
+            if bound != GAP && falls_short(count, n, rest.len(), most) { break }
+            let w = sic.index.Window.new(n)
+            let some = if bound == GAP { rest[n].clone() } else { job.near_places(disk, w, rest[n], floors, bound) }
+            if some.all({ b => b == 0 }) { continue }
+            for j in 0..1024 { rest[n][j] &= ~some[j] }
+            if !rows.read(p, disk, w, some, false, GAP, { => settings.over(job.start) }) { rows.leave(disk); return out }
+            rows.each(p, disk, w, some, false) { mut d =>
+                if expired || settings.due(s, job.start, mut steps) { expired = true; return }
+                d.match_terms(p, settings, q)
+                let win = d.winner(job.initial, p, settings, q, "wordPosition", Pairs { used: Set.new<u64>() })
+                if win.cost >= maximum { return }
+                let at = (d.id - w.start).to_u64()
+                out[win.cost].add(n, at >> 6, 1u64 << (at & 63))
+                collect(mut out[win.cost].ways, win)
+            }
+        }
+        if bound == GAP { break }
+        let count = 0u64
+        for cost in 0..std.num.min(maximum, bound + 1) { count += out[cost].count }
+        if count >= most { break }
+    }
+    rows.leave(disk)
+    up_to(mut out, most)
+    out
+}
+
+// Those of some documents that no way rules out to cost at most `bound` by the first place of each word.
+priv fn Search.near_places(job: Search, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], floors: [u64], bound: u64) -> Vec<u64> {
+    let p: view Plan = job.plan
+    let out = Vec.filled<u64>(1024, 0)
+    for i in 0..job.initial.paths.len() {
+        if floors[i] > bound { continue }
+        let left = bits.to_vec()
+        for t in job.initial.paths[i].list() {
+            let last = p.terms[t].last_place(bound - floors[i])
+            let next = Vec.filled<u64>(1024, 0)
+            for f in p.terms[t].forms {
+                let .Some(word) = f.words.find({ w => w != GAP }) else { continue }
+                let some = p.cursors[word].first_bitmap(disk, w, .None, false, left, last)
+                for j in 0..some.len() { next[j] |= some[j] }
+            }
+            left = move next
+        }
+        for j in 0..1024 { out[j] |= left[j] }
+    }
+    out
+}
+
+// Leaves out what costs more than the first `most`.
+priv fn up_to(mut parts: Vec<Group>, most: u64) {
+    let count = 0u64
+    for cost in 0..parts.len() {
+        count += parts[cost].count
+        if count >= most { parts.truncate(cost + 1); return }
+    }
+}

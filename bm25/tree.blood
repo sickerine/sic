@@ -7,6 +7,10 @@ namespace sic.bm25
 priv const WORDS: u64 = 1024
 /// If one in so many rows has the rarest word of a phrase, looking for the others goes by bits and not row by row.
 priv const MANY: u64 = 64
+/// So many stretches of rare words are counted at once, if one thread goes through all of them.
+priv const AHEAD: u64 = 8
+/// Fewer rare words are quicker one by one.
+priv const FEW_RARE: u64 = 16
 
 enum Node {
     Nothing
@@ -56,6 +60,20 @@ struct Work {
     /// The places in the row looked at that more than one word of a NEAR could be found at, in order.
     shared: Vec<u32> = []
     numbers: Vec<Vec<u32>> = []
+    rare: Rare = Rare {}
+    ahead: u64 = AHEAD
+}
+
+/// How many of a question's rare words are in each row of some stretches from `from` on. A block of such a word's rows is spread
+/// over several stretches, and is read only once if those are counted together.
+priv struct Rare {
+    from: u32 = std.u32.MAX
+    /// Which parts of the question these words are, once that's known, and how many.
+    parts: Vec<bool> = []
+    many: u64 = 0
+    /// By stretch.
+    counts: Vec<Count> = []
+    bytes: Vec<u8> = []
 }
 
 /// How often a leaf is in some rows of the stretch that begins with `from`. It's in no others of those that were `asked` about,
@@ -64,7 +82,15 @@ struct Known { from: u32 = std.u32.MAX, asked: Vec<u64> = [], rows: Vec<u32> = [
 
 /// Where in the segment a tree is evaluated.
 @derive(Copy)
-struct Place { part: view sic.index.Segment, from: u32 }
+struct Place {
+    part: view sic.index.Segment
+    from: u32
+    /// Nothing looks at the lengths of fields. A NEAR is then found once in each row where it would have done so, and in no others.
+    unmeasured: bool = false
+}
+
+/// A NEAR and rows of the stretch that begins with `from` that have its words. Their places tell of which the lengths are needed too.
+struct Unmeasured { leaf: u64, from: u32, rows: Vec<u32> }
 
 /// A stretch of words in a row, by the places of its ends. `used` has bit `i & 63` for the shared place `i` if one of
 /// its words is there.
@@ -273,6 +299,20 @@ fn Builder.add(mut b: Builder, part: sic.index.Segment, clause: Clause, counts: 
             b.push(.Not { inner: n }, docs + 1, b.tree.checks[n])
         }
     }
+}
+
+/// How many of its words a row needs if the question asks for nothing else, or 0.
+fn Tree.least_words(t: Tree) -> u64 {
+    match t.nodes[t.top] {
+        .All { parts } => if t.plain(parts) { parts.len() } else { 0 }
+        .Least { parts, least } => if t.plain(parts) { least } else { 0 }
+        _ => 0
+    }
+}
+
+/// Whether these are words in any field, and all that counts for the score.
+priv fn Tree.plain(t: Tree, parts: [u64]) -> bool {
+    parts.len == t.leaves.len() && parts.all({ n => t.nodes[n] is .Words { .. } })
 }
 
 /// Whether what a side of a NEAR finds can have places between its words that it doesn't use.
@@ -506,7 +546,8 @@ fn Work.find(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: Vec<
             let (count, rest, some) = (Count {}, w.take(), w.take())
             let late = 0u64
             for p in parts { if t.checks[p] { late += 1 } }
-            w.sift(t, x, parts, least, among, late > 1, mut count, mut out, mut rest)
+            let rare = if n == t.top && many_rows(among) { w.count_rare(t, x, parts, least, mut count) } else { 0 }
+            w.sift(t, x, parts, least, among, late > 1, rare, mut count, mut out, mut rest)
             for p in parts {
                 if !t.checks[p] { continue }
                 count.keep(least.saturating_sub(late), mut rest)
@@ -529,13 +570,13 @@ fn Work.find(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: Vec<
 /// Counts up to any number for each row of a stretch: the first bits of all counts, then the second ones and so on.
 priv struct Count { planes: Vec<Vec<u64>> = [] }
 
-/// Adds one for the rows whose bits are set.
-priv fn Count.add(mut c: Count, mut w: Work, rows: [u64]) requires rows.len() == 1024 {
+/// Adds 2^`digit` for the rows whose bits are set.
+priv fn Count.add(mut c: Count, mut w: Work, rows: [u64], digit: u64 = 0) requires rows.len() == 1024 {
     let carry = w.take()
     copy(rows, mut carry)
-    let k = 0u64
+    let k = digit
     while !none(carry) {
-        if k == c.planes.len() { let plane = w.take(); clear(mut plane); c.planes.push(plane) }
+        while k >= c.planes.len() { let plane = w.take(); clear(mut plane); c.planes.push(plane) }
         carry_over(mut c.planes[k], mut carry)
         k += 1
     }
@@ -565,14 +606,82 @@ priv fn Count.keep(c: Count, least: u64, mut rows: Vec<u64>) {
 
 priv fn Count.close(mut c: Count, mut w: Work) { while c.planes.len() > 0 { w.give(c.planes.pop() catch { _ => [] }) } }
 
+/// Whether there are enough rows to count something for all of a stretch.
+priv fn many_rows(rows: [u64]) -> bool {
+    let n = 0u64
+    for word in rows { n += word.popcount() }
+    n >= 2048
+}
+
+/// Starts `count` with how many of the rare words each row of the stretch has, if there are many, and returns how many words those
+/// are. The parts come in the order of their sizes, and of the last ones only the rows matter that are in enough of the others.
+priv fn Work.count_rare(mut w: Work, t: Tree, x: Place, parts: [u64], least: u64, mut count: Count) -> u64 {
+    if w.rare.parts.is_empty() {
+        for i in 0..parts.len {
+            let yes = if t.nodes[parts[i]] is .Words { set } { i + least <= parts.len && t.sizes[parts[i]] < x.part.docs.to_u64() / 32 && w.sets[set].lists() == 1 } else { false }
+            w.rare.parts.push(yes)
+            if yes { w.rare.many += 1 }
+        }
+        if w.rare.many < FEW_RARE { w.rare.many = 0; for i in 0..parts.len { w.rare.parts[i] = false } }
+    }
+    if w.rare.many == 0 { return 0 }
+    let at = (x.from >> 16).to_u64() % w.ahead
+    let from = x.from - (at << 16).to_u32()
+    let r = std.mem.replace(mut w.rare, Rare {})
+    if r.from != from {
+        r.from = from
+        if r.bytes.is_empty() {
+            r.bytes = Vec.filled<u8>(w.ahead << 16, 0)
+            for _ in 0..w.ahead { r.counts.push(Count {}) }
+        }
+        for c in mut r.counts { c.close(mut w) }
+        let n = 0u64
+        for i in 0..parts.len {
+            if !r.parts[i] { continue }
+            let .Words { set } = t.nodes[parts[i]] else { continue }
+            w.sets[set].add_one(x.part, from, mut r.bytes)
+            n += 1
+            // A byte holds no more.
+            if n == 255 { r.move_bytes(mut w, n); n = 0 }
+        }
+        if n > 0 { r.move_bytes(mut w, n) }
+    }
+    for plane in r.counts[at].planes { let own = w.take(); copy(plane, mut own); count.planes.push(own) }
+    w.rare = move r
+    w.rare.many
+}
+
+/// Adds the bytes, none of them above `most`, to the counts, and sets them to 0.
+priv fn Rare.move_bytes(mut r: Rare, mut w: Work, most: u64) {
+    let some = w.take()
+    for i in 0..r.counts.len() {
+        for digit in 0..8 {
+            if most >> digit == 0 { break }
+            digits(r.bytes[i << 16..(i + 1) << 16], digit, mut some)
+            r.counts[i].add(mut w, some, digit)
+        }
+    }
+    w.give(move some)
+    std.slice.fill(mut r.bytes, 0)
+}
+
+/// Sets the bits of the rows whose byte has this binary digit.
+@inline(never)
+priv fn digits(bytes: [u8], digit: u64, mut out: [u64]) requires bytes.len() == 65536 && out.len() == 1024 {
+    let one = std.simd.u8x64.splat((1u64 << digit).to_u8())
+    for i in 0..1024 { out[i] = std.simd.u8x64.in_range(std.simd.u8x64.load_slice(bytes, 64 * i) & one, 1, 255).bitmask() }
+}
+
 /// Counts in how many of the parts each row is that don't need the places of words. Sets `out` to the rows that are in enough
 /// of those, and `rest` to the others that may be in enough of all. With `narrow` it asks the remaining parts too whether they
-/// may have a row. Each of them is asked about the whole rest: what one may have, it may not have after all.
-priv fn Work.sift(mut w: Work, t: Tree, x: Place, parts: [u64], least: u64, among: [u64], narrow: bool, mut count: Count, mut out: Vec<u64>, mut rest: Vec<u64>) {
+/// may have a row. Each of them is asked about the whole rest: what one may have, it may not have after all. The `rare` parts are
+/// counted already.
+priv fn Work.sift(mut w: Work, t: Tree, x: Place, parts: [u64], least: u64, among: [u64], narrow: bool, rare: u64, mut count: Count, mut out: Vec<u64>, mut rest: Vec<u64>) {
     copy(among, mut rest)
-    let (left, some) = (parts.len, w.take())
-    for p in parts {
-        if t.checks[p] { continue }
+    let (left, some) = (parts.len - rare, w.take())
+    for i in 0..parts.len {
+        let p = parts[i]
+        if t.checks[p] || (rare > 0 && w.rare.parts[i]) { continue }
         // The common parts come last, when only the rows matter that are in enough of the rare ones.
         if left < least { count.keep(least - left, mut rest) }
         if none(rest) { break }
@@ -652,7 +761,7 @@ fn Work.bound(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: Vec
         }
         .Least { parts, least } => {
             let (count, rest) = (Count {}, w.take())
-            w.sift(t, x, parts, least, among, true, mut count, mut out, mut rest)
+            w.sift(t, x, parts, least, among, true, 0, mut count, mut out, mut rest)
             either(mut out, rest)
             count.close(mut w)
             w.give(move rest)
@@ -758,8 +867,12 @@ priv fn Work.paired(mut w: Work, t: Tree, x: Place, n: u64, mut rows: Vec<u64>) 
     w.give(move some)
 }
 
-/// Notes what `find` is going to read of the places of words, at most.
-fn Work.want(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut wanted: sic.index.Wanted) {
+/// If one in so many rows needs its places looked at, nearly every page of lengths has some that are read anyway.
+priv const DENSE: u64 = 128
+
+/// Notes what `find` is going to read of the places of words, at most, and of the lengths of fields. Few rows that have the words of a
+/// NEAR go to `later`, since their places have to be there first.
+fn Work.want(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut wanted: sic.index.Wanted, mut later: Vec<Unmeasured>) {
     if !t.checks[n] { return }
     match t.nodes[n] {
         // The list of its own tells everything.
@@ -771,32 +884,54 @@ fn Work.want(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut wanted: s
             let rows = w.candidates(t, x, n, some)
             w.give(move some)
             w.want_places(t, x, n, rows, mut wanted)
-            wanted.lengths(rows)
+            // The words of a phrase mostly fit, so there it only means to wait once more. And a small segment has few pages of lengths.
+            let wait = t.nodes[n] is .Near { .. } && x.part.docs >= 65536 && rows.len() * DENSE < 65536
+            if !wait { wanted.lengths(rows) } else if !rows.is_empty() { later.push(Unmeasured { leaf: n, from: x.from, rows }) }
         }
-        .Not { inner } => w.want(t, x, inner, among, mut wanted)
+        .Not { inner } => w.want(t, x, inner, among, mut wanted, mut later)
         .All { parts } => {
             let some = w.take()
             w.bound(t, x, n, among, mut some)
-            if !none(some) { for p in parts { w.want(t, x, p, some, mut wanted) } }
+            if !none(some) { for p in parts { w.want(t, x, p, some, mut wanted, mut later) } }
             w.give(move some)
         }
         .Any { parts } => {
             let (some, rest) = (w.take(), w.take())
             w.cheap(t, x, parts, among, mut some)
             without(among, some, mut rest)
-            if !none(rest) { for p in parts { w.want(t, x, p, rest, mut wanted) } }
+            if !none(rest) { for p in parts { w.want(t, x, p, rest, mut wanted, mut later) } }
             w.give(move some)
             w.give(move rest)
         }
         .Least { parts, least } => {
             let (count, some, rest) = (Count {}, w.take(), w.take())
-            w.sift(t, x, parts, least, among, true, mut count, mut some, mut rest)
-            if !none(rest) { for p in parts { w.want(t, x, p, rest, mut wanted) } }
+            w.sift(t, x, parts, least, among, true, 0, mut count, mut some, mut rest)
+            if !none(rest) { for p in parts { w.want(t, x, p, rest, mut wanted, mut later) } }
             count.close(mut w)
             w.give(move some)
             w.give(move rest)
         }
         _ => {}
+    }
+}
+
+/// Notes the lengths of those rows that the search will read them of.
+fn Work.measure(mut w: Work, t: Tree, part: sic.index.Segment, u: Unmeasured, mut wanted: sic.index.Wanted) {
+    let x = Place { part, from: u.from, unmeasured: true }
+    let grid = w.swept(t, x, u.leaf, u.rows.len())
+    let counts = w.times(t, x, u.leaf, u.rows, true, grid)
+    wanted.lengths([u.rows[i] for i in 0..u.rows.len() if counts[i] > 0])
+    w.numbers.push(move counts)
+}
+
+/// Whether every row that a node finds is among those that `Work.want` notes. Other rows can be found without places.
+fn Tree.placed(t: Tree, n: u64) -> bool {
+    if !t.checks[n] { return false }
+    match t.nodes[n] {
+        .Phrase { pair, last, .. } => pair is .None || last != 1
+        .Within { .. } | .Near { .. } => true
+        .All { parts } => parts.any({ p => t.placed(p) })
+        _ => false
     }
 }
 
@@ -942,11 +1077,16 @@ priv fn Work.once(mut w: Work, t: Tree, x: Place, n: u64, row: u32, any: bool) -
         w.places[a].look(x.part, row)
         w.places[b].look(x.part, row)
         let (i, j) = if !ordered && w.places[a].here.len() > w.places[b].here.len() { (b, a) } else { (a, b) }
-        return pairs(x.part, row, w.places[i].here, w.places[j].here, within.to_u64() + 1, ordered, any)
+        return pairs(x, row, w.places[i].here, w.places[j].here, within.to_u64() + 1, ordered, any)
     }
     let spans = w.take_spans()
     let paths = Paths { root: n }
     w.look(t, x, n, row, any, mut spans, mut paths)
+    if x.unmeasured {
+        let read = paths.measured || !spans.is_empty()
+        w.spans.push(move spans)
+        return if read { 1 } else { 0 }
+    }
     if t.nodes[n] is .Near { loose: true, .. } && !spans.is_empty() {
         // So far no word was asked whether both sides use it, which hardly ever happens.
         let all = w.numbers.pop() catch { _ => [] }
@@ -1109,7 +1249,7 @@ priv fn bit(shared: [u32], at: u32) -> u64 {
 
 /// Adds the words that a leaf finds in this row, in order. Only one of them if `any` will do.
 priv fn Work.look(mut w: Work, t: Tree, x: Place, n: u64, row: u32, any: bool, mut out: Vec<Span>, mut paths: Paths) {
-    if paths.uncertain { return }
+    if paths.uncertain || paths.measured { return }
     match t.nodes[n] {
         .Words { set } => {
             w.places[set].look(x.part, row)
@@ -1117,6 +1257,7 @@ priv fn Work.look(mut w: Work, t: Tree, x: Place, n: u64, row: u32, any: bool, m
         }
         .Within { set, fields } => {
             w.places[set].look(x.part, row)
+            if x.unmeasured { paths.measured = !w.places[set].here.is_empty(); return }
             let f = Field { row }
             for at in w.places[set].here {
                 f.find(x.part, at)
@@ -1136,6 +1277,7 @@ priv fn Work.look(mut w: Work, t: Tree, x: Place, n: u64, row: u32, any: bool, m
                 w.places[set].look(x.part, row)
                 sic.index.meet(mut starts, w.places[set].here, at)
             }
+            if x.unmeasured { paths.measured = !starts.is_empty(); w.numbers.push(starts); return }
             let f = Field { row }
             for at in starts {
                 // Fields lie end to end, so the words around a boundary seem to be neighbours.
@@ -1152,8 +1294,9 @@ priv fn Work.look(mut w: Work, t: Tree, x: Place, n: u64, row: u32, any: bool, m
             let (a, b) = (w.take_spans(), w.take_spans())
             w.look(t, x, left, row, false, mut a, mut paths)
             if !a.is_empty() { w.look(t, x, right, row, false, mut b, mut paths) }
-            if !paths.uncertain {
-                paths.uncertain = !near(x.part, row, a, b, within, ordered, loose, w.shared, any, n == paths.root, mut out)
+            if !paths.uncertain && !paths.measured {
+                paths.uncertain = !near(x, row, a, b, within, ordered, loose, w.shared, any, n == paths.root, mut out)
+                if x.unmeasured { paths.measured = !out.is_empty() }
             }
             if paths.ends.is_empty() { w.spans.push(a); w.spans.push(b) }
             else { paths.ends[left] = move a; paths.ends[right] = move b }
@@ -1191,6 +1334,10 @@ priv fn Work.look(mut w: Work, t: Tree, x: Place, n: u64, row: u32, any: bool, m
 /// The field of a row that has some place, and where it begins and ends.
 struct Field { row: u32, field: u16 = 0, start: u32 = 1, end: u32 = 0 }
 
+/// For words that can stand in any field. Without lengths, all of the row is one.
+@inline
+fn Place.field(x: Place, row: u32) -> Field { if x.unmeasured { Field { row, start: 0, end: std.u32.MAX } } else { Field { row } } }
+
 @inline
 fn Field.find(mut f: Field, part: sic.index.Segment, at: u32, named: bool = true) {
     if at >= f.start && at < f.end { return }
@@ -1218,11 +1365,11 @@ priv fn Span.joins(x: Span, y: Span, within: u32, ordered: bool, loose: bool) ->
 }
 
 /// Adds nearby pairs, returning false if the masks can't settle whether a word was used twice.
-priv fn near(part: sic.index.Segment, row: u32, a: [Span], b: [Span], within: u32, ordered: bool, loose: bool, shared: [u32], any: bool, root: bool, mut out: Vec<Span>) -> bool {
+priv fn near(place: Place, row: u32, a: [Span], b: [Span], within: u32, ordered: bool, loose: bool, shared: [u32], any: bool, root: bool, mut out: Vec<Span>) -> bool {
     let longest = 0u32
     for y in b { longest = std.num.max(longest, y.last - y.first) }
     let reach = within.to_u64() + longest.to_u64() + 1
-    let (f, start) = (Field { row }, 0u64)
+    let (f, start) = (place.field(row), 0u64)
     let limit = 4096u64
     let seen = Set.new<u64>()
     for x in a {
@@ -1236,7 +1383,7 @@ priv fn near(part: sic.index.Segment, row: u32, a: [Span], b: [Span], within: u3
                 if shared.len > 64 && before(shared, last + 1) - before(shared, first) > 64 { return false }
                 continue
             }
-            f.find(part, first, false)
+            f.find(place.part, first, false)
             if last >= f.end { continue }
             // Only a parent needs to know which words went into a match.
             if root && loose && !seen.insert((first.to_u64() << 32) | last.to_u64()) { continue }
@@ -1266,6 +1413,8 @@ priv fn compact(mut out: Vec<Span>, masks: bool) -> bool {
 priv struct Paths {
     root: u64
     uncertain: bool = false
+    /// Without the lengths of fields: here the search would have read them.
+    measured: bool = false
     ends: Vec<Vec<Span>> = []
     places: Vec<u32> = []
     reach: u32 = 0

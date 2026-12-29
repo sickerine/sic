@@ -41,6 +41,8 @@ struct Row {
     size: u32 = 0
     done_size: u32 = 0
     done: u64 = 0
+    /// How far that is into its record.
+    done_in: u32 = 0
     /// How many bytes of documents follow the task in the log.
     body: u32 = 0
 }
@@ -48,7 +50,14 @@ struct Row {
 fn Row.is_over(r: Row) -> bool { r.status is .Succeeded | .Failed | .Canceled }
 
 /// Bytes of the log that the row points to.
-priv fn Row.bytes(r: Row) -> u64 { (r.size + r.done_size + if r.is_over() { 0 } else { r.body }).to_u64() }
+priv fn Row.bytes(r: Row) -> u64 { (r.size + r.done_size).to_u64() + r.documents() }
+
+/// Bytes of documents that the log has for the task and still needs.
+fn Row.documents(r: Row) -> u64 { if r.is_over() { 0 } else { r.body.to_u64() } }
+
+/// So many bytes of documents that wait for their batch may be in the log, or it could grow without end while they come faster
+/// than they're indexed. The others go to files.
+const MOST_LOGGED: u64 = 64 << 20
 
 struct BatchRow {
     uid: u32
@@ -62,8 +71,10 @@ struct BatchRow {
     kinds: u32
     statuses: u8 = 0
     indexes: Vec<u32>
+    /// Where the log has what's shown of it, and how far that is into its record.
     at: u64 = 0
     size: u32 = 0
+    at_in: u32 = 0
 }
 
 /// How a task ended.
@@ -113,6 +124,8 @@ linear struct Queue {
     commits: Commits
     /// Bytes of the log that rows and batches point to.
     pointed: u64 = 0
+    /// And of those the ones with documents of tasks that aren't over.
+    documents: u64 = 0
     /// How many records were written, for `Flusher`.
     written: u64
     /// How the current batch ended, if that's written but wasn't published yet: what `finish` told.
@@ -206,19 +219,12 @@ fn Queue.add(mut q: Queue, uid: u32, job: Job, metadata: Option<str>, enqueued: 
     q.tell([uid])
 }
 
-/// Takes back all tasks that aren't safe, after the disk refused to make them so. How a batch ended that has one of them
-/// isn't safe either, and goes too.
+/// Takes back all tasks that aren't safe, after the disk refused to make them so. No batch has one of them.
 fn Queue.refuse_unsafe(mut q: Queue) {
-    let pending: Vec<(u64, u8)> = q.log.pending()
-    let places: Vec<u64> = [x.0 for x in pending if x.1 == TASK]
+    let places: Vec<u64> = [x.0 for x in q.log.pending() if x.1 == TASK]
     if places.is_empty() { return }
     let uids: Vec<u32> = [r.uid for r in q.rows if !r.is_over() && places.contains(r.at)]
     q.refused.append_copy(uids)
-    if q.ended is .Some(_) && q.has_refused() {
-        for x in pending { if x.1 == BATCH || x.1 == COMMITS && q.commits.awaiting.any({ c => c.record == x.0 }) { places.push(x.0) } }
-        q.commits.awaiting.clear()
-        q.ended = .None
-    }
     q.log.void(places)
     for u in uids {
         if q.find(u) is .Some(i) { q.waiting[q.rows[i].kind.number()] -= 1 }
@@ -226,12 +232,10 @@ fn Queue.refuse_unsafe(mut q: Queue) {
     }
     q.rows.retain { r => !uids.contains(r.uid) }
     q.pointed = q.recount()
+    q.documents = q.recount_documents()
     q.open.retain { u => !uids.contains(u) }
     q.tell(uids)
 }
-
-/// Whether a task of the current batch was refused.
-fn Queue.has_refused(q: Queue) -> bool { match q.doing { .Some(d) => d.uids.any({ u => q.refused.contains(u) }), .None => false } }
 
 /// Adds a task that's over. `row` has all but the places of its names and in the log.
 fn Queue.add_past(mut q: Queue, row: Row, job: Job, metadata: Option<str>, details: Option<std.json.Value>, error: Option<Error>) needs { std.sys.Fs } fails { Error } {
@@ -266,7 +270,7 @@ priv fn push_body(mut b: std.bytes.Bytes, body: [u8]) {
 }
 
 /// The documents that the log has with a task.
-fn Queue.body(q: Queue, r: Row) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } { q.log.read(r.at + r.size.to_u64() + 4, r.body.to_u64())? }
+fn Queue.body(q: Queue, r: Row) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } { q.log.read_all(r.at + r.size.to_u64() + 4, r.body.to_u64())? }
 
 priv fn push_past(mut b: std.bytes.Bytes, r: Row, details: str, error: str) {
     b.push_byte(r.status.number().to_u8())
@@ -298,9 +302,11 @@ fn Queue.take_task(mut q: Queue, record: [u8], at: u64) {
         row.finished = f.moment()
         row.batch = f.small()
         row.done = at + f.r.pos()
+        row.done_in = f.r.pos().to_u32()
         row.done_size = (record.len() - f.r.pos()).to_u32()
     } else { row.body = f.small() }
     q.pointed += row.bytes()
+    q.documents += row.documents()
     q.rows.push(row)
 }
 
@@ -484,7 +490,7 @@ priv fn Queue.amended(q: Queue, effects: Effects) -> Vec<Ending> needs { std.sys
 
 /// The details and the error a task ended with.
 fn Queue.ending(q: Queue, r: Row) -> (Option<std.json.Value>, Option<Error>) needs { std.sys.Fs } fails { Error } {
-    let f = Fields.new(q.log.read(r.done, r.done_size.to_u64())?)
+    let f = Fields.new(q.log.read_all(r.done, r.done_size.to_u64())?)
     let details: str = f.text()
     let error: str = f.text()
     (if details == "" { .None } else { Option.Some(std.json.Value.parse(details) ?? std.json.Value.Null) }, if error == "" { .None } else { Option.Some(Error.from_value(std.json.Value.parse(error) ?? std.json.Value.Null)) })
@@ -526,6 +532,7 @@ fn Queue.take_batch(mut q: Queue, record: [u8], at: u64) -> (Effects, Vec<u32>) 
     let effects: Effects = if told == "" { Effects {} } else { std.json.decode<Effects>(told) ?? Effects {} }
     row.size = f.small()
     row.at = at + f.r.pos()
+    row.at_in = f.r.pos().to_u32()
     let _ = f.r.skip(row.size.to_u64())
     let over: Vec<u32> = []
     for _ in 0..f.small() {
@@ -537,8 +544,10 @@ fn Queue.take_batch(mut q: Queue, record: [u8], at: u64) -> (Effects, Vec<u32>) 
         f.skip_text()
         let .Some(i) = q.find(uid) else { continue }
         q.pointed -= q.rows[i].bytes()
-        defer q.pointed += q.rows[i].bytes()
+        q.documents -= q.rows[i].documents()
+        defer { q.pointed += q.rows[i].bytes(); q.documents += q.rows[i].documents() }
         q.rows[i].done = at + from
+        q.rows[i].done_in = from.to_u32()
         q.rows[i].done_size = (f.r.pos() - from).to_u32()
         if status >= AMENDED { continue }
         q.rows[i].status = Status.of(status.to_u64())
@@ -582,10 +591,29 @@ fn Queue.recount(q: Queue) -> u64 {
     n
 }
 
-/// Writes what still counts to another log.
-fn Queue.write_to(q: Queue, mut log: Log) needs { std.sys.Fs } fails { Error } {
+fn Queue.recount_documents(q: Queue) -> u64 {
+    let n: u64 = 0
+    for r in q.rows { n += r.documents() }
+    n
+}
+
+/// Whether the log may take so many more bytes of documents.
+fn Queue.has_room(q: Queue, size: u64) -> bool { size == 0 || q.documents + size <= MOST_LOGGED }
+
+/// A record that's to be copied.
+priv fn Queue.sound(q: Queue, at: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    q.log.sound(at)? ?? fail damaged_file("The log is damaged at byte ${at - HEAD}: what was written there can't be read any more. It stays as it is, but a start would refuse it. Make a dump before you end the server, and start from that.")
+}
+
+/// Writes what still counts to another log. There it gets new hashes, so whatever is damaged by now would pass for sound from
+/// then on. That's why the old ones are compared first. Records that nobody needs aren't, but one may be damaged where it has the
+/// documents of a task that's over, and that can't be told from the rest. The ones that start at a place in `known` were compared.
+fn Queue.write_to(q: Queue, mut log: Log, known: Set<u64>) needs { std.sys.Fs } fails { Error } {
+    // Records of batches that are as they were written. Many tasks may have ended in one.
+    let sound: Set<u64> = Set.new<u64>()
     for r in q.rows {
-        let f = Fields.new(q.log.read(r.at, r.size.to_u64())?)
+        let task: std.bytes.Bytes = if known.contains(r.at) { q.log.read_all(r.at, r.size.to_u64())? } else { q.sound(r.at)? }
+        let f = Fields.new(task)
         let _ = f.r.skip(14)
         f.skip_text()
         f.skip_text()
@@ -596,15 +624,19 @@ fn Queue.write_to(q: Queue, mut log: Log) needs { std.sys.Fs } fails { Error } {
         if r.kind == .IndexSwap { job = std.json.encode(q.load(r)?.0) }
         push_task(mut b, if r.is_over() { PAST } else { TASK }, r, q.name(r.index) ?? "", q.name(r.other) ?? "", metadata, job)
         if r.is_over() {
-            let e = Fields.new(q.log.read(r.done, r.done_size.to_u64())?)
+            let from: u64 = r.done - r.done_in.to_u64()
+            if from != r.at && !known.contains(from) && sound.insert(from) { let _ = q.sound(from)? }
+            let e = Fields.new(q.log.read_all(r.done, r.done_size.to_u64())?)
             push_past(mut b, r, e.text(), e.text())
         } else { push_body(mut b, q.body(r)?) }
         let _ = log.append(b)?
     }
     for row in q.batches {
         if row.finished == 0 { continue }
+        let from: u64 = row.at - row.at_in.to_u64()
+        if !known.contains(from) && sound.insert(from) { let _ = q.sound(from)? }
         let b = std.bytes.Bytes.new()
-        q.push_batch(mut b, row, "", q.log.read(row.at, row.size.to_u64())?.to_str() ?? "")
+        q.push_batch(mut b, row, "", q.batch_text(row)?)
         b.push_u32_le(0)
         let _ = log.append(b)?
     }
@@ -621,7 +653,7 @@ fn Queue.add_batch(mut q: Queue, row: BatchRow, shown: str) needs { std.sys.Fs }
 
 /// A task as it was enqueued, with the names its indexes have now.
 fn Queue.load(q: Queue, r: Row) -> (Job, Option<str>) needs { std.sys.Fs } fails { Error } {
-    let b: std.bytes.Bytes = q.log.read(r.at, r.size.to_u64())?
+    let b: std.bytes.Bytes = q.log.read_all(r.at, r.size.to_u64())?
     let f = Fields.new(b)
     let _ = f.r.skip(14)
     f.skip_text()
@@ -656,7 +688,7 @@ fn Queue.name(q: Queue, i: u32) -> Option<str> { if i == NONE { .None } else { .
 /// Everything the API tells about a task.
 fn Queue.show(q: Queue, r: Row) -> str needs { std.sys.Fs } fails { Error } {
     let (details, error, metadata): (Option<str>, Option<str>, Option<str>) = if r.done_size > 0 {
-        let b: std.bytes.Bytes = q.log.read(r.done, r.done_size.to_u64())?
+        let b: std.bytes.Bytes = q.log.read_all(r.done, r.done_size.to_u64())?
         let f = Fields.new(b)
         let details: str = f.text()
         let error: str = f.text()
@@ -691,10 +723,21 @@ priv fn push_times(mut out: str, started: i64, finished: i64) {
 /// The statistic of how long a batch has taken.
 fn trace(ns: i64) -> (str, std.json.Value) { ("progressTrace", object_of([("processing tasks", text(format_trace(ns)))])) }
 
+/// What the log says about a batch that's over.
+fn Queue.batch_text(q: Queue, b: BatchRow) -> str needs { std.sys.Fs } fails { Error } {
+    q.log.read_all(b.at, b.size.to_u64())?.to_str() ?? fail damaged_batch(b)
+}
+
+/// The same, read. It's never empty.
+fn Queue.batch_shape(q: Queue, b: BatchRow) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    std.json.Value.parse(q.batch_text(b)?) catch { _ => fail damaged_batch(b) }
+}
+
+priv fn damaged_batch(b: BatchRow) -> Error { damaged_file("What the log says about batch `${b.uid}` is damaged.") }
+
 /// Everything the API tells about a batch.
 fn Queue.show_batch(q: Queue, b: BatchRow, present: Present) -> str needs { std.sys.Fs } fails { Error } {
-    let shown: str = if b.finished != 0 { q.log.read(b.at, b.size.to_u64())?.to_str() ?? "" } else { q.shown_now(present.stats)? }
-    let shape: std.json.Value = std.json.Value.parse(shown) ?? std.json.Value.Null
+    let shape: std.json.Value = if b.finished != 0 { q.batch_shape(b)? } else { std.json.Value.parse(q.shown_now(present.stats)?) ?? std.json.Value.Null }
     let out: str = "{\"uid\":${b.uid},\"progress\":${if b.finished == 0 { present.progress } else { "null" }}"
     for key in ["details", "stats"] { out.push(",\"$key\":${(value_of(shape, key) ?? std.json.Value.Null).encode()}") }
     out.push(",\"duration\":")

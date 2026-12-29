@@ -1,7 +1,33 @@
 namespace sic.tasks
 
+/// Shares work among this many threads.
+priv layer Threads(n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { n }
+    ..
+}
+
+/// The documents of a packed file read one piece after the other, or none if it's damaged.
+priv fn one_by_one(file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < FILE_HEAD || file[..MARK.len()] != MARK { return .None }
+    let (out, at): (Vec<u8>, u64) = ([], FILE_HEAD)
+    while at < file.len() {
+        if at + PIECE_HEAD > file.len() { return .None }
+        let start = at + PIECE_HEAD
+        let end = start + std.bytes.load_u32_le(file, at + 4).to_u64()
+        let len = std.bytes.load_u32_le(file, at + 8).to_u64()
+        if end > file.len() || len == 0 || len > STORED_PIECE { return .None }
+        if std.hash.crc32(file[at + 4..end]) != std.bytes.load_u32_le(file, at) { return .None }
+        let piece: Vec<u8> = std.compress.deflate.inflate(file[start..end], std.compress.deflate.Options { max_out: STORED_PIECE }) catch { _ => return .None }
+        if piece.len() != len { return .None }
+        for b in piece { out.push(b) }
+        at = end
+    }
+    if out.len() != std.bytes.load_u64_le(file, 8) || file.len() != std.bytes.load_u64_le(file, 16) { return .None }
+    .Some(out)
+}
+
 test "packed documents read like others, in parts of any size, also when some are left out"(seed: u64) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Threads(1 + seed % 16) } {
         let r = std.rand.seeded(seed)
         let (plain, writer) = (std.bytes.Bytes.new(), PackedDocuments {})
         let fd = std.sys.Fs.open("packed", .Truncate)?
@@ -17,20 +43,15 @@ test "packed documents read like others, in parts of any size, also when some ar
         assert (try stored_size("packed")) is .Err(_)
         writer.finish(fd)?
         let packed = std.sys.Fs.read("packed")?
-        let old = std.bytes.Bytes.new()
-        old.push_bytes(OLD_MARK)
-        old.push_bytes(packed[FILE_HEAD..])
-        std.sys.Fs.write("old", old.view_of().to_vec())?
         assert packed.len() * 2 < plain.len() || plain.len() < 2000
         assert stored_size("plain")? == plain.len() && stored_size("packed")? == plain.len()
-        assert stored_size("old")? == plain.len()
-        for path in ["plain", "packed", "old"] {
+        for path in ["plain", "packed"] {
             assert stored_documents(path)?.view_of() == plain.view_of()
             let (s, at, all) = (Stored {}, 0u64, plain.len())
             for _ in 0..200 {
                 // Sometimes from the front again.
                 if r.below(40) == 0 { at = 0 }
-                let size = r.below([100u64, 70_000, 3 << 20][r.below(3)]) + 1
+                let size = r.below([100u64, 70_000, 3 << 20, 20 << 20][r.below(4)]) + 1
                 let out = std.bytes.Bytes.new()
                 let n = s.read(path, at, size, mut out)?
                 assert out.view_of() == plain.view_range(at, at + n) && n == std.num.min(size, all - at)
@@ -45,39 +66,178 @@ test "packed documents read like others, in parts of any size, also when some ar
     }
 }
 
-test "a power cut leaves packed documents with their task, or neither before the file is synced" (seed: u64) {
-    for sent in [false, true] {
-        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
-            let options = Options { dir: "/data" }
-            let lines = std.bytes.of_str("{\"id\":\"$seed\"}\n")
-            {
-                let e = Engine.open(options)?
-                defer Engine.close(move e)
-                let file = e.new_file()
-                {
-                    let fd = std.sys.Fs.open(file, .Truncate)?
-                    defer std.sys.Fs.close_quiet(move fd)
-                    let writer = PackedDocuments.new()
-                    let _ = writer.write(fd, lines)?
-                    writer.finish(fd)?
-                }
-                if sent {
-                    let _ = e.enqueue(.Add { index: "books", file, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
-                }
-            }
-            std.sim.Disk.crash(seed)
-            let e = Engine.open(options)?
-            defer Engine.close(move e)
-            if sent {
-                assert e.task_documents(0, Access {})?.view_of() == lines
-                assert e.step()?
-                let reader = e.read("books")?
-                defer Reader.close(move reader)
-                assert reader.snapshot.number("$seed") is .Some(_)
-            } else {
-                assert e.next_uid() == 0 && !e.step()?
+test "damage anywhere in packed documents is found before anything wrong is handed over" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Threads(1 + seed % 16) } {
+        let r = std.rand.seeded(seed)
+        let writer = PackedDocuments {}
+        {
+            let fd = std.sys.Fs.open("packed", .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            for i in 0..2 + r.below(12) { let _ = writer.write(fd, std.bytes.of_str("{\"id\":$i,\"text\":\"${"x".repeat(r.below(40))}\"}\n"))? }
+            writer.finish(fd)?
+        }
+        let whole = std.sys.Fs.read("packed")?
+        let .Some(plain) = one_by_one(whole) else { fail damaged_documents() }
+        assert stored_documents("packed")?.view_of() == plain
+        // One wrong bit or a cut in each place, and none goes unnoticed. Other marks make other files.
+        for i in 0..2 * (whole.len() - MARK.len()) {
+            let at = MARK.len() + i / 2
+            let bytes: Vec<u8> = if i % 2 == 0 { whole.clone() } else { whole[..at].to_vec() }
+            if i % 2 == 0 { bytes[at] ^= 1 << r.below(8).to_u8() }
+            std.sys.Fs.write("damaged", bytes.clone())?
+            assert one_by_one(bytes) is .None
+            // At once, then in parts.
+            for most in [std.u64.MAX, 1 + r.below(200)] {
+                let (s, out) = (Stored {}, std.bytes.Bytes.new())
+                let end = 0u64
+                let read = try { loop {
+                    let n = s.read("damaged", end, std.num.min(most, 1 << 40), mut out)?
+                    if n == 0 { break }
+                    end += n
+                } }
+                assert read is .Err(e) && documents_damaged(e) && plain[..end] == out.view_range(0, end)
             }
         }
+    }
+}
+
+/// A disk that can't read this byte.
+priv layer Worn(place: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at <= place && place < at + len { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+/// What's wrong with the documents of a file, if anything, when they're read by so many threads.
+priv fn wrong_with(path: str, threads: u64) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    provide { Threads(threads) } {
+        match try stored_documents(path) { .Ok(_) => .None, .Err(e) => .Some(e.code) }
+    }
+}
+
+test "with any number of threads the first thing that's wrong with packed documents is told" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let starts: Vec<u64> = [FILE_HEAD]
+        {
+            let fd = std.sys.Fs.open("packed", .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let writer = PackedDocuments {}
+            for i in 0..2 + r.below(20) { starts.push(writer.write(fd, std.bytes.of_str("{\"id\":${r.below(std.u64.MAX)}}\n"))?) }
+            writer.finish(fd)?
+        }
+        // Damage that only shows when its piece is unpacked, and a head that can't be read.
+        let damaged = r.below(starts.len() - 1)
+        let bytes = std.sys.Fs.read("packed")?
+        bytes[starts[damaged + 1] - 1 - r.below(8)] ^= 1
+        std.sys.Fs.write("packed", bytes)?
+        let worn = r.below(starts.len() - 1)
+        provide { Worn(starts[worn] + r.below(PIECE_HEAD)) } {
+            let expected: str = if worn <= damaged { "io_error" } else { "invalid_store_file" }
+            for threads in [1u64, 1 + r.below(16)] { assert wrong_with("packed", threads) == .Some(expected.clone()) }
+        }
+    }
+}
+
+test "no more pieces are unpacked at once than there are threads, and none that nobody asked for" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Threads(1 + seed % 16) } {
+        let r = std.rand.seeded(seed)
+        let count = 1 + r.below(40)
+        {
+            let fd = std.sys.Fs.open("packed", .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let writer = PackedDocuments {}
+            for i in 0..count { let _ = writer.write(fd, std.bytes.of_str("{\"id\":${100 + i}}\n"))? }
+            writer.finish(fd)?
+        }
+        let size = stored_size("packed")? / count
+        let end = 1 + r.below(size * count)
+        let fd = std.sys.Fs.open("packed", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (s, none) = (Stored {}, std.bytes.Bytes.new())
+        assert s.read("packed", 0, 0, mut none)? == 0
+        let pieces = s.unpack(fd, end)?
+        assert pieces.len() == std.num.min(std.tasks.Tasks.width(), (end + size - 1) / size)
+        for i in 0..pieces.len() { assert pieces[i] == std.bytes.of_str("{\"id\":${100 + i}}\n") }
+    }
+}
+
+test "a power cut leaves all acknowledged packed documents with their tasks" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (at, edges) = (0u64, 0u64)
+    while at <= edges {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data" }
+            let acknowledged = 0u32
+            // Count the writes and syncs once, then cut at each in turn.
+            let _ = std.sim.Disk.run(.Cut { at, before: rng.below(2) == 0 })?
+            let sent = try {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                for i in 0..2 {
+                    let file = e.new_file()
+                    pack_lines(file, std.bytes.of_str("{\"id\":$i,\"title\":\"$seed\"}\n"))?
+                    submit_file(e, file)?
+                    acknowledged += 1
+                }
+            }
+            if at == 0 {
+                assert sent is .Ok(_) && acknowledged == 2
+                if std.sim.Disk.run(.CutState)? is .Cut { edges: n, .. } { edges = n }
+                assert edges > 0
+            }
+            let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert e.next_uid() >= acknowledged && e.next_uid() <= 2
+            for i in 0..e.next_uid() {
+                assert e.task_documents(i, Access {})?.view_of() == std.bytes.of_str("{\"id\":$i,\"title\":\"$seed\"}\n")
+            }
+            while e.step()? {}
+            for i in 0..e.next_uid() { assert e.task(i, Access {})?.contains("\"status\":\"succeeded\"") }
+        }
+        at += 1
+    }
+}
+
+test "unfinished packed documents do not disturb plain and packed uploads on restart" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/db", snapshots: "/out", dumps: "/out" }
+        let snapshot = seed % 2 == 0
+        let plain = "{\"id\":0,\"title\":\"old\"${" ".repeat(IN_LOG)}}\n"
+        let packed = "{\"id\":1,\"title\":\"$seed\"}\n"
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let _ = e.enqueue(if snapshot { .Snapshot } else { .Dump }, .None)?
+            let old = e.new_file()
+            std.sys.Fs.write(old, std.bytes.of_str(plain))?
+            submit_file(e, old)?
+            let file = e.new_file()
+            pack_lines(file, std.bytes.of_str(packed))?
+            submit_file(e, file)?
+            // Any prefix of a file can be left over by a request that didn't finish.
+            let bytes = std.sys.Fs.read(file)?
+            for n in 0..=bytes.len() { std.sys.Fs.write(e.new_file(), bytes[..n].to_vec())? }
+        }
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert e.next_uid() == 3 && std.sys.Fs.list("/db/files")?.len() == 2
+            assert e.task_documents(1, Access {})?.view_of() == std.bytes.of_str(plain)
+            assert e.task_documents(2, Access {})?.view_of() == std.bytes.of_str(packed)
+            assert e.step()?
+        }
+        let file = "/out/${std.sys.Fs.list("/out")?[0].name}"
+        let restored = if snapshot { Options { dir: "/new", snapshot: .Some(file) } } else { Options { dir: "/new", dump: .Some(file) } }
+        let e = Engine.open(restored)?
+        defer Engine.close(move e)
+        while e.step()? {}
+        let r = e.read("books")?
+        defer Reader.close(move r)
+        assert r.snapshot.number("0") is .Some(_) && r.snapshot.number("1") is .Some(_)
     }
 }
 
@@ -91,6 +251,56 @@ priv fn pack_lines(file: str, lines: [u8]) needs { std.sys.Fs } fails { Error } 
 
 priv fn submit_file(e: Engine, file: str, count: u64 = 1) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let _ = e.enqueue(.Add { index: "books", file: file.clone(), count, primary: .None, partial: false, create: true, new_index: true }, .None)?
+}
+
+test "the documents of a task that can't be read are an error, unless it's done by then" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        // Too long for the log.
+        let line = "{\"id\":0,\"title\":\"old\"${" ".repeat(IN_LOG)}}\n"
+        let file = e.new_file()
+        std.sys.Fs.write(file, std.bytes.of_str(line))?
+        submit_file(e, file)?
+        assert e.task_documents(0, Access {})?.view_of() == std.bytes.of_str(line)
+        std.sys.Fs.remove(file)?
+        assert (try e.task_documents(0, Access {})) is .Err(x) && x.code == "io_error"
+        std.sys.Fs.write(file, std.bytes.of_str(line))?
+        // A request that has looked up the name just before the task is done.
+        let name = e.waiting_file(0, Access {})?
+        while e.step()? {}
+        assert !std.sys.Fs.exists(file)?
+        assert (try e.documents_in(name, 0, Access {})) is .Err(x) && x.code == "task_file_not_found"
+        assert (try e.task_documents(0, Access {})) is .Err(x) && x.code == "task_file_not_found"
+    }
+}
+
+test "tasks and batches that can't be read in the log aren't shown without their details, nor written into a new one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        // The clock stands at 0 before this, and a batch that ended then would count as one that goes on.
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for name in ["first", "second"] {
+            let _ = e.enqueue(.CreateIndex { index: name.clone(), primary: .Some("key") }, .None)?
+            while e.step()? {}
+        }
+        // Taking this one on makes what's before it safe, and then nothing of that is in memory.
+        let _ = e.enqueue(.CreateIndex { index: "third", primary: .None }, .None)?
+        assert e.task(0, Access {})?.contains("\"primaryKey\":\"key\"") && e.batch(0, Access {})?.contains("\"primaryKey\":\"key\"")
+        let row: BatchRow = Shared.with_mutex(e.ledger.queue) { mut q =>
+            let b: BatchRow = q.batches[0].clone()
+            let _ = std.sys.Fs.write_at(q.log.fd, b.at, [0])?
+            b
+        }
+        assert row.uid == 0 && (try e.batch(0, Access {})) is .Err(_)
+        std.sys.Fs.close_quiet(move std.sys.Fs.open("/db/log", .Truncate)?)
+        assert (try e.task(0, Access {})) is .Err(_)
+        assert (try e.tasks(Query {}, Access {})) is .Err(_)
+        assert (try e.batch(0, Access {})) is .Err(_)
+        assert (try e.batches(Query {}, Access {})) is .Err(_)
+        assert (try e.rewrite_log()) is .Err(_)
+    }
 }
 
 test "damage to packed documents fails just their task" (seed: u64) {
@@ -138,7 +348,7 @@ test "damage to packed documents fails just their task" (seed: u64) {
 }
 
 test "the length of packed documents must fit their pieces" (seed: u64) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let file = "packed"
         let line = "{\"id\":\"$seed\"}\n"
         pack_lines(file, std.bytes.of_str(line))?
