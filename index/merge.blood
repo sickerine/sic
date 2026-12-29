@@ -736,8 +736,87 @@ priv fn append_file(mut out: Output, source: std.sys.AtomicFile, pending: || -> 
 }
 
 // For a short spelling, see every list before deciding whether to
-// collect the rows where it starts a field.
+// collect the rows where it starts a field. Also where rows are looked at.
 struct WordPart { input: u64, list: List, docs: u64, places: u64 }
+
+/// Places of a word that are added at once, and the bytes of its lists that are few enough to have all of them in memory.
+priv const USES: u64 = 4096
+priv const FEW_BYTES: u64 = 1 << 12
+
+/// Puts a number in the place of the smallest one, which comes first. The others are at least as large as the one at half their place.
+priv fn sink(mut heap: Vec<u64>, x: u64) {
+    let i = 0u64
+    while 2 * i + 1 < heap.len() {
+        let k = 2 * i + 1
+        if k + 1 < heap.len() && heap[k + 1] < heap[k] { k += 1 }
+        if heap[k] >= x { break }
+        heap[i] = heap[k]
+        i = k
+    }
+    heap[i] = x
+}
+
+/// Adds a word whose rows are looked at, in their new order. Those of its parts may lie between each other. Of a word with many places
+/// only some are in memory at a time, those of one row at least. Returns false if stopped.
+priv fn WordWriter.join_rows(mut w: WordWriter, word: [u8], plan: PrefixPlan, st: Generation, start: u64, numbers: [NewRows],
+    parts: [WordPart], mut uses: Vec<u64>, bell: std.sync.WaitFlag, side: Side) -> bool needs { std.sys.Fs } fails { Error } {
+    uses.clear()
+    let (rows, size) = (0u64, 0u64)
+    for p in parts { rows += p.list.df; size += p.places - p.list.places }
+    if rows <= USES && size <= FEW_BYTES {
+        let ordered = true
+        for p in parts {
+            let (s, c) = (st.segment(start + p.input), p.list.cursor(0))
+            let b = s.words()
+            c.advance(s, b, 0)
+            while c.doc != END_DOC {
+                let row = numbers[p.input].number(s, c.row)
+                if !uses.is_empty() && uses[uses.len() - 1] >> 32 > row { ordered = false }
+                c.combined(b) { at => uses.push((row << 32) | at.to_u64()) }
+                c.advance(s, b, 0)
+            }
+        }
+        if !ordered { uses.sort_by { a, b => (a >> 32).cmp(b >> 32) } }
+        w.add(word, uses, plan)
+        return true
+    }
+    // The next row of each part, with the part's number in the low bits.
+    let (cursors, next): (Vec<Cursor>, Vec<u64>) = ([], [])
+    for j in 0..parts.len() {
+        let (s, c) = (st.segment(start + parts[j].input), parts[j].list.cursor(0))
+        c.advance(s, s.words(), 0)
+        cursors.push(c)
+        if c.doc != END_DOC { next.push((numbers[parts[j].input].number(s, c.row) << 24) | j) }
+    }
+    next.sort()
+    while !next.is_empty() {
+        let x = next[0]
+        let j = x & 0xff_ffff
+        let i = parts[j].input
+        let s = st.segment(start + i)
+        let b = s.words()
+        // It goes on with the same part until another one's row comes first.
+        let other = std.num.min(if next.len() > 1 { next[1] } else { std.u64.MAX }, if next.len() > 2 { next[2] } else { std.u64.MAX })
+        while x < other {
+            cursors[j].combined(b) { at => uses.push((x >> 24 << 32) | at.to_u64()) }
+            cursors[j].advance(s, b, 0)
+            x = if cursors[j].doc == END_DOC { std.u64.MAX } else { (numbers[i].number(s, cursors[j].row) << 24) | j }
+            if uses.len() < USES { continue }
+            w.add(word, uses, plan, false)
+            uses.clear()
+            w.spill(side)?
+            if bell.is_set() { return false }
+        }
+        if x == std.u64.MAX {
+            let last = next.pop() ?? break
+            if next.is_empty() { break }
+            x = last
+        }
+        sink(mut next, x)
+    }
+    w.add(word, uses, plan)
+    true
+}
 
 priv fn Generation.combine_range(st: Generation, start: u64, numbers: [NewRows], cuts: [std.bytes.Bytes],
     part: u64, plan: PrefixPlan, disjoint: bool, bell: std.sync.WaitFlag, side: Side)
@@ -769,8 +848,6 @@ priv fn Generation.combine_range(st: Generation, start: u64, numbers: [NewRows],
         word.clear()
         word.push_bytes(v[order.first].word())
         if !upper.is_empty() && !(std.bytes.cmp(word, upper) is .Less) { break }
-        uses.clear()
-        let ordered = true
         let direct = disjoint && !out.prefixes.needs_rows(plan, word)
         let short = direct && literal_key(word) != 0 && plan.groups > 0
         loop {
@@ -781,28 +858,14 @@ priv fn Generation.combine_range(st: Generation, start: u64, numbers: [NewRows],
             lists += 1
             let i = order.first
             let s = st.segment(start + i)
-            if !direct {
-                let failed: Option<Error> = .None
-                v[i].visit(s, bell) { local, pos =>
-                    let row = numbers[i].number(s, local)
-                    if disjoint && uses.len() >= 4096 && uses[uses.len() - 1] >> 32 != row {
-                        out.add(word, uses, plan, false)
-                        uses.clear()
-                        if failed.is_none() { if (try out.spill(side)) is .Err(e) { failed = .Some(e) } }
-                    }
-                    if !uses.is_empty() && uses[uses.len() - 1] >> 32 > row { ordered = false }
-                    uses.push((row << 32) | pos.to_u64())
-                }
-                if failed is .Some(e) { fail e.clone() }
-            }
             let list = v[i].spelling.list
             let docs = v[i].spelling.docs
             let places = v[i].spelling.places
             let more = v[i].next(s)
             let last = !order.next(v, more, word)
-            if short {
+            if short || !direct {
                 parts.push(WordPart { input: i, list, docs, places })
-            } else if direct && !out.join_list(word, plan, list, s, docs, places, numbers[i], last, bell, side)? {
+            } else if !out.join_list(word, plan, list, s, docs, places, numbers[i], last, bell, side)? {
                 return WordWriter.new()
             }
             if last { break }
@@ -817,12 +880,9 @@ priv fn Generation.combine_range(st: Generation, start: u64, numbers: [NewRows],
                 }
             }
             out.prefixes.covered = false
-            parts.clear()
         }
-        if direct { continue }
-        if uses.len() >= 4096 && bell.is_set() { return WordWriter.new() }
-        if !ordered { uses.sort_by { a, b => (a >> 32).cmp(b >> 32) } }
-        out.add(word, uses, plan)
+        if !direct && !out.join_rows(word, plan, st, start, numbers, parts, mut uses, bell, side)? { return WordWriter.new() }
+        parts.clear()
     }
     if v.any({ reader => reader.broken() }) { fail damaged("spellings") }
     out
