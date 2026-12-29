@@ -26,8 +26,9 @@ priv fn Result.all_failed(mut r: Result, g: Group, x: Error) {
     for i in 0..g.uids.len() { r.failed(g.uids[i], failed_details(g.jobs[i].details()), x) }
 }
 
-/// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes.
-pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+/// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes, and `long` after how long
+/// a pause the memory of new columns is given back.
+pub fn Engine.work(e: Engine, long: u64 = LONG_REST, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     if (Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unswept) }) is .Some(why) {
         std.Log.error("The disk refused to make the log safe at the start, so nothing was removed that may be left over, and changes are refused: $why")
     }
@@ -59,7 +60,7 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
                 e.tidy_up(f, room)
                 if e.has_spare_log() && !f.wait_timeout(QUIET) { e.shorten_log(f) }
-                let _ = f.wait_timeout(if e.crowded() || e.lacks_room() || e.puts_learning_off() { AGAIN } else { 3_600_000_000_000 })
+                e.sleep(f, long)
                 Shared.with_mutex(e.shelf) { mut s => s.asleep = false }
             }
         }
@@ -90,7 +91,7 @@ fn Engine.recover(e: Engine) {
 
 /// How long it is, in nanoseconds, until segments are merged after there was no room for it, the disk refused to make an index
 /// safe, or a breakdown.
-priv const AGAIN: u64 = 60_000_000_000
+const AGAIN: u64 = 60_000_000_000
 
 /// Whether that's still to come. A merge may be what the server broke down with, and if it did so again and again within
 /// seconds of its start, it wouldn't be started anymore.
@@ -273,7 +274,7 @@ priv fn Engine.asks(e: Engine, dir: u32, bytes: u64, room: (u64) -> bool) -> boo
 }
 
 /// Notes that the disk has refused something that can be tried again in a while.
-priv fn Engine.leave_the_disk(e: Engine) needs { std.sys.Clock } {
+fn Engine.leave_the_disk(e: Engine) needs { std.sys.Clock } {
     let t: u64 = std.sys.Clock.now()
     Shared.with_mutex(e.busy) { mut b => b.refused = .Some(t) }
 }
@@ -440,24 +441,61 @@ priv const SLACK: u64 = 16 << 20
 priv const TRIFLE: u64 = 256 << 10
 priv const QUIET: u64 = 5_000_000_000
 
+/// After how long a pause new columns are written that are only in memory, however few bytes the log gets rid of by that.
+/// Any task ends the pause, whatever index it's about.
+const LONG_REST: u64 = 300_000_000_000
+
+/// The open indexes with such columns.
+fn Engine.with_columns(e: Engine) -> Vec<u32> { Shared.with_mutex(e.shelf) { mut s => [n for n in s.numbers() if s.held_bytes(n) > 0] } }
+
+/// The open indexes that are made safe to shorten the log. That writes their new columns, which mustn't be more than what the log
+/// gets rid of. Else a few changes now and then would each cost a whole column. The new log keeps the commits of the others.
+priv fn Engine.worth_settling(e: Engine) -> Vec<u32> {
+    let open: Vec<(u32, u64)> = Shared.with_mutex(e.shelf) { mut s => [(n, s.held_bytes(n)) for n in s.numbers()] }
+    Shared.with_mutex(e.ledger.queue) { mut q => [n for (n, held) in open if q.commits.size(.Some([n])) >= std.num.max(held, 1)] }
+}
+
+/// How long the worker sleeps if nothing comes, and whether it gives the memory of new columns back then. What the disk
+/// refused is tried again sooner than that.
+fn Engine.rests_for(e: Engine, long: u64 = LONG_REST) -> (u64, bool) needs { std.sys.Clock } {
+    if e.crowded() || e.lacks_room() || e.puts_learning_off() { return (AGAIN, false) }
+    if e.with_columns().is_empty() { (3_600_000_000_000, false) } else { (long, true) }
+}
+
+/// Waits for the next task, and for no longer than there's nothing to do.
+fn Engine.sleep(e: Engine, bell: std.sync.WaitFlag, long: u64 = LONG_REST) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let (most, frees) = e.rests_for(long)
+    if !bell.wait_timeout(most) && frees { e.free_columns(bell) }
+}
+
+/// Gives the memory of new columns back.
+priv fn Engine.free_columns(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    for dir in e.with_columns() {
+        if bell.is_set() { return }
+        if (try e.settle_index(dir)) is .Err(x) {
+            std.Log.error("Making an index safe: ${x.message}")
+            return e.leave_the_disk()
+        }
+    }
+    if !bell.is_set() && e.has_spare_log() { e.shorten_log(bell) }
+}
+
 /// Stands for the log among the indexes that there was no room for.
 priv const THE_LOG: u32 = 0xffff_ffff
 
 /// Whether it's worth to write the log anew in a pause. The open indexes can do without what it has of them.
 fn Engine.has_spare_log(e: Engine) -> bool needs { std.sys.Clock } {
     if e.crowded() || e.lacks_room(.Some(THE_LOG)) { return false }
-    let open: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    let open = e.worth_settling()
     let others: u64 = Shared.with_mutex(e.busy) { mut b => b.others }
     Shared.with_mutex(e.ledger.queue) { mut q => q.log.end > (q.living() - q.commits.size(.Some(open)) + others) * 2 + TRIFLE }
 }
 
-/// Makes the open indexes safe without the log, and writes it anew. The others would have to be opened for it, so the new
+/// Makes the open indexes safe without the log if that's worth it, and writes it anew. The others would have to be opened for it, so the new
 /// one has their commits too.
 fn Engine.shorten_log(e: Engine, bell: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.Log } {
-    let open: Vec<u32> = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
-    for dir in open {
+    for dir in e.worth_settling() {
         if bell.is_set() { return }
-        if (Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size(.Some([dir])) }) == 0 { continue }
         if (try e.settle_index(dir)) is .Err(x) {
             std.Log.error("Making an index safe: ${x.message}")
             return e.leave_the_disk()

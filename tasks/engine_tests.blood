@@ -316,7 +316,7 @@ priv fn idle(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.
     if e.has_spare_log() { e.shorten_log(quiet) }
 }
 
-priv fn close_index(e: Engine, dir: u32) { Shared.with_mutex(e.shelf) { mut s => if s.numbers().find_index({ n => n == dir }) is .Some(i) { s.remove(i) } } }
+priv fn close_index(e: Engine, dir: u32) needs { std.sys.Fs } { Shared.with_mutex(e.shelf) { mut s => if s.numbers().find_index({ n => n == dir }) is .Some(i) { s.remove(i) } } }
 
 test "a pause leaves of the log what counts, once, and makes only indexes safe that are open" (seed: u64) {
     let rng = std.rand.seeded(seed)
@@ -378,6 +378,303 @@ test "a pause leaves of the log what counts, once, and makes only indexes safe t
             assert all_texts(e, "films")? == films && all_texts(e, "books")? == others
             assert all_texts(next, "films")? == films && all_texts(next, "books")? == others
         }
+    }
+}
+
+priv fn column_files(dir: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let all = std.sys.Fs.list("/data/indexes/$dir") catch { x => fail from_io(x) }
+    all.filter({ f => f.name.ends_with(".part") }).len()
+}
+
+/// What makes a document so long that a few changes are worth a new column.
+priv fn note_of(i: u64, words: u64) -> str {
+    let r = std.rand.seeded(i)
+    std.text.join(["${r.next()}" for _ in 0..words], "")
+}
+
+/// Documents with that and with few different prices.
+priv fn products(n: u64, words: u64) -> Vec<std.json.Value> { [object_of([("id", number(i)), ("note", text(note_of(i, words))), ("price", number(i % 50))]) for i in 0..n] }
+
+/// How many bytes of an index's commits the log has.
+priv fn logged_of(e: Engine, dir: u32) -> u64 { Shared.with_mutex(e.ledger.queue) { mut q => q.commits.size(.Some([dir])) } }
+
+test "a pause writes new columns only if the log gets rid of as much, and a long one gives their memory back" {
+    let rng = std.rand.seeded(7)
+    let bell = std.sync.WaitFlag.new()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+        // Long enough for one of them to cost more than a new column.
+        let docs = products(10_000, 40)
+        let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+        while e.step()? { }
+        idle(e)
+        let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+        e.settle_index(films)?
+        // What was learned from the documents has a file as well.
+        let learned = column_files(films)?
+        assert learned <= 1 && logged_of(e, films) == 0
+        let price: u64 = 5000
+        for enough in [false, true] {
+            // One change, or so many that the log has more of them than the column has.
+            let changes: u64 = 0
+            loop {
+                price += 1
+                changes += 1
+                send_line(e, "films", "{\"id\":7,\"price\":$price}", true)?
+                while e.step()? { }
+                let held: u64 = Shared.with_mutex(e.shelf) { mut s => s.held_bytes(films) }
+                assert held > 3000 && changes < 2000
+                if !enough || logged_of(e, films) >= held { break }
+            }
+            let before = column_files(films)?
+            // Another index makes the log long.
+            let count: u64 = 0
+            while !e.has_spare_log() {
+                assert count < 100
+                send(e, "books", count, std.text.join(["${rng.next()}" for _ in 0..1000 + rng.below(2000)], " "))?
+                while e.step()? { }
+                count += 1
+            }
+            e.shorten_log(bell)
+            assert !e.has_spare_log() && e.ledger.size().0 < TRIFLE
+            assert e.with_columns().is_empty() == enough && (logged_of(e, films) == 0) == enough
+            assert if enough { column_files(films)? == learned + 1 } else { column_files(films)? == before }
+            let want = "{\"id\":7,\"note\":\"${note_of(7, 40)}\",\"price\":$price}"
+            assert all_texts(e, "films")?[7] == want
+            {
+                let next = Engine.open(options)?
+                defer Engine.close(move next)
+                assert all_texts(next, "films")?[7] == want
+            }
+            // What the disk refused is tried again before that.
+            assert e.rests_for() == if enough { (3_600_000_000_000u64, false) } else { (LONG_REST, true) }
+            e.leave_the_disk()
+            assert e.rests_for() == (AGAIN, false)
+            std.sys.Clock.sleep(std.time.nanos(AGAIN))
+            // That's an hour otherwise.
+            if !enough { e.sleep(bell, 1000) }
+            assert e.with_columns().is_empty() && column_files(films)? == learned + 1 && logged_of(e, films) == 0 && all_texts(e, "films")?[7] == want
+        }
+    }
+}
+
+test "the log stays short if an index gets changes every four minutes for six hours and never rests for longer" {
+    let rng = std.rand.seeded(9)
+    let bell = std.sync.WaitFlag.new()
+    let names = ["n$i" for i in 0..12u64]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let options = Options { dir: "/data" }
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(names))]), reset: false, new_index: true }, .None)?
+        // Together the columns have more bytes than an index may have in the log. Else a pause would write them before that.
+        // Few enough values differ, and the documents are long enough, for a round to be worth new columns.
+        let docs: Vec<std.json.Value> = []
+        for i in 0..100_000u64 {
+            let fields: Vec<(str, std.json.Value)> = [("id", number(i)), ("note", text(note_of(i, 5)))]
+            for n in names { fields.push((n.clone(), number(rng.below(1 << 15) * 34_359_738_337))) }
+            docs.push(object_of(fields))
+        }
+        let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+        while e.step()? { }
+        idle(e)
+        let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+        e.settle_index(films)?
+        let (settled, in_memory, before, last) = (0u64, 0u64, 0u64, 0u64)
+        for round in 0..90u64 {
+            let some: Vec<std.json.Value> = []
+            for i in 0..4000u64 {
+                last = rng.below(1 << 15) * 34_359_738_337
+                let fields: Vec<(str, std.json.Value)> = [("id", number((round * 4000 + i) % 100_000))]
+                for n in names { fields.push((n.clone(), number(last))) }
+                some.push(object_of(fields))
+            }
+            let _ = e.enqueue(.Add { index: "films", file: write_lines(e, some)?, count: some.len(), primary: .None, partial: true, create: true, new_index: false }, .None)?
+            while e.step()? { }
+            if !e.with_columns().is_empty() { in_memory += 1 }
+            if e.has_spare_log() { e.shorten_log(bell) }
+            let now = logged_of(e, films)
+            if now < before { settled += 1 }
+            before = now
+            if now > LARGE || e.ledger.size().0 > LARGE * 2 + (1 << 20) { std.test.fail_msg("round $round: $now bytes of commits in a log of ${e.ledger.size().0}") }
+            // The next round comes before the columns' memory is given back.
+            assert e.rests_for().0 > 240_000_000_000
+            std.sys.Clock.sleep(std.time.nanos(240_000_000_000))
+        }
+        // Documents written anew would leave nothing to make safe.
+        assert in_memory > 60
+        // Neither never nor in every pause.
+        if settled < 1 || settled > 20 { std.test.fail_msg("made safe $settled times") }
+        let next = Engine.open(options)?
+        defer Engine.close(move next)
+        assert all_texts(next, "films")?[(90 * 4000 - 1) % 100_000].contains("\"n7\":$last")
+    }
+}
+
+/// Waits on a thread of its own until no index has new columns in memory, or for so long, notes whether that's so and what time it
+/// took, and stops the worker.
+priv linear struct Onlooker { engine: Engine, seen: Shared<Mutex<(bool, u64)>>, stay: u64 }
+
+priv fn Onlooker.close(move o: Onlooker) needs { std.sys.Fs } {
+    let Onlooker { engine, seen, .. } = move o
+    Engine.close(move engine)
+    Shared.release_mutex(move seen)
+}
+
+priv fn Onlooker.run(move o: Onlooker) needs { std.sys.Fs, std.sys.Clock } {
+    let began: u64 = std.sys.Clock.now()
+    if o.stay > 0 { std.sys.Clock.sleep(std.time.nanos(o.stay)) } else { let _ = comes({ => o.engine.with_columns().is_empty() }) }
+    let gone: bool = o.engine.with_columns().is_empty()
+    let took: u64 = std.sys.Clock.now() - began
+    Shared.with_mutex(o.seen) { mut s => s = (gone, took) }
+    o.engine.stop()
+    Onlooker.close(move o)
+}
+
+test "the worker gives the memory of new columns back after a long rest, but not while the disk refuses" {
+    let seen: Shared<Mutex<(bool, u64)>> = Shared.new_mutex((false, 0))
+    defer Shared.release_mutex(move seen)
+    for refused in [false, true] {
+        provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            // Elsewhere there are no columns in memory.
+            if !std.sys.Fs.exists("/dev/shm")? { return }
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let e = Engine.open(Options { dir: dir.join("db")? })?
+            defer Engine.close(move e)
+            let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+            let docs = products(3000, 10)
+            let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+            while e.step()? { }
+            let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+            e.settle_index(films)?
+            send_line(e, "films", "{\"id\":7,\"price\":5000}", true)?
+            while e.step()? { }
+            assert e.with_columns() == [films]
+            // The worker looks again after a minute then, so three times as long as the first took is enough to see that they stay.
+            if refused { e.leave_the_disk() }
+            let stay: u64 = if refused { Shared.with_mutex(seen) { mut s => s.1 * 3 } } else { 0 }
+            match move std.sys.Thread.spawn(Onlooker { engine: e.share(), seen: seen.share(), stay }, std.sys.Thread.Options {}, { move o => Onlooker.run(move o) }) {
+                .Ok(t) => {
+                    e.work(50_000_000) { _ => true }
+                    std.sys.Thread.join(move t)
+                }
+                .Err(x) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move x
+                    Onlooker.close(move arg)
+                    std.test.fail_msg("no thread")
+                }
+            }
+            assert Shared.with_mutex(seen) { mut s => s.0 } == !refused
+            assert (logged_of(e, films) == 0) == !refused
+        }
+    }
+}
+
+test "commits that the log keeps for new columns in memory aren't taken for spare" {
+    let rng = std.rand.seeded(8)
+    let bell = std.sync.WaitFlag.new()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+        // All prices differ, so the documents have to be long for a round to be worth a new column.
+        let docs = [object_of([("id", number(i)), ("note", text(note_of(i, 5))), ("price", number(rng.below(1 << 50)))]) for i in 0..100_000u64]
+        let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+        while e.step()? { }
+        idle(e)
+        let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+        e.settle_index(films)?
+        if e.has_spare_log() { e.shorten_log(bell) }
+        assert !e.has_spare_log() && logged_of(e, films) == 0
+        // The index's commits are more than what's let be then, but less than its column.
+        let rounds: u64 = 0
+        while logged_of(e, films) <= TRIFLE + (TRIFLE >> 1) {
+            assert rounds < 200
+            let some = [object_of([("id", number((rounds * 2000 + i) % 100_000)), ("price", number(rng.below(1 << 50)))]) for i in 0..2000u64]
+            let _ = e.enqueue(.Add { index: "films", file: write_lines(e, some)?, count: some.len(), primary: .None, partial: true, create: true, new_index: false }, .None)?
+            while e.step()? { }
+            rounds += 1
+        }
+        let held: u64 = Shared.with_mutex(e.shelf) { mut s => s.held_bytes(films) }
+        assert held > logged_of(e, films)
+        // The log has the documents that were sent as well, which nobody needs any more. Once it's rid of those it's mostly the commits,
+        // and every pause would write it anew for nothing if they weren't counted.
+        assert e.has_spare_log()
+        e.shorten_log(bell)
+        assert logged_of(e, films) > TRIFLE && !e.with_columns().is_empty()
+        assert !e.has_spare_log()
+    }
+}
+
+test "a new log that keeps what new columns in memory come from is enough after a kill or a power cut at any point" {
+    let rng = std.rand.seeded(9)
+    let bell = std.sync.WaitFlag.new()
+    for cuts in [false, true] {
+        // The first pass counts what the pause asks of the disk. In each of the others the process is killed at one of these.
+        let (at, edges): (u64, u64) = (0, 0)
+        while at <= edges {
+            let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(0, true)
+            defer Shared.release_mutex(move disk)
+            provide { std.sim.SimDisk, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.SimFs, sic.index.Ill(disk) } {
+                std.sys.Fs.make_dir_all("/dev/shm")?
+                let options = Options { dir: "/data" }
+                let changed: u64 = 3
+                {
+                    let e = Engine.open(options)?
+                    defer Engine.close(move e)
+                    let _ = e.enqueue(.Configure { index: "films", settings: object_of([("searchableAttributes", texts(["text"])), ("filterableAttributes", texts(["price"]))]), reset: false, new_index: true }, .None)?
+                    let docs = products(3000, 10)
+                    let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: docs.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+                    while e.step()? { }
+                    let films: u32 = (e.entry("films") ?? fail index_missing("films")).dir
+                    e.settle_index(films)?
+                    for i in 0..changed { send_line(e, "films", "{\"id\":$i,\"price\":${5000 + i}}", true)?; while e.step()? { } }
+                    let kept: u64 = logged_of(e, films)
+                    assert e.with_columns() == [films] && kept > 0
+                    // Another index makes the log long.
+                    let count: u64 = 0
+                    while !e.has_spare_log() {
+                        assert count < 100
+                        send(e, "books", count, std.text.join(["${rng.next()}" for _ in 0..3000], " "))?
+                        while e.step()? { }
+                        count += 1
+                    }
+                    let asked: u64 = sic.index.requests_of(disk)
+                    sic.index.fail_after(disk, at)
+                    e.shorten_log(bell)
+                    if at == 0 {
+                        edges = sic.index.requests_of(disk) - asked
+                        assert !e.has_spare_log() && e.with_columns() == [films] && logged_of(e, films) == kept
+                        // What comes after it goes on from there.
+                        send_line(e, "films", "{\"id\":$changed,\"price\":${5000 + changed}}", true)?
+                        while e.step()? { }
+                        changed += 1
+                    }
+                }
+                if cuts { sic.index.cut_power(disk, rng.next())? } else { sic.index.heal(disk) }
+                for _ in 0..2 {
+                    let e = Engine.open(options)?
+                    defer Engine.close(move e)
+                    while e.step()? { }
+                    let all = all_texts(e, "films")?
+                    assert all.len() == 3000
+                    for i in 0..changed { assert all[i] == "{\"id\":$i,\"note\":\"${note_of(i, 10)}\",\"price\":${5000 + i}}" }
+                    assert all[changed] == "{\"id\":$changed,\"note\":\"${note_of(changed, 10)}\",\"price\":$changed}"
+                    send_line(e, "films", "{\"id\":$changed,\"price\":${5000 + changed}}", true)?
+                    while e.step()? { }
+                    changed += 1
+                }
+            }
+            at += 1
+        }
+        assert edges > 5
     }
 }
 
@@ -1132,7 +1429,7 @@ test "an edit that leaves the documents as they were changes when the index was 
 }
 
 /// Which state of the first index is open.
-priv fn Engine.generation(e: Engine) -> u64 {
+priv fn Engine.generation(e: Engine) -> u64 needs { std.sys.Fs } {
     let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(0) }
     let .Some(store) = move held else { return 0 }
     defer sic.index.Store.close(move store)
