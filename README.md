@@ -26,7 +26,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 ## Where it stands
 
-27 and 28 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
+27 to 29 December 2026. Papers are works of OpenAlex with title, abstract, authors and more.
 
 | The same as Meilisearch 1.60.1 | now | goal |
 |---|---:|---:|
@@ -52,6 +52,22 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s. The machine's clock ran fast that day, so these times are up to 6% too long.
 
+**100 million papers** of Semantic Scholar, with title, year, fields, citations and, where there is one, abstract, on 18 cores and 64 GB with sic nightly.16. They loaded in 32 minutes with 1.9 GB of memory. For 6 minutes after that sic merged files, with up to 4.5 GB of memory at a limit of 4 GiB. At rest they take 42.5 GB on the disk, and for a while it was 74 GB. A version of two days before took only 27 minutes, and we're finding out why. Each question was asked for the first time, by one client, and the goal is less than 50 ms for each kind:
+
+| 100 million papers | typical | 95 of 100 take less |
+|---|---:|---:|
+| one word | 10 ms | 39 ms |
+| several words | 35 ms | 689 ms |
+| a quoted phrase | 48 ms | 233 ms |
+| while typing | 104 ms | 972 ms |
+| misspelled words | 106 ms | 1,007 ms |
+| with a filter | 113 ms | 790 ms |
+| a whole title | 134 ms | 507 ms |
+| sorted | 167 ms | 1,504 ms |
+| with counts per value | 296 ms | 1,523 ms |
+
+As in Meilisearch, a search stops after 1.5 s and answers with what it has, unless you set another limit.
+
 All of OpenAlex, with all fields, would take about 375 GB. That's an estimate from these 50 million, which take 809 bytes each: they're whole files picked by chance, and 55% of them have an abstract, against 53% of all works. The 10.3 million above are smaller records, and 46% have one.
 
 - ¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors.
@@ -59,7 +75,7 @@ All of OpenAlex, with all fields, would take about 375 GB. That's an estimate fr
 - ³ 95 of 100 take less. These are searches asked for the first time, on one core.
 - ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. `/ask` is in the next row, and exact words are 17% slower in the middle but 2% on average. For both rows hundreds of questions were asked once each, of a server started anew for every hundred or so, which is the harder case: asked again, a question to `/ask` costs 1% more.
 - ⁵ On 8 cores with 16 threads, sent as 100 uploads of 103,000 papers, one after another.
-- **Which sic was measured.** Meilisearch's own tests: b03da3a4. Those of its JavaScript SDK: nightly.1. Hard searches: c2b819ed. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6.
+- **Which sic was measured.** Meilisearch's own tests: b03da3a4. Those of its JavaScript SDK: nightly.1. Hard searches: c2b819ed. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6. 100 million papers: nightly.16, on an AMD EPYC 7313 shared with others.
 
 ## What each can do
 
