@@ -128,8 +128,9 @@ was. An index that lost its manifest or folder fails by itself: every request an
 
 When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
 what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
-fails too, new tasks and changes are refused until it succeeds, and searches go on. A request that was refused because its
-own sync failed may be done nevertheless.
+fails too, new tasks and changes are refused until it succeeds, and searches go on. If a start finds a batch that the disk
+won't confirm, reading tasks, batches or metrics returns `io_error` until the log is safe. The worker tries again even
+when the queue is empty. A request that was refused because its own sync failed may be done nevertheless.
 
 `Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
 The indexes that were open then are read through and compared with their checksums, see [doubts.blood](doubts.blood). A file

@@ -3752,6 +3752,11 @@ test "a waiting upload is one whose batch has yet to begin" (seed: u64) {
     }
 }
 
+// Leave a complete batch in the log as a kill just before its sync would.
+priv fn leave_end(e: Engine, d: Done) needs { std.sys.Fs } fails { Error } {
+    Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
+}
+
 test "documents that were answered for are there after a kill, a start and then a power cut" {
     // What a power cut leaves of the bytes and names that weren't safe is up to its seed.
     let lost: Vec<str> = []
@@ -3767,8 +3772,7 @@ test "documents that were answered for are there after a kill, a start and then 
                 send(e, "films", 2, long_text(seed))?
                 let g = e.next_group()? ?? fail internal("no group")
                 let d = e.outcome(g) ?? fail internal("no outcome")
-                // The process is killed after it wrote how the batch ended and before that's safe.
-                Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
+                leave_end(e, d)?
                 let next = Engine.open(options)?
                 std.mem.swap(mut next, mut e)
                 Engine.close(move next)
@@ -3796,8 +3800,7 @@ test "an index that a start finds dropped is whole or gone after a power cut" {
                 let _ = e.enqueue(.DropIndex { index: "films" }, .None)?
                 let g = e.next_group()? ?? fail internal("no group")
                 let d = e.outcome(g) ?? fail internal("no outcome")
-                // The process is killed after it wrote how the batch ended and before that's safe.
-                Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
+                leave_end(e, d)?
                 let next = Engine.open(options)?
                 std.mem.swap(mut next, mut e)
                 Engine.close(move next)
@@ -3820,6 +3823,7 @@ test "opening an index keeps the files that it needs if the log loses the last b
             // Opened again in the same process after a batch or after a commit without one, as a join is, or by a start on a disk
             // that makes nothing safe.
             let way: u64 = seed % 3
+            let recovers = way == 2 && seed % 2 == 0
             {
                 let e = Engine.open(options)?
                 defer Engine.close(move e)
@@ -3833,9 +3837,7 @@ test "opening an index keeps the files that it needs if the log loses the last b
                 g = e.next_group()? ?? fail internal("no group")
                 let d = e.outcome(g) ?? fail internal("no outcome")
                 // This is written, but not safe.
-                if way == 1 { e.ledger.note { _ => [] }? } else {
-                    Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
-                }
+                if way == 1 { e.ledger.note { _ => [] }? } else { leave_end(e, d)? }
                 if way < 2 {
                     // Others were asked for in between.
                     Shared.with_mutex(e.shelf) { mut s => while s.held.len() > 0 { s.remove(0) } }
@@ -3846,16 +3848,74 @@ test "opening an index keeps the files that it needs if the log loses the last b
                     Engine.close(move next)
                 }
                 assert all_texts(e, "films")?.is_empty()
-                if way == 2 { std.sys.Fs.remove("/refuse")? }
+                if way == 2 {
+                    // The deletion is visible, but a power cut can still take it back.
+                    assert (try e.task(1, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.task_documents(1, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.tasks(Query {}, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.batch(1, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.batches(Query {}, Access {})) is .Err(x) && x.code == "io_error"
+                    assert (try e.metrics()) is .Err(x) && x.code == "io_error"
+                    assert e.ended([1], -1, Access {}).is_empty()
+                    if recovers { assert (try e.step()) is .Err(_) }
+                    std.sys.Fs.remove("/refuse")?
+                    if recovers {
+                        // Nothing was enqueued to wake the worker.
+                        assert !e.step()?
+                        assert member_text(parsed(e.task(1, Access {})?), "status") == "succeeded"
+                        let _ = e.batch(1, Access {})?
+                    }
+                }
             }
             std.sim.Disk.crash(seed)
             let e = Engine.open(options)?
             defer Engine.close(move e)
-            let deleted: bool = Shared.with_mutex(e.ledger.queue) { mut q => q.rows.any({ r => r.uid == 1 && r.status == .Succeeded }) }
+            let state = member_text(parsed(e.task(1, Access {})?), "status")
+            let deleted = state == "succeeded"
+            assert deleted || !recovers && state == "enqueued"
             let left: u64 = all_texts(e, "films")?.len()
             assert if way == 1 { left <= 1 } else { left == (if deleted { 0 } else { 1 }) }
             while e.step()? { }
             assert all_texts(e, "films")?.is_empty()
+        }
+    }
+}
+
+test "saving an index after a failed sync at startup keeps a new index and counts an edit once" (seed: u64) {
+    for edit in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data/db" }
+            let uid: u32 = if edit { 1 } else { 0 }
+            let want: Vec<(str, str)> = [("1", "{\"id\":1,\"n\":1}")]
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                if edit {
+                    send_line(e, "films", "{\"id\":1,\"n\":0}", false)?
+                    while e.step()? { }
+                    let _ = e.enqueue(.Edit { index: "films", filter: .None, context: .None, function: "doc.n += 1" }, .None)?
+                } else { send_line(e, "films", want[0].1, false)? }
+                let g = e.next_group()? ?? fail internal("no group")
+                let d = e.outcome(g) ?? fail internal("no outcome")
+                leave_end(e, d)?
+            }
+            provide { Refusing } {
+                std.sys.Fs.write_atomic("/refuse", std.bytes.of_str(""))?
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                assert contents(e, "films")? == want
+                assert (try e.task(uid, Access {})) is .Err(x) && x.code == "io_error"
+                std.sys.Fs.remove("/refuse")?
+                // The disk recovers just as the idle worker saves this index.
+                e.settle_index(0)?
+                assert member_text(parsed(e.task(uid, Access {})?), "status") == "succeeded"
+            }
+            std.sim.Disk.crash(seed)
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            assert member_text(parsed(e.task(uid, Access {})?), "status") == "succeeded"
+            while e.step()? { }
+            assert contents(e, "films")? == want
         }
     }
 }
@@ -3874,7 +3934,7 @@ test "a start that can't make safe what it finds removes no documents and no ind
             let before: Vec<u8> = std.sys.Fs.read("/data/files/${kept[0]}")?
             let g = e.next_group()? ?? fail internal("no group")
             let d = e.outcome(g) ?? fail internal("no outcome")
-            Shared.with_mutex(e.ledger.queue) { mut q => q.ended = .Some(q.finish(d.result.endings, d.result.effects, 1, object_of(d.result.stats.clone()))?) }
+            leave_end(e, d)?
             // An index that no record tells of, with the number that the next one gets.
             std.sys.Fs.make_dir_all("/data/indexes/1")?
             std.sys.Fs.write_atomic("/data/indexes/1/part", std.bytes.of_str("part"))?
