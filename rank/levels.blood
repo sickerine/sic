@@ -80,13 +80,53 @@ struct Level {
 fn levelled<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, apart: bool = false,
     move known: Option<Plan> = .None) -> Option<Answer> {
     let .Some(disk) = Source.disk(s) else { return .None }
-    // There's a shorter way for a single phrase.
-    if parsed.parts.is_empty() || !parsed.negatives.is_empty() || (parsed.parts.len() == 1 && parsed.parts[0].quoted && !apart) { return .None }
+    let .Some(job) = level_job(s, disk, settings, q, parsed, capacity, start, apart, move known) else { return .None }
+    job.by_level(s, disk, settings, q, Suffix {}, apart)
+}
+
+/// The search that goes through the levels, if they can answer it.
+fn level_job<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, apart: bool,
+    move known: Option<Plan>) -> Option<Search> {
+    if parsed.parts.is_empty() || !parsed.negatives.is_empty() { return .None }
     let order = rules(settings, q, false)
+    // There's a shorter way for a single phrase.
+    if parsed.parts.len() == 1 && parsed.parts[0].quoted && !apart && !sorts_many(s, disk, settings, q, parsed.parts[0].words, order) { return .None }
     if !by_groups(settings, q, order, parsed.parts.len()) || order.any({ rule => rule.starts_with("_geoPoint(") }) || settings.over(start) { return .None }
     let tells = q.tells_typos_apart(settings, order, parsed.parts.len())
     let p = if !tells && known is .Some(same) { same.clone() } else { prepared(s, settings, parsed, Plan {}, true, tells) }
-    bucket_plan(s, disk, settings, q, move p, order, capacity, start).by_level(s, disk, settings, q, Suffix {}, apart)
+    .Some(bucket_plan(s, disk, settings, q, move p, order, capacity, start))
+}
+
+/// Whether one word is sorted that's in so many documents that reading all of them takes longer than going through the levels.
+fn sorts_many<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, words: [str], order: [str]) -> bool {
+    let page = Page.new(s, q, settings.maximum)
+    words.len == 1 && order.any({ rule => rule.contains(":") }) && disk.at_most(words[0]) > (page.offset + page.limit) * 512
+}
+
+/// How many documents would have all words of a path, as typed if they have to be `clean`, if they had nothing to do with each other.
+fn Search.likely(job: Search, path: Path, documents: u64, clean: bool = true) -> u64 {
+    let count = documents.to_f64()
+    for t in path.list() { count *= std.num.min(job.plan.rarest(job.plan.terms[t], clean), documents).to_f64() / std.num.max(documents, 1).to_f64() }
+    count.to_u64()
+}
+
+/// Whether only the levels can fill a page: words are split or joined, too few documents have all of them as typed, and there may be too
+/// many to read right away. Words that belong together are in more documents than chance would have it.
+fn Search.cornered(job: Search, k: u64, documents: u64) -> bool {
+    if k == 0 || job.separate() || job.fewest() <= job.capacity { return false }
+    let whole = [path for path in job.initial.paths if path.dropped == 0]
+    job.typed(whole) < k && whole.any({ path => job.likely(path, documents, false) * 64 >= job.capacity })
+}
+
+/// At most how many documents some paths find, without typos if they have to be `clean`.
+fn Search.typed(job: Search, paths: [Path], clean: bool = true) -> u64 {
+    let count = 0u64
+    for path in paths {
+        let least = GAP
+        for t in path.list() { least = std.num.min(least, job.plan.rarest(job.plan.terms[t], clean)) }
+        if least != GAP { count += least }
+    }
+    count
 }
 
 /// Whether documents are told apart by missing words first and then by any rule about words.
@@ -98,6 +138,19 @@ priv fn by_groups(settings: Settings, q: Query, order: [str], words: u64) -> boo
 }
 
 fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, move read: Suffix, apart: bool = false) -> Option<Answer> {
+    if job.each_level(s, disk, settings, q, move read, apart, false) is .Some((answer, _)) { .Some(answer) } else { .None }
+}
+
+// The same where everything that matches may be asked for. A threshold and `distinct` take some of that away again, which isn't done here.
+fn Search.outright<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, facets: bool, emit: (sic.index.Window, [u32]) -> ()) -> Option<Answer> {
+    if facets && (q.threshold.is_some() || q.distinct.is_some()) { return .None }
+    let .Some((answer, all)) = job.each_level(s, disk, settings, q, Suffix {}, false, facets) else { return .None }
+    if facets { sic.filter.Finder.among(disk, all).each(disk) { w, ids => emit(w, ids) } }
+    .Some(answer)
+}
+
+/// `by_level`, and with `all` also everything that matches.
+fn Search.each_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, move read: Suffix, apart: bool, all: bool) -> Option<(Answer, Vec<Vec<u64>>)> {
     if !by_groups(settings, q, job.order, job.plan.count) || job.plan.terms.is_empty() || job.few(disk) { return .None }
     let at: u64 = if q.strategy == "all" { 0 } else { 1 }
     let typos_first = job.order[at] == "typo"
@@ -105,16 +158,18 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
     let page = Page.new(s, q, settings.maximum)
     page.start = job.start
     let k = page.offset + page.limit
-    // Of documents with the same distinct value only one gets on the page, and with a threshold all pages count.
+    // Of documents with the same distinct value only one gets on the page, and with a threshold all pages count. If fewer than the maximum
+    // match, all of them have to be counted anyway.
     let quick: Option<(Level, u64, bool)> = .None
-    if typos_first && !page.whole && q.distinct.is_none() { quick = job.clean(s, disk, settings, q, k) }
+    if typos_first && !all && !page.whole && q.distinct.is_none() && leaves(s, disk, job.fewest(), settings.maximum) { quick = job.clean(s, disk, settings, q, k) }
     let (levels, total, enough) = (Vec.new<Level>(), 0u64, false)
+    let found: Vec<Vec<u64>> = []
     // Those without a typo if they're too few for the page. If time runs out later, they're still the best.
     let few: Option<Level> = .None
     let looked_up = job.slots()
     if read.keeps && read.slot == looked_up.ahead.slot { looked_up.ahead = move read }
-    if quick is .Some(found) {
-        let (first, count, fills) = move found
+    if quick is .Some(some) {
+        let (first, count, fills) = move some
         enough = fills
         if fills {
             levels.push(move first)
@@ -124,10 +179,13 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
     }
     // Late this fills the rest of the page.
     if !enough || settings.over(job.start) {
-        let (others, count) = job.levels(s, disk, settings, q, k, mut looked_up)
+        let (others, count, every) = job.levels(s, disk, settings, q, k, all, mut looked_up)
         levels.append_move(move others)
         total = std.num.max(total, count)
+        found = move every
     }
+    // Typos only count later, so until then a word may have any of its spellings.
+    if !typos_first { for level in mut levels { level.groups.clear() } }
     page.answer.total = std.num.min(total, settings.maximum)
     for level in mut levels {
         if page.full(q) || settings.over(job.start) { break }
@@ -139,8 +197,6 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
         let several = graph.paths.len() > 1
         if several && at == 1 && apart { return .None }
         if !typos_first {
-            // Typos only count later, so until then a word may have any of its spellings.
-            level.groups.clear()
             let details: Vec<Detail> = if at == 1 { [Detail { rule: "words", rank: job.initial.words - level.dropped, maximum: job.initial.words }] } else { [] }
             level.whole.ways = [Winner { index: i, path: graph.paths[i] } for i in 0..graph.paths.len()]
             if !job.descend(s, disk, settings, q, level.whole, mut page, mut details, k) {
@@ -169,10 +225,12 @@ fn Search.by_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snap
         }
     }
     if settings.over(job.start) {
+        if typos_first && few.is_none() && !enough { few = job.clean_ones(s, disk, settings, q) }
         if few is .Some(first) { levels.push(move first) }
-        return job.cut_levels(s, disk, settings, q, move page, levels)
+        let .Some(answer) = job.cut_levels(s, disk, settings, q, move page, levels) else { return .None }
+        return .Some((answer, found))
     }
-    .Some(page.answer)
+    .Some((page.answer, found))
 }
 
 // The answer when time is up: behind what's ranked, others by how many words they lack and then their typos.
@@ -202,7 +260,9 @@ fn Search.cut_levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
 
 // Ranks a group by the rules that are left. False if there's no time for it.
 fn Search.descend<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, mut page: Page, mut details: Vec<Detail>, k: u64) -> bool {
-    if group.ways.len() == 1 && job.nearest(s, disk, settings, q, group, details, k - page.visited) is .Some(top) {
+    // Of few documents the places are quicker to get than by going through the lists of thousands of words.
+    let few = group.count <= job.capacity && job.plan.cursors.any({ c => c.many() })
+    if group.ways.len() == 1 && !few && job.nearest(s, disk, settings, q, group, details, k - page.visited) is .Some(top) {
         for c in top.best { page.take(s, q, c.doc, c.hit(job.order).details) }
         return !settings.over(job.start)
     }
@@ -291,7 +351,7 @@ fn Search.parted<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
     let p: view Plan = job.plan
     let near = rule == "proximity"
     let pairs = Pairs { used: Set.new<u64>() }
-    if near && p.needs_visible(settings, q) { let _ = pairs.see(s, p, settings, q, p.visible(disk, settings, q, whole ?? group, job.start), job.start) }
+    if near && p.needs_visible(settings, q) { let (visible, there) = p.visible(disk, settings, q, whole ?? group, job.start); let _ = pairs.see(s, p, settings, q, move visible, there, job.start) }
     let out = job.split(s, disk, settings, q, group, rule, maximum, most, pairs)
     let fleeting = if near { pairs.fleeting(p, job.initial) } else { [] }
     let rest = Group.new(0, 0, disk)
@@ -305,7 +365,7 @@ fn Search.parted<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
         let last = after.count == 0 || placed + out[cost].count >= most
         if last && out[cost].ways.len() == 1 && p.joins(out[cost].ways[0].path) == cost { break }
         let some = fleeting.clone()
-        if !still(mut some, p.visible(disk, settings, q, after, job.start, fleeting)) {
+        if !still(mut some, p.visible(disk, settings, q, after, job.start, fleeting).0) {
             if last { break }
             rest = move after
             placed += out[cost].count
@@ -322,7 +382,7 @@ fn Search.parted<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
             rest.without(ways[i])
             left.without(ways[i])
             settled.join(ways[i])
-            if !still(mut fleeting, p.visible(disk, settings, q, rest, job.start, fleeting)) { continue }
+            if !still(mut fleeting, p.visible(disk, settings, q, rest, job.start, fleeting).0) { continue }
             pairs.leave(p, job.initial, ways[i].ways[0], set_of(fleeting))
             gone = true
             break
@@ -343,19 +403,7 @@ fn Search.parted<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
 fn Search.few(job: Search, disk: sic.index.Snapshot) -> bool { disk.windows() == 1 && job.fewest() <= job.capacity }
 
 // At most how many documents have each term.
-fn Search.amounts(job: Search) -> Vec<u64> {
-    let costs: Vec<u64> = []
-    for t in job.plan.terms {
-        let cost = 0u64
-        for f in t.forms {
-            let least = GAP
-            for w in f.words { if w != GAP { least = std.num.min(least, job.plan.cursors[w].df()) } }
-            if least != GAP { cost += least }
-        }
-        costs.push(cost)
-    }
-    costs
-}
+fn Search.amounts(job: Search) -> Vec<u64> { [job.plan.rarest(t) for t in job.plan.terms] }
 
 // At most how many documents have a word that every path needs one of.
 fn Search.fewest(job: Search) -> u64 {
@@ -365,19 +413,28 @@ fn Search.fewest(job: Search) -> u64 {
     count
 }
 
-// The way with all words and none joined, if something has typos or is cut in two there. A joined word costs a typo, so nothing
-// else leads to documents without any. It also allows the most typos, since a joined word has at most one more than its joins.
-fn Search.plainest(job: Search) -> Option<u64> {
+// The way with all words and none joined, if something has typos or is cut in two there, or if there are other ways and it's
+// likely to have `k` documents. A joined word costs a typo, so nothing else leads to documents without any. It also allows the
+// most typos, since a joined word has at most one more than its joins.
+fn Search.plainest(job: Search, documents: u64, k: u64) -> Option<u64> {
     for i in 0..job.initial.paths.len() {
         let path = job.initial.paths[i]
         if path.dropped != 0 || job.plan.joined(path) { continue }
-        return if path.list().any({ t => job.plan.terms[t].forms.any({ f => f.edits != 0 }) }) { .Some(i) } else { .None }
+        if path.list().any({ t => job.plan.terms[t].forms.any({ f => f.edits != 0 }) }) { return .Some(i) }
+        return if job.initial.paths.len() > 1 && job.likely(path, documents) >= k { .Some(i) } else { .None }
     }
     .None
 }
 
 // Whether so many documents in the first `n` windows say that there won't be `k` in all. The first quarter says nothing yet.
 fn falls_short(count: u64, n: u64, windows: u64, k: u64) -> bool { n != 0 && n * 4 >= windows && count * windows / n < k }
+
+// Whether a filter is likely to leave `most` of so many documents, if it has nothing to do with the words.
+fn leaves<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, count: u64, most: u64) -> bool {
+    if count < most { return false }
+    let .Filter(f) = Source.selection(s) else { return true }
+    count.to_f64() * f.estimate(disk).to_f64() >= most.to_f64() * disk.len().to_f64()
+}
 
 /// So many lists take longer to read in a window than most filters.
 priv const LISTS: u64 = 64
@@ -427,11 +484,12 @@ fn Search.open<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot
 // The documents that have all words without a typo, and whether they're enough for the page. Then the others only count, as far as
 // the total needs them, and otherwise not all of these may be there.
 fn Search.clean<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, k: u64) -> Option<(Level, u64, bool)> {
-    let .Some(i) = job.plainest() else { return .None }
+    let .Some(i) = job.plainest(disk.len(), k) else { return .None }
     let path = job.initial.paths[i]
     let (shortest, cheapest) = (job.shortest(), job.cheapest(s, disk))
     let lead = Lead { words: !cheapest.is_empty() }
     let (best, counted) = (Group.new(0, 0, disk), Group.new(0, 0, disk))
+    let x = Slots.first(job.plan)
     let (late, enough) = (false, true)
     for clean in [true, false] {
         for n in 0..disk.windows() {
@@ -439,7 +497,7 @@ fn Search.clean<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
             if clean && falls_short(best.count, n, disk.windows(), k) { enough = false; break }
             if settings.over(job.start) { late = true; break }
             let w = sic.index.Window.new(n)
-            let x = Slots.new(job.plan, w)
+            x.next(n)
             let members: Vec<Membership> = [Membership { any: [] } for t in job.plan.terms]
             let left = job.open(s, disk, settings, q, cheapest, mut lead, mut x, mut members, clean)
             if left.is_empty() { continue }
@@ -463,6 +521,25 @@ fn Search.clean<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
     .Some((Level { dropped: 0, paths: [i], whole, groups: [move best] }, counted.count, enough))
 }
 
+// All documents that have all words without a typo, for when time is up. Finding them is quick, and they're the best there are.
+fn Search.clean_ones<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query) -> Option<Level> {
+    if q.distinct.is_some() || q.threshold.is_some() { return .None }
+    let .Some(i) = job.plainest(disk.len(), 0) else { return .None }
+    let path = job.initial.paths[i]
+    let best = Group.new(0, 0, disk)
+    let x = Slots.first(job.plan)
+    for n in 0..disk.windows() {
+        let left: Vec<u64> = []
+        if !Source.allows(s, sic.index.Window.new(n), mut left) { continue }
+        if left.is_empty() { left = Vec.filled<u64>(1024, std.u64.MAX) }
+        x.next(n)
+        let members: Vec<Membership> = [Membership { any: [] } for t in job.plan.terms]
+        let mask = x.takes(job.plan, disk, settings, q, path.list(), left, left, mut members, true)
+        for j in 0..mask.len() { if mask[j] != 0 { best.take(n, j, mask[j], 0, path, members) } }
+    }
+    .Some(Level { dropped: 0, paths: [i], whole: Group.new(0, 0, disk), groups: [move best] })
+}
+
 // For `levels`. With several paths `typos` asks for the same again.
 fn Search.slots(job: Search) -> Slots {
     let x = Slots.first(job.plan)
@@ -470,35 +547,44 @@ fn Search.slots(job: Search) -> Slots {
     x
 }
 
-// Each document takes the first path of those that drop the fewest words. Levels that can't get on the page aren't kept.
-fn Search.levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, k: u64, mut x: Slots) -> (Vec<Level>, u64) {
+// Each document takes the first path of those that drop the fewest words. Levels that can't get on the page aren't kept. With `all` also
+// everything that matches.
+fn Search.levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, k: u64, all: bool, mut x: Slots) -> (Vec<Level>, u64, Vec<Vec<u64>>) {
     let paths = job.initial.paths.view_of()
     let order: Vec<u64> = [i for i in 0..paths.len]
     order.sort_by { a, b => paths[a].dropped.cmp(paths[b].dropped) }
     let out: Vec<Level> = []
     for d in 0..=job.plan.count { out.push(Level { dropped: d, whole: Group.new(d, 0, disk) }) }
     let total = 0u64
+    let found = Vec.filled<Vec<u64>>(if all { disk.windows() } else { 0 }, [])
     let cut = false
     let (shortest, cheapest) = (Vec.new<Vec<u64>>(), job.cheapest(s, disk))
     let lead = Lead { words: !cheapest.is_empty() }
     for n in 0..disk.windows() {
         let w = sic.index.Window.new(n)
         // Late, what fills the page is enough, and the others only count.
-        if total >= k && settings.over(job.start) {
+        if settings.over(job.start) && (total >= k || k == std.u64.MAX) {
             cut = true
-            if total >= settings.maximum { break }
+            // Whoever wants all of them has no use for some.
+            if k == std.u64.MAX || (!all && total >= settings.maximum) { break }
             if shortest.is_empty() { shortest = job.shortest() }
-            total += count_of([job.members(s, disk, settings, q, shortest, w)])
+            x.next(n)
+            let bits = job.members_in(mut x, s, disk, settings, q, shortest)
+            for b in bits { total += b.popcount() }
+            if all { found[n] = move bits }
             continue
         }
         x.next(n)
         let members: Vec<Membership> = [Membership { any: [] } for t in job.plan.terms]
         let left = job.open(s, disk, settings, q, cheapest, mut lead, mut x, mut members)
         if left.is_empty() { continue }
+        if all { found[n] = left.clone() }
         let (better, passed) = (0u64, 0u64)
         for i in order {
             let path = paths[i]
             while passed < path.dropped { better += out[passed].whole.count; passed += 1 }
+            // More than the maximum aren't counted.
+            if !all && better >= k && total >= settings.maximum { out[path.dropped].left_out = true; continue }
             let mask = x.takes(job.plan, disk, settings, q, path.list(), left, left, mut members)
             if mask.is_empty() { continue }
             for j in 0..1024 { left[j] &= ~mask[j]; total += mask[j].popcount() }
@@ -510,13 +596,17 @@ fn Search.levels<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
             while out[d].groups.len() < COSTS { out[d].groups.push(Group.new(d, out[d].groups.len(), disk)) }
             path.each_cost(job.plan, members, mask) { cost, j, bits => out[d].groups[cost].take(n, j, bits, 0, path, members) }
         }
+        if all {
+            for j in 0..1024 { found[n][j] &= ~left[j] }
+            if found[n].all({ b => b == 0 }) { found[n] = [] }
+        }
     }
     // With `all` every path counts, and otherwise those that some document takes. The windows that are left may have more of them.
     for level in mut out {
         let ways = job.initial.paths.count({ path => path.dropped == level.dropped })
         level.sure = ways == 1 || (q.strategy != "all" && !cut && !level.left_out)
     }
-    (out, total)
+    (out, total, found)
 }
 
 // The same documents by their typos on the cheapest of several paths. Not all of them once time is up.
@@ -555,16 +645,71 @@ fn Search.typos(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Qu
     out
 }
 
+// Whether finding it takes the places of words in every document that has them all.
+fn Term.placed(t: Term) -> bool { !t.forms.is_empty() && t.forms.all({ f => f.phrase && f.words.len() > 1 }) }
+
 // Those of some documents that have all of some terms, or nothing at all. Terms are looked up as they're needed, for all `within`.
+// What takes places comes last, the rarest first, and only where there's everything else. If few documents are left by then, a term
+// with many forms comes after that.
 fn Slots.takes(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, terms: [u64], some: [u64], within: [u64], mut members: Vec<Membership>, clean: bool = false) -> Vec<u64> {
     let mask = some.to_vec()
+    let placed: Vec<(u64, u64)> = []
+    let (many, work) = (Vec.new<u64>(), 0u64)
     for i in terms {
+        if p.terms[i].placed() { placed.push((p.rarest(p.terms[i]), i)); continue }
+        if p.terms[i].forms.len() > MANY && members[i].any.is_empty() { many.push(i); work += p.terms[i].forms.len() * 1024 + p.rarest(p.terms[i]) / disk.windows(); continue }
         if members[i].any.is_empty() { members[i] = x.costs(p, disk, settings, q, p.terms[i], within, clean) }
-        let any = 0u64
-        for j in 0..1024 { mask[j] &= members[i].any[j]; any |= mask[j] }
-        if any == 0 { return [] }
+        if !keep(mut mask, members[i].any) { return [] }
+    }
+    placed.sort_unstable()
+    for (_, i) in placed {
+        if p.terms[i].forms.len() != 1 { continue }
+        for word in p.terms[i].forms[0].words {
+            if word != GAP && !keep(mut mask, x.word(p, disk, settings, q, word, false, true)) { return [] }
+        }
+    }
+    let count = 0u64
+    if !placed.is_empty() && !many.is_empty() { for bits in mask { count += bits.popcount() } }
+    for late in [false, true] {
+        // Comparing the places in a document takes about as long as going through 64 numbers of a list.
+        if late == (count * 64 < work) {
+            for i in many {
+                members[i] = x.costs(p, disk, settings, q, p.terms[i], within, clean)
+                if !keep(mut mask, members[i].any) { return [] }
+            }
+        } else {
+            for (_, i) in placed {
+                if members[i].any.is_empty() { members[i] = Membership { any: Vec.filled<u64>(1024, 0), asked: Vec.filled<u64>(1024, 0) } }
+                let missing: Vec<u64> = [mask[j] & ~members[i].asked[j] for j in 0..1024]
+                if missing.any({ b => b != 0 }) {
+                    let more = x.costs(p, disk, settings, q, p.terms[i], missing, clean)
+                    members[i].add(more)
+                    for j in 0..1024 { members[i].asked[j] |= missing[j] }
+                }
+                if !keep(mut mask, members[i].any) { return [] }
+            }
+        }
     }
     mask
+}
+
+// Leaves what's in both. Whether that's anything.
+fn keep(mut mask: Vec<u64>, some: [u64]) -> bool {
+    let any = 0u64
+    for j in 0..1024 { mask[j] &= some[j]; any |= mask[j] }
+    any != 0
+}
+
+// At most how many documents have any form of a term, or any without typos.
+fn Plan.rarest(p: Plan, t: Term, clean: bool = false) -> u64 {
+    let count = 0u64
+    for f in t.forms {
+        if clean && f.edits != 0 { continue }
+        let fewest = GAP
+        for w in f.words { if w != GAP { fewest = std.num.min(fewest, p.cursors[w].df()) } }
+        if fewest != GAP { count += fewest }
+    }
+    count
 }
 
 // Visits documents on a path by their typos. A joined word costs one for each it takes in.
@@ -592,7 +737,91 @@ fn several(move parts: Vec<(u64, Vec<u64>)>, most: u64) -> Vec<(u64, Vec<u64>)> 
 //
 // The cost of proximity can't be less than what the last six bits of the positions allow. So in each window the documents that
 // may be near come first, and once the page is full none are read that are too far.
-fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, details: [Detail], k: u64, whole: Option<view Group> = .None, short: bool = false) -> Option<Top> {
+fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, details: [Detail], k: u64, whole: Option<view Group> = .None) -> Option<Top> {
+    job.nearest_of(s, disk, settings, q, group, details, k, whole, mut Kinds {})
+}
+
+/// What [[Search.nearest_of]] keeps for `distinct`.
+struct Kinds {
+    /// Whether to note all that no rule tells apart from the last of the best documents.
+    follow: bool = false
+    /// Whether not to look first for documents with a word in its place.
+    short: bool = false
+    equal: Vec<u32> = []
+    /// If known, only the first document of each value is one of the best.
+    values: sic.filter.ValueNumbers = sic.filter.ValueNumbers.none()
+    /// The values of the best documents so far, or `GAP`.
+    held: Vec<u64> = []
+    known: Set<u64> = Set.new<u64>()
+    /// The values whose best document only one that is nothing but the words can better, and those that none can. Nothing else with one of
+    /// them has to be read.
+    settled: sic.filter.Seen = sic.filter.Seen.none()
+    best: sic.filter.Seen = sic.filter.Seen.none()
+}
+
+/// Which of the best documents has this value.
+fn Kinds.holder(x: Kinds, value: u64) -> Option<u64> {
+    if value != GAP && x.known.contains(value) { .Some(x.held.index_of(value) ?? 0) } else { .None }
+}
+
+/// Adds a document if it's among the first `k` and the first of its value, which is `GAP` if it has none.
+fn Kinds.offer<S: ?Discard + Source>(mut x: Kinds, s: S, order: [str], mut best: Vec<Candidate>, k: u64, c: Candidate, value: u64) {
+    if !x.follow { offer(s, order, MOST_RULES, mut best, k, c); return }
+    let full = best.len() == k
+    if full && !before(s, order, MOST_RULES, c, best[k - 1]) {
+        if c.costs == best[k - 1].costs { x.equal.push(c.doc) }
+        return
+    }
+    let i = x.holder(value) ?? best.len()
+    if i < best.len() && !before(s, order, MOST_RULES, c, best[i]) { return }
+    let last = if full { best[k - 1] } else { c }
+    let other = i == best.len()
+    if other && full { i = k - 1 }
+    if i < best.len() { let _ = try best.remove(i); let _ = x.known.remove(x.held[i]); let _ = try x.held.remove(i) }
+    if value != GAP { let _ = x.known.insert(value) }
+    let (at, to) = (0u64, best.len())
+    while at < to {
+        let middle = (at + to) / 2
+        if before(s, order, MOST_RULES, c, best[middle]) { to = middle } else { at = middle + 1 }
+    }
+    let _ = try best.insert(at, c)
+    let _ = try x.held.insert(at, value)
+    if !full { return }
+    if best[k - 1].costs != last.costs { x.equal.clear() } else if other { x.equal.push(last.doc) }
+}
+
+/// The same for many at once, which it leaves empty. See [[offer_all]].
+fn Kinds.offer_all<S: ?Discard + Source>(mut x: Kinds, s: S, disk: sic.index.Snapshot, order: [str], sort: u64, mut best: Vec<Candidate>, k: u64, mut some: Vec<Candidate>) {
+    if !x.follow { offer_all(s, order, sort, mut best, k, mut some); return }
+    if some.is_empty() { return }
+    let (added, full) = (some.len(), best.len() == k)
+    let all = std.mem.replace(mut some, [])
+    all.append_move(std.mem.replace(mut best, []))
+    let (first, last) = in_turn(s, order, sort, mut all, full, true)
+    let (met, held, after, edge) = (Set.new<u64>(), std.mem.replace(mut x.held, []), Vec.new<u32>(), last)
+    for (cost, at) in first {
+        let j = at & 0xffff_ffff
+        if best.len() == k {
+            if cost != edge { break }
+            after.push(all[j].doc)
+            continue
+        }
+        // The values of those that were there are known.
+        let value = if j >= added { held[j - added] } else { x.values.of(disk, all[j].doc) ?? GAP }
+        if value != GAP && !met.insert(value) { continue }
+        best.push(all[j])
+        x.held.push(value)
+        edge = cost
+    }
+    if full && edge == last { x.equal.append_move(move after) } else { x.equal = move after }
+}
+
+/// Puts what was gathered in its place. See [[Top.settle]].
+fn Kinds.settle<S: ?Discard + Source>(mut x: Kinds, s: S, disk: sic.index.Snapshot, order: [str], sort: u64, mut top: Top, k: u64) {
+    if !top.more.is_empty() { x.offer_all(s, disk, order, sort, mut top.best, k, mut top.more) }
+}
+
+fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, details: [Detail], k: u64, whole: Option<view Group>, mut kinds: Kinds) -> Option<Top> {
     let taken = group.ways[0].path
     // Then no rule has told apart yet how many typos a word has, though it may be known to be exact.
     let open = job.plan.terms.len() != 0 && !taken.list().is_empty() && taken.modes.all({ mode => mode < 2 })
@@ -625,7 +854,7 @@ fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     let near = p.terms.len() > 1 && start < job.order.len() && job.order[start] == "proximity"
     let pairs = Pairs { used: Set.new<u64>() }
     if p.sees_late(settings, q, job.order, start) { return .None }
-    if p.needs_visible(settings, q) { let _ = pairs.see(s, p, settings, q, p.visible(disk, settings, q, whole ?? group, job.start), job.start) }
+    if p.needs_visible(settings, q) { let (visible, there) = p.visible(disk, settings, q, whole ?? group, job.start); let _ = pairs.see(s, p, settings, q, move visible, there, job.start) }
     // Pages are filled as if all of them were left to the end. That's so where each has the only form of a word.
     let words = if near { [key >> 32 for key in pairs.fleeting(p, graph)] } else { [] }
     let forms = words.len()
@@ -640,12 +869,23 @@ fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     let steps = 0u64
     let expired = false
     let rows = Places.of(disk)
-    let least = p.least(job.order, start, base.costs, literal, settings)
+    // Rules that came before have looked at other spellings, too.
+    let placed: Option<(u64, u64)> = if beginning(settings, job.order) is .Some((field, position)) && field >= start && position >= start { .Some((field, position)) } else { .None }
     // With `short` it's known that this doesn't happen, or not worth trying.
     // Once the page is full of documents whose best field has the only word that counts in its place, no other can get on it.
-    let best: Option<(u64, u64)> = if !short && p.terms.len() == 1 && p.terms[0].size == 1 && p.words.len() <= MANY && group.count > job.capacity { beginning(settings, job.order) } else { .None }
-    // Once one of the rules is decided, the way may have lost the spelling that decided it, and then others are as good.
-    if best is .Some(b) && std.num.min(b.0, b.1) < start { best = .None }
+    let best: Option<(u64, u64)> = if !kinds.short && p.terms.len() == 1 && p.terms[0].size == 1 && p.words.len() <= MANY && group.count > job.capacity { placed } else { .None }
+    // Later documents have to cost less than the last hit, and none can cost less than this.
+    let floor = p.least(settings, job.order, start, base, literal)
+    let (whole_rule, shortest) = (MOST_RULES, GAP)
+    if sort == MOST_RULES && !literal.words.is_empty() && settings.position {
+        for i in start..job.order.len() { if job.order[i] == "exactness" { whole_rule = i } }
+        for word in literal.words { if shortest == GAP || p.cursors[word].df() < p.cursors[shortest].df() { shortest = word } }
+    }
+    // A few rows may be enough to see that.
+    let stretch = if sort == MOST_RULES && group.count / 1024 > k { 64 * std.num.max(k, 1) } else { 65536 }
+    let done = false
+    let fields = WholeField { shortest }
+    let twin = Twin {}
     let parts: Vec<(u64, Vec<u64>)> = []
     let others = parts.clone()
     let begun = 0u64
@@ -657,18 +897,14 @@ fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         if best.is_some() {
             let first = p.first_words(disk, sic.index.Window.new(n), settings.fields[0], bits)
             for j in 0..bits.len() { bits[j] &= ~first[j]; begun += first[j].popcount() }
-            // The page may be full long before the end of the first window.
-            let (ends, from): (Vec<u64>, u64) = (if parts.is_empty() && sort == MOST_RULES { [64, 256, 1024] } else { [1024] }, 0)
-            for to in ends {
-                parts.push((n, [if j < from || j >= to { 0u64 } else { first[j] } for j in 0..1024]))
-                from = to
-            }
+            parts.push((n, move first))
         }
         others.push((n, move bits))
     }
-    if best.is_none() && p.cursors.any({ c => c.many() }) { others = several(move others, job.stretch) }
+    if best.is_none() && p.cursors.any({ c => c.many() }) { others = several(move others, job.stretch); stretch = 65536 }
     let full = parts.len()
     parts.append_move(move others)
+    let room = sic.filter.Room.new()
     // The words before a beginning with thousands of lists. With a page of neighbours most documents are ruled out by these alone.
     let tail = p.extension()
     let earlier = path
@@ -677,90 +913,153 @@ fn Search.nearest<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         earlier.terms[p.terms[p.terms.len() - 1].first] = 0
     } else { tail = GAP }
     // Whether a page of neighbours in the best field also says how far words may be from their places.
-    let placed = near && q.fields.is_none() && start + 2 < job.order.len() && job.order[start + 1] == "attributeRank" && job.order[start + 2] == "wordPosition" &&
+    let in_place = near && q.fields.is_none() && start + 2 < job.order.len() && job.order[start + 1] == "attributeRank" && job.order[start + 2] == "wordPosition" &&
         !settings.fields.is_empty() && settings.weight(0) == 0 && (settings.fields.len() == 1 || settings.weight(1) != 0)
     // Those that are left wait for more, so that the lists are gone through less often.
     let waiting: Vec<u64> = []
     let from = 0u64
     for i in 0..parts.len() {
         if i == full && best.is_some() {
-            top.settle(s, job.order, sort, k)
+            kinds.settle(s, disk, job.order, sort, mut top, k)
             // Others may have fewer typos if those count before a word's place.
             if top.begins(k, best) && (typo == MOST_RULES || top.best[k - 1].costs[typo] == 0) { break }
         }
-        // Behind these documents none is better, and of equal ones the first counts. Those that cost nothing all come in the first parts.
-        if sort == MOST_RULES && top.best.len() == k && top.best[k - 1].costs == least { break }
-        let (n, bits) = parts[i].clone()
-        if bits.all({ b => b == 0 }) && waiting.is_empty() { continue }
-        if expired || settings.over(job.start) { break }
-        let w = sic.index.Window { start: (n << 16).to_u32(), end: (n << 16) + bits.len() * 64 }
-        if k < LARGE_PAGE { top.settle(s, job.order, sort, k) }
-        let price = if placed && top.best.len() == k && top.best[k - 1].costs[start] == 0 && top.best[k - 1].costs[start + 1] == 0 { top.best[k - 1].costs[start + 2].to_u64() } else { GAP }
-        // Only what they're sorted by still counts if the page can't be better by the rules before it.
-        if sort != MOST_RULES && top.best.len() == k && top.best[k - 1].costs[start..sort] == least[start..sort] { no_later(s, job.order[sort], top.best[k - 1].doc, w, mut bits) }
-        if tail != GAP && top.best.len() == k && (p.terms.len() > 2 || price != GAP) {
-            if !rows.read(p, disk, w, bits, true, tail, { => settings.over(job.start) }) { break }
-            let some = rows.nearer(p, [earlier], bits, price)
-            let before = row_count(bits)
-            bits = Vec.filled<u64>(bits.len(), 0)
-            for cost in 0..std.num.min(some.len(), top.best[k - 1].costs[start].to_u64() + 1) { for j in 0..some[cost].len() { bits[j] |= some[cost][j] } }
-            // Reading the other words twice doesn't pay where they rule out little.
-            if row_count(bits) * 2 > before { tail = GAP }
-            if waiting.is_empty() { from = n }
-            while waiting.len() < (n - from) * 1024 { waiting.push(0) }
-            waiting.append_move(move bits)
-            if tail != GAP && i + 1 != parts.len() && waiting.len() < 256 * 1024 && row_count(waiting) < 4096 { continue }
-            n = from
-            bits = std.mem.replace(mut waiting, [])
-            if bits.all({ b => b == 0 }) { continue }
-            w = sic.index.Window { start: (n << 16).to_u32(), end: (n << 16) + bits.len() * 64 }
-        }
-        if !rows.read(p, disk, w, bits, near, GAP, { => settings.over(job.start) }) { break }
-        let nearer: Vec<Vec<u64>> = if near { rows.nearer(p, graph.paths, bits, price) } else { [bits.clone()] }
-        for cost in 0..nearer.len() {
-            if nearer[cost].is_empty() { continue }
-            if k < LARGE_PAGE { top.settle(s, job.order, sort, k) }
-            if near && top.best.len() == k && top.best[k - 1].costs[start].to_u64() < cost { break }
-            rows.each(p, disk, w, nearer[cost], near) { mut d =>
-                if expired || settings.due(s, job.start, mut steps) { expired = true; return }
-                d.match_terms(p, settings, q)
-                let c = base
-                c.doc = d.id
-                let tied = top.best.len() == k
-                let (way, exact) = (graph.clone(), literal.clone())
-                for i in start..job.order.len() {
-                    if i == sort { tied = false }
-                    let win = evaluate(s, settings, q, p, way, d, job.order[i], exact, pairs)
-                    // Then the rule leaves it out.
-                    if win.cost >= base.maxima[i].to_u64() { return }
-                    let cost = win.cost.to_u32()
-                    if tied && cost > top.best[k - 1].costs[i] { return }
-                    if tied && cost < top.best[k - 1].costs[i] { tied = false }
-                    c.costs[i] = cost
-                    if i == typo { way.paths[0] = win.path; exact = way.literal(p) }
+        if done || expired { break }
+        let (n, rest) = parts[i].clone()
+        let more = true
+        while more {
+            if done || expired || settings.over(job.start) { break }
+            let bits = std.mem.replace(mut rest, [])
+            if stretch < 65536 { rest = part(mut bits, stretch); stretch *= 4 }
+            more = rest.any({ b => b != 0 })
+            let w = sic.index.Window { start: (n << 16).to_u32(), end: (n << 16) + bits.len() * 64 }
+            // Putting a few in their place takes as long as a whole page.
+            if (k < LARGE_PAGE || kinds.follow) && top.more.len() >= k / 8 { kinds.settle(s, disk, job.order, sort, mut top, k) }
+            // Only what they're sorted by still counts if the page can't be better by the rules before it.
+            if sort != MOST_RULES && top.best.len() == k && k > 0 && top.best[k - 1].costs[start..sort] == floor[start..sort] { no_later(s, job.order[sort], top.best[k - 1].doc, w, mut bits) }
+            if sort == MOST_RULES && k > 0 && top.best.len() == k {
+                let last = top.best[k - 1]
+                let whole = if kinds.follow { whole_rule != MOST_RULES && last.costs == floor } else { last.needs_whole(start, whole_rule, job.order.len(), floor) }
+                if whole { literal.only_whole(p, disk, w, mut fields, false, mut bits) }
+                else if placed is .Some((field, position)) && best.is_none() && q.fields.is_none() { p.only_placed(disk, w, settings.fields[0], last, floor, start, field, position, job.order.len(), mut bits, kinds.follow) }
+            }
+            // Of equals the first is the best. All others come later or don't have the only word that counts in its place.
+            if !kinds.settled.docs.is_empty() && bits.any({ b => b != 0 }) {
+                let others = bits.clone()
+                kinds.settled.strike(disk, w, mut room, mut others)
+                for j in 0..bits.len() { bits[j] &= ~others[j] }
+                if whole_rule == MOST_RULES { bits.clear() } else if bits.any({ b => b != 0 }) {
+                    literal.only_whole(p, disk, w, mut fields, false, mut bits)
+                    kinds.best.strike(disk, w, mut room, mut bits)
                 }
-                if sort == MOST_RULES || k >= LARGE_PAGE { top.offer(s, job.order, sort, k, c); return }
-                top.more.push(c)
-                if top.more.len() == 4096 { top.settle(s, job.order, sort, k) }
+                for j in 0..bits.len() { others[j] |= bits[j] }
+                bits = move others
+            }
+            if bits.all({ b => b == 0 }) && (more || waiting.is_empty() || i + 1 != parts.len()) { continue }
+            let price = if in_place && top.best.len() == k && top.best[k - 1].costs[start] == 0 && top.best[k - 1].costs[start + 1] == 0 { top.best[k - 1].costs[start + 2].to_u64() } else { GAP }
+            if tail != GAP && top.best.len() == k && (p.terms.len() > 2 || price != GAP) {
+                if !rows.read(p, disk, w, bits, true, tail, { => settings.over(job.start) }) { expired = true; break }
+                let some = rows.nearer(p, [earlier], bits, price)
+                let before = row_count(bits)
+                bits = Vec.filled<u64>(bits.len(), 0)
+                for cost in 0..std.num.min(some.len(), top.best[k - 1].costs[start].to_u64() + 1) { for j in 0..some[cost].len() { bits[j] |= some[cost][j] } }
+                // Reading the other words twice doesn't pay where they rule out little.
+                if row_count(bits) * 2 > before { tail = GAP }
+                if waiting.is_empty() { from = n }
+                while waiting.len() < (n - from) * 1024 { waiting.push(0) }
+                waiting.append_move(move bits)
+                if tail != GAP && i + 1 != parts.len() && waiting.len() < 256 * 1024 && row_count(waiting) < 4096 { continue }
+                bits = std.mem.replace(mut waiting, [])
+                if bits.all({ b => b == 0 }) { continue }
+                w = sic.index.Window { start: (from << 16).to_u32(), end: (from << 16) + bits.len() * 64 }
+            }
+            if !rows.read(p, disk, w, bits, near, GAP, { => settings.over(job.start) }) { expired = true; break }
+            let nearer: Vec<Vec<u64>> = if near { rows.nearer(p, graph.paths, bits, price) } else { [bits.clone()] }
+            for cost in 0..nearer.len() {
+                if nearer[cost].is_empty() { continue }
+                if (k < LARGE_PAGE || kinds.follow) && top.more.len() >= k / 8 { kinds.settle(s, disk, job.order, sort, mut top, k) }
+                if near && top.best.len() == k && top.best[k - 1].costs[start].to_u64() < cost { break }
+                rows.each(p, disk, w, nearer[cost], near) { mut d =>
+                    if done { return }
+                    if expired || settings.due(s, job.start, mut steps) { expired = true; return }
+                    let tied = top.best.len() == k
+                    if tied && !kinds.follow && whole_rule != MOST_RULES && top.best[k - 1].needs_whole(start, whole_rule, job.order.len(), floor) && !literal.may_fill(s, d, shortest) { return }
+                    let value = if kinds.follow && sort == MOST_RULES { kinds.values.of(disk, d.id) ?? GAP } else { GAP }
+                    let among = k
+                    if kinds.holder(value) is .Some(i) {
+                        // Then it only has to be better than the best one of its value.
+                        let held = top.best[i]
+                        if d.id > held.doc && (held.costs == floor || held.needs_whole(start, whole_rule, job.order.len(), floor) && !literal.may_fill(s, d, shortest)) { return }
+                        among = i + 1
+                    }
+                    if !twin.like(s, d, literal, settings, q) {
+                        d.match_terms(p, settings, q)
+                        let judged = job.judge(s, settings, q, p, graph, base, start, sort, d, literal, pairs, top.best, among, typo)
+                        // One like it can have another value.
+                        if judged.cost.is_none() && among < k { return }
+                        // Or the rules leave it out.
+                        if judged.cost is .Some(c) { for i in start..job.order.len() { if c.costs[i] >= base.maxima[i] { judged.cost = .None } } }
+                        twin.keep(mut d, judged)
+                    }
+                    let .Some(c) = twin.cost else { return }
+                    c.doc = d.id
+                    if sort == MOST_RULES || k >= LARGE_PAGE && !kinds.follow {
+                        if kinds.follow { kinds.offer(s, job.order, mut top.best, k, c, value) } else { top.offer(s, job.order, sort, k, c) }
+                        if value != GAP && (c.costs == floor || c.needs_whole(start, whole_rule, job.order.len(), floor)) {
+                            let _ = kinds.settled.add(disk, c.doc)
+                            if c.costs == floor { let _ = kinds.best.add(disk, c.doc) }
+                        }
+                        done = sort == MOST_RULES && !kinds.follow && top.best.len() == k && top.best[k - 1].costs == floor
+                        return
+                    }
+                    top.more.push(c)
+                    if top.more.len() == 4096 { kinds.settle(s, disk, job.order, sort, mut top, k) }
+                }
             }
         }
     }
-    top.settle(s, job.order, sort, k)
+    kinds.settle(s, disk, job.order, sort, mut top, k)
     rows.leave(disk)
     .Some(top)
 }
 
-// The least that the rules from `start` on can cost documents in which each term has one of these forms.
-fn Plan.least(p: Plan, order: [str], start: u64, costs: [u32; 16], literal: Literal, settings: Settings) -> [u32; 16] {
-    let out = costs
+// What a document costs at least by the rules from `start` on.
+fn Plan.least(p: Plan, settings: Settings, order: [str], start: u64, base: Candidate, literal: Literal) -> [u32; 16] {
+    let out = base.costs
     for i in start..order.len {
-        if order[i] == "exactness" && (literal.words.is_empty() || !settings.position) { out[i] = 2 }
         for t in p.terms {
             if order[i] == "proximity" { out[i] += (t.size - 1).to_u32() }
+            if order[i] == "wordPosition" { out[i] += position_cost(t, t.start).to_u32() }
             if order[i] == "exactWords" && !t.forms.any({ f => f.exact }) { out[i] += t.size.to_u32() }
         }
+        if order[i] == "exactness" && (literal.words.is_empty() || !settings.position) { out[i] = 2 }
     }
     out
+}
+
+// Leaves the documents that may cost less than the last hit. If that's as near and in as good a field as possible, each word with a
+// single spelling has to be in the best field, and in any field where it costs no more than the last hit's words together. With `same`
+// what costs as much stays as well.
+fn Plan.only_placed(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, best: u16, last: Candidate, floor: [u32], start: u64, field: u64, position: u64, end: u64, mut bits: Vec<u64>, same: bool = false) {
+    if position < start || field < start || field > position { return }
+    for i in start..position { if last.costs[i] != floor[i] { return } }
+    let room = last.costs[position] - floor[position]
+    // The last hit came earlier, so it stays ahead of its equals, unless those are asked for.
+    let equal = !same
+    for i in position + 1..end { if last.costs[i] != floor[i] { equal = false } }
+    if equal { if room == 0 { bits = Vec.filled<u64>(bits.len(), 0); return } else { room -= 1 } }
+    if room > 5 { return }
+    let (count, windows) = (row_count(bits), std.num.max(bits.len() / 1024, 1))
+    for t in p.terms {
+        if t.size != 1 || t.forms.len() != 1 { continue }
+        let word = GAP
+        for i in t.forms[0].words { if i != GAP { word = i; break } }
+        // Going through a long list for a few documents takes longer than reading them.
+        if word == GAP || p.cursors[word].df() / disk.windows() * windows > 8 * count { continue }
+        let some = p.cursors[word].starts_in(disk, w, best, (t.start + REACH[room.to_u64()]).to_u16())
+        for j in 0..bits.len() { bits[j] &= if j < some.len() { some[j] } else { 0 } }
+        if bits.all({ b => b == 0 }) { return }
+    }
 }
 
 // Leaves those of some documents that a rule doesn't sort behind this one.
@@ -803,24 +1102,28 @@ fn within(some: [u64], key: u64) -> bool {
     i < some.len && some[i] == key
 }
 
-// The forms that some of the documents have, as `Document.mark` finds them. Not all of them once time is up.
-// With `some` only which of these.
-fn Plan.visible(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, start: u64, some: [u64] = []) -> Set<u64> {
-    let out = Set.new<u64>()
+// The forms that some of the documents have, as `Document.mark` finds them, and the others with a word that one has anywhere, as far as
+// [[Pairs.see]] looks at them. Not all of them once time is up. With `some` only which of these.
+fn Plan.visible(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, start: u64, some: [u64] = []) -> (Set<u64>, Set<u64>) {
+    let (out, there) = (Set.new<u64>(), Set.new<u64>())
     let found = 0u64
+    let x = Slots.first(p)
     for n in 0..group.windows.len() {
         if group.windows[n].is_empty() { continue }
         if settings.over(start) || (some.len != 0 && found == some.len) { break }
-        let x = Slots.new(p, sic.index.Window.new(n))
+        x.next(n)
         for i in 0..p.terms.len() {
             for f in 0..p.terms[i].forms.len() {
                 if out.contains(pair_key(i, f)) || (some.len != 0 && !within(some, pair_key(i, f))) { continue }
                 let form: view Form = p.terms[i].forms[f]
-                if x.form(p, disk, settings, q, form, p.terms[i].size > 1 || form.edits > 0, group.windows[n]).any({ b => b != 0 }) { let _ = out.insert(pair_key(i, f)); found += 1 }
+                if x.form(p, disk, settings, q, form, p.terms[i].size > 1 || form.edits > 0, group.windows[n]).any({ b => b != 0 }) { let _ = out.insert(pair_key(i, f)); found += 1; continue }
+                if some.len != 0 || !settings.limits(q) || form.phrase || !p.leads(i) || there.contains(pair_key(i, f)) { continue }
+                let bits = p.cursors[form.words[0]].bitmap(disk, x.window)
+                for j in 0..1024 { if bits[j] & group.windows[n][j] != 0 { let _ = there.insert(pair_key(i, f)); break } }
             }
         }
     }
-    out
+    (out, there)
 }
 
 // Sorts rows by the least that proximity can cost them on any path. Positions are compared by their last six bits.
