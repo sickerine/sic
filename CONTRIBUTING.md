@@ -36,7 +36,7 @@ A program tells which it is with `--version`, in the first line of its log, and 
 Every three hours [nightly.yml](.github/workflows/nightly.yml) publishes the newest number whose checks passed. It tries each file with `conformance/shipped.py` before. Run by hand with `dry`, or on a branch, it does all of that and publishes nothing.
 
 - What the tags don't say goes into [notes.md](.github/nightly/notes.md): what's new, what got slower, known faults.
-- The last 14 downloads stay, and those with `kept` in their title: the last before the files changed gets that by itself.
+- The last 14 downloads stay, and those with `kept` in their title.
 
 ## What makes Blood code slow
 

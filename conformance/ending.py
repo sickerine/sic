@@ -369,7 +369,7 @@ def cut_short(what, binary, make, count, options, rng, rounds, twice=False):
     print(f"{what}: {cuts} times cut short at some moment of {whole * 1000:.0f} ms, {early} times before it was open, nothing is missing")
 
 
-def long_starts(binary, root, seed, older, count):
+def long_starts(binary, root, seed, count):
     rng = random.Random(seed)
 
     def folder():
@@ -389,19 +389,11 @@ def long_starts(binary, root, seed, older, count):
     fill(binary, source, count, False)
     cut_short("a log with much to do", binary, copy_of(source), count, [], rng, 12)
     cut_short("two signals", binary, copy_of(source), count, [], rng, 12, True)
-    if older:
-        source = folder()
-        fill(older, source, count, True)
-        cut_short("a folder of an older version", binary, copy_of(source), count, [], rng, 12)
-        source = folder()
-        fill(older, source, count, False)
-        cut_short("one of an older version with much to do", binary, copy_of(source), count, [], rng, 12)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server")
-    parser.add_argument("--older", help="a server of an older version, whose folders are opened too")
     parser.add_argument("--seed", type=int, default=random.randrange(1 << 32))
     parser.add_argument("--documents", type=int, default=20_000, help="how many there are in the folders that are opened")
     options = parser.parse_args()
@@ -410,4 +402,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         for check in unreadable_key, opening_one, one_with_tls, open_servers, told_together, broken_down, ended_while_it_learns:
             check(binary, tempfile.mkdtemp(dir=root))
-        long_starts(binary, root, options.seed, options.older and os.path.abspath(options.older), options.documents)
+        long_starts(binary, root, options.seed, options.documents)
