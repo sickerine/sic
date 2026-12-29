@@ -18,6 +18,8 @@ priv struct Plan {
     asked: u64 = 0
     at: u64 = 0
     what: u64 = 0
+    /// How long each of the tasks is when many are sent.
+    size: u64 = 50_000
     /// Whether they're at it, and whether it's done and nobody was told of an error.
     begun: bool = false
     done: bool = false
@@ -30,6 +32,8 @@ priv struct Plan {
     syncs: u64 = 0
     fails: u64 = 0
     until: u64 = 0
+    /// Whether the disk refuses every write.
+    full: bool = false
 }
 
 /// Whether nobody holds what a sync or a change of the catalog needs.
@@ -65,8 +69,9 @@ priv fn Ledger.meanwhile(l: Ledger, plan: Shared<Mutex<Plan>>, bytes: u64) needs
 
 priv fn Ledger.work(l: Ledger, plan: Shared<Mutex<Plan>>, kind: u64, free: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if kind == SEND || kind == SEND_MUCH {
+        let size: u64 = if kind == SEND { 10 } else { Shared.with_mutex(plan) { mut p => p.size } }
         for i in 0..if kind == SEND { 1u64 } else { 5 } {
-            let body: str = std.text.repeat("$i", if kind == SEND { 10 } else { 50_000 })
+            let body: str = std.text.repeat("$i", size)
             let (uid, n, _, _) = l.propose(.Some("sent meanwhile, $i"), std.bytes.of_str(body)) { _, _ => Job.Do { work: .Dump } }?
             Shared.with_mutex(plan) { mut p => p.sent.push((uid, n)) }
             if free {
@@ -140,6 +145,8 @@ priv layer Meanwhile(path: str, rewriting: Shared<Mutex<bool>>, turn: Shared<Mut
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         call(path, rewriting, turn, catalog, flusher, queue, crew, plan, bytes.len())
+        let full: bool = Shared.with_mutex(plan) { mut p => p.full }
+        if full { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
         std.sys.Fs.write_at(fd, at, bytes)?
     }
     ..
@@ -244,6 +251,9 @@ test "whatever comes while the log is written anew, and whenever, is in the new 
                 defer Ledger.close(move next)
                 let (now, then) = (l.told()?, next.told()?)
                 assert now.0 == then.0 && now.2 == then.2 && (done && what == DELETE || now.1 == then.1)
+                // Both could lack what was committed meanwhile. Only that has the number 3, and ending a task adds one more commit.
+                if done && what == COMMIT { assert now.1.contains(commit(3).to_str() ?? "?") }
+                if done && what == FINISH { assert now.1.len() > first.1.len() }
                 assert Shared.with_mutex(next.queue) { mut q => q.rows.len() } >= 5 + sent.len()
             }
             at += 1
@@ -251,21 +261,76 @@ test "whatever comes while the log is written anew, and whenever, is in the new 
     }
 }
 
+/// The most that may be read and written while nobody can send a task: a little is copied, and the old and the new log may each get
+/// a megabyte of zeros.
+priv const HELD: u64 = 3 * FEW + (2 << 20)
+
 test "nobody waits for more than a little of the log, however long it is and however much comes meanwhile" {
-    for tasks in [10u64, 400] {
-        let plan: Shared<Mutex<Plan>> = Shared.new_mutex(Plan { at: 40, what: SEND_MUCH })
-        defer Shared.release_mutex(move plan)
+    for (tasks, step) in [(10u64, 1u64), (300, 40)] {
+        let (at, moments, came) = (0u64, 1u64, 0u64)
+        while at <= moments {
+            let plan: Shared<Mutex<Plan>> = Shared.new_mutex(Plan { at, what: SEND_MUCH, size: 600_000 })
+            defer Shared.release_mutex(move plan)
+            provide { std.sys.MemFs, std.sys.Clock.Test } {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                l.send_long(tasks)?
+                let before = l.told()?
+                provide { Meanwhile(l.path, l.rewriting, l.turn, l.catalog, l.flusher, l.queue, l.crew, plan) } { l.rewrite()? }
+                let (held, sent): (u64, u64) = Shared.with_mutex(plan) { mut p =>
+                    if at == 0 { moments = p.asked }
+                    (p.held, p.sent.len())
+                }
+                assert held > 0 && held <= HELD && (sent == 0 || sent == 5)
+                if sent == 5 { came += 1 }
+                assert l.told(tasks.to_u32())?.0.len() == before.0.len()
+            }
+            at += step
+        }
+        assert came > moments / step / 2
+    }
+}
+
+/// Tasks that are left, with 10 kB each.
+priv fn Ledger.send_long(l: Ledger, tasks: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let body: str = std.text.repeat("1", 10_000)
+    for _ in 0..tasks { let _ = l.add(.None, std.bytes.of_str(body)) { _, _ => Job.Do { work: .Dump } }? }
+}
+
+test "nobody waits longer either if the last try to write the log anew failed" {
+    let failed = 0u64
+    for fails in 1u64..9 {
+        let first: Shared<Mutex<Plan>> = Shared.new_mutex(Plan { fails, until: fails + 1 })
+        defer Shared.release_mutex(move first)
+        let second: Shared<Mutex<Plan>> = Shared.new_mutex(Plan {})
+        defer Shared.release_mutex(move second)
         provide { std.sys.MemFs, std.sys.Clock.Test } {
             let l = Ledger.open("/log")?
             defer Ledger.close(move l)
-            let body: str = std.text.repeat("1", 10_000)
-            for _ in 0..tasks { let _ = l.add(.None, std.bytes.of_str(body)) { _, _ => Job.Do { work: .Dump } }? }
-            let before = l.told()?
+            l.send_long(300)?
+            let result = provide { Meanwhile(l.path, l.rewriting, l.turn, l.catalog, l.flusher, l.queue, l.crew, first) } { try l.rewrite() }
+            if result is .Err(_) { failed += 1 }
+            provide { Meanwhile(l.path, l.rewriting, l.turn, l.catalog, l.flusher, l.queue, l.crew, second) } { l.rewrite()? }
+            let held: u64 = Shared.with_mutex(second) { mut p => p.held }
+            assert held > 0 && held <= HELD
+        }
+    }
+    assert failed > 2
+}
+
+test "a log that has nothing yet keeps its mark when it's written anew, even if the disk takes nothing" {
+    for full in [false, true] {
+        let plan: Shared<Mutex<Plan>> = Shared.new_mutex(Plan { full })
+        defer Shared.release_mutex(move plan)
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let l = Ledger.open("/log", [], 0, 12345)?
+            defer Ledger.close(move l)
             provide { Meanwhile(l.path, l.rewriting, l.turn, l.catalog, l.flusher, l.queue, l.crew, plan) } { l.rewrite()? }
-            let (held, sent): (u64, u64) = Shared.with_mutex(plan) { mut p => (p.held, p.sent.len()) }
-            // It's read once and written once, with a megabyte of zeros at most.
-            assert sent == 5 && held > 0 && held <= 3 * FEW + (1 << 20)
-            assert l.told(tasks.to_u32())?.0.len() == before.0.len()
+            assert Shared.with_mutex(l.queue) { mut q => q.log.mark } == 12345
+            let _ = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+            let next = Ledger.open("/log")?
+            defer Ledger.close(move next)
+            assert next.told()? == l.told()? && Shared.with_mutex(next.queue) { mut q => q.log.mark } == 12345
         }
     }
 }
@@ -368,6 +433,8 @@ test "if the last step fails while the log is written anew, the next try leaves 
                     let result = provide { Meanwhile(l.path, l.rewriting, l.turn, l.catalog, l.flusher, l.queue, l.crew, plan) } { try l.rewrite() }
                     if result is .Err(_) { failed += 1 }
                     l.rewrite()?
+                    // Not every power cut takes what isn't safe, so this asks for it too.
+                    assert Shared.with_mutex(l.queue) { mut q => q.log.pending().is_empty() }
                     l.told()?
                 }
                 std.sim.Disk.crash(rng.next())
@@ -449,10 +516,14 @@ test "how long the log was is forgotten before a shorter one takes its place, an
         // While somebody writes it anew, neither a batch nor the end of the server notes a length.
         Shared.with_mutex(e.busy) { mut b => b.rewrites += 1 }
         let _ = e.note([])?
+        // The end is only noted while the worker sleeps.
+        assert Shared.with_mutex(e.shelf) { mut s => s.fall_asleep(s.opened) && s.is_settled() }
         e.note_stop()
         let a = e.options.last_attempt()
         assert a.safe == 0 && a.stopped == 0
         Shared.with_mutex(e.busy) { mut b => b.rewrites -= 1 }
+        e.note_stop()
+        assert e.options.last_attempt().stopped == e.ledger.size().0
         let _ = e.note([])?
         assert e.options.last_attempt().safe > 0
         // That's so again after a try that fails.
