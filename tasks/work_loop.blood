@@ -21,6 +21,7 @@ fn Result.failed(mut r: Result, uid: u32, move details: Option<std.json.Value>, 
 
 /// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes.
 pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let tried = false
     loop {
         let over: bool = Shared.with_mutex(e.busy) { mut b =>
             b.called_off = b.over
@@ -47,8 +48,7 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
             bell.with { f =>
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
                 e.tidy_up(f, room)
-                let _ = f.wait_timeout(if e.crowded() { AGAIN } else { 3_600_000_000_000 })
-                Shared.with_mutex(e.shelf) { mut s => s.asleep = false }
+                tried = e.sleep(f, room, tried)
             }
         }
         Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
@@ -66,6 +66,37 @@ fn Engine.tidy_up(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool) needs
         // An index whose files have to be written again is opened for it each time, so a disk that's ill would never let this end.
         if bell.is_set() || (Shared.with_mutex(e.shelf) { mut s => s.fall_asleep(opened) }) || e.crowded() { return }
     }
+}
+
+/// How many nanoseconds a pause must last for each byte that's copied to put a small index into one segment. However small uploads
+/// come, that's 8.6 GB a day at most.
+priv const FOR_A_BYTE: u64 = 10_000
+
+/// Waits for something to do. If nothing comes for long enough, small indexes are put into one segment each, but not if that was
+/// `tried` in this pause, for one that's damaged stays as it is. Returns whether it was.
+fn Engine.sleep(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, tried: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let left: u64 = if tried || e.crowded() { 0 } else { e.unmerged_bytes() }
+    let quiet = !bell.wait_timeout(if left > 0 { left.saturating_mul(FOR_A_BYTE) } else if e.crowded() { AGAIN } else { 3_600_000_000_000 })
+    Shared.with_mutex(e.shelf) { mut s => s.asleep = false }
+    if quiet && left > 0 { e.rest(bell, room, true, true) }
+    // Without room there's another try in a while.
+    quiet && (tried || left > 0 && !e.crowded())
+}
+
+/// The bytes of the segments that are still to be merged, of all open indexes.
+fn Engine.unmerged_bytes(e: Engine) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let bytes = 0u64
+    let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
+    for dir in open {
+        let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
+        if move held is .Some(store) {
+            defer sic.index.Store.close(move store)
+            let snap = store.snapshot() ?? continue
+            bytes += snap.unmerged(e.options.memory, e.options.broke_down)
+            sic.index.Snapshot.close(move snap)
+        }
+    }
+    bytes
 }
 
 /// Gives a batch up that failed on the way, for it to be done again. One that's only to be written down isn't.
@@ -86,7 +117,7 @@ priv fn Engine.crowded(e: Engine) -> bool needs { std.sys.Clock } {
 
 // The queue is empty and the last batch is durable. An enqueue or shutdown
 // rings the same bell that wakes the worker from its wait.
-fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, large: bool = true) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, large: bool = true, whole: bool = false) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let open = Shared.with_mutex(e.shelf) { mut s => s.numbers() }
     for dir in open {
         if bell.is_set() { return }
@@ -98,7 +129,7 @@ fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, large: b
         let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
         if move held is .Some(store) {
             defer sic.index.Store.close(move store)
-            if (try e.merge(store, dir, if large { e.options.memory } else { std.num.min(LITTLE, e.options.memory) }, bell, room, large)) is .Err(x) { std.Log.error("Merging segments: ${x.message}") }
+            if (try e.merge(store, dir, if large { e.options.memory } else { std.num.min(LITTLE, e.options.memory) }, bell, room, large, false, whole)) is .Err(x) { std.Log.error("Merging segments: ${x.message}") }
         }
     }
     if !bell.is_set() {
@@ -140,15 +171,15 @@ fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.C
 
 /// Merges segments until there's nothing more to merge, no room for it, or something else to do. Asking for room may take
 /// a model that's learned anew, so after a no there's a pause. Full segments are only merged once more if it's `idle`, and
-/// while `more` large batches come each record is copied as seldom as possible.
-priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, idle: bool, more: bool = false)
+/// while `more` large batches come each record is copied as seldom as possible. With `whole` a small index ends up in one.
+priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, idle: bool, more: bool = false, whole: bool = false)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     if e.crowded() { return }
     let mark = e.desk.set(dir)
     defer mark.clear()
     loop {
         let began: u64 = std.sys.Clock.now()
-        let changed = store.merge_with_room(memory, bell, { bytes => e.asks(bytes, room) }, e.options.broke_down, idle, more) catch {
+        let changed = store.merge_with_room(memory, bell, { bytes => e.asks(bytes, room) }, e.options.broke_down, idle, more, whole) catch {
             x => {
                 e.found(dir, from_index(x))
                 fail from_index(x)

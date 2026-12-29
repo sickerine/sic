@@ -39,6 +39,8 @@ store. A snapshot and its segment views must stay together with any cursors made
   merges a group of segments. Pass a `std.sync.WaitFlag` as the second argument to
   interrupt the merge when a write arrives. It returns false if interrupted or no
   group can merge. Document numbers and old snapshots stay valid.
+  An index of up to 100,000 documents ends up in one segment if there's memory for it. That copies all of it, so
+  `merge_with_room` can leave it out in short pauses. In others no segment stays before a larger one.
   After ninefold growth, training samples live rows across every segment
   once the new sample fits at least four times as many rows as the last one.
   A sample has at most 200,000 rows, so after one of more than 50,000 it doesn't learn again, however large the store gets.
