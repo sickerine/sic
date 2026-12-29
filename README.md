@@ -52,7 +52,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s. The machine's clock ran fast that day, so these times are up to 6% too long.
 
-**100 million papers** of Semantic Scholar, with title, year, fields, citations and, where there is one, abstract, on 18 cores and 64 GB with sic nightly.16. They loaded in 32 minutes with 1.9 GB of memory and take 42.5 GB on the disk. A version of two days before took only 27 minutes, and we're finding out why. Each question was asked for the first time, by one client, and the goal is less than 50 ms for each kind:
+**100 million papers** of Semantic Scholar, with title, year, fields, citations and, where there is one, abstract, on 18 cores and 64 GB with sic nightly.16. They loaded in 32 minutes with 1.9 GB of memory. For 6 minutes after that sic merged files, with up to 4.5 GB of memory at a limit of 4 GiB. At rest they take 42.5 GB on the disk, and for a while it was 74 GB. A version of two days before took only 27 minutes, and we're finding out why. Each question was asked for the first time, by one client, and the goal is less than 50 ms for each kind:
 
 | 100 million papers | typical | 95 of 100 take less |
 |---|---:|---:|
