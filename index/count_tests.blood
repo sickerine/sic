@@ -99,6 +99,66 @@ test "a later title keeps its positions and word count through gaps, long spans 
     }
 }
 
+/// The fields, words and places of all rows.
+priv fn all_counts(s: Snapshot) -> Vec<Vec<(u16, u32, u32)>> {
+    let rows: Vec<Vec<(u16, u32, u32)>> = []
+    for n in 0..s.segments() {
+        let segment = s.segment(n)
+        for i in 0..segment.docs {
+            let row: Vec<(u16, u32, u32)> = []
+            segment.each_count(i) { field, words, span => row.push((field, words, span)) }
+            rows.push(move row)
+        }
+    }
+    rows
+}
+
+test "rows keep their words and places when segments with one searchable field are joined" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let id = 0u64
+        for part in 0..3 {
+            let b = Batch.new()
+            if part == 0 { b.settings = .Some(Settings { searchable: ["title"], stop_words: ["and"] }) }
+            for _ in 0..128 + r.below(32) {
+                b.put(if r.below(5) == 0 { "{\"id\":$id}" } else { "{\"id\":$id,\"title\":\"head ${"and ".repeat(r.below(300))}tail\"}" })
+                id += 1
+            }
+            let _ = store.write(b, 8 << 20)?
+        }
+        let old = store.snapshot()?
+        defer Snapshot.close(move old)
+        let before = all_counts(old)
+        assert before.len() == id
+        assert store.merge(16 << 20)?
+        let now = store.snapshot()?
+        defer Snapshot.close(move now)
+        assert now.segments() < old.segments() && all_counts(now) == before
+    }
+}
+
+/// Collects the counts of a segment's row.
+fn WordWriter.copy_counts(mut w: WordWriter, s: Segment, local: u32) {
+    let (bytes, row): (std.bytes.Bytes, Vec<Count>) = (std.bytes.Bytes.new(), [])
+    s.each_count(local) { field, words, span =>
+        write_count(mut bytes, field, words, span)
+        row.push(Count { field, words, span })
+    }
+    w.row(bytes)
+    w.note(row)
+}
+
+/// Writes the counts in rows, also where they could be in columns.
+fn WordWriter.only_rows(mut w: WordWriter, mut out: std.bytes.Bytes) -> u64 {
+    let (rows, at) = (std.mem.take(mut w.rows), (0u64, 0u64))
+    let made = Draft { bytes: std.mem.replace(mut out, std.bytes.Bytes.new()), chunk: std.u64.MAX }
+    let table = w.count_rows(rows.lengths.len(), mut made, { i, mut row => rows.get(mut at, i, mut row); true }, { _ => true }) ?? 0
+    out = std.mem.replace(mut made.bytes, std.bytes.Bytes.new())
+    table
+}
+
 priv struct Counted { field: u16, words: u32, span: u32 }
 
 test "every row's fields come back from columns and rows, with their places, words and spans" (seed: u64) {
@@ -113,7 +173,7 @@ test "every row's fields come back from columns and rows, with their places, wor
         let w = WordWriter.new()
         w.prefixes.planes = 3
         w.prefixes.field = primary
-        w.fields = fields.clone()
+        w.order = FieldOrder.new(fields)
         let limits = [1u64, 2, 9, 254, 255, 256, 70_000]
         let most = limits[r.below(limits.len())]
         let apart = false
@@ -136,6 +196,7 @@ test "every row's fields come back from columns and rows, with their places, wor
             let words = 0u32
             for x in row { write_count(mut bytes, x.field, x.words, x.span); words += x.words }
             w.row(bytes)
+            w.note([Count { field: x.field, words: x.words, span: x.span } for x in row])
             w.stats.add(words)
             rows.push(row)
         }
@@ -164,7 +225,7 @@ test "every row's fields come back from columns and rows, with their places, wor
                 for i in 0..count { copy.copy_counts(s, i) }
                 let next = std.bytes.Bytes.new()
                 copy.prefixes.finish(mut next)
-                let lengths = copy.count_rows(0, mut next)
+                let lengths = copy.only_rows(mut next)
                 let end = next.len()
                 copy.lexicon.finish(0, lengths, end, end, mut next)
                 written = next
@@ -172,6 +233,7 @@ test "every row's fields come back from columns and rows, with their places, wor
             }
             check_words(written, count)?
             let s = piece.view_words(written) ?? fail damaged("word counts")
+            let (held, same): (CountBlock, Vec<Count>) = (CountBlock {}, [])
             for i in 0..rows.len() {
                 let (n, at) = (0u64, 0u32)
                 let row: view Vec<Counted> = rows[i]
@@ -180,6 +242,11 @@ test "every row's fields come back from columns and rows, with their places, wor
                     n += 1
                 }
                 assert n == row.len()
+                // The place after a long first field has its span, so a bit for its words would be read as something else.
+                if s.layout.spans != 0 && s.first_span(i.to_u32()) == 255 { assert !s.has_count(i.to_u32()) }
+                if !held.get(i.to_u32(), mut same) { s.get_counts(i.to_u32(), mut held, mut same) }
+                assert same.len() == row.len()
+                for k in 0..row.len() { assert same[k].field == row[k].field && same[k].words == row[k].words && same[k].span == row[k].span }
                 for field in fields {
                     let expected = 0u32
                     for x in row { if x.field == field { expected = x.words } }
@@ -192,6 +259,17 @@ test "every row's fields come back from columns and rows, with their places, wor
                     }
                 }
                 assert !row.is_empty() || !s.has_length(i.to_u32(), 1)
+                let (starts, sizes): (Vec<u32>, Vec<u32>) = ([], [])
+                s.borders(i.to_u32(), std.u32.MAX, mut starts, mut sizes)
+                assert sizes.is_empty() || sizes == [x.words for x in row]
+                let some: Vec<u32> = []
+                s.borders(i.to_u32(), if row.is_empty() { 0 } else { row[0].span }, mut some, mut sizes)
+                assert some == starts[..some.len()] && (row.len() < 2 || some.len() > 1)
+                let sum = 0u32
+                for f in 0..row.len() {
+                    assert f >= starts.len() || starts[f] == sum
+                    sum += row[f].span
+                }
                 if !row.is_empty() && row[0].field == primary { assert s.first_length(i.to_u32()) == row[0].span }
                 for x in row {
                     for place in [0u32, r.below(x.span.to_u64()).to_u32(), x.span - 1] {
