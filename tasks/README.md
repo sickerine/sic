@@ -148,6 +148,7 @@ they stop, and its segments are merged meanwhile.
 
 A load may bring no pauses at all. An index that has nine times as many documents as when it last learned then learns between two
 large tasks, which can take ten seconds. It only does so after one that made it grow, by at least half as many documents as the task wrote.
+Up to 100,000 documents are then written anew with what it has learned, all in one segment.
 Changes to documents that are there, such as prices, don't wait for it.
 
 ## Webhooks and exports
