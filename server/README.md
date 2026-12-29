@@ -139,7 +139,9 @@ That's also why indexing goes over its budget: a load of 10.3 million papers wit
 16 threads, one run).
 
 Where Linux gives huge pages to all memory (`always` in `/sys/kernel/mm/transparent_hugepage/enabled`), a thread can take 2 MB more:
-its stack of 28 KB gets a whole one. With `madvise` only programs that ask get any, and sic doesn't.
+its stack of 28 KB gets a whole one. With `madvise` only programs that ask get any, and sic doesn't. Set it before sic starts:
+`echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled`. That's for all programs of the machine, until it's started again
+([Linux tells more](https://docs.kernel.org/admin-guide/mm/transhuge.html)). Or take 2 MB for each thread off `--max-indexing-memory`.
 
 ## Adding things
 
