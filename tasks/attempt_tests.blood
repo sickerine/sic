@@ -1,0 +1,287 @@
+namespace sic.tasks
+
+/// How often each task that's open was begun in vain, as this process knows it.
+priv fn begun_in_vain(e: Engine, uid: u32) -> u64 {
+    Shared.with_mutex(e.busy) { mut b =>
+        let times: u64 = 0
+        // Never in two of them.
+        for x in b.attempt.begun { if in_runs(x.tasks, uid) { assert times == 0; times = x.times } }
+        times
+    }
+}
+
+/// Ends the server, in order or not, and starts another.
+priv fn next_life(mut e: Engine, in_order: bool, broke_down: bool = false) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    if in_order { e.stop() }
+    let options = e.options.clone()
+    options.broke_down = broke_down
+    let next = Engine.open(options)?
+    std.mem.swap(mut next, mut e)
+    Engine.close(move next)
+}
+
+test "only tasks begun in vain through their own fault fail, and none for an end in order or for others" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data", snapshots: "/files" })?
+        defer Engine.close(move e)
+        // What each task does to the server, how often it was begun in vain, how often of these alone, and with how many breakdowns.
+        let (breaks, kills): (Vec<bool>, Vec<bool>) = ([], [])
+        let (vain, alone, deaths): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+        // The batch that the server broke down with last, if no other came after it, and the tasks of those that this happened to twice.
+        let (broken, apart): (Vec<u32>, Vec<u32>) = ([], [])
+        let left: u64 = 1 + rng.below(14)
+        let over: bool = false
+        while !over {
+            while left > 0 && (vain.is_empty() || rng.below(3) == 0) {
+                left -= 1
+                // Snapshots go before all others that wait.
+                let work: Work = if rng.below(6) == 0 { .Snapshot } else { .Configure { index: ["a", "b", "c"][rng.below(3)].clone(), settings: object_of([("sortableAttributes", texts(["a"]))]), reset: false, new_index: true } }
+                let _ = e.enqueue(work, .None)?
+                let what: u64 = rng.below(8)
+                breaks.push(what == 0)
+                kills.push(what == 1)
+                vain.push(0)
+                alone.push(0)
+                deaths.push(0)
+            }
+            let found: Option<Group> = e.next_group()?
+            over = found is .None && left == 0
+            let .Some(g) = found else { continue }
+            let one: bool = g.uids.len() == 1
+            // Whoever has seen three ends is alone from then on, or two breakdowns of the same batch. Nobody is without a reason.
+            assert one || !g.uids.any({ u => vain[u] >= 3 || apart.contains(u) })
+            if broken != g.uids { broken = [] }
+            let open: Vec<u32> = Shared.with_mutex(e.ledger.queue) { mut q => q.open.clone() }
+            assert if e.at_a_time() is .None { !open.any({ u => vain[u] >= 3 || apart.contains(u) }) } else { open.any({ u => vain[u] >= 3 || deaths[u] >= 1 }) }
+            let (breaking, killing): (bool, bool) = (g.uids.any({ u => breaks[u] }), g.uids.any({ u => kills[u] }))
+            let deadly: bool = breaking || killing
+            // Somebody else also ends the server now and then, but not five times during the same task.
+            let how: u64 = rng.below(9)
+            let other: bool = how == 0 && g.uids.all({ u => vain[u] < 5 })
+            if !deadly && !other && how != 1 && how != 2 {
+                assert e.step()?
+                continue
+            }
+            if e.note(g.uids)? is .Some(why) {
+                let u: u32 = g.uids[0]
+                assert one && deadly && if why.contains("killed 6 times") { vain[u] == 6 && alone[u] >= 3 } else { deaths[u] >= 2 }
+                assert e.step()?
+                continue
+            }
+            // A batch that's given up without an end of the server isn't counted either.
+            if how == 2 { continue }
+            let broke: bool = breaking && !(killing && rng.below(2) == 0) && !other
+            if how != 1 {
+                for u in g.uids {
+                    vain[u] += 1
+                    if one { alone[u] += 1 }
+                    if broke { deaths[u] += 1 }
+                }
+            }
+            if broke && how != 1 {
+                if broken == g.uids { apart.append_copy(g.uids) }
+                broken = g.uids.clone()
+            }
+            next_life(mut e, how == 1, broke && how != 1)?
+            for u in 0..vain.len() { if Shared.with_mutex(e.ledger.queue, { mut q => q.open.contains(u.to_u32()) }) { assert begun_in_vain(e, u.to_u32()) == vain[u] } else { assert begun_in_vain(e, u.to_u32()) == 0 } }
+        }
+        Shared.with_mutex(e.ledger.queue) { mut q => for r in q.rows { assert r.status == (if breaks[r.uid] || kills[r.uid] { Status.Failed } else { .Succeeded }) } }
+        // What's over isn't in the file any more.
+        e.stop()
+        assert e.options.last_attempt().begun.is_empty()
+    }
+}
+
+test "what was begun in vain counts afresh once it has come further than ever before" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.CreateIndex { index: "a", primary: .None }, .None)?
+        let (vain, best, lives): (u64, u32, u64) = (0, 0, 0)
+        while vain < 6 {
+            let _ = e.next_group()?
+            assert e.note([0])? is .None
+            // Nothing is known at first, or if the machine went down.
+            let far: u32 = rng.below(5).to_u32()
+            let mark = std.bytes.Bytes.new()
+            mark.push_u32_le(if far == 0 { 0 } else { FAR + far })
+            std.sys.Fs.write("/data/reading", mark.view_of().to_vec())?
+            let in_order: bool = rng.below(5) == 0
+            if !in_order { vain += 1 }
+            if best > 0 && far > best { vain = if vain >= 3 { 3 } else { 0 } }
+            best = std.num.max(best, far)
+            next_life(mut e, in_order)?
+            assert begun_in_vain(e, 0) == vain
+            lives += 1
+        }
+        assert lives >= 6
+        let _ = e.next_group()?
+        assert e.note([0])?.is_some() && e.step()? && e.next_group()? is .None
+        assert e.task(0, Access {})?.contains("\"code\":\"internal\"") && e.task(0, Access {})?.contains("killed 6 times")
+    }
+}
+
+test "what was begun in vain counts afresh only if the same batch has come further" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        // Whether another task joins the batch, how far that comes, and how often both were begun in vain then.
+        for (joins, far, first, second) in [(true, 9u32, 1u64, 0u64), (true, 3, 2, 1), (false, 5, 3, 0)] {
+            if joins { let _ = e.enqueue(.Configure { index: "a", settings: object_of([("sortableAttributes", texts(["a"]))]), reset: false, new_index: true }, .None)? }
+            let g = e.next_group()? ?? fail internal("no group")
+            assert e.note(g.uids)? is .None
+            let mark = std.bytes.Bytes.new()
+            mark.push_u32_le(FAR + far)
+            std.sys.Fs.write("/data/reading", mark.view_of().to_vec())?
+            next_life(mut e, false)?
+            assert (begun_in_vain(e, 0), begun_in_vain(e, 1)) == (first, second)
+        }
+    }
+}
+
+test "a task begun in vain too often only promises what's true of its kind" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data", snapshots: "/files", dumps: "/files" })?
+        defer Engine.close(move e)
+        let file: str = e.new_file()
+        std.sys.Fs.write(file, std.bytes.of_str("{\"id\":1}\n"))?
+        let add: Work = .Add { index: "a", file, count: 1, primary: .None, partial: false, create: true, new_index: true }
+        let edit: Work = .Edit { index: "a", filter: .None, context: .None, function: "doc.a = 1" }
+        let export: Work = .Export { url: "http://127.0.0.1:1", key: .None, payload: .None, indexes: [Exported { pattern: "*" }] }
+        let configure: Work = .Configure { index: "a", settings: object_of([("sortableAttributes", texts(["a"]))]), reset: false, new_index: true }
+        let uid: u32 = 0
+        // Whether nothing of it is there, and whether the other server may have some.
+        for (work, nothing, some) in [(add, true, false), (edit, true, false), (export, false, true), (configure, false, false), (Work.Dump, false, false), (Work.Snapshot, false, false)] {
+            let _ = e.enqueue(work.clone(), .None)?
+            for _ in 0..6 {
+                let g = e.next_group()? ?? fail internal("no group")
+                assert g.uids == [uid] && e.note(g.uids)? is .None
+                next_life(mut e, false)?
+            }
+            assert e.step()?
+            let told: str = e.task(uid, Access {})?
+            assert told.contains("killed 6 times")
+            assert told.contains("Nothing of it was stored") == nothing && told.contains("smaller parts") == nothing && told.contains("other server") == some
+            uid += 1
+        }
+    }
+}
+
+/// Counts how often the file `attempt` is written, and all syncs.
+priv layer Counting(seen: Shared<Mutex<[u64; 2]>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("/attempt.new") { Shared.with_mutex(seen) { mut n => n[0] += 1 } }
+        std.sys.Fs.open(path, how)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        Shared.with_mutex(seen) { mut n => n[1] += 1 }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        Shared.with_mutex(seen) { mut n => n[1] += 1 }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+/// Both counts since the last time.
+priv fn seen_since(seen: Shared<Mutex<[u64; 2]>>) -> str {
+    Shared.with_mutex(seen) { mut n =>
+        let was: str = "${n[0]} writes, ${n[1]} syncs"
+        n[0] = 0
+        n[1] = 0
+        was
+    }
+}
+
+test "what was begun in vain costs nothing: a batch writes the file once and syncs nothing for it, however often it was begun, and an end writes it once" {
+    let seen: Shared<Mutex<[u64; 2]>> = Shared.new_mutex([0, 0])
+    defer Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Counting(seen) } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.CreateIndex { index: "a", primary: .None }, .None)?
+        while e.step()? { }
+        for lives in 0..3 {
+            let _ = e.enqueue(.Configure { index: "a", settings: object_of([("sortableAttributes", texts(["a$lives"]))]), reset: false, new_index: true }, .None)?
+            for _ in 0..lives {
+                let g = e.next_group()? ?? fail internal("no group")
+                let _ = seen_since(seen)
+                // A batch that's given up and done again by the same server counts once.
+                for _ in 0..3 { assert e.note(g.uids)? is .None }
+                assert seen_since(seen) == "3 writes, 0 syncs"
+                next_life(mut e, false)?
+                assert seen_since(seen).starts_with("1 writes")
+            }
+            assert begun_in_vain(e, lives.to_u32() + 1) == lives
+            let _ = seen_since(seen)
+            assert e.step()?
+            assert seen_since(seen).starts_with("1 writes")
+        }
+        e.stop()
+        assert seen_since(seen) == "1 writes, 0 syncs"
+    }
+}
+
+/// Notes how far the batch has come whenever a file with documents is opened.
+priv layer Watching(marks: str, seen: Shared<Mutex<Vec<u32>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.contains("/files/") {
+            let far: u32 = read_marks(marks).1
+            Shared.with_mutex(seen) { mut all => all.push(far) }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "how far a batch begun in vain has come is in a real file: how much of all its files was read, and nothing for what the log has" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let seen: Shared<Mutex<Vec<u32>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = "${dir.join("data")?}/reading"
+        provide { Watching(path, seen) } {
+            let e = Engine.open(Options { dir: dir.join("data")?, threads: 2 })?
+            defer Engine.close(move e)
+            for _ in 0..3 {
+                // The bytes of the files up to each of them, and up to its end.
+                let ends: Vec<u64> = [0]
+                for id in 0..1 + rng.below(4) {
+                    let logged: bool = rng.below(2) == 0
+                    // The log takes what's smaller.
+                    let least: u64 = if logged { 0 } else { IN_LOG / 5 }
+                    let lines = "{\"id\":$id,\"text\":\"${"word ".repeat(least + rng.below(100_000))}\"}\n"
+                    let file: str = e.new_file()
+                    let add: Work = .Add { index: "a", file: file.clone(), count: 1, primary: .Some("id"), partial: false, create: true, new_index: true }
+                    if logged { let _ = e.enqueue(add, .None, std.bytes.of_str(lines))? } else {
+                        std.sys.Fs.write(file, std.bytes.of_str(lines))?
+                        ends.push(ends[ends.len() - 1] + lines.len())
+                        let _ = e.enqueue(add, .None)?
+                    }
+                }
+                let all: u64 = ends[ends.len() - 1]
+                // Nothing is told before something is read.
+                let fars: Vec<u32> = [if n == 0 { 0u32 } else { (1 + n * 16 / all).to_u32() } for n in ends]
+                Shared.with_mutex(seen) { mut v => v.clear() }
+                assert e.step()?
+                assert read_marks(path).1 == fars[fars.len() - 1]
+                let told: Vec<u32> = Shared.with_mutex(seen) { mut v => std.mem.take(mut v) }
+                assert all == 0 || told.all({ t => fars.contains(t) }) && fars.all({ f => told.contains(f) })
+                // The next look for something to do wipes it.
+                assert !e.step()? && read_marks(path).1 == 0
+            }
+            let course = e.desk.course(100)
+            let told: Vec<u32> = []
+            for bytes in [0u64, 5, 5, 40, 49, 1, 100] {
+                course.go(bytes)
+                told.push(read_marks(path).1)
+            }
+            assert told == [1, 1, 2, 9, 16, 17, 17] && read_marks(path).0.is_empty()
+        }
+    }
+}
