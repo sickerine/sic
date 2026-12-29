@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Kills sic at chosen changes of files, and damages its files, on folders that an older version wrote.
+"""Kills sic at chosen changes of files, and damages its files.
 
-    kills.py OLD NEW WORK [--seeds 1-16] [--jobs N] [--seconds N] [--prepare | --fetch]
+    kills.py SIC WORK [--seeds 1-16] [--jobs N] [--seconds N] [--prepare | --fetch]
 
-For each seed OLD writes a folder of made-up documents. NEW starts on copies of it, adds and deletes documents and joins
+For each seed it writes a folder of made-up documents, starts on copies of it, adds and deletes documents and joins
 segments, and is killed before, after or in the middle of one of all the changes it makes to files. Started again, it
 has to have every document of the tasks it knows, and give the same answers as a server that wasn't killed.
 
-Then bytes of single files are changed in a folder of NEW's. It may refuse to start or answer with errors. No document may come
+Then bytes of single files are changed in a folder. It may refuse to start or answer with errors. No document may come
 back changed without an error, no index may vanish, and it has to go on taking documents. What it may do is counted, with
 an example of each: a client's own vectors have no checksum that's looked at before the next join, and searches can go wrong.
 
-It needs a C compiler. WORK/kills-OLD-NEW.json has every fault, and folders to look at are kept in WORK/faults.
+It needs a C compiler. WORK/kills-SIC.json has every fault, and folders to look at are kept in WORK/faults.
 """
 
 import collections
@@ -93,7 +93,7 @@ class Folder:
         return s
 
     def steps(self):
-        """What the older version does, and then what the newer one does while it's killed."""
+        """What it does first, and then what it does while it's killed."""
         r, n = self.r, 0
         first = [("PATCH", DOCS + "/settings", self.settings())]
         for _ in range(r.choice([2, 3, 4])):
@@ -204,12 +204,12 @@ def keep(folder, work, name):
     return f"faults/{name}"
 
 
-def kills(seed, work, here, old, new, seconds, counts, faults):
+def kills(seed, work, here, sic, seconds, counts, faults):
     made = Folder(f"kills {seed}")
     first, more = made.steps()
     searches = made.searches(50)
     base, whole, trial = here / "base", here / "whole", here / "trial"
-    server = Server(old, base)
+    server = Server(sic, base)
     for step in first:
         server.do(*step)
     right = [state(server, searches)]
@@ -218,11 +218,11 @@ def kills(seed, work, here, old, new, seconds, counts, faults):
     control = Control(here / "control", work / "kill.so")
     copy(base / "data", whole / "data")
     control.arm()
-    server = control.start(new, whole)
+    server = control.start(sic, whole)
     marks = [control.read()[0]]
     unlike = difference(right[0], state(server, searches), searches)
     if unlike:
-        faults.append({"seed": seed, "what": "the newer version reads the folder otherwise", "differences": unlike, "folder": keep(base, work, f"{seed}-read")})
+        faults.append({"seed": seed, "what": "a new start reads the folder otherwise", "differences": unlike, "folder": keep(base, work, f"{seed}-read")})
     for step in more:
         server.do(*step)
         right.append(state(server, searches))
@@ -236,13 +236,13 @@ def kills(seed, work, here, old, new, seconds, counts, faults):
     chance, end, n = random.Random(f"places {seed}"), time.monotonic() + seconds, 0
     while time.monotonic() < end:
         n += 1
-        # Often during the first start, which changes the folder of an older version.
+        # Often during the start.
         at, how = chance.randint(1, marks[0] + 1) if chance.random() < 0.3 else chance.randint(1, marks[1]), chance.choice([1, 2, 3])
         copy(base / "data", trial / "data")
         control.arm(at, how)
         server = None
         try:
-            server = control.start(new, trial)
+            server = control.start(sic, trial)
             for step in more:
                 server.do(*step, patience=60)
             until = time.monotonic() + 4
@@ -261,7 +261,7 @@ def kills(seed, work, here, old, new, seconds, counts, faults):
         counts[f"killed {when}"] += 1
         about = {"seed": seed, "kill": n, "at change": at, "how": when}
         try:
-            server = Server(new, trial)
+            server = Server(sic, trial)
         except SystemExit as error:
             faults.append({**about, "what": "doesn't start again", "says": str(error)[-600:], "folder": keep(trial, work, f"{seed}-kill-{n}")})
             continue
@@ -308,13 +308,13 @@ def spoil(chance, data):
     return f"{how} at {at} of {whole}"
 
 
-def damages(seed, work, here, new, seconds, counts, faults, notes):
+def damages(seed, work, here, sic, seconds, counts, faults, notes):
     made = Folder(f"damage {seed}")
     made.size = made.size or 8
     first, more = made.steps()
     searches = made.searches(40)
     base, trial = here / "sound", here / "damaged"
-    server = Server(new, base)
+    server = Server(sic, base)
     for step in first + more[:1]:
         server.do(*step)
     quiet(server, base, 2)
@@ -342,7 +342,7 @@ def damages(seed, work, here, new, seconds, counts, faults, notes):
         counts["damages"] += 1
         before = sorted(f.name for f in (trial / "data/indexes").iterdir())
         try:
-            server = Server(new, trial, patience=30)
+            server = Server(sic, trial, patience=30)
         except SystemExit as error:
             if "trap" in str(error) or "damaged" not in str(error) and "Invalid" not in str(error) and "version" not in str(error):
                 note("refused without saying that something is damaged", about, says=str(error)[-600:])
@@ -376,7 +376,7 @@ def damages(seed, work, here, new, seconds, counts, faults, notes):
             # What comes next is about new documents, not about the search that stopped it.
             server.kill()
             try:
-                server = Server(new, trial, patience=30)
+                server = Server(sic, trial, patience=30)
             except SystemExit as error:
                 faults.append({**about, "what": "doesn't start again after a request without an answer", "error": str(error)[-600:], "folder": keep(trial, work, name)})
                 continue
@@ -394,33 +394,32 @@ def damages(seed, work, here, new, seconds, counts, faults, notes):
         server.kill()
 
 
-def one(seed, work, old, new, seconds):
+def one(seed, work, sic, seconds):
     work, counts, faults, notes = Path(work), collections.Counter(), [], []
     here = work / "run" / f"kills-{seed}"
     shutil.rmtree(here, ignore_errors=True)
     here.mkdir(parents=True)
-    kills(seed, work, here, old, new, seconds * 0.6, counts, faults)
-    damages(seed, work, here, new, seconds * 0.4, counts, faults, notes)
+    kills(seed, work, here, sic, seconds * 0.6, counts, faults)
+    damages(seed, work, here, sic, seconds * 0.4, counts, faults, notes)
     shutil.rmtree(here)
     return {"counts": counts, "faults": faults, "notes": notes}
 
 
 def main():
-    p = options(__doc__)
+    p = options(__doc__, "sic")
     p.add_argument("--seconds", type=int, default=600, help="how long each seed kills and damages, 600 if left out")
     args = p.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     if args.fetch:
-        for name in (args.old, args.new):
-            program(name, args.work, only_fetch=True)
+        program(args.sic, args.work, only_fetch=True)
         return
-    (old, about_old), (new, about_new) = (program(name, args.work) for name in (args.old, args.new))
+    sic, about = program(args.sic, args.work)
     compiler = next(filter(shutil.which, ["cc", "clang", "gcc", "clang-19"]), "cc")
     run(compiler, "-O2", "-shared", "-fPIC", "-o", args.work / "kill.so", HERE.parent / "kill.c", "-ldl")
     if args.prepare:
         return
     work = args.work.resolve()
-    work_through(args, "kills", {"old": about_old, "new": about_new, "seconds a round": args.seconds}, [(seed, str(work), old, new, args.seconds) for seed in args.seeds], one)
+    work_through(args, "kills", {"sic": about, "seconds a round": args.seconds}, [(seed, str(work), sic, args.seconds) for seed in args.seeds], one)
 
 
 if __name__ == "__main__":
