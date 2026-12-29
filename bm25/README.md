@@ -36,7 +36,7 @@ A question with more than 32 different words of which any will do is answered in
 
 With a filter, the hits of a question of which any word will do are counted first. For that, each stretch of 65,536 rows asks the filter about the rows that have a word, one by one if they're fewer than 512. Once there are enough hits, questions of one word and those answered in stretches as above only ask about rows that can still get on the page. If they're more than 512 in a stretch, as for a page of 1,000 hits, all that the filter finds there is read, and in all that follow.
 
-If a sample of the filter says that it leaves few rows, these come first and are looked up in the word lists. A sample can miss rows that lie together, so each stretch counts them, and where they're too many the lists come first from there on.
+If a sample of the filter says that it leaves few rows, and 512 hits or more are to be counted, these rows come first and are looked up in the word lists. A sample can miss rows that lie together, so each stretch counts them, and where they're too many the lists come first from there on.
 
 Such a question can use idle threads by the same rule as a large Boolean search, described below. Each thread has its own readers and best hits, but they tell each other which score a hit has to beat. The counts stop at the index's limit. A question with more than 8,192 lists in a segment stays on one thread, since every thread would need as much memory again.
 
