@@ -164,11 +164,6 @@ together until they have so many rows. A list whose rows lie far apart comes bef
 dense one whose center is as near, because its best rows may be nearer. `budget(among, all)` says how many a question
 should read when it's about `among` of `all` documents.
 
-Files that earlier versions wrote (`SCL2`) can still be read. Their rows don't name
-their shared center and their second file has neither places nor checksums. Keep
-`lists.old_places()` for such a segment and look rows up there. A question
-reads their nearest 128 lists, as those versions did. A join writes them anew.
-
 A join also cuts all lists anew, those beside exact vectors too. It could keep the lists of its largest input if that has
 half of the rows or more, and only find places for the others. That was estimated, not built. With a million vectors in 100
 uploads each one is cut 3.4 to 6.9 times, depending on how joins and uploads fall together, and 28 to 66% of that would go.
@@ -242,7 +237,6 @@ coordinates, store s = (r·r)/(r·z) and b = c·r − s(c·z) as rounded bfloat1
 values. Use zero for a zero residual. The estimated cosine is q·c + b +
 s(q·z). The first term is shared across segments and computed once per
 list. Clamp to the cosine range before mapping to the public score.
-An old table without mean lengths still uses the original direction codes.
 Neither lookup nor compaction may mix layouts in a single list file.
 
 ### Refining a mixed ranking

@@ -168,16 +168,16 @@ It asks a network of two servers while the other one has trouble: a wrong key, n
 
 Eight clients search in every way while records come and go, settings change, indexes swap places, dumps and snapshots are made, and other clients vanish halfway. How much there is stays the same, so whatever keeps growing is a leak. Every minute it prints memory, open files, connections, threads, disk and the time of 100 fixed searches, and in the end it compares every document with what was sent. A second server that's left alone gets the same minute of searches at the start and at the end, to tell its age from a busy machine. It works for Meilisearch too.
 
-## Two versions of sic
+## Two versions of sic, and kills
 
     versions/searches.py OLD NEW WORK --seeds 1-16
-    versions/kills.py OLD NEW WORK --seeds 1-16
+    versions/kills.py SIC WORK --seeds 1-16
 
-`OLD` and `NEW` are commits, which they build, folders with a commit checked out, or paths of programs. They need Blood as [CONTRIBUTING.md](../CONTRIBUTING.md) installs it, with Clang 16 or newer and lld, git and Python 3.9, `kills.py` a C compiler too. Everything goes into the folder `WORK`. Blood fetches sic's libraries with git and the network. Where one of them is missing, give folders for `OLD` and `NEW` and do that part before, with the same `WORK`: `--fetch` only fetches, `--prepare` builds too. After that the same command without them needs neither.
+`OLD`, `NEW` and `SIC` are commits, which they build, folders with a commit checked out, or paths of programs. They need Blood as [CONTRIBUTING.md](../CONTRIBUTING.md) installs it, with Clang 16 or newer and lld, git and Python 3.9, `kills.py` a C compiler too. Everything goes into the folder `WORK`. Blood fetches sic's libraries with git and the network. Where one of them is missing, give folders for them and do that part before, with the same `WORK`: `--fetch` only fetches, `--prepare` builds too. After that the same command without them needs neither.
 
-`searches.py` puts papers from [OpenAlex](https://openalex.org) into three folders with the old version, starts both on them and compares the answers to the same random searches. `kills.py` has the new version go on with folders that the old one wrote, kills it at a chosen change of a file, before, after or in the middle of it, and looks for documents or answers that changed. Then it damages bytes of files: no document may come back changed without an error.
+`searches.py` puts papers from [OpenAlex](https://openalex.org) into three folders with each version and compares the answers to the same random searches. `kills.py` has a version go on with folders that it wrote, kills it at a chosen change of a file, before, after or in the middle of it, and looks for documents or answers that changed. Then it damages bytes of files: no document may come back changed without an error.
 
-After each round they write `searches-OLD-NEW.json` or `kills-OLD-NEW.json`, with every fault and what's needed to see it again, and a short `.txt` of it. The `.jsonl` of `searches.py` has the time of each search with both versions. Started again with the same `WORK`, they go on after the last round. They end with 1 if there's a fault.
+After each round they write `searches-OLD-NEW.json` or `kills-SIC.json`, with every fault and what's needed to see it again, and a short `.txt` of it. The `.jsonl` of `searches.py` has the time of each search with both versions. Started again with the same `WORK`, they go on after the last round. They end with 1 if there's a fault.
 
 ## Checking the checks
 
