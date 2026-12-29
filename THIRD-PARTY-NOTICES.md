@@ -1,6 +1,6 @@
 # Third-party notices
 
-sic is under the MIT licence (see [LICENSE](LICENSE)). The parts below come from others or are made from their work, and keep their own licences. Each entry says which files, whose work and which licence.
+sic is under the GNU Affero General Public License, version 3 only (see [LICENSE](LICENSE)). Code published before was under the [MIT licence](NOTICE-MIT.md). The parts below come from others or are made from their work, and keep their own licences. Each entry says which files, whose work and which licence.
 
 ## Blood: MIT
 

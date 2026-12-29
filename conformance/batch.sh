@@ -1,7 +1,7 @@
 #!/bin/bash
 # Compares sic with Meilisearch 1.60.1 on a machine of its own, such as a node of a cluster, and only counts what's right and wrong.
 #
-#   batch.sh random [SEED]    random settings, documents and searches: everything, marks, federated, chosen fields, fields inside others, stop words, whole lives
+#   batch.sh random [SEED]    random settings, documents and searches: everything, marks, federated, chosen fields, fields inside others, stop words, distinct values that documents share, whole lives
 #   batch.sh large [SEED]     sorts, distinct values and changes of settings in indexes of 200,000 documents
 #
 # Goes on with SEED, SEED + 1, … until $MINUTES are over (60), prints a summary and ends with 1 if something new differs. The same
@@ -10,6 +10,7 @@
 #   RESULTS                       where the programs and the results stay, a few files: sic-conformance/batch in ~/.cache
 #   TMPDIR                        for databases, which are gone afterwards: a disk of the machine itself
 #   CORES                         how many cores to use, otherwise all. Each needs 1 to 2 GB of memory
+#   KINDS                         only these of the comparisons, such as "rivals fields"
 #   CASES                         how many cases a round of `random` has, 100. Fewer end sooner, for a trial
 #   MEILISEARCH_BINARY, SIC_BINARY    programs to take. Otherwise it downloads Meilisearch, and builds sic
 #   COMMIT                        which one this is, if there's neither git nor a commit that's checked out by its number
@@ -21,7 +22,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 job=${1:-help} seed=${2:-1} began=$SECONDS
-case $job in random) kinds="everything marks federated fields nested stop-words lives long-lives";; large) kinds="sorts distinct";; *) sed -n '2,21p' "$0"; exit 2;; esac
+case $job in random) kinds="everything marks federated fields nested stop-words rivals lives long-lives";; large) kinds="sorts distinct";; *) sed -n '2,22p' "$0"; exit 2;; esac
+kinds=${KINDS:-$kinds}
 results=${RESULTS:-${XDG_CACHE_HOME:-$HOME/.cache}/sic-conformance/batch}; mkdir -p "$results"; results=$(cd "$results" && pwd)
 commit=${COMMIT:-$(git rev-parse HEAD 2>/dev/null || grep -xE '[0-9a-f]{40}' .git/HEAD)} || { echo "say with COMMIT which commit this is" >&2; exit 2; }
 real=${MEILISEARCH_BINARY:-$results/meilisearch-1.60.1} sic=${SIC_BINARY:-$results/sic-$commit}
@@ -75,6 +77,7 @@ compare() {
     case $kind in
       sorts) python3 conformance/large.py "$sic" "$real" --seed "$number" --out "$found/differences.json";;
       distinct) python3 conformance/filter/distinct.py "$sic" "$real" 1 200000 300 "$number";;
+      rivals) python3 conformance/aimed.py rivals "$real" "$sic" --seed "$number" --seconds 60;;
       lives) python3 conformance/lives.py "$real" "$sic" --seed "$number" --lives "${LIVES:-25}" --jobs 1 --each 99 --failures 99 --out "$found";;
       long-lives) python3 conformance/lives.py "$real" "$sic" --seed "$number" --lives 1 --long 800 --jobs 1 --each 99 --failures 99 --out "$found";;
       *) python3 conformance/compare.py "$sic" --real "$real" --seed "$1" --cases $cases --jobs 2 --each 99 --failures 99 --any-time --out "$found" "${more[@]}";;
@@ -83,6 +86,7 @@ compare() {
     case $kind in
       sorts) read -r asked new <<< "$(sed -nE 's/^seed [0-9]+: ([0-9]+) searches.* hits, ([0-9]+) differ;.*/\1 \2/p' "$log")";;
       distinct) read -r asked new <<< "$(sed -nE 's/^([0-9]+) questions on .*, ([0-9]+) differ$/\1 \2/p' "$log")";;
+      rivals) asked=$(sed -nE 's/^rivals, seed [0-9]+: ([0-9]+) rounds$/\1/p' "$log"); new=$(sed -nE 's/^different: .* ([0-9]+)$/\1/p' "$log");;
       *) asked=$(sed -nE 's/^seed .* (cases|lives) with ([0-9]+) (requests|steps) .*/\2/p' "$log"); new=$(sed -nE 's/^ *([0-9]+)  new$/\1/p' "$log");;
     esac
     if [ -z "$asked" ] || [ -z "$new" ]; then asked=0 new=broken; fi

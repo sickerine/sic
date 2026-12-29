@@ -11,11 +11,11 @@ Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come
 A dump of 1 million papers took sic 25 s, 0.4 GB of memory of its own and at most 1.3 GB of disk, and Meilisearch 187 s, 5.3 GB and 24 GB (medians of three).
 
 <!-- short -->
-| 100,000 papers | Meilisearch 1.60.1 | sic 3c485caa | sic is |
+| 100,000 papers | Meilisearch 1.60.1 | sic nightly.19 | sic is |
 |---|---:|---:|---:|
-| a typical search for 2 to 4 words | 4.04 ms | 1.48 ms | **2.7× faster** |
-| ready to search | 16.5 s | 2.29 s | **7.2× faster** |
-| on disk | 1,597 MB | 59.0 MB | **27× smaller** |
+| a typical search for 2 to 4 words | 4.32 ms | 1.53 ms | **2.8× faster** |
+| ready to search | 21.8 s | 3.62 s | **6.0× faster** |
+| on disk | 1,610 MB | 58.9 MB | **27× smaller** |
 <!-- end -->
 
 It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead in ordinary searches, and some unusual searches take much longer than in Meilisearch.
@@ -68,7 +68,7 @@ The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching the
 
 As in Meilisearch, a search stops after 1.5 s and answers with what it has, unless you set another limit.
 
-All of OpenAlex, with all fields, would take about 375 GB. That's an estimate from these 50 million, which take 809 bytes each: they're whole files picked by chance, and 55% of them have an abstract, against 53% of all works. The 10.3 million above are smaller records, and 46% have one.
+All of OpenAlex, with all fields, would take about 310 GB at rest, and up to 360 GB while it's being joined. Both are estimates. 50 million papers from whole files picked by chance take 697 bytes each with a version shortly before nightly.1, and 55% of them have an abstract, against 53% of all works. Loaded in OpenAlex's own order they pack a little better. The 10.3 million above are smaller records, and 46% have an abstract.
 
 - ¹ 22 more aren't counted: 12 can't run against another server, one tests nothing, and 9 are switched off by Meilisearch's authors.
 - ² Many features at once, on a million books, with sic c2b819ed. None is wrong: in the other 3 Meilisearch is the slow one, so that there's no whole answer to compare with.
@@ -354,58 +354,58 @@ The time that 95 of 100 searches stay under is shorter as well, by 2.6 to 6.1 ti
 ### Meilisearch
 
 <!-- meilisearch -->
-sic 3c485caa and Meilisearch 1.60.1, 2026-12-28, on 4 cores with 8 GB of memory. Medians of 5 rounds in turns.
+sic nightly.19 and Meilisearch 1.60.1, 2026-12-29, on 4 cores with 8 GB of memory. Medians of 5 rounds in turns.
 
 | sic answers a typical search | papers | Hacker News | movies |
 |---|---:|---:|---:|
-| one word | **2.6× faster** | **2.4× faster** | **2.2× faster** |
-| 2 to 4 words | **2.7× faster** | **2.6× faster** | **2.7× faster** |
-| 2 to 4 words, all needed | **2.7× faster** | **2.5× faster** | **2.6× faster** |
-| while typing | **2.0× faster** | **2.4× faster** | **2.1× faster** |
-| a misspelled word | **2.3× faster** | **2.5× faster** | **2.4× faster** |
-| a whole title | **2.6× faster** | **2.4× faster** | **2.7× faster** |
-| a phrase | **2.8× faster** | **2.8× faster** | **2.8× faster** |
-| with a very common word | **2.2× faster** | **2.8× faster** | **2.4× faster** |
-| with a filter | **2.7× faster** | **1.4× faster** | **2.0× faster** |
-| sorted | **2.4× faster** | **1.9× faster** | **2.3× faster** |
-| with facet counts | **2.1× faster** | **1.6× faster** | **2.1× faster** |
-| no words: filter, sort, facets | **4.9× faster** | **2.1× faster** | **2.2× faster** |
+| one word | **3.1× faster** | **2.4× faster** | **2.2× faster** |
+| 2 to 4 words | **2.8× faster** | **2.4× faster** | **2.5× faster** |
+| 2 to 4 words, all needed | **3.0× faster** | **2.6× faster** | **2.7× faster** |
+| while typing | **2.6× faster** | **2.2× faster** | **2.1× faster** |
+| a misspelled word | **2.6× faster** | **2.4× faster** | **2.3× faster** |
+| a whole title | **2.9× faster** | **2.3× faster** | **2.4× faster** |
+| a phrase | **3.0× faster** | **2.4× faster** | **2.6× faster** |
+| with a very common word | **2.4× faster** | **2.8× faster** | **2.3× faster** |
+| with a filter | **2.9× faster** | **1.7× faster** | **2.1× faster** |
+| sorted | **2.5× faster** | **2.0× faster** | **2.3× faster** |
+| with facet counts | **2.3× faster** | **1.7× faster** | **2.1× faster** |
+| no words: filter, sort, facets | **5.8× faster** | **2.7× faster** | **2.1× faster** |
 
 | sic loads | papers | Hacker News | movies |
 |---|---:|---:|---:|
-| ready to search | **7.2× faster** | **3.5× faster** | **11× faster** |
-| processor time | **7.0× less** | **2.5× less** | **14× less** |
-| most memory | **13× less** | **6.5× less** | **6.1× less** |
-| on disk | **27× smaller** | **7.9× smaller** | **15× smaller** |
+| ready to search | **6.0× faster** | **2.7× faster** | **8.8× faster** |
+| processor time | **8.4× less** | **2.2× less** | **13× less** |
+| most memory | **14× less** | **6.0× less** | **6.2× less** |
+| on disk | **27× smaller** | **7.6× smaller** | **15× smaller** |
 
-Processor time, memory and disk are taken when a server has nothing left to do. sic then still merged for 0.4 s with papers and 0.5 s with Hacker News, which isn't counted in its time to be ready. Meilisearch was busy for 0.1 s with papers.
+Processor time, memory and disk are taken when a server has nothing left to do. sic then still merged for 0.3 s with papers and 0.8 s with Hacker News, which isn't counted in its time to be ready. Meilisearch was busy for 0.1 s with papers.
 
-Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases, and in 34 for the slow ones (95 of 100 searches take less).
+Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases, and in 35 for the slow ones (95 of 100 searches take less).
 
 <details>
 <summary>All numbers for papers: 100,000 records, 872 MB of JSON</summary>
 
 | milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| one word | 3.06 | **1.18** | 5.07 | **3.08** |
-| 2 to 4 words | 4.04 | **1.48** | 6.98 | **3.43** |
-| 2 to 4 words, all needed | 2.73 | **1.01** | 5.89 | **3.07** |
-| while typing | 3.56 | **1.80** | 6.60 | **6.03** |
-| a misspelled word | 3.87 | **1.69** | 7.00 | **4.91** |
-| a whole title | 5.64 | **2.14** | 9.65 | **4.36** |
-| a phrase | 1.24 | **0.44** | 3.76 | **2.56** |
-| with a very common word | 3.41 | **1.57** | 5.5 | 5.97 |
-| with a filter | 4.42 | **1.62** | 7.40 | **4.14** |
-| sorted | 4.50 | **1.91** | 7.94 | **6.11** |
-| with facet counts | 4.33 | **2.07** | 7.60 | **5.75** |
-| no words: filter, sort, facets | 8.75 | **1.77** | 12.1 | **2.27** |
+| one word | 3.60 | **1.18** | 5.79 | **3.06** |
+| 2 to 4 words | 4.32 | **1.53** | 7.29 | **3.26** |
+| 2 to 4 words, all needed | 2.76 | **0.92** | 6.15 | **2.53** |
+| while typing | 3.98 | **1.55** | 7.12 | **5.03** |
+| a misspelled word | 4.37 | **1.70** | 7.27 | **5.30** |
+| a whole title | 6.15 | **2.12** | 10.7 | **4.33** |
+| a phrase | 1.31 | **0.43** | 3.79 | **2.45** |
+| with a very common word | 3.79 | **1.58** | 5.81 | **5.75** |
+| with a filter | 4.91 | **1.66** | 7.99 | **3.92** |
+| sorted | 4.83 | **1.97** | 8.27 | **5.95** |
+| with facet counts | 4.46 | **1.98** | 8.22 | **5.88** |
+| no words: filter, sort, facets | 9.71 | **1.66** | 12.3 | **2.19** |
 
 | loading | Meilisearch | sic |
 |---|---:|---:|
-| ready to search | 16.5 s | **2.29 s** |
-| processor time | 60.3 s | **8.60 s** |
-| most memory | 4,727 MB | **364 MB** |
-| on disk | 1,597 MB | **59.0 MB** |
+| ready to search | 21.8 s | **3.62 s** |
+| processor time | 60.4 s | **7.16 s** |
+| most memory | 4,547 MB | **316 MB** |
+| on disk | 1,610 MB | **58.9 MB** |
 
 </details>
 
@@ -414,25 +414,25 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 | milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| one word | 1.31 | **0.56** | 3.13 | **1.13** |
-| 2 to 4 words | 1.65 | **0.64** | 2.6 | **1.33** |
-| 2 to 4 words, all needed | 1.20 | **0.48** | 1.81 | **1.09** |
-| while typing | 1.60 | **0.68** | 2.80 | **1.89** |
-| a misspelled word | 1.52 | **0.61** | 2.28 | **1.03** |
-| a whole title | 2.20 | **0.92** | 3.61 | **1.56** |
-| a phrase | 0.93 | **0.34** | 1.29 | **0.59** |
-| with a very common word | 1.66 | **0.58** | 3.15 | **1.86** |
-| with a filter | 0.89 | **0.63** | 1.32 | 1.82 |
-| sorted | 1.95 | **1.02** | 3.08 | **2.70** |
-| with facet counts | 2.15 | **1.31** | 4.00 | **2.69** |
-| no words: filter, sort, facets | 1.74 | **0.81** | 2.69 | **1.42** |
+| one word | 1.35 | **0.57** | 2.98 | **1.15** |
+| 2 to 4 words | 1.6 | **0.66** | 2.60 | **1.27** |
+| 2 to 4 words, all needed | 1.18 | **0.45** | 1.78 | **1.00** |
+| while typing | 1.60 | **0.71** | 2.84 | **1.69** |
+| a misspelled word | 1.53 | **0.64** | 2.37 | **1.12** |
+| a whole title | 2.17 | **0.96** | 3.82 | **1.7** |
+| a phrase | 0.86 | **0.36** | 1.22 | **0.64** |
+| with a very common word | 1.69 | **0.6** | 3.13 | **1.75** |
+| with a filter | 0.91 | **0.54** | 1.34 | 1.45 |
+| sorted | 2.00 | **1.02** | 3.24 | **2.60** |
+| with facet counts | 2.23 | **1.30** | 4.22 | **2.47** |
+| no words: filter, sort, facets | 1.91 | **0.70** | 2.83 | **1.12** |
 
 | loading | Meilisearch | sic |
 |---|---:|---:|
-| ready to search | 7.00 s | **2.00 s** |
-| processor time | 25.3 s | **9.96 s** |
-| most memory | 2,886 MB | **447 MB** |
-| on disk | 1,153 MB | **146 MB** |
+| ready to search | 7.43 s | **2.77 s** |
+| processor time | 22.2 s | **10.0 s** |
+| most memory | 2,923 MB | **487 MB** |
+| on disk | 1,099 MB | **145 MB** |
 
 </details>
 
@@ -441,25 +441,25 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 | milliseconds | Meilisearch, typical | sic, typical | Meilisearch, slow | sic, slow |
 |---|---:|---:|---:|---:|
-| one word | 1.23 | **0.56** | 1.59 | **1.26** |
-| 2 to 4 words | 1.76 | **0.66** | 2.88 | **1.27** |
-| 2 to 4 words, all needed | 1.36 | **0.52** | 2.49 | **1.64** |
-| while typing | 1.40 | **0.68** | 2.34 | **1.83** |
-| a misspelled word | 1.57 | **0.65** | 2.43 | **1.53** |
-| a whole title | 1.93 | **0.70** | 3.38 | **1.17** |
-| a phrase | 0.90 | **0.32** | 1.20 | **0.86** |
-| with a very common word | 1.34 | **0.56** | 2.00 | **1.55** |
-| with a filter | 1.44 | **0.71** | 2.43 | **1.68** |
-| sorted | 1.75 | **0.76** | 3.02 | **2.06** |
-| with facet counts | 1.54 | **0.73** | 2.86 | **2.06** |
-| no words: filter, sort, facets | 1.19 | **0.53** | 1.52 | **0.69** |
+| one word | 1.19 | **0.53** | 1.61 | **1.17** |
+| 2 to 4 words | 1.65 | **0.66** | 2.64 | **1.27** |
+| 2 to 4 words, all needed | 1.36 | **0.51** | 2.42 | **1.58** |
+| while typing | 1.45 | **0.71** | 2.35 | **1.83** |
+| a misspelled word | 1.59 | **0.69** | 2.65 | **1.55** |
+| a whole title | 1.81 | **0.76** | 3.29 | **1.36** |
+| a phrase | 0.91 | **0.35** | 1.25 | **0.88** |
+| with a very common word | 1.31 | **0.56** | 2.03 | **1.81** |
+| with a filter | 1.51 | **0.73** | 2.42 | **1.57** |
+| sorted | 1.81 | **0.80** | 3.24 | **2.12** |
+| with facet counts | 1.60 | **0.77** | 2.99 | **1.99** |
+| no words: filter, sort, facets | 1.13 | **0.54** | 1.42 | **0.74** |
 
 | loading | Meilisearch | sic |
 |---|---:|---:|
-| ready to search | 2.71 s | **0.26 s** |
-| processor time | 8.24 s | **0.57 s** |
-| most memory | 904 MB | **149 MB** |
-| on disk | 158 MB | **10.8 MB** |
+| ready to search | 2.90 s | **0.33 s** |
+| processor time | 8.08 s | **0.63 s** |
+| most memory | 903 MB | **145 MB** |
+| on disk | 159 MB | **10.8 MB** |
 
 </details>
 <!-- end -->
@@ -748,4 +748,4 @@ Vectors that you send, or that any other embedder makes, are compared with every
 
 ## Licence
 
-sic is under the [MIT licence](LICENSE). The word lists, the tables of characters and some other parts come from others and keep their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+sic is under the [GNU Affero General Public License](LICENSE), version 3 only (`AGPL-3.0-only`). Its source is in [this repository](https://github.com/sickerine/sic). Whoever lets others use a changed sic over a network has to offer them the source of the changed one. Versions up to 0.1.0-nightly.22 were published under the [MIT licence](NOTICE-MIT.md) and stay under it. The word lists, the tables of characters and some other parts come from others and keep their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
