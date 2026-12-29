@@ -24,6 +24,21 @@ Training uses up to the first million papers. Each word counts once per paper. W
 
 The tokenizer case-folds Unicode and splits at punctuation and whitespace. The portable tree differs from the original sic experiment in tokenization, initial split, numeric precision, threshold ties and removal of frequent words before learning. The order is an experiment with ordinary stores. Equal ranking scores can produce different hits because sic assigns document numbers during loading. Compare sets and ties as well as bytes and read rounds.
 
+## All of OpenAlex
+
+`order.py` works in one process and needs its input unpacked. For the whole snapshot, `sort.py` and the program in `main.blood` do the same in one pass over the packed files, on many cores. `../all_papers.py --sorted` loads what comes out.
+
+```sh
+blood build --release sic.subjects.main -o subjects
+python3 sort.py subjects manifest.json FILES SORTED
+python3 ../all_papers.py WORK SERVER --sorted SORTED
+```
+
+- **Order:** 1.5 million papers from all subjects come first, so that sic learns from all kinds how to pack papers. The others follow by subject.
+- **Time:** 689,031 papers in two files, 508 MB packed, take 21 to 24 seconds of one core of a Ryzen 9 9950X3D2, reading and writing included. The same papers sorted have 388 MB.
+- **The subjects aren't quite those of `order.py`:** words are split as sic does, and the papers to learn from come from all over the files. The first papers of a file aren't like the rest.
+- **The papers are those of `../openalex.py`,** compared one by one, except where an abstract lists a word twice. Python keeps only the last entry then, and `sort.py` all. That was so in 43 of 16,061 papers.
+
 ## Compare both orders
 
 `pair.py` compares searches in arrival order and in the global order, for the 10,300,310 papers of `openalex.py --sample 10000000`. It needs the 103 packed files in `arrival/papers`, a server, and `bench` in `PYTHONPATH` with the folder `conformance` beside it, whose `engine.py` it uses too.

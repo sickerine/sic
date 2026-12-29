@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Loads all of OpenAlex's papers into sic, or a fair part of them, on a disk that couldn't hold them besides the store.
 
-    all_papers.py WORK SIC [--every N] [--files FOLDER [--keep]] [--cores N] [--fetchers N] [--ahead N] [--room GB] [--memory SIZE]
+    all_papers.py WORK SIC [--every N] [--files FOLDER [--keep] | --sorted FOLDER] [--cores N] [--fetchers N] [--ahead N] [--room GB] [--memory SIZE]
 
 It downloads the files of OpenAlex's free snapshot in their own order, some 7.5 GB at a time, deals the records of each such group out to packed files
 as openalex.py does, sends these to sic and deletes them. --ahead (2) groups wait while one is loaded. The list of the snapshot stays in
@@ -10,6 +10,8 @@ WORK/manifest.json, so that a later snapshot doesn't mix with this one.
 --every takes only each Nth file, from the second on. The first papers are small, with few abstracts, and the last half has most of the bytes, so the first
 files say little about all of them. With 5 it's 93 million papers with the same bytes each as all have, and they change five times as fast along the way.
 Files of the snapshot that are in the FOLDER of --files aren't downloaded; with --keep those that are stay there. It has to be on the disk of WORK/papers.
+
+--sorted loads the papers as subject_order/sort.py left them in a FOLDER, in the order it gave them, and downloads nothing. That has to be done with the same --every.
 
 After each group it notes how many papers are in segments of 1.5 million and more, and how many of them sic learned from: that should be all. It stops
 when sic broke down, since it doesn't learn again before it's started anew.
@@ -57,8 +59,21 @@ def packed(files):
     return sum(f["meta"]["content_length"] for f in files)
 
 
-def fetch(todo, papers, processes, ahead, kept, keep, sample):
-    """Fills the folder `papers` with one folder for each group, never more than `ahead` besides the one that's being loaded, and `sample` with some of each."""
+def gather(group, out, folder):
+    """Puts files that were sorted by subject together from their parts. zstd takes such parts one behind the other."""
+    os.makedirs(out)
+    for n, file in enumerate(group):
+        with open(f"{out}/{n:04}.ndjson.zst", "wb") as whole:
+            for batch, at, size in file["pieces"]:
+                with open(f"{folder}/{batch:04}.zst", "rb") as part:
+                    part.seek(at)
+                    if whole.write(part.read(size)) != size:
+                        raise OSError(f"batch {batch} is cut short")
+
+
+def fetch(todo, papers, processes, ahead, kept, keep, sample, arranged):
+    """Fills the folder `papers` with one folder for each group, never more than `ahead` besides the one that's being loaded, and `sample` with some of each,
+    unless they're sorted: sort.py keeps some of them itself."""
     os.setsid()
     os.nice(10)
     for i, group in todo:
@@ -68,7 +83,7 @@ def fetch(todo, papers, processes, ahead, kept, keep, sample):
         for left in range(9, -1, -1):
             shutil.rmtree(coming, ignore_errors=True)
             try:
-                dealt(group, counted(group), str(coming), processes, 1, kept, keep)
+                gather(group, str(coming), arranged) if arranged else dealt(group, counted(group), str(coming), processes, 1, kept, keep)
                 break
             except OSError as error:
                 print(f"group {i} didn't come: {error}", flush=True)
@@ -79,7 +94,8 @@ def fetch(todo, papers, processes, ahead, kept, keep, sample):
         for file in coming.iterdir():
             file.rename(coming / f"{i:04}-{file.name}")
         chance = random.Random(i)
-        (sample / f"{i:04}.ndjson").write_bytes(some(chance.choice(sorted(coming.iterdir())), 1000, chance))
+        if not arranged:
+            (sample / f"{i:04}.ndjson").write_bytes(some(chance.choice(sorted(coming.iterdir())), 1000, chance))
         coming.rename(place)
 
 
@@ -100,12 +116,14 @@ def learned(store):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("work", type=Path), p.add_argument("sic"), p.add_argument("--every", type=int)
-    p.add_argument("--files", type=Path), p.add_argument("--keep", action="store_true")
+    p.add_argument("--files", type=Path), p.add_argument("--keep", action="store_true"), p.add_argument("--sorted", type=Path)
     p.add_argument("--cores", type=int, default=16), p.add_argument("--fetchers", type=int, default=12), p.add_argument("--ahead", type=int, default=2)
     p.add_argument("--room", type=float, default=60), p.add_argument("--memory", default="2GiB")
     a = p.parse_args()
     if a.keep and not a.files:
         p.error("--keep needs --files")
+    if a.sorted and a.files:
+        p.error("sorted papers don't need --files")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside; the same command goes on"))
     os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:a.cores])
     cores, work = len(os.sched_getaffinity(0)), a.work.resolve()
@@ -118,7 +136,15 @@ def main():
     files = chosen(listed)
     # So many times the bytes of the files so far are those of the whole snapshot.
     share = lambda some: packed(files) / packed(some)
-    whole, (server, known) = groups(chosen(listed, a.every)), program(a.sic, work)
+    picked, (server, known) = chosen(listed, a.every), program(a.sic, work)
+    if a.sorted:
+        plan = json.loads((a.sorted / "plan.json").read_text())
+        if counted(plan["files"]) != counted(picked):
+            raise SystemExit("other papers were sorted than these: --every has to be the same")
+        picked = [plan["files"][i] for i in plan["order"]]
+        for file in a.sorted.glob("*.ndjson"):
+            shutil.copy(file, sample)
+    whole = groups(picked)
     print(f"snapshot of {listed['date']}: {sum(map(len, whole)):,} files, {sum(map(counted, whole)):,} records, "
           f"{sum(map(packed, whole)) / 1e9:.1f} GB packed, {len(whole)} groups", flush=True)
     rested = store / "at-rest.json"
@@ -133,7 +159,7 @@ def main():
             if path.suffix == ".new" or int(path.name) < state["loaded"]:
                 shutil.rmtree(path)
         todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
-        fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample))
+        fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample, a.sorted and str(a.sorted.resolve())))
         process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores))
         guards = [tied(process.pid)]
         try:
@@ -151,7 +177,7 @@ def main():
                     if fetching.exitcode is not None and not here.exists():
                         raise SystemExit("the papers didn't come: the same command tries again")
                     time.sleep(0.2)
-                dealt_out = sorted(glob.glob(f"{here}/*.gz"), key=numbered)
+                dealt_out = sorted(map(str, here.iterdir()), key=numbered)
                 load(process, client, dealt_out)
                 with run.lock:
                     state["loaded"], state["files"] = i + 1, state["files"] + len(dealt_out)

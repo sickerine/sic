@@ -191,7 +191,7 @@ def load(process, client, files):
         name = os.path.basename(file)
         with open(file, "rb") as body:
             client.send("POST", f"/indexes/docs/documents?customMetadata={name}", body, "application/x-ndjson",
-                        "gzip" if name.endswith(".gz") else None)
+                        {".gz": "gzip", ".zst": "zstd"}.get(os.path.splitext(name)[1]))
 
     def check():
         tasks = patiently(taken, client)
