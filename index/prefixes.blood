@@ -12,26 +12,22 @@ namespace sic.index
 // An odd one points to a u32 end index per 65,536 rows, then the low 16 bits
 // of the matching rows. Only read the pages which overlap the window.
 
-priv struct Bounds {
-    low: u32 = 0
-    high: u32 = 0
-    second: u32 = 0
-    rest: u32 = 0
-}
-
 struct PrefixPlan {
     stats: WordStats = WordStats {}
     impact: Impact = Impact.new(0)
     field: u16 = 0
     groups: u64 = 0
+    /// A bit for each of a row's fields that has only one word. The last bit stands for the eighth and all later fields. The
+    /// reader checks the actual word counts on the selected documents before ranking.
     singles: Vec<u8> = []
     letters: Vec<u32> = []
-    bounds: Vec<Bounds> = []
-    starts: Vec<u32> = []
+    /// Whether several fields are searchable, and then where they start in each row.
+    several: bool = false
+    fields: RowFields = RowFields {}
 }
 
 fn PrefixPlan.same_fields(plan: PrefixPlan, field: u16, single: bool) -> bool {
-    field == plan.field && single == plan.bounds.is_empty()
+    field == plan.field && single != plan.several
 }
 
 // Every field takes at least one byte in the counts stream. The merge
@@ -59,24 +55,56 @@ fn first_letter(word: [u8]) -> u32 {
     c.c
 }
 
+/// The plan for the rows that the writer collected.
+fn WordWriter.plan(mut w: WordWriter, settings: Settings, names: [str], n: u64, sample: (u64) -> u32) -> PrefixPlan {
+    let (rows, at) = (std.mem.take(mut w.rows), (0u64, 0u64))
+    let plan = w.plan_rows(settings, names, rows.lengths.len(), { i, mut row => rows.get(mut at, i, mut row); true }, n, sample)
+    w.rows = move rows
+    plan
+}
+
 // Use a sample of the largest vocabulary to choose the letters. Only the
 // choice is approximate. All workers then cover the same letters in full.
-fn WordWriter.plan(mut w: WordWriter, settings: Settings, names: [str], n: u64, sample: (u64) -> u32) -> PrefixPlan {
-    let rows = w.lengths.len()
+// `counts` gets the counts of a row, or returns false to stop.
+fn WordWriter.plan_rows(mut w: WordWriter, settings: Settings, names: [str], rows: u64, counts: (u64, mut Vec<Count>) -> bool,
+    n: u64, sample: (u64) -> u32) -> PrefixPlan {
     let plan = PrefixPlan {}
     plan.stats.norms = Vec.with_capacity<u8>(rows)
     let (fields, _) = settings.search_order(names)
-    if fields.is_empty() { w.short_stats(mut plan); return plan }
-    w.prefixes.field = fields[0]
-    plan.field = fields[0]
-    let rest = fields[1..].to_vec()
-    rest.sort()
-    w.fields = [fields[0]]
-    w.fields.append_move(move rest)
-    w.prefixes.planes = if fields.len() == 1 { 2 } else { 3 }
-    if rows < 128 || n == 0 { w.short_stats(mut plan); return plan }
+    if !fields.is_empty() {
+        w.prefixes.field = fields[0]
+        plan.field = fields[0]
+        let rest = fields[1..].to_vec()
+        rest.sort()
+        let order: Vec<u16> = [fields[0]]
+        order.append_move(move rest)
+        w.order = FieldOrder.new(order)
+        w.prefixes.planes = if fields.len() == 1 { 2 } else { 3 }
+    }
+    let letters = !fields.is_empty() && rows >= 128 && n != 0
+    if letters { plan.choose(rows, w.prefixes.planes, n, sample) }
+    if letters {
+        plan.singles = Vec.with_capacity<u8>(rows)
+        plan.several = fields.len() > 1
+        if plan.several { plan.fields = RowFields.new(rows, fields.len(), PLAIN) }
+    }
+    let row: Vec<Count> = []
+    for i in 0..rows {
+        if !counts(i, mut row) { return plan }
+        let words = 0u32
+        for c in row { words += c.words }
+        plan.stats.add(words)
+        w.note(row)
+        if letters { plan.add(row) }
+    }
+    plan.fields.close()
+    plan.prepare_impact()
+    plan
+}
+
+priv fn PrefixPlan.choose(mut plan: PrefixPlan, rows: u64, planes: u64, n: u64, sample: (u64) -> u32) {
     plan.groups = (rows + 63) >> 6
-    let limit = (16 * rows - 8) / (8 + 8 * (plan.groups + 1) * w.prefixes.planes)
+    let limit = (16 * rows - 8) / (8 + 8 * (plan.groups + 1) * planes)
     let samples: Vec<Sample> = []
     let step = std.num.max(1u64, n / 1024)
     let at: u64 = 0
@@ -96,50 +124,37 @@ fn WordWriter.plan(mut w: WordWriter, settings: Settings, names: [str], n: u64, 
     }
     for s in samples { plan.letters.push(s.letter) }
     plan.letters.sort()
-    plan.singles = Vec.with_capacity<u8>(rows)
-    // Combined positions lay the fields end to end. Keep the common
-    // two-field case inline and use a zero-terminated run for the others.
-    plan.starts.push(0)
-    if fields.len() > 1 { plan.bounds = Vec.with_capacity<Bounds>(rows) }
-    at = 0
-    for bytes in w.lengths {
-        let bounds = Bounds {}
-        let end = at + bytes.to_u64()
-        let start: u32 = 0
-        let words = 0u32
-        let singles: u8 = 0
-        let mask: u8 = 1
-        while at < end {
-            let (field, count, span) = take_count(w.counts, mut at)
-            words += count
-            if count == 1 { singles |= mask }
-            if mask < 128 { mask <<= 1 }
-            if field == fields[0] { bounds.low = start; bounds.high = start + span }
-            if start != 0 {
-                if bounds.second == 0 {
-                    bounds.second = start
-                } else {
-                    if bounds.rest == 0 { bounds.rest = plan.starts.len().to_u32() }
-                    plan.starts.push(start)
-                }
-            }
-            start += span
-        }
-        if bounds.rest != 0 { plan.starts.push(0) }
-        plan.stats.add(words)
-        plan.singles.push(singles)
-        if fields.len() > 1 { plan.bounds.push(bounds) }
+}
+
+priv fn PrefixPlan.add(mut plan: PrefixPlan, row: [Count]) {
+    let singles: u8 = 0
+    let mask: u8 = 1
+    for c in row {
+        if c.words == 1 { singles |= mask }
+        if mask < 128 { mask <<= 1 }
     }
-    plan.prepare_impact()
-    plan
+    plan.singles.push(singles)
+    if plan.several { plan.fields.add(row, plan.field) }
 }
 
 priv const PREFIX_HITS: u64 = 128
 
+/// A letter whose words are still coming, with its bitmaps one after another.
 priv struct Prefix {
     letter: u32
     hits: u64 = 0
     bits: Vec<u64>
+}
+
+/// A complete entry of the table. `at` is where its planes are in memory, or in the side file if they're away.
+struct Packed {
+    key: u32
+    docs: u64
+    at: u64
+    size: u64 = 0
+    away: bool = false
+    /// Where each plane is from there, like in the table. A literal has no third one.
+    planes: [u64; 3] = [0; 3]
 }
 
 // The packed bytes sort in spelling order above all Unicode scalars.
@@ -154,50 +169,64 @@ fn literal_key(word: [u8]) -> u32 {
     key
 }
 
+priv const LITERALS: u32 = 0x80000000
+
+/// Rows in ascending order: their numbers, or a bitmap as soon as that's smaller.
+@derive(std.Default)
+priv struct RowSet { rows: Vec<u32> = [], bits: Vec<u64> = [], count: u64 = 0 }
+
+priv fn RowSet.add(mut s: RowSet, row: u64, groups: u64) {
+    s.count += 1
+    if s.bits.is_empty() {
+        if s.rows.len() < 2 * groups { s.rows.push(row.to_u32()); return }
+        s.bits = Vec.filled<u64>(groups, 0)
+        for x in s.rows { s.bits[x.to_u64() >> 6] |= 1u64 << (x.to_u64() & 63) }
+        s.rows = []
+    }
+    s.bits[row >> 6] |= 1u64 << (row & 63)
+}
+
+priv fn RowSet.write(s: RowSet, groups: u64, mut out: std.bytes.Bytes) -> bool {
+    if !s.bits.is_empty() { return write_plane(s.bits, s.count, mut out) }
+    let pages = (groups + 1023) >> 10
+    if pages * 4 + s.count * 2 >= groups * 8 {
+        let bits = Vec.filled<u64>(groups, 0)
+        for x in s.rows { bits[x.to_u64() >> 6] |= 1u64 << (x.to_u64() & 63) }
+        return write_plane(bits, s.count, mut out)
+    }
+    let i = 0u64
+    for page in 0..pages {
+        while i < s.rows.len() && s.rows[i].to_u64() >> 16 == page { i += 1 }
+        out.push_u32_le(i.to_u32())
+    }
+    for x in s.rows { out.push_u16_le((x & 65535).to_u16()) }
+    true
+}
+
 @derive(std.Default)
 priv struct Literal {
     key: u32 = 0
-    starts: Vec<u32> = []
-    whole: Vec<u32> = []
+    starts: RowSet = RowSet {}
+    whole: RowSet = RowSet {}
 }
 
 struct Prefixes {
     field: u16 = 0
     planes: u64 = 0
     next: u64 = 0
+    /// The first letter of a range may have begun in the one before, and the last may go on in the next one.
     entries: Vec<Prefix> = []
-    literals: Vec<Literal> = []
     pending: Literal = Literal {}
     covered: bool = false
     used: u64 = 0
     groups: u64 = 0
+    packed: Vec<Packed> = []
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 @inline
-priv fn PrefixPlan.starts_here(plan: PrefixPlan, b: Bounds, pos: u32) -> bool {
-    if pos == 0 || pos == b.second { return true }
-    let j = b.rest.to_u64()
-    if j != 0 {
-        while plan.starts[j] != 0 && plan.starts[j] < pos { j += 1 }
-        return plan.starts[j] == pos
-    }
-    false
-}
-
-// The last bit represents the eighth and all later fields. The reader
-// checks the actual word counts on the selected documents before ranking.
-priv fn PrefixPlan.single(plan: PrefixPlan, row: u64, pos: u32) -> bool {
-    let singles = plan.singles[row]
-    if singles == 0 || plan.bounds.is_empty() { return singles != 0 }
-    let b = plan.bounds[row]
-    if b.second == 0 || pos < b.second { return singles & 1 != 0 }
-    let mask = 2u8
-    let j = b.rest.to_u64()
-    while j != 0 && mask < 128 && plan.starts[j] != 0 && plan.starts[j] <= pos {
-        mask <<= 1
-        j += 1
-    }
-    singles & mask != 0
+priv fn PrefixPlan.single(plan: PrefixPlan, row: u64, index: u32) -> bool {
+    plan.singles[row] & (1u8 << std.num.min(index, 7).to_u8()) != 0
 }
 
 // A whole field may have its only indexed word at a nonzero position.
@@ -206,9 +235,9 @@ priv fn PrefixPlan.single(plan: PrefixPlan, row: u64, pos: u32) -> bool {
 fn Prefixes.exclusions(mut p: Prefixes, plan: PrefixPlan, word: [u8], known: u8, base: u64,
     gaps: [u32], ends: [u64], steps: [u32]) -> u8 {
     let key = if p.covered { 0u32 } else { literal_key(word) }
-    let flags = if plan.bounds.is_empty() { NO_FIRST } else { NO_WHOLE | NO_FIRST }
+    let flags = if !plan.several { NO_FIRST } else { NO_WHOLE | NO_FIRST }
     if known == flags && key == 0 { return flags }
-    if plan.bounds.is_empty() && key == 0 {
+    if !plan.several && key == 0 {
         let first: u64 = 0
         for end in ends {
             if steps[first] == 0 { return 0 }
@@ -224,34 +253,35 @@ fn Prefixes.exclusions(mut p: Prefixes, plan: PrefixPlan, word: [u8], known: u8,
         let pos = steps[i]
         let zero = false
         let only = false
-        if plan.bounds.is_empty() {
+        if !plan.several {
             zero = pos == 0
             only = plan.singles[row] != 0
             if zero { flags &= ~NO_FIRST }
             i = ends[j]
         } else if i + 1 == ends[j] {
-            let b = plan.bounds[row]
-            if pos == b.low && pos < b.high { flags &= ~NO_FIRST }
-            only = plan.single(row, pos)
-            if key != 0 { zero = plan.starts_here(b, pos) }
+            let at = plan.fields.find(row, pos)
+            zero = pos == at.start
+            if zero && at.main { flags &= ~NO_FIRST }
+            only = plan.single(row, at.index)
             i += 1
         } else {
-            let b = plan.bounds[row]
             let first = false
+            let at = Found {}
             pos = 0
             while i < ends[j] {
                 pos += steps[i]
-                if pos >= b.low && pos < b.high { first = true }
-                if plan.starts_here(b, pos) { zero = true }
-                if plan.single(row, pos) { only = true }
+                if pos >= at.end { at = plan.fields.find(row, pos) }
+                if at.main { first = true }
+                if pos == at.start { zero = true }
+                if plan.single(row, at.index) { only = true }
                 i += 1
             }
             if first && zero { flags &= ~NO_FIRST }
         }
         if only { flags &= ~NO_WHOLE }
         if key != 0 && zero {
-            p.pending.starts.push(row.to_u32())
-            if only { p.pending.whole.push(row.to_u32()) }
+            p.pending.starts.add(row, plan.groups)
+            if only { p.pending.whole.add(row, plan.groups) }
         }
         if flags == known && key == 0 { break }
         row += 1
@@ -267,10 +297,7 @@ priv fn PrefixPlan.minimum(plan: PrefixPlan, word: [u8]) -> u64 {
 fn Prefixes.literal(mut p: Prefixes, plan: PrefixPlan, word: [u8], df: u64) {
     if p.pending.key == 0 { return }
     let done = std.mem.take(mut p.pending)
-    if df >= plan.minimum(word) {
-        p.groups = plan.groups
-        p.keep(move done)
-    }
+    if df >= plan.minimum(word) { p.pack_literal(done, plan.groups) }
 }
 
 // Below the threshold no rows are needed. Above it, concatenate the
@@ -295,26 +322,52 @@ fn Prefixes.reuse_literal(mut p: Prefixes, plan: PrefixPlan, word: [u8], st: Gen
             let _ = a.groups(s, 0, s.docs.to_u64(), plane) { row, bits =>
                 let left = bits
                 while left != 0 {
-                    let live = map.number(s, (row + left.trailing_zeros()).to_u32()).to_u32()
-                    if plane == 0 { entry.starts.push(live) } else { entry.whole.push(live) }
+                    let live = map.number(s, (row + left.trailing_zeros()).to_u32())
+                    if plane == 0 { entry.starts.add(live, plan.groups) } else { entry.whole.add(live, plan.groups) }
                     left &= left - 1
                 }
                 false
             }
         }
     }
-    p.groups = plan.groups
-    p.keep(move entry)
+    p.pack_literal(entry, plan.groups)
     true
 }
 
-priv fn Prefixes.keep(mut p: Prefixes, move entry: Literal) {
-    let pages = 4 * ((p.groups + 1023) >> 10)
-    let bytes = 32 + std.num.min(8 * p.groups, pages + entry.starts.len() * 2) +
-        std.num.min(8 * p.groups, pages + entry.whole.len() * 2)
-    if p.used + bytes > 2 * 64 * p.groups { return }
-    p.used += bytes
-    p.literals.push(move entry)
+priv fn Prefixes.pack_literal(mut p: Prefixes, l: Literal, groups: u64) {
+    p.groups = groups
+    let start = p.data.len()
+    let e = Packed { key: l.key, docs: l.starts.count, at: start }
+    e.planes[0] = if l.starts.write(groups, mut p.data) { 1 } else { 0 }
+    e.planes[1] = (p.data.len() - start) * 2
+    e.planes[1] += if l.whole.write(groups, mut p.data) { 1u64 } else { 0 }
+    e.size = p.data.len() - start
+    if p.fits(e) { p.packed.push(e) } else { p.data.truncate(start) }
+}
+
+/// Whether there's room for another literal, which is then used.
+fn Prefixes.fits(mut p: Prefixes, e: Packed) -> bool {
+    if p.used + 32 + e.size > 2 * 64 * p.groups { return false }
+    p.used += 32 + e.size
+    true
+}
+
+/// Packs a letter that's complete, unless it has too few hits.
+priv fn Prefixes.pack(mut p: Prefixes, e: Prefix, planes: u64) {
+    if e.hits < PREFIX_HITS { return }
+    let groups = e.bits.len() / planes
+    let start = p.data.len()
+    let made = Packed { key: e.letter, docs: 0, at: start }
+    for i in 0..planes {
+        let bits = e.bits[i * groups..(i + 1) * groups]
+        let count = 0u64
+        for x in bits { count += x.popcount() }
+        if i == 0 { made.docs = count }
+        let at = p.data.len() - start
+        made.planes[i] = at * 2 + if write_plane(bits, count, mut p.data) { 1u64 } else { 0 }
+    }
+    made.size = p.data.len() - start
+    p.packed.push(made)
 }
 
 fn Prefixes.needs_rows(mut p: Prefixes, plan: PrefixPlan, word: [u8]) -> bool {
@@ -330,7 +383,10 @@ fn Prefixes.add(mut p: Prefixes, plan: PrefixPlan, word: [u8], uses: [u64]) {
     let key = plan.letters[p.next]
     let groups = plan.groups
     if p.entries.is_empty() || p.entries[p.entries.len() - 1].letter != key {
-        let planes = if plan.bounds.is_empty() { 2u64 } else { 3u64 }
+        let planes = if plan.several { 3u64 } else { 2u64 }
+        if p.entries.len() == 2 {
+            if (try p.entries.pop()) is .Ok(done) { p.pack(done, planes) }
+        }
         p.entries.push(Prefix { letter: key, bits: Vec.filled<u64>(groups * planes, 0) })
     }
     let last = p.entries.len() - 1
@@ -341,21 +397,17 @@ fn Prefixes.add(mut p: Prefixes, plan: PrefixPlan, word: [u8], uses: [u64]) {
         let slot = row >> 6
         let bit = 1u64 << (row & 63)
         p.entries[last].bits[slot] |= bit
-        if plan.bounds.is_empty() {
-            if pos == 0 { p.entries[last].bits[groups + slot] |= bit }
-        } else {
-            let b = plan.bounds[row]
-            if plan.starts_here(b, pos) { p.entries[last].bits[groups + slot] |= bit }
-            if pos >= b.low && pos < b.high { p.entries[last].bits[2 * groups + slot] |= bit }
-        }
+        if plan.several {
+            let at = plan.fields.find(row, pos)
+            if pos == at.start { p.entries[last].bits[groups + slot] |= bit }
+            if at.main { p.entries[last].bits[2 * groups + slot] |= bit }
+        } else if pos == 0 { p.entries[last].bits[groups + slot] |= bit }
     }
 }
 
-// Only the last letter of one range can also start the next.
+/// Adds the next range. After it only its last letter can go on.
 fn Prefixes.append(mut p: Prefixes, mut other: Prefixes) {
     if other.groups != 0 { p.groups = other.groups }
-    let literals: Vec<Literal> = std.mem.take(mut other.literals)
-    literals.drain_with { move entry => p.keep(move entry) }
     let entries: Vec<Prefix> = std.mem.take(mut other.entries)
     entries.drain_with { move entry =>
         let n = p.entries.len()
@@ -363,21 +415,29 @@ fn Prefixes.append(mut p: Prefixes, mut other: Prefixes) {
             p.entries[n - 1].hits += entry.hits
             for j in 0..entry.bits.len() { p.entries[n - 1].bits[j] |= entry.bits[j] }
         } else {
+            p.close()
             p.entries.push(move entry)
         }
     }
+    for e in other.packed {
+        if e.key >= LITERALS && !p.fits(e) { continue }
+        p.packed.push(Packed { key: e.key, docs: e.docs, at: p.data.len(), size: e.size, planes: e.planes })
+        p.data.push_bytes(other.data.view_range(e.at, e.at + e.size))
+    }
 }
 
-priv fn write_plane(bits: [u64], start: u64, offset: u64, mut out: std.bytes.Bytes) -> u64 {
-    let n: u64 = 0
-    for group in bits { n += group.popcount() }
+priv fn Prefixes.close(mut p: Prefixes) {
+    let entries: Vec<Prefix> = std.mem.take(mut p.entries)
+    for e in entries { p.pack(e, p.planes) }
+}
+
+/// Writes a bitmap with so many bits, or their numbers if that's shorter. Returns whether it's their numbers.
+priv fn write_plane(bits: [u64], count: u64, mut out: std.bytes.Bytes) -> bool {
     let pages = (bits.len() + 1023) >> 10
     let at = out.len()
-    let sparse = pages * 4 + n * 2 < bits.len() * 8
-    out.put_u64_le(offset, (at - start) * 2 + if sparse { 1 } else { 0 })
-    if !sparse {
+    if pages * 4 + count * 2 >= bits.len() * 8 {
         for group in bits { out.push_u64_le(group) }
-        return n
+        return false
     }
     let data = at + pages * 4
     out.resize(data, 0)
@@ -391,40 +451,36 @@ priv fn write_plane(bits: [u64], start: u64, offset: u64, mut out: std.bytes.Byt
         }
         out.put_u32_le(at + 4 * i, ((out.len() - data) >> 1).to_u32())
     }
-    n
+    true
+}
+
+/// Closes the table and writes what comes before the planes. These follow in the order in which `packed` is then.
+fn Prefixes.head(mut p: Prefixes, mut out: std.bytes.Bytes) {
+    if p.planes == 0 { return }
+    p.close()
+    p.packed.sort_unstable_by { a, b => a.key.cmp(b.key) }
+    out.push_u16_le(p.field)
+    out.push_u16_le(p.planes.to_u16())
+    out.push_u32_le(p.packed.len().to_u32())
+    let at = 8 + p.packed.len() * 8 * (p.planes + 1)
+    for e in p.packed {
+        out.push_u64_le(e.key.to_u64() | (e.docs << 32))
+        for i in 0..p.planes { out.push_u64_le(if i == 2 && e.key >= LITERALS { 0 } else { 2 * at + e.planes[i] }) }
+        at += e.size
+    }
 }
 
 fn Prefixes.finish(mut p: Prefixes, mut out: std.bytes.Bytes) {
-    p.entries.sort_unstable_by { a, b => a.letter.cmp(b.letter) }
-    let count = p.literals.len()
-    for entry in p.entries { if entry.hits >= PREFIX_HITS { count += 1 } }
-    if p.planes == 0 { return }
-    let start = out.len()
-    out.push_u16_le(p.field)
-    out.push_u16_le(p.planes.to_u16())
-    out.push_u32_le(count.to_u32())
-    let at = out.len()
-    out.resize(at + count * 8 * (p.planes + 1), 0)
-    for entry in p.entries {
-        if entry.hits < PREFIX_HITS { continue }
-        let groups = entry.bits.len() / p.planes
-        let docs = write_plane(entry.bits[..groups], start, at + 8, mut out)
-        out.put_u64_le(at, entry.letter.to_u64() | (docs << 32))
-        for i in 1..p.planes {
-            let _ = write_plane(entry.bits[i * groups..(i + 1) * groups], start, at + 8 + i * 8, mut out)
-        }
-        at += (p.planes + 1) * 8
-    }
-    for entry in p.literals {
-        out.put_u64_le(at, entry.key.to_u64() | (entry.starts.len() << 32))
-        let bits = Vec.filled<u64>(p.groups, 0)
-        for row in entry.starts { bits[row.to_u64() >> 6] |= 1u64 << (row.to_u64() & 63) }
-        let _ = write_plane(bits, start, at + 8, mut out)
-        for row in entry.starts { bits[row.to_u64() >> 6] = 0 }
-        for row in entry.whole { bits[row.to_u64() >> 6] |= 1u64 << (row.to_u64() & 63) }
-        let _ = write_plane(bits, start, at + 16, mut out)
-        at += (p.planes + 1) * 8
-    }
+    p.head(mut out)
+    for e in p.packed { out.push_bytes(p.data.view_range(e.at, e.at + e.size)) }
+}
+
+/// Moves the planes to the side file once there are many.
+fn Prefixes.spill(mut p: Prefixes, side: Side) needs { std.sys.Fs } fails { Error } {
+    if p.data.len() < side.chunk { return }
+    let base = side.write(p.data)?
+    for i in 0..p.packed.len() { if !p.packed[i].away { p.packed[i].at += base; p.packed[i].away = true } }
+    p.data.clear()
 }
 
 @derive(Copy)
@@ -686,43 +742,36 @@ priv fn close_gaps(word: u64, removed: u64) -> u64 {
     bits
 }
 
-// A disjoint join concatenates live rows. Reuse only letters covered
-// in full, with the same first field.
-fn Prefixes.reuse(mut p: Prefixes, mut plan: PrefixPlan, st: Generation, start: u64, numbers: [NewRows], bell: std.sync.WaitFlag) {
-    if plan.letters.is_empty() { return }
+// A disjoint join concatenates live rows. Reuse only a letter covered in full, with the same first field.
+fn Prefixes.reuse(mut p: Prefixes, letter: u32, plan: PrefixPlan, st: Generation, start: u64, numbers: [NewRows]) -> bool {
     let end = start + numbers.len()
     let groups = plan.groups
-    let rest: Vec<u32> = []
     let pieces = Vec.with_capacity<Summary>(end - start)
-    for letter in plan.letters {
-        pieces.clear()
-        let enough = false
-        for i in start..end {
-            let .Some(a) = st.segment(i).summary(i, letter) else { break }
-            if a.field != p.field || a.planes != p.planes { break }
-            // An intact table already met the minimum. After deletions
-            // count a hit only where a surviving row is certain.
-            let removed = st.info.pieces[i].removed.to_u64()
-            if removed == 0 || a.docs >= PREFIX_HITS + removed { enough = true }
-            pieces.push(a)
-        }
-        if !enough || pieces.len() != end - start { rest.push(letter); continue }
-        let bits = Vec.filled<u64>(groups * p.planes, 0)
-        for a in pieces {
-            if bell.is_set() { return }
-            let s = st.segment(a.piece)
-            let map = numbers[a.piece - start]
-            for plane in 0..p.planes {
-                let offset = plane * groups * 64
-                let _ = a.groups(s, 0, s.docs.to_u64(), plane) { row, word =>
-                    let n = map.number(s, row.to_u32())
-                    let live = if map.starts.is_empty() || word == 1 { word } else { close_gaps(word, s.removed()[row >> 6]) }
-                    mask_chunk(mut bits, offset + n, live)
-                    false
-                }
+    let enough = false
+    for i in start..end {
+        let .Some(a) = st.segment(i).summary(i, letter) else { return false }
+        if a.field != p.field || a.planes != p.planes { return false }
+        // An intact table already met the minimum. After deletions
+        // count a hit only where a surviving row is certain.
+        let removed = st.info.pieces[i].removed.to_u64()
+        if removed == 0 || a.docs >= PREFIX_HITS + removed { enough = true }
+        pieces.push(a)
+    }
+    if !enough { return false }
+    let bits = Vec.filled<u64>(groups * p.planes, 0)
+    for a in pieces {
+        let s = st.segment(a.piece)
+        let map = numbers[a.piece - start]
+        for plane in 0..p.planes {
+            let offset = plane * groups * 64
+            let _ = a.groups(s, 0, s.docs.to_u64(), plane) { row, word =>
+                let n = map.number(s, row.to_u32())
+                let live = if map.starts.is_empty() || word == 1 { word } else { close_gaps(word, s.removed()[row >> 6]) }
+                mask_chunk(mut bits, offset + n, live)
+                false
             }
         }
-        p.entries.push(Prefix { letter, hits: PREFIX_HITS, bits })
     }
-    plan.letters = move rest
+    p.pack(Prefix { letter, hits: PREFIX_HITS, bits }, p.planes)
+    true
 }
