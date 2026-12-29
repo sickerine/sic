@@ -290,6 +290,8 @@ snapshot keeps them until it closes, so reading more windows or fewer rows doesn
 Unrepresented prefixes use the ordinary lists. A change to searchable field order rebuilds the sets.
 
 The private SEGX trial stores membership for some two-character prefixes up to four UTF-8 bytes.
+Each segment can spend up to 42 bytes per hundred rows on four sets or, in the smaller trial,
+17 bytes per hundred rows on two sets. Both limits include the directory.
 The writer keeps at most 128 candidates by summed document frequency. It chooses among them by
 distinct documents, including the literal, then stores only the extensions and only when they
 take fewer bytes than the row lists. A query can ask for these sets whenever available (`.Any`),
