@@ -748,4 +748,4 @@ Vectors that you send, or that any other embedder makes, are compared with every
 
 ## Licence
 
-sic is under the [MIT licence](LICENSE). The word lists, the tables of characters and some other parts come from others and keep their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+sic is under the [GNU Affero General Public License](LICENSE), version 3 only (`AGPL-3.0-only`). Its source is in [this repository](https://github.com/sickerine/sic). Whoever lets others use a changed sic over a network has to offer them the source of the changed one. Versions up to 0.1.0-nightly.22 were published under the [MIT licence](NOTICE-MIT.md) and stay under it. The word lists, the tables of characters and some other parts come from others and keep their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

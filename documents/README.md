@@ -26,8 +26,6 @@ sic.documents.write_lengths(lengths, mut table)
 - `Model.open(bytes: [u8]) -> Model` checks the model and borrows it. For a
   mapping use `Prepared.read(bytes: [u8]) -> Prepared` once, then
   `prepared.model(bytes: [u8]) -> Model` with the same immutable bytes on each read.
-- `is_known(bytes: [u8]) -> bool` and `is_current(bytes: [u8]) -> bool` say by the first bytes
-  whether this version can read a model, and write with it.
 - `model.encode(json: [u8], mut out: std.bytes.Bytes)` appends one record.
   Concatenate workers' bytes and lengths in the same order. Records can move
   between segments unchanged as long as they use the same model.
@@ -75,11 +73,8 @@ Checksums detect accidental damage. They do not authenticate files.
 
 ## Record layout
 
-The model signature selects the record layout. SICDOCE is written today.
-Records of the model SICDOCB can only be read, and `prepared.writes()`
-says so. Each record ends with a checksum, the lowest two bytes of a hash of
-the others. With SICDOCB and without a model it's the whole hash of eight
-bytes.
+Each record ends with a checksum, the lowest two bytes of a hash of the
+others. Without a model it's the whole hash of eight bytes.
 
 Nothing says how long the JSON is until it has been read. The coder begins with
 the lowest 16 bits of the length in its state, so the reader has to end up with
@@ -89,8 +84,7 @@ So is an object whose top-level names, in their order, no object of the sample
 had, or only one: the first symbol has to be the shape of the whole, as
 readers find the fields by it.
 
-Without a model the first four bytes give the uncompressed size, as with
-SICDOCB. A body as long as that size is the JSON.
+Without a model the first four bytes give the size of the JSON, which follows.
 
 The compressed body ends with a four-byte rANS state, whose high byte is
 dropped when zero. The rest of the stream consists of two-byte words, so odd
@@ -101,13 +95,12 @@ that comes up often, with holes for the values that vary, which follow as
 symbols of their own. An object or list that's equal to an earlier one in the
 record is written as a copy of it. `templates.blood` describes a template's
 spelling. A list that comes up often can have a symbol of its own too.
-SICDOCB models have none of these.
 
 Most symbols depend on what came before. Learning picks for each path the one
 path, itself or another, whose last symbol says most about the next, and keeps
 a short list of what usually follows each of its symbols. A symbol that isn't
 on the list takes a mark and then its place in the path's whole alphabet
-(`contexts.blood`). Older models have no such lists.
+(`contexts.blood`).
 
 A number of four digits or more that no alphabet has is written as a symbol for
 the text around its digits, followed by the digits (`numbers.blood`). Where the
@@ -115,8 +108,6 @@ first digits aren't evenly spread, as in ids and scores, learning makes them
 part of the symbol. In a time like `2026-10-14T06:00:48` all digits count.
 The pattern of a time is kept even if all times of the sample are common and have
 their own symbols, and so is one that two common strings share: others may come.
-Models learned before that was so don't have such symbols, and with them a time is
-written as it always was.
 
 The previous word can select a short alphabet for the next one (`pairs.blood`).
 On a miss, the writer can refer back to one of the last 64 less common
@@ -125,12 +116,11 @@ of the sample to see how often that happens, and leaves it out where it doesn't
 pay.
 
 A word that no alphabet has is spelled out. Each letter's odds depend on up to
-two before it (`letters.blood`). In older models they depend on the letter
-before, and the word's length comes first (`older.blood`).
+two before it (`letters.blood`).
 
 The length table uses one eight-byte directory entry per 32 rows when the
-data offsets fit 34 bits and the table fits 128 MiB. Larger tables and older
-segments use two words per entry. This choice belongs to each table, so
+data offsets fit 34 bits and the table fits 128 MiB. Larger tables use
+two words per entry. This choice belongs to each table, so
 a merge can copy unchanged records and write a new directory.
 
 ## Training in chunks

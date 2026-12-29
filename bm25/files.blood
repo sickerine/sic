@@ -1,80 +1,11 @@
 namespace sic.bm25
 
-// A .seg.ask file is expendable. Three little-endian u64s (token count,
-// nonempty rows, directory size), the directory of posting offsets and bound
-// offsets, one length byte per row, two bytes per block and a checksum.
-const VERSION: u64 = 1
-
-linear struct File {
-    docs: u64
-    mapped: Vec<std.ReadMap> = []
-    local: std.bytes.Bytes = std.bytes.Bytes.new()
-}
-
-fn File.close(move f: File) {
-    let File { mapped, .. } = move f
-    mapped.drain_with { move m => let _ = try std.ReadMap.close(move m) }
-}
-
-priv fn File.bytes(f: File) -> [u8] from { f } {
-    if !f.mapped.is_empty() { return f.mapped[0].view_of() }
-    f.local.view_of()
-}
-
-fn File.table(f: File, s: sic.index.Snapshot, i: u64) -> Table from { f, s } {
-    if s.segment(i).ranking() is .Some(r) {
-        return Table { tokens: r.tokens, filled: r.filled, norms: r.norms, bounds: r.words, reference: r.reference }
-    }
-    let b = f.bytes()
-    let at = 24 + std.bytes.load_u64_le(b, 16)
-    Table {
-        tokens: std.bytes.load_u64_le(b, 0), filled: std.bytes.load_u64_le(b, 8)
-        starts: b[24..at], norms: b[at..at+f.docs], bounds: b[at+f.docs..b.len()-8]
-    }
-}
-
-priv fn valid(bytes: [u8], docs: u64) -> bool {
-    if bytes.len() < 32 + docs { return false }
-    let dir = std.bytes.load_u64_le(bytes, 16)
-    let end = bytes.len() - 8
-    dir <= end - 24 - docs && dir % 16 == 0 && std.hash.wyhash(bytes[..end], VERSION) == std.bytes.load_u64_le(bytes, end)
-}
-
-priv fn mapped(name: str, docs: u64) -> Option<std.ReadMap> needs { std.sys.Fs } {
-    let .Ok(m) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(name)) else { return .None }
-    if valid(m.view_of(), docs) { return .Some(move m) }
-    let _ = try std.ReadMap.close(move m)
-    .None
-}
-
-fn File.open(s: sic.index.Snapshot, i: u64) -> File needs { std.sys.Fs } {
-    let part = s.segment(i)
-    let docs = part.docs.to_u64()
-    if part.ranking().is_some() { return File { docs } }
-    let source = s.segment_name(i)
-    let name = "$source.ask"
-    if move mapped(name, docs) is .Some(m) {
-        return File { docs, mapped: [move m] }
-    }
-    let local = build(part)
-    // A concurrent merge can retire the segment while we still have it mapped.
-    if (std.sys.Fs.exists(source) ?? false) && (try std.sys.Fs.write_atomic(name, local)) is .Ok(_) {
-        if !(std.sys.Fs.exists(source) ?? true) { let _ = try std.sys.Fs.remove(name) }
-        if move mapped(name, docs) is .Some(m) { return File { docs, mapped: [move m] } }
-    }
-    // Search still works on a read-only filesystem, or when out of space.
-    File { docs, local }
-}
-
-// Like index.Snapshot, each simultaneous reader needs a distinct ReadMap
-// (Blood gives it a single owner). Their pages are shared by the OS. Only
-// the handles and the most recent spellings travel through a mutex.
-linear struct Slot {
+// What's remembered of a segment.
+struct Slot {
     dir: str
     name: str
     // Only a snapshot at least this new can retire the segment.
     last_seen: u64
-    idle: Vec<File> = []
     families: Families = Families {}
 }
 
@@ -82,17 +13,11 @@ linear struct Slots { items: Vec<Shared<Mutex<Slot>>> = [] }
 
 fn Slots.close(move slots: Slots) {
     let Slots { items } = move slots
-    items.drain_with { move item =>
-        Shared.release_mutex_with(move item) { move slot =>
-            let Slot { idle, .. } = move slot
-            Files.close(Files { files: move idle })
-        }
-    }
+    items.drain_with { move item => Shared.release_mutex(move item) }
 }
 
 pub struct Cache { slots: Mutex<Slots> }
 
-/// No files are opened until a question is asked.
 pub fn Cache.new() -> Cache { Cache { slots: Mutex.new(Slots {}) } }
 
 pub fn Cache.close(move c: Cache) {
@@ -100,8 +25,8 @@ pub fn Cache.close(move c: Cache) {
     Slots.close(Mutex.into_inner(move slots))
 }
 
-/// Pin one entry per segment. An upload can retire a slot without closing
-/// the mappings or changing the families used by an earlier question.
+/// Pin one entry per segment. An upload can retire a slot without changing
+/// the families used by an earlier question.
 fn Cache.pin(c: Cache, s: sic.index.Snapshot) -> Slots {
     let dir = s.directory()
     let names: Vec<str> = [s.segment_name(i) for i in 0..s.segments()]
@@ -112,7 +37,7 @@ fn Cache.pin(c: Cache, s: sic.index.Snapshot) -> Slots {
     let held = Slots {}
     c.slots.with { mut slots =>
         // Visit each slot once. A delayed question may still need an old
-        // segment, but must leave the newer reader's mappings in the cache.
+        // segment, but must leave what's kept for newer ones in the cache.
         let missing = slots.items.len()
         let found = Vec.filled<u64>(names.len(), missing)
         let older = false
@@ -141,48 +66,6 @@ fn Cache.pin(c: Cache, s: sic.index.Snapshot) -> Slots {
     }
     Slots.close(move retired)
     move held
-}
-
-linear struct Files { files: Vec<File> = [] }
-
-/// Whether a question finds the lengths and bounds of all segments at hand. If not, it reads them from the disk, or makes them first,
-/// which can take seconds. Newer segments have their own.
-pub fn Cache.is_ready(c: Cache, s: sic.index.Snapshot) -> bool {
-    let missing: Vec<u64> = [i for i in 0..s.segments() if s.segment(i).ranking().is_none()]
-    if missing.is_empty() { return true }
-    let held = c.pin(s)
-    defer Slots.close(move held)
-    missing.all({ i => Shared.with_mutex(held.items[i]) { slot => !slot.idle.is_empty() } })
-}
-
-fn Files.close(move set: Files) {
-    let Files { files } = move set
-    files.drain_with { move f => File.close(move f) }
-}
-
-fn Slots.acquire(slots: Slots, s: sic.index.Snapshot) -> Files needs { std.sys.Fs } {
-    let set = Files {}
-    for i in 0..slots.items.len() {
-        // Making a missing file takes a while, so the others wait for the first one to have made it.
-        set.files.push_linear(Shared.with_mutex(slots.items[i]) { mut slot =>
-            let ready = try slot.idle.pop_linear()
-            if move ready is .Ok(f) { move f } else { File.open(s, i) }
-        })
-    }
-    move set
-}
-
-fn Slots.put(slots: Slots, move set: Files) {
-    let Files { files } = move set
-    let i = 0u64
-    files.drain_with { move f =>
-        let spare: Option<File> = .Some(move f)
-        Shared.with_mutex(slots.items[i]) { mut slot =>
-            if std.mem.replace(mut spare, .None) is .Some(ready) { slot.idle.push_linear(move ready) }
-        }
-        if move spare is .Some(left) { File.close(move left) }
-        i += 1
-    }
 }
 
 /// The spellings to mark, grouped by question word.

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Asks two versions of sic the same random searches, on the same stores of real papers, and writes down every difference.
+"""Asks two versions of sic the same random searches, on stores of the same real papers, and writes down every difference.
 
     searches.py OLD NEW WORK [--seeds 1-16] [--jobs N] [--searches N] [--records N] [--limit SECONDS] [--prepare | --fetch]
 
-The papers are a sample of OpenAlex's free snapshot. OLD writes three stores of them: one like that of a library, one with
+The papers are a sample of OpenAlex's free snapshot. Each version writes three stores of them: one like that of a library, one with
 stop words, and one where every field is searched. Each ends with a small new segment and has deletions. Both versions then
 get a copy and the same searches, which mix typos, unfinished and very common words, phrases, Boolean searches, filters,
 sort, distinct, facets, thresholds and deep pages, under twelve sets of ranking rules. IDs, their order, scores with
@@ -94,14 +94,14 @@ def papers(work):
             yield from map(slim, lines)
 
 
-def make(papers_of, work, name, old, records):
-    """One store, written by the older version, and a sample of its papers to make searches from."""
+def make(papers_of, work, name, sic, records):
+    """One store that this version writes, and a sample of its papers to make searches from."""
     store = work / name.replace(" ", "-")
     if (store / "sample.json").exists():
         return
     shutil.rmtree(store, ignore_errors=True)
     chance, sample, last, count = random.Random(name), [], [], 0
-    server = Server(old, store, patience=600)
+    server = Server(sic, store, patience=600)
     try:
         server.do("POST", "/indexes", {"uid": "docs", "primaryKey": "id"})
         server.do("PATCH", DOCS + "/settings", {**STORES[name], "filterableAttributes": list(FIELDS), "sortableAttributes": ["cited_by_count", "publication_year"]})
@@ -366,12 +366,13 @@ def shown(answer, other):
 
 def one(seed, name, work, stores, programs, count, limit):
     """All searches of one seed on one store."""
-    store, counts, faults, notes, lines = Path(stores) / name.replace(" ", "-"), collections.Counter(), [], [], []
-    folders = [Path(work) / "run" / f"{Path(stores).name}-{name.replace(' ', '-')}-{seed}-{side}" for side in ("old", "new")]
-    asker, servers = Asker(f"{seed} {name}", json.loads((store / "sample.json").read_text())), []
+    counts, faults, notes, lines = collections.Counter(), [], [], []
+    sources = [Path(s) / name.replace(" ", "-") for s in stores]
+    folders = [Path(work) / "run" / f"{Path(s).name}-{name.replace(' ', '-')}-{seed}-{side}" for s, side in zip(stores, ("old", "new"))]
+    asker, servers = Asker(f"{seed} {name}", json.loads((sources[0] / "sample.json").read_text())), []
     try:
-        for binary, folder in zip(programs, folders):
-            copy(store / "data", folder / "data")
+        for binary, source, folder in zip(programs, sources, folders):
+            copy(source / "data", folder / "data")
             servers.append(Server(binary, folder, patience=limit * 4))
         with ThreadPoolExecutor(2) as both:
             for number, rules in enumerate(RULES):
@@ -456,7 +457,7 @@ def one(seed, name, work, stores, programs, count, limit):
 
 
 def main():
-    p = options(__doc__)
+    p = options(__doc__, "old", "new")
     p.add_argument("--searches", type=int, default=1200, help="how many for each seed on each store, 1200 if left out")
     p.add_argument("--records", type=int, default=1_000_000, help="how many papers, a million if left out. The store with every field gets a fifth")
     p.add_argument("--limit", type=int, default=20, help="seconds after which a search is stopped, 20 if left out")
@@ -475,12 +476,14 @@ def main():
         part.rename(args.work / "papers")
     if args.prepare or args.fetch:
         return
-    # Each older version writes stores of its own.
-    stores = args.work.resolve() / "stores" / f"{short(about_old)}-{args.records}"
-    stores.mkdir(parents=True, exist_ok=True)
-    for name in STORES:
-        make(args.work, stores, name, old, args.records)
-    tasks = [(seed, name, str(args.work.resolve()), str(stores), (old, new), args.searches, args.limit) for seed in args.seeds for name in STORES]
+    stores = []
+    for sic, about in (old, about_old), (new, about_new):
+        folder = args.work.resolve() / "stores" / f"{short(about)}-{args.records}"
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in STORES:
+            make(args.work, folder, name, sic, args.records)
+        stores.append(str(folder))
+    tasks = [(seed, name, str(args.work.resolve()), stores, (old, new), args.searches, args.limit) for seed in args.seeds for name in STORES]
     work_through(args, "searches", {"old": about_old, "new": about_new, "records": args.records, "searches a round": args.searches, "limit": args.limit}, tasks, one)
 
 
