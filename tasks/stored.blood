@@ -1,12 +1,13 @@
 namespace sic.tasks
 
 // Documents that wait on disk for their task, one JSON object a line. Packed files start with a mark and two u64,
-// the bytes of documents and the bytes of the file. Each piece has two u32, its size packed and unpacked, and a gzip stream.
+// the bytes of documents and the bytes of the file. Each piece has three u32, the sum of all that follows in it and its size
+// packed and unpacked, and a deflate stream. The sum is taken over what's packed, as that's a tenth of the documents.
 
 /// Text can't begin like this.
-priv const MARK: [u8; 8] = [0, 'p', 'a', 'c', 'k', 'e', 'd', '2']
+priv const MARK: [u8; 8] = [0, 'p', 'a', 'c', 'k', 'e', 'd', '3']
 priv const FILE_HEAD: u64 = 24
-priv const PIECE_HEAD: u64 = 8
+priv const PIECE_HEAD: u64 = 12
 /// The most bytes of documents in a piece.
 priv const STORED_PIECE: u64 = 1 << 20
 
@@ -32,11 +33,10 @@ pub fn PackedDocuments.write(mut p: PackedDocuments, fd: std.os.Fd, lines: [u8])
         let end: u64 = std.num.min(lines.len(), at + STORED_PIECE)
         let head: u64 = out.len()
         for _ in 0..PIECE_HEAD { out.push(0) }
-        let n: u64 = std.compress.gzip.compress_level_with_scratch_into(lines[at..end], 1, mut scratch, mut out)
-        for i in 0..4u32 {
-            out[head + i.to_u64()] = (n >> (i * 8) & 255).to_u8()
-            out[head + 4 + i.to_u64()] = ((end - at) >> (i * 8) & 255).to_u8()
-        }
+        let n: u64 = std.compress.deflate.deflate_level_with_scratch_into(lines[at..end], 1, mut scratch, mut out)
+        put_u32(mut out, head + 4, n.to_u32())
+        put_u32(mut out, head + 8, (end - at).to_u32())
+        put_u32(mut out, head, piece_sum(out[head..]))
         at = end
     }
     write_all_at(fd, p.written, out)?
@@ -44,6 +44,11 @@ pub fn PackedDocuments.write(mut p: PackedDocuments, fd: std.os.Fd, lines: [u8])
     p.written += out.len()
     p.written
 }
+
+priv fn put_u32(mut out: Vec<u8>, at: u64, x: u32) { for i in 0..4u32 { out[at + i.to_u64()] = (x >> (i * 8) & 255).to_u8() } }
+
+/// The sum that a piece begins with, of its sizes and what's packed.
+priv fn piece_sum(piece: [u8]) -> u32 { std.hash.crc32(piece[4..]) }
 
 /// Fills in both lengths before the file is synced with its task.
 pub fn PackedDocuments.finish(p: PackedDocuments, fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
@@ -53,9 +58,7 @@ pub fn PackedDocuments.finish(p: PackedDocuments, fd: std.os.Fd) needs { std.sys
     write_all_at(fd, MARK.len(), sizes)?
 }
 
-fn is_packed(bytes: [u8]) -> bool {
-    bytes.len() >= MARK.len() && bytes[..MARK.len()] == MARK
-}
+fn is_packed(bytes: [u8]) -> bool { bytes.len() >= MARK.len() && bytes[..MARK.len()] == MARK }
 
 /// A file of documents that's read from the front to the back.
 struct Stored {
@@ -73,19 +76,18 @@ struct Stored {
     piece: Vec<u8> = []
 }
 
-/// Goes to the first piece and returns the size if the file tells it.
-priv fn Stored.begin(mut s: Stored, path: str, fd: std.os.Fd) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+/// Goes to the first piece.
+priv fn Stored.begin(mut s: Stored, path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
     let mark = std.bytes.Bytes.new()
     let n = std.sys.Fs.read_at(fd, 0, FILE_HEAD, mut mark) catch { e => fail from_io(e) }
     if n > 0 && mark.byte(0) == 0 && !is_packed(mark) { fail damaged_documents() }
     s = Stored { path: path.clone(), packed: is_packed(mark), at: FILE_HEAD }
-    if !s.packed { return .None }
+    if !s.packed { return }
     let size = std.sys.Fs.size(fd) catch { e => fail from_io(e) }
     if n < FILE_HEAD || std.bytes.load_u64_le(mark, 16) != size { fail damaged_documents() }
     s.file = size
     s.plain = std.bytes.load_u64_le(mark, 8)
     if (s.plain == 0) != (size == FILE_HEAD) || s.plain / STORED_PIECE > (size - FILE_HEAD) / PIECE_HEAD { fail damaged_documents() }
-    .Some(s.plain)
 }
 
 /// Reads how long the piece is that starts here. False at the end.
@@ -100,8 +102,8 @@ priv fn Stored.measure(mut s: Stored, fd: std.os.Fd) -> bool needs { std.sys.Fs 
         return false
     }
     if n < PIECE_HEAD { fail damaged_documents() }
-    s.size = PIECE_HEAD + std.bytes.load_u32_le(head, 0).to_u64()
-    s.len = std.bytes.load_u32_le(head, 4).to_u64()
+    s.size = PIECE_HEAD + std.bytes.load_u32_le(head, 4).to_u64()
+    s.len = std.bytes.load_u32_le(head, 8).to_u64()
     if s.len == 0 || s.len > STORED_PIECE { fail damaged_documents() }
     // Both counts must run out on the same piece, even if the caller stops at the stated length.
     let end = s.at + s.size
@@ -123,7 +125,7 @@ fn Stored.read(mut s: Stored, path: str, at: u64, size: u64, mut out: std.bytes.
     // A failed look ahead must leave the error for the task itself.
     errdefer { s = Stored {} }
     if s.path != path || at < s.start {
-        let _ = s.begin(path, fd)?
+        s.begin(path, fd)?
         if s.packed { let _ = s.measure(fd)? }
     }
     if !s.packed { return std.sys.Fs.read_at(fd, at, size, mut out) catch { e => fail from_io(e) } }
@@ -158,11 +160,15 @@ fn Stored.unpack(mut s: Stored, fd: std.os.Fd, end: u64) -> Vec<Vec<u8>> needs {
     pieces
 }
 
-/// The documents in the piece that starts at `at`. Nothing of it can be used before its length and its sum are right.
+/// The documents in the piece that starts at `at`. Nothing is unpacked before its sum is right, and it has to
+/// come out at its size with nothing left over.
 priv fn read_piece(fd: std.os.Fd, at: u64, size: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    let packed: Vec<u8> = std.sys.Fs.read_exact_at(fd, at + PIECE_HEAD, size - PIECE_HEAD) catch { e => fail from_io(e) }
-    let piece: Vec<u8> = std.compress.gzip.decompress(packed, len) catch { _ => fail damaged_documents() }
-    if piece.len() != len { fail damaged_documents() }
+    let packed: Vec<u8> = std.sys.Fs.read_exact_at(fd, at, size) catch { e => fail from_io(e) }
+    if piece_sum(packed) != std.bytes.load_u32_le(packed, 0) { fail damaged_documents() }
+    let piece: Vec<u8> = Vec.with_capacity<u8>(len)
+    let options = std.compress.deflate.Options { max_out: len }
+    let got = std.compress.deflate.inflate_consumed_into(packed[PIECE_HEAD..], options, std.compress.deflate.WINDOW, mut piece) catch { _ => fail damaged_documents() }
+    if got.consumed != size - PIECE_HEAD || piece.len() != len { fail damaged_documents() }
     piece
 }
 
@@ -179,8 +185,8 @@ fn stored_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
     let fd = std.sys.Fs.open(path, .Read) catch { e => fail from_io(e) }
     defer std.sys.Fs.close_quiet(move fd)
     let s = Stored {}
-    if s.begin(path, fd)? is .Some(size) { return size }
-    std.sys.Fs.size(fd) catch { e => fail from_io(e) }
+    s.begin(path, fd)?
+    if s.packed { s.plain } else { std.sys.Fs.size(fd) catch { e => fail from_io(e) } }
 }
 
 /// How many bytes of files a batch asks the disk for before it begins. Where memory is short, more would leave it again before its
