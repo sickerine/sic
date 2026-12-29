@@ -111,6 +111,11 @@ for their batch, and those that come then are files, so that the log stays small
 whatever the disk lacks is written again from the log. Larger documents and commits are files that are synced themselves
 before the log names them.
 
+The log always keeps some room for the end of a batch. If a full disk leaves less than its commit needs, the files of the
+commit are synced where they are and the log only gets the manifest. If that's still too much, which it can be with
+hundreds of kilobytes of settings, nothing of the batch stays and its tasks fail with `no_space_left_on_device`. So
+the deletion of an index behind it, which makes room, gets its turn.
+
 What was never synced may be gone or in pieces after a crash, and a start cuts it off the log. After a sync a small record
 says up to where the log is safe, or one of the next does if others are waiting for the disk. If a start finds something
 before such a point that can't be read, or an index that the log doesn't know, or no log beside indexes and files, it fails,
