@@ -2,13 +2,14 @@
 """Compares versions of sic in one large store of papers: the instructions and milliseconds each search takes, and what it answers.
 
     large.py WORK BASE[,NEW] [BASE,NEW ...] [--papers FOLDER] [--files N] [--records N] [--searches N] [--rounds N] [--kinds KIND,KIND...]
-                                    [--cores N] [--questions FILE]
+                                    [--cores N] [--questions FILE] [--documents N]
 
 A version is a finished server, a folder with a commit checked out, which needs no git, or a commit of this repository. A server at
 WORK/programs/COMMIT, with all 40 digits, is called by its commit. count.py does the same with small sets, but some slowdowns only show in large stores.
 
 BASE of the first pair loads the papers; alone, it does nothing else. Those are the first --files of the packed files in FOLDER, papers-*.jsonl.gz as papers.json describes them, which are
 only read. Without --papers it gets a sample of OpenAlex's free snapshot, 10,000,000 records or a few more unless --records says otherwise.
+--documents gives the exact number in the chosen files, to skip counting lines before timing.
 Once all joining is done the store isn't written to any more; WORK/load.txt and WORK/store/grow.json tell how the load went. It serves every pair, also those of later
 runs with the same WORK, which don't need the papers. For another machine it's enough to copy WORK/store and WORK/questions.json.
 
@@ -29,7 +30,7 @@ It needs Linux on x86-64 or ARM that lets the processor's counters be read, and 
 """
 import argparse, collections, glob, itertools, json, multiprocessing, os, random, re, shutil, signal, statistics, struct, subprocess, sys, time
 from pathlib import Path
-from bench import SETS, clock, create, disk, processes, questions, settle, start, stop, titles, to_merge
+from bench import SETS, clock, create, disk, documents, processes, questions, start, stop, titles
 from count import more, opened
 from grow import Run, load, numbered, processor
 from openalex import sample
@@ -138,11 +139,13 @@ def told_load(found, state, files, cores):
     return "\n".join(lines)
 
 
-def loaded(server, about, work, plan, files, cores):
+def loaded(server, about, work, plan, files, cores, expected):
     """The store with all papers, at rest."""
     folder, known = str(work / "store"), work / "store/at-rest.json"
     if known.exists():
         return
+    if expected is None:
+        expected = documents(files)
     os.makedirs(folder, exist_ok=True)
     run = Run(folder)
     run.state["starts"] = run.state.get("starts", 0) + 1
@@ -156,10 +159,8 @@ def loaded(server, about, work, plan, files, cores):
         run.watch(process, client.port, 1_000_000)
         load(process, client, files)
         run.note("all can be searched")
-        run.note("at rest", settle(process, client))
-        if to_merge(client):
-            raise SystemExit("sic doesn't finish joining: the same command tries again")
-        found = {"written by": about, "documents": client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"], "bytes": disk(folder),
+        count = run.rest(process, client, expected)
+        found = {"written by": about, "documents": count, "bytes": disk(folder), "uploads": list(map(os.path.basename, files)),
                  "segments": len(glob.glob(folder + "/data/indexes/*/*.seg"))}
     finally:
         run.end()
@@ -364,6 +365,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("work", type=Path), p.add_argument("pairs", nargs="+", metavar="BASE[,NEW]")
     p.add_argument("--papers", type=Path), p.add_argument("--records", type=int, default=10_000_000), p.add_argument("--files", type=int)
+    p.add_argument("--documents", type=int)
     p.add_argument("--searches", type=int, default=20), p.add_argument("--rounds", type=int, default=3), p.add_argument("--cores", type=int, default=8)
     p.add_argument("--kinds", type=lambda text: text.split(","), default=[]), p.add_argument("--questions", type=Path)
     a = p.parse_args()
@@ -378,16 +380,23 @@ def main():
     (work / "pairs").mkdir(parents=True, exist_ok=True)
     first, by = program(pairs[0][0], work)
     plan = PAPERS if a.papers else OPENALEX
-    if not ((work / "store/at-rest.json").exists() and (work / "questions.json").exists()):
+    saved = (work / "store/at-rest.json").exists() and (work / "questions.json").exists()
+    if not saved or (a.papers and a.papers.is_dir()):
         if not a.papers and not (work / "papers").exists():
             download(a.records, work, cores)
         files = sorted(glob.glob(f"{a.papers}/papers-*.jsonl.gz" if a.papers else f"{work}/papers/*.ndjson.gz"), key=numbered)[:a.files]
-        if not files:
-            p.error(f"no papers-*.jsonl.gz in {a.papers}")
+        if not files or (a.files is not None and len(files) != a.files):
+            p.error(f"found {len(files)} input files in {a.papers or work / 'papers'}, expected {a.files or 'at least one'}")
         if not (work / "questions.json").exists():
             write(work / "questions.json", json.dumps(kinds(plan, files[:12], a.searches), ensure_ascii=False))
-        loaded(first, short(by), work, plan, files, cores)
+        loaded(first, short(by), work, plan, files, cores, a.documents)
     store, about = str(work / "store/data"), json.loads((work / "store/at-rest.json").read_text())
+    if a.documents is not None and about["documents"] != a.documents:
+        p.error("the store has a different number of documents")
+    if a.files is not None and len(about.get("uploads", [])) != a.files:
+        p.error("the store was loaded from a different number of files")
+    if a.papers and a.papers.is_dir() and list(map(os.path.basename, files)) != about.get("uploads"):
+        p.error("the store was loaded from different files")
     asked = json.loads((work / "questions.json").read_text())
     if missing := set(a.kinds) - {kind for kind, _ in asked}:
         p.error(f"no kinds {', '.join(missing)}")

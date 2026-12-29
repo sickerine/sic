@@ -2,13 +2,14 @@
 """Loads a folder of files into sic and notes how it grows, then how fast it opens and answers. For many millions of documents.
 
     grow.py SERVER FOLDER FILES PLAN [--files N] [--questions FILE] [--searches N] [--clients N] [--every N] [--seconds N]
-            [--name NAME] [-- OPTIONS]
+            [--name NAME] [--documents N] [-- OPTIONS]
 
 SERVER is a sic binary and FOLDER where its data goes, on a disk of this computer. FILES is a folder with one JSON document per line
 in .gz or plain files, each with an `id`. They are sent whole, in the order of the numbers in their names, one ahead of the one
 that's being worked on. PLAN is a small file like papers.json: the settings of the index, the field that questions are made from,
 and what they filter, sort and count by. What follows `--` goes to the server, such as `--max-indexing-memory 4GiB`.
 The sic has to say which one it is, or --name does. See version.sh.
+Each document has a different id. Give the exact total with --documents to skip counting lines before timing.
 
 FOLDER/grow.json always has all that's known so far. If the script, the server or the computer stops, the same command goes on after the last file
 that sic took. The same command with more files, or a larger --files, goes on from there too, and measures again at the end.
@@ -24,7 +25,7 @@ The first start finds the files in memory that loading left there: nothing is ta
 Of the computer grow.json says the model of the processor, the cores and the memory this may use, and nothing else. It needs Linux and Python 3.8.
 """
 import argparse, glob, http.client, json, multiprocessing, os, platform, re, signal, sys, threading, time
-from bench import Client, clock, create, disk, named, processes, questions, settle, start, stop, summary, used
+from bench import Client, NotAtRest, check_count, clock, create, disk, documents, named, processes, questions, settle, start, stop, summary, used
 
 # What is the most since the last mark, besides what is so now.
 MOST = ("memory_bytes", "disk_bytes", "segments")
@@ -148,9 +149,22 @@ class Run:
         with self.lock:
             self.look()
             self.measure()
+            if what == "at rest" and self.crashed:
+                self.mark(what="not at rest")
+                raise NotAtRest("not at rest: restart after a crash to retry skipped joins")
             if moment:
                 self.state["seconds"] = round(self.before[0] + moment - self.began, 1)
             self.mark(what=what)
+
+    def rest(self, process, client, expected):
+        try:
+            moment = settle(process, client)
+            count = check_count(client, expected)
+        except SystemExit:
+            self.note("not at rest")
+            raise
+        self.note("at rest", moment)
+        return count
 
     def end(self):
         self.over.set()
@@ -158,14 +172,14 @@ class Run:
             self.thread.join()
 
 
-def taken(client):
+def taken(client, limit=1000000):
     """The names of the files that sic has taken in and whether that went well. Each task carries the name of its file."""
-    tasks = client.ask("GET", "/tasks?types=documentAdditionOrUpdate&limit=1000000")["results"]
+    tasks = client.ask("GET", f"/tasks?indexUids=docs&types=documentAdditionOrUpdate&limit={limit}")["results"]
     # The newest is first. A file that failed can be sent again.
     return {t["customMetadata"]: t for t in reversed(tasks) if t.get("customMetadata")}
 
 
-def load(process, client, files):
+def load(process, client, files, tasks=None):
     """Sends what sic doesn't have yet and waits until all of it can be searched."""
     def patiently(what, *given):
         """After a crash sic starts its worker again, which goes on with its tasks. Asks until it's there."""
@@ -178,41 +192,54 @@ def load(process, client, files):
                     raise
                 time.sleep(0.5)
 
-    def waiting(states):
-        return patiently(client.ask, "GET", f"/tasks?statuses={states}&limit=1")["total"]
+    def follow(drain=False):
+        # Keep one upload ahead of the worker. A task found on restart can still fail.
+        while pending:
+            for name in list(pending):
+                task = tasks[name] = patiently(client.ask, "GET", f"/tasks/{pending[name]}")
+                if task["status"] == "succeeded":
+                    del pending[name]
+                elif task["status"] not in ("processing", "enqueued"):
+                    raise SystemExit(f"{name}: {task['status']} {task.get('error')}")
+            if not drain and all(tasks[name]["status"] == "processing" for name in pending):
+                return
+            if pending:
+                time.sleep(0.1)
 
-    def missing(file):
-        return patiently(taken, client).get(os.path.basename(file), {"status": "failed"})["status"] in ("failed", "canceled")
-
-    def send(file):
-        name = os.path.basename(file)
-        with open(file, "rb") as body:
-            client.send("POST", f"/indexes/docs/documents?customMetadata={name}", body, "application/x-ndjson",
-                        "gzip" if name.endswith(".gz") else None)
-
-    def check():
+    if tasks is None:
         tasks = patiently(taken, client)
-        for name in sent:
-            if tasks[name]["status"] == "failed":
-                raise SystemExit(f"sic refused {name}: {tasks[name]['error']}")
-
-    left, sent = [f for f in files if missing(f)], []
+    names = {os.path.basename(f): f for f in files}
+    if len(names) != len(files):
+        raise SystemExit("each upload needs a different file name")
+    pending, left = {}, []
+    for name in names:
+        task = tasks.get(name)
+        if not task or task["status"] in ("failed", "canceled"):
+            left.append(name)
+        elif task["status"] != "succeeded":
+            pending[name] = task["uid"]
     print(f"{len(files)} files, {len(left)} to send", flush=True)
-    for file in left:
+    for name in left:
+        follow()
+        end = clock() + 600
         while True:
             try:
-                send(file)
+                with open(names[name], "rb") as body:
+                    sent = client.ask("POST", f"/indexes/docs/documents?customMetadata={name}", body, "application/x-ndjson",
+                                      "gzip" if name.endswith(".gz") else None)
+                pending[name] = sent["taskUid"]
                 break
             except (ConnectionError, http.client.HTTPException):
-                if not missing(file):
-                    break  # It was taken in before the crash.
-        sent.append(os.path.basename(file))
-        while waiting("enqueued"):
-            time.sleep(0.1)
-        check()
-    while waiting("enqueued,processing"):
-        time.sleep(0.1)
-    check()
+                # Only this loader writes. If the reply was lost, its task is the newest.
+                last = patiently(taken, client, 1).get(name)
+                if last and last["uid"] != tasks.get(name, {}).get("uid"):
+                    tasks[name] = last
+                    pending[name] = last["uid"]
+                    break
+                if process.poll() is not None or clock() > end:
+                    raise
+                time.sleep(0.5)
+    follow(True)
 
 
 def ask(port, bodies, seconds, gate, results):
@@ -280,6 +307,7 @@ def main():
     p = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1].strip())
     p.add_argument("server"), p.add_argument("folder"), p.add_argument("source", metavar="FILES"), p.add_argument("plan")
     p.add_argument("--files", type=int, help="load only the first of the files")
+    p.add_argument("--documents", type=int, help="exact number of documents in the chosen files")
     p.add_argument("--questions"), p.add_argument("--searches", type=int, default=56), p.add_argument("--clients", type=int, default=16)
     p.add_argument("--name", help="which sic it is, if it doesn't say so itself")
     p.add_argument("--every", type=int, default=5_000_000), p.add_argument("--seconds", type=float, default=60)
@@ -292,6 +320,9 @@ def main():
             raise SystemExit(f"{name}: only letters, digits, dots, - and _ in names of files")
     if not files:
         raise SystemExit(f"no .gz, .jsonl, .ndjson or .json files in {a.source}")
+    if a.files is not None and len(files) != a.files:
+        p.error(f"expected {a.files} files, found {len(files)}")
+    expected = documents(files) if a.documents is None else a.documents
     with open(a.plan) as f:
         plan = json.load(f)
     os.makedirs(folder, exist_ok=True)
@@ -308,23 +339,26 @@ def main():
             client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(plan["settings"]))["taskUid"])
         run.state["settings"] = plan["settings"]
         run.save()
-        if not run.state["results"] or run.state["results"][-1]["files"] != len(files):
+        run.watch(process, client.port, a.every)
+        load(process, client, files)
+        run.note("all can be searched")
+        try:
+            run.rest(process, client, expected)
+        except NotAtRest:
+            if not run.crashed:
+                raise
+            # After a crash sic skips the segments it was merging until it's started again.
+            run.end()
+            stop(process)
+            process, client, _ = start(server, folder, *options)
             run.watch(process, client.port, a.every)
             load(process, client, files)
-            run.note("all can be searched")
-            rested = settle(process, client)
-            if run.crashed:
-                # After a crash sic doesn't touch the segments it was merging until it's started again.
-                run.end()
-                stop(process)
-                process, client, _ = start(server, folder, *options)
-                run.watch(process, client.port, a.every)
-                rested = settle(process, client)
-            run.note("at rest", rested)
-            run.end()
-            size = sum(map(os.path.getsize, files))
-            run.state["results"].append({"files": len(files), "input_bytes": size, "documents": run.state["documents"]})
-            run.save()
+            run.rest(process, client, expected)
+        run.end()
+        if run.state["results"] and run.state["results"][-1]["files"] == len(files):
+            run.state["results"].pop()
+        run.state["results"].append({"files": len(files), "input_bytes": sum(map(os.path.getsize, files)), "documents": expected})
+        run.save()
     except (OSError, http.client.HTTPException) as e:
         with open(folder + "/log") as f:
             raise SystemExit(f"the server ended: {e}\n{f.read()[-2000:]}\nThe same command goes on.")
