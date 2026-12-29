@@ -350,7 +350,9 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
         let began: u64 = std.sys.Clock.now()
         // What isn't in the log yet isn't merged at all.
         let learns: bool = !store.is_uncounted() && e.learns(store, dir, chore, memory, more)
-        let result = try store.merge_with_room(memory, bell, { bytes => if learns { room(bytes) } else { e.asks(dir, bytes, room) } }, e.options.broke_down, chore != .Little, more, e.may_learn(dir, chore, more), chore == .Whole)
+        let files = sic.index.Abandoned.new()
+        let result = try store.join_for(memory, bell, { bytes => e.asks(dir, bytes, room, learns) }, mut files, e.options.broke_down, chore != .Little, more, e.may_learn(dir, chore, more), chore == .Whole, { => false })
+        if !files.is_empty() { e.leave_files(move files) }
         let ran: u64 = std.sys.Clock.now().saturating_sub(began)
         // Many indexes may be due at once, an hour after a start say. Between batches learning takes at most a tenth of a busy server's time.
         if learns && chore == .Little { Shared.with_mutex(e.busy) { mut b => b.rested = began + ran + ran * SELDOM } }
@@ -377,8 +379,39 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
 /// How many times as long as learning took is waited after it was in vain, if that's more than usual, or after it held up a batch.
 priv const SELDOM: u64 = 10
 
-priv fn Engine.asks(e: Engine, dir: u32, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Clock } {
+// One notice suffices for all the files waiting. A full channel can't take the notice, so the writer does the work.
+fn Engine.leave_files(e: Engine, move files: sic.index.Abandoned) needs { std.sys.Fs } {
+    let first: bool = Shared.with_mutex(e.busy) { mut b =>
+        b.abandoned.push(move files)
+        b.abandoned.len() == 1
+    }
+    if first && !e.hints.with({ c => c.try_send(sic.index.Upcoming.cleanup()) is .Ok(_) }) { e.clear_abandoned() }
+}
+
+// Look before asking the disk. The worker might finish between a refusal and the retry.
+priv fn Engine.has_abandoned(e: Engine) -> bool { Shared.with_mutex(e.busy) { mut b => b.removing || !b.abandoned.is_empty() } }
+
+fn Engine.clear_abandoned(e: Engine) needs { std.sys.Fs } {
+    Shared.with_mutex(e.clearing) { mut unused =>
+        let _ = unused
+        let all: Vec<sic.index.Abandoned> = Shared.with_mutex(e.busy) { mut b =>
+            b.removing = true
+            std.mem.take(mut b.abandoned)
+        }
+        for files in move all { files.clear() }
+        Shared.with_mutex(e.busy) { mut b => b.removing = false }
+    }
+}
+
+fn Engine.asks(e: Engine, dir: u32, bytes: u64, room: (u64) -> bool, learns: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    // The files still occupy space. If the first reservation fails, finish removing them before putting the join off.
+    let waiting = e.has_abandoned()
     if room(bytes) { return true }
+    if waiting {
+        e.clear_abandoned()
+        if room(bytes) { return true }
+    }
+    if learns { return false }
     let t: u64 = std.sys.Clock.now()
     Shared.with_mutex(e.busy) { mut b => b.no_room.all.push((dir, t + AGAIN)) }
     false
@@ -475,7 +508,14 @@ priv fn Engine.lacks_documents(e: Engine, g: Group) -> bool needs { std.sys.Fs }
 /// what the batch left in its index. Then the files of that are made safe where they are, and if what's left to write is still
 /// too much, nothing of the batch stays and its tasks fail. If it couldn't end, no task that makes room would get its turn.
 priv fn Engine.write_down(e: Engine, mut d: Done, mut gone: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    if (try e.end(d, mut gone)) is .Err(x) {
+    let waiting = e.has_abandoned()
+    let end = try e.end(d, mut gone)
+    // Once the log has the ending only its sync may be retried, by Ledger.finish.
+    if waiting && end is .Err(x) && e.is_too_much(x) {
+        e.clear_abandoned()
+        end = try e.end(d, mut gone)
+    }
+    if end is .Err(x) {
         if !e.is_too_much(x) { fail x }
         if e.lighten(d.dir, d.group.leaves()) {
             let again = try e.end(d, mut gone)
@@ -531,6 +571,7 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
     for i in 0..g.jobs.len() { e.remove_documents(g.uids[i], g.jobs[i]) }
     if g.step == .Cancel { e.sweep_files(r.endings) }
     if (try e.notify(r.endings)) is .Err(x) { std.Log.error("Telling webhooks: ${x.message}") }
+    if !gone.is_empty() { e.clear_abandoned() }
     for d in gone {
         let path: str = Shared.with_mutex(e.shelf) { mut s =>
             s.drop(d)
@@ -761,7 +802,18 @@ priv fn Engine.has_rules(e: Engine) -> bool { Shared.with_mutex(e.ledger.catalog
 /// Does what the tasks of a group ask for, unless the server has died of it too often.
 priv fn Engine.attempt(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
     if e.note(g.uids)? is .Some(why) { fail internal(why) }
-    e.carry_out(g, mut r)?
+    // Only unfinished work is retried. An export may have changed another server already.
+    let waiting = e.has_abandoned() && g.step != .Export
+    let done = try e.carry_out(g, mut r)
+    if waiting && done is .Err(x) && x.code == FULL {
+        e.take_back(Shared.with_mutex(e.busy) { mut b => b.dir })
+        e.clear_abandoned()
+        e.desk.wipe()
+        Shared.with_mutex(e.busy) { mut b => b.dir = .None; b.written = 0; b.may_learn = false }
+        r = Result {}
+        return e.carry_out(g, mut r)?
+    }
+    done?
 }
 
 priv fn Engine.carry_out(e: Engine, g: Group, mut r: Result) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Error } {
