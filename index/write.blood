@@ -793,10 +793,13 @@ priv fn Input.consume(mut input: Input, n: u64) {
     input.end -= n
 }
 
+// How much of a file is read at once.
+priv fn window(budget: u64) -> u64 { std.num.clamp(budget / 2, 65536, 16 * 1024 * 1024) }
+
 priv fn Input.read(mut input: Input, budget: u64, extend: bool = false) -> bool needs { Files } fails { Error } {
     if input.done { return false }
     if !extend { input.consume(input.end) }
-    let size = std.num.clamp(budget / 2, 65536, 16 * 1024 * 1024)
+    let size = window(budget)
     let more = size - (input.bytes.len() - input.end)
     if extend && input.bytes.len() < budget { more = std.num.min(more, budget - input.bytes.len()) }
     loop {
@@ -1160,6 +1163,65 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input:
     count
 }
 
+// Whether a file goes into one run with those around it. That's for whole documents that are all read at once and need nothing
+// from an embedder. One that comes alone has nothing to wait for.
+priv fn Writer.waits(w: Writer, st: Generation, size: u64, partial: bool, create: bool, ops: [Operation]) -> bool {
+    size <= window(w.budget) && !partial && w.pace(st, partial, create).direct && !(w.sparse && st.info.names.contains("_vectors")) &&
+        (!w.pending.rows.is_empty() || ops[w.now + 1..].any({ op => op is .File { .. } }))
+}
+
+// Adds the documents of a file to what waits. All of them are checked before the first one is added, so that there's nothing to
+// take back.
+priv fn Writer.gather(mut w: Writer, mut st: Generation, store: Store, path: str, ops: [Operation],
+    complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> Outcome needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let input = Input { path: path.clone(), last: false }
+    let doc = std.json.Doc.new()
+    let names = st.info.names.len()
+    let pace = w.pace(st, false, true)
+    let checked = st.info.pieces.len()
+    let rounds: Vec<Vec<Prepared>> = []
+    let weight: u64 = 0
+    try {
+        while input.read(w.budget, true)? { }
+        let src = input.lines()
+        let (start, at) = (0u64, 0u64)
+        if st.info.primary is .None && next_line(src, mut start) is .Some(first) {
+            input_object(mut doc, first)?
+            let result = try w.infer(mut st, doc.root())
+            names = st.info.names.len()
+            result?
+        }
+        while at < src.len() {
+            store.check(w.stops)?
+            let round = w.round(st, src, mut at, pace)
+            for block in round {
+                for i in 0..block.lines.len() {
+                    let json = block.lines[i].1.len()
+                    if json == 0 {
+                        // A name that's new, or a mistake.
+                        let from = block.lines[i].0
+                        let line = next_line(src, mut from) ?? fail damaged("line")
+                        input_object(mut doc, line)?
+                        let _ = st.key(doc.root())?
+                        let _ = w.fields.discover(mut st.info, doc.root())?
+                        json = line.len()
+                    }
+                    weight += row_size(block.keys[i], []) + json
+                }
+            }
+            w.adjust(st, mut pace, round, path)?
+            rounds.push(move round)
+        }
+    } catch { e => return w.refuse(mut st, e, names, st.info.free)? }
+    // Not in the middle, for what earlier files left there still has to be told from what this one brings.
+    if !w.pending.rows.is_empty() && w.pending.size + weight > w.budget + w.pending.held { w.flush(mut st, store, ops, complete)? }
+    w.kept.clear()
+    let first_piece = st.info.pieces.len()
+    let count: u64 = 0
+    for round in move rounds { count += w.place(mut st, store, move round, input.lines(), checked, pace, true, first_piece, ops, complete)? }
+    counted(count)
+}
+
 priv fn rejected(e: Error) -> Outcome { Outcome { documents: 0, error: .Some(e.clone()) } }
 priv fn counted(n: u64) -> Outcome { Outcome { documents: n, error: .None } }
 priv fn fatal(e: Error) -> bool { e.code == "io_error" || e.code == "no_space_left_on_device" || e.code == "aborted" || e.is_ours() }
@@ -1169,6 +1231,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     -> Outcome needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let size = Files.size(path)?
     if size <= FEW { return w.few(mut st, path, size, partial, create, ops)? }
+    if w.waits(st, size, partial, create, ops) { return w.gather(mut st, store, path, ops, complete)? }
     w.flush(mut st, store, ops, complete)?
     w.begun = true
     if w.later is .Some(later) && later.refused.get_cloned(w.now) is .Some(e) { return rejected(e) }
@@ -1212,7 +1275,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     }
 }
 
-// A file of at most this many bytes joins the operations around it. A larger one starts a run of its own.
+// A file of at most this many bytes goes with the operations around it, whatever they are.
 priv const FEW: u64 = 1 << 16
 
 // Checks all documents of a small file before it changes anything, so that there's nothing to take back.
