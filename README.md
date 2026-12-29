@@ -145,8 +145,8 @@ sic 23d108fb and Elasticsearch 9.5.5. With nothing in memory: sic 3c485caa and E
 | BM25, any word | **2.2× faster** | **3.9× faster** | **2.1× faster** |
 | BM25, any word, all counted | **5.1× faster** | **4.8× faster** | **6.1× faster** |
 | BM25, any word, with a filter | **3.0× faster** | **2.9× faster** | **1.6× faster** |
-| BM25, a question of 40 words | **22× faster** | – | **3.4× faster** |
-| BM25, a question of 200 words | **24× faster** | – | **2.6× faster** |
+| BM25, a question of 40 words | **22× faster** | **6.0× faster** | **3.4× faster** |
+| BM25, a question of 200 words | **24× faster** | **12× faster** | **2.6× faster** |
 | how many match a filter asked before | **18× faster** | – | **2.0× faster** |
 | how many match a new filter | **2.4× faster** | **2.5× faster** | 1.1× slower |
 | all records by author | **4.7× faster** | **4.1× faster** | **Elasticsearch failed** |
@@ -155,7 +155,7 @@ sic 23d108fb and Elasticsearch 9.5.5. With nothing in memory: sic 3c485caa and E
 
 Each kind is asked until its typical time stays within 3%, for at most 30 seconds. It hadn't settled by then in one of the five runs of Elasticsearch for *BM25, any word, all counted* and for *a filter asked before*, and in one of sic's for *all words, as spelled* and for *all records by author*. *BM25, any word, with a filter* was measured by itself: with files in memory and with 16 at once it's sic 0.1.0-nightly.1, five runs of each engine in turns from 04:14 to 04:20 UTC on 29 December.
 
-The two long questions were measured by themselves too, with sic 23d108fb, five runs of each engine in turns from 03:38 to 05:12 UTC on 29 December: 50 questions of 40 words and 30 of 200. A paper needs a tenth of the words. With one client sic spreads such a question over 10 to 12 threads and Elasticsearch uses one, so the processor time is the fairer comparison: 56 ms against 121 for a question of 40 words, 215 against 351 for 200. Elasticsearch hadn't settled after 30 seconds in one of its five runs at each length.
+The two long questions were measured by themselves too, with sic 23d108fb, five runs of each engine in turns from 03:38 to 05:12 UTC on 29 December: 50 questions of 40 words and 30 of 200. A paper needs a tenth of the words. With one client sic spreads such a question over 10 to 12 threads and Elasticsearch uses one, so the processor time is the fairer comparison: 56 ms against 121 for a question of 40 words, 215 against 351 for 200. Elasticsearch hadn't settled after 30 seconds in one of its five runs at each length. With nothing in memory it's sic 1e0f8c1a, three runs of each in turns from 05:20 to 05:43 UTC the same day, 50 questions of each length.
 
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -197,6 +197,8 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 | BM25, any word | 34.1 | **8.7** | 44.9 | **12.6** |
 | BM25, any word, all counted | 43.9 | **9.2** | 74.0 | **14.1** |
 | BM25, any word, with a filter | 53.1 | **18.3** | 82.1 | **21.7** |
+| BM25, a question of 40 words | 113 | **18.9** | 253 | **23.0** |
+| BM25, a question of 200 words | 486 | **41.2** | 537 | **46.3** |
 | how many match a new filter | 23.6 | **9.6** | 32.6 | **10.7** |
 | all records by author | 1,442 | **356** | 1,613 | **389** |
 
@@ -219,9 +221,9 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 </details>
 <!-- end -->
 
-With nothing in memory sic is typically faster in eight of ten kinds, but its slow searches take longer in three: by default five times as long as with Elasticsearch, as spelled almost three times and with typos more than twice. Two typical times are close to what differs from one pass to the next, with typos and with a filter, so take them as about level.
+With nothing in memory sic is typically faster in ten of twelve kinds, but its slow searches take longer in three: by default five times as long as with Elasticsearch, as spelled almost three times and with typos more than twice. Two typical times are close to what differs from one pass to the next, with typos and with a filter, so take them as about level.
 
-Before each question the index's files are dropped from memory. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models, 27 MB here. These times come from 50 searches a kind, and all records by author from 10. Ten of the 460 are left out for both, because something else used the disk, two of them by author. With 1 GB instead of 8, sic takes the same time: at most 4% more typically in every kind but one, a new filter (10.1 instead of 9.6 ms). Elasticsearch wasn't measured with 1 GB.
+Before each question the index's files are dropped from memory. What a server keeps in memory of its own stays, on both sides: with sic that includes the document models, 27 MB here. These times come from 50 searches a kind, and all records by author from 10. Without the long questions, ten of the 460 are left out for both, because something else used the disk, two of them by author. With 1 GB instead of 8, sic takes the same time: at most 4% more typically in every kind but one, a new filter (10.1 instead of 9.6 ms). Elasticsearch wasn't measured with 1 GB.
 
 Where Elasticsearch failed it ran out of its 2 GB of heap, in all five runs. With 4 GB it gave 8 answers a second on 27 December. sic got slower at all records by author: f4f8447a took 215 ms and gave 26 answers a second with 16 at once. We don't know why yet.
 
@@ -239,7 +241,7 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28. With nothing in 
 | 2 to 4 words joined by AND | **2.1× faster** | **2.9× faster** | **1.7× faster** |
 | groups of OR joined by AND | **2.3× faster** | **4.1× faster** | **1.8× faster** |
 | NOT a common word | **2.9× faster** | **3.3× faster** | **2.1× faster** |
-| a phrase | **3.3× faster** | 1.9× slower † | **2.2× faster** |
+| a phrase | **3.3× faster** | **3.6× faster** | **2.2× faster** |
 | two words with NEAR/3 | **2.3× faster** | 1.9× slower | **1.9× faster** |
 | a beginning of a word and a word | **2.4× faster** | **4.3× faster** | **1.9× faster** |
 | phrases of common words | **6.3× faster** | **1.8× faster** | **3.1× faster** |
@@ -250,8 +252,6 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28. With nothing in 
 | the same, newest 100 | **2.8× faster** | **3.7× faster** | **2.7× faster** |
 | searches of other databases | **3.4× faster** | **2.7× faster** | **3.2× faster** |
 | a phrase of two words, none stored as a pair | **2.6× faster** | **1.7× faster** | – |
-
-† Still sic c9d9038f, from earlier that day. When all kinds were measured again, other programs disturbed 36 of the 50 phrases, so this one waits for another round.
 
 | sic takes |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -284,7 +284,7 @@ sic c9d9038f and Elasticsearch 9.5.5, 2026-12-27 to 2026-12-28. With nothing in 
 | 2 to 4 words joined by AND | 30.7 | **10.4** | 59.6 | **22.4** |
 | groups of OR joined by AND | 47.6 | **11.7** | 65.8 | **17.3** |
 | NOT a common word | 34.4 | **10.4** | 51.9 | **14.3** |
-| a phrase † | 32.7 | 62.3 | 98.2 | 277 |
+| a phrase | 21.8 | **6.07** | 98.2 | **40.4** |
 | two words with NEAR/3 | 18.4 | 35.0 | 65.3 | **63.4** |
 | a beginning of a word and a word | 38.1 | **8.84** | 52.0 | **17.1** |
 | phrases of common words | 146 | **80.8** | 466 | **94.4** |
@@ -319,7 +319,7 @@ Both had 8 cores. Elasticsearch was measured in one segment and in the 14 that i
 
 The last row isn't among these 13. sic stores which records have some pairs of very common words side by side, as in `of the`, and finds such phrases quicker. So we also drew 200 phrases of two words from titles at random, none of them stored that way, and asked them of Elasticsearch in one segment only. With files in memory and on 8 cores sic is quicker with 199 of them. On one core it's quicker with 186, and typically takes 2.06 ms against 3.89, but its slow time is no better: 28.2 ms against 27.5, or 20.6 if Elasticsearch stops counting at 10,000 records.
 
-With nothing in memory sic leads in 12 of the 14 kinds, by 1.7 to 4.3 times. Elasticsearch leads in NEAR, where sic reads three times as much from the disk, and in the one kind that still has its old number. Those times come from 50 searches a kind and 12 *phrases of common words*. The ones that other programs disturbed are left out for both engines, which leaves 34 to 50 a kind and 8 of the 12. Elasticsearch still got faster after 30 s of warming up in *a beginning of a word and a word*. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](bench/boolean.md). There are also the worst times, the slowest phrases and how all this was measured.
+With nothing in memory sic leads in 13 of the 14 kinds, by 1.7 to 4.3 times. Elasticsearch leads in NEAR, where sic reads three times as much from the disk. Those times come from 50 searches a kind and 12 *phrases of common words*. The ones that other programs disturbed are left out for both engines, which leaves 34 to 50 a kind and 8 of the 12. Elasticsearch still got faster after 30 s of warming up in *a beginning of a word and a word*. Of 2,613 searches both counted 2,591 alike and Elasticsearch refused 17. The other five differ because of [how it takes NEAR and gaps in phrases](bench/boolean.md). There are also the worst times, the slowest phrases and how all this was measured.
 
 **With other forms of the words** (`"wordForms": true`, so `trial` also finds `trials`) sic is faster in all seven kinds measured, on one core too. Elasticsearch was given the same forms, joined by OR. Its own `english` analyzer, which stores stems, wasn't measured. Files in memory, sic 66653138, 28 December 2026. Elasticsearch had 4 cores in both columns:
 
