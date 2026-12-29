@@ -10,8 +10,12 @@ only the points that weren't there for the one before, of the others all. A poin
 - Mended in 0.1.0-nightly.13: if the server was killed and started again, and the power went soon after, a document could be lost although its upload had been accepted (202). In a test that simulated this 64 times, 0.1.0-nightly.12 lost a document in 17 of them, and 0.1.0-nightly.13 in none. Earlier nightlies start the same way as 0.1.0-nightly.12.
 - Mended in 0.1.0-nightly.15: `_geoRadius` could miss documents whose longitude is outside -180 to 180 or whose latitude is outside -90 to 90, and a sort by distance could leave them off the first page.
 - Mended in 0.1.0-nightly.15: if the disk reported an error although it had written the end of a batch, and refused to have it erased as well, that end could stay in the log behind later records. If their lengths happened to match, the next start read it, and tasks could say `succeeded` while their documents were missing. Now the next write to the log clears it. We found this by reading and haven't seen it happen.
+- Uploads of a few thousand short records can be searched sooner since 0.1.0-nightly.18: 5,000 film titles after 34 ms instead of 69, and 10,000 after 56 ms instead of 86. Of the older nightlies, 0.1.0-nightly.16 and later ones open what this one has written. We haven't tried earlier ones.
+- Mended in 0.1.0-nightly.18: with a score threshold and a sort by distance as the first ranking rule, a search for a word that very many documents have was slow, and `searchCutoffMs` didn't stop it in time. Among 10.3 million documents, 6.2 million of them with the word, it takes 0.23 seconds instead of 11.2. That was so since 0.1.0-nightly.4.
 
 ## What got slower
+
+- Such uploads go through the log first since 0.1.0-nightly.18, and so are written twice: sending the same 5,000 film titles again writes 0.43 MB instead of 0.21. The log can grow to about 19 MB while uploads keep coming, where it stayed under 2 MB. About five seconds after the last upload it's small again.
 
 ## Known faults
 
@@ -20,7 +24,6 @@ only the points that weren't there for the one before, of the others all. A poin
 - If the disk reports an error although it wrote the end of a batch, refuses to have it erased as well, and the server ends before it could write anything else to its log, tasks can say `succeeded` after the next start while their documents are missing. We found this by reading and haven't seen it happen.
 - Two answers aren't Meilisearch's yet: with `proximityPrecision` set to `byAttribute`, a search that repeats a word with and without a typo gets other scores, and an edit by function that changes no document leaves the index's `updatedAt` as it was.
 - With `proximityPrecision` set to `byAttribute`, a search for a word that has synonyms can give a document too low a score. All nightlies so far have this.
-- With a score threshold and a sort by distance as the first ranking rule, a search for one word takes about 2 seconds for every million documents that have the word, and `searchCutoffMs` doesn't stop it in time. That's so since 0.1.0-nightly.4.
 - Where places are less than two metres apart, hits sorted by distance can be in a slightly wrong order, or the last ones on a page can be others, if ranking rules come before the sort. All nightlies so far have this.
 - In rare cases a search with `distinct` and one searched field gives a hit another score than Meilisearch does, and so another order, another document of a value, or a hit too few. We've only seen it in small indexes whose words are parts, joins or misspellings of each other, as `red`, `map` and `redmap` are, mostly with `matchingStrategy` set to `all` and `proximity` ranked before `typo`. Earlier nightlies have it too, and since 0.1.0-nightly.12 it shows more often.
 - TLS comes from a library that's unaudited and at an early stage. Put a proxy in front of anything that matters.
