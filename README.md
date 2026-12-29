@@ -166,7 +166,7 @@ The two long questions were measured by themselves too, with sic 23d108fb, five 
 | most on disk while loading | **3.0× less** | 42.6 GB | 14.2 GB |
 | most memory | **2.1× less** | 3.0 GB | 1.4 GB |
 
-sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 01:56 to 02:14 UTC on 29 December 2026. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six. The papers weren't sent alike: sic got 100 uploads of 103,000 papers, one after another, and Elasticsearch uploads of about 1,160 papers from 8 clients at once.
+sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 01:56 to 02:14 UTC on 29 December 2026. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six. The papers weren't sent alike: sic got 100 uploads of 103,000 papers, one after another, and Elasticsearch uploads of about 1,160 papers from 8 clients at once. Elasticsearch had `translog.durability: async`, which isn't its default and favours it: it answers an upload before that is safe on the disk, and a failure can cost it the last five seconds. sic writes each upload to the disk first.
 
 <details>
 <summary>All numbers</summary>
@@ -478,59 +478,61 @@ Returning stored documents over HTTP, on one local connection and one request at
 
 ### Other engines, 31,944 movies
 
-16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory, 26 and 27 December 2026.
+16 MB of JSON, 100 searches of each kind asked repeatedly, on 8 cores with 8 GB of memory, 26 to 29 December 2026.
 
 <!-- engines -->
-sic b48bcbf8, and the others in the versions beside their names.
+sic 3c485caa, and the others in the versions beside their names.
 
 | to load, sic is | ready to search | processor time | on disk |
 |---|---:|---:|---:|
-| Meilisearch 1.60.1 | **5.0× faster** | **8.1× less** | **14× smaller** |
-| Elasticsearch 9.5.5 | **3.0× faster** | **54× less** | **1.3× smaller** |
-| Manticore 32.1.3 | 1.5× slower | **1.2× less** | **1.8× smaller** |
-| Quickwit 0.9.3 | **6.1× faster** | **1.2× less** | **the same** |
-| Typesense 30.2 | **3.9× faster** | **2.7× less** | **11× smaller** |
-| Vespa 8.804.15 | **18× faster** | **117× less** | **4.4× smaller** |
-| Tantivy 0.27.0 | **3.5× faster** | **1.6× less** | **1.2× smaller** |
+| Meilisearch 1.60.1 | **9.5× faster** | **16× less** | **14× smaller** |
+| Elasticsearch 9.5.5 | **6.0× faster** | **96× less** | **1.4× smaller** |
+| Manticore 32.1.3 | **1.5× faster** | **2.5× less** | **1.8× smaller** |
+| Quickwit 0.9.3 | **11× faster** | **2.3× less** | **the same** |
+| Typesense 30.2 | **10× faster** | **5.5× less** | **11× smaller** |
+| Vespa 8.804.15 | **36× faster** | **209× less** | **4.6× smaller** |
+| Tantivy 0.27.0 | **3.1× faster** | **2.8× less** | **1.3× smaller** |
 
 | to answer, sic is | one word | all words | misspelled | one word, nothing in memory |
 |---|---:|---:|---:|---:|
-| Meilisearch 1.60.1 | **1.9× faster** | **2.3× faster** | **2.3× faster** | **11× faster** |
-| Elasticsearch 9.5.5 | **5.4× faster** | **2.2× faster** | **3.9× faster** | **56× faster** |
-| Manticore 32.1.3 | **1.2× faster** | **1.2× faster** | – | **1.8× faster** |
-| Quickwit 0.9.3 | **7.6× faster** | **6.4× faster** | – | **2.0× faster** |
-| Typesense 30.2 | **1.2× faster** | **the same** | **1.6× faster** | 1.3× slower |
-| Vespa 8.804.15 | **4.7× faster** | **3.2× faster** | – | **3.5× faster** |
-| Tantivy 0.27.0 | 3.4× slower | 7.1× slower | 2.5× slower | **7.1× faster** |
+| Meilisearch 1.60.1 | **2.3× faster** | **2.5× faster** | **2.6× faster** | **3.8× faster** |
+| Elasticsearch 9.5.5 | **6.6× faster** | **2.4× faster** | **4.3× faster** | **6.7× faster** |
+| Manticore 32.1.3 | **1.5× faster** | **1.3× faster** | – | 1.3× slower |
+| Quickwit 0.9.3 | **9.3× faster** | **6.8× faster** | – | **1.5× faster** |
+| Typesense 30.2 | **1.5× faster** | **1.08× faster** | **1.8× faster** | 2.4× slower |
+| Vespa 8.804.15 | **5.7× faster** | **3.5× faster** | – | **the same** |
+| Tantivy 0.27.0 | 2.8× slower | 6.6× slower | 2.3× slower | **1.06× faster** |
+
+Loading, and searching with nothing in memory: the middle of five rounds on 28 and 29 December, the engines in another order each time and with other work going on. With files in memory: one run of each engine, sic on 28 December and the others on 26 and 27 December. With nothing in memory, a round has 15 searches of a kind. Before each one the files are dropped from memory, and the engine is warm from other searches. What an engine keeps in memory of its own stays: Typesense holds its index there and hardly reads from the disk.
 
 <details>
 <summary>All numbers</summary>
 
 | loading | ready to search | processor time | on disk |
 |---|---:|---:|---:|
-| sic | 0.46 s | **1.07 s** | **11.2 MB** |
-| Meilisearch 1.60.1 | 2.32 s | 8.64 s | 155 MB |
-| Elasticsearch 9.5.5 | 1.39 s | 57.4 s | 14.9 MB |
-| Manticore 32.1.3 | 0.31 s | 1.26 s | 19.7 MB |
-| Quickwit 0.9.3 | 2.82 s | 1.29 s | 10.9 MB |
-| Typesense 30.2 | 1.8 s | 2.93 s | 118 MB |
-| Vespa 8.804.15 | 8.49 s | 125 s | 49.0 MB |
-| Tantivy 0.27.0 | 1.61 s | 1.71 s | 13.7 MB |
+| sic | **0.27 s** | **0.68 s** | **10.8 MB** |
+| Meilisearch 1.60.1 | 2.57 s | 10.7 s | 156 MB |
+| Elasticsearch 9.5.5 | 1.62 s | 65.6 s | 14.9 MB |
+| Manticore 32.1.3 | 0.41 s | 1.71 s | 19.7 MB |
+| Quickwit 0.9.3 | 3.09 s | 1.58 s | 10.9 MB |
+| Typesense 30.2 | 2.72 s | 3.79 s | 122 MB |
+| Vespa 8.804.15 | 9.74 s | 143 s | 49.2 MB |
+| Tantivy 0.27.0 | 0.83 s | 1.89 s | 13.7 MB |
 
 | typical time, ms | one word | all words | misspelled | one word, nothing in memory |
 |---|---:|---:|---:|---:|
-| sic | 0.55 | 0.57 | 0.51 | 3.4 |
-| Meilisearch 1.60.1 | 1.04 | 1.3 | 1.18 | 38.0 |
-| Elasticsearch 9.5.5 | 2.95 | 1.25 | 1.97 | 190 |
-| Manticore 32.1.3 | 0.66 | 0.68 | – | 6.0 |
-| Quickwit 0.9.3 | 4.18 | 3.62 | – | 6.9 |
-| Typesense 30.2 | 0.66 | 0.57 | 0.83 | 2.7 |
-| Vespa 8.804.15 | 2.57 | 1.84 | – | 12.0 |
-| Tantivy 0.27.0 | 0.16 | 0.08 | 0.2 | 24.0 |
+| sic | 0.45 | 0.53 | 0.46 | 4.55 |
+| Meilisearch 1.60.1 | 1.04 | 1.3 | 1.18 | 17.5 |
+| Elasticsearch 9.5.5 | 2.95 | 1.25 | 1.97 | 30.4 |
+| Manticore 32.1.3 | 0.66 | 0.68 | – | 3.43 |
+| Quickwit 0.9.3 | 4.18 | 3.62 | – | 6.94 |
+| Typesense 30.2 | 0.66 | 0.57 | 0.83 | 1.91 |
+| Vespa 8.804.15 | 2.57 | 1.84 | – | 4.47 |
+| Tantivy 0.27.0 | 0.16 | 0.08 | 0.2 | 4.82 |
 
 | slow time, ms | one word | all words | misspelled |
 |---|---:|---:|---:|
-| sic | 0.92 | 1.05 | 1.31 |
+| sic | 1.03 | 1.03 | 1.12 |
 | Meilisearch 1.60.1 | 1.45 | 2.18 | 2.11 |
 | Elasticsearch 9.5.5 | 3.3 | 2.3 | 2.29 |
 | Manticore 32.1.3 | 0.7 | 0.71 | – |
@@ -543,7 +545,6 @@ sic b48bcbf8, and the others in the versions beside their names.
 <!-- end -->
 
 - Tantivy is a library and was asked without HTTP, which the others weren't.
-- Elasticsearch had only just started when nothing was in memory, and Java is slow then. On 100,000 larger documents it needed about 20 ms instead of 190, so 56× says little.
 - sic and Meilisearch always look for misspellings, the others only under *misspelled*. A dash is what an engine can't do the way it was set up. Manticore has an option for misspelled words that wasn't.
 
 [bench/engines.md](bench/engines.md) has the other kinds of search, the settings and what isn't the same work.
@@ -710,7 +711,7 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 | | without | `english` | `multilingual` |
 |---|---|---|---|
 | 1,000 abstracts on one core | 0.43 s | 54 s (130×) | 42 s (99×) |
-| 1,000 abstracts on eight cores | 0.08 s | 26 s (330×) | 17 s (210×) |
+| 1,000 abstracts on eight cores | 0.06 s | 7.6 s (130×) | 5.0 s (82×) |
 | a question | 0.7 ms | 7.5 ms (11×) | 6.0 ms (9×) |
 | a question, nothing in memory yet | 7.1 ms | 49 ms (7×) | 67 ms (9×) |
 | more on disk per document | | 200 bytes | 200 bytes |
@@ -718,9 +719,8 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 | nDCG@10, `semanticRatio` 0.5 | | 42.0 (2.4×) | 40.5 (2.3×) |
 | nDCG@10, by meaning alone | | 44.2 (2.6×) | 42.0 (2.4×) |
 
-- **On eight cores it's slower than it should be.** Loading keeps only two threads busy with a model, however many it may use. An older build, 38d36f27, took 8.2 s and 5.4 s on 27 December. We're looking for the cause.
-- sic nightly.1 on 29 December 2026, the program that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on. Loading on one core: medians of ten runs over 150 abstracts, from 51 to 61 s with `english` and from 36 to 56 s with `multilingual`. On eight cores: medians of five runs over 1,000 abstracts. Without a model a load is so short that the factors are rough. A question has `semanticRatio` 0.5: the median of 100, and of 15 with nothing in memory. With a model a document takes 185 to 223 bytes more, depending on the set.
-- [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts took 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight. That was on 27 December with the older build, as were the times in the next line.
+- sic nightly.1 on 29 December 2026, the program that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on. Loading on one core: medians of ten runs over 150 abstracts, from 51 to 61 s with `english` and from 36 to 56 s with `multilingual`. On eight cores: medians of five runs over 1,000 abstracts, from 7.2 to 7.9 s and from 4.8 to 5.3 s. Without a model a load is so short that the factors are rough. A question has `semanticRatio` 0.5: the median of 100, and of 15 with nothing in memory. With a model a document takes 185 to 223 bytes more, depending on the set.
+- [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts took 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight. That was on 27 December with 38d36f27, a trial build, as were the times in the next line.
 - The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens took 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
 - `documentTemplateMaxBytes` is 400 unless you set it, as in Meilisearch: about 100 tokens, so a third of the time, and most of an abstract isn't read. `english` reads at most 512 tokens and `multilingual` 8,192.
 - Of the 200 bytes, 72 are read to find documents and 100 more for the best 200 of them. The rest is overhead.
