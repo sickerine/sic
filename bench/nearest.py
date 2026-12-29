@@ -215,6 +215,25 @@ def graph(folder, count, links):
     show(found.known)
 
 
+def segments(home):
+    """The files of sic's segments."""
+    return {f for _, _, files in os.walk(home) for f in files if f.endswith(".seg")}
+
+
+def settled(home, still=60, most=1200):
+    """Waits until sic has joined what it wants to join: no segment came or went for a minute. How many there are then."""
+    began = changed = time.monotonic()
+    was = None
+    while time.monotonic() - changed < still:
+        if time.monotonic() - began > most:
+            raise SystemExit("it still joins segments")
+        now = segments(home)
+        if now != was:
+            was, changed = now, time.monotonic()
+        time.sleep(1)
+    return len(was)
+
+
 def meilisearch(folder, count, program, name="meilisearch"):
     import orjson
     set, found, home = Set(folder, count), Found(folder, f"{name} {count}"), f"{folder}/{name}-{count}"
@@ -235,12 +254,22 @@ def meilisearch(folder, count, program, name="meilisearch"):
             print(f"{at:,} rows", flush=True)
         found.about(version=named(program) if name == "sic" else client.ask("GET", "/version")["pkgVersion"], documents=client.ask("GET", index + "/stats")["numberOfDocuments"])
         # Meilisearch has no setting for the effort: it looks for ten candidates for each hit that's asked for, at least 100.
-        for limit in (20, 100, 200, 500, 1000, 2000, 5000, 10000):
+
+        if name == "sic":
+            found.about(**{"segments right after loading": len(segments(home))})
+
+        def asking(limit):
             def ask(i):
                 a = client.send("POST", index + "/search", orjson.dumps({"vector": set.asked[i], "hybrid": {"embedder": "mine", "semanticRatio": 1.0}, "limit": limit, "attributesToRetrieve": ["id"]}, option=orjson.OPT_SERIALIZE_NUMPY))
                 return [h["id"] for h in orjson.loads(a)["hits"][:WANTED]], None
-            if found.way("as it comes, 20 hits asked for" if limit == 20 else f"{limit} hits asked for", lambda _: limit, ask, set) >= TARGET:
+            return ask
+        for limit in (20, 100, 200, 500, 1000, 2000, 5000, 10000):
+            if found.way("as it comes, 20 hits asked for" if limit == 20 else f"{limit} hits asked for", lambda _: limit, asking(limit), set) >= TARGET:
                 break
+        if name == "sic":
+            # It goes on joining segments after a load, and finds more in fewer of them.
+            found.about(**{"segments once it has joined them": settled(home)})
+            found.way("as it comes, 20 hits asked for, once its segments are joined", lambda _: 20, asking(20), set)
     finally:
         stop(process)
     show(found.known)
