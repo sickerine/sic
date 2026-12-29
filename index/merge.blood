@@ -141,13 +141,20 @@ fn Generation.full_group(st: Generation, memory: u64, broken: Vec<u64>, most: u6
 pub fn Snapshot.unmerged(s: Snapshot, memory: u64, broke_down: bool = false) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
     let st: view Generation = s.state
     let broken = if broke_down { broken_segments(st.dir) } else { [] }
-    if st.info.sample(memory) > 0 && broken.is_empty() { return s.stored() }
+    if s.learns(memory, broke_down) { return s.stored() }
     let .Some((start, end)) = st.group(memory, broken, true) else {
         return if st.unlisted(memory, broken) is .Some((i, _)) { st.info.pieces[i].docs.to_u64() * 64 } else { 0 }
     }
     let bytes = 0u64
     for i in start..end { bytes += st.info.pieces[i].bytes }
     bytes
+}
+
+/// Whether [[Store.merge]] would learn a model. That can wait until nothing has been written for a moment, and what's joined
+/// before it has to be written again.
+pub fn Snapshot.learns(s: Snapshot, memory: u64, broke_down: bool = false) -> bool needs { std.sys.Fs } {
+    s.state.info.sample(memory, s.state.needs_model(true)) > 0 && (Shared.with_mutex(s.pool) { mut p => p.unjoined.is_empty() })
+        && (!broke_down || broken_segments(s.state.dir).is_empty())
 }
 
 /// How many segments of about the same size make a full group.
@@ -222,25 +229,26 @@ pub fn Store.merge(s: Store, memory: u64, bell: std.sync.WaitFlag = std.sync.Wai
 /// If the last process `broke_down` while it joined segments, those are left alone,
 /// and the first call fails to tell so.
 /// Joining full segments once more, or giving lists to those that have none, takes minutes and is left out without `full`.
-/// With `more`, defer joins that would copy the same large input after each batch.
-pub fn Store.merge_with_room(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, broke_down: bool = false, full: bool = true, more: bool = false) -> bool
+/// With `more`, defer joins that would copy the same large input after each batch. An index that only [[Snapshot.learns]] while
+/// nothing else is to be done doesn't without `learn`.
+pub fn Store.merge_with_room(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, broke_down: bool = false, full: bool = true, more: bool = false, learn: bool = true) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    s.merge_if(memory, bell, room, { => false }, broke_down, full, more)?
+    s.merge_if(memory, bell, room, { => false }, broke_down, full, more, learn)?
 }
 
-fn Store.merge_if(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, pending: || -> bool, broke_down: bool = false, full: bool = true, more: bool = false) -> bool
+fn Store.merge_if(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, pending: || -> bool, broke_down: bool = false, full: bool = true, more: bool = false, learn: bool = true) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let stops = s.stopped()
     let result = Shared.with_mutex(s.writer) { mut unused =>
         let _ = unused
         // A worker can discard partial output as soon as the flag rings.
         // The coordinator must observe the same flag before publishing.
-        try s.merge_one(memory, bell, room, full, more, broke_down) { => bell.is_set() || s.stopped() != stops || pending() }
+        try s.merge_one(memory, bell, room, full, more, full && learn, broke_down) { => bell.is_set() || s.stopped() != stops || pending() }
     }
     result?
 }
 
-priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, full: bool, more: bool, broke_down: bool, pending: || -> bool) -> bool
+priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, full: bool, more: bool, learn: bool, broke_down: bool, pending: || -> bool) -> bool
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let stops = s.stopped()
     // What's merged is written without the log, so it has to be something that counts.
@@ -251,18 +259,20 @@ priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u
     let st = s.acquire()?
     st.late = s.can_wait()
     // Learning can wait until there's something that the older model couldn't write.
-    let needed = st.writing_model() == 0 && st.info.latest_model() != 0 && st.info.pieces.any({ p => p.model == 0 })
+    let needed = st.needs_model(learn)
     let result = if st.info.sample(memory, needed) > 0 && left_out.is_empty() {
             joining.now = [p.id for p in st.info.pieces]
+            joining.now.push(LEARNING)
             joining.save(s.dir)
             try st.relearn(s.dir, memory, needed, room, pending)
         } else if st.group(memory, left_out, full, MOST, more) is .Some((start, end)) {
             if room(st.peak(start, end, memory)) && !pending() {
                 joining.now = [st.info.pieces[i].id for i in start..end]
+                let learns = !left_out.contains(LEARNING) && st.learns_first(start, end, s.large_join)
+                if learns { joining.now.push(LEARNING) }
                 joining.save(s.dir)
                 // What's learned is saved before the join begins, which can still be interrupted then.
-                if st.learns_first(start, end, s.large_join) { try st.refit(s.dir, start, end, memory, room, pending) }
-                    else { try st.combine(s, start, end, memory, bell, pending) }
+                if learns { try st.refit(s.dir, start, end, memory, room, pending) } else { try st.combine(s, start, end, memory, bell, pending) }
             } else { Result<bool, Error>.Ok(false) }
         } else if full && st.unlisted(memory, joining.broken) is .Some((i, name)) {
             joining.now = [st.info.pieces[i].id]
@@ -273,12 +283,14 @@ priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u
     if !joined.is_empty() { joining.save(s.dir) }
     match move result {
         .Err(e) => {
+            let found = e.clone()
             if e.is_ours() {
-                let ids = st.at_fault(joined)
+                let (ids, damage) = st.at_fault(joined)
                 Shared.with_mutex(s.pool) { mut p => p.unjoined.append_copy(ids) }
+                if move damage is .Some(d) { found = d }
             }
             s.discard(move st)
-            fail e.clone()
+            fail found
         },
         .Ok(false) => {
             Snapshot.close(Snapshot { pool: s.pool.share(), state: move st, opened: Shared.new_mutex(Openings {}) })
@@ -295,14 +307,16 @@ priv fn Store.merge_one(s: Store, memory: u64, bell: std.sync.WaitFlag, room: (u
     true
 }
 
-// The first of these segments with a damaged block. If none can tell, for older files have no sums, it's any of them.
-priv fn Generation.at_fault(st: Generation, joined: Vec<u64>) -> Vec<u64> {
+// The first of these segments with a damaged block, and where that is. If none can tell, for older files have no sums, it's any
+// of them. If none is damaged and a model was learned, it's only that which isn't tried again.
+priv fn Generation.at_fault(st: Generation, joined: Vec<u64>) -> (Vec<u64>, Option<Error>) {
     for i in 0..st.info.pieces.len() {
         let id = st.info.pieces[i].id
         if !joined.contains(id) { continue }
-        if (try st.compare(i, 0, body_end(st.files[i].file.view_of()))) is .Err(_) || (try st.segment(i).compare_renewed()) is .Err(_) { return [id] }
+        if (try st.compare(i, 0, body_end(st.files[i].file.view_of()))) is .Err(e) { return ([id], .Some(e.clone())) }
+        if (try st.segment(i).compare_renewed()) is .Err(e) { return ([id], .Some(e.clone())) }
     }
-    joined.clone()
+    (if joined.contains(LEARNING) { [LEARNING] } else { joined.clone() }, .None)
 }
 
 priv fn spill_words(bytes: u64, memory: u64) -> bool { bytes > working_memory(memory) / 10 }
@@ -480,7 +494,7 @@ priv fn Generation.stream(st: Generation, start: u64, end: u64, memory: u64,
     if !st.number_rows(start, mixed, mut numbers, mut runs, mut writer, pending) { return .None }
     let live = row_count(runs)
     if pending() { return .None }
-    let model = st.join_model(start, end)?
+    let model = st.join_model(start, end, pending)?
     let .Some((piece, format)) = st.combine_keys(start, end, runs, numbers, model, pending, mut out)? else { return .None }
     let documents = out.sums.size
     if pending() { return .None }

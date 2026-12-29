@@ -1957,8 +1957,8 @@ priv fn send_steadily(e: Engine, uploads: u64, docs: u64, gap: u64, pace: u64) -
         assert e.step()?
         e.thin_out() { bytes => kept += bytes; true }?
         let left: u64 = gap
-        for large in e.sizes() {
-            left = left.saturating_sub(e.patience(large))
+        for chore in e.chores() {
+            left = left.saturating_sub(e.patience(chore))
             if left == 0 { break }
             let bell = std.sync.WaitFlag.new()
             defer std.sync.WaitFlag.close(move bell)
@@ -1972,7 +1972,7 @@ priv fn send_steadily(e: Engine, uploads: u64, docs: u64, gap: u64, pace: u64) -
                 left -= takes
                 std.sys.Clock.sleep(std.time.nanos(takes))
                 true
-            }, large)
+            }, chore)
         }
         most = std.num.max(most, segments(e, "a")?)
     }
@@ -1990,9 +1990,120 @@ test "merges in the pauses between uploads aren't begun in vain again and again"
             let (kept, lost, most) = send_steadily(e, uploads, docs, gap * 1_000_000, uploads * docs * 10_000 / gap)?
             assert lost * 4 < kept && most <= 34
             idle(e)
-            assert segments(e, "a")? <= 5 && e.patience(false) == 0 && e.patience() == 0
+            assert segments(e, "a")? <= 5 && e.chores().len() == 1 && e.patience(.Little) == 0 && e.patience(.Merges) == 0
         }
     }
+}
+
+/// Sends so many documents of about 700 bytes, each of which has a lot in common with the others, and gives their bytes.
+priv fn send_alike(e: Engine, uid: str, mut r: std.rand.Rng, from: u64, n: u64) -> u64 needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let lines: Vec<std.json.Value> = []
+    let bytes = 0u64
+    for i in from..from + n {
+        lines.push(object_of([("id", text("$i")), ("name", text(std.text.repeat("a fox and ${r.below(1009)} ", 40)))]))
+        bytes += lines[lines.len() - 1].encode().len()
+    }
+    let file = write_lines(e, lines)?
+    let _ = e.enqueue(.Add { index: uid.clone(), file, count: n, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+    assert e.step()?
+    e.thin_out() { _ => true }?
+    bytes
+}
+
+/// Does what `tidy_up` does in a pause of so many milliseconds, which ends earlier when `room` says no.
+priv fn pause(e: Engine, gap: u64, room: (u64) -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let bell = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move bell)
+    for chore in e.chores() {
+        if e.patience(chore) >= gap * 1_000_000 {
+            if chore == .Learning { e.give_up(gap * 1_000_000) }
+            return
+        }
+        e.rest(bell, { bytes =>
+            if !room(bytes) { bell.notify_all() }
+            true
+        }, chore)
+        if bell.is_set() { return }
+    }
+}
+
+test "documents that come a few at a time are packed once nothing has come for a moment, and not before" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for gap in [5u64, 1000, 3000] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            let (docs, bytes, most) = (0u64, 0u64, 0u64)
+            while docs < 1200 {
+                let n = 10 + r.below(20)
+                bytes += send_alike(e, "a", mut r, docs, n)?
+                docs += n
+                pause(e, gap, { _ => true })
+                most = std.num.max(most, segments(e, "a")?)
+                // A record that isn't packed takes a few bytes more than its document.
+                assert stored_bytes(e, "a")? > bytes || (gap == 3000 && docs >= 512 && bytes + 32 * docs >= 512 * 1024)
+            }
+            assert (stored_bytes(e, "a")? < bytes / 2) == (gap == 3000)
+            // They aren't joined before, which would write them twice, unless somebody keeps sending.
+            assert if gap == 5 { most > 12 } else { most < 10 }
+            idle(e)
+            assert stored_bytes(e, "a")? < bytes / 2 && e.chores() == [.Merges]
+        }
+    }
+}
+
+test "an index learns in a pause whichever others are open, and those are merged without waiting for it" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let (due, bytes) = (r.below(3), 0u64)
+        for _ in 0..4 {
+            for i in 0..3 {
+                let (from, n) = (r.below(1_000_000) * 1000, if i == due { 250u64 } else { 3 })
+                let sent = send_alike(e, UIDS[i], mut r, from, n)?
+                if i == due { bytes += sent }
+            }
+        }
+        pause(e, 1000, { _ => true })
+        for i in 0..3 { assert segments(e, UIDS[i])? == if i == due { 4 } else { 1 } }
+        assert stored_bytes(e, UIDS[due])? > bytes
+        pause(e, 2500, { _ => true })
+        assert segments(e, UIDS[due])? == 1 && stored_bytes(e, UIDS[due])? < bytes / 2
+    }
+}
+
+test "learning that uploads keep cutting off isn't begun again and again, and segments are merged meanwhile" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        let bytes = 0u64
+        for i in 0..4 { bytes += send_alike(e, "a", mut r, i * 250, 250)? }
+        let begun = 0u64
+        for i in 1..30 {
+            bytes += send_alike(e, "a", mut r, i * 1000, 5)?
+            pause(e, 5000, { more =>
+                // Learning asks for room once it's done. Joining these takes less than a megabyte.
+                let learned: bool = Shared.with_mutex(e.busy) { mut b => b.in_vain } < 4_000_000_000
+                if learned {
+                    begun += 1
+                    std.sys.Clock.sleep(std.time.millis(1000 + r.below(500).to_i64()))
+                }
+                !learned
+            })
+        }
+        assert begun > 0 && begun <= 3
+        assert segments(e, "a")? < 10 && stored_bytes(e, "a")? > bytes
+        idle(e)
+        assert segments(e, "a")? < 10 && stored_bytes(e, "a")? < bytes / 2
+    }
+}
+
+priv fn stored_bytes(e: Engine, uid: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let r = e.read(uid)?
+    defer Reader.close(move r)
+    r.snapshot.stored()
 }
 
 test "after a breakdown segments aren't merged for a minute" {
