@@ -21,7 +21,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 job=${1:-help} seed=${2:-1} began=$SECONDS
-case $job in random) kinds="everything marks federated fields stop-words lives";; large) kinds="sorts distinct";; *) sed -n '2,21p' "$0"; exit 2;; esac
+case $job in random) kinds="everything marks federated fields stop-words lives long-lives";; large) kinds="sorts distinct";; *) sed -n '2,21p' "$0"; exit 2;; esac
 results=${RESULTS:-${XDG_CACHE_HOME:-$HOME/.cache}/sic-conformance/batch}; mkdir -p "$results"; results=$(cd "$results" && pwd)
 commit=${COMMIT:-$(git rev-parse HEAD 2>/dev/null || grep -xE '[0-9a-f]{40}' .git/HEAD)} || { echo "say with COMMIT which commit this is" >&2; exit 2; }
 real=${MEILISEARCH_BINARY:-$results/meilisearch-1.60.1} sic=${SIC_BINARY:-$results/sic-$commit}
@@ -74,6 +74,7 @@ compare() {
       sorts) python3 conformance/large.py "$sic" "$real" --seed "$number" --out "$found/differences.json";;
       distinct) python3 conformance/filter/distinct.py "$sic" "$real" 1 200000 300 "$number";;
       lives) python3 conformance/lives.py "$real" "$sic" --seed "$number" --lives "${LIVES:-25}" --jobs 1 --each 99 --failures 99 --out "$found";;
+      long-lives) python3 conformance/lives.py "$real" "$sic" --seed "$number" --lives 1 --long 800 --jobs 1 --each 99 --failures 99 --out "$found";;
       *) python3 conformance/compare.py "$sic" --real "$real" --seed "$1" --cases "${CASES:-100}" --jobs 2 --each 99 --failures 99 --any-time --out "$found" "${more[@]}";;
     esac > "$log" 2>&1 || code=$?
     # How many were asked and how many differ in a new way, from the last lines of each program.
@@ -91,6 +92,8 @@ compare() {
     sed -i "1i The machine was held still while this ran." "$log"
   done
   sed -nE "s/^ *([0-9]+)  known: /\1 $kind /p" "$log" >> "$out/known"
+  # The first answer that Meilisearch itself corrects after a start from a dump.
+  compgen -G "$out/kept-*" > /dev/null || cp "$found"/kept-* "$out" 2> /dev/null || true
   if [ $new != 0 ]; then mkdir -p "$out/new/$1"; cp -r "$log" "$found/." "$out/new/$1"; fi
   echo "$1 $asked $new" >> "$out/done"; rm -rf "$log" "$found" "$beat"*
 }
