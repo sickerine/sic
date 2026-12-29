@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from questions import SETS
 import machine
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from bench import to_merge
+from bench import free_port, to_merge
 
 APPS = os.environ.get("ENGINES", os.path.expanduser("~/.cache/sic/work/engines/app"))
 PORTS = int(os.environ.get("PORTS", 0))  # added to all ports but those of Vespa, to run beside others who use this
@@ -47,12 +47,6 @@ def batches(file, size):
     with open(file, "rb") as f:
         while part := f.readlines(size):
             yield part
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class Engine:
