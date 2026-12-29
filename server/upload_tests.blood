@@ -237,3 +237,102 @@ test "deflate that was flushed is taken without its end, and not when it stops e
         assert taken.starts_with("The ") == (n != flushed && n != packed.len())
     }
 }
+
+test "a large upload of plain JSON lines packs only behind a waiting upload" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.sys.Net.Live, std.os.Libc } {
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let access = e.authorize(.None, "documents.add", .None)?
+        let words = "a word ".repeat(20_000 + rng.below(3000))
+        let (client, fd) = std.os.unix_pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move fd)
+        let uid = 0u32
+        for (kind, small, pack) in [("x-ndjson", false, false), ("x-ndjson", true, false), ("json", false, false), ("x-ndjson", false, true)] {
+            let text = "{\"id\":$uid,\"text\":\"${if small { "few" } else { words }}\"}\n"
+            let (line, head) = posted("content-type: application/$kind\r\ncontent-length: ${text.len()}")?
+            let lines = std.bytes.of_str(line)
+            let c = Call { r: Request { head, lines, path: [], way: .None, query: [], body: [], patient: true }, page: .DocumentsPut, setting: "", names: ["books", ""], access: access.clone() }
+            let rx = std.bytes.Bytes.new()
+            rx.push_str(line)
+            rx.push_str(text)
+            let source = Source.new(move rx, head, 8 << 20, true, "")
+            let in = c.begin_documents(e, false)?
+            in.read_all(mut source, fd)?
+            let a = Answer.new()
+            c.add_documents(e, in, mut a)?
+            assert a.status == 202 && std.text.from_utf8_lossy(e.task_documents(uid, access)?.view_of()) == text
+            if small { assert !std.sys.Fs.exists(in.path)? } else {
+                let file = std.sys.Fs.read(in.path)?
+                if pack { assert file.len() < text.len() / 2 } else { assert file == std.bytes.of_str(text) }
+            }
+            uid += 1
+        }
+    }
+}
+
+/// What's kept of documents that have all arrived, read by nothing but the reader that knows every mistake.
+priv fn plainly(shape: Shape, body: [u8]) -> str {
+    let in = Intake.new(shape, ',', "", false)
+    in.buf.push_bytes(body)
+    in.over = true
+    let out = std.bytes.Bytes.new()
+    let count = 0u64
+    while true {
+        let s = Scan.new(body, true)
+        s.at = in.at
+        let _ = s.peek()
+        in.at = s.at
+        if in.at == body.len { break }
+        let end = in.value(in.at, true) catch { sic.tasks.Error { message, .. } => return message }
+        let .Some(to) = end else { break }
+        push_tidy(mut out, body[in.at..to])
+        out.push_byte('\n')
+        count += 1
+        in.at = to
+    }
+    "$count\n${std.text.from_utf8_lossy(out)}"
+}
+
+test "lines of any JSON are kept as one document after the other would be, in whatever pieces they come" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for round in 0..30 {
+        let body = std.bytes.Bytes.new()
+        let pairs = rng.below(3) == 0
+        for i in 0..1 + rng.below(12) {
+            let (neat, messy) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            push_both(mut rng, 1 + rng.below(4), mut neat, mut messy, pairs && rng.below(3) == 0)
+            body.push_str(["{\"x\":", "{ \"\\u0078\" : ", "{\"\\ud83d\\ude00\":", "{\"a\":\"\\ud83d\\ude00\",\"x\":"][if pairs { rng.below(4) } else { rng.below(2) }])
+            body.push_bytes(if rng.below(3) == 0 { neat.view_of() } else { messy.view_of() })
+            body.push_str("}")
+            body.push_str(["", "\n", "\r\n", " \n\n\t"][rng.below(4)])
+        }
+        let text: Vec<u8> = [b for b in body.view_of()]
+        match rng.below(6) {
+            // A mistake somewhere, or an end that's missing.
+            0 => text[rng.below(text.len())] = [120u8, 34, 123, 125, 44, 92, 255, 10][rng.below(8)]
+            1 => text.truncate(1 + rng.below(text.len()))
+            2 => for b in std.bytes.of_str(["7", "[{}]", "null \"a\"", "{\"a\":\"\\ud800\"}", "{\"\\ud800\":1}"][rng.below(5)]) { text.push(b) }
+            // A letter that's broken off, where nothing else is wrong.
+            3 => {
+                let (before, after) = [("{\"a\":\"x", "\"}"), ("{\"x", "\":1}")][rng.below(2)]
+                for b in std.bytes.of_str(before) { text.push(b) }
+                text.push([255u8, 195, 128][rng.below(3)])
+                for b in std.bytes.of_str(after) { text.push(b) }
+            }
+            _ => {}
+        }
+        let expected = plainly(.Lines, text)
+        let (line, head) = posted("content-length: ${text.len()}")?
+        let ends: Vec<u64> = [1 + rng.below(text.len()) for _ in 0..rng.below(10)]
+        ends.push(text.len())
+        ends.sort()
+        ends.dedup()
+        let once: Vec<u64> = [text.len()]
+        for some in [once, ends] {
+            let got = provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } { taken_in(.Lines, head, std.bytes.of_str(line), text, some, "lines")? }
+            if got != expected { std.test.fail_msg("round $round in ${some.len()} pieces: ${std.text.from_utf8_lossy(text)}\ngave $got\nand not $expected") }
+        }
+    }
+}
