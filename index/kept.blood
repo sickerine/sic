@@ -1,0 +1,118 @@
+namespace sic.index
+
+// A search in some of the fields asks several times which rows have a word in one of them: for how frequent the words are, for the
+// ways to have them, for facets and for totals. Each time the places of the word in every row would have to be read, so what was
+// found is kept until the snapshot is closed. Often only some rows are asked about, and then the others can still be read later.
+
+/// The most bytes to keep for one snapshot. What comes after that is read each time.
+const MOST_KEPT: u64 = 4 << 20
+// A word in fewer rows a window is read again sooner than looked up.
+priv const LEAST_KEPT: u64 = 64
+
+/// What is known of a word in one window: the rows that were read, or none if it was all of them, and those with the word in the fields.
+struct KnownRows {
+    read: Vec<u64> = []
+    found: Vec<u64> = []
+    /// Whether `found` has four row numbers in each element, and how many there are.
+    listed: Option<u64> = .None
+}
+
+struct FieldRows {
+    rows: Map<u64, KnownRows> = Map.new<u64, KnownRows>()
+    bytes: u64 = 0
+}
+
+priv fn KnownRows.new(read: [u64], found: [u64]) -> KnownRows {
+    let n = 0u64
+    for bits in found { n += bits.popcount() }
+    if found.len > 1024 || n > 2048 { return KnownRows { read: read.to_vec(), found: found.to_vec() } }
+    let rows = Vec.filled<u64>((n + 3) >> 2, 0)
+    let at = 0u64
+    for i in 0..found.len {
+        let bits = found[i]
+        while bits != 0 {
+            rows[at >> 2] |= ((i << 6) | bits.trailing_zeros()) << (16 * (at & 3))
+            at += 1
+            bits &= bits - 1
+        }
+    }
+    KnownRows { read: read.to_vec(), found: move rows, listed: .Some(n) }
+}
+
+priv fn KnownRows.bitmap(x: KnownRows, width: u64) -> Vec<u64> {
+    let .Some(n) = x.listed else { return x.found.clone() }
+    let out = Vec.filled<u64>(width, 0)
+    for i in 0..n {
+        let row = (x.found[i >> 2] >> (16 * (i & 3))) & 65535
+        out[row >> 6] |= 1u64 << (row & 63)
+    }
+    out
+}
+
+fn KnownRows.size(x: KnownRows) -> u64 { std.mem.size_of<KnownRows>() + 8 * (x.read.len() + x.found.len()) }
+
+/// Numbers the lists once all are there, as going through thousands of them again for each window would cost more than is saved.
+fn Postings.identify(mut p: Postings) {
+    let (h, total) = (0x9e37_79b9_7f4a_7c15u64, 0u64)
+    for l in p.lists {
+        h = std.hash.wymix(h ^ l.list.docs, l.piece ^ 0xa076_1d64_78bd_642f)
+        total += l.list.df
+    }
+    for a in p.summaries {
+        h = std.hash.wymix(h ^ a.piece, 0xe703_7ed1_a0b4_28db) ^ std.hash.wyhash(std.bytes.of_str(p.prefix), h)
+        total += a.docs
+    }
+    p.id = h | 1
+    p.total = total
+}
+
+/// Then nothing is kept of it, for whoever asks only once.
+pub fn Postings.forget(mut p: Postings) { p.id = 0 }
+
+// The same lists, window and fields give the same number, whichever plan they're from. None if there's too little to read.
+priv fn Postings.name(p: Postings, s: Snapshot, w: Window, end: u64, fields: [u16]) -> Option<u64> {
+    if p.id == 0 || p.total < LEAST_KEPT * s.windows() { return .None }
+    let h = std.hash.wymix(p.id ^ w.start.to_u64(), end ^ 0xd6e8_feb8_6659_fd93)
+    for f in fields { h = std.hash.wymix(h ^ f.to_u64(), 0x8ebc_6af0_9c88_c6e3) }
+    .Some(h)
+}
+
+/// Documents matching in any of the fields, restricted to bits if supplied. Leaves the cursor unchanged. It's kept until the
+/// snapshot is closed, so that asking again costs little.
+pub fn Postings.fields_bitmap(p: Postings, s: Snapshot, w: Window, fields: [u16], bits: [u64] = []) -> Vec<u64> {
+    let base = w.start.to_u64()
+    let end = std.num.min(END_DOC, w.end)
+    if end <= base { return [] }
+    let width = (end - base + 63) >> 6
+    if fields.is_empty() { return Vec.filled<u64>(width, 0) }
+    let .Some(name) = p.name(s, w, end, fields) else { return p.in_any(s, w, fields, bits) }
+    let known = Shared.with_mutex(s.opened) { mut all => all.kept.rows.get_cloned(name) }
+    let (read, found) = (Vec.new<u64>(), Vec.new<u64>())
+    if known is .Some(x) {
+        found = x.bitmap(width)
+        // Only the rows that weren't read before are left.
+        let left = Vec.filled<u64>(if x.read.is_empty() { 0 } else { width }, 0)
+        for i in 0..left.len() { left[i] = ~x.read[i] & if bits.len == 0 { std.u64.MAX } else { bits[i] } }
+        if left.all({ x => x == 0 }) {
+            for i in 0..bits.len { found[i] &= bits[i] }
+            return found
+        }
+        let more = p.in_any(s, w, fields, left)
+        for i in 0..width { found[i] |= more[i] }
+        if bits.len != 0 { read = [x.read[i] | bits[i] for i in 0..width] }
+    } else {
+        found = p.in_any(s, w, fields, bits)
+        read = bits.to_vec()
+    }
+    let now = KnownRows.new(read, found)
+    let size = now.size()
+    Shared.with_mutex(s.opened) { mut all =>
+        // Another thread of the same search may have put some there in the meantime.
+        let before = if all.kept.rows.get_view(name) is .Some(x) { x.size() } else { 0 }
+        if all.kept.bytes - before + size > MOST_KEPT { return }
+        all.kept.bytes = all.kept.bytes - before + size
+        all.kept.rows.insert(name, now)
+    }
+    for i in 0..bits.len { found[i] &= bits[i] }
+    found
+}
