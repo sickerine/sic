@@ -134,7 +134,6 @@ class Copy(Ours):
             began = machine.now()
             self.http.ask("POST", "/indexes/docs/ask", {"q": "a", "wordForms": False})
             out["first question"] = machine.now() - began
-            out["its files"] = sum(size for path, size in machine.sizes(self.files()).items() if path.endswith(".ask"))
         keep(called, "settings", marked(self, {name: out}))
         self.stop()
 
