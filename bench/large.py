@@ -2,7 +2,7 @@
 """Compares versions of sic in one large store of papers: the instructions and milliseconds each search takes, and what it answers.
 
     large.py WORK BASE[,NEW] [BASE,NEW ...] [--papers FOLDER] [--files N] [--records N] [--searches N] [--rounds N] [--kinds KIND,KIND...]
-                                    [--cores N] [--questions FILE]
+                                    [--cores N] [--questions FILE] [--new-work WORK2]
 
 A version is a finished server, a folder with a commit checked out, which needs no git, or a commit of this repository. A server at
 WORK/programs/COMMIT, with all 40 digits, is called by its commit. count.py does the same with small sets, but some slowdowns only show in large stores.
@@ -23,6 +23,9 @@ replies that differ. It ends with 1 if one does. After a stop the same command g
 With --questions the pairs get those of a JSON file instead, as they stand there: {"settings": {...}, "fresh": true, "searches": [...]}, or only the
 list. A search is a body, or [kind, body]. The settings are only set on the copies. With `fresh` each search has new servers, so that nothing is remembered.
 Searches without kinds are told one by one, and those of kinds that begin with "ask" go to /ask. The results lie in WORK/pairs/BASE-NEW-FILE.txt and .json.
+
+Versions that can't read each other's stores each load their own, BASE into WORK and NEW into WORK2: with --new-work, NEW searches the store in WORK2.
+There has to be memory for both.
 
 It needs Linux on x86-64 or ARM that lets the processor's counters be read, and Python 3.8. 10 million of OpenAlex's papers take 16 GB of memory and
 60 GB of disk.
@@ -245,13 +248,14 @@ def difference(a, b):
     return "only _formatted" if plain[0] == plain[1] else "other fields"
 
 
-def compared(servers, store, work, asked, settings, turn):
+def compared(servers, stores, work, asked, settings, turn):
     """One round: what both take for each question, and where they answer differently."""
-    for path in glob.glob(store + "/**", recursive=True):
-        if os.path.isfile(path):
-            with open(path, "rb", buffering=0) as f:
-                while f.read(8 << 20):
-                    pass
+    for store in dict.fromkeys(stores):
+        for path in glob.glob(store + "/**", recursive=True):
+            if os.path.isfile(path):
+                with open(path, "rb", buffering=0) as f:
+                    while f.read(8 << 20):
+                        pass
     sides, places = [], sorted(os.sched_getaffinity(0))
     found = {"counts": [], "cycles": [], "faults": [], "ms": [], "different": []}
 
@@ -267,7 +271,7 @@ def compared(servers, store, work, asked, settings, turn):
     try:
         for i, server in enumerate(servers):
             here, there = NEW.Pipe()
-            p = NEW.Process(target=side, args=(server, store, str(work / f"side-{i}"), places[i % len(places)], settings, there))
+            p = NEW.Process(target=side, args=(server, stores[i], str(work / f"side-{i}"), places[i % len(places)], settings, there))
             p.start()
             there.close()
             sides.append((p, here))
@@ -305,7 +309,7 @@ def joined(parts):
     return whole
 
 
-def told(pair, store, asked):
+def told(pair, stores, asked):
     """The result of a pair in less than LENGTH characters."""
     rounds, best, waited = pair["rounds"], [], 0
     for n in range(len(asked)):
@@ -325,7 +329,7 @@ def told(pair, store, asked):
 
     different = {d["question"]: d["what"] for r in rounds for d in r["different"]}
     lines = [f"sic {pair['new']} against {pair['base']}: the lowest of {len(rounds)} rounds",
-             f"{store['documents']:,} papers, {store['segments']} segments, {store['bytes'] / 1e9:.1f} GB, written by {store['written by']}; {pair['processor']}", ""]
+             *(f"{s['documents']:,} papers, {s['segments']} segments, {s['bytes'] / 1e9:.2f} GB, written by {s['written by']}" for s in stores), pair["processor"], ""]
     end = [f"REPLIES: {len(different)} of {len(asked)} differ" if different else f"replies: all {len(asked)} the same in IDs, order, scores and totals"]
     end += [f"  {what}: {n}" for what, n in collections.Counter(different.values()).most_common()]
     end += [f"  for instance {asked[n][0]} {small(asked[n][1])}" for n in list(different)[:2]]
@@ -365,7 +369,7 @@ def main():
     p.add_argument("work", type=Path), p.add_argument("pairs", nargs="+", metavar="BASE[,NEW]")
     p.add_argument("--papers", type=Path), p.add_argument("--records", type=int, default=10_000_000), p.add_argument("--files", type=int)
     p.add_argument("--searches", type=int, default=20), p.add_argument("--rounds", type=int, default=3), p.add_argument("--cores", type=int, default=8)
-    p.add_argument("--kinds", type=lambda text: text.split(","), default=[]), p.add_argument("--questions", type=Path)
+    p.add_argument("--kinds", type=lambda text: text.split(","), default=[]), p.add_argument("--questions", type=Path), p.add_argument("--new-work", type=Path)
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside; the same command goes on"))
     pairs = [pair.split(",") for pair in a.pairs]
@@ -387,7 +391,9 @@ def main():
         if not (work / "questions.json").exists():
             write(work / "questions.json", json.dumps(kinds(plan, files[:12], a.searches), ensure_ascii=False))
         loaded(first, short(by), work, plan, files, cores)
-    store, about = str(work / "store/data"), json.loads((work / "store/at-rest.json").read_text())
+    places = [work, *([a.new_work.resolve()] if a.new_work else [])]
+    abouts = [json.loads((place / "store/at-rest.json").read_text()) for place in places]
+    stores = [str(place / "store/data") for place in (places[0], places[-1])]
     asked = json.loads((work / "questions.json").read_text())
     if missing := set(a.kinds) - {kind for kind, _ in asked}:
         p.error(f"no kinds {', '.join(missing)}")
@@ -403,15 +409,15 @@ def main():
         try:
             servers, names = zip(*((path, short(known)) for path, known in (program(name, work) for name in pair)))
             out = work / "pairs" / "-".join([*names, *name])
-            result = {"base": names[0], "new": names[1], "processor": processor(), "store": about, "questions": asked, "rounds": []}
+            result = {"base": names[0], "new": names[1], "processor": processor(), "stores": abouts, "questions": asked, "rounds": []}
             if Path(f"{out}.json").exists():
                 result = json.loads(Path(f"{out}.json").read_text())
             while len(result["rounds"]) < a.rounds:
                 began = time.time()
                 turn, some = len(result["rounds"]), [[q] for q in asked] if fresh else [asked]
-                result["rounds"].append(joined([compared(servers, store, work, few, changed, turn + n) for n, few in enumerate(some)]))
+                result["rounds"].append(joined([compared(servers, stores, work, few, changed, turn + n) for n, few in enumerate(some)]))
                 write(f"{out}.json", json.dumps(result, ensure_ascii=False))
-                write(f"{out}.txt", told(result, about, asked) + "\n")
+                write(f"{out}.txt", told(result, abouts, asked) + "\n")
                 print(f"\nround {len(result['rounds'])} of {a.rounds} in {time.time() - began:.0f} s\n{Path(f'{out}.txt').read_text()}", flush=True)
             failed |= any(r["different"] for r in result["rounds"])
         except (RuntimeError, OSError, subprocess.CalledProcessError) as error:
