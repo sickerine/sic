@@ -20,6 +20,8 @@ ROUNDS = 2
 MARK = 2
 # Every document pays for it, and rounds of the same build are at most 0.3% apart.
 MARKS = {"load": 1}
+# Once there was no task for so many seconds the server writes its log anew, which would count for the searches of that moment.
+QUIET = 5
 YEARS = {"openalex": "publication_year", "changes": "year"}
 # How many documents go into the index `whole`. Papers have about 50 fields.
 WHOLE = {"openalex": 4000, "changes": 10_000}
@@ -119,6 +121,7 @@ def run(server, plan, files, asked, whole, late):
                 task = client.ask("POST", "/indexes/docs/documents" + ("/delete-batch" if file.endswith(".delete.json") else ""), body,
                                   "application/json" if file.endswith(".json") else "application/x-ndjson")
         client.wait(task["taskUid"])
+        time.sleep(QUIET)
         note("load", before, settled())
         client.send("POST", "/indexes/docs/search", '{"q": "a"}')
         before = logged()
