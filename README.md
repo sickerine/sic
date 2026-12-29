@@ -32,6 +32,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 |---|---:|---:|
 | Meilisearch's own tests¹ | 1,172 of 1,179 | all but the [differences on purpose](conformance/not-tested.md) |
 | tests of its JavaScript SDK | 1,763 of 1,765 | the same |
+| [ordinary searches](conformance/README.md#ordinary-searches), sic nightly.13 | 54,000 of 54,000 | the same |
 | random hard searches, right and in time² | 1,125 of 1,128 | 1,128 |
 
 | Small and fast, 10.3 million papers | now | goal | still to go |
