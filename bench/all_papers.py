@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench import create, disk, settle, start, stop, to_merge
 from grow import Run, load, numbered
 from large import NEW, OPENALEX, index_settings, program, short, tied, told_load, write, written
-from openalex import PLACE, dealt
+from openalex import PLACE, chosen, dealt
 
 GROUP = 7_500_000_000
 # From how many documents on a join learns how to pack them, see index/refit.blood.
@@ -115,10 +115,10 @@ def main():
         with urllib.request.urlopen(PLACE + "data/jsonl/works/manifest.json") as f:
             write(work / "manifest.json", f.read().decode())
     listed = json.loads((work / "manifest.json").read_text())
-    files = [f for f in listed["files"] if f["meta"]["record_count"]]
+    files = chosen(listed)
     # So many times the bytes of the files so far are those of the whole snapshot.
     share = lambda some: packed(files) / packed(some)
-    whole, (server, known) = groups(files[1::a.every] if a.every else files), program(a.sic, work)
+    whole, (server, known) = groups(chosen(listed, a.every)), program(a.sic, work)
     print(f"snapshot of {listed['date']}: {sum(map(len, whole)):,} files, {sum(map(counted, whole)):,} records, "
           f"{sum(map(packed, whole)) / 1e9:.1f} GB packed, {len(whole)} groups", flush=True)
     rested = store / "at-rest.json"

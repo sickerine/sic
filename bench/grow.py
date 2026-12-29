@@ -35,27 +35,30 @@ def numbered(path):
     return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", os.path.basename(path))]
 
 
-def memory_limit():
-    """The most memory this process may use: that of the computer, or what its control group or one above it is given."""
-    with open("/proc/meminfo") as f:
-        least = int(re.search(r"MemTotal: +(\d+)", f.read())[1]) * 1024
+def of_groups(name, old_name):
+    """What a file of this process's control group says, then that of the one above it and so on. In version 1 of control groups it has the old name."""
     with open("/proc/self/cgroup") as f:
         groups = [line.rstrip("\n").split(":", 2) for line in f]
     for _, kinds, path in groups:
         if kinds and "memory" not in kinds.split(","):
             continue
-        top, name = ("/sys/fs/cgroup/memory", "memory.limit_in_bytes") if kinds else ("/sys/fs/cgroup", "memory.max")
+        top, file = ("/sys/fs/cgroup/memory", old_name) if kinds else ("/sys/fs/cgroup", name)
         while True:
             try:
-                with open(f"{top}{path.rstrip('/')}/{name}") as f:
-                    given = f.read().strip()
-                least = min(least, int(given)) if given.isdigit() else least
+                with open(f"{top}{path.rstrip('/')}/{file}") as f:
+                    yield f.read()
             except OSError:
                 pass
             if path in ("/", ""):
                 break
             path = os.path.dirname(path)
-    return least
+
+
+def memory_limit():
+    """The most memory this process may use: that of the computer, or what its control group or one above it is given."""
+    with open("/proc/meminfo") as f:
+        least = int(re.search(r"MemTotal: +(\d+)", f.read())[1]) * 1024
+    return min([least] + [int(given) for given in of_groups("memory.max", "memory.limit_in_bytes") if given.strip().isdigit()])
 
 
 def processor():
