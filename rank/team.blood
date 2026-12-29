@@ -9,6 +9,10 @@ struct Crew {
 
 fn Crew.busy(c: Crew) -> bool { c.searches.load(.Relaxed) > 1 || c.arrivals.load(.Relaxed) != c.before }
 
+fn recalled(crew: Option<view Crew>) -> bool { crew is .Some(c) && c.busy() }
+
+fn stopped(settings: Settings, start: u64, crew: Option<view Crew>) -> bool { settings.over(start) || recalled(crew) }
+
 // Each offer borrows from the search until all its workers return. Only the caller counts and decides when to stop.
 enum Pass { Rank(view LongSearch), Rows(view Looking), Groups(view Grouping), Places(view Loading) }
 enum Reply { Alone, Ranked(Vec<Candidate>, u64), Found(Vec<Looked>), Grouped(Vec<Vec<Membership>>), Loaded(Vec<Pool>) }
@@ -23,7 +27,9 @@ fn Pass.share(pass: Pass, crew: Crew, width: u64) -> Reply needs { std.tasks.Tas
             let turn = if x.waits { BATCH } else { 1u64 }
             let workers = std.num.min(width, (left + turn - 1) / turn)
             if workers < 2 { return .Alone }
-            let (hits, through) = x.spread(crew, workers, turn)
+            let (hits, through) = x.spread(crew.searches, workers, turn, .Some(crew))
+            // Some windows may still be waiting for the last word. Resume from the caller's own page in that case.
+            if crew.busy() { return .Alone }
             .Ranked(hits, through)
         },
         .Rows(x) => {
@@ -35,12 +41,18 @@ fn Pass.share(pass: Pass, crew: Crew, width: u64) -> Reply needs { std.tasks.Tas
                 let start = x.range.first + i * x.range.step
                 for n in start..std.num.min(x.range.end, start + x.range.step) {
                     if crew.busy() || x.settings.over(x.start) { break }
-                    rows.push(x.plan.look(s, x.disk, n, x.words, x.endings, mut suffix, .None, true, x.whole, x.all, x.keeps) { => x.settings.over(x.start) })
+                    let row = x.plan.look(s, x.disk, n, x.words, x.endings, mut suffix, .None, true, x.whole, x.all, x.keeps) { => crew.busy() || x.settings.over(x.start) }
+                    if crew.busy() { break }
+                    rows.push(move row)
                 }
                 rows
             }
             let rows: Vec<Looked> = []
-            for part in move parts { rows.append_move(move part) }
+            for part in move parts {
+                let count = part.len()
+                rows.append_move(move part)
+                if count < x.range.step { break }
+            }
             .Found(rows)
         },
         .Groups(x) => {
@@ -50,7 +62,9 @@ fn Pass.share(pass: Pass, crew: Crew, width: u64) -> Reply needs { std.tasks.Tas
                 let start = x.range.first + i * x.range.step
                 for n in start..std.num.min(x.range.end, start + x.range.step) {
                     if crew.busy() || x.settings.over(x.start) { break }
-                    work.push(x.plan.batch(x.disk, sic.index.Window.new(n), mut suffix, x.q.strategy, false, .None, x.need_next, Found {}, []) { => x.settings.over(x.start) })
+                    let group = x.plan.batch(x.disk, sic.index.Window.new(n), mut suffix, x.q.strategy, false, .None, x.need_next, Found {}, []) { => crew.busy() || x.settings.over(x.start) }
+                    if crew.busy() { break }
+                    work.push(move group)
                 }
                 work
             }
@@ -72,7 +86,7 @@ fn Pass.share(pass: Pass, crew: Crew, width: u64) -> Reply needs { std.tasks.Tas
             }
             let pools = std.tasks.run_workers<Pool>(spans.len()) { i =>
                 let pool = Pool {}
-                if crew.busy() || !x.read(mut pool, spans[i]) { return Pool {} }
+                if crew.busy() || !x.read(mut pool, spans[i], .Some(crew)) { return Pool {} }
                 pool
             }
             .Loaded(pools)
@@ -119,7 +133,7 @@ fn Loading.span(x: Loading, i: u64) -> sic.index.Window {
     w
 }
 
-fn Loading.read(x: Loading, mut pool: Pool, i: u64) -> bool {
+fn Loading.read(x: Loading, mut pool: Pool, i: u64, crew: Option<view Crew> = .None) -> bool {
     let w = x.span(i)
     let size = (w.end - w.start.to_u64() + 63) >> 6
     let bits = Vec.filled<u64>(size, 0)
@@ -131,7 +145,7 @@ fn Loading.read(x: Loading, mut pool: Pool, i: u64) -> bool {
         if x.terminal != GAP && x.full.contains(x.selected[j]) { ends[at >> 6] |= 1u64 << (at & 63) }
         j += 1
     }
-    pool.load(x.job.plan, x.disk, w, bits, x.terminal, ends, x.settings, x.q, x.job.start, x.only)
+    pool.load(x.job.plan, x.disk, w, bits, x.terminal, ends, x.settings, x.q, x.job.start, x.only, crew)
 }
 
 struct Looking {
@@ -180,9 +194,9 @@ struct LongSearch {
     waits: bool
 }
 /// The same from so many threads, which take `turn` windows at a time. As soon as another search runs only one of them goes on.
-fn LongSearch.spread(x: LongSearch, crew: Crew, workers: u64, turn: u64) -> (Vec<Candidate>, u64) needs { std.tasks.Tasks } {
+fn LongSearch.spread(x: LongSearch, searches: std.sync.Atomic<u64>, workers: u64, turn: u64, crew: Option<view Crew> = .None) -> (Vec<Candidate>, u64) needs { std.tasks.Tasks } {
     let windows = x.disk.windows()
-    let turns = sic.index.Turns { stretches: [(windows - x.from + turn - 1) / turn], searches: crew.searches }
+    let turns = sic.index.Turns { stretches: [(windows - x.from + turn - 1) / turn], searches }
     let all = Shown { best: Mutex.new(x.best.to_vec()) }
     let plain = Plain {}
     let s: Reader<Plain> = Reader { snapshot: x.disk, tokenizer: x.splitter, columns: plain }
@@ -191,7 +205,7 @@ fn LongSearch.spread(x: LongSearch, crew: Crew, workers: u64, turn: u64) -> (Vec
         let (top, through) = x.job.contenders(s, x.disk, x.settings, x.q, x.plan, x.graph, x.base, MOST_RULES, x.start, x.selected, x.k, x.requested, { mut best, n, end =>
             let (from, to) = (n, end)
             if !begun || n == end {
-                if i != 0 && crew.busy() || !turns.next(mut at, i == 0) {
+                if !turns.next(mut at, i == 0) {
                     // With what the others have, those it put off may not be needed.
                     all.trade(mut seen, mut best, x.k, windows << 16)
                     return (n, n)
@@ -202,7 +216,7 @@ fn LongSearch.spread(x: LongSearch, crew: Crew, workers: u64, turn: u64) -> (Vec
             }
             all.trade(mut seen, mut best, x.k, from << 16)
             (from, to)
-        }, nobody, [], 0, x.parts)
+        }, nobody, [], 0, x.parts, false, crew)
         all.trade(mut seen, mut top.best, x.k, 0)
         through
     }
