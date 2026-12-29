@@ -136,8 +136,11 @@ fn Search.typed(job: Search, paths: [Path], clean: bool = true) -> u64 {
 
 /// Whether documents are told apart by missing words first and then by any rule about words.
 priv fn by_groups(settings: Settings, q: Query, order: [str], words: u64) -> bool {
-    if words_first(settings, q, order, words) { return !settings.by_attribute }
     let at: u64 = if q.strategy == "all" { 0 } else { 1 }
+    // By field, pairs of words are given away by the buckets of nearness, so nothing may come between these and the typos.
+    if words_first(settings, q, order, words) {
+        return !settings.by_attribute || words == 1 || !settings.limits(q) && (!order.any({ rule => rule == "proximity" }) || order[at + 1] == "proximity")
+    }
     basic(settings, q, true) && order.len > at && order.len <= MOST_RULES && (at == 0 || order[0] == "words") && !order[at].contains(":") &&
         (words == 1 || !settings.limits(q) && (!settings.by_attribute || !order.any({ rule => rule == "proximity" })))
 }
@@ -161,6 +164,8 @@ fn Search.each_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let typos_first = job.order[at] == "typo"
     // What is read in one go is read faster than all spellings are looked up in each window.
     if !typos_first && (apart || job.fewest() <= job.capacity) { return .None }
+    let shares = settings.by_attribute && job.plan.count > 1 && job.order.any({ rule => rule == "proximity" })
+    if shares && apart { return .None }
     let page = Page.new(s, q, settings.maximum)
     page.start = job.start
     let k = page.offset + page.limit
@@ -193,6 +198,8 @@ fn Search.each_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     // Typos only count later, so until then a word may have any of its spellings.
     if !typos_first { for level in mut levels { level.groups.clear() } }
     page.answer.total = std.num.min(total, settings.maximum)
+    if q.strategy != "last" { page.pairs.probed = std.u64.MAX }
+    let (joins, counted) = (Joins {}, false)
     for level in mut levels {
         if page.full(q) || settings.over(job.start) { break }
         // A rule can lose documents, and then there weren't enough before.
@@ -221,6 +228,15 @@ fn Search.each_level<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
             if page.full(q) { break }
             if group.count == 0 { continue }
             if apart && group.ways.len() > 1 { return .None }
+            if shares {
+                let ways = reduce(group.ways.clone(), job.initial.shared)
+                if page.pairs.unclear(job.plan, ways) { return .None }
+                // Which joins were asked for matters to phrases, and to what a bucket that doesn't fill the page leaves.
+                if page.pairs.follows(job.plan) && (group.count < k - page.visited || ways.paths.any({ path => path.cuts(job.plan) })) {
+                    if !counted { joins = job.kinds(s, disk, settings, q); counted = true }
+                    page.pairs.probed |= joins.reach(job.plan, level.dropped)
+                }
+            }
             let details: Vec<Detail> = []
             if at == 1 { details.push(Detail { rule: "words", rank: job.initial.words - level.dropped, maximum: job.initial.words }) }
             details.push(Detail { rule: "typo", rank: most - group.typos, maximum: most })
@@ -276,7 +292,11 @@ fn Search.ways_on(job: Search, group: Group, at: u64) -> Graph {
 fn Search.descend<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, mut page: Page, mut details: Vec<Detail>, k: u64) -> bool {
     // Of few documents the places are quicker to get than by going through the lists of thousands of words.
     let few = group.count <= job.capacity && job.plan.cursors.any({ c => c.many() })
-    if group.ways.len() == 1 && !few && job.nearest(s, disk, settings, q, group, details, k - page.visited) is .Some(top) {
+    let at = details.len()
+    let next = if at < job.order.len() { job.order[at].clone() } else { "" }
+    let shares = settings.by_attribute && job.plan.count > 1 && next == "proximity"
+    let indexed = shares || group.count > job.capacity && (next == "attributeRank" || next == "wordPosition") && job.by_index(settings, q)
+    if group.ways.len() == 1 && !few && !indexed && job.nearest(s, disk, settings, q, group, details, k - page.visited) is .Some(top) {
         for c in top.best { page.take(s, q, c.doc, c.hit(job.order).details) }
         return !settings.over(job.start)
     }
@@ -287,8 +307,7 @@ fn Search.descend<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         page.refine(s, settings, q, job.plan, job.order, left, pool.docs, pool.rows, mut details)
         return !page.interrupted && !settings.over(job.start)
     }
-    let rest = job.tie(left, [])
-    let at = details.len()
+    let rest = job.tie(left, [], if shares { .Some(page.pairs) } else { .None })
     if at == job.order.len() || job.order[at].contains(":") || rest.plan.sees_late(settings, q, job.order, at) {
         rest.only = group.windows.clone()
         let cuts: Vec<Cut> = []
@@ -296,8 +315,17 @@ fn Search.descend<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         return !page.interrupted && !settings.over(job.start)
     }
     let maximum = rest.initial.maximum(rest.plan, settings, job.order[at])
+    if shares && at + 1 < job.order.len() && job.order[at + 1] == "attributeRank" && rest.in_best_field(disk, settings, q, group, k - page.visited) is .Some(best) {
+        let ranks = rest.initial.maximum(rest.plan, settings, "attributeRank")
+        details.push(Detail { rule: "proximity", rank: maximum - rest.plan.joins(rest.initial.paths[0]), maximum })
+        details.push(Detail { rule: "attributeRank", rank: ranks, maximum: ranks })
+        let done = rest.descend(s, disk, settings, q, best, mut page, mut details, k)
+        details.truncate(at)
+        return done && page.full(q)
+    }
     let late = false
     let near = rest.nearness(s, disk, settings, q, group, job.order[at])
+    let fleeting = !near.fleeting.is_empty()
     let some = rest.parted(s, disk, settings, q, group, job.order[at], maximum, k - page.visited, mut near)
     for cost in 0..some.len() {
         if page.full(q) { return !late }
@@ -312,8 +340,16 @@ fn Search.descend<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         let _ = try details.pop()
     }
     if late || settings.over(job.start) { return false }
+    if page.full(q) { return true }
     // A rule can lose documents, and then there weren't enough before.
-    page.full(q) || some.len() == maximum
+    if !shares { return some.len() == maximum }
+    // Then they're fewer than the page has room for. Which of them are left at each cost is up to more than their number in some cases.
+    if some.len() != maximum || fleeting || q.distinct.is_some() || q.threshold.is_some() { return false }
+    let ids = group.ids()
+    let .Some(pool) = job.pooled(disk, settings, q, ids, ids.len()) else { return false }
+    let start = page.start
+    page.pairs.hand_on(s, settings, q, job.plan, left, pool.docs, start)
+    true
 }
 
 // One pass over a group for `parted`. Of the forms in `fleeting` it tells the last cost at which a document leans on each, if any does.
@@ -321,6 +357,7 @@ fn Search.split<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
     if job.early(s, disk, settings, q, group, rule, maximum, most) is .Some(parts) { return parts }
     let p: view Plan = job.plan
     let near = rule == "proximity"
+    let shared: Option<Sharing> = if near && p.together is .Some(fields) { .Some(job.sharing(fields, pairs, fleeting.len != 0)) } else { .None }
     let literal = if rule == "exactness" { job.initial.literal(p) } else { Literal {} }
     let out: Vec<Group> = [Group.new(0, 0, disk) for _ in 0..maximum]
     let steps = 0u64
@@ -331,11 +368,22 @@ fn Search.split<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
     for (n, bits) in move parts {
         if expired || settings.over(job.start) { break }
         let w = sic.index.Window { start: (n << 16).to_u32(), end: (n << 16) + bits.len() * 64 }
-        if !rows.read(p, disk, w, bits, near, GAP, { => settings.over(job.start) }) { break }
-        let nearer: Vec<Vec<u64>> = if near { rows.nearer(p, job.initial.paths, bits) } else { [bits.clone()] }
+        let nearer: Vec<Vec<u64>> = if shared is .Some(some) { some.nearer(p, disk, w, bits) } else {
+            if !rows.read(p, disk, w, bits, near, GAP, { => settings.over(job.start) }) { break }
+            if near { rows.nearer(p, job.initial.paths, bits) } else { [bits.clone()] }
+        }
         for least in 0..nearer.len() {
             if least >= out.len() { break }
             if nearer[least].is_empty() { continue }
+            if shared is .Some(some) {
+                if some.exact {
+                    for j in 0..nearer[least].len() { if nearer[least][j] != 0 { out[least].add(n + j / 1024, j % 1024, nearer[least][j]) } }
+                    out[least].ways = [Winner { cost: least, path: job.initial.paths[0] }]
+                    up_to(mut out, most)
+                    continue
+                }
+                if expired || !rows.read(p, disk, w, nearer[least], near, GAP, { => settings.over(job.start) }) { expired = true; break }
+            }
             rows.each(p, disk, w, nearer[least], near) { mut d =>
                 if expired || settings.due(s, job.start, mut steps) { expired = true; return }
                 d.match_terms(p, settings, q)
@@ -348,11 +396,7 @@ fn Search.split<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsho
                     if (leaning[i] == GAP || leaning[i] < win.cost) && (p.together.is_some() || d.leans_on(p, pairs, fleeting[i])) { leaning[i] = win.cost }
                 }
             }
-            let count = 0u64
-            for cost in 0..out.len() {
-                count += out[cost].count
-                if count >= most { out.truncate(cost + 1); break }
-            }
+            up_to(mut out, most)
         }
     }
     rows.leave(disk)
@@ -393,7 +437,7 @@ struct Nearness {
 }
 
 fn Search.nearness<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, rule: str) -> Nearness {
-    let out = Nearness { pairs: Pairs { used: Set.new<u64>() } }
+    let out = Nearness { pairs: Pairs { used: job.used.clone(), probed: job.probed } }
     if rule != "proximity" || !job.plan.needs_visible(settings, q) { return out }
     let (visible, there) = job.plan.visible(disk, settings, q, group, job.start)
     let _ = out.pairs.see(s, job.plan, settings, q, move visible, there, job.start)
@@ -531,6 +575,8 @@ fn Search.divide<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapsh
 // The documents of a group by what a rule costs them, up to the cost with which there are `most`, and the ways that each part takes.
 // With `distinct` that's for the first documents of the group, with the values on the page before.
 fn Search.parted<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, rule: str, maximum: u64, most: u64, mut near: Nearness, seen: Option<sic.filter.Seen> = .None) -> Vec<Group> {
+    // By field a pair of words is only looked up once, for the documents with the phrase it's in, so that has to be known before any is ranked.
+    if job.plan.together.is_some() { job.settle(s, disk, settings, q, group, maximum, mut near, seen) }
     let leaning = Vec.filled<u64>(near.fleeting.len(), GAP)
     let out = job.divide(s, disk, settings, q, group, rule, maximum, most, near, mut leaning)
     if !near.fleeting.is_empty() && job.loses(s, disk, settings, q, group, out, most, near.fleeting, leaning, seen) {
@@ -1003,7 +1049,7 @@ fn Search.nearest_of<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Sn
     let near = p.terms.len() > 1 && start < job.order.len() && job.order[start] == "proximity"
     let pairs = Pairs { used: Set.new<u64>() }
     if p.sees_late(settings, q, job.order, start) { return .None }
-    if p.needs_visible(settings, q) { let (visible, there) = p.visible(disk, settings, q, whole ?? group, job.start); let _ = pairs.see(s, p, settings, q, move visible, there, job.start) }
+    if job.order[start..].any({ rule => rule == "proximity" }) && p.needs_visible(settings, q) { let (visible, there) = p.visible(disk, settings, q, whole ?? group, job.start); let _ = pairs.see(s, p, settings, q, move visible, there, job.start) }
     // Pages are filled as if all of them were left to the end. That's so where each has the only form of a word, or none goes by one that
     // only others have.
     let fleeting = if near { pairs.fleeting(p, graph) } else { [] }
@@ -1419,7 +1465,7 @@ fn within(some: [u64], key: u64) -> bool {
 // Of these forms those that a document of the group may lean on, see `Document.leans_on`: it has the last word, but not the form where that
 // counts. All that are open once time is up.
 priv fn Plan.leaned_on(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, forms: [u64], start: u64) -> Vec<u64> {
-    if p.together.is_some() { return forms.to_vec() }
+    if p.together.is_some() { return if p.borrowed(disk, settings, q, group, forms, start) { forms.to_vec() } else { [] } }
     let (open, out) = (forms.to_vec(), Vec.new<u64>())
     for n in 0..group.windows.len() {
         if group.windows[n].is_empty() { continue }
@@ -1445,11 +1491,43 @@ priv fn Plan.leaned_on(p: Plan, disk: sic.index.Snapshot, settings: Settings, q:
     out
 }
 
+// By field whether a document of the group may go by a phrase that only others have, see `Document.borrows`: it has the first or last word of
+// one, but not all of it. So it is as well once time is up.
+priv fn Plan.borrowed(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, forms: [u64], start: u64) -> bool {
+    // Every document has a phrase that's the only form of its word. Two at once are among the others by themselves.
+    let open = [key for key in forms if key >> 32 < p.terms.len() && p.terms[key >> 32].forms.len() > 1]
+    if open.is_empty() { return false }
+    for n in 0..group.windows.len() {
+        if group.windows[n].is_empty() { continue }
+        if settings.over(start) { return true }
+        let x = Slots.new(p, sic.index.Window.new(n))
+        for key in open {
+            let i = key >> 32
+            let form: view Form = p.terms[i].forms[key & 0xffffffff]
+            for word in [form.words[0], form.words[form.words.len() - 1]] {
+                if word == GAP { continue }
+                let some = common(p.cursors[word].bitmap(disk, x.window), group.windows[n])
+                if none(some) { continue }
+                let has = x.form(p, disk, settings, q, form, p.terms[i].size > 1 || form.edits > 0, some)
+                if !none([some[j] & ~has[j] for j in 0..some.len()]) { return true }
+            }
+        }
+    }
+    false
+}
+
 // The forms that some of the documents have, as `Document.mark` finds them, and the others with a word that one has anywhere, as far as
 // [[Pairs.see]] looks at them. Not all of them once time is up. With `some` only which of these.
 fn Plan.visible(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, group: Group, start: u64, some: [u64] = []) -> (Set<u64>, Set<u64>) {
     let (out, there) = (Set.new<u64>(), Set.new<u64>())
     let found = 0u64
+    // By field also which phrases they have right behind each other.
+    let phrases: Vec<(u64, u64)> = []
+    if p.together.is_some() {
+        let all: Vec<u64> = []
+        for i in 0..p.terms.len() { for f in 0..p.terms[i].forms.len() { if p.terms[i].forms[f].phrase { all.push(pair_key(i, f)) } } }
+        for a in all { for b in all { if p.terms[a >> 32].end == p.terms[b >> 32].start { phrases.push((a, b)) } } }
+    }
     let x = Slots.first(p)
     for n in 0..group.windows.len() {
         if group.windows[n].is_empty() { continue }
@@ -1464,6 +1542,15 @@ fn Plan.visible(p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query,
                 let bits = p.cursors[form.words[0]].bitmap(disk, x.window)
                 for j in 0..1024 { if bits[j] & group.windows[n][j] != 0 { let _ = there.insert(pair_key(i, f)); break } }
             }
+        }
+        for (a, b) in phrases {
+            if out.contains(both(a, b)) || (some.len != 0 && !within(some, both(a, b))) { continue }
+            let bits = group.windows[n].clone()
+            for key in [a, b] {
+                let form: view Form = p.terms[key >> 32].forms[key & 0xffffffff]
+                if bits.any({ b => b != 0 }) { bits = x.form(p, disk, settings, q, form, p.terms[key >> 32].size > 1 || form.edits > 0, bits[..]) }
+            }
+            if bits.any({ b => b != 0 }) { let _ = out.insert(both(a, b)); found += 1 }
         }
     }
     (out, there)
