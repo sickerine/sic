@@ -276,7 +276,7 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--files", type=int, help="load only the first of the files")
     p.add_argument("--answers", action="store_true")
-    a = p.parse_args()
+    a, began_at = p.parse_args(), time.time()
     plan = SETS[a.set]
     files = sorted(glob.glob(os.path.join(a.data, plan["files"])), key=lambda f: int(re.sub(r"\D", "", os.path.basename(f)) or 0))[:a.files]
     if not files:
@@ -337,7 +337,7 @@ def main():
     for kind, t in result["searches"].items():
         print(f"{kind:20} {t['first']:9.2f} {t['p50']:9.2f} {t['p95']:9.2f} {t['max']:9.2f}  {t['slowest']}")
     if a.out:
-        json.dump(result, open(a.out, "w"), indent=1)
+        json.dump({**result, "from": began_at, "to": time.time()}, open(a.out, "w"), indent=1)
 
 
 if __name__ == "__main__":
