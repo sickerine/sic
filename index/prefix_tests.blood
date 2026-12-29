@@ -28,13 +28,19 @@ test "an interrupted prefix scan discards partial membership and can restart" (s
     }
 }
 
-// Expand the live spellings, even when the compact prefix path is available.
-priv fn check_prefix(s: Snapshot, prefix: str, w: Window) {
-    let words = s.prefix(prefix)
+fn check_prefix(s: Snapshot, prefix: str, w: Window) {
     let ext = s.prefix_postings(prefix)
     ext.select(1)
     assert ext.summarized()
+    check_expansion(s, prefix, w)
+}
+
+// Expand the live spellings, even when the compact prefix path is available.
+priv fn check_expansion(s: Snapshot, prefix: str, w: Window) {
+    let words = s.prefix(prefix)
     let all = s.prefix_postings(prefix)
+    let ext = all.clone()
+    ext.select(1)
     let literal = all.clone()
     literal.select(0)
     assert literal.bitmap(s, w) == s.postings(prefix).bitmap(s, w)
@@ -101,6 +107,143 @@ priv fn check_prefix(s: Snapshot, prefix: str, w: Window) {
             }
         }
         assert j == kept.len()
+    }
+}
+
+test "only distinct rows with longer spellings count towards storing a two-letter set" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let n = 2048 + r.below(256)
+        let offset = r.below(n)
+        for limit in [n, n - 1] {
+            let store = Store.open("db$limit")?
+            defer Store.close(move store)
+            store.group_after = limit
+            let batch = Batch.new()
+            batch.settings = .Some(Settings { searchable: ["text"] })
+            for i in 0..n {
+                if i == n / 2 {
+                    // The inputs have n + 1 rows. Only n survive the replacement.
+                    batch.put("{\"id\":$i,\"text\":\"cdold\"}")
+                    let _ = store.write(batch, 8 << 20)?
+                    batch = Batch.new()
+                }
+                let j = (i + offset) % n
+                // The common literal has two extensions per matching row,
+                // but falls one row short. The other prefix just qualifies.
+                let text = "ab"
+                if j + 1 < n / 8 { text.push(" abx$i aby$i") }
+                if j < n / 8 { text.push(" cdx$i") }
+                batch.put("{\"id\":$i,\"text\":\"$text\"}")
+            }
+            let _ = store.write(batch, 8 << 20)?
+            assert store.merge(8 << 20)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1 && s.len() == n
+            assert !s.prefix_postings("ab").summarized()
+            assert s.prefix_postings("cd").summarized() == (n > limit)
+            let w = Window { start: r.below(64).to_u32(), end: n }
+            check_expansion(s, "ab", w)
+            check_expansion(s, "cd", w)
+        }
+    }
+}
+
+test "three stored beginnings and one left to the lists each pick their own rows" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let n = 12_288 + r.below(512)
+        let offset = r.below(4)
+        let keys = ["ab", "az", "ма", "xy"]
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            store.group_after = 0
+            for half in 0..2 {
+                let b = Batch.new()
+                b.settings = .Some(Settings { searchable: ["title"] })
+                for i in (n * half / 2)..(n * (half + 1) / 2) {
+                    let key = keys[(i + offset) % 4]
+                    b.put("{\"id\":$i,\"title\":\"${key}$i\"}")
+                }
+                let _ = store.write(b, 32 << 20)?
+            }
+            assert store.merge(32 << 20)?
+        }
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let w = Window { start: r.below(64).to_u32(), end: n }
+        let stored = 0u64
+        for k in 0..keys.len() {
+            let p = s.prefix_postings(keys[k])
+            if p.summarized() { stored += 1 }
+            let bits = p.bitmap(s, w)
+            for i in w.start.to_u64()..n {
+                let j = i - w.start.to_u64()
+                assert (bits[j >> 6] >> (j & 63) & 1 != 0) == ((i + offset) % 4 == k)
+            }
+        }
+        assert stored == 3
+    }
+}
+
+test "two-letter prefixes agree with the individual lists before and after a join" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let key = ["ab", "ма", "12"][r.below(3)]
+        let n = 1152 + r.below(128)
+        store.group_after = 0
+        // Joins have separate writers for text and number keys.
+        let tail = if seed % 2 == 0 { "" } else { "p" }
+        let large = Batch.new()
+        large.settings = .Some(Settings { searchable: ["title", "body"], stop_words: ["the"] })
+        for i in 0..n {
+            if i == n / 2 {
+                let _ = store.write(large, 8 << 20)?
+                large = Batch.new()
+            }
+            let word = if i % 4 == 0 { "${key}999" } else { "${key}${i % 193}" }
+            let title = if i % 7 == 0 { key } else if r.below(4) == 0 { "other" } else { word }
+            let body = if i % 7 == 0 { "the $key" } else if i % 5 == 0 { "other" } else { "$key $word" }
+            large.put("{\"id\":\"$i$tail\",\"title\":\"$title\",\"body\":\"$body\"}")
+        }
+        let _ = store.write(large, 8 << 20)?
+        let direct = store.snapshot()?
+        defer Snapshot.close(move direct)
+        assert !direct.prefix_postings(key).summarized()
+        assert store.merge(8 << 20)?
+        let small = Batch.new()
+        for i in 0..20 {
+            small.delete("${i * 47 + r.below(17)}$tail")
+            small.put("{\"id\":\"${n + i}$tail\",\"title\":\"${key}${i + 200}\",\"body\":\"$key\"}")
+        }
+        // Keep the prefix rare in a segment large enough to join the first.
+        for i in 20..n / 2 {
+            small.put("{\"id\":\"${n + i}$tail\",\"title\":\"first second\",\"body\":\"third fourth\"}")
+        }
+        let _ = store.write(small, 8 << 20)?
+        let before = store.snapshot()?
+        defer Snapshot.close(move before)
+        let w = Window { start: r.below(128).to_u32(), end: n + n / 2 }
+        assert before.segments() > 1 && before.prefix(key).len() > 100
+        let stored = before.prefix_postings(key)
+        assert stored.summarized() && !stored.has_field_set()
+        let lists = before.prefix_postings(key, true, .Lists)
+        assert !lists.summarized() && lists.bitmap(before, w) == stored.bitmap(before, w)
+        check_expansion(before, key, w)
+        assert store.merge(8 << 20)?
+        let opened = Store.open("db")?
+        defer Store.close(move opened)
+        let after = opened.snapshot()?
+        defer Snapshot.close(move after)
+        assert after.segments() == 1 && after.prefix_postings(key).summarized()
+        check_expansion(after, key, w)
+        check_expansion(before, key, w)
     }
 }
 
@@ -219,6 +362,70 @@ test "prefix sets follow field order, gaps, deletes and compaction" (seed: u64) 
     }
 }
 
+test "dense prefix sets keep a bit per row even when the gaps would be smaller" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let bits = Vec.filled<u64>(1024 + r.below(1024), 0)
+    let step = 8 + r.below(8)
+    let row = r.below(step)
+    while row < bits.len() * 64 {
+        bits[row >> 6] |= 1u64 << (row & 63)
+        row += step
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(0)
+    let _ = write_plane(bits, 0, 0, mut bytes, true)
+    assert bytes.len() == 8 + 8 * bits.len()
+    for i in 0..bits.len() { assert std.bytes.load_u64_le(bytes, 8 + 8 * i) == bits[i] }
+}
+
+test "prefix sets with dense and sparse pages return just the live rows in a window" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let n = 5 * 65536 + 1 + r.below(512)
+    let piece = Piece.start(1, n, 0, (n - 1).to_u32(), 0)
+    let bits = Vec.filled<u64>((n + 63) >> 6, 0)
+    let live = Vec.filled<u64>(bits.len(), 0)
+    for i in 0..n {
+        // A dense page, isolated hits, short gaps and empty pages in a sparse set.
+        let hit = match i >> 16 {
+            0 => i & 63 < 12,
+            1 => i == 65536 || i == 131071,
+            2 => r.below(19) == 0,
+            5 => i == n - 1 || r.below(8) == 0,
+            _ => false,
+        }
+        if !hit { continue }
+        let bit = 1u64 << (i & 63)
+        bits[i >> 6] |= bit
+        if r.below(9) == 0 { piece.remove(i.to_u32()) } else { live[i >> 6] |= bit }
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(0)
+    let _ = write_plane(bits, 0, 0, mut bytes, true)
+    let code = std.bytes.load_u64_le(bytes, 0)
+    assert bytes.len() < bits.len() * 8
+    assert check_plane(bytes, code, n, bytes.len())? == bytes.len()
+    assert (try check_plane(bytes, code, n, bytes.len() - 1)) is .Err(_)
+    let segment = piece.view(bytes, [], FieldLayout { words_end: bytes.len() })
+    for lo in [0u64, 65535, 65536, 131071, 131072, n - 1, r.below(n)] {
+        let hi = if lo == 0 { n } else { lo + 1 + r.below(n - lo) }
+        let actual = Vec.filled<u64>(bits.len(), 0)
+        let _ = plane_groups(segment, code, lo, hi) { row, found =>
+            let group = found
+            while group != 0 {
+                let doc = row + group.trailing_zeros()
+                assert doc >= lo && doc < hi
+                assert actual[doc >> 6] & (1u64 << (doc & 63)) == 0
+                actual[doc >> 6] |= 1u64 << (doc & 63)
+                group &= group - 1
+            }
+            false
+        }
+        for i in lo..hi {
+            assert (actual[i >> 6] ^ live[i >> 6]) & (1u64 << (i & 63)) == 0
+        }
+    }
+}
+
 test "sparse prefix hits cross a 65536 row boundary and disappear with their last document" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = Store.open("db")?
@@ -242,19 +449,23 @@ test "sparse prefix hits cross a 65536 row boundary and disappear with their las
         check_prefix(original, "x", Window { start: 65532, end: 65539 })
         check_prefix(original, "x", Window.new(1))
         check_prefix(original, "x", Window { start: 1, end: 8 << 16 })
+        check_expansion(original, "xr", Window { start: 65532, end: 65539 })
+        check_expansion(original, "xr", Window.new(1))
         // Keep the final size intact but let the first page run past the second.
         let segment = original.segment(0)
         let a = segment.summary(0, first_letter("x")) ?? fail damaged("missing prefix")
         let bytes = std.bytes.Bytes.new()
         bytes.push_bytes(segment.words())
-        let page = std.bytes.load_u64_le(segment.words(), a.at) >> 1
+        let page = plane_start(std.bytes.load_u64_le(segment.words(), a.at))
         bytes.put_u32_le(page, std.u32.MAX)
         assert (try check_words(bytes, segment.docs)) is .Err(_)
         let _ = store.write(remove, 8 << 20)?
         let current = store.snapshot()?
         defer Snapshot.close(move current)
         assert current.prefix_postings("x").is_empty()
+        assert current.prefix_postings("xr").is_empty()
         assert original.prefix_postings("x").df() >= 10
+        check_expansion(original, "xr", Window { start: 65533, end: 65545 })
     }
 }
 
@@ -385,30 +596,44 @@ test "a broad prefix gives the same rows and places as its spellings across wind
         let batch = Batch.new()
         batch.settings = .Some(Settings { searchable: ["title"] })
         let first = 65420 + r.below(110)
-        // Three pages of one-row lists, one full block across a boundary
-        // and a longer list, with enough rows or too few to take the removed ones out at once. The literal isn't one of the extensions.
+        // Keep the three pages of one-row lists and one full block across
+        // a boundary. The longer list varies on either side of the point
+        // where the reader can take out removed rows all at once.
         let step = [97u64, 337][seed % 2]
+        store.group_after = 0
         for i in 0..131400u64 {
+            if i == 65700 {
+                let _ = store.write(batch, 512 << 20)?
+                batch = Batch.new()
+            }
             let title = if i % 53 == 0 { "in$i" } else { "in" }
+            // The extensions alone cover one eighth of the rows and
+            // their lists take more space than a bit per row.
+            if i % 7 == 1 { title.push(" into${i % 1024}") }
             if i >= first && i < first + 128 { title.push(" inner inner") }
             if i % step == 0 { title.push(" inside") }
             batch.put("{\"id\":$i,\"title\":\"$title\"}")
         }
         let _ = store.write(batch, 512 << 20)?
+        while store.merge(512 << 20)? {}
         let edit = Batch.new()
         edit.delete("$first")
         for i in [step, 65536 / step * step, (700 + r.below(600)) * 97 / step * step] { edit.delete("$i") }
         let _ = store.write(edit, 4 << 20)?
         let s = store.snapshot()?
         defer Snapshot.close(move s)
-        s.group_after = 0
-        let p = s.prefix_postings("in")
+        let p = s.prefix_postings("in", true, .Lists)
         p.select(1)
+        let stored = s.prefix_postings("in")
+        stored.select(1)
+        assert p.broad()
+        assert stored.summarized()
         let lists = s.union(s.prefix("in"))
         for i in 0..12 {
             let start = [0u64, first, 65536, 131040][i % 4]
             let w = Window { start: start.to_u32(), end: start + 512 + r.below(65024) }
             assert p.bitmap(s, w) == lists.bitmap(s, w)
+            assert stored.bitmap(s, w) == lists.bitmap(s, w)
             let bits = Vec.filled<u64>((w.end - start + 63) >> 6, r.next())
             let got: Vec<(u32, u16, u16, u32)> = []
             let want: Vec<(u32, u16, u16, u32)> = []
@@ -422,15 +647,19 @@ test "a broad prefix gives the same rows and places as its spellings across wind
             assert got == want
         }
         assert p.bitmap_until(s, Window.new(0), { => true }).is_empty()
+        assert stored.bitmap_until(s, Window.new(0), { => true }).is_empty()
         let ids: Vec<u32> = []
         for i in 0..1600 { ids.push((i * 53 + r.below(2)).to_u32()) }
         ids.push(1 << 25)
         let got = Vec.filled<u64>((ids.len() + 63) >> 6, 1)
         let want = got.clone()
+        let saved = got.clone()
         p.mark_ids(s, ids, mut got)
+        stored.mark_ids(s, ids, mut saved)
         lists.mark_ids(s, ids, mut want)
-        assert got == want
+        assert got == want && saved == want
         assert p.bitmap(s, Window.new(0)) == lists.bitmap(s, Window.new(0))
+        assert stored.bitmap_until(s, Window.new(0), { => false }) == lists.bitmap(s, Window.new(0))
     }
 }
 

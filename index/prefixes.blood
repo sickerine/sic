@@ -1,14 +1,16 @@
 namespace sic.index
 
 // The prefix table and optional first-field spans precede the counts. A u16
-// field, u16 plane count and u32 entry count precede the directory. Each
+// field, u16 plane count and u32 entry count precede the directory. Its
+// high byte counts the two-letter lists just after it. Each ordinary
 // entry has the first scalar, document count (both u32) and u64 offsets for
 // any hit, position zero and the first field. Omit the last plane if only
 // one field is searchable. Keys with the high bit set hold two planes
 // for a common literal: position zero anywhere, and the subset that
 // might also fill a field. The third directory slot is unused.
 //
-// Each offset is doubled. An even offset points to bits in local row order.
+// Each offset is doubled. Its high bit marks a mix of encodings by page
+// (prefix_planes.blood). Otherwise an even offset points to bits in row order.
 // An odd one points to a u32 end index per 65,536 rows, then the low 16 bits
 // of the matching rows. Only read the pages which overlap the window.
 
@@ -134,7 +136,7 @@ fn WordWriter.plan(mut w: WordWriter, settings: Settings, names: [str], n: u64, 
     plan
 }
 
-priv const PREFIX_HITS: u64 = 128
+const PREFIX_HITS: u64 = 128
 
 priv struct Prefix {
     letter: u32
@@ -162,6 +164,7 @@ priv struct Literal {
 }
 
 struct Prefixes {
+    beginnings: Vec<BeginningList> = []
     field: u16 = 0
     planes: u64 = 0
     next: u64 = 0
@@ -368,32 +371,6 @@ fn Prefixes.append(mut p: Prefixes, mut other: Prefixes) {
     }
 }
 
-priv fn write_plane(bits: [u64], start: u64, offset: u64, mut out: std.bytes.Bytes) -> u64 {
-    let n: u64 = 0
-    for group in bits { n += group.popcount() }
-    let pages = (bits.len() + 1023) >> 10
-    let at = out.len()
-    let sparse = pages * 4 + n * 2 < bits.len() * 8
-    out.put_u64_le(offset, (at - start) * 2 + if sparse { 1 } else { 0 })
-    if !sparse {
-        for group in bits { out.push_u64_le(group) }
-        return n
-    }
-    let data = at + pages * 4
-    out.resize(data, 0)
-    for i in 0..pages {
-        for j in (i << 10)..std.num.min(bits.len(), (i + 1) << 10) {
-            let group = bits[j]
-            while group != 0 {
-                out.push_u16_le((((j & 1023) << 6) + group.trailing_zeros()).to_u16())
-                group &= group - 1
-            }
-        }
-        out.put_u32_le(at + 4 * i, ((out.len() - data) >> 1).to_u32())
-    }
-    n
-}
-
 fn Prefixes.finish(mut p: Prefixes, mut out: std.bytes.Bytes) {
     p.entries.sort_unstable_by { a, b => a.letter.cmp(b.letter) }
     let count = p.literals.len()
@@ -402,16 +379,17 @@ fn Prefixes.finish(mut p: Prefixes, mut out: std.bytes.Bytes) {
     let start = out.len()
     out.push_u16_le(p.field)
     out.push_u16_le(p.planes.to_u16())
-    out.push_u32_le(count.to_u32())
+    out.push_u32_le(count.to_u32() | (p.beginnings.len().to_u32() << 24))
     let at = out.len()
     out.resize(at + count * 8 * (p.planes + 1), 0)
+    p.write_beginnings(mut out)
     for entry in p.entries {
         if entry.hits < PREFIX_HITS { continue }
         let groups = entry.bits.len() / p.planes
-        let docs = write_plane(entry.bits[..groups], start, at + 8, mut out)
+        let docs = write_plane(entry.bits[..groups], start, at + 8, mut out, true)
         out.put_u64_le(at, entry.letter.to_u64() | (docs << 32))
         for i in 1..p.planes {
-            let _ = write_plane(entry.bits[i * groups..(i + 1) * groups], start, at + 8 + i * 8, mut out)
+            let _ = write_plane(entry.bits[i * groups..(i + 1) * groups], start, at + 8 + i * 8, mut out, true)
         }
         at += (p.planes + 1) * 8
     }
@@ -432,6 +410,7 @@ struct Summary {
     piece: u64
     field: u16
     planes: u64
+    // The bitmap itself for two letters, the start of its offsets otherwise.
     at: u64
     docs: u64
 }
@@ -451,9 +430,8 @@ fn check_prefixes(d: Dictionary, rows: u32) fails { Error } {
         size -= spans
     }
     let stride = 8 * (1 + planes)
-    let count = load32(d.bytes, 4)
-    let data = 8 + stride * count
-    if data > size { fail damaged("prefix directory") }
+    let count = d.prefix_count()
+    let data = d.check_beginnings(d.prefix_end(), size, rows.to_u64())?
     for i in 0..count {
         let at = 8 + stride * i
         if load32(d.bytes, at + 4) > rows.to_u64() || (at > 8 && load32(d.bytes, at - stride) >= load32(d.bytes, at)) {
@@ -462,40 +440,29 @@ fn check_prefixes(d: Dictionary, rows: u32) fails { Error } {
         for j in 0..planes {
             let offset = std.bytes.load_u64_le(d.bytes, at + 8 + 8 * j)
             if j == 2 && load32(d.bytes, at) >= 0x80000000 && offset == 0 { continue }
-            if offset >> 1 != data { fail damaged("prefix offsets") }
-            if offset & 1 == 0 {
-                data += 8 * ((rows.to_u64() + 63) >> 6)
-            } else {
-                let pages = (rows.to_u64() + 65535) >> 16
-                data += 4 * pages
-                if data > size { fail damaged("prefix pages") }
-                let start = 0u64
-                for page in 0..pages {
-                    let end = load32(d.bytes, (offset >> 1) + 4 * page)
-                    if end < start || end - start > std.num.min(65536, rows.to_u64() - (page << 16)) {
-                        fail damaged("prefix page length")
-                    }
-                    start = end
-                }
-                data += 2 * start
-            }
-            if data > size { fail damaged("prefix size") }
+            if plane_start(offset) != data { fail damaged("prefix offsets") }
+            data = check_plane(d.bytes, offset, rows.to_u64(), size)?
         }
     }
     if data != size { fail damaged("prefix size") }
 }
 
-fn Segment.summary(s: Segment, piece: u64, letter: u32) -> Option<Summary> {
-    let d = s.dictionary()
+fn Segment.has_prefixes(s: Segment, d: Dictionary) -> bool {
     // Open segments already know whether the prefix table is present.
     if s.layout.words == 0 {
-        let .Some(size) = d.count_start() else { return .None }
-        if size == 0 { return .None }
-    } else if !s.layout.single && s.layout.spans == 0 { return .None }
+        let .Some(size) = d.count_start() else { return false }
+        return size != 0
+    }
+    s.layout.single || s.layout.spans != 0
+}
+
+fn Segment.summary(s: Segment, piece: u64, letter: u32) -> Option<Summary> {
+    let d = s.dictionary()
+    if !s.has_prefixes(d) { return .None }
     let planes = std.bytes.load_u16_le(d.bytes, 2).to_u64()
     let stride = 8 + planes * 8
     let lo: u64 = 0
-    let hi = load32(d.bytes, 4)
+    let hi = d.prefix_count()
     while lo < hi {
         let mid = (lo + hi) >> 1
         let at = 8 + mid * stride
@@ -516,12 +483,15 @@ fn Summary.live(a: Summary, s: Segment) -> bool {
     a.groups(s, 0, s.docs.to_u64(), 0) { _, _ => true }
 }
 
+fn Summary.membership_only(a: Summary) -> bool { a.planes == 1 }
+
 // The next entry starts where this one's last bitmap ends.
-fn Summary.range(a: Summary, d: Dictionary, end: u64) -> (u64, u64) {
+fn Summary.range(a: Summary, d: Dictionary, end: u64, rows: u32) -> (u64, u64) {
+    if a.membership_only() { return (a.at, a.at + plane_size(rows.to_u64())) }
     let stride = (a.planes + 1) * 8
     let next = a.at + stride
-    let stop = if next < 8 + load32(d.bytes, 4) * stride { std.bytes.load_u64_le(d.bytes, next) >> 1 } else { end }
-    (std.bytes.load_u64_le(d.bytes, a.at) >> 1, stop)
+    let stop = if next < d.prefix_end() { plane_start(std.bytes.load_u64_le(d.bytes, next)) } else { end }
+    (plane_start(std.bytes.load_u64_le(d.bytes, a.at)), stop)
 }
 
 fn Summary.may_start(a: Summary, s: Segment, start: u32, end: u64) -> bool {
@@ -530,40 +500,13 @@ fn Summary.may_start(a: Summary, s: Segment, start: u32, end: u64) -> bool {
     lo < hi && a.groups(s, lo, hi, 1) { _, _ => true }
 }
 
+fn Summary.code(a: Summary, s: Segment, plane: u64) -> u64 {
+    if a.membership_only() { return a.at * 2 }
+    std.bytes.load_u64_le(s.words(), a.at + (if plane >= a.planes { 0 } else { plane }) * 8)
+}
+
 fn Summary.groups(a: Summary, s: Segment, lo: u64, hi: u64, plane: u64, emit: (u64, u64) -> bool) -> bool {
-    let bytes = s.words()
-    let code = std.bytes.load_u64_le(bytes, a.at + (if plane >= a.planes { 0 } else { plane }) * 8)
-    let base = code >> 1
-    if code & 1 != 0 {
-        let rows = base + 4 * ((s.docs.to_u64() + 65535) >> 16)
-        for page in (lo >> 16)..((hi + 65535) >> 16) {
-            let first = if page == 0 { 0u64 } else { load32(bytes, base + 4 * (page - 1)) }
-            let stop = load32(bytes, base + 4 * page)
-            if (page << 16) < lo {
-                let right = stop
-                let target = (lo & 65535).to_u16()
-                while right > first + 16 {
-                    let mid = (first + right) >> 1
-                    if std.bytes.load_u16_le(bytes, rows + mid * 2) < target { first = mid + 1 } else { right = mid }
-                }
-            }
-            for i in first..stop {
-                let row = (page << 16) | std.bytes.load_u16_le(bytes, rows + i * 2).to_u64()
-                if row >= hi { break }
-                if row >= lo && s.alive(row.to_u32()) && emit(row, 1) { return true }
-            }
-        }
-        return false
-    }
-    for i in (lo >> 6)..((hi + 63) >> 6) {
-        let bits = std.bytes.load_u64_le(bytes, base + i * 8)
-        if s.has_deletions() { bits &= ~s.removed()[i] }
-        let row = i << 6
-        if row < lo { bits &= std.u64.MAX << (lo - row) }
-        if row + 64 > hi { bits &= (1u64 << (hi - row)) - 1 }
-        if bits != 0 && emit(row, bits) { return true }
-    }
-    false
+    plane_groups(s, a.code(s, plane), lo, hi, emit)
 }
 
 // Pass through dense groups in one operation. A sparse segment needs a
