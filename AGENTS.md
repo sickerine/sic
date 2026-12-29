@@ -26,7 +26,7 @@ export PATH=~/.blood/bin:$PATH
 blood check                          # types and ownership
 blood test --release                 # all tests
 blood test --release --seeds 100 -k TEXT
-blood build --release sic.server.main -o ./sic-server
+sh version.sh -- blood build --release sic.server.main -o ./sic-server
 blood guide list                     # language and library documentation
 blood map 'std.bytes.*' --docs       # what a library has
 ```
