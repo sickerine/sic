@@ -73,6 +73,8 @@ Checksums detect accidental damage. They do not authenticate files.
 
 ## Record layout
 
+The model signature is SICDOCF.
+
 Each record ends with a checksum, the lowest two bytes of a hash of the
 others. Without a model it's the whole hash of eight bytes.
 
@@ -95,6 +97,14 @@ that comes up often, with holes for the values that vary, which follow as
 symbols of their own. An object or list that's equal to an earlier one in the
 record is written as a copy of it. `templates.blood` describes a template's
 spelling. A list that comes up often can have a symbol of its own too.
+
+A string can contain pieces of earlier fields in the same record. For
+example, a link might contain the digits of an identifier. The learner
+chooses up to eight pieces per path and skips them if they would save
+less than an estimated one percent of the sample. Each piece names the
+source path, which occurrence and part to take, and how to change ASCII
+case. A byte from 16 to 23 stands for it in the encoded string. Decoding
+a single field also reads the sources its pieces need.
 
 Most symbols depend on what came before. Learning picks for each path the one
 path, itself or another, whose last symbol says most about the next, and keeps

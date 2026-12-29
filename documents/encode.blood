@@ -16,7 +16,7 @@ struct Item {
     // Where the search for the key begins and later the list of what tends to come here, and the symbol's number in the path's alphabet.
     start: u32 = 0
     number: u32 = 0
-    // Values in a list.
+    // Values in a list, or the end of a string in the list of tokens.
     count: u32 = 0
 }
 
@@ -50,7 +50,7 @@ priv struct Route {
     table: u32
     many: u32
     rules: u8
-    // Whether a rule here needs the value that comes next.
+    // Whether the encoder defers this value for a forward copy or a piece.
     waits: bool
     // How many digits the patterns here begin with.
     lead: u8
@@ -60,6 +60,7 @@ priv struct Route {
     templates: bool
     // Whether lists here have symbols.
     lists: bool
+    pieces: u8
 }
 
 /// Writes records one after another, and keeps its memory in between.
@@ -75,6 +76,10 @@ pub struct Encoder {
     priv waiting: u64 = 0
     // Whether the value before was made of the next one, which then has to stand on its own.
     priv leading: bool = false
+    // The strings that have gaps where their pieces go, one after another. Items refer to them as if they were behind
+    // the JSON, and so they are in text.
+    priv gaps: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
     items: Vec<Item> = []
     tokens: Vec<Token> = []
     codes: Vec<u32> = []
@@ -95,10 +100,20 @@ pub fn Encoder.encode(mut e: Encoder, m: Model, s: Symbols, json: [u8], mut out:
         if e.hash != m.hash || e.routes.is_empty() { e.plan(m.bytes, s); e.hash = m.hash }
         let done = e.follow(m.bytes, s, json, false) ?? (e.follow(m.bytes, s, json, true) ?? false)
         if done {
-            e.find(m.bytes, s, json)
-            e.find_words(m.bytes, s, json)
+            let text = std.mem.take(mut e.text)
+            text.clear()
+            if !e.gaps.is_empty() {
+                text.push_bytes(json)
+                text.resize(e.tree.letters.next(), 0)
+                text.push_bytes(e.gaps)
+                e.tree.letters.append(e.gaps)
+            }
+            let src: [u8] = if e.gaps.is_empty() { json } else { text.view_of() }
+            e.find(m.bytes, s, src)
+            e.find_words(m.bytes, s, src)
             e.find_lists(m.bytes)
-            e.write(m, s, json, mut out)
+            e.write(m, s, src, json.len(), mut out)
+            e.text = move text
         }
     }
     if out.len() == body || out.len() - body >= json.len() {
@@ -114,7 +129,7 @@ priv fn Encoder.plan(mut e: Encoder, b: [u8], s: Symbols) {
     for path in 0..word32(b, 0) {
         let dir = directory(path)
         let flags = word16(b, dir + 18)
-        let waits = false
+        let waits = flags & PIECES != 0
         for i in 0..b[dir + 24].to_u64() { if ahead(b[word32(b, dir + 20) + i * RULE + 2].to_u64()) { waits = true } }
         let follows = flags & FOLLOWS != 0
         e.routes.push(Route {
@@ -123,6 +138,7 @@ priv fn Encoder.plan(mut e: Encoder, b: [u8], s: Symbols) {
             child: word16(b, dir + 16).to_u16(), rules: b[dir + 24], lead: b[dir + 25]
             tracked: flags & TRACK != 0, whole: flags & WHOLE != 0, templates: flags & TEMPLATES != 0
             lists: valid_path(path, word32(b, 0)) && s.find_value(b, path, LONG_ARRAY, b).0 >> 32 != 0
+            pieces: if flags & PIECES != 0 { piece_count(b, path).to_u8() } else { 0u8 }
         })
     }
 }
@@ -135,6 +151,7 @@ priv fn Encoder.follow(mut e: Encoder, b: [u8], s: Symbols, src: [u8], careful: 
     e.open.clear()
     e.waiting = 0
     e.leading = false
+    e.gaps.clear()
     e.tree.mark(src)
     let end = src.len()
     let at: u64 = 0
@@ -369,14 +386,23 @@ priv fn Encoder.decide(mut e: Encoder, b: [u8], s: Symbols, src: [u8], next: u64
     let raw = src[from..to]
     let rule: u64 = 0
     // If the value before is made of this one, this one has to stand on its own, even if it could be made of that one.
+    let alone = e.leading
     if e.leading { e.leading = false }
     else {
         rule = copied(b, path, e.seen, src, raw, next, src[first..end])
         e.leading = rule != 0 && ahead(b[word32(b, directory(path) + 20) + (rule - 2) * RULE + 2].to_u64())
     }
-    let key = if rule != 0 { NUMBER | rule } else { key_of(raw) }
-    e.items[i].key = key
-    e.items[i].start = s.value_start(path, key).to_u32()
+    let start = e.gaps.len()
+    let pieces = e.routes[path].pieces.to_u64()
+    let item = e.items[i]
+    if rule != 0 { item.key = NUMBER | rule }
+    else if pieces != 0 && !alone && with_gaps(raw, src, path, pieces, e.seen, mut e.gaps, { k => piece_at(b, path, k) }) {
+        item.key = key_of(e.gaps.view_range(start, e.gaps.len()))
+        item.from = (e.tree.letters.next() + start).to_u32()
+        item.to = (e.tree.letters.next() + e.gaps.len()).to_u32()
+    } else { item.key = key_of(raw) }
+    item.start = s.value_start(path, item.key).to_u32()
+    e.items[i] = item
     if e.routes[path].tracked { e.seen.add(path, from, to) }
 }
 
@@ -387,6 +413,7 @@ priv fn copied(b: [u8], path: u64, seen: Seen, src: [u8], raw: [u8], next: u64, 
         let at = word32(b, dir + 20) + i * RULE
         let mode = b[at + 2].to_u64()
         let source = word16(b, at)
+        if mode >= PIECE { break }
         if ahead(mode) {
             if next == source && derived(following, raw, mode, b[at + 5], b[at + 6..at + 6 + b[at + 4].to_u64()]) { return i + 2 }
             continue
@@ -424,7 +451,6 @@ priv fn Encoder.find(mut e: Encoder, b: [u8], s: Symbols, json: [u8]) {
             let digits = digits_in(json, item.from.to_u64(), item.to.to_u64())
             let n = time_pattern(raw, mut buf)
             if n > 0 { found = s.find_value(b, path, 0, buf[..n]) }
-            // A model from before times had a pattern keeps what was written with it.
             n = if found.0 >> 32 == 0 { pattern_of(raw, digits, lead, false, mut buf) } else { 0u64 }
             if n > 0 { found = s.find_value(b, path, 0, buf[..n]) }
             if n > 0 && lead > 0 && found.0 >> 32 == 0 {
@@ -458,6 +484,7 @@ priv fn Encoder.find_words(mut e: Encoder, b: [u8], s: Symbols, json: [u8]) {
                 let key = key_in(json, start, stop)
                 e.tokens.push(Token { key, from: start.to_u32(), to: stop.to_u32(), start: s.start(WORD, key).to_u32() })
             }
+            e.items[i].count = e.tokens.len().to_u32()
         }
     }
     let read: u64 = 0
@@ -505,7 +532,7 @@ priv fn Token.look(mut t: Token, b: [u8], s: Symbols, json: [u8]) {
     t.tag = (tag & 0xffffffff).to_u32()
 }
 
-priv fn Encoder.write(mut e: Encoder, m: Model, s: Symbols, json: [u8], mut out: std.bytes.Bytes) {
+priv fn Encoder.write(mut e: Encoder, m: Model, s: Symbols, json: [u8], size: u64, mut out: std.bytes.Bytes) {
     let b = m.bytes
     let w = Writer { codes: std.mem.take(mut e.codes) }
     w.codes.clear()
@@ -515,8 +542,8 @@ priv fn Encoder.write(mut e: Encoder, m: Model, s: Symbols, json: [u8], mut out:
         let item = e.items[i]
         let code = item.symbol >> 32
         if !w.follow(b, item.start.to_u64(), item.number.to_u64()) { let _ = w.put(item.symbol) }
-        if e.text(i) is .Some((_, to)) {
-            next = w.words(b, s, json, e.tokens, next, to, mut e.repeats)
+        if code == QUOTED || code == 0 {
+            next = w.words(b, s, json, e.tokens, next, item.count.to_u64(), mut e.repeats)
         } else if code == LONG_ARRAY {
             w.plain(item.count.to_u64())
             w.plain(item.count.to_u64() >> 16)
@@ -525,20 +552,20 @@ priv fn Encoder.write(mut e: Encoder, m: Model, s: Symbols, json: [u8], mut out:
             if raw[0] == 0 { w.digits(json[item.from.to_u64()..item.to.to_u64()], raw) }
         }
     }
-    w.finish(json.len(), mut out)
+    w.finish(size, mut out)
     e.codes = std.mem.take(mut w.codes)
 }
 
 // How long a symbol gets, by the share of the 65,536 places that it has.
 priv fn bits(symbol: u64) -> f64 { 16.0 - (symbol >> 16 & 65535).to_f64().log2() }
 
-// Writes the words up to a place in the text, and gives the number of the word after them.
+// Writes the words up to the end of one string. The next string may be earlier in the buffer.
 priv fn Writer.words(mut w: Writer, b: [u8], s: Symbols, json: [u8], tokens: [Token], first: u64, to: u64, mut repeats: Repeats) -> u64 {
     let table = word32(b, directory(WORD) + 36)
     let kept = remembered(b)
     let prev: u64 = 0
     let i = first
-    while i < tokens.len() && tokens[i].from.to_u64() < to {
+    while i < to {
         let t = tokens[i]
         i += 1
         let word = t.symbol >> 32
@@ -563,7 +590,7 @@ priv fn Writer.words(mut w: Writer, b: [u8], s: Symbols, json: [u8], tokens: [To
             continue
         }
         let raw = json[t.from.to_u64()..t.to.to_u64()]
-        let repeat = w.recent.find(json, t.from.to_u64(), raw)
+        let repeat = if !letter(raw[0]) && has_gap(raw) { 0u64 } else { w.recent.find(json, t.from.to_u64(), raw) }
         if repeat != 0 {
             let entry = s.find(b, WORD, repeat, raw)
             if entry >> 32 != 0 { let _ = w.put(entry); continue }
