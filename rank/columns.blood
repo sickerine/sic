@@ -312,9 +312,6 @@ struct Sorter {
     /// Whether it went round without getting through any document, which would go on forever. That's a mistake in here or in a
     /// source, so the answer says it was cut short.
     stuck: bool = false
-    /// Of `of` documents that the sort puts first in the tier, so many can't be put after another by a rule before it.
-    good: u64 = 0
-    of: u64 = 1
     /// What fell short of the threshold in groups too large to be read, besides `Page.removed`.
     low: Vec<Vec<u64>> = []
     /// Whether to give up once the page would take reading very many documents, and how many were read.
@@ -377,8 +374,6 @@ fn Sorter.fall(mut x: Sorter, move low: Vec<Vec<u64>>) {
 
 fn Sorter.tier<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, mut t: Tier) -> bool {
     x.dropped = t.dropped
-    x.good = 0
-    x.of = 1
     // Reading a few takes no longer than sorting them first.
     if t.count <= std.num.min(job.capacity, if x.run.reading { 1024 } else if t.edits == COSTS { std.u64.MAX } else { 64 }) { return x.read(job, s, disk, settings, q, members_of(t.windows), t.dropped == 0, .None) }
     if x.up_to_all(job, t) { return false }
@@ -457,11 +452,22 @@ fn Sorter.first<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: si
         if place && by != GAP && Source.distance(s, rules[by], list.nearest[most - 1]) is .Some(far) { end = .Some((last, far)) }
     }
     let .Some(good) = job.leaders(s, disk, settings, q, x.run, x.page.wins, ids, t.dropped) else { return false }
-    x.of = std.num.max(1, x.good + ids.len())
-    x.good += good.len()
     if good.is_empty() { return true }
-    // How many of all there are like these decides how distances are compared, and nobody counted them.
-    if rest is .Some(r) { rest = .Some(sic.filter.Rest { all: r.all.clone(), gone: r.gone.clone(), good: x.good, of: x.of }) }
+    if rest is .Some(r) {
+        // How many of all there are like these decides how distances are compared.
+        let best = windows_with(t.windows.len(), good)
+        let before: Vec<str> = rules.slice(0, place_in(rules))
+        let groups: Vec<Vec<u32>> = []
+        for doc in ids {
+            if !holds(best, doc) { continue }
+            let n = groups.len()
+            if n == 0 || !same_run(s, before, groups[n - 1][0], doc) { groups.push([doc]) } else { groups[n - 1].push(doc) }
+        }
+        let .Some(counted) = x.counted(job, s, disk, settings, q, t, r, rules, groups) else { return false }
+        let known = r.clone()
+        for g in counted { for doc in g.docs { known.counted.insert(doc, g.all) } }
+        rest = .Some(known)
+    }
     let some = windows_with(t.windows.len(), good)
     if end is .Some((last, far)) {
         // Among these alone a group can begin farther on than among all, and then it gets beyond the list.
@@ -500,6 +506,22 @@ fn windows_with(count: u64, ids: [u32]) -> Vec<Vec<u64>> {
 
 /// Those of the documents, which leave out `dropped` words, that no rule before the sort can put after another. None if time runs out.
 fn Search.leaders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, run: Sorts, wins: Vec<Path>, ids: [u32], dropped: u64) -> Option<Vec<u32>> {
+    let .Some(all) = job.judged(s, disk, settings, q, run, wins, ids, dropped) else { return .None }
+    let best = settings.weightings()[0] * (job.plan.count - dropped)
+    let good: Vec<u32> = []
+    for h in all {
+        let first = true
+        for d in h.details {
+            if d.rule == "words" || d.rule == "typo" { continue }
+            if d.maximum - d.rank > (if d.rule == "attributeRank" { best } else { 0 }) { first = false }
+        }
+        if first { good.push(h.doc) }
+    }
+    .Some(good)
+}
+
+/// The same documents with what the rules before the sort say about them. None if time runs out.
+fn Search.judged<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, run: Sorts, wins: Vec<Path>, ids: [u32], dropped: u64) -> Option<Vec<Hit>> {
     let short = Search { start: job.start, plan: job.plan.clone(), initial: job.initial.clone(), order: job.order.slice(0, run.first), anchors: [], capacity: job.capacity }
     let plain = q.clone()
     plain.distinct = .None
@@ -512,17 +534,105 @@ fn Search.leaders<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     all.page.start = job.start
     all.page.wins = wins.clone()
     if !all.read(short, s, disk, settings, plain, ids, dropped == 0, .None) { return .None }
-    let best = settings.weightings()[0] * (job.plan.count - dropped)
-    let good: Vec<u32> = []
-    for h in all.page.answer.hits {
-        let first = true
-        for d in h.details {
-            if d.rule == "words" || d.rule == "typo" { continue }
-            if d.maximum - d.rank > (if d.rule == "attributeRank" { best } else { 0 }) { first = false }
-        }
-        if first { good.push(h.doc) }
+    .Some(move all.page.answer.hits)
+}
+
+/// Some documents that no rule before a distance tells apart, how many there are like them, and how many of those are gone already.
+struct Counted {
+    docs: Vec<u32>
+    details: Vec<Detail> = []
+    all: u64 = 0
+    gone: u64 = 0
+}
+
+/// So many documents are ranked to count a group, or a few more. In a larger tier they're taken from all over it.
+const MOST_COUNTED: u64 = 1 << 16
+/// Stands for a group that has enough for all that were asked about.
+const PLENTY: u64 = 1 << 40
+
+/// How large those of the groups of a tier are that have another order by their exact distance than by whole metres. Which one Meilisearch
+/// goes by depends on that, see [[sic.filter.by_metre_from]]. It stops as soon as that's certain. None if it can't be told, or not soon.
+fn Sorter.counted<S: ?Discard + Source>(x: Sorter, job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, t: Tier, rest: sic.filter.Rest, rules: [str], groups: [Vec<u32>]) -> Option<Vec<Counted>> {
+    let place = place_in(rules)
+    let (rule, before): (str, Vec<str>) = (rules[place].clone(), [r.clone() for r in rules[0..place]])
+    let out: Vec<Counted> = []
+    for docs in groups { if in_places(s, rule, docs, docs.len()) != in_places(s, rule, docs, 0) { out.push(Counted { docs: docs.clone() }) } }
+    let total = count_of(rest.all)
+    if out.is_empty() || total < FETCHED { return .Some(out) }
+    let .Some(firsts) = job.judged(s, disk, settings, q, x.run, x.page.wins, [g.docs[0] for g in out], t.dropped) else { return .None }
+    for h in firsts { for i in 0..out.len() { if out[i].docs[0] == h.doc { out[i].details = h.details.clone() } } }
+    // With `distinct` only Meilisearch knows what was left when it came to a group. But that's at least what's left now, and at most all.
+    // The first thousand of all are also among the first thousand of what was left then.
+    let once = q.distinct.is_some()
+    let early = false
+    if once {
+        let wanted = sic.filter.Page { rules: [rule.clone()], offset: 0, limit: FETCHED, most: 1, among: .Some(rest.all.clone()) }
+        let .Some(list) = Source.sorted(s, wanted) else { return .None }
+        let near = windows_with(rest.all.len(), list.exact)
+        early = out.all({ g => g.docs.all({ doc => holds(near, doc) || Source.distance(s, rule, doc).is_none() }) })
     }
-    .Some(good)
+    let apart = total / MOST_COUNTED + 1
+    for behind in [false, true] {
+        let windows = if behind { without(rest.all, rest.gone) } else { rest.gone.clone() }
+        // Those that are gone are all needed.
+        let every = if behind { apart } else { 1 }
+        if count_of(windows) / every > MOST_COUNTED { return .None }
+        let (ids, n) = (Vec.new<u32>(), 0u64)
+        for w in 0..windows.len() + 1 {
+            if w < windows.len() {
+                for j in 0..windows[w].len() {
+                    let bits = windows[w][j]
+                    while bits != 0 {
+                        if n % every == 0 { ids.push((w << 16 | j << 6 | bits.trailing_zeros()).to_u32()) }
+                        n += 1
+                        bits &= bits - 1
+                    }
+                }
+                if ids.len() < 1024 { continue }
+            }
+            let from = 0u64
+            while from < ids.len() {
+                if settings.over(job.start) { return .None }
+                let to = std.num.min(ids.len(), from + 4096)
+                let some: Vec<u32> = [d for d in ids.slice(from, to) if Source.distance(s, rule, d).is_some() && out.any({ g => same_run(s, before, g.docs[0], d) })]
+                from = to
+                if some.is_empty() { continue }
+                let .Some(hits) = job.judged(s, disk, settings, q, x.run, x.page.wins, some, t.dropped) else { return .None }
+                for h in hits {
+                    for i in 0..out.len() {
+                        if !same_ranks(out[i].details, h.details) || !same_run(s, before, out[i].docs[0], h.doc) { continue }
+                        out[i].all += 1
+                        if !behind { out[i].gone += 1 }
+                    }
+                }
+                if !behind { continue }
+                if once && !early && out.any({ g => g.all >= FETCHED }) { return .None }
+                if out.all({ g => g.all >= g.needed(once) }) {
+                    if once { for i in 0..out.len() { out[i].all = PLENTY } }
+                    return .Some(out)
+                }
+            }
+            ids.clear()
+        }
+    }
+    for i in 0..out.len() {
+        let g: view Counted = out[i]
+        let left = g.all - g.gone
+        // Four times as many as needed by what was seen are surely enough.
+        let plenty = if apart == 1 { g.all >= g.needed(once) } else { left >= 64 && g.gone + left * apart >= 4 * g.needed(once) }
+        if plenty { out[i].all = PLENTY; continue }
+        if apart != 1 || (once && g.all >= FETCHED) { return .None }
+    }
+    .Some(out)
+}
+
+/// How many like these there have to be for all of them to go by their exact distance.
+fn Counted.needed(g: Counted, once: bool) -> u64 { if once { g.gone + FETCHED } else { (g.gone + g.docs.len() + 999) / 1000 * 1000 } }
+
+fn same_ranks(a: [Detail], b: [Detail]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i].rank != b[i].rank { return false } }
+    true
 }
 
 /// Whether the first 1,024 of the sort are likely to have a page of documents that no rule before it can put after another, judged
@@ -968,19 +1078,19 @@ fn Sorter.nearest<S: ?Discard + Source>(mut x: Sorter, job: Search, s: S, disk: 
         if top.best.is_empty() { return false }
         let ids: Vec<u32> = [c.doc for c in top.best]
         let rule = job.order[x.run.first].clone()
-        // The best ones go on by their exact distance if there are many. The others are taken to be few of a kind.
-        let exact = 0u64
-        if t.count * x.good >= 1000 * x.of {
-            let rest = sic.filter.Rest { all: whole.to_vec(), gone: without(whole, t.windows), good: x.good, of: x.of }
-            let wanted = sic.filter.Page { rules: [rule.clone()], offset: 0, limit: step, most: 1, among: .Some(t.windows.clone()), rest: .Some(rest) }
-            let .Some(list) = Source.sorted(s, wanted) else { return false }
-            exact = list.exact.len()
+        // Which of them go by their exact distance is up to how many there are like them.
+        let groups: Vec<Vec<u32>> = []
+        for i in 0..top.best.len() {
+            let n = groups.len()
+            if i == 0 || top.best[i].costs[..x.run.first] != top.best[i - 1].costs[..x.run.first] { groups.push([ids[i]]) } else { groups[n - 1].push(ids[i]) }
         }
-        let best = settings.weightings()[0] * (job.plan.count - t.dropped)
-        let before: Vec<u64> = [i for i in 0..x.run.first]
-        let first: Vec<u32> = [c.doc for c in top.best if before.all({ i => match job.order[i] { "words" | "typo" => true, "attributeRank" => c.costs[i].to_u64() <= best, _ => c.costs[i] == 0 } })]
-        first = in_places(s, rule, first, exact)
-        first.truncate(exact)
+        let .Some(counted) = x.counted(job, s, disk, settings, q, t, sic.filter.Rest { all: whole.to_vec(), gone: without(whole, t.windows) }, [rule.clone()], groups) else { return false }
+        let first: Vec<u32> = []
+        for g in counted {
+            let some = in_places(s, rule, g.docs, g.docs.len())
+            some.truncate(sic.filter.by_metre_from(g.all).saturating_sub(g.gone))
+            first.append_copy(some)
+        }
         let edge: Option<u32> = .None
         if ids.len() == step {
             let last = top.best[step - 1]
