@@ -475,6 +475,10 @@ The lists beside exact vectors (near.blood) end with one too, but it only shows 
 to the segment: nothing compares it with the rest. A changed byte there can hide a vector. It can't
 change a score, because those come from the vectors in the segment, and a join makes the lists anew.
 
+The manifest and whole log records name a single numbered `.bits` file for removed rows and list the
+rows removed since it was written. Each segment with removals has a bit per row. A new file and its
+directory entry are synced before either the manifest or the log can name it. See [removed.blood](removed.blood).
+
 One number says how all files of a folder are written, `FORMAT` in [manifest.blood](manifest.blood). It goes up with every
 change to a file that the version before can't read, and is in the file `VERSION`, in the title of the log and in the checksum of a
 manifest. A folder, a snapshot or an index with another number isn't opened, and the documents have to be loaded again. The

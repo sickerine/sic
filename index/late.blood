@@ -78,15 +78,17 @@ fn Manifest.since(m: Manifest, old: Manifest, from: u64) -> Delta {
             if !p.lost_since(o, mut rows) { before = .None }
         }
         if before is .None { c.new_pieces.push(p.clone()); continue }
-        c.new_pieces.push(Piece { id: p.id, bytes: p.bytes, hash: p.hash, docs: p.docs, first: p.first, last: p.last, removed: p.removed, dead: [], model: p.model, gone: p.gone, fitted: p.fitted })
+        let piece = p.without_bits()
+        piece.removed = p.removed
+        c.new_pieces.push(piece)
         c.lost.push(Lost { id: p.id, rows: move rows })
     }
     c
 }
 
 /// Lists the rows that were removed since. False if naming them takes more room than all the bits.
-fn Piece.lost_since(p: Piece, old: Piece, mut rows: Vec<u32>) -> bool {
-    if p.removed < old.removed || (p.removed - old.removed).to_u64() > 2 * p.dead.len() { return false }
+fn Piece.lost_since(p: Piece, old: Piece, mut rows: Vec<u32>, all: bool = false) -> bool {
+    if p.removed < old.removed || (!all && (p.removed - old.removed).to_u64() > 2 * p.dead.len()) { return false }
     for i in 0..p.dead.len() {
         let was = if old.dead.is_empty() { 0u64 } else { old.dead[i] }
         if was & ~p.dead[i] != 0 { return false }
@@ -130,11 +132,7 @@ fn Manifest.apply(mut m: Manifest, move c: Delta, generation: u64) fails { Error
         if c.lost.find_index({ x => x.id == id }) is .Some(n) {
             let old = was ?? fail damaged("commit record")
             p.dead = move old.dead
-            if p.dead.is_empty() && !c.lost[n].rows.is_empty() { p.dead = Vec.filled<u64>((p.docs.to_u64() + 63) / 64, 0) }
-            for row in c.lost[n].rows {
-                if row >= p.docs { fail damaged("commit record") }
-                p.dead[row.to_u64() >> 6] |= 1u64 << (row & 63).to_u64()
-            }
+            p.mark_rows(c.lost[n].rows)?
         }
         pieces.push(p)
     }
@@ -165,9 +163,10 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
         let r = std.bytes.Reader.new(records[i])
         let generation = r.u64_le() ?? 0
         if generation <= info.generation { continue }
-        read_state(mut r, generation, mut info)?
+        read_state(mut r, generation, mut info, dir)?
         behind = true
     }
+    if behind { info.check_rows()? }
     let unsynced: Vec<u64> = []
     let marked = try { std.sys.Fs.exists(lost_mark(dir))? } catch { e => fail io(e) }
     let lost = lost || marked
@@ -178,7 +177,7 @@ pub fn Store.open_logged(dir: str, records: [std.bytes.Bytes], lost: bool = fals
     if behind { for bytes in records { put_back(dir, info, bytes, lost, old.generation, mut unsynced, mut numbers, mut refused)? } }
     let made: Vec<(u64, u64)> = [(a.owner ?? 0, a.id) for a in info.assets if a.is_columns() && !old.assets.any({ o => o.id == a.id })]
     for (_, id) in made { unsynced.push(id) }
-    let large = behind && (info.pieces.any({ p => p.id >= old.next && !unsynced.contains(p.id) }) || info.assets.any({ a => a.id >= old.next && !unsynced.contains(a.id) }))
+    let large = behind && (info.bits is .Some(file) && file.id >= old.next || info.pieces.any({ p => p.id >= old.next && !unsynced.contains(p.id) }) || info.assets.any({ a => a.id >= old.next && !unsynced.contains(a.id) }))
     // Files of a batch that doesn't count are in the way of the next ones, and readers may know them by their numbers.
     if sure && !(lost && behind) { info.collect(dir, false, .Some(old.clone())) }
     // The manifest on disk may be one that a killed process didn't get to make safe, but what the log says it has.
@@ -227,11 +226,12 @@ priv fn last_whole(records: [std.bytes.Bytes]) -> u64 {
 }
 
 /// Brings a manifest to the state that a record tells.
-priv fn read_state(mut r: std.bytes.Reader, generation: u64, mut info: Manifest) fails { Error } {
+priv fn read_state(mut r: std.bytes.Reader, generation: u64, mut info: Manifest, dir: str) needs { std.sys.Fs } fails { Error } {
     let n = r.u32_le() ?? 0
     let .Some(json) = r.take((n & ~CHANGED).to_u64()) else { fail damaged("commit record") }
     if n & CHANGED == 0 {
         info = try { std.json.decode_bytes<Manifest>(json)? } catch { _ => fail damaged("commit record") }
+        info.restore_rows(dir)?
     } else {
         info.apply(try { std.json.decode_bytes<Delta>(json)? } catch { _ => fail damaged("commit record") }, generation)?
     }
@@ -330,26 +330,31 @@ fn Generation.is_late(mut st: Generation, bytes: u64) -> bool {
 /// it is, but may not survive a crash. What a `batch` changed counts once the owner's log has it, if there's one.
 fn Store.save(s: Store, move st: Generation, batch: bool = false) -> Option<Error> needs { std.sys.Fs } fails { Error } {
     st.release_models()
-    let record = s.record(st)
-    if record is .Some(_) {
-        s.publish(move st, move record, batch)
-        return .None
-    }
-    if batch && s.logged {
-        s.hand_over(move st)?
-        return .None
+    if st.late > 0 || (batch && s.logged) {
+        let (state, changed) = match try s.state_of(mut st) {
+            .Ok(pair) => move pair,
+            .Err(e) => { s.discard(move st); fail e },
+        }
+        let record = s.record(st, state, changed)
+        if record is .Some(_) {
+            s.publish(move st, move record, batch)
+            return .None
+        }
+        if batch && s.logged {
+            s.hand_over(move st, state, changed)?
+            return .None
+        }
     }
     s.persist(move st)?
 }
 
 // Makes the files of a large commit safe, and leaves it to the log to name them.
-priv fn Store.hand_over(s: Store, move st: Generation) needs { std.sys.Fs } fails { Error } {
+priv fn Store.hand_over(s: Store, move st: Generation, state: str, changed: bool) needs { std.sys.Fs } fails { Error } {
     if (try s.sync_new(st)) is .Err(e) {
         s.discard(move st)
         fail e
     }
     let record = std.bytes.Bytes.new()
-    let (state, changed) = s.state_of(st)
     push_state(mut record, st.info.generation, state, changed)
     st.push_numbers(mut record)
     st.unsynced.retain { id => st.info.has_columns(id) }
@@ -369,9 +374,14 @@ priv fn Store.sync_new(s: Store, st: Generation) needs { std.sys.Fs } fails { Er
 }
 
 /// What a record says of a new state, and whether that's only the change.
-priv fn Store.state_of(s: Store, st: Generation) -> (str, bool) {
+priv fn Store.state_of(s: Store, mut st: Generation) -> (str, bool) needs { std.sys.Fs } fails { Error } {
     let change: Option<Delta> = Shared.with_mutex(s.pool) { mut p => if p.told is .Some(from) { .Some(st.info.since(p.info, from)) } else { .None } }
-    if change is .Some(c) { (std.json.encode(c), true) } else { (std.json.encode(st.info), false) }
+    if change is .Some(c) { return (std.json.encode(c), true) }
+    let next = st.info.next
+    let text = st.info.whole(s.dir, true)?
+    // A new file isn't in the record. Its name has to be safe, as for any large commit.
+    if st.info.next != next { st.late = 0 }
+    (text, false)
 }
 
 priv fn push_state(mut out: std.bytes.Bytes, generation: u64, state: str, changed: bool) {
@@ -381,7 +391,7 @@ priv fn push_state(mut out: std.bytes.Bytes, generation: u64, state: str, change
 }
 
 // The record of a small commit.
-priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
+priv fn Store.record(s: Store, st: Generation, state: str, changed: bool) -> Option<std.bytes.Bytes> {
     if st.late == 0 { return .None }
     let next = Shared.with_mutex(s.pool) { mut p => p.info.next }
     let size = 0u64
@@ -397,7 +407,6 @@ priv fn Store.record(s: Store, st: Generation) -> Option<std.bytes.Bytes> {
     }
     for x in st.renewed { size += x.size() }
     if size > st.late { return .None }
-    let (state, changed) = s.state_of(st)
     size += state.len()
     if size > st.late { return .None }
     let out = std.bytes.Bytes.with_capacity(size + 64)
@@ -435,7 +444,7 @@ priv fn Store.persist(s: Store, move st: Generation) -> Option<Error> needs { st
         fail Error { code: "io_error", message: "Some files of the index have to be written again before it can change." }
     }
     unsynced.append_cloned(st.unsynced)
-    let result = try s.write_out(st, unsynced, st.info.next != next || unsynced.len() > 0)
+    let result = try s.write_out(mut st, unsynced, st.info.next != next || unsynced.len() > 0)
     if result is .Err(e) {
         s.discard(move st)
         fail e.clone()
@@ -463,7 +472,7 @@ priv fn Store.persist(s: Store, move st: Generation) -> Option<Error> needs { st
     failed
 }
 
-priv fn Store.write_out(s: Store, st: Generation, unsynced: Vec<u64>, new_files: bool) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+priv fn Store.write_out(s: Store, mut st: Generation, unsynced: Vec<u64>, new_files: bool) -> Option<Error> needs { std.sys.Fs } fails { Error } {
     for id in unsynced {
         let .Some(path) = st.info.path(s.dir, id) else { continue }
         sync_part(path) catch { e => {
