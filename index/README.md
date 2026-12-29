@@ -428,7 +428,7 @@ can skip that work. Merges copy the live vector rows in document order.
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
 from a bounded sample. Smaller writes use the codec without a learned model. From 512 documents
-and 512 KB of them on, `merge` learns one if it may take its time (`full`). Then their segments are
+and 512 KB of them on, `merge` learns one if it may take its time (`full`, and `learn` is `.First`). Then their segments are
 written with it, by a join or, if nothing is left to join, one by one. Only those of an index that can filter by
 `_geojson` stay as they are, for they are never joined. `snapshot.learns(memory)`
 tells that learning is due, so that a caller can wait until nothing has been written for a moment. It takes seconds, but
