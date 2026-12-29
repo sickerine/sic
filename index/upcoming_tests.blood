@@ -1,15 +1,24 @@
 namespace sic.index
 
+// Where words that begin so are in the chosen documents of the first window.
+priv fn hits_of(s: Snapshot, prefix: str, bits: [u64]) -> Vec<(u32, u16, u16)> {
+    let hits: Vec<(u32, u16, u16)> = []
+    let _ = s.prefix_postings(prefix).filtered_until(s, Window.new(0), bits, { => false }) { doc, _, field, at => hits.push((doc, field, at)) }
+    hits.sort_unstable()
+    hits
+}
+
 test "what a search says it will read can be asked for, whatever it is and also once the index has changed" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
-        let hints = std.sync.Channel.new<Upcoming>(128)
+        let hints = std.sync.Channel.new<Upcoming>(512)
         defer std.sync.Channel.release(move hints)
         let opened = Store.open("db")?
         let store = Store.hinting(move opened, hints.sink())
         defer Store.close(move store)
         for part in 0..3 {
             let b = Batch.new()
+            if part == 0 { b.settings = .Some(Settings { filterable: ["title", "body"] }) }
             for i in 0..100 + r.below(200) {
                 let text = if r.below(3) == 0 { "common rare${r.below(60)}" } else { "common ".repeat(1 + r.below(300)) }
                 b.put("{\"id\":\"$part-$i\",\"title\":\"word$i common\",\"body\":\"$text\"}")
@@ -38,6 +47,20 @@ test "what a search says it will read can be asked for, whatever it is and also 
         // On the way to the disk only if the machine has one, and only for long lists.
         for p in words { p.expect_between(s, all[0], all[all.len() - 1]) }
         for p in words { assert p.expect_counts(s, 0) >= WINDOWS_AHEAD && p.expect_counts(s, s.windows()) == std.u64.MAX }
+        // A search that found pages missing says before it opens the lists of a beginning what it reads, and finds the same.
+        let warm = store.snapshot()?
+        defer Snapshot.close(move warm)
+        s.learn(Ahead { cold: true })
+        for docs in [0u64, 1, std.u64.MAX] {
+            let a = Ahead { cold: docs == 1 }
+            s.state.prefetch_columns([f.to_u16() for f in 0..s.fields().len()], mut a, docs)
+        }
+        for prefix in ["wo", "word", "rare", "none"] {
+            let w = Window.new(0)
+            let bits = Vec.filled<u64>(1024, 0)
+            for d in if r.below(2) == 0 { few } else { all } { bits[d.to_u64() >> 6] |= 1u64 << (d & 63) }
+            assert hits_of(s, prefix, bits) == hits_of(warm, prefix, bits)
+        }
         let n = hints.len()
         let sets: Vec<Vec<u32>> = [[], few, all.clone(), [all[0]], [all[all.len() - 1], std.u32.MAX - 1]]
         for docs in sets {
@@ -46,11 +69,15 @@ test "what a search says it will read can be asked for, whatever it is and also 
                     s.leave_word(p.lists.clone(), docs, !(rows is .Records), rows)
                     n += 1
                 }
-                s.tell(Upcoming { dir: "db", generation: s.generation(), lists: p.lists.clone(), docs: docs.clone(), between: true })
-                n += 1
+                for (positions, rows) in [(false, RowPart.Nothing), (true, .Ends)] {
+                    s.tell(Upcoming { dir: "db", generation: s.generation(), lists: p.lists.clone(), docs: docs.clone(), between: true, positions, rows })
+                    n += 1
+                }
             }
         }
         for piece in 0..s.segments() {
+            let stretches: Vec<Vec<(u64, u64)>> = [[(0, 10)], [(5, 6), (6, 5000)], []]
+            for some in stretches { s.tell(Upcoming { dir: "db", generation: s.generation(), stretches: .Some((piece, some.clone())) }); n += 1 }
             let docs = s.segment(piece).docs
             let from = r.below(docs.to_u64()).to_u32()
             s.tell(Upcoming { dir: "db", generation: s.generation(), lengths: .Some((piece, from, docs)) })
@@ -61,7 +88,30 @@ test "what a search says it will read can be asked for, whatever it is and also 
             assert hints.len() <= before + 1
             n += hints.len() - before + 1
         }
+        // Only a search that found pages missing asks for the lists of the next windows.
+        s.search_again()
+        assert s.expect_windows(words, 0, true) == std.u64.MAX && hints.len() == n
+        // The edits and cuts of a word, once much was missing and nobody asked for them.
+        let word = ReadWord { word: "wordcommon", prefix: false, edits: 1 }
+        s.expect_spellings(word, true)
         assert hints.len() == n
+        s.learn(Ahead { cold: true })
+        let next = s.expect_windows(words, 0, true)
+        assert if std.os.linux() { next == LISTS_AHEAD } else { next == std.u64.MAX }
+        if std.os.linux() { n += 1 }
+        // A few missing pages aren't worth going through the spellings ahead of the search.
+        s.expect_spellings(word, true)
+        assert hints.len() == n
+        s.learn(Ahead { cold: true, empty: true })
+        s.expect_spellings(word, true)
+        if std.os.linux() { n += 1 }
+        assert hints.len() == n
+        s.prefetch_spellings([word.clone()], true) { => true }
+        let missing = Shared.with(s.missing) { x => x.load(.Relaxed) }
+        assert missing == 3
+        s.prefetch_spellings([word.clone()], true) { => false }
+        s.expect_spellings(word, true)
+        assert hints.len() == n && s.ahead().cold
         let first = s.positions("common", all[0])
         for i in 0..n {
             let h: Upcoming = hints.recv()?
@@ -73,6 +123,143 @@ test "what a search says it will read can be asked for, whatever it is and also 
             if i == n / 2 { let b = Batch.new(); b.put("{\"id\":\"0-0\",\"title\":\"new\"}"); let _ = store.write(b, 8 << 20)? }
         }
         assert s.positions("common", all[0]) == first
+    }
+}
+
+test "a search asks for whole parts of an index only where they are small in all segments together" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        for part in 0..3u64 {
+            let b = Batch.new()
+            for i in 0..20_000 { b.put("{\"id\":\"$part-$i\",\"t\":\"w${r.next()} w${r.next()}\"}") }
+            let _ = store.write(b, 256 << 20)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let (words, largest) = (0u64, 0u64)
+            for f in s.state.files { let (start, end) = f.sections.steps(0); words += end - start; largest = std.num.max(largest, end - start) }
+            let small = s.state.small_parts(true, true)
+            assert small[0] == (words <= SMALL_PARTS)
+            // Records aren't read without a page, nor what's only for ranking without positions.
+            assert s.state.small_parts(false, false) == [small[0], false, false, false]
+            if part == 0 { assert small[0] }
+            if part == 2 { assert !small[0] && (s.segments() == 1 || largest < words) }
+        }
+    }
+}
+
+test "the rows of the next windows are asked for too, if those that have all words are the ones that are read" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hints = std.sync.Channel.new<Upcoming>(8)
+        defer std.sync.Channel.release(move hints)
+        let opened = Store.open("db")?
+        let store = Store.hinting(move opened, hints.sink())
+        defer Store.close(move store)
+        let b = Batch.new()
+        for i in 0..200_000u32 { b.put("{\"id\":$i,\"t\":\"${if i % 1000 == 7 { "x rare" } else { "x" }}\"}") }
+        let _ = store.write(b, 256 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let (words, rare) = ([s.postings("x")], s.postings("rare"))
+        let bits = rare.bitmap(s, Window.new(0))
+        let to = Reach.new()
+        // Nothing was missing yet.
+        assert !s.expect_rows(words, 0, bits, mut to) { w => rare.bitmap(s, w) } && hints.len() == 0
+        s.learn(Ahead { cold: true })
+        assert s.expect_rows(words, 0, bits, mut to) { w => rare.bitmap(s, w) }
+        s.rows_read()
+        let both: Vec<u32> = []
+        rare.ids(s, Window { start: 0, end: 2 << 16 }, mut both)
+        let h: Upcoming = hints.recv()?
+        assert hints.len() == 0 && h.docs == both && h.positions
+        // They were asked for with those before.
+        assert s.expect_rows(words, 1, rare.bitmap(s, Window.new(1)), mut to) { w => rare.bitmap(s, w) }
+        s.rows_read()
+        assert hints.len() == 0
+        // If far fewer are read than have the words, nobody knows which ones come next.
+        let some = Vec.filled<u64>(1024, 0)
+        some[0] = 128
+        let apart = Reach.new()
+        assert s.expect_rows(words, 0, some, mut apart) { w => rare.bitmap(s, w) }
+        s.rows_read()
+        let one: Upcoming = hints.recv()?
+        assert hints.len() == 0 && one.docs == [7]
+    }
+}
+
+test "the lists of the next windows are asked for with all short ones the first time, and without them later" (seed: u64) {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let hints = std.sync.Channel.new<Upcoming>(8)
+        defer std.sync.Channel.release(move hints)
+        let opened = Store.open("db")?
+        let store = Store.hinting(move opened, hints.sink())
+        defer Store.close(move store)
+        // A long list, one of a full block, and one with a single document near the end.
+        let last = 299_100 + r.below(800)
+        let b = Batch.new()
+        for i in 0..300_000 { b.put("{\"id\":$i,\"t\":\"${if i % 1000 == 7 { "long" } else if i % 2000 == 8 && i < 256_000 { "block" } else if i == last { "one" } else { "x" }}\"}") }
+        let _ = store.write(b, 2 << 30)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 1
+        let words = [s.postings("one"), s.postings("long"), s.postings("block")]
+        s.learn(Ahead { cold: true })
+        assert s.expect_windows(words, 0, true) == LISTS_AHEAD && s.expect_windows(words, LISTS_AHEAD, false) == 2 * LISTS_AHEAD
+        let (one, two): (Upcoming, Upcoming) = (hints.recv()?, hints.recv()?)
+        let sizes: Vec<u64> = [l.list.df for l in one.lists]
+        assert sizes == [300, 1, 128] && one.docs == [0, (LISTS_AHEAD << 16).to_u32() - 1]
+        assert two.lists.len() == 1 && two.lists[0].list.df == 300 && hints.len() == 0
+        let useless = 0u64
+        store.follow(one, mut useless)?
+        store.follow(two, mut useless)?
+    }
+}
+
+test "nothing is missing from an index without documents" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hints = std.sync.Channel.new<Upcoming>(8)
+        defer std.sync.Channel.release(move hints)
+        let opened = Store.open("db")?
+        let store = Store.hinting(move opened, hints.sink())
+        defer Store.close(move store)
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.segments() == 0 && !s.state.gaps() && !s.state.cold()
+        assert !s.prefetch(10, 1000) { => [ReadWord { word: "a", prefix: true, edits: 1 }] }
+        assert hints.len() == 0
+    }
+}
+
+test "what a search says that found pages missing is followed also after many hints about nothing" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hints = std.sync.Channel.new<Upcoming>(512)
+        defer std.sync.Channel.release(move hints)
+        let opened = Store.open("db")?
+        let store = Store.hinting(move opened, hints.sink())
+        defer Store.close(move store)
+        let b = Batch.new()
+        for i in 0..300 { b.put("{\"id\":$i,\"title\":\"common word$i work\"}") }
+        let _ = store.write(b, 8 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let bits = Vec.filled<u64>(1024, 0)
+        for d in s.documents(Window.new(0)) { bits[d.to_u64() >> 6] |= 1u64 << (d & 63) }
+        assert hits_of(s, "wo", bits).len() == 600 && hints.len() == 0
+        s.learn(Ahead { cold: true })
+        assert hits_of(s, "wo", bits).len() == 600
+        let opening = hints.len()
+        let _ = s.postings("common").filtered_until(s, Window.new(0), bits, { => false }) { _, _, _, _ => }
+        assert !std.os.linux() || opening > 0 && hints.len() > opening
+        while hints.len() > 0 {
+            let useless = USELESS + 1
+            store.follow(hints.recv()?, mut useless)?
+            // Nobody counts here what was read, so whoever follows a hint starts again at none.
+            assert useless == 0
+        }
     }
 }
 
@@ -162,5 +349,295 @@ test "once a step of a search found pages missing, the ones after it know, but n
         // Nor does another search of the same snapshot.
         s.search_again()
         assert !s.ahead().cold && !s.ahead().empty
+    }
+}
+
+test "two halves of a word are counted next to each other as often while the disk is asked for the lists ahead" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let hints = std.sync.Channel.new<Upcoming>(128)
+        defer std.sync.Channel.release(move hints)
+        let store = Store.hinting(move Store.open("db")?, hints.sink())
+        defer Store.close(move store)
+        let b = Batch.new()
+        for i in 0..20_000 { b.put("{\"id\":$i,\"title\":\"${["sun flower", "sun", "flower sun", "a sun flower"][r.below(4)]}\"}") }
+        let _ = store.write(b, 64 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let most = 1 + r.below(12_000)
+        let all = s.adjacent("sun", "flower", .None, std.u64.MAX) { => false }
+        let some = s.adjacent("sun", "flower", .None, most) { => false }
+        assert hints.len() == 0
+        s.many = 128
+        s.learn(Ahead { cold: true })
+        assert s.adjacent("sun", "flower", .None, std.u64.MAX) { => false } == all && s.adjacent("sun", "flower", .None, most) { => false } == some
+        if !std.os.linux() { return }
+        // Each stretch begins where the one before it ends, and together they're all rows.
+        let next = 0u32
+        let useless = 0u64
+        while next < 20_000 {
+            let h: Upcoming = hints.recv()?
+            assert h.docs[0] == next && h.docs[1] > next && h.lists.len() == 2
+            next = h.docs[1] + 1
+            store.follow(h, mut useless)?
+        }
+    }
+}
+
+priv fn search(s: Snapshot) -> bool needs { std.sys.Fs } { s.prefetch(10, 1000) { => [ReadWord { word: "word", prefix: false, edits: 0 }] } }
+
+/// A system on which each look at how many pages this thread waited for finds `more` of them.
+priv layer Slow(more: u64, all: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == "/proc/thread-self/stat" {
+            let n = Shared.with_mutex(all) { mut x => x += more; x }
+            return std.bytes.of_str("7 (sic) S 1 2 3 4 5 6 70 8 $n 10 11 12\n")
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "a search that found pages missing takes many for missing only if it finds more, and the next one starts anew" {
+    if !std.os.linux() { return }
+    let cases = [(Ahead {}, 0u64, false), (Ahead { cold: true }, 0, false), (Ahead { cold: true }, 5, true), (Ahead { cold: true, empty: true }, 0, true)]
+    for (told, more, empty) in cases {
+        let all: Shared<Mutex<u64>> = Shared.new_mutex(0)
+        defer Shared.release_mutex(move all)
+        provide { std.sys.MemFs, std.tasks.PoolTasks, Slow(more, all) } {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.put("{\"id\":1,\"title\":\"word\"}")
+            let _ = store.write(b, 8 << 20)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            s.learn(told)
+            assert search(s) == empty && s.ahead().empty == empty
+            s.search_again()
+            assert !s.ahead().cold && !s.ahead().empty
+        }
+    }
+}
+
+/// A system on which the disk reads `more` bytes between two looks at how many it has read, and that counts the requests.
+priv layer Reading(more: u64, all: Shared<Mutex<(u64, u64)>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == "/proc/thread-self/io" {
+            let n = Shared.with_mutex(all) { mut x => x.0 += more; x.0 }
+            return std.bytes.of_str("rchar: 5\nread_bytes: $n\n")
+        }
+        std.sys.Fs.read(path)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        Shared.with_mutex(all) { mut x => x.1 += 1 }
+        std.sys.Fs.native_fd(fd)
+    }
+    ..
+}
+
+test "after a page that took long a search asks for the next ones at once, and what the disk reads for them tells how many are missing" {
+    if !std.os.linux() { return }
+    let words = [ReadWord { word: "word", prefix: false, edits: 0 }]
+    // What the disk reads for each step, whether pages are missing then, and whether it's many.
+    for (more, cold, empty) in [(0u64, false, false), (1, true, false), (1 << 20, true, true)] {
+        let all: Shared<Mutex<(u64, u64)>> = Shared.new_mutex((0u64, 0u64))
+        defer Shared.release_mutex(move all)
+        provide { std.sys.MemFs, std.tasks.PoolTasks, Reading(more, all) } {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.put("{\"id\":1,\"title\":\"word\"}")
+            let _ = store.write(b, 8 << 20)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let asked = Shared.with_mutex(all) { mut x => x.1 }
+            let a = Ahead.after_one()
+            assert !a.cold && !a.empty
+            s.read_ahead(words, 10, 1000, true, mut a)
+            assert a.cold == cold && a.empty == empty
+            assert Shared.with_mutex(all) { mut x => x.1 } > asked
+            // It isn't asked how much was read without a reason to doubt.
+            let before = Shared.with_mutex(all) { mut x => x.0 }
+            let sure = Ahead { cold: true, empty: true }
+            s.read_ahead(words, 10, 1000, true, mut sure)
+            assert sure.cold && sure.empty && Shared.with_mutex(all) { mut x => x.0 } == before
+        }
+    }
+}
+
+test "a page that took long before leaves it in doubt until another was waited for, however many are in memory" {
+    if !std.os.linux() { return }
+    let b = [0u8; 64]
+    for (more, missing) in [(0u64, false), (1, true)] {
+        let all: Shared<Mutex<u64>> = Shared.new_mutex(0)
+        defer Shared.release_mutex(move all)
+        provide { std.sys.MemFs, Slow(more, all) } {
+            let a = Ahead.after_one()
+            for at in 0..64 { let _ = a.watch.sees(b, at) }
+            assert a.watch.late > 0 && (a.watch.missing() > 1) == missing
+        }
+    }
+}
+
+test "many documents are found in the rows where each is found alone, in any order and with some removed" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        for from in [0u64, 400] {
+            let b = Batch.new()
+            for id in from..from + 400 { b.put("{\"id\":$id,\"title\":\"word\"}") }
+            let _ = store.write(b, 4 << 20)?
+        }
+        // Joining leaves out what's been removed, so numbers are missing. What's removed after it is still there as a row.
+        for pass in 0..2 {
+            let edit = Batch.new()
+            for id in 0..800 { if id == 200 + pass || r.below(9) == 0 { edit.delete("$id") } }
+            let _ = store.write(edit, 4 << 20)?
+            if pass == 0 { while store.merge(4 << 20)? {} }
+        }
+        // Another segment, which also replaces some of the first one's.
+        let b = Batch.new()
+        for id in 700..900 { if r.below(2) == 0 { b.put("{\"id\":$id,\"title\":\"word\"}") } }
+        let _ = store.write(b, 4 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let seg = s.segment(0)
+        assert !seg.dense()
+        // From any row on it finds what a search of all rows does. Were it to miss one, it would only take longer.
+        for _ in 0..2000 {
+            let from = r.below(seg.docs.to_u64()).to_u32()
+            let doc = seg.global(from) + 1 + r.below(1 << r.below(11)).to_u32()
+            assert seg.local_after(doc, from) == seg.local(doc)
+        }
+        let top = 0u32
+        for i in 0..s.segments() { top = std.num.max(top, s.segment(i).last) }
+        for one_in in [1u64, 2, 7, 90] {
+            let docs: Vec<u32> = [d for d in 0..top + 3 if r.below(one_in) == 0]
+            for mixed in [false, true] {
+                if mixed && docs.len() > 1 { for i in 0..docs.len() { let j = r.below(docs.len()); let x = docs[i]; docs[i] = docs[j]; docs[j] = x } }
+                let alone: Vec<(u64, u32)> = []
+                for d in docs { if s.place(d) is .Some(p) { alone.push((p.piece, p.local)) } }
+                assert [(x.piece, x.local) for x in s.state.rows_of(docs)] == alone
+            }
+        }
+    }
+}
+
+test "the places to look at are in different pages and none is outside" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let (from, size, clock) = (r.below(1 << 40), 1 + r.below(1 << (1 + r.below(34))), r.below(1 << 60))
+        let seen: Vec<u64> = []
+        for k in 0..SAMPLES {
+            let at = look_at(clock, k, from, from + size)
+            assert at >= from && at < from + size
+            if size >= SAMPLES << 12 { assert !seen.contains(at >> 12) }
+            seen.push(at >> 12)
+        }
+    }
+}
+
+test "a search that found many of its pages missing asks for rows without a look at some first" (seed: u64) {
+    if !std.os.linux() { return }
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hints = std.sync.Channel.new<Upcoming>(8)
+        defer std.sync.Channel.release(move hints)
+        let opened = Store.open("db")?
+        let store = Store.hinting(move opened, hints.sink())
+        defer Store.close(move store)
+        let b = Batch.new()
+        for i in 0..2000 { b.put("{\"id\":$i,\"title\":\"${if r.below(3) == 0 { "often" } else { "seldom" }} ${if r.below(9) == 0 { "" } else { "word" }}\"}") }
+        let _ = store.write(b, 8 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        s.learn(Ahead { cold: true, empty: true })
+        let (p, none) = (s.postings("often"), s.postings("none"))
+        let all: Vec<u32> = []
+        p.ids(s, Window.new(0), mut all)
+        // Every page is in memory, and it asks all the same.
+        assert p.expect_counts(s, 0) == WINDOWS_AHEAD
+        let h: Upcoming = hints.recv()?
+        assert h.rows is .Counts && h.docs == p.one_of_each_block(s, 0, 65536)
+        assert p.expect(s, 0, [], false) != std.u64.MAX
+        let h: Upcoming = hints.recv()?
+        assert h.rows is .Ends && h.docs == all
+        // Only the chosen ones.
+        let bits: Vec<u64> = [r.next() for _ in 0..1024]
+        assert p.expect(s, 0, bits, false) == 1
+        let h: Upcoming = hints.recv()?
+        assert h.rows is .Ends && h.docs == [d for d in all if selected(bits, d.to_u64())]
+        assert s.expect_records(all)
+        let h: Upcoming = hints.recv()?
+        assert h.rows is .Records && h.docs == all
+        // Nothing for a word that no document has.
+        assert none.expect_counts(s, 0) == WINDOWS_AHEAD && none.expect(s, 0, [], true) != std.u64.MAX && hints.len() == 0
+    }
+}
+
+test "reads that are added in order are joined if they're at most a page apart, and none is lost" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (reads, each): (Vec<Read>, Vec<Read>) = ([], [])
+    for piece in 0..2 {
+        let at = r.below(5000)
+        for _ in 0..200 {
+            let end = at + 1 + r.below(300)
+            add_read(mut reads, piece, at, end)
+            each.push(Read { piece, start: at, end })
+            // Some begin within the last one, some right after it, and some at the border or beyond.
+            at = match r.below(4) { 0 => at, 1 => end + r.below(4000), 2 => end + 4095 + r.below(3), _ => end + r.below(20_000) }
+        }
+    }
+    assert reads.len() > 2 && reads.len() < each.len()
+    for i in 1..reads.len() { assert reads[i].piece != reads[i - 1].piece || reads[i].start > reads[i - 1].end + 4096 }
+    let k = 0u64
+    for i in 0..each.len() {
+        // It begins a new one exactly if it's in another piece or too far from all before.
+        while reads[k].piece != each[i].piece || reads[k].end < each[i].end { k += 1; assert reads[k].piece == each[i].piece && reads[k].start == each[i].start }
+        assert reads[k].start <= each[i].start
+    }
+    assert k + 1 == reads.len()
+}
+
+priv fn covered(reads: [Read], piece: u64, start: u64, end: u64) -> bool { reads.any({ x => x.piece == piece && x.start <= start && end <= x.end }) }
+
+test "what many rows need is listed together as completely as for each row alone, in few reads" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let fields = 1 + r.below(5)
+        for _ in 0..2 {
+            let b = Batch.new()
+            for id in 0..1500 + r.below(1000) {
+                let text = ["\"f$f\":\"${"word ".repeat(1 + r.below(if r.below(50) == 0 { 400 } else { 6 }))}\"" for f in 0..fields if f == 0 || r.below(3) > 0]
+                b.put("{\"id\":${r.next() >> 12},${std.text.join(text, ",")}}")
+            }
+            let _ = store.write(b, 64 << 20)?
+        }
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let one_in = 1 + r.below(30)
+        let rows: Vec<RowHint> = []
+        for i in 0..s.segments() { for local in 0..s.segment(i).docs { if r.below(one_in) == 0 { rows.push(RowHint { piece: i, local }) } } }
+        for wanted in [RowPart.Records, .Ends, .Counts] {
+            for part in [RecordPart.Spans, RecordPart.Header, RecordPart.Lengths, RecordPart.Data] {
+                if part is .Spans && wanted is .Records { continue }
+                let all = s.state.row_reads(rows, part, wanted)
+                for row in rows {
+                    for x in s.state.row_reads([row], part, wanted) { assert x.end <= x.start || covered(all, x.piece, x.start, x.end) }
+                    // Where the word counts are is asked for too.
+                    let seg = s.segment(row.piece)
+                    if seg.layout.columns != 0 && wanted is .Counts && part is .Lengths {
+                        let (from, to) = seg.rest_block(row.local)
+                        assert covered(all, row.piece, from, to)
+                    }
+                }
+                // For each segment two tables, whose pages lie next to each other unless the rows are few.
+                if !(part is .Data) && one_in < 10 { assert all.len() <= 8 * s.segments() }
+            }
+        }
     }
 }
