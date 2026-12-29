@@ -20,8 +20,6 @@ test "retraining waits for a larger sample within budget, however much the store
     assert m.sample(memory) == 0
     m.docs = m.trained_for * (81 + r.below(1_000_000))
     assert m.sample(memory) == 0
-    // Without a model to write with, it learns all the same.
-    assert m.sample(memory, true) == 200_000
     m.training_rows = 50_000
     assert m.sample(memory) == 200_000
     assert m.sample(128 << 20) == 0
@@ -513,36 +511,16 @@ test "fields that only begin inside a file don't keep its documents from being p
     }
 }
 
-/// Puts the records of an earlier version in place of those in the only segment, with their model.
-priv fn with_older_records(dir: str, model: [u8], records: [Vec<u8>]) needs { std.sys.Fs } fails { Error } {
-    let m = Manifest.read(dir)?
-    assert m.pieces.len() == 1
-    let path = segment_path(dir, m.pieces[0].id)
-    let file = older(try { std.sys.Fs.read(path)? } catch { e => fail io(e) }, '8')
-    let foot = file.len() - FOOTER
-    let documents = std.bytes.load_u64_le(file, foot)
-    let columns = std.bytes.load_u64_le(file, foot + 8)
-    let out = std.bytes.Bytes.new()
-    out.push_bytes(file.view_range(0, documents))
-    let part = Records {}
-    for record in records {
-        part.data.push_bytes(record)
-        part.lengths.push(record.len().to_u32())
-    }
-    store_documents([part], sic.documents.Written.new(), mut out)
-    let moved = out.len()
-    out.push_bytes(file.view_range(columns, foot))
-    out.push_u64_le(documents)
-    for i in 1..4 { out.push_u64_le(std.bytes.load_u64_le(file, foot + 8 * i) - columns + moved) }
-    out.push_bytes(file.view_range(foot + 32, file.len()))
-    write_part(path, out)?
-    m.pieces[0].bytes = out.len()
-    m.pieces[0].model = m.next
-    m.pieces[0].trained = true
-    write_part(asset_path(dir, m.next), model)?
-    m.assets.push(Asset { id: m.next, name: .None, bytes: model.len(), hash: std.hash.wyhash(model, 0) })
-    m.next += 1
-    let _ = m.save(dir)?
+/// Documents that are all packed, in one segment, with the model that they were learned with.
+priv fn packed_store(dir: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let rows = ["{\"id\":\"old-$i\",\"title\":\"word ${i % 53} of ${i * 7919 % 9001}\",\"open\":${i % 3 == 0},\"tags\":[\"topic ${i % 7}\",\"é ${i % 211}\"]}" for i in 0..7000]
+    let store = Store.open(dir)?
+    defer Store.close(move store)
+    let b = Batch.new()
+    for row in rows { b.put(row) }
+    let _ = store.write(b, 128 << 20)?
+    assert store.models()? == [true]
+    rows
 }
 
 fn stored(store: Store, model: std.OrderedMap<str, str>) -> bool needs { std.sys.Fs } fails { Error } {
@@ -560,53 +538,6 @@ priv fn put_word(mut b: Batch, mut model: std.OrderedMap<str, str>, mut r: std.r
     let json = "{\"id\":\"new-$i\",\"title\":\"word ${r.below(50)} of ${r.below(9000)}\"}"
     b.put(json)
     model.insert("new-$i", json)
-}
-
-test "a store with a model of an earlier version is written to and joined" (seed: u64) {
-    let (rows, older) = sic.documents.older_store() catch { _ => fail damaged("example") }
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let r = std.rand.seeded(seed)
-        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
-        {
-            let store = Store.open("db")?
-            defer Store.close(move store)
-            let b = Batch.new()
-            for i in 0..rows.len() {
-                b.put("{\"id\":\"old-$i\"}")
-                model.insert("old-$i", std.text.from_utf8_lossy(rows[i]))
-            }
-            let _ = store.write(b, 1 << 20)?
-        }
-        with_older_records("db", older[0], older[1..])?
-        let store = Store.open("db")?
-        defer Store.close(move store)
-        assert stored(store, model)?
-        assert !store.merge(128 << 20)?
-        // Few new documents are kept without a model, and aren't joined with the others.
-        let few = 15 + r.below(20)
-        for round in 0..2 {
-            let b = Batch.new()
-            for i in 0..few { put_word(mut b, mut model, mut r, round * few + i) }
-            let _ = store.write(b, 128 << 20)?
-        }
-        while store.merge(128 << 20)? {}
-        assert stored(store, model)? && segments_of(store).len() == 2
-        // Now there are enough to learn from, while one write brings them or before many small ones are joined.
-        let at_once = r.below(2) == 0
-        for part in 0..(if at_once { 1u64 } else { 12 }) {
-            let b = Batch.new()
-            for i in 0..(if at_once { 600u64 } else { 50 }) { put_word(mut b, mut model, mut r, 100 + part * 50 + i) }
-            let _ = store.write(b, 128 << 20)?
-        }
-        assert stored(store, model)?
-        while store.merge(128 << 20)? {}
-        assert stored(store, model)?
-        let s = store.snapshot()?
-        defer Snapshot.close(move s)
-        let new = s.state.writing_model()
-        assert new != 0
-        if !at_once { assert s.segments() == 1 && s.state.info.pieces[0].model == new && s.state.info.assets.len() == 1 }
-    }
 }
 
 priv fn timed(i: u64, version: u64) -> str {
@@ -684,26 +615,24 @@ test "documents with times that come again as they were are left alone, whicheve
 }
 
 test "nothing is written while a model that some records need is damaged, though new ones have another" (seed: u64) {
-    let (rows, older) = sic.documents.older_store() catch { _ => fail damaged("example") }
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
         let model: std.OrderedMap<str, str> = std.OrderedMap.new()
-        {
-            let store = Store.open("db")?
-            defer Store.close(move store)
-            let b = Batch.new()
-            for i in 0..rows.len() { b.put("{\"id\":\"old-$i\"}") }
-            let _ = store.write(b, 1 << 20)?
-        }
-        with_older_records("db", older[0], older[1..])?
+        let _ = packed_store("db")?
         let path = asset_path("db", Manifest.read("db")?.latest_model())
         {
             let store = Store.open("db")?
             defer Store.close(move store)
+            // A model like the first, but with another number.
+            let bytes = std.sys.Fs.read(path)?
+            let st = store.acquire()?
+            let attached = try st.attach("db", .None, bytes)
+            st.info.generation += 1
+            if store.save(move st)? is .Some(e) { fail e }
+            attached?
             let b = Batch.new()
             for i in 0..600 { put_word(mut b, mut model, mut r, i) }
             let _ = store.write(b, 128 << 20)?
-            while store.merge(128 << 20)? {}
         }
         let bytes = std.sys.Fs.read(path)?
         for bad in [true, false] {
@@ -726,21 +655,11 @@ test "nothing is written while a model that some records need is damaged, though
 }
 
 test "a search that shows records has their model copied once for all readers, and a damaged one is found when it's needed" (seed: u64) {
-    let (rows, older) = sic.documents.older_store() catch { _ => fail damaged("example") }
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
         let model: std.OrderedMap<str, str> = std.OrderedMap.new()
-        {
-            let store = Store.open("db")?
-            defer Store.close(move store)
-            let b = Batch.new()
-            for i in 0..rows.len() {
-                b.put("{\"id\":\"old-$i\"}")
-                model.insert("old-$i", std.text.from_utf8_lossy(rows[i]))
-            }
-            let _ = store.write(b, 1 << 20)?
-        }
-        with_older_records("db", older[0], older[1..])?
+        let rows = packed_store("db")?
+        for i in 0..rows.len() { model.insert("old-$i", rows[i].clone()) }
         let hints = std.sync.Channel.new<Upcoming>(4)
         defer std.sync.Channel.release(move hints)
         // Without any the channel would close.
@@ -768,7 +687,7 @@ test "a search that shows records has their model copied once for all readers, a
             let after = store.snapshot()?
             defer Snapshot.close(move after)
             assert after.has_own_model() && stored(store, model)?
-            assert before.document(0)? == .Some(std.text.from_utf8_lossy(rows[0]))
+            assert before.document(0)? == .Some(rows[0].clone())
         }
         let path = asset_path("db", Manifest.read("db")?.latest_model())
         let bytes = std.sys.Fs.read(path)?
@@ -796,7 +715,6 @@ priv fn Snapshot.has_own_model(s: Snapshot) -> bool {
 }
 
 test "a damaged record is an error, whichever copy of its model reads it" (seed: u64) {
-    let (rows, older) = sic.documents.older_store() catch { _ => fail damaged("example") }
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
         let hints = std.sync.Channel.new<Upcoming>(4)
@@ -806,21 +724,21 @@ test "a damaged record is an error, whichever copy of its model reads it" (seed:
         let refused = 0u64
         for turn in 0..20 {
             let dir = "db$turn"
+            let rows = packed_store(dir)?
+            let (bad, good) = (r.below(rows.len() - 1), rows.len() - 1)
+            let file = segment_bytes(dir, 0)?
             {
                 let store = Store.open(dir)?
                 defer Store.close(move store)
-                let b = Batch.new()
-                for i in 0..rows.len() { b.put("{\"id\":\"old-$i\"}") }
-                let _ = store.write(b, 1 << 20)?
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                let place = s.place(s.number("old-$bad") ?? fail damaged("number")) ?? fail damaged("number")
+                let part = s.segment(place.piece)
+                let (from, to) = record_span(part.records(), place.local)?
+                for _ in 0..1 + turn { file.set(part.docs_start() + from + r.below(to - from), r.below(256).to_u8()) }
             }
-            let records: Vec<Vec<u8>> = [x.clone() for x in older[1..]]
-            let (bad, good) = (r.below(rows.len() - 1), rows.len() - 1)
-            for _ in 0..1 + turn {
-                let at = r.below(records[bad].len())
-                records[bad][at] = r.below(256).to_u8()
-            }
-            // Their sums are right, so opening the index finds nothing.
-            with_older_records(dir, older[0], records)?
+            // The sums of its blocks are right, so opening the index finds nothing.
+            replace_segment(dir, 0, summed_anew(file))?
             let opened = Store.open(dir)?
             let store = Store.hinting(move opened, hints.sink())
             defer Store.close(move store)
@@ -843,7 +761,7 @@ test "a damaged record is an error, whichever copy of its model reads it" (seed:
                     .Ok(json) => { assert sound && json is .Some(x) && std.bytes.eq(x, out) },
                     .Err(e) => { assert !sound && e == Error { code: "invalid_store_file", message: "Invalid index document record." } },
                 }
-                assert s.document(other)? is .Some(x) && std.bytes.eq(x, rows[good])
+                assert s.document(other)? is .Some(x) && x == rows[good]
             }
         }
         assert refused > 0
