@@ -1037,6 +1037,97 @@ priv fn ranges_in(src: [u8], mut at: u64, step: u64, most: u64) -> Vec<(u64, u64
 priv const ROUND: u64 = 1 << 20
 priv const SHOWN: u64 = 128
 
+// How the lines of a file are prepared. Reading a stored document up to its first change costs less than writing the new one,
+// which a changed one needs anyway. So if at least half of a round's documents have changed, the next round's are written and
+// their records compared. Such rounds are short, and so is the first, for a file can begin with others than it goes on with.
+priv struct Pace {
+    partial: bool
+    /// Whether a document that isn't there yet is kept as it's sent.
+    direct: bool
+    either: bool
+    write: bool = false
+    brief: bool
+}
+
+priv fn Writer.pace(w: Writer, st: Generation, partial: bool, create: bool) -> Pace {
+    let direct = create && !w.fill && w.validators.is_empty()
+    let either = direct && !partial && st.info.settings.embedders == "{}"
+    Pace { partial, direct, either, brief: either }
+}
+
+// Prepares the next round of lines from `at` on.
+priv fn Writer.round(w: Writer, st: Generation, src: [u8], mut at: u64, p: Pace) -> Vec<Prepared> needs { std.tasks.Tasks } {
+    let workers = std.tasks.Tasks.width()
+    let merges = p.partial && !w.fill && w.validators.is_empty() && !(w.sparse && st.info.names.contains("_vectors"))
+    let room = if merges { w.budget / workers } else { 0u64 }
+    // A short partial line can make a long document, so they're taken in rounds of a few.
+    let step = if p.partial { 32768u64 } else { std.num.max(65536u64, src.len() / workers) }
+    if p.brief { step = std.num.max(65536u64, ROUND / workers) }
+    let ranges = ranges_in(src, mut at, step, if p.partial { workers } else if p.brief { (ROUND + step - 1) / step } else { std.u64.MAX })
+    let renews: Option<u64> = if merges && w.can_renew() { .Some(w.renewing.room) } else { .None }
+    std.tasks.par_map_dynamic(ranges, 1, { r =>
+        prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, p.direct, p.partial, room, p.write, w.symbols, renews)
+    })
+}
+
+// Goes by what a round has shown.
+priv fn Writer.adjust(mut w: Writer, st: Generation, mut p: Pace, round: [Prepared], path: str) needs { Files } fails { Error } {
+    let (found, changed) = (0u64, 0u64)
+    for block in round { for equal in block.same { if equal is .Some(x) { found += 1; if !x { changed += 1 } } } }
+    if p.either && found >= SHOWN { p.write = changed * 2 >= found }
+    if p.write { w.symbols.prepare(st.model()?, Files.size(path)?) }
+    p.brief = p.write
+}
+
+// Takes in the documents of a round. `checked` is how many segments there were when it was prepared.
+priv fn Writer.place(mut w: Writer, mut st: Generation, store: Store, move round: Vec<Prepared>, src: [u8], checked: u64, p: Pace, create: bool, first_piece: u64,
+    ops: [Operation], complete: [Pending] -> Result<Vec<Option<str>>, Error>) -> u64 needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let doc = std.json.Doc.new()
+    let count: u64 = 0
+    for block in move round {
+        store.check(w.stops)?
+        let Prepared { keys, lines, places, same, written, records, renewals } = move block
+        let i = 0u64
+        for item in move lines {
+            let (from, json, order) = move item
+            let hint = Hint { checked, found: places[i], same: same[i] }
+            if std.mem.replace(mut renewals[i], .None) is .Some(x) {
+                let a = w.assign(mut st, keys[i], hint)?
+                // Not if an earlier line wrote the document anew.
+                if a.live && a.disk is .Some(d) && d.piece < w.origin && w.can_renew() {
+                    if w.first(a, first_piece) { count += 1 }
+                    w.renew(a.number, d, move x)
+                    i += 1
+                    continue
+                }
+            }
+            let ready = !json.is_empty()
+            if ready {
+                let a = w.assign(mut st, keys[i], hint)?
+                // An earlier line may have changed what this one was merged into.
+                ready = !p.partial || (a.same.is_some() && w.renewals.find(a.number) is .None) || (a.pending is .None && a.disk is .None)
+                if ready {
+                    let key = std.mem.replace(mut keys[i], "")
+                    let rows = w.pending.rows.len()
+                    if w.accept(mut st, a, move key, .Ready { json, order }, first_piece)? { count += 1 }
+                    if records[i] != 0 && w.pending.rows.len() > rows {
+                        w.pending.rows[rows].text.keep(mut w.pending.written, written, records[i])
+                    }
+                }
+            }
+            if !ready {
+                let pos = from
+                let line = next_line(src, mut pos) ?? fail damaged("line")
+                input_object(mut doc, line)?
+                if w.put(mut st, doc.root(), p.partial, create, first_piece, if keys[i].is_empty() { Hint {} } else { hint })? { count += 1 }
+            }
+            i += 1
+            if w.full() { w.flush(mut st, store, ops, complete)? }
+        }
+    }
+    count
+}
+
 priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input: Input, partial: bool, create: bool, ops: [Operation],
     complete: [Pending] -> Result<Vec<Option<str>>, Error>)
     -> u64 needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -1044,22 +1135,13 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input:
     w.kept.clear()
     let doc = std.json.Doc.new()
     let count: u64 = 0
-    let workers = std.tasks.Tasks.width()
-    // Whether a document that isn't there yet is kept as it's sent.
-    let direct = create && !w.fill && w.validators.is_empty()
-    if direct { count = w.append_runs(mut st, store, mut input)? }
-    // A short partial line can make a long document, so they're taken in rounds of a few.
-    let (least, share) = if partial { (32768u64, 32768u64) } else { (262144u64, 65536u64) }
-    // Reading a stored document up to its first change costs less than writing the new one, which a changed one needs
-    // anyway. So if at least half of a round's documents have changed, the next round's are written and their records
-    // compared. Such rounds are short, and so is the first, for a file can begin with others than it goes on with.
-    let write = false
-    let either = direct && !partial && st.info.settings.embedders == "{}"
-    let brief = either
+    let pace = w.pace(st, partial, create)
+    if pace.direct { count = w.append_runs(mut st, store, mut input)? }
+    let least = if partial { 32768u64 } else { 262144u64 }
     loop {
         let at: u64 = 0
         let src = input.lines()
-        let bulk = (workers > 1 && direct) || !st.info.pieces.is_empty()
+        let bulk = (std.tasks.Tasks.width() > 1 && pace.direct) || !st.info.pieces.is_empty()
         while !bulk || count < 16 || at + least > src.len() {
             let .Some(line) = next_line(src, mut at) else { break }
             store.check(w.stops)?
@@ -1068,62 +1150,10 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input:
             if w.full() { w.flush(mut st, store, ops, complete)? }
         }
         while at < src.len() {
-            let merges = partial && !w.fill && w.validators.is_empty() && !(w.sparse && st.info.names.contains("_vectors"))
-            let room = if merges { w.budget / workers } else { 0u64 }
-            let step = if partial { share } else { std.num.max(share, src.len() / workers) }
-            if brief { step = std.num.max(65536u64, ROUND / workers) }
-            let ranges = ranges_in(src, mut at, step, if partial { workers } else if brief { (ROUND + step - 1) / step } else { std.u64.MAX })
             let checked = st.info.pieces.len()
-            let renews: Option<u64> = if merges && w.can_renew() { .Some(w.renewing.room) } else { .None }
-            let blocks = std.tasks.par_map_dynamic(ranges, 1, { r =>
-                prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, direct, partial, room, write, w.symbols, renews)
-            })
-            let (found, changed) = (0u64, 0u64)
-            for block in move blocks {
-                store.check(w.stops)?
-                let Prepared { keys, lines, places, same, written, records, renewals } = move block
-                for equal in same { if equal is .Some(x) { found += 1; if !x { changed += 1 } } }
-                let i = 0u64
-                for item in move lines {
-                    let (from, json, order) = move item
-                    let hint = Hint { checked, found: places[i], same: same[i] }
-                    if std.mem.replace(mut renewals[i], .None) is .Some(x) {
-                        let a = w.assign(mut st, keys[i], hint)?
-                        // Not if an earlier line wrote the document anew.
-                        if a.live && a.disk is .Some(p) && p.piece < w.origin && w.can_renew() {
-                            if w.first(a, first_piece) { count += 1 }
-                            w.renew(a.number, p, move x)
-                            i += 1
-                            continue
-                        }
-                    }
-                    let ready = !json.is_empty()
-                    if ready {
-                        let a = w.assign(mut st, keys[i], hint)?
-                        // An earlier line may have changed what this one was merged into.
-                        ready = !partial || (a.same.is_some() && w.renewals.find(a.number) is .None) || (a.pending is .None && a.disk is .None)
-                        if ready {
-                            let key = std.mem.replace(mut keys[i], "")
-                            let rows = w.pending.rows.len()
-                            if w.accept(mut st, a, move key, .Ready { json, order }, first_piece)? { count += 1 }
-                            if records[i] != 0 && w.pending.rows.len() > rows {
-                                w.pending.rows[rows].text.keep(mut w.pending.written, written, records[i])
-                            }
-                        }
-                    }
-                    if !ready {
-                        let pos = from
-                        let line = next_line(src, mut pos) ?? fail damaged("line")
-                        input_object(mut doc, line)?
-                        if w.put(mut st, doc.root(), partial, create, first_piece, if keys[i].is_empty() { Hint {} } else { hint })? { count += 1 }
-                    }
-                    i += 1
-                    if w.full() { w.flush(mut st, store, ops, complete)? }
-                }
-            }
-            if either && found >= SHOWN { write = changed * 2 >= found }
-            if write { w.symbols.prepare(st.model()?, Files.size(input.path)?) }
-            brief = write
+            let round = w.round(st, src, mut at, pace)
+            w.adjust(st, mut pace, round, input.path)?
+            count += w.place(mut st, store, move round, src, checked, pace, create, first_piece, ops, complete)?
         }
         if !input.read(w.budget)? { break }
     }
