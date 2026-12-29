@@ -125,8 +125,11 @@ test "numbers that change without their documents survive joins, every power cut
         let whole: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
         let log: Vec<std.bytes.Bytes> = []
         let synced = 0u64
+        // Some systems have no file system in memory.
+        let in_memory = rng.below(3) > 0
         for _ in 0..16 {
             provide { std.sys.SimFs } {
+                if in_memory { std.sys.Fs.make_dir_all("/dev/shm")? }
                 let store = Store.open_logged("/data/db", log)?
                 defer Store.close(move store)
                 assert agrees(store, model)?
@@ -354,15 +357,17 @@ test "a document replaced or deleted after its number changed in the same batch 
         let store = Store.open_logged("db", [])?
         defer Store.close(move store)
         let b = Batch.new()
-        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
-        // So many that one change isn't worth new columns, and its document is written anew.
-        let docs = WORTH * std.tasks.Tasks.width() + 100
-        for id in 0..docs { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1}") }
+        // So many that one change of nine fields isn't worth new columns, and its document is written anew.
+        let docs = WORTH * std.tasks.Tasks.width() / 4 + 100
+        let names: Vec<str> = ["price"]
+        for i in 0..8 { names.push("stock$i") }
+        b.settings = .Some(Settings { searchable: ["text"], filterable: move names })
+        for id in 0..docs { b.put("{\"id\":$id,\"text\":\"red\",\"price\":1,${stocks(1)}}") }
         let _ = store.write(b, 256 << 20)?
         store.accept()
         for what in 0..4u64 {
             let c = Batch.new()
-            c.update("{\"id\":$what,\"price\":2}")
+            c.update("{\"id\":$what,\"price\":2,${stocks(2)}}")
             if what == 1 { c.put("{\"id\":1,\"text\":\"green\",\"price\":3}") }
             if what == 2 { c.delete("2") }
             if what == 3 { c.remove(numbers_of(store) { id => id == 3 }?) }
@@ -373,7 +378,7 @@ test "a document replaced or deleted after its number changed in the same batch 
         defer Snapshot.close(move s)
         assert s.state.info.assets.filter({ a => a.is_columns() }).is_empty()
         assert s.len() == docs - 2 && s.df("red") == docs - 3 && s.df("green") == 1 && s.number("2") is .None && s.number("3") is .None
-        for (id, wanted) in [("0", "{\"id\":0,\"text\":\"red\",\"price\":2}"), ("1", "{\"id\":1,\"text\":\"green\",\"price\":3}")] {
+        for (id, wanted) in [("0", "{\"id\":0,\"text\":\"red\",\"price\":2,${stocks(2)}}"), ("1", "{\"id\":1,\"text\":\"green\",\"price\":3}")] {
             let .Some(n) = s.number(id) else { fail damaged("number") }
             assert s.document(n)? == .Some(wanted.clone())
         }
@@ -814,6 +819,8 @@ test "new columns that go bad after they were compared are compared again by the
             let _ = store.write(c, 256 << 20)?
             store.accept()
         }
+        // Before that they're only in memory.
+        store.settle()?
         let path = ""
         {
             let s = store.snapshot()?
@@ -914,4 +921,93 @@ test "small files that are read ahead change what they would one after the other
             if r.below(4) == 0 { let _ = store.merge(ROOM)? }
         }
     }
+}
+
+/// How many files a folder has whose names end like this.
+priv fn files_of(dir: str, end: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let all = std.sys.Fs.list(dir) catch { e => fail io(e) }
+    all.filter({ f => f.name.ends_with(end) }).len()
+}
+
+test "new columns stay in memory until a manifest names them, whoever searches meanwhile" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for in_memory in [true, false] { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        if in_memory { std.sys.Fs.make_dir_all("/dev/shm")? }
+        let model: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
+        let log: Vec<std.bytes.Bytes> = []
+        let store = Store.open_logged("/data/db", [])?
+        defer Store.close(move store)
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"], sortable: ["price"] })
+        for id in 0..50u64 {
+            let d = Shown { text: "red", tag: "", numbers: ["$id", "$id"] }
+            b.put(d.json(id))
+            model.insert(id, d)
+        }
+        let _ = store.write(b, ROOM)?
+        log.append_move(store.records())
+        store.accept()
+        // Somebody who began before the changes still sees the old numbers.
+        let first = store.snapshot()?
+        defer Snapshot.close(move first)
+        let old = model.clone()
+        // How many the manifest names.
+        let named = 0u64
+        for turn in 0..12 {
+            let c = Batch.new()
+            for _ in 0..1 + r.below(5) {
+                let (id, f) = (r.below(50), r.below(2))
+                let d: Shown = model.get_cloned(id) ?? fail damaged("model")
+                // Never one that it has had, for that wouldn't need a new column.
+                d.numbers[f] = "${1000 + turn * 1000 + r.below(900)}"
+                c.update("{\"id\":$id,\"${FIELDS[f]}\":${d.numbers[f]}}")
+                model.insert(id, d)
+            }
+            let _ = store.write(c, ROOM)?
+            log.append_move(store.records())
+            store.accept()
+            assert agrees(store, model)?
+            {
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert s.state.info.assets.any({ a => a.is_columns() }) && s.state.held.is_empty() != in_memory
+            }
+            // Nothing is left behind where they are, not even while they're there.
+            assert files_of("/data/db", ".part")? == if in_memory { named } else { named + 1 }
+            if in_memory { assert std.sys.Fs.list("/dev/shm")?.is_empty() }
+            let what = r.below(4)
+            // Only the log has them now.
+            if what == 0 { reopen(mut store, log)?; assert agrees(store, model)? }
+            if what == 1 {
+                store.settle()?
+                log.clear()
+                named = 1
+                assert files_of("/data/db", ".part")? == 1 && agrees(store, model)?
+                {
+                    let s = store.snapshot()?
+                    defer Snapshot.close(move s)
+                    assert s.state.held.is_empty()
+                }
+                reopen(mut store, [])?
+                assert agrees(store, model)?
+                // The next batch replaces what the manifest names, which stays until there's another.
+                let d = Batch.new()
+                d.update("{\"id\":1,\"price\":${1900 + turn * 1000}}")
+                let x: Shown = model.get_cloned(1) ?? fail damaged("model")
+                x.numbers[0] = "${1900 + turn * 1000}"
+                model.insert(1, x)
+                let _ = store.write(d, ROOM)?
+                log.append_move(store.records())
+                store.accept()
+                assert files_of("/data/db", ".part")? == if in_memory { 1u64 } else { 2 } && agrees(store, model)?
+                store.settle()?
+                log.clear()
+                assert files_of("/data/db", ".part")? == 1
+            }
+        }
+        for (id, d) in old.entries() {
+            let .Some(n) = first.number("$id") else { fail damaged("number") }
+            assert first.document(n)? == .Some(d.json(id))
+        }
+    } }
 }
