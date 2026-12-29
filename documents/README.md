@@ -85,6 +85,9 @@ Nothing says how long the JSON is until it has been read. The coder begins with
 the lowest 16 bits of the length in its state, so the reader has to end up with
 them. JSON that wouldn't get shorter is stored as it is, with a zero byte after
 it, which no compressed body ends with.
+So is an object whose top-level names, in their order, no object of the sample
+had, or only one: the first symbol has to be the shape of the whole, as
+readers find the fields by it.
 
 Without a model the first four bytes give the uncompressed size, as with
 SICDOCB. A body as long as that size is the JSON.
