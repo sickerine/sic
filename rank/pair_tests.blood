@@ -31,7 +31,7 @@ test "a full tie can need both a join and an edit to finish the page" (seed: u64
             let q = Query { q: text.clone(), offset: seed % 4, limit: 5 }
             let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
             let parsed = parse(s.tokenizer, q, settings)
-            let .Some(answer) = quick(s, settings, q, parsed, 4, settings.begin(), mut Given {}) else { assert false; continue }
+            let .Some(answer) = quick(s, settings, q, parsed, 4, settings.begin(), mut Given {}, nobody) else { assert false; continue }
             assert std.json.encode(answer) == std.json.encode(expected)
             // When a page needs a shorter path too, the full tie alone is insufficient.
             q.limit = n + 19
@@ -662,7 +662,7 @@ test "an overflowing edit tie keeps the words that took each edit" (seed: u64) {
             let q = Query { q: text.clone(), limit: 5, offset: seed % 4, strategy: ["last", "all", "frequency"][seed % 3].clone() }
             let parsed = parse(s.tokenizer, q, settings)
             let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
-            let .Some(answer) = quick(s, settings, q, parsed, 4, settings.begin(), mut Given {}) else { assert false; continue }
+            let .Some(answer) = quick(s, settings, q, parsed, 4, settings.begin(), mut Given {}, nobody) else { assert false; continue }
             assert std.json.encode(answer) == std.json.encode(expected)
         }
         // Moving exactness ahead of proximity leaves the two edit
@@ -843,7 +843,7 @@ test "a page of neighbours in the best field is the same as after reading everyt
                 if !sort.is_empty() { q.sort = [sort.clone()] }
                 if r.below(2) == 0 { q.strategy = "all" }
                 let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
-                let .Some(answer) = quick(s, settings, q, parse(s.tokenizer, q, settings), 4, settings.begin(), mut Given {}) else { assert false; continue }
+                let .Some(answer) = quick(s, settings, q, parse(s.tokenizer, q, settings), 4, settings.begin(), mut Given {}, nobody) else { assert false; continue }
                 assert std.json.encode(answer) == std.json.encode(expected)
             }
         }
@@ -943,6 +943,95 @@ test "common words in pairs and in quotes rank the same as after reading every r
             if r.below(2) == 0 { q.strategy = "all" }
             let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
             assert std.json.encode(run(s, settings, q, 4)) == std.json.encode(expected)
+        }
+    }
+}
+
+test "words side by side are told from words 64 places further on" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["body"] })
+        let r = std.rand.seeded(seed)
+        // Long enough for every place modulo 64 to have each of the words.
+        let texts: Vec<Vec<str>> = []
+        for i in 0..400 {
+            let text: Vec<str> = []
+            for _ in 0..3 + r.below(300) {
+                let word = ["sun", "moon", "sea", "x", "y", "z"][r.below(6)]
+                // Some have a pair only by chance, some never.
+                if i % 3 == 0 && !text.is_empty() && (text[text.len() - 1] == "sun" && word == "moon" || text[text.len() - 1] == "moon" && word == "sea") { continue }
+                text.push(word.clone())
+            }
+            batch.put("{\"id\":$i,\"body\":\"${std.text.join(text, " ")}\"}")
+            texts.push(text)
+        }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        let w = sic.index.Window.new(0)
+        for words in [["sun", "moon"].to_vec(), ["sun", "moon", "sea"].to_vec()] {
+            let p = prepared(s, settings, parse(Source.splitter(s), Query { q: "${std.text.join(words, " ")} " }, settings), Plan {}, true)
+            p.complete(snapshot)
+            // Joined words, which nothing has here, are left out before a page is filled too.
+            p.terms.retain { t => !t.forms.is_empty() }
+            assert p.terms.len() == words.len() && p.terms.all({ t => t.size == 1 && t.forms.len() == 1 })
+            let all = Vec.filled<u64>(1024, 0)
+            for i in 0..texts.len() { if words.all({ word => texts[i].any({ x => x == word }) }) { all[i >> 6] |= 1u64 << (i & 63) } }
+            let rows = Places.of(snapshot)
+            assert rows.read(p, snapshot, w, all, true, GAP) { => false }
+            let found = rows.adjacent(p, all, GAP, words.len())
+            for i in 0..texts.len() {
+                let near = true
+                for n in 1..words.len() {
+                    let some = false
+                    for at in 1..texts[i].len() { if texts[i][at - 1] == words[n - 1] && texts[i][at] == words[n] { some = true } }
+                    if !some { near = false }
+                }
+                assert (found[i >> 6] >> (i & 63) & 1 == 1) == near
+            }
+        }
+    }
+}
+
+test "a page that few neighbours in several windows fill, or don't, is the same as after reading everything" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        let records: Vec<Record> = []
+        let rare = [300u64, 1000, 3000][r.below(3)]
+        // In some they're all at the start, so that more of them are expected than there are.
+        let end = if r.below(3) == 0 { 65536u64 } else { 150000 }
+        let apart = ["sun x moon x sea", "sea moon sun", "sun moon x sea", "moon sea x sun", "sun x x moon sea"]
+        for i in 0..150000 {
+            let text = if i < end && r.below(rare) == 0 { "sun moon sea" } else { apart[r.below(apart.len)].clone() }
+            let (title, body) = match r.below(8) { 0 => (text.clone(), ""), 1 => ("sun", text.clone()), 2 => ("x y", "sea"), _ => ("", text.clone()) }
+            records.push(Record { title: title.clone(), body: body.clone(), price: r.below(4).to_f64() })
+            batch.put("{\"id\":$i,\"title\":\"$title\",\"body\":\"$body\"}")
+        }
+        let _ = store.write(batch, 64 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let columns = Memory.new(records, settings)
+        let s: Reader<Memory> = Reader { snapshot, tokenizer: settings.splitter(), columns }
+        let searches = std.sync.Atomic.new(1u64)
+        for _ in 0..3 {
+            let q = Query { q: ["sun moon sea ", "sun moon sea ", "sun moon "][r.below(3)].clone(), offset: r.below(120), limit: 1 + r.below(40) }
+            if r.below(2) == 0 { q.sort = [if r.below(2) == 0 { "price:asc" } else { "price:desc" }] }
+            if r.below(2) == 0 { q.strategy = "all" }
+            let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+            assert std.json.encode(run(s, settings, q, 4)) == std.json.encode(expected)
+            // Several threads put some off too, and so does the one that they help.
+            let from = 1 + r.below(2)
+            let got = run_helped(s, settings, q, 4) { x => if x.from < from { return .None }; .Some(x.spread(searches, 1 + r.below(3), 1)) }
+            assert std.json.encode(got) == std.json.encode(expected)
         }
     }
 }

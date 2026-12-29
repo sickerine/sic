@@ -54,6 +54,111 @@ test "a store learns again once it could sample four times as many rows" (seed: 
     }
 }
 
+test "documents from before there was a model are packed once there is one, also if nothing is left to join" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        // None of these writes is large enough to learn from.
+        let sent: Vec<str> = []
+        while sent.len() < 20_000 + r.below(500) {
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: [] })
+            for _ in 0..500 {
+                sent.push("{\"id\":${sent.len()},\"text\":\"${std.text.repeat("word ${r.below(1000)} ", 5)}\"}")
+                b.put(sent[sent.len() - 1])
+            }
+            let _ = store.write(b, 128 << 20)?
+            // The small joins between them learn nothing.
+            while store.merge_with_room(16 << 20, std.sync.WaitFlag.new(), { _ => true }, false, false)? {}
+        }
+        let before = {
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.state.info.pieces.all({ p => p.model == 0 })
+            s.bytes()
+        }
+        while store.merge(1 << 30)? {}
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.state.info.pieces.all({ p => p.model != 0 }) && s.unmerged(1 << 30) == 0 && s.bytes() < before / 2
+        for i in 0..sent.len() { assert s.document(i.to_u32())? == .Some(sent[i].clone()) }
+    }
+}
+
+// A store whose first segment came before its model, and has too many documents to be joined with the other.
+priv fn with_a_plain_one(mut r: std.rand.Rng) -> Store needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store = Store.open("db")?
+    errdefer Store.close(move store)
+    let (plain, learned) = (Batch.new(), Batch.new())
+    plain.settings = .Some(Settings { searchable: [] })
+    for i in 0..10_000 { plain.put("{\"id\":$i,\"n\":${r.below(9)}}") }
+    for i in 10_000..10_600 { learned.put("{\"id\":$i,\"text\":\"${std.text.repeat("word ${r.below(1000)} ", 100)}\"}") }
+    let _ = store.write(plain, 128 << 20)?
+    let _ = store.write(learned, 128 << 20)?
+    assert store.models()? == [false, true]
+    store
+}
+
+// Whether each segment was written with a model.
+priv fn Store.models(s: Store) -> Vec<bool> needs { std.sys.Fs } fails { Error } {
+    let now = s.snapshot()?
+    defer Snapshot.close(move now)
+    [p.model != 0 for p in now.state.info.pieces]
+}
+
+test "a plain segment that's damaged is tried once, and then left alone" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let at = {
+            let store = with_a_plain_one(mut r)?
+            defer Store.close(move store)
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let sections = s.state.files[0].sections
+            r.range_u64(sections.records, sections.table)
+        }
+        let bad = std.sys.Fs.read("db/1.seg")?
+        bad[at] ^= 1u8 << r.below(8).to_u8()
+        std.sys.Fs.write("db/1.seg", bad)?
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let failed = 0u64
+        for _ in 0..5 {
+            match try store.merge(1 << 30) {
+                .Ok(more) => { assert !more },
+                .Err(e) => { assert e.message.contains("segment 1 at byte"); failed += 1 },
+            }
+        }
+        assert failed == 1 && store.models()? == [false, true]
+    }
+}
+
+test "a plain segment is only packed with the memory that this takes" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = with_a_plain_one(mut r)?
+        defer Store.close(move store)
+        // 35 bytes for each document's words alone.
+        while store.merge(300_000 + r.below(50_000))? {}
+        assert store.models()? == [false, true]
+        while store.merge(1 << 20)? {}
+        assert store.models()? == [true, true]
+    }
+}
+
+test "a plain segment isn't packed between batches" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = with_a_plain_one(mut r)?
+        defer Store.close(move store)
+        while store.merge_with_room(1 << 30, std.sync.WaitFlag.new(), { _ => true }, false, false)? {}
+        assert store.models()? == [false, true]
+        while store.merge(1 << 30)? {}
+        assert store.models()? == [true, true]
+    }
+}
+
 test "a store that's sorted learns from all of it which values repeat" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
@@ -250,6 +355,54 @@ test "a large file takes as little room whatever the order of its fields" (seed:
             sizes.push(s.bytes())
         }
         assert sizes[1] < json.len() / 2 && sizes[1] * 20 < sizes[0] * 21
+    }
+}
+
+test "fields that only begin inside a file don't keep its documents from being packed, and come back in the order of the file" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        // Of a file that fits in a run and of a larger one the model learns from a part. The fields begin behind what comes
+        // first in it, each with a chance of its own. In the larger file that's often further on than what's read at once.
+        for (size, start) in [(3u64 << 20, 4600 + r.below(1000)), (5u64 << 20, 60 + r.below(7000))] {
+            let chances = [2 + r.below(9) for _ in 0..5]
+            let (json, lines): (str, Vec<Vec<(str, str)>>) = ("", [])
+            // The names in the order in which the file has them, after the key, and how many documents have the same ones.
+            let order: Vec<str> = ["id"]
+            let sets: Map<u64, u64> = Map.new()
+            let own: Vec<u64> = []
+            while json.len() < size {
+                let i = lines.len()
+                let set = 0u64
+                let members: Vec<(str, str)> = [("id", "$i"), ("text", std.json.encode("word ${r.below(1000)} ".repeat(50)))]
+                for k in 0..5 { if i >= start && r.below(chances[k]) == 0 { set |= 1 << k; members.push(("field $k", "${r.below(1_000_000)}")) } }
+                r.shuffle(mut members)
+                for (name, _) in members { if !order.contains(name) { order.push(name.clone()) } }
+                let sent: Vec<str> = ["\"$name\":$value" for (name, value) in members]
+                json.push("{${std.text.join(sent, ",")}}\n")
+                sets.insert(set, (sets.get_cloned(set) ?? 0) + 1)
+                own.push(set)
+                lines.push(move members)
+            }
+            std.sys.write_text("input$size", json)?
+            let store = Store.open("db$size")?
+            defer Store.close(move store)
+            let load = Batch.new()
+            load.settings = .Some(Settings { searchable: [] })
+            load.primary = .Some("id")
+            load.load("input$size", false)
+            assert store.write(load, 64 << 20)?.documents == lines.len()
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            for i in 0..lines.len() {
+                let expected: Vec<str> = []
+                for name in order { for (own, value) in lines[i] { if own == name { expected.push("\"$name\":$value") } } }
+                assert s.document(i.to_u32())? == .Some("{${std.text.join(expected, ",")}}")
+                // The model may not have learned what hardly any have.
+                let p = s.place(i.to_u32()) ?? fail damaged("a document")
+                let (from, to) = record_span(s.segment(p.piece).records(), p.local)?
+                assert (sets.get_cloned(own[i]) ?? 0) < 40 || to - from < 400
+            }
+        }
     }
 }
 

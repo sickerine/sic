@@ -4,7 +4,7 @@ The program people run. It reads the options, takes requests, checks them the wa
 hands them to [`tasks`](../tasks/README.md) or, for searches, to `rank`, `filter`, `format` and `vector`.
 Nothing depends on this package, so it has no interface other than HTTP.
 
-    blood build --release sic.server.main -o sic
+    sh version.sh -- blood build --release sic.server.main -o sic
     ./sic --db-path data --http-addr 127.0.0.1:7700
 
 ## Starting
