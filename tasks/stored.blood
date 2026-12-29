@@ -121,7 +121,7 @@ priv fn Stored.advance(mut s: Stored, fd: std.os.Fd) -> bool needs { std.sys.Fs 
 }
 
 /// Adds up to `size` bytes of the documents in a file from `at` on, and none only at the end. It's quick if that's not before the last ones.
-fn Stored.read(mut s: Stored, path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+fn Stored.read(mut s: Stored, path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let fd = std.sys.Fs.open(path, .Read) catch { e => fail from_io(e) }
     defer std.sys.Fs.close_quiet(move fd)
     // A failed look ahead must leave the error for the task itself.
@@ -134,17 +134,38 @@ fn Stored.read(mut s: Stored, path: str, at: u64, size: u64, mut out: std.bytes.
     let done: u64 = 0
     while done < size {
         while at + done >= s.start + s.len { if s.len == 0 || !s.advance(fd)? { return done } }
-        if s.piece.is_empty() {
-            let packed: Vec<u8> = std.sys.Fs.read_exact_at(fd, s.at + PIECE_HEAD, s.size - PIECE_HEAD) catch { e => fail from_io(e) }
-            s.piece = std.compress.gzip.decompress(packed, s.len) catch { _ => fail damaged_documents() }
-            if s.piece.len() != s.len { fail damaged_documents() }
+        let start = s.start
+        let pieces: Vec<Vec<u8>> = if s.piece.is_empty() { s.unpack(fd, at + size)? } else { [std.mem.replace(mut s.piece, [])] }
+        for piece in pieces {
+            let from: u64 = at + done - start
+            let n: u64 = std.num.min(size - done, piece.len() - from)
+            out.push_bytes(piece[from..from + n])
+            done += n
+            start += piece.len()
         }
-        let from: u64 = at + done - s.start
-        let n: u64 = std.num.min(size - done, s.len - from)
-        out.push_bytes(s.piece[from..from + n])
-        done += n
+        // The next call can want the rest of the last one.
+        if s.len > 0 { s.piece = pieces.pop() ?? [] }
     }
     done
+}
+
+/// Unpacks the current piece and those behind it that are needed up to `end`, each on a thread of its own and never more than there are
+/// threads. The last of them is the current one afterwards.
+fn Stored.unpack(mut s: Stored, fd: std.os.Fd, end: u64) -> Vec<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let places: Vec<(u64, u64, u64)> = [(s.at, s.size, s.len)]
+    while places.len() < std.tasks.Tasks.width() && s.start + s.len < end && s.advance(fd)? { places.push((s.at, s.size, s.len)) }
+    let done = std.tasks.par_map_dynamic(places, 1, { p => try read_piece(fd, p.0, p.1, p.2) })
+    let pieces: Vec<Vec<u8>> = []
+    for x in move done { match move x { .Ok(piece) => pieces.push(move piece), .Err(e) => fail e } }
+    pieces
+}
+
+/// The documents in the piece that starts at `at`. Nothing of it can be used before its length and its sum are right.
+priv fn read_piece(fd: std.os.Fd, at: u64, size: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let packed: Vec<u8> = std.sys.Fs.read_exact_at(fd, at + PIECE_HEAD, size - PIECE_HEAD) catch { e => fail from_io(e) }
+    let piece: Vec<u8> = std.compress.gzip.decompress(packed, len) catch { _ => fail damaged_documents() }
+    if piece.len() != len { fail damaged_documents() }
+    piece
 }
 
 priv fn damaged_documents() -> Error { damaged_file("The documents of a task are damaged.") }
@@ -168,7 +189,7 @@ fn stored_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
 }
 
 /// All documents in such a file.
-pub fn stored_documents(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+pub fn stored_documents(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let (s, out) = (Stored {}, std.bytes.Bytes.new())
     let _ = s.read(path, 0, stored_size(path)?, mut out)?
     out
@@ -176,7 +197,7 @@ pub fn stored_documents(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails
 
 /// The documents of tasks, for an index to load. For those that the log has, `logged` tells the task by the path that a file
 /// would have.
-layer StoredFiles(read: Shared<Mutex<Stored>>, sampled: Shared<Mutex<Stored>>, queue: Shared<Mutex<Queue>>, logged: Map<str, u32>): sic.index.Files needs { std.sys.Fs } {
+layer StoredFiles(read: Shared<Mutex<Stored>>, sampled: Shared<Mutex<Stored>>, queue: Shared<Mutex<Queue>>, logged: Map<str, u32>): sic.index.Files needs { std.sys.Fs, std.tasks.Tasks } {
     fn size(path: str) -> u64 fails { sic.index.Error } {
         if logged.get_cloned(path) is .Some(uid) { return Shared.with_mutex(queue) { mut q => match q.find(uid) { .Some(i) => q.rows[i].body.to_u64(), .None => 0 } } }
         stored_size(path) catch { e => fail for_index(e) }
@@ -190,7 +211,7 @@ layer StoredFiles(read: Shared<Mutex<Stored>>, sampled: Shared<Mutex<Stored>>, q
 }
 
 priv fn Stored.read_any(mut s: Stored, queue: Shared<Mutex<Queue>>, logged: Map<str, u32>, path: str, at: u64, size: u64, mut out: std.bytes.Bytes) -> u64
-    needs { std.sys.Fs } fails { Error } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let .Some(uid) = logged.get_cloned(path) else { return s.read(path, at, size, mut out)? }
     if s.path != path {
         let body: std.bytes.Bytes = Shared.with_mutex(queue) { mut q => match q.find(uid) { .Some(i) => q.body(q.rows[i])?, .None => std.bytes.Bytes.new() } }

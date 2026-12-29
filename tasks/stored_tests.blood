@@ -1,7 +1,32 @@
 namespace sic.tasks
 
+/// Shares work among this many threads.
+priv layer Threads(n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { n }
+    ..
+}
+
+/// The documents of a packed file read one piece after the other, or none if it's damaged.
+priv fn one_by_one(file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < FILE_HEAD || file[..MARK.len()] != MARK { return .None }
+    let (out, at): (Vec<u8>, u64) = ([], FILE_HEAD)
+    while at < file.len() {
+        if at + PIECE_HEAD > file.len() { return .None }
+        let start = at + PIECE_HEAD
+        let end = start + std.bytes.load_u32_le(file, at).to_u64()
+        let len = std.bytes.load_u32_le(file, at + 4).to_u64()
+        if end > file.len() || len == 0 || len > STORED_PIECE { return .None }
+        let piece: Vec<u8> = std.compress.gzip.decompress(file[start..end], STORED_PIECE) catch { _ => return .None }
+        if piece.len() != len { return .None }
+        for b in piece { out.push(b) }
+        at = end
+    }
+    if out.len() != std.bytes.load_u64_le(file, 8) || file.len() != std.bytes.load_u64_le(file, 16) { return .None }
+    .Some(out)
+}
+
 test "packed documents read like others, in parts of any size, also when some are left out"(seed: u64) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Threads(1 + seed % 16) } {
         let r = std.rand.seeded(seed)
         let (plain, writer) = (std.bytes.Bytes.new(), PackedDocuments {})
         let fd = std.sys.Fs.open("packed", .Truncate)?
@@ -30,7 +55,7 @@ test "packed documents read like others, in parts of any size, also when some ar
             for _ in 0..200 {
                 // Sometimes from the front again.
                 if r.below(40) == 0 { at = 0 }
-                let size = r.below([100u64, 70_000, 3 << 20][r.below(3)]) + 1
+                let size = r.below([100u64, 70_000, 3 << 20, 20 << 20][r.below(4)]) + 1
                 let out = std.bytes.Bytes.new()
                 let n = s.read(path, at, size, mut out)?
                 assert out.view_of() == plain.view_range(at, at + n) && n == std.num.min(size, all - at)
@@ -42,6 +67,67 @@ test "packed documents read like others, in parts of any size, also when some ar
         let short = 1 + r.below(packed.len() - 1)
         std.sys.Fs.write("short", [b for b in packed[..short]])?
         assert (try stored_size("short")) is .Err(_)
+    }
+}
+
+test "damage anywhere in packed documents is found before anything wrong is handed over" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Threads(1 + seed % 16) } {
+        let r = std.rand.seeded(seed)
+        let writer = PackedDocuments {}
+        {
+            let fd = std.sys.Fs.open("packed", .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            for i in 0..2 + r.below(12) { let _ = writer.write(fd, std.bytes.of_str("{\"id\":$i,\"text\":\"${"x".repeat(r.below(40))}\"}\n"))? }
+            writer.finish(fd)?
+        }
+        let whole = std.sys.Fs.read("packed")?
+        let .Some(plain) = one_by_one(whole) else { fail damaged_documents() }
+        assert stored_documents("packed")?.view_of() == plain
+        // One wrong byte or a cut in each place. Other marks make other files.
+        for i in 0..2 * (whole.len() - MARK.len()) {
+            let at = MARK.len() + i / 2
+            let bytes: Vec<u8> = if i % 2 == 0 { whole.clone() } else { whole[..at].to_vec() }
+            if i % 2 == 0 { bytes[at] ^= 1 << r.below(8).to_u8() }
+            std.sys.Fs.write("damaged", bytes.clone())?
+            let wanted = one_by_one(bytes)
+            // At once, then in parts.
+            for most in [std.u64.MAX, 1 + r.below(200)] {
+                let (s, out) = (Stored {}, std.bytes.Bytes.new())
+                let end = 0u64
+                let read = try { loop {
+                    let n = s.read("damaged", end, std.num.min(most, 1 << 40), mut out)?
+                    if n == 0 { break }
+                    end += n
+                } }
+                match read {
+                    .Ok(_) => { assert wanted is .Some(w) && out.view_of() == w },
+                    .Err(e) => { assert wanted is .None && documents_damaged(e) && plain[..end] == out.view_range(0, end) },
+                }
+            }
+        }
+    }
+}
+
+test "no more pieces are unpacked at once than there are threads, and none that nobody asked for" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Threads(1 + seed % 16) } {
+        let r = std.rand.seeded(seed)
+        let count = 1 + r.below(40)
+        {
+            let fd = std.sys.Fs.open("packed", .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let writer = PackedDocuments {}
+            for i in 0..count { let _ = writer.write(fd, std.bytes.of_str("{\"id\":${100 + i}}\n"))? }
+            writer.finish(fd)?
+        }
+        let size = stored_size("packed")? / count
+        let end = 1 + r.below(size * count)
+        let fd = std.sys.Fs.open("packed", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (s, none) = (Stored {}, std.bytes.Bytes.new())
+        assert s.read("packed", 0, 0, mut none)? == 0
+        let pieces = s.unpack(fd, end)?
+        assert pieces.len() == std.num.min(std.tasks.Tasks.width(), (end + size - 1) / size)
+        for i in 0..pieces.len() { assert pieces[i] == std.bytes.of_str("{\"id\":${100 + i}}\n") }
     }
 }
 
@@ -179,7 +265,7 @@ test "damage to packed documents fails just their task" (seed: u64) {
 }
 
 test "the length of packed documents must fit their pieces" (seed: u64) {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let file = "packed"
         let line = "{\"id\":\"$seed\"}\n"
         pack_lines(file, std.bytes.of_str(line))?
