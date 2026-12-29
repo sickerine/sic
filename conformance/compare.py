@@ -26,13 +26,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cases
+import changes
 import nested
 from engine import Engine
 from score import WORK, program
 
 # What can't be the same twice, by where it is. The rest of an answer has to agree.
 TIMES = {"processingTimeMs", "enqueuedAt", "startedAt", "finishedAt", "duration", "createdAt", "updatedAt", "lastUpdate"}
-RANDOM = {"requestUid"}
 # Numbers of tasks differ from the first request on that only one of the two accepts.
 NUMBERS = {"taskUid", "batchUid", "uid", "from", "next", "total"}
 # How much room something takes is up to the program.
@@ -65,15 +65,29 @@ def hide(value, names):
     return value
 
 
+def search_ids(body):
+    """Number IDs by first use in this answer. Reuse and distinctness survive comparison."""
+    ids = {}
+    for part in [body, *(body.get("results") or [])]:
+        if not isinstance(part, dict):
+            continue
+        if isinstance(part.get("requestUid"), str):
+            part["requestUid"] = ids.setdefault(part["requestUid"], len(ids))
+        meta = part.get("metadata")
+        for item in meta if isinstance(meta, list) else [meta]:
+            if isinstance(item, dict) and isinstance(item.get("queryUid"), str):
+                item["queryUid"] = ids.setdefault(item["queryUid"], len(ids))
+
+
 def normal(path, body):
     """An answer without what may differ."""
     if not isinstance(body, dict):
         return body
     body = hide(body, TIMES)
     if path == "/multi-search" or path.endswith("/search"):
-        body = hide(body, RANDOM)
         if isinstance(body.get("results"), list):
-            body["results"] = [hide(part, TIMES | RANDOM) for part in body["results"]]
+            body["results"] = [hide(part, TIMES) for part in body["results"]]
+        search_ids(body)
         for part in [body, *(body.get("results") or [])]:
             if isinstance(part, dict) and "performanceDetails" in part:
                 part["performanceDetails"] = "<timings>"
@@ -146,9 +160,11 @@ class Side:
         if self.far:
             self.far.stop()
 
-    def send(self, method, path, body=None, kind="application/json"):
+    def send(self, method, path, body=None, kind="application/json", metadata=False):
         try:
             headers = {"Content-Type": kind} if body is not None and kind else {}
+            if metadata:
+                headers["Meili-Include-Metadata"] = "true"
             self.connection.request(method, path, body, headers)
             response = self.connection.getresponse()
             answer = response.read()
@@ -179,7 +195,7 @@ class Side:
         elif "text" in step:
             body = step["text"].encode("utf-8", "surrogatepass")
         started = time.monotonic()
-        answer = self.send(step["method"], path, body, step.get("type", "application/json"))
+        answer = self.send(step["method"], path, body, step.get("type", "application/json"), step.get("metadata"))
         self.took = time.monotonic() - started
         task = answer["body"].get("taskUid") if isinstance(answer.get("body"), dict) and answer["status"] == 202 else None
         answer["body"] = normal(step["path"], answer.get("body"))
@@ -378,7 +394,7 @@ def signature(step, found, real):
 
 
 def read_known(path=Path(__file__).resolve().parent / "known.txt"):
-    """The entries of known.txt: (name, where, asks, [before, ...], [then, ...], [one, ...]) each."""
+    """The entries of known.txt, including those that need a second answer."""
     entries = []
     for line in path.read_text().splitlines():
         if line.startswith("  "):
@@ -387,9 +403,10 @@ def read_known(path=Path(__file__).resolve().parent / "known.txt"):
         elif line.strip() and not line.startswith("#"):
             entries.append((line.split(":")[0], {}))
     for name, lines in entries:
-        if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before", "then", "one"} or len(lines["where"]) + len(lines["asks"]) != 2 or "then" in lines and "before" not in lines:
-            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before, then (only with before) and one")
-    return [(name, lines["where"][0], lines["asks"][0], lines.get("before", []), lines.get("then", []), lines.get("one", [])) for name, lines in entries]
+        if not {"where", "asks"} <= set(lines) <= {"where", "asks", "before", "then", "one", "again"} or len(lines["where"]) + len(lines["asks"]) != 2 or "then" in lines and "before" not in lines:
+            sys.exit(f"{path}: `{name}` needs one line with where, one with asks, and has no others than before, then (only with before), one and again")
+    return [(name, lines["where"][0], lines["asks"][0], lines.get("before", []), lines.get("then", []),
+             lines.get("one", []) + lines.get("again", []), "again" in lines) for name, lines in entries]
 
 
 KNOWN = read_known()
@@ -405,18 +422,39 @@ def came_before(earlier, before, then):
     return all(any(re.search(one, step) for step in earlier[max((at for at, _ in first), default=-1) + 1 :]) for one in then)
 
 
-def known(steps, found=(), once=False):
+def known(steps, found=(), once=False, retry=None):
     """The name of the known difference that fits the last of some requests, if one does. Only what's left of a case
     that was made small tells for sure. Without `found` it tells whether the case may turn out to be a known one. What was
     seen only `once` can't be made small, so only entries that say what the difference looks like fit it."""
     *earlier, last = [json.dumps(step, ensure_ascii=False) for step in steps]
     told = [f"{place}: {json.dumps(real)} -> {json.dumps(ours)}" for place, real, ours in found]
-    for name, where, asks, before, then, ones in KNOWN:
+    for name, where, asks, before, then, ones, again in KNOWN:
+        if again != (retry is not None):
+            continue
         if once and not ones or found and not all(any(one.search(line) for line in told) for one in ones):
             continue
-        if asks.search(last) and all(where.search(place) for place, *_ in found) and came_before(earlier, before, then):
+        if not (asked := asks.search(last)) or not all(where.search(place) for place, *_ in found):
+            continue
+        if word := asked.groupdict().get("word"):
+            before = [re.compile(line.pattern.replace("{word}", re.escape(word))) for line in before]
+        if came_before(earlier, before, then) and (not again or found and retry()):
             return name
     return None
+
+
+def changed(pair, step, found, ours):
+    """Only excuse a change to the whole answer sic gave both times, before shrinking the question."""
+    if step["method"] != "POST" or not step["path"].endswith("/search") or ours.get("status") != 200:
+        return None
+
+    def retry():
+        try:
+            real, other, differences_now = pair.ask(step)
+        except Ended:
+            return False
+        return not differences_now and not differences(real, ours) and not differences(other, ours)
+
+    return known([step], found, retry=retry)
 
 
 # Making a case small
@@ -601,7 +639,7 @@ def describe(steps, found, real, other, most=2000):
         lines += [f"    {path}", f"      expected {short(expected)}", f"      got      {short(got)}"]
     if len(found) > 8:
         lines.append(f"    and {len(found) - 8} more")
-    return "\n".join(lines)
+    return "\n".join(lines).encode("utf-8", "backslashreplace").decode()
 
 
 class Endings:
@@ -619,8 +657,10 @@ class Endings:
             if self.places[place] > 1:
                 return
             path = self.out / f"ended-{len(self.places)}.json"
-            path.write_text(json.dumps([step for step in steps[:-1] if not is_question(step)] + steps[-1:], ensure_ascii=False, indent=1))
-            path.with_suffix(".log").write_text(wrote)
+            # A life can carry a broken UTF-8 sequence as lone surrogates.
+            # Escape them in JSON so replay can read the file as UTF-8.
+            path.write_text(json.dumps([step for step in steps[:-1] if not is_question(step)] + steps[-1:], indent=1))
+            path.with_suffix(".log").write_text(wrote, errors="surrogateescape")
             print(f"\nended: {how}  [{name}, {path}, what it wrote beside it]")
             print(describe(steps[-1:], [], None, None) + f"\n    {place}", flush=True)
 
@@ -668,6 +708,8 @@ class Search:
         seed = f"{self.options.seed}:{case}"
         if self.options.nested:
             steps = nested.make(seed)
+        elif self.options.changes:
+            steps = changes.make(seed)
         else:
             steps = cases.make(seed, self.documents, self.options.whole, skip, self.options.large, bool(self.options.network), self.options.often.split(","))
         if skip and not self.big:
@@ -679,6 +721,10 @@ class Search:
         for place, found, real, other in pair.run(steps):
             differed += 1
             step = steps[place]
+            if name := changed(pair, step, found, other):
+                with self.lock:
+                    self.known[name] = self.known.get(name, 0) + 1
+                continue
             kind = signature(step, found, real)
             maybe = known(steps[: place + 1])
             taken = not maybe and self.wants(kind)
@@ -744,7 +790,7 @@ class Search:
         with self.lock:
             self.failures += 1
             path = self.options.out / f"{self.failures}.json"
-            path.write_text(json.dumps(steps, ensure_ascii=False, indent=1))
+            path.write_text(json.dumps(steps, indent=1))
             print(f"\n{self.failures}. {kind}  [case {self.options.seed}:{case}, {path}]")
             if last:
                 print(describe(steps, *last))
@@ -779,7 +825,9 @@ def main():
     parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
     parser.add_argument("--large", type=int, nargs="?", const=10000, default=0,
                         help="about so many documents, in several parts, 10000 if no number is given; above 20000, only questions are made small")
-    parser.add_argument("--nested", action="store_true", help="fields inside other fields wherever one can be named, among some thousand documents (see nested.py)")
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument("--nested", action="store_true", help="fields inside other fields wherever one can be named, among some thousand documents (see nested.py)")
+    kind.add_argument("--changes", action="store_true", help="repeat sorted searches and facet searches across settings and small updates")
     parser.add_argument("--network", choices=["both", "near", "far"],
                         help="two servers that search each other, both of them the program, or only the one that's asked, or only the other")
     parser.add_argument("--case", type=int, help="only the case of this number")
@@ -811,7 +859,7 @@ def main():
             try:
                 for place, found, real, other in pair.run(steps):
                     differed += 1
-                    name = known(steps[: place + 1], found)
+                    name = changed(pair, steps[place], found, other) or known(steps[: place + 1], found)
                     print(describe([steps[place]], found, real, other) + (f"\n  known: {name}" if name else ""))
                     print(f"  all expected {json.dumps(real, ensure_ascii=False)}\n  all got      {json.dumps(other, ensure_ascii=False)}")
             finally:

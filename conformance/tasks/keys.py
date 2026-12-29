@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 
 from both import KEY, Server
+from compare import search_ids
 
 ACTIONS = """* *.get search documents.* documents.add documents.get documents.delete indexes.* indexes.create indexes.get
 indexes.update indexes.delete indexes.swap indexes.compact tasks.* tasks.cancel tasks.delete tasks.get tasks.compact settings.* settings.get
@@ -47,8 +48,10 @@ def token(code, claims, hash="HS256", head=None):
 def key(r):
     now = time.time()
     when = lambda s: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(s))
+    expiry = [None, None, when(now + 86400), when(now + 2), "2099-01-01X00:00:00Z",
+              "2099-01-01T12:13:14.123400000+05:30", "2099-01-01T12:13:14.1234567899Z"]
     return {"uid": str(uuid.UUID(int=r.getrandbits(128), version=4)), "name": r.choice([None, "a name"]), "actions": r.sample(ACTIONS, r.choice([1, 1, 2, 3])) if r.random() < 0.8 else ["search"],
-            "indexes": r.sample(PATTERNS, r.choice([1, 1, 2])), "expiresAt": r.choice([None, None, when(now + 86400), when(now + 2)])}
+            "indexes": r.sample(PATTERNS, r.choice([1, 1, 2])), "expiresAt": r.choice(expiry)}
 
 
 def rules(r):
@@ -100,6 +103,8 @@ class Pair:
         out = []
         for c in self.connections:
             headers = {"Content-Type": "application/json"} if body is not None else {}
+            if path == "/multi-search":
+                headers["Meili-Include-Metadata"] = "true"
             if bearer is not None:
                 headers["Authorization"] = f"Bearer {bearer}"
             c.request(method, path, None if body is None else json.dumps(body), headers)
@@ -114,6 +119,10 @@ class Pair:
 
 def plain(answer, path):
     status, text = answer
+    if path == "/multi-search" and status == 200:
+        body = json.loads(text)
+        search_ids(body)
+        text = json.dumps(body, separators=(",", ":"), sort_keys=True)
     text = re.sub(TIMES, r'"\1":""', text)
     text = re.sub(r"we're now `\d+`", "we're now", text)
     text = re.sub(r'"(processingTimeMs|databaseSize|usedDatabaseSize|indexSize|usedIndexSize|rawDocumentDbSize|avgDocumentSize)":\d+', r'"\1":0', text)
@@ -159,6 +168,24 @@ def main():
                 pair.settle()
                 compare("POST", f"/indexes/{name}/documents", [{"id": i, "n": i, "a": "a"} for i in range(6)], KEY)
                 pair.settle()
+            # A working tenant request every round, including queries of one index with different filters.
+            owner = {**key(r), "indexes": ["films"], "actions": ["search"], "expiresAt": None}
+            status, text = compare("POST", "/keys", owner, KEY)
+            if status == 201:
+                k = json.loads(text)
+                keys.append(k)
+                bearer = token(k["key"], {"apiKeyUid": k["uid"], "searchRules": {"films": {"filter": "n >= 2"}}})
+                queries = [{"indexUid": "films", "filter": f} for f in ("n < 4", ["n >= 3", "n < 5"])]
+                compare("POST", "/multi-search", {"queries": queries}, bearer)
+                for merge in (False, True):
+                    federation = {"facetsByIndex": {"films": ["n"]}, "distinct": "n"}
+                    if merge:
+                        federation["mergeFacets"] = {"maxValuesPerFacet": 2}
+                    compare("POST", "/multi-search", {"queries": queries, "federation": federation}, bearer)
+                queries[1]["filter"] = "n ="
+                compare("POST", "/multi-search", {"queries": queries}, bearer)
+                queries[1]["federationOptions"] = {"queryPosition": 8}
+                compare("POST", "/multi-search", {"queries": queries, "federation": {}}, bearer)
             for _ in range(14):
                 status, text = compare("POST", "/keys", key(r), KEY)
                 if status == 201:

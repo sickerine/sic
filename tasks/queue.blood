@@ -207,11 +207,24 @@ fn Queue.find_batch(q: Queue, uid: u32) -> Option<u64> {
 }
 
 fn Queue.next_uid(q: Queue) -> u32 {
-    let next: u32 = if q.rows.len() == 0 { 0 } else { q.rows[q.rows.len() - 1].uid + 1 }
-    if q.refused.is_empty() { next } else { std.num.max(next, q.refused[q.refused.len() - 1] + 1) }
+    let next: u32 = if q.rows.len() == 0 { 0 } else { q.rows[q.rows.len() - 1].uid.saturating_add(1) }
+    if q.refused.is_empty() { next } else { std.num.max(next, q.refused[q.refused.len() - 1].saturating_add(1)) }
 }
 
-fn Queue.next_batch(q: Queue) -> u32 { if q.batches.len() == 0 { 0 } else { q.batches[q.batches.len() - 1].uid + 1 } }
+fn Queue.next_batch(q: Queue) -> u32 { if q.batches.len() == 0 { 0 } else { q.batches[q.batches.len() - 1].uid.saturating_add(1) } }
+
+// Even the batch in progress can be given up and tried again one task at a time.
+fn Queue.after_open(q: Queue) -> u64 {
+    let first: u32 = match q.doing { .Some(d) => d.uid, .None => q.next_batch() }
+    first.to_u64() + q.open.len()
+}
+
+// NONE marks an absent number. Leave the last usable number for deleting tasks.
+fn Queue.check_numbers(q: Queue, uid: u32, deletion: bool) fails { Error } {
+    let limit: u32 = if deletion { NONE } else { NONE - 1 }
+    if uid >= limit { fail internal("No task number is available for this request.") }
+    if q.after_open() >= limit.to_u64() { fail internal("No batch number is available for this request.") }
+}
 
 /// Adds a task. It counts as enqueued at once, and survives a crash after the next sync, as does the `body` with its
 /// documents if it's given.
@@ -224,6 +237,13 @@ fn Queue.add(mut q: Queue, uid: u32, job: Job, metadata: Option<str>, enqueued: 
     q.open.push(uid)
     q.waiting[job.kind().number()] += 1
     q.tell([uid])
+}
+
+/// Writes the refusals over the tasks. If only the name failed, the disk can still keep the refusals across a power cut.
+fn Queue.take_back(mut q: Queue, sync: bool) needs { std.sys.Fs } fails { Error } {
+    q.refuse_unsafe()
+    q.log.write_again()?
+    if sync { q.log.sync()? }
 }
 
 /// Takes back all tasks that aren't safe, after the disk refused to make them so. No batch has one of them.
@@ -436,14 +456,73 @@ fn Queue.publish(mut q: Queue, record: [u8], at: u64) -> Effects fails { Error }
     q.batches.truncate(q.batches.len() - 1)
     let (effects, over) = q.take_batch(record, at)?
     over.sort()
+    q.close_tasks(over)
+    q.tell(over)
+    effects
+}
+
+/// Takes tasks that are over off the list of the others. They're in order.
+priv fn Queue.close_tasks(mut q: Queue, over: [u32]) {
     let i: u64 = 0
     q.open.retain { u =>
         while i < over.len() && over[i] < u { i += 1 }
         i == over.len() || over[i] != u
     }
     for u in over { if q.find(u) is .Some(i) { q.waiting[q.rows[i].kind.number()] -= 1 } }
-    q.tell(over)
-    effects
+}
+
+/// Takes in a record that the log has at `at`, as a start does, with what it changes of the catalog, and tells which tasks are
+/// over by that.
+fn Queue.take(mut q: Queue, mut c: Catalog, record: [u8], at: u64) -> Vec<u32> fails { Error } {
+    if record[0] == SAFE || record[0] == VOID { return [] }
+    // What a batch committed counts only with the batch.
+    if record[0] == BATCH { q.commits.accept() } else { q.commits.awaiting.clear() }
+    match record[0] {
+        COMMITS => q.commits.take(record, at)?,
+        BATCH => {
+            let (effects, over) = q.take_batch(record, at)?
+            c.apply_all(effects)
+            return over
+        },
+        CHANGE => if change_of(record) is .Some(x) { c.apply(x) },
+        _ => q.take_task(record, at)?,
+    }
+    []
+}
+
+/// Copies what another log has from `at` to `to`, and takes it in. Both are where a record ends. What the other one says is
+/// safe isn't so here. `often` syncs it as [[Log.sync_much]] does, which is for when nobody waits for this.
+fn Queue.follow(mut q: Queue, mut c: Catalog, from: Log, at: u64, to: u64, often: bool = false) needs { std.sys.Fs } fails { Error } {
+    let end: u64 = from.each(to, at) { record, _ =>
+        if record[0] == SAFE || record[0] == VOID { return }
+        let place: u64 = q.log.append(record)?
+        if often { q.log.sync_much()? }
+        let over = q.take(mut c, record, place)?
+        over.sort()
+        q.close_tasks(over)
+        if record[0] == TASK {
+            let r: Row = q.rows[q.rows.len() - 1]
+            q.open.push(r.uid)
+            q.waiting[r.kind.number()] += 1
+        }
+    }?
+    if end < to { fail lost() }
+}
+
+/// Takes the place of another queue, whose records it has, with what of that one is only in memory.
+fn Queue.replace(mut q: Queue, mut old: Queue) {
+    q.refused = old.refused.clone()
+    q.resume(old)
+    q.changes = old.changes
+    q.written = old.written
+    // An index may be gone since the log told of its commits.
+    for dir in q.commits.logged.keys() { if !old.commits.logged.contains(dir) { q.commits.drop(dir) } }
+    q.commits.batch = old.commits.batch
+    q.commits.leaves = old.commits.leaves
+    std.mem.swap(mut q.commits.new, mut old.commits.new)
+    std.mem.swap(mut q.recent, mut old.recent)
+    std.mem.swap(mut q.bell, mut old.bell)
+    std.mem.swap(mut q, mut old)
 }
 
 /// Lists the tasks that aren't over.
@@ -663,12 +742,12 @@ priv fn Queue.sound(q: Queue, at: u64) -> std.bytes.Bytes needs { std.sys.Fs } f
 
 /// Writes what still counts to another log. There it gets new hashes, so whatever is damaged by now would pass for sound from
 /// then on. That's why the old ones are compared first. Records that nobody needs aren't, but one may be damaged where it has the
-/// documents of a task that's over, and that can't be told from the rest. The ones that start at a place in `known` were compared.
-fn Queue.write_to(q: Queue, mut log: Log, known: Set<u64>) needs { std.sys.Fs } fails { Error } {
+/// documents of a task that's over, and that can't be told from the rest. `known` tells whether the one that starts there was compared.
+fn Queue.write_to(q: Queue, mut log: Log, known: |u64| -> bool fails E) needs { std.sys.Fs } fails { Error, E } {
     // Records of batches that are as they were written. Many tasks may have ended in one.
     let sound: Set<u64> = Set.new<u64>()
     for r in q.rows {
-        let task: std.bytes.Bytes = if known.contains(r.at) { q.log.read_all(r.at, r.size.to_u64())? } else { q.sound(r.at)? }
+        let task: std.bytes.Bytes = if known(r.at)? { q.log.read_all(r.at, r.size.to_u64())? } else { q.sound(r.at)? }
         let f = Fields.new(task)
         let _ = f.r.skip(14)
         f.skip_text()?
@@ -681,25 +760,27 @@ fn Queue.write_to(q: Queue, mut log: Log, known: Set<u64>) needs { std.sys.Fs } 
         push_task(mut b, if r.is_over() { PAST } else { TASK }, r, q.name(r.index) ?? "", q.name(r.other) ?? "", metadata, job)
         if r.is_over() {
             let from: u64 = r.done - r.done_in.to_u64()
-            if from != r.at && !known.contains(from) && sound.insert(from) { let _ = q.sound(from)? }
+            if from != r.at && !known(from)? && sound.insert(from) { let _ = q.sound(from)? }
             let (details, error) = q.ending_text(r)?
             push_past(mut b, r, details, error)
         } else { push_body(mut b, q.body(r)?) }
         let _ = log.append(b)?
+        log.sync_much()?
     }
     for row in q.batches {
         if row.finished == 0 { continue }
         let from: u64 = row.at - row.at_in.to_u64()
-        if !known.contains(from) && sound.insert(from) { let _ = q.sound(from)? }
+        if !known(from)? && sound.insert(from) { let _ = q.sound(from)? }
         let b = std.bytes.Bytes.new()
         if q.failed.get_view(row.uid) is .Some(batch) {
             for job in batch.jobs {
-                if !known.contains(job.0) && sound.insert(job.0) { let _ = q.sound(job.0)? }
+                if !known(job.0)? && sound.insert(job.0) { let _ = q.sound(job.0)? }
             }
         }
         q.push_batch(mut b, row, "", q.batch_text(row)?)
         b.push_u32_le(0)
         let _ = log.append(b)?
+        log.sync_much()?
     }
 }
 

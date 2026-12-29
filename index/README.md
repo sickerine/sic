@@ -208,7 +208,7 @@ p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
 in byte order, up to 1,000 other words except for indexed prefixes (up to four bytes with at
-least 100 words). `prefix_postings` includes the exact word and avoids allocating the list of
+least 100 words outside exact-only fields). `prefix_postings` includes the exact word and avoids allocating the list of
 spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
 live documents containing the two words in order one position apart. In attribute mode
 it only requires both words to occur in one field. Counting stops at `limit`.
@@ -455,8 +455,7 @@ its record [lists them](../documents/README.md#record-layout). On the first subs
 from a bounded sample. Smaller writes use the codec without a learned model, and so do files of fewer than 512 documents
 each, however many of them go into one segment. From 512 documents
 and 512 KB of them on, `merge` learns one if it may take its time (`full`, and `learn` is `.First`). Then their segments are
-written with it, by a join or, if nothing is left to join, one by one. Only those of an index that can filter by
-`_geojson` stay as they are, for they are never joined. `snapshot.learns(memory)`
+written with it, by a join or, if nothing is left to join, one by one. `snapshot.learns(memory)`
 tells that learning is due, so that a caller can wait until nothing has been written for a moment. It takes seconds, but
 ends within a few hundredths of one when the flag is set. If the process ends meanwhile, however that comes, the next one tries
 again, but after three times in a row none does ([joining.blood](joining.blood)): learning may be what it's killed for. Segments
@@ -513,7 +512,11 @@ before writing. Returning false postpones the job. The estimate covers the large
 of the output with a new manifest and the unfinished segment with its temporary
 streams. Training uses the size of the new model. Both include a 10% allowance.
 Compression and other writers can still change what fits. A failed write or
-merge releases its unpublished files before returning `no_space_left_on_device`.
+`merge` releases its unpublished files before returning `no_space_left_on_device`.
+With `join_for`, a waiting batch can start as soon as the mappings and files are
+closed. The caller gives the temporary names in `Abandoned` to a disk worker to
+remove. If space runs short, the writer finishes that cleanup before trying again.
+The next open removes any temporary files left by a process exit.
 
 The largest segment in a group must cost at most four times the rest of the group
 together. A few edits can therefore merge with one another while leaving a large

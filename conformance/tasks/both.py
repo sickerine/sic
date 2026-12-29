@@ -192,7 +192,7 @@ def setting(r):
         "displayedAttributes": lambda: r.choice([["*"], ["id", "title"], None]),
         "filterableAttributes": lambda: r.choice([["n"], ["n", "tags"], ["tags", "n", "B", "b", "tags"], [], None, [{"attributePatterns": ["t*"], "features": {"facetSearch": True, "filter": {"equality": True, "comparison": False}}}]]),
         "sortableAttributes": lambda: r.choice([["n"], ["title", "n", "n"], ["n", "id", "B", "b", "n", "é"], None]),
-        "rankingRules": lambda: r.choice([["words", "typo"], ["n:asc", "words"], None]),
+        "rankingRules": lambda: r.choice([["words", "typo"], ["n:asc", "words"], ["_geoPoint(foo:asc"], None]),
         "stopWords": lambda: r.choice([["red", "blue"], [], None, odd(r), odd(r)]),
         "synonyms": lambda: r.choice([{"cat": ["dog"]}, {"b": ["x"], "a": ["y", "z"]}, None, {w: odd(r) for w in odd(r)}, {w: odd(r) for w in odd(r)}]),
         "distinctAttribute": lambda: r.choice(["n", None]),
@@ -219,7 +219,7 @@ FILTERS = ["n = 1", "n > 5", "n IN [1, 2, 3]", "tags = red", ["n = 1", "tags = c
 FUNCTIONS = ["doc.n = 1", "doc.title = `new ${doc.title}`", "doc = ()", "doc.id = 7", "doc.remove(\"text\")", "doc.n += context.by", "doc.n = ", "nope()", "if doc.n > 3 { doc = () }"]
 
 
-def query(r, uids):
+def query(r, uids, batches=True):
     some = {
         "uids": lambda: ",".join(str(r.randrange(max(uids, 1))) for _ in range(r.choice([1, 3, 10]))),
         "statuses": lambda: ",".join(r.sample(["enqueued", "processing", "succeeded", "failed", "canceled"], r.choice([1, 2]))),
@@ -227,7 +227,13 @@ def query(r, uids):
         "indexUids": lambda: ",".join(r.sample("abcd", r.choice([1, 2]))),
         "canceledBy": lambda: str(r.randrange(max(uids, 1))),
     }
-    return "&".join(f"{name}={some[name]()}" for name in r.sample(sorted(some), r.choice([1, 1, 2])))
+    if batches:
+        some["batchUids"] = some["uids"]
+    for bound in ("before", "after"):
+        for field in ("EnqueuedAt", "StartedAt", "FinishedAt"):
+            some[bound + field] = lambda: r.choice(["2000-01-01", "2000-01-01X00:00:00Z", "2100-01-01T00:00:00.123456789Z", "*"])
+    names = r.sample(sorted(some), r.choice([1, 1, 2, 3]))
+    return "&".join(f"{name}={some[name]()}" for name in names)
 
 
 def request(r, uids, edits, side, stable=False):
@@ -387,7 +393,7 @@ class Both:
         uids = real.ask("GET", "/tasks?limit=1")[1]["from"] or 0
         for _ in range(0 if self.options.kill else 20):
             more = r.choice(["", "&limit=3", f"&from={r.randrange(uids + 1)}&limit=5", "&reverse=true&limit=4", f"&reverse=true&from={r.randrange(uids + 1)}"])
-            what, asked = "tasks" if imported else r.choice(["tasks", "batches"]), query(r, uids)
+            what, asked = "tasks" if imported else r.choice(["tasks", "batches"]), query(r, uids, not imported)
             if what == "batches" and lost and "indexUids" in asked:
                 continue
             good &= self.compare(real, ours, "GET", f"/{what}?{asked}{more}")

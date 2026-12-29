@@ -16,19 +16,116 @@ struct Asset {
 
 /// The number of a shared file that was read whole and found sound, or of a document model, which has a check of its own. Or that
 /// of a segment, with what was compared of it and which file that was.
-linear struct Checked { id: u64, model: Option<SharedModel>, compared: Option<Shared<Compared>> = .None, is: Option<std.sys.Stat> = .None }
+linear struct Checked { id: u64, model: Option<SharedModel>, compared: Option<Shared<Compared>> = .None, is: Option<std.sys.Stat> = .None, held: Option<InMemory> = .None }
+
+/// A segment's new columns that only the owner's log and memory have until a manifest names them. The next batch mostly replaces them, and
+/// a file on the disk would be written out before that if a few seconds pass. This one has no name and is in a file system in memory.
+linear struct InMemory {
+    id: u64
+    /// Open for reading.
+    file: Shared<std.os.Fd>
+    bytes: u64
+    /// What counts them.
+    all: Shared<Mutex<Holding>>
+}
+
+/// How many bytes such files have, of all indexes that share this, and how many they may have. Beyond that new columns go into files of
+/// the index right away.
+pub struct Holding { priv used: u64 = 0, priv most: u64 }
+
+const HOLDING: u64 = 256 << 20
+
+pub fn Holding.new(most: u64 = HOLDING) -> Shared<Mutex<Holding>> { Shared.new_mutex(Holding { most }) }
+
+fn has_room(all: Shared<Mutex<Holding>>, bytes: u64) -> bool { Shared.with_mutex(all) { mut h => h.used + bytes <= h.most } }
+
+/// Notes that there was only room for this much more, so that the next ones don't have to be written twice to find out.
+/// Any write that fails counts as that, and the limit stays there until the next start. Columns only go into files sooner then.
+fn note_full(all: Shared<Mutex<Holding>>, bytes: u64) { Shared.with_mutex(all) { mut h => h.most = std.num.min(h.most, h.used + bytes) } }
+
+/// Where such files are made. Elsewhere, or if there's no room, new columns go into files of the index right away.
+const HELD_AT: str = "/dev/shm/sic-columns"
+
+/// Opens a file for reading that was just made for writing, and takes its name away. It has nothing yet, so whenever this is killed,
+/// no memory stays taken.
+fn take_name(file: std.sys.AtomicFile) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let path = file.temp_path()
+    // The other one is open for writing only, and such a file can't be mapped.
+    let fd = std.sys.Fs.open_os(path, .Read) catch { e => fail io(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove_os(path) catch { e => fail io(e) }
+    move fd
+}
+
+fn InMemory.new(id: u64, move fd: std.os.Fd, bytes: u64, all: Shared<Mutex<Holding>>) -> InMemory {
+    Shared.with_mutex(all) { mut h => h.used += bytes }
+    InMemory { id, file: Shared.new(move fd), bytes, all: all.share() }
+}
+
+fn InMemory.share(h: InMemory) -> InMemory { InMemory { id: h.id, file: h.file.share(), bytes: h.bytes, all: h.all.share() } }
+
+fn InMemory.close(move h: InMemory) needs { std.sys.Fs } {
+    let InMemory { file, bytes, all, .. } = move h
+    Shared.release_with(move file) { move fd =>
+        std.sys.Fs.close_quiet(move fd)
+        Shared.with_mutex(all) { mut x => x.used -= bytes }
+    }
+    Shared.release_mutex(move all)
+}
+
+fn Generation.is_held(st: Generation, id: u64) -> bool { st.held.any({ h => h.id == id }) }
+
+priv fn InMemory.map(h: InMemory) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    let map = Shared.with(h.file) { fd => try std.sys.Fs.mmap_ro_fd(fd) }
+    match move map { .Ok(m) => move m, .Err(e) => fail io(e) }
+}
+
+/// Gives columns in memory files under their numbers, for a manifest that's about to name them. Only those in `unsynced`: a mapping can
+/// have some that are in a file since another one was saved, and the manifest on disk names that file.
+fn Generation.write_held(st: Generation, unsynced: [u64]) needs { std.sys.Fs } fails { Error } {
+    for h in st.held {
+        if !unsynced.any({ id => id == h.id }) { continue }
+        if st.info.assets.find_index({ a => a.id == h.id }) is .Some(i) { write_part(asset_path(st.dir, h.id), st.assets[i].view_of())? }
+    }
+}
+
+/// Maps those files instead, which gives the memory back, but not of `these`, which have none yet. True if that went well.
+fn Generation.let_go(mut st: Generation, these: [u64] = []) -> bool needs { std.sys.Fs } {
+    let held = std.mem.replace(mut st.held, [])
+    let all = true
+    held.drain_with { move h =>
+        let i = st.info.assets.find_index({ a => a.id == h.id }) ?? 0
+        if these.any({ id => id == h.id }) { st.held.push_linear(move h) } else {
+            match try map_file(asset_path(st.dir, h.id)) {
+                .Ok(map) => {
+                    std.mem.swap(mut st.assets[i], mut map)
+                    unmap(move map)
+                    InMemory.close(move h)
+                },
+                .Err(_) => {
+                    all = false
+                    st.held.push_linear(move h)
+                },
+            }
+        }
+    }
+    all
+}
 
 priv fn share_compared(c: Option<Shared<Compared>>) -> Option<Shared<Compared>> { match c { .Some(x) => .Some(x.share()), .None => .None } }
 
+priv fn share_held(c: Option<InMemory>) -> Option<InMemory> { match c { .Some(x) => .Some(x.share()), .None => .None } }
+
 fn share_checked(list: [Checked]) -> Vec<Checked> {
     let out: Vec<Checked> = []
-    for c in list { out.push_linear(Checked { id: c.id, model: share_model(c.model), compared: share_compared(c.compared), is: c.is }) }
+    for c in list { out.push_linear(Checked { id: c.id, model: share_model(c.model), compared: share_compared(c.compared), is: c.is, held: share_held(c.held) }) }
     out
 }
 
-fn close_checked(move list: Vec<Checked>) {
+fn close_checked(move list: Vec<Checked>) needs { std.sys.Fs } {
     list.drain_with { move c =>
-        let Checked { model, compared, .. } = move c
+        let Checked { model, compared, held, .. } = move c
+        if move held is .Some(x) { InMemory.close(move x) }
         close_model(move model)
         if move compared is .Some(x) { Shared.release(move x) }
     }
@@ -82,12 +179,20 @@ fn Manifest.latest_model(m: Manifest) -> u64 {
 /// What's known of the files of a generation.
 fn Generation.checked(st: Generation) -> Vec<Checked> {
     let out: Vec<Checked> = []
-    for i in 0..st.info.assets.len() { out.push_linear(Checked { id: st.info.assets[i].id, model: share_model(st.models[i]) }) }
+    for i in 0..st.info.assets.len() {
+        let id = st.info.assets[i].id
+        let held: Option<InMemory> = if st.held.find_index({ h => h.id == id }) is .Some(k) { .Some(st.held[k].share()) } else { .None }
+        out.push_linear(Checked { id, model: share_model(st.models[i]), held: move held })
+    }
     for i in 0..st.files.len() { out.push_linear(Checked { id: st.info.pieces[i].id, model: .None, compared: .Some(st.files[i].compared.share()), is: .Some(st.files[i].is) }) }
     out
 }
 
-fn Generation.drop_asset(mut st: Generation, i: u64) {
+fn Generation.drop_asset(mut st: Generation, i: u64) needs { std.sys.Fs } {
+    let id = st.info.assets[i].id
+    if st.held.find_index({ h => h.id == id }) is .Some(k) && (try st.held.remove(k)) is .Ok(h) {
+        InMemory.close(move h)
+    }
     if (try st.assets.remove(i)) is .Ok(map) { unmap(move map) }
     let _ = try st.info.assets.remove(i)
     if (try st.models.remove(i)) is .Ok(model) { close_model(move model) }
@@ -96,7 +201,7 @@ fn Generation.drop_asset(mut st: Generation, i: u64) {
     }
 }
 
-fn Generation.release_models(mut st: Generation) {
+fn Generation.release_models(mut st: Generation) needs { std.sys.Fs } {
     let latest = st.info.latest_model()
     let retired: Vec<str> = []
     let i = st.info.assets.len()
@@ -139,13 +244,19 @@ priv fn Asset.map(asset: Asset, dir: str, checked: [Checked]) -> (std.ReadMap, O
 }
 
 fn Generation.load_asset(mut st: Generation, dir: str, asset: Asset, checked: [Checked]) needs { std.sys.Fs } fails { Error } {
+    if checked.find_index({ c => c.id == asset.id }) is .Some(k) && checked[k].held is .Some(h) {
+        st.assets.push_linear(h.map()?)
+        st.models.push_linear(.None)
+        st.held.push_linear(h.share())
+        return
+    }
     let (file, model) = asset.map(dir, checked)?
     st.assets.push_linear(move file)
     st.models.push_linear(move model)
 }
 
 /// Gives up the files that aren't among these.
-fn Generation.shed(mut st: Generation, pieces: [u64], assets: [u64]) {
+fn Generation.shed(mut st: Generation, pieces: [u64], assets: [u64]) needs { std.sys.Fs } {
     let i = st.info.pieces.len()
     while i > 0 {
         i -= 1

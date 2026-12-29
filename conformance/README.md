@@ -52,7 +52,10 @@ Its summary is the README's table with both versions. What the tests said is kep
     ./compare.py BINARY --documents movies.json --whole --cases 1
     ./compare.py BINARY --large --seconds 600
     ./compare.py BINARY --network both --seconds 600
+    ./compare.py BINARY --changes --seed 1 --cases 20
     ./compare.py BINARY --replay FAILURE.json
+
+`--changes` asks the same sorted searches with distinct values and a score threshold on five versions of one index. It changes one document at a time, takes a field out of search, edits it again and puts the field back. Each time it also asks for facet values that came and went. This is the `changes` round of `batch.sh random`.
 
 Each failure is made as small as possible and written to a file, which `--replay` runs again. The same `--seed` gives the same cases. `--nested` asks for fields inside other fields ([nested.py](nested.py)), among up to 9,000 documents. `--large` has 10,000 documents that come in several parts, and `--large 1000000` a million, for what a program only does then. Above 20,000 it makes only the question small and not the documents; `--seed SEED --case NUMBER` runs one case again. An answer also counts as different if it takes more than 3 seconds and 50 times as long as Meilisearch's. `--network` compares two networks of two servers: `both` puts Meilisearch's against the program's, `near` has the program ask a Meilisearch, and `far` has a Meilisearch ask the program. [cases.py](cases.py) has the words and makes the cases. `--tolerance 1e-6` lets scores be a little different, and `--skip embedders,vector,hybrid,similar,_vectors` leaves out what a program can't do yet. `--often rankingScoreThreshold,page,facets` puts these in most searches, to try what they do together. It also takes settings, such as `stopWords`, and with `synonyms` or `stopWords` most searches ask for one of them. It takes `languages` (words of several in one document), `beginnings` (of 100 words or more), `far` (texts of 300 to 1,500 words, and searches for words that only they have), `federation` and `settings` (changed between searches). If a server breaks down, also while a failure is made small, the requests go to `ended-1.json` and what it wrote last to `ended-1.log`, one pair for each place in the code.
 
@@ -159,6 +162,15 @@ It starts both programs some 480 times, with each option, variable and entry of 
     server/logs.py MEILISEARCH BINARY
 
 The first sends some 1,500 heads that are unusual or wrong, with every byte in each place, two hosts or two lengths, and compares the status and whether the connection ends. The second compares what `/logs/stream` tells of the same requests in both forms and for many targets.
+
+## What clients and receivers see
+
+    tasks/answers.py MEILISEARCH BINARY --seed 1
+    tasks/answers.py MEILISEARCH BINARY --large
+
+This compares headers, errors and new tasks for requests with repeated encoding offers, refused responses and uploads around a 64-byte limit. It tries fixed lengths and chunks with plain, gzip, deflate and Brotli bodies. With `--large` it also sends a gzipped request one byte over the default limit.
+
+It subscribes while a task runs, takes date bounds from real tasks and compares the pages before and after cancellation and deletion. It checks document counts and average sizes after settings changes and deletes. A receiver refuses the first document upload and delays the first webhook response through an edit. It records the export sizes and IDs on every attempt, and the address, headers and tasks of each webhook call.
 
 ## Networks
 

@@ -128,8 +128,9 @@ was. An index that lost its manifest or folder fails by itself: every request an
 
 When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
 what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
-fails too, new tasks and changes are refused until it succeeds, and searches go on. A request that was refused because its
-own sync failed may be done nevertheless.
+fails too, new tasks and changes are refused until it succeeds, and searches go on. If a start finds a batch that the disk
+won't confirm, reading tasks, batches or metrics returns `io_error` until the log is safe. The worker tries again even
+when the queue is empty. A request that was refused because its own sync failed may be done nevertheless.
 
 `Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
 The indexes that were open then are read through and compared with their checksums, see [doubts.blood](doubts.blood). A file
@@ -149,7 +150,12 @@ they stop, and its segments are merged meanwhile.
 A load may bring no pauses at all. An index that has nine times as many documents as when it last learned then learns between two
 large tasks, which can take ten seconds. It only does so after one that made it grow, by at least half as many documents as the task wrote.
 Up to 100,000 documents are then written anew with what it has learned, all in one segment.
-Changes to documents that are there, such as prices, don't wait for it.
+Changes to documents that are there, such as prices, don't wait for it, unless the index has been due for an hour without a pause that
+was long enough. Then it learns once between two tasks, whatever they are. Searches go on meanwhile, and new tasks are taken and wait.
+After such a stop no index learns between tasks for ten times as long as it took. If learning fails, the next try is an hour
+later. The hour begins anew when the server starts. If the server went down by itself while an index learned, it was perhaps short
+of memory. Then that index doesn't learn again until somebody starts the server, or it might go down every hour. After three such
+ends in a row a start doesn't help either, until the file `joining` in the index's folder is removed.
 
 ## Webhooks and exports
 
