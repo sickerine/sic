@@ -11,6 +11,8 @@ priv const MANY: u64 = 64
 priv const AHEAD: u64 = 8
 /// Fewer rare words are quicker one by one.
 priv const FEW_RARE: u64 = 16
+/// With this many alternatives that need positions, keep the matches of each one for ranking.
+priv const MANY_PHRASES: u64 = 32
 
 enum Node {
     Nothing
@@ -40,11 +42,14 @@ struct Tree {
     checks: Vec<bool> = []
     /// Which leaf of the question which node stands for, of those that count for the score.
     leaves: Vec<(u64, u64)> = []
+    /// Which alternatives count all their matches at once, even those found by an earlier one.
+    full: Vec<bool> = []
 }
 
 /// What changes while a tree is evaluated.
 struct Work {
     sets: Vec<sic.index.Union> = []
+    marks: Vec<Marks> = []
     /// By spelling, the number of the set if the segment has the word, and how many records have it.
     names: Map<str, (Option<u64>, u64)> = Map.new()
     /// By node, what its cheap parts find in the stretch that begins with `kept_from`.
@@ -301,6 +306,25 @@ fn Builder.add(mut b: Builder, part: sic.index.Segment, clause: Clause, counts: 
     }
 }
 
+/// For many phrases, scoring every matching row against every phrase costs more than keeping the
+/// overlaps when finding them. Only direct alternatives see every row that can reach the page.
+fn Tree.keep_overlaps(mut t: Tree) {
+    if t.leaves.len() < MANY_PHRASES || !t.checks[t.top] { return }
+    let .Any { parts } = t.nodes[t.top] else { return }
+    if parts.len() < MANY_PHRASES || t.leaves.any({ l => t.nodes[l.1] is .Near { .. } }) { return }
+    let full = Vec.filled<bool>(t.nodes.len(), false)
+    let many = 0u64
+    for p in parts {
+        if t.nodes[p] is .Phrase { .. } | .Within { .. } {
+            full[p] = true
+            many += 1
+        }
+    }
+    if many >= MANY_PHRASES { t.full = move full }
+}
+
+fn Tree.keeps(t: Tree, n: u64) -> bool { !t.full.is_empty() && t.full[n] }
+
 /// How many of its words a row needs if the question asks for nothing else, or 0.
 fn Tree.least_words(t: Tree) -> u64 {
     match t.nodes[t.top] {
@@ -437,7 +461,7 @@ fn Work.next(mut w: Work, t: Tree, part: sic.index.Segment, n: u64, from: u32) -
 // Another part of an OR may have taken some rows before this one was asked.
 priv fn Work.remember(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], move rows: Vec<u32>, move counts: Vec<u32>) {
     let asked = std.mem.replace(mut w.known[n].asked, [])
-    if n != t.top {
+    if n != t.top && !t.keeps(n) {
         if asked.is_empty() { asked = w.take() }
         copy(among, mut asked)
     }
@@ -485,7 +509,7 @@ fn Work.find(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: Vec<
             // The score asks about these rows again, and reading the places takes longer than counting all of them. With only a
             // few it isn't worth remembering what was asked.
             let grid = w.swept(t, x, n, rows.len())
-            let all = (n == t.top || rows.len() >= 64) && t.leaves.any({ l => l.1 == n })
+            let all = t.keeps(n) || ((n == t.top || rows.len() >= 64) && t.leaves.any({ l => l.1 == n }))
             let counts = w.times(t, x, n, rows, !all, grid)
             clear(mut out)
             for i in 0..rows.len() { if counts[i] > 0 { set_row(rows[i], x.from, mut out) } }
@@ -534,9 +558,15 @@ fn Work.find(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: Vec<
             let (rest, some) = (w.take(), w.take())
             for p in parts {
                 if !t.checks[p] { continue }
-                without(among, out, mut rest)
-                if none(rest) { break }
-                w.find(t, x, p, rest, mut some)
+                if t.keeps(p) { w.find(t, x, p, among, mut some) }
+                else {
+                    without(among, out, mut rest)
+                    if none(rest) {
+                        if n == t.top && !t.full.is_empty() { continue }
+                        break
+                    }
+                    w.find(t, x, p, rest, mut some)
+                }
                 either(mut out, some)
             }
             w.give(move rest)
@@ -958,6 +988,38 @@ priv fn Work.want_places(mut w: Work, t: Tree, x: Place, n: u64, rows: [u32], mu
     }
 }
 
+/// The rows of a word or prefix used by several phrases, before filtering.
+struct Marks { seen: bool = false, from: u32 = std.u32.MAX, bits: Vec<u64> = [] }
+
+/// Keep at most 64 sets of bits per worker (512 KiB). Very short lists are cheaper to read again.
+fn Work.share(mut w: Work, t: Tree, docs: u64) {
+    let .Any { parts } = t.nodes[t.top] else { return }
+    if parts.len() <= LONG { return }
+    w.marks = [Marks {} for _ in w.sets]
+    let left = 64u64
+    for n in parts {
+        let .Phrase { parts: words, .. } = t.nodes[n] else { continue }
+        for (set, _) in words {
+            if !w.marks[set].seen { w.marks[set].seen = true; continue }
+            if !w.marks[set].bits.is_empty() || w.sets[set].len() < docs / 1024 { continue }
+            w.marks[set].bits = Vec.filled<u64>(WORDS, 0)
+            left -= 1
+            if left == 0 { return }
+        }
+    }
+}
+
+/// Each phrase can ask about different rows, so the first one gets the whole stretch.
+priv fn Work.marked(mut w: Work, x: Place, set: u64) -> bool {
+    if w.marks.is_empty() || w.marks[set].bits.is_empty() { return false }
+    if w.marks[set].from != x.from {
+        clear(mut w.marks[set].bits)
+        w.sets[set].mark(x.part, x.from, [], mut w.marks[set].bits)
+        w.marks[set].from = x.from
+    }
+    true
+}
+
 /// The rows that have all the words of a leaf that needs their places.
 priv fn Work.candidates(mut w: Work, t: Tree, x: Place, n: u64, among: [u64]) -> Vec<u32> {
     let rows: Vec<u32> = []
@@ -965,20 +1027,36 @@ priv fn Work.candidates(mut w: Work, t: Tree, x: Place, n: u64, among: [u64]) ->
         .Within { set, .. } => w.sets[set].pick(x.part, x.from, among, mut rows)
         .Phrase { parts, .. } => {
             if t.sizes[n] < x.part.docs.to_u64() / MANY {
-                w.sets[parts[0].0].pick(x.part, x.from, among, mut rows)
+                let first = parts[0].0
+                if w.marked(x, first) {
+                    let left = w.take()
+                    copy(among, mut left)
+                    both(mut left, w.marks[first].bits)
+                    list_rows(left, x.from, mut rows)
+                    w.give(move left)
+                } else { w.sets[first].pick(x.part, x.from, among, mut rows) }
                 for i in 1..parts.len() {
                     let set = parts[i].0
-                    // A common word is in most of them anyway.
-                    if w.sets[set].len() < t.sizes[n] * MANY { w.sets[set].keep(x.part, x.from, mut rows) }
+                    if rows.is_empty() { break }
+                    if w.marked(x, set) {
+                        let bits: [u64] = w.marks[set].bits
+                        rows.retain { row => bits[((row - x.from) >> 6).to_u64()] & (1u64 << (row & 63).to_u64()) != 0 }
+                    } else if w.sets[set].len() < t.sizes[n] * MANY {
+                        // A common word is in most of them anyway.
+                        w.sets[set].keep(x.part, x.from, mut rows)
+                    }
                 }
                 return rows
             }
             let (left, some) = (w.take(), w.take())
             copy(among, mut left)
             for (set, _) in parts {
-                clear(mut some)
-                w.sets[set].mark(x.part, x.from, left, mut some)
-                both(mut left, some)
+                if w.marked(x, set) { both(mut left, w.marks[set].bits) }
+                else {
+                    clear(mut some)
+                    w.sets[set].mark(x.part, x.from, left, mut some)
+                    both(mut left, some)
+                }
             }
             list_rows(left, x.from, mut rows)
             w.give(move left)
