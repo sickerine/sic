@@ -36,15 +36,21 @@ fn words_first(settings: Settings, q: Query, order: [str], words: u64) -> bool {
     words == 1 || !settings.limits(q) || at + 1 == order.len || order[at + 1] == "proximity" || !order.any({ rule => rule == "proximity" })
 }
 
-/// How many hits it's enough to look for if `maxTotalHits` is far more than a page. The ways that rank few of the documents with one
-/// word are those that stop at the limit, so with a high one all would be ranked. The rest only have to be counted.
+/// How many hits it's enough to look for if `maxTotalHits` is far more than a page. The ways that read few of the documents with a
+/// word are those that stop at the limit, so with a high one all would be read. The rest only have to be counted.
 fn Query.enough<S: ?Discard + Source>(q: Query, s: S, disk: sic.index.Snapshot, settings: Settings, parsed: Parsed) -> Option<u64> {
-    if parsed.parts.len() != 1 { return .None }
+    if parsed.parts.is_empty() { return .None }
     let page = Page.new(s, q, settings.maximum)
-    let few = std.num.max(page.offset + page.limit, 1000)
+    let few = std.num.max(page.offset + page.limit, settings.counted)
     if page.limit == 0 || few >= settings.maximum { return .None }
-    // Too few with the word as it was typed means finding all of its other spellings, and then nothing is left to count.
     let word = parsed.parts[0].words[0].clone()
+    if parsed.parts.len() > 1 {
+        if q.fields.is_some() || settings.by_attribute || word.len() > sic.text.MAX_WORD { return .None }
+        // Every match has the first word. If that isn't in many documents, counting them again takes longer than reading them all.
+        if q.strategy != "last" || !disk.reaches(word, std.num.max(few, disk.len() / 100)) { return .None }
+        return .Some(few)
+    }
+    // Too few with the word as it was typed means finding all of its other spellings, and then nothing is left to count.
     if (if parsed.parts[0].prefix { disk.prefix_postings(word).df() } else { disk.at_most(word) }) < few { return .None }
     .Some(few)
 }
@@ -346,33 +352,44 @@ fn wider(w: sic.index.Window, disk: sic.index.Snapshot, windows: u64 = BATCH) ->
     sic.index.Window { start: w.start, end: std.num.min(w.start.to_u64() + (windows << 16), disk.windows() << 16) }
 }
 
-fn Suffix.read(mut x: Suffix, p: Plan, slot: u64, disk: sic.index.Snapshot, w: sic.index.Window, stop: () -> bool) -> Vec<u64> {
-    let .Some(which) = x.ends.find_index({ e => e.slot == slot }) else { return p.cursors[slot].bitmap(disk, w) }
-    if !p.cursors[slot].many(if x.grows { 64 } else { 1024 }) { return p.cursors[slot].bitmap(disk, w) }
+/// The documents of one window with a word, in one of the `fields` if there are any. All reads of a pass ask for the same fields.
+fn Suffix.read(mut x: Suffix, p: Plan, slot: u64, disk: sic.index.Snapshot, w: sic.index.Window, stop: () -> bool, fields: Option<Vec<u16>> = .None) -> Vec<u64> {
+    let .Some(which) = x.ends.find_index({ e => e.slot == slot }) else { return p.rows_in(slot, disk, w, fields) }
+    if !p.cursors[slot].many(if x.grows { 64 } else { 1024 }) { return p.rows_in(slot, disk, w, fields) }
     // The first window often fills the page, and few of its documents have words that are joined.
     if slot != x.slot && !x.grows && x.ends[which].windows == 0 {
         x.ends[which].windows = 1
-        return p.cursors[slot].bitmap(disk, w)
+        return p.rows_in(slot, disk, w, fields)
     }
     let at = w.start.to_u64() >> 6
     if x.keeps {
         let (n, row) = (at / (BATCH * 1024), at % (BATCH * 1024))
         while x.ends[which].kept.len() <= n { x.ends[which].kept.push([]) }
-        if x.ends[which].kept[n].is_empty() { x.ends[which].kept[n] = p.cursors[slot].bitmap_until(disk, wider(sic.index.Window.new(n * BATCH), disk), stop) }
-        return if x.ends[which].kept[n].is_empty() { p.cursors[slot].bitmap(disk, w) } else { x.ends[which].kept[n][row..row + 1024].to_vec() }
+        if x.ends[which].kept[n].is_empty() { x.ends[which].kept[n] = p.rows_until(slot, disk, wider(sic.index.Window.new(n * BATCH), disk), fields, stop) }
+        return if x.ends[which].kept[n].is_empty() { p.rows_in(slot, disk, w, fields) } else { x.ends[which].kept[n][row..row + 1024].to_vec() }
     }
     if at < x.ends[which].first || at + 1024 > x.ends[which].first + x.ends[which].bits.len() {
-        if stop() { return p.cursors[slot].bitmap(disk, w) }
+        if stop() { return p.rows_in(slot, disk, w, fields) }
         let windows = if x.grows && x.ends[which].windows != 0 { std.num.min(x.ends[which].windows * 4, x.most) } else { x.windows }
         x.ends[which].windows = windows
         x.ends[which].first = at
-        x.ends[which].bits = p.cursors[slot].bitmap_until(disk, wider(w, disk, windows), stop)
+        x.ends[which].bits = p.rows_until(slot, disk, wider(w, disk, windows), fields, stop)
         // Finish this window normally. The outer loop still decides
         // whether to rank, count only or stop at the next boundary.
-        if x.ends[which].bits.is_empty() { return p.cursors[slot].bitmap(disk, w) }
+        if x.ends[which].bits.is_empty() { return p.rows_in(slot, disk, w, fields) }
     }
     let row = at - x.ends[which].first
     x.ends[which].bits[row..row + 1024].to_vec()
+}
+
+priv fn Plan.rows_in(p: Plan, slot: u64, disk: sic.index.Snapshot, w: sic.index.Window, fields: Option<Vec<u16>>) -> Vec<u64> {
+    if fields is .Some(some) { p.cursors[slot].fields_bitmap(disk, w, some) } else { p.cursors[slot].bitmap(disk, w) }
+}
+
+/// The same for several windows, or empty if it's told to stop. In some fields it only asks before that.
+priv fn Plan.rows_until(p: Plan, slot: u64, disk: sic.index.Snapshot, w: sic.index.Window, fields: Option<Vec<u16>>, stop: () -> bool) -> Vec<u64> {
+    let .Some(some) = fields else { return p.cursors[slot].bitmap_until(disk, w, stop) }
+    if stop() { [] } else { p.cursors[slot].fields_bitmap(disk, w, some) }
 }
 
 // When full-length, zero-edit hits fill the page, no join or split can
@@ -740,8 +757,10 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
                     slots[i] = move mask
                     continue
                 }
-                slots[i] = if fields is .Some(ids) { p.cursors[i].fields_bitmap(disk, w, ids, open[if joined { 0 } else { t.first }]) }
-                           else { suffix.read(p, i, disk, w, stop) }
+                // A joined ending is read for all rows, so the same fields apply to the windows ahead as well.
+                slots[i] = if fields is .Some(ids) && (t.size == 1 || !p.begins(f)) {
+                    p.cursors[i].fields_bitmap(disk, w, ids, open[if joined { 0 } else { t.first }])
+                } else { suffix.read(p, i, disk, w, stop, fields) }
             }
         }
         let m = if need_next && terms.is_empty() { t.possible(width, slots) }

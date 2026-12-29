@@ -1,7 +1,8 @@
 #!/bin/bash
 # Compares sic with Meilisearch 1.60.1 on a machine of its own, such as a node of a cluster, and only counts what's right and wrong.
 #
-#   batch.sh random [SEED]    random settings, documents and searches: everything, marks, federated, chosen fields, fields inside others, stop words, distinct values that documents share, whole lives
+#   batch.sh random [SEED]    random settings, documents and searches: everything, marks, federated, chosen fields, fields inside others, stop words, distinct values that documents share, whole lives,
+#                             and searches with little time or none of their files in memory
 #   batch.sh large [SEED]     sorts, distinct values and changes of settings in indexes of 200,000 documents
 #
 # Goes on with SEED, SEED + 1, … until $MINUTES are over (60), prints a summary and ends with 1 if something new differs. The same
@@ -22,7 +23,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 job=${1:-help} seed=${2:-1} began=$SECONDS
-case $job in random) kinds="everything marks federated fields nested stop-words rivals lives long-lives";; large) kinds="sorts distinct";; *) sed -n '2,22p' "$0"; exit 2;; esac
+case $job in random) kinds="everything marks federated fields nested stop-words rivals lives long-lives hurried";; large) kinds="sorts distinct";; *) sed -n '2,23p' "$0"; exit 2;; esac
 kinds=${KINDS:-$kinds}
 results=${RESULTS:-${XDG_CACHE_HOME:-$HOME/.cache}/sic-conformance/batch}; mkdir -p "$results"; results=$(cd "$results" && pwd)
 commit=${COMMIT:-$(git rev-parse HEAD 2>/dev/null || grep -xE '[0-9a-f]{40}' .git/HEAD)} || { echo "say with COMMIT which commit this is" >&2; exit 2; }
@@ -76,6 +77,8 @@ compare() {
     beat "$beat" & pulse=$!
     case $kind in
       sorts) python3 conformance/large.py "$sic" "$real" --seed "$number" --out "$found/differences.json";;
+      # Without Meilisearch: whether the server stays there, and whether it answers from the disk as it does from memory.
+      hurried) python3 conformance/hurried.py "$sic" --seed "$number" --seconds 120 --clients 4 --out "$found";;
       distinct) python3 conformance/filter/distinct.py "$sic" "$real" 1 200000 300 "$number";;
       rivals) python3 conformance/aimed.py rivals "$real" "$sic" --seed "$number" --seconds 60;;
       lives) python3 conformance/lives.py "$real" "$sic" --seed "$number" --lives "${LIVES:-25}" --jobs 1 --each 99 --failures 99 --out "$found";;
@@ -85,7 +88,7 @@ compare() {
     # How many were asked and how many differ in a new way, from the last lines of each program.
     case $kind in
       sorts) read -r asked new <<< "$(sed -nE 's/^seed [0-9]+: ([0-9]+) searches.* hits, ([0-9]+) differ;.*/\1 \2/p' "$log")";;
-      distinct) read -r asked new <<< "$(sed -nE 's/^([0-9]+) questions on .*, ([0-9]+) differ$/\1 \2/p' "$log")";;
+      distinct|hurried) read -r asked new <<< "$(sed -nE 's/^([0-9]+) questions on .*, ([0-9]+) differ$/\1 \2/p' "$log")";;
       rivals) asked=$(sed -nE 's/^rivals, seed [0-9]+: ([0-9]+) rounds$/\1/p' "$log"); new=$(sed -nE 's/^different: .* ([0-9]+)$/\1/p' "$log");;
       *) asked=$(sed -nE 's/^seed .* (cases|lives) with ([0-9]+) (requests|steps) .*/\2/p' "$log"); new=$(sed -nE 's/^ *([0-9]+)  new$/\1/p' "$log");;
     esac
@@ -105,7 +108,7 @@ compare() {
 }
 export -f beat compare
 
-# One of `random` keeps less than a core busy, and one of `large` about two while it loads.
+# One of `random` keeps about a core busy or less, and one of `large` about two while it loads.
 at_once=$cores; [ $job = random ] || at_once=$((cores > 3 ? cores / 2 : 1))
 # A comparison that's cut off starts again next time.
 left=$((${MINUTES:-60} * 60 - (SECONDS - began)))
