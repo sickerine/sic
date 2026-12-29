@@ -3,7 +3,7 @@
 
     aimed.py KIND MEILISEARCH BINARY... [--seed 1] [--seconds 60] [--documents N] [--distinct SHARE]
 
-compare.py tries everything in small indexes. These need many documents of one shape before a fault can show:
+compare.py tries everything in small indexes. These need many documents of one shape, or many searches of one kind, before a fault can show:
 
     distance   a sort by distance after a rule about words, with many places within a few metres. It also works out the answer from
                Meilisearch's rule, and says whether Meilisearch itself followed it. Notices groups of the wrong width, a wrong count of
@@ -16,6 +16,9 @@ compare.py tries everything in small indexes. These need many documents of one s
     numbers    many small uploads that change numbers, written together behind a large one, some with other changes, and `kill -9` in
                between. Afterwards every document, sorts, filters and facets are compared. Notices a missing value taken for a number, and
                with more than 65,536 documents, which it then loads at once, a wrong place in the later parts of a column.
+    rivals     `distinct` on a field with several values, in small indexes with a few words that are typos, halves and joins of each other.
+               A record that loses its place to another leaves its other values to the rest, and those tell which spellings are left when
+               it's ranked how near words are. Notices values taken from a record that isn't placed.
 
 Each program starts with an empty folder of its own. The same seed gives the same documents, and the same searches in the same order.
 It ends with 1 if a program differs from Meilisearch or doesn't answer any more.
@@ -359,8 +362,32 @@ def numbers(p, r, args):
             p.differ(what | {"asked": "documents"}, [sorted((d["id"], repr(sorted(d.items()))) for d in a["results"]) for a in p.ask("GET", f"{DOCUMENTS}?limit={rows * 2}")])
 
 
+def rivals(p, r, args):
+    while True:
+        words, size = r.choice(["red map redmap reds mad re", "sun day sunday suns dry su", "red mad reds re"]).split(), args.documents or r.randint(5, 90)
+        text = lambda least, most: " ".join(r.choices(words, k=r.randint(least, most)))
+        values, several = 2 + size // r.choice([2, 4, 8]), r.choice([.3, .6, 1])
+
+        def document(i):
+            g = [r.randrange(values) for _ in range(r.choice([0, 2, 2, 3, 5]))] if r.random() < several else r.randrange(values)
+            return {"id": i, "n": r.randrange(3), "title": text(0, 5), "body": text(1, 5)} | ({"g": g} if r.random() < .88 else {})
+
+        rules = r.choice(["proximity", "proximity exactness", "proximity sort", "sort proximity", "typo proximity wordPosition", "proximity typo exactness", "proximity attributeRank typo", "proximity wordPosition typo"])
+        p.write("PATCH", "/indexes/i/settings", PATIENT | {"searchableAttributes": ["title", "body"], "filterableAttributes": ["g"], "sortableAttributes": ["n"], "rankingRules": ["words"] + rules.split(), "typoTolerance": {"minWordSizeForTypos": {"oneTypo": 3, "twoTypos": 5}}})
+        p.write("POST", DOCUMENTS + "?primaryKey=id", [document(i) for i in range(size)])
+        for _ in range(40):
+            yield
+            q = {"q": " ".join(r.choices(words, k=r.choice([2, 3, 3, 4, 5]))) + r.choice(["", " "]), "distinct": "g", "matchingStrategy": r.choice(["all", "all", "last"]), "showRankingScore": True, "attributesToRetrieve": ["id"], "limit": r.choice([1, 5, 12, 40, 100]), "offset": r.choice([0, 0, 0, 3])}
+            if r.random() < .7:
+                q["attributesToSearchOn"] = [r.choice(["title", "body", "body"])]
+            if "sort" in rules and r.random() < .5:
+                q["sort"] = [r.choice(["n:asc", "n:desc"])]
+            p.differ(q, [scored(a) for a in p.ask("POST", SEARCH, q)])
+        p.write("DELETE", "/indexes/i", None)
+
+
 def main():
-    kinds = {"distance": distance, "letter": letter, "uneven": uneven, "numbers": numbers}
+    kinds = {"distance": distance, "letter": letter, "uneven": uneven, "numbers": numbers, "rivals": rivals}
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("kind", choices=kinds)
     parser.add_argument("programs", nargs="+", metavar="PROGRAM", help="Meilisearch 1.60.1, then those to compare with it")

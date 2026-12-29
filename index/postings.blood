@@ -188,11 +188,10 @@ priv fn Segment.prefix_lists(s: Segment, piece: u64, word: str, include_literal:
 
 // A prefix summary covers extensions only. The literal keeps its own tag
 // and positions even when every extension is deferred.
-fn Postings.short_prefix(mut p: Postings, s: Snapshot, word: str) {
-    let one = one_letter(word)
+fn Postings.short_prefix(mut p: Postings, s: Snapshot, word: str, how: Extensions) {
     for piece in 0..s.segments() {
         let seg = s.segment(piece)
-        if one && seg.summary(piece, first_letter(word)) is .Some(summary) {
+        if seg.prefix_summary(piece, word, how) is .Some(summary) {
             if summary.live(seg) {
                 if p.summaries.is_empty() { p.prefix = word.clone() }
                 p.summaries.push(summary)
@@ -202,7 +201,7 @@ fn Postings.short_prefix(mut p: Postings, s: Snapshot, word: str) {
             seg.prefix_lists(piece, word, true, mut p.lists)
         }
     }
-    if !one && p.many() && s.len() > s.group_after { p.prefix = word.clone() }
+    if !one_letter(word) && p.many() && s.len() > s.group_after { p.prefix = word.clone() }
     p.check_order(s)
 }
 
@@ -237,8 +236,8 @@ fn Postings.covering(p: Postings, s: Snapshot, start: u32, end: u64) -> [Listed]
     lists[first..lo]
 }
 
-/// Whether the broad part of this prefix has stored membership, position
-/// zero and first-field sets. Small leftover lists are read normally.
+/// Whether the broad part of this prefix has stored membership.
+/// Small leftover lists are read normally.
 pub fn Postings.summarized(p: Postings) -> bool {
     if p.summaries.is_empty() { return false }
     let remaining: u64 = 0
@@ -248,6 +247,9 @@ pub fn Postings.summarized(p: Postings) -> bool {
     }
     true
 }
+
+/// Whether the stored sets can restrict the prefix to the first field.
+pub fn Postings.has_field_set(p: Postings) -> bool { p.summarized() && !p.summaries[0].membership_only() }
 
 /// Whether the expansion found no live lists, independent of cursor position.
 pub fn Postings.is_empty(p: Postings) -> bool { p.lists.is_empty() && p.summaries.is_empty() }
@@ -314,7 +316,10 @@ priv fn Postings.rows(p: Postings, s: Snapshot, w: Window, whole: bool, stop: ()
     let done = if p.crowded(s, w.start, end) is .Some(piece) { p.struck(s, piece, w.start, end, whole, stop, mut result) }
         else { p.lists_in(s, w.start, end, { => stop() }) { c, x => c.list.bitmap(x, base, mut rows, mut result, whole) } }
     if !done { return [] }
-    for a in p.summaries { a.bitmap(s.segment(a.piece), w.start, end, 0, mut result) }
+    for a in p.summaries {
+        if stop() { return [] }
+        a.bitmap(s.segment(a.piece), w.start, end, 0, mut result)
+    }
     result
 }
 
@@ -848,8 +853,8 @@ fn Cursor.starts_in(c: Cursor, s: Segment, field: u16, max: u16, length: u32) ->
 priv fn Cursor.first_two(c: Cursor, s: Segment, field: u16, length: u32, mut steps: Steps) -> bool {
     if c.end <= c.first + 1 { return false }
     if s.layout.field == field && c.leading(s).is_none() { return false }
-    // In an older segment reading any later position already needs
-    // the lengths. Most rows have no field of the required length.
+    // Without columns of counts, reading any later position already
+    // needs the lengths. Most rows have no field of the required length.
     if length != 0 && s.layout.columns == 0 && !s.has_length(c.row, length) { return false }
     let (here, first, second) = (false, false, false)
     let fits = length == 0
@@ -1103,13 +1108,33 @@ pub fn Postings.earliest(p: Postings, s: Snapshot, w: Window, limits: [u16], bit
     }
 }
 
+// Whether it pays to look at every row of a word's long lists for those in the first field: with few rows asked for it doesn't.
+priv fn Postings.by_blocks(p: Postings, s: Snapshot, start: u32, end: u64, field: u16, bits: [u64]) -> bool {
+    if p.pages { return false }
+    if bits.len != 0 {
+        let some = 0u64
+        for word in bits { some += word.popcount() }
+        if 8 * some < end - start.to_u64() { return false }
+    }
+    let lists = p.covering(s, start, end)
+    if lists.is_empty() { return false }
+    let (piece, segment, any) = (lists[0].piece, s.segment(lists[0].piece), false)
+    for c in lists {
+        if c.piece != piece { piece = c.piece; segment = s.segment(piece) }
+        if segment.layout.field != field { return false }
+        if !segment.layout.single && c.list.dense_in(segment) { any = true }
+    }
+    any
+}
+
 priv fn Postings.matching(p: Postings, s: Snapshot, w: Window, field: Option<u16>, limit: Option<u16>, single: bool, bits: [u64] = []) -> Vec<u64> {
     let base = w.start.to_u64()
     let end = std.num.min(END_DOC, w.end)
     if end <= base { return [] }
     let result = Vec.filled<u64>((end - base + 63) / 64, 0)
     let max = limit ?? std.u16.MAX
-    let stored = !single && (limit.is_none() || (field.is_none() && max == 0))
+    let stored = !single && (limit.is_none() || (field.is_none() && max == 0)) &&
+        (p.summaries.is_empty() || !p.summaries[0].membership_only())
     if limit.is_none() {
         for a in p.summaries { if field != .Some(a.field) { stored = false; break } }
     }
@@ -1118,6 +1143,18 @@ priv fn Postings.matching(p: Postings, s: Snapshot, w: Window, field: Option<u16
         if bits.len() != 0 && !p.summaries.is_empty() {
             for i in 0..result.len() { result[i] &= bits[i] }
         }
+    }
+    if field is .Some(first) && stored && p.by_blocks(s, w.start, end, first, bits) {
+        if s.ahead().cold { p.expect_places(s, w.start, end, base, bits) }
+        let (rows, places): ([u32; 128], [u32; 128]) = ([0; 128], [0; 128])
+        let _ = p.lists_in(s, w.start, end, { => false }) { c, x =>
+            if !x.segment.layout.single && c.list.dense_in(x.segment) { c.list.leading(x, base, bits, mut rows, mut places, mut result); return }
+            let cursor = c.list.cursor(c.piece, c.tag)
+            cursor.scan(x, base, bits, [], mut rows) { c, segment =>
+                if segment.layout.single || c.leading(segment).is_some() { result[(c.doc - base) >> 6] |= 1u64 << ((c.doc - base) & 63) }
+            }
+        }
+        return result
     }
     p.scan(s, w.start, end, !stored, base, bits) { c, segment =>
         let bit = c.doc - base
@@ -1453,7 +1490,7 @@ pub fn Postings.mark_ids(p: Postings, s: Snapshot, ids: [u32], mut keep: Vec<u64
     let last = ids[ids.len - 1]
     // Across many spellings one scan is cheaper than seeking every list
     // for each candidate. Keep the mask small even across distant pieces.
-    if p.pages && ids.len >= 256 {
+    if ids.len >= 256 && (p.pages || p.summaries.any({ a => a.code(s.segment(a.piece), 0) & BY_WINDOW != 0 })) {
         let i = 0u64
         while i < ids.len {
             let first = ids[i]
