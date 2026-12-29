@@ -332,7 +332,7 @@ fn sample_room(docs: u64, mean: u64, memory: u64) -> u64 { sic.documents.sample_
 // something was last learned, so that comes from how long they are now. If too few of them fit then, it only notes the length, and
 // the next step is something else.
 fn Generation.relearn(mut st: Generation, dir: str, memory: u64, needed: bool, room: (u64) -> bool, pending: || -> bool)
-    -> bool needs { std.sys.Fs } fails { Error } {
+    -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let (_, long, count) = st.priced(0, st.info.pieces.len(), st.model()?)?
     if count > 0 { st.info.mean_bytes = std.num.max(1u64, long / count) }
     let n = st.info.sample(memory, needed)
@@ -352,11 +352,34 @@ fn Generation.relearn(mut st: Generation, dir: str, memory: u64, needed: bool, r
     true
 }
 
+// How many documents each thread decodes ahead of the learner at most.
+priv const AHEAD: u64 = 32
+
+// Documents of a segment, one after the other, and where each ends. The first of these rows, and no more than it takes to have
+// `most` bytes.
+priv fn Generation.decoded(st: Generation, piece: u64, rows: [u32], most: u64) -> (std.bytes.Bytes, Vec<u64>) fails { Error } {
+    let s = st.segment(piece)
+    let model = st.model_for(piece)?
+    let json = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    for row in rows {
+        let (old, bytes) = s.stored(row, model)?
+        try { old.append(bytes, mut json)? } catch { _ => fail damaged("model sample") }
+        ends.push(json.len())
+        if json.len() >= most { break }
+    }
+    (json, ends)
+}
+
 // Takes one live row of each equal share of some segments, first some from everywhere and then the others. The two passes visit
-// exactly the same documents even with holes and overlapping segments.
+// exactly the same documents even with holes and overlapping segments. They're decoded by all threads, some at a time, and learned
+// from in their order, so how many threads there are doesn't change the model.
 fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, start: u64, stop: u64, n: u64, mean: u64, replay: bool,
-    pending: || -> bool) -> u64 fails { Error } {
-    let scratch = std.bytes.Bytes.new()
+    pending: || -> bool) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let width = std.tasks.Tasks.width()
+    let most = SAMPLE_BUFFER / width
+    let ahead = width * std.num.max(1u64, std.num.min(AHEAD, most / (2 * std.num.max(1u64, mean))))
+    let rows: Vec<u32> = []
     let turns = sic.documents.Turns.new(n, mean)
     let docs = st.live(start, stop)
     let total = 0u64
@@ -367,11 +390,9 @@ fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, start: u6
         let next = turns.place(taken, docs)
         for i in start..stop {
             let s = st.segment(i)
-            let model = st.model_for(i)?
             let end = seen + (s.docs - st.info.pieces[i].removed).to_u64()
             let row = 0u32
             while next < end {
-                if taken % 64 == 0 && pending() { return 0 }
                 if st.info.pieces[i].removed == 0 {
                     row = (next - seen).to_u32()
                 } else {
@@ -384,16 +405,37 @@ fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, start: u6
                     }
                 }
                 if row >= s.docs { fail damaged("live document count") }
-                let (old, bytes) = s.stored(row, model)?
-                scratch.clear()
-                try {
-                    old.decode(bytes, mut scratch)?
-                    if replay { trainer.replay_clean(scratch)? } else { trainer.add_clean(scratch)? }
-                } catch { _ => fail damaged("model sample") }
-                total += scratch.len()
+                rows.push(row)
                 taken += 1
-                if taken == until { break }
-                next = turns.place(taken, docs)
+                let last = taken == until
+                if !last { next = turns.place(taken, docs) }
+                if !last && next < end && rows.len() < ahead { continue }
+                let n = std.num.min(width, (rows.len() + 7) / 8)
+                let done = std.tasks.run_workers(n) { k => try st.decoded(i, rows[k * rows.len() / n..(k + 1) * rows.len() / n], most) }
+                let (fed, k) = (0u64, 0u64)
+                for result in move done {
+                    k += 1
+                    let (json, ends) = match move result { .Ok(r) => move r, .Err(e) => fail e }
+                    loop {
+                        let at = 0u64
+                        for to in ends {
+                            if (taken - rows.len() + fed) % 64 == 0 && pending() { return 0 }
+                            try {
+                                if replay { trainer.replay_clean(json.view_range(at, to))? } else { trainer.add_clean(json.view_range(at, to))? }
+                            } catch { _ => fail damaged("model sample") }
+                            fed += 1
+                            at = to
+                        }
+                        total += json.len()
+                        // They were longer than expected, so the rest of them comes only now.
+                        if fed == k * rows.len() / n { break }
+                        let (more, places) = st.decoded(i, rows[fed..k * rows.len() / n], most)?
+                        json = move more
+                        ends = move places
+                    }
+                }
+                rows.clear()
+                if last { break }
             }
             seen = end
             let _ = try st.files[i].file.advise(.DontNeed)
