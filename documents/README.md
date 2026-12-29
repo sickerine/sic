@@ -50,14 +50,14 @@ sic.documents.write_lengths(lengths, mut table)
   preserving earlier records and separators in a response buffer.
 - `model.field(record: [u8], name: str, mut out: std.bytes.Bytes) -> bool`
   returns the JSON value of a top-level key, including null. Absence empties
-  the buffer and returns false. For a known object layout the reader skips
-  unrelated values and stops when it has the requested field.
+  the buffer and returns false. The reader skips unrelated values and stops
+  when it has the requested field.
 - For a page of hits, build `let pick = sic.documents.Selection.new(names)`
   from the exact top-level names once. Call
   `model.fields(record, mut pick, mut out)?` for each hit. The result is an
   object in stored order with no extra fields. Empty selections and misses
-  produce `{}`. The reader caches offsets and copy sources for the last
-  object layout. A selection can be reused with different models or with
+  produce `{}`. The selection remembers what its fields depend on in the last
+  model, and where they are in the last object layout. It can be reused with different models or with
   untrained records. Resolve dotted paths above this layer.
 
 Before field discovery or key extraction, call
@@ -80,9 +80,30 @@ Nothing says how long the JSON is until it has been read. The coder begins with
 the lowest 16 bits of the length in its state, so the reader has to end up with
 them. JSON that wouldn't get shorter is stored as it is, with a zero byte after
 it, which no compressed body ends with.
-So is an object whose top-level names, in their order, no object of the sample
-had, or only one: the first symbol has to be the shape of the whole, as
-readers find the fields by it.
+
+A record begins with the document's names, as readers find the fields by them.
+If one in 64 documents of the sample has the same names in the same order, they
+have one symbol together, the shape. Others list their names: a symbol says so,
+then comes one for each name, and one that ends the list. A name's odds depend
+on the one before it, so the usual order costs next to nothing. A name that the
+sample didn't have, or only once, is spelled out by letters, and its value as
+words. The values follow in the order of the names. Objects inside others are
+written the same way, but as words if more than a quarter of their names are
+new (`names.blood`).
+
+So it hardly matters which fields a document has. In stores of one upload, in
+bytes a document:
+
+| | documents | their JSON | records |
+|---|---:|---:|---:|
+| papers of OpenAlex | 50,000 | 8,490 | 357 |
+| the same after an update that adds a field to all | 50,000 | 8,510 | 354 |
+| papers with each field left out at 5% | 50,000 | 8,070 | 334 |
+| papers without fields that are empty, zero or false | 50,000 | 7,330 | 343 |
+| made-up products with any of 30 optional fields | 90,000 | 590 | 113 |
+
+A record that lists its names takes about 4% more instructions to read as a whole than
+one with a shape.
 
 Without a model the first four bytes give the size of the JSON, which follows.
 
