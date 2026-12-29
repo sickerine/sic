@@ -57,8 +57,9 @@ sic.documents.write_lengths(lengths, mut table)
   `model.fields(record, mut pick, mut out)?` for each hit. The result is an
   object in stored order with no extra fields. Empty selections and misses
   produce `{}`. The selection remembers what its fields depend on in the last
-  model, and where they are in the last object layout. It can be reused with different models or with
-  untrained records. Resolve dotted paths above this layer.
+  model, and where they are in the last object layout. It can be reused with
+  different models or with untrained records. Resolve dotted paths above this
+  layer.
 
 Before field discovery or key extraction, call
 `normalize(root: std.json.DocNode, mut out: std.bytes.Bytes) -> bool`. True
@@ -96,14 +97,14 @@ bytes a document:
 
 | | documents | their JSON | records |
 |---|---:|---:|---:|
-| papers of OpenAlex | 50,000 | 8,490 | 357 |
-| the same after an update that adds a field to all | 50,000 | 8,510 | 354 |
-| papers with each field left out at 5% | 50,000 | 8,070 | 334 |
-| papers without fields that are empty, zero or false | 50,000 | 7,330 | 343 |
-| made-up products with any of 30 optional fields | 90,000 | 590 | 113 |
+| papers of OpenAlex | 50,000 | 7,982 | 345 |
+| the same after an update that adds a field to all | 50,000 | 7,993 | 354 |
+| papers with 5% of their fields left out | 50,000 | 7,585 | 334 |
+| papers without what is empty, zero or false | 50,000 | 7,505 | 343 |
+| made-up products with any of 30 optional fields | 90,000 | 595 | 113 |
 
-A record that lists its names takes about 4% more instructions to read as a whole than
-one with a shape.
+To read a whole paper takes 134,000 instructions if all its names have one
+symbol, and 138,000 if 5% of its fields are left out and the names are listed.
 
 Without a model the first four bytes give the size of the JSON, which follows.
 
