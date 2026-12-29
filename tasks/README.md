@@ -123,6 +123,9 @@ fails too, new tasks and changes are refused until it succeeds, and searches go 
 own sync failed may be done nevertheless.
 
 `Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
+The indexes that were open then are read through and compared with their checksums, see [doubts.blood](doubts.blood). A file
+that was found right isn't read again for an hour, so damage that comes after that is noticed by the next merge, after an hour or
+after a restart of the machine. Searches compare nothing.
 
 ## Webhooks and exports
 
