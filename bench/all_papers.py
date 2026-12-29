@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Loads all of OpenAlex's papers into sic, or as many as asked for, on a disk that couldn't hold them besides the store.
 
-    all_papers.py WORK SIC [--records N] [--cores N] [--fetchers N] [--ahead N] [--room GB] [--memory SIZE]
+    all_papers.py WORK SIC [--records N] [--cores N] [--fetchers N] [--ahead N] [--room GB] [--memory SIZE] [--near FOLDER]
 
 It downloads the files of OpenAlex's free snapshot in an order dealt by chance, some 5 million records at a time, deals their records out to
 packed files as openalex.py does, sends these to sic and deletes them. --ahead (2) such groups wait while one is loaded. The list of the
@@ -13,10 +13,13 @@ records as its manifest says, or it's fetched again, and in the end the store ha
 
 In the end it waits until nothing is left to join. WORK/load.txt and WORK/store/grow.json tell how the load went, WORK/searches.txt how long
 searches take. large.py compares versions in the same WORK. WORK/papers may be a link to a folder on another disk.
+With --near the finished store is copied to FOLDER and searched there, for a WORK on a disk that's shared with other machines and slow to
+answer. That needs 10 GB more than the store has; if they aren't free, it ends with 1 and neither copies nor searches.
 
 It needs the internet, Linux and Python 3.8. All 465 million papers are 675 GB to download.
 """
 import argparse, glob, json, os, random, shutil, signal, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # A process that's started from here also has the folder conformance in its path, with another large.py.
@@ -73,11 +76,30 @@ def fetch(todo, papers, processes, ahead):
         coming.rename(place)
 
 
+def nearer(store, folder):
+    """Copies the store to the folder and returns where it is, and in how many seconds it came."""
+    here, began = folder / "store", time.time()
+    shutil.rmtree(here, ignore_errors=True)
+    files = [f.relative_to(store) for f in (store / "data").rglob("*") if f.is_file()]
+    # A disk that packs files itself says that they take less than they will here.
+    size, free = sum((store / f).stat().st_size for f in files), shutil.disk_usage(folder).free
+    if size + 10e9 > free:
+        raise SystemExit(f"STORE TOO LARGE: it has {size / 1e9:.1f} GB, and {folder} has {free / 1e9:.1f} GB free. Nothing was copied or searched")
+    for place in {f.parent for f in files}:
+        (here / place).mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda f: shutil.copyfile(store / f, here / f), files))
+    if short := [str(f) for f in files if (here / f).stat().st_size != (store / f).stat().st_size]:
+        raise SystemExit(f"not copied whole: {', '.join(short)}")
+    return here, time.time() - began
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("work", type=Path), p.add_argument("sic"), p.add_argument("--records", type=int)
     p.add_argument("--cores", type=int, default=16), p.add_argument("--fetchers", type=int, default=12), p.add_argument("--ahead", type=int, default=2)
     p.add_argument("--room", type=float, default=60), p.add_argument("--memory", default="4GiB")
+    p.add_argument("--near", type=Path)
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside; the same command goes on"))
     os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:a.cores])
@@ -154,9 +176,10 @@ def main():
             "as many papers as the snapshot's list says\n" if found["documents"] == found["records"] else f"PAPERS MISSING: the snapshot's list says {found['records']:,}\n"))
     print((work / "load.txt").read_text(), flush=True)
     if not (work / "searches.txt").exists():
-        result = search(server, str(store), [], json.loads((work / "timed.json").read_text()), 16, 60)
+        place, took = nearer(store, a.near.resolve()) if a.near else (store, 0)
+        result = search(server, str(place), [], json.loads((work / "timed.json").read_text()), 16, 60)
         write(work / "searches.json", json.dumps(result))
-        lines = [f"{processor()}; opened in {result['open_seconds']} s", "kind: milliseconds of the middle, of 95 in 100 and of the longest search, one client, then 16"]
+        lines = [f"{processor()}; opened in {result['open_seconds']} s" + (f", on a copy made in {took:.0f} s" if a.near else ""), "kind: milliseconds of the middle, of 95 in 100 and of the longest search, one client, then 16"]
         lines += [f"{kind:14} " + " | ".join(f"{t.get('p50', '-')} {t.get('p95', '-')} {t.get('max', '-')}" for t in (found["first"], found["16 clients"]))
                   for kind, found in result["searches"].items()]
         write(work / "searches.txt", "\n".join(lines) + "\n")
