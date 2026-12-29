@@ -34,12 +34,17 @@ def numbers(before, tag):
     return [re.sub("[<>@]", lambda c: f"&#{ord(c[0])};", line[1:]) for line in out.splitlines() if not PRIVATE.search(line)]
 
 
+def form(commit):
+    """The number of the form in which a version writes its files. The first ones had none."""
+    found = re.search(r"^pub const FORMAT: u64 = (\d+)$", run("git", "show", f"{commit}:index/manifest.blood"), re.M)
+    return found and found[1]
+
+
 def main():
     o = argparse.ArgumentParser(description=__doc__)
     o.add_argument("version")
     o.add_argument("commit")
     o.add_argument("--before", default="", help="the tag of the nightly before")
-    o.add_argument("--back", default="", help="whether the one before opens a folder of this one: yes or no")
     o = o.parse_args()
     now, then = open(NOTES).read(), told(o.before) if o.before else ""
     made = datetime.fromtimestamp(int(run("git", "show", "-s", "--format=%ct", o.commit)), timezone.utc)
@@ -53,9 +58,8 @@ def main():
     out += ["## Known faults", "", *part(now, "Known faults"),
             f"- Some answers differ from Meilisearch's, mostly on purpose: [the list]({REPO}/blob/{o.commit}/conformance/not-tested.md#4-where-sic-differs-on-purpose).", ""]
     if o.before:
-        out += ["## The files it writes", "", f"It opens what {o.before[1:]} and earlier ones wrote. " + (
-            f"{o.before[1:]} opens its files too." if o.back == "yes" else
-            f"**The form has changed: {o.before[1:]} refuses a folder once this one has started on it.** Copy the folder first if you may want to go back."), ""]
+        out += ["## The files it writes", "", f"The same as {o.before[1:]}: it opens the folder of that one." if form(o.commit) == form(o.before) else
+                f"**They have changed since {o.before[1:]}: start it with a new folder, and load your documents again.** It doesn't open the folder of another version, and changes nothing there.", ""]
     file = f"sic-{o.version}"
     out += ["## Which file", "", "| | needs |", "|---|---|",
             f"| `{file}-linux-x86_64.tar.gz` | glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9, Amazon Linux 2023) and a processor with AVX2, as nearly all of the last ten years have. On others it ends with `Illegal instruction`. |",

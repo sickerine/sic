@@ -127,16 +127,21 @@ a merge can copy unchanged records and write a new directory.
 
 Use `sample_size(expected_rows, mean_bytes, budget)` to estimate how many rows
 to collect. The budget in bytes covers the trainer. Allow space separately
-for reading the current chunk. The estimate depends on the distribution of
-values and keys. Zero means the allowance is too small for training.
+for reading the current chunk. The estimate is for values and keys that repeat.
+Zero means the allowance is too small for training.
 
-Start `let trainer = sic.documents.Trainer.new(n, expected_rows)` with the
-actual sample count, or `rows_to_learn(expected_rows)` if that's fewer. Feed the sample in order with `trainer.add(rows)?` for
+Start `let trainer = sic.documents.Trainer.new(n, expected_rows, budget)` with the
+actual sample count, or `rows_to_learn(expected_rows)` if that's fewer. If the strings don't repeat, it learns only from
+those that fit into the budget, of which the rows that it keeps whole take a quarter at most. Feed the sample in order with `trainer.add(rows)?` for
 each chunk of JSON strings. Read the same rows in the same order again with
 `trainer.replay(rows)?`. The chunk boundaries may differ. Finish with
-`let bytes = sic.documents.Trainer.finish(move trainer)?`. Each pass must
+`let bytes = sic.documents.Trainer.finish(move trainer, { => false })?`. Each pass must
 have exactly n rows. The caller is responsible for replaying the same data.
 Discard the trainer on error.
+
+All of this can take seconds. If something else may have to be done meanwhile, give `finish` a closure that says so, and
+`add_clean` and `replay_clean` as well. It's asked every few milliseconds. After it said yes the trainer learns
+nothing more, and the model is empty.
 
 The learner chooses its rules by about the first thousand rows it gets. If the
 sample is sorted, those are all alike, so give it row `turns.row(i)` as the `i`th
@@ -147,7 +152,7 @@ of each equal share, but not at equal steps, which rows that repeat could line u
 with. It's the same row each time.
 
 When reading back records from a model, pass the decoded bytes directly to
-`trainer.add_clean(bytes)?` and `trainer.replay_clean(bytes)?`, one object
+`trainer.add_clean(bytes, stop)?` and `trainer.replay_clean(bytes, stop)?`, one object
 per call. Both expect validated objects with duplicate keys resolved. Reuse
 the decode buffer between calls.
 

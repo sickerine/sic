@@ -61,6 +61,8 @@ fn record_span(data: [u8], local: u32) -> (u64, u64) fails { Error } {
 }
 
 priv const SAMPLE_ROWS: u64 = 20_000
+// So many bytes of JSON are worth a model.
+priv const LEAST: u64 = 512 * 1024
 
 priv fn sample_bytes(budget: u64) -> u64 { std.num.min(32u64 * 1024 * 1024, budget / 2) }
 
@@ -68,7 +70,7 @@ priv fn sample_bytes(budget: u64) -> u64 { std.num.min(32u64 * 1024 * 1024, budg
 fn Generation.train(mut st: Generation, dir: str, rows: [Row], budget: u64, source: u64) needs { std.sys.Fs } fails { Error } {
     if st.info.latest_model() != 0 || rows.len() < 512 { return }
     let max = sample_bytes(budget)
-    if max < 512 * 1024 { return }
+    if max < LEAST { return }
     let all: u64 = 0
     for row in rows { all += row.text.len() }
     let bytes: u64 = 0
@@ -168,7 +170,7 @@ priv fn Input.find_names(mut input: Input, wanted: [str], mut m: Manifest, budge
 
 priv fn Generation.learn(mut st: Generation, dir: str, sample: [str], bytes: u64, rows: u64, source: u64)
     needs { std.sys.Fs } fails { Error } {
-    if bytes < 512 * 1024 { return }
+    if bytes < LEAST { return }
     let mean = std.num.max(1u64, bytes / sample.len())
     let expected = std.num.max(rows, source / mean)
     let learned = match try sic.documents.learn_for(sample, expected) {
@@ -209,19 +211,23 @@ priv struct Source {
     to: u64
 }
 
+// How much JSON each thread packs before the next look at whether something else is to be done. That takes about ten milliseconds.
+priv const PACK_ROUND: u64 = 1 << 20
+
 // Limit both bytes and rows in flight. In particular, a batch of large
 // records must not allocate a full buffer for every worker.
 fn Generation.recode(st: Generation, runs: [Stretch], target: u64, memory: u64, pending: || -> bool, mut out: Output)
     -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let width = std.tasks.Tasks.width()
-    let limit = std.num.min(memory / 16, 8u64 << 20)
+    let limit = std.num.min(memory / 16, std.num.min(width, 8u64) * PACK_ROUND)
+    let most = width * std.num.min(512u64, PACK_ROUND / st.info.mean() + 1)
     let symbols = sic.documents.Symbols.new()
-    let batch = Vec.with_capacity<Source>(width * 512)
+    let batch = Vec.with_capacity<Source>(most)
     let rows = row_count(runs)
     let lengths = Vec.with_capacity<u32>(rows)
     let at = 0u64
     let bytes = 0u64
-    let released = 0u64
+    let read = 0u64
     let low = st.files.len()
     let high = 0u64
     let start = 0u64
@@ -233,7 +239,7 @@ fn Generation.recode(st: Generation, runs: [Stretch], target: u64, memory: u64, 
         let first = find_row(runs, mut at, start).piece
         let direct = st.info.pieces[first].model == target && !st.segment(first).is_renewed()
         let total = 0u64
-        while start < rows && batch.len() < width * 512 {
+        while start < rows && batch.len() < most {
             let p = find_row(runs, mut at, start)
             let (from, to) = record_span(st.segment(p.piece).records(), p.local)?
             if !batch.is_empty() && total + (to - from) > limit { break }
@@ -249,6 +255,7 @@ fn Generation.recode(st: Generation, runs: [Stretch], target: u64, memory: u64, 
             total += to - from
             start += 1
         }
+        read += total
         let size = batch.len()
         if direct {
             let src = st.segment(first).records()
@@ -270,9 +277,9 @@ fn Generation.recode(st: Generation, runs: [Stretch], target: u64, memory: u64, 
         }
         // Rows advance within each input. Drop the mapped pages already
         // copied so a merge need not keep the whole collection resident.
-        if bytes - released >= 32 << 20 || start == rows {
+        if read >= 32 << 20 || start == rows {
             for i in low..high { let _ = try st.files[i].file.advise(.DontNeed) }
-            released = bytes
+            read = 0
             low = st.files.len()
             high = 0
         }
@@ -310,19 +317,35 @@ priv fn Generation.recode_block(st: Generation, batch: [Source], target: u64, sy
     records
 }
 
+// Whether a model is needed, however few documents there are to learn from. An index that never got enough at once has none, and
+// learns one when it's `idle`: until then small uploads would wait for it.
+fn Generation.needs_model(st: Generation, idle: bool) -> bool {
+    if st.info.latest_model() != 0 || !st.info.pieces.any({ p => p.model == 0 }) { return false }
+    let plain = 0u64
+    for i in 0..st.info.pieces.len() { if st.info.pieces[i].model == 0 { plain += st.segment(i).record_size() } }
+    idle && plain >= LEAST
+}
+
 // The usual size of a document's JSON, or a guess before anything was learned.
 fn Manifest.mean(m: Manifest) -> u64 { if m.mean_bytes == 0 { 8192u64 } else { m.mean_bytes } }
 
 // Growth alone doesn't make a new model better. What's there may be sorted, and then a model that wins on all of it can lose on
 // what comes. So it takes four times the rows. A sample has 200,000 at most, so nothing is learned after one of more than 50,000.
-fn Manifest.sample(m: Manifest, memory: u64) -> u64 {
-    if memory <= SAMPLE_BUFFER || m.docs < 20_000 || m.docs / 9 < m.trained_for { return 0 }
+// Without a model any sample will do.
+fn Manifest.sample(m: Manifest, memory: u64, needed: bool = false) -> u64 {
+    if memory <= SAMPLE_BUFFER || (!needed && (m.docs < 20_000 || m.docs / 9 < m.trained_for)) { return 0 }
     let n = sample_room(m.docs, m.mean(), memory)
-    if n / 4 < m.training_rows { return 0 }
+    if !needed && n / 4 < m.training_rows { return 0 }
     if n < 512 { 0u64 } else { n }
 }
 
-priv const SAMPLE_BUFFER: u64 = 16 << 20
+// The rows to learn from now, or 0.
+fn Generation.sample(st: Generation, memory: u64, learn: Learn) -> u64 {
+    if learn == .Never { 0 } else { st.info.sample(memory, st.needs_model(learn == .First)) }
+}
+
+// What reading a sample takes besides learning from it.
+const SAMPLE_BUFFER: u64 = 16 << 20
 
 /// How many of so many documents that are `mean` bytes long can be learned from in this memory.
 fn sample_room(docs: u64, mean: u64, memory: u64) -> u64 { sic.documents.sample_size(docs, mean, memory.saturating_sub(SAMPLE_BUFFER)) }
@@ -330,20 +353,21 @@ fn sample_room(docs: u64, mean: u64, memory: u64) -> u64 { sic.documents.sample_
 // Learns from the rows that are worth it of the sample that there's memory for. Documents may have become longer or shorter since
 // something was last learned, so that comes from how long they are now. If too few of them fit then, it only notes the length, and
 // the next step is something else.
-fn Generation.relearn(mut st: Generation, dir: str, memory: u64, room: (u64) -> bool, pending: || -> bool)
-    -> bool needs { std.sys.Fs } fails { Error } {
-    let (_, long, count) = st.priced(0, st.info.pieces.len(), st.model()?)?
+fn Generation.relearn(mut st: Generation, dir: str, memory: u64, needed: bool, room: (u64) -> bool, pending: || -> bool)
+    -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let (_, long, count) = st.priced(0, st.info.pieces.len(), st.model()?, pending)?
+    if pending() { return false }
     if count > 0 { st.info.mean_bytes = std.num.max(1u64, long / count) }
-    let n = st.info.sample(memory)
+    let n = st.info.sample(memory, needed)
     if n == 0 { return true }
     let rows = std.num.min(n, sic.documents.rows_to_learn(st.info.docs))
-    let trainer = sic.documents.Trainer.new(rows, st.info.docs)
+    let trainer = sic.documents.Trainer.new(rows, st.info.docs, memory - SAMPLE_BUFFER)
     let all = st.info.pieces.len()
     let mean = st.info.mean()
     let bytes = st.feed(mut trainer, 0, all, rows, mean, false, pending)?
     if bytes == 0 || st.feed(mut trainer, 0, all, rows, mean, true, pending)? == 0 || pending() { return false }
-    let learned = try { sic.documents.Trainer.finish(move trainer)? } catch { _ => fail damaged("model training") }
-    if pending() || !room(st.additional(learned.len())) || pending() { return false }
+    let learned = try { sic.documents.Trainer.finish(move trainer, pending)? } catch { _ => fail damaged("model training") }
+    if learned.is_empty() || pending() || !room(st.additional(learned.len())) || pending() { return false }
     st.attach(dir, .None, learned)?
     st.info.trained_for = st.info.docs
     st.info.training_rows = n
@@ -351,11 +375,40 @@ fn Generation.relearn(mut st: Generation, dir: str, memory: u64, room: (u64) -> 
     true
 }
 
+// How many documents each thread decodes ahead of the learner at most.
+priv const AHEAD: u64 = 32
+
+// How many bytes of documents a thread decodes before the learner asks again whether to stop. That takes a few milliseconds.
+// Together they take no more than the buffer.
+fn decoded_at_once(width: u64) -> u64 { std.num.min(SAMPLE_BUFFER / width, 1 << 20) }
+
+// Documents of a segment, one after the other, and where each ends. The first of these rows, and no more than it takes to have
+// `most` bytes.
+priv fn Generation.decoded(st: Generation, piece: u64, rows: [u32], most: u64) -> (std.bytes.Bytes, Vec<u64>) fails { Error } {
+    let s = st.segment(piece)
+    let model = st.model_for(piece)?
+    let json = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    for row in rows {
+        let (old, bytes) = s.stored(row, model)?
+        try { old.append(bytes, mut json)? } catch { _ => fail damaged("model sample") }
+        ends.push(json.len())
+        if json.len() >= most { break }
+    }
+    (json, ends)
+}
+
 // Takes one live row of each equal share of some segments, first some from everywhere and then the others. The two passes visit
-// exactly the same documents even with holes and overlapping segments.
+// exactly the same documents even with holes and overlapping segments. They're decoded by all threads, some at a time, and learned
+// from in their order, so how many threads there are doesn't change the model.
 fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, start: u64, stop: u64, n: u64, mean: u64, replay: bool,
-    pending: || -> bool) -> u64 fails { Error } {
-    let scratch = std.bytes.Bytes.new()
+    pending: || -> bool) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let width = std.tasks.Tasks.width()
+    let most = decoded_at_once(width)
+    let each = std.num.max(1u64, std.num.min(AHEAD, most / (2 * std.num.max(1u64, mean))))
+    // A thread is only worth it for some rows, unless they're long.
+    let few = std.num.min(8u64, each)
+    let rows: Vec<u32> = []
     let turns = sic.documents.Turns.new(n, mean)
     let docs = st.live(start, stop)
     let total = 0u64
@@ -366,11 +419,9 @@ fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, start: u6
         let next = turns.place(taken, docs)
         for i in start..stop {
             let s = st.segment(i)
-            let model = st.model_for(i)?
             let end = seen + (s.docs - st.info.pieces[i].removed).to_u64()
             let row = 0u32
             while next < end {
-                if taken % 64 == 0 && pending() { return 0 }
                 if st.info.pieces[i].removed == 0 {
                     row = (next - seen).to_u32()
                 } else {
@@ -383,16 +434,39 @@ fn Generation.feed(st: Generation, mut trainer: sic.documents.Trainer, start: u6
                     }
                 }
                 if row >= s.docs { fail damaged("live document count") }
-                let (old, bytes) = s.stored(row, model)?
-                scratch.clear()
-                try {
-                    old.decode(bytes, mut scratch)?
-                    if replay { trainer.replay_clean(scratch)? } else { trainer.add_clean(scratch)? }
-                } catch { _ => fail damaged("model sample") }
-                total += scratch.len()
+                rows.push(row)
                 taken += 1
-                if taken == until { break }
-                next = turns.place(taken, docs)
+                let last = taken == until
+                if !last { next = turns.place(taken, docs) }
+                // One that's this long even as a record is the last, so that no two of them are in memory at once.
+                let (from, to) = record_span(s.records(), row)?
+                if !last && next < end && rows.len() < width * each && to - from < most { continue }
+                let n = std.num.min(width, (rows.len() + few - 1) / few)
+                let done = std.tasks.run_workers(n) { k => try st.decoded(i, rows[k * rows.len() / n..(k + 1) * rows.len() / n], most) }
+                let (fed, k) = (0u64, 0u64)
+                for result in move done {
+                    k += 1
+                    let (json, ends) = match move result { .Ok(r) => move r, .Err(e) => fail e }
+                    loop {
+                        let at = 0u64
+                        for to in ends {
+                            if pending() { return 0 }
+                            try {
+                                if replay { trainer.replay_clean(json.view_range(at, to), pending)? } else { trainer.add_clean(json.view_range(at, to), pending)? }
+                            } catch { _ => fail damaged("model sample") }
+                            fed += 1
+                            at = to
+                        }
+                        total += json.len()
+                        // They were longer than expected, so the rest of them comes only now.
+                        if fed == k * rows.len() / n { break }
+                        let (more, places) = st.decoded(i, rows[fed..k * rows.len() / n], most)?
+                        json = move more
+                        ends = move places
+                    }
+                }
+                rows.clear()
+                if last { break }
             }
             seen = end
             let _ = try st.files[i].file.advise(.DontNeed)
