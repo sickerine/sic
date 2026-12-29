@@ -62,7 +62,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `e.indexes(offset: u64, limit: u64, a: Access) -> str`, `e.index(uid: str) -> str`
 - `e.stats(a: Access, human: bool, parts: bool) -> str`, `e.index_stats(uid: str, human: bool, parts: bool) -> str`, where `human`
   stands for `sizeFormat=human` and `parts` for `showInternalDatabaseSizes=true`. For one index `parts` also gives
-  `segmentsToMerge`, the bytes that are merged next. `isIndexing` doesn't tell about merging, as in Meilisearch.
+  `segmentsToMerge`, the bytes that are merged next, without those of small indexes that only wait for a long pause to be put into one
+  segment. `isIndexing` doesn't tell about merging, as in Meilisearch.
 - `e.settings(uid: str) -> std.json.Value`: all of them, with defaults and hidden secrets, in the order
   of `GET /indexes/{uid}/settings`, without those of features that are off. A sub-route answers with one
   member.
