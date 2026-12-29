@@ -17,7 +17,7 @@ impl<S: ?Discard + Source> Source for Only<S> {
     fn elapsed(s: Self, start: u64) -> u64 { Source.elapsed<S>(s.all, start) }
     fn allows(s: Self, w: sic.index.Window, mut bits: Vec<u64>) -> bool {
         let (room, only) = (sic.filter.Room.new(), Vec.new<u64>())
-        if !s.only.find(s.disk, w, mut room, mut only) || !Source.allows<S>(s.all, w, mut bits) { return false }
+        if !s.only.find(s.disk, w, mut room, mut only) || (!s.alone && !Source.allows<S>(s.all, w, mut bits)) { return false }
         if bits.is_empty() { bits = only } else { for i in 0..1024 { bits[i] &= only[i] } }
         true
     }
@@ -75,9 +75,104 @@ fn Kept.add<S: ?Discard + Source>(mut kept: Kept, s: S, disk: sic.index.Snapshot
     false
 }
 
+/// What finds the documents that have no value seen before and weren't gone through.
+fn Kept.left(mut kept: Kept, disk: sic.index.Snapshot, selection: Selection) -> sic.filter.Finder {
+    let only = if selection is .Filter(f) { kept.seen.others(disk, f) } else { kept.seen.others(disk, sic.filter.Finder.all(disk)) }
+    if kept.blank.is_empty() { only } else { only.without(sic.filter.Finder.of(disk, kept.blank)) }
+}
+
+/// The first documents by a rank that only depends on each.
+fn first_ones<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, synonyms: bool) -> Option<Answer> {
+    let .Some(answer) = quick(s, settings, q, parsed, capacity, start, mut Given {}, nobody, synonyms) else { return .None }
+    if !answer.degraded && !answer.hits.all({ h => clean(h) }) {
+        let .Some(other) = quick(s, settings, q, parsed, capacity, start, mut Given {}, nobody, true) else { return .None }
+        answer = other
+    }
+    if answer.degraded { .None } else { .Some(answer) }
+}
+
+/// The next ones that start with the only word and have it in the best field, as many as asked for, and whether all others come after
+/// these. There can be far fewer than there are others, and those needn't be read to know.
+fn openers<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, order: Vec<str>, capacity: u64, start: u64) -> (Answer, bool) {
+    let (job, _, _) = one_word(s, disk, settings, q, parsed, order, capacity, start)
+    let x = Single.new(job, settings, q.limit)
+    x.all = true
+    let top = x.opening(job, s, disk, settings, parsed.parts[0].words[0], 0)
+    let ended = top.ended
+    (top.answer(job, settings, Page.new(s, q, settings.maximum)), ended)
+}
+
+/// How many documents at least have to have a word for [[unlike]] to be worth trying before columns, and how many if all that count are
+/// asked for, which have to be gone through in either way.
+const FREQUENT: u64 = 1 << 18
+const FREQUENT_FOR_ALL: u64 = 1 << 20
+
+/// How often [[unlike]] asks for the next ones at most before other ways are tried. Each time brings all values of more than a thousand
+/// documents, so there are rarely more than two. Where documents with the same value lie together it can be a single value each time.
+const ROUNDS: u64 = 4
+
+/// How many of the first documents tell whether other ways are done at once: these start with as many.
+const OPENING: u64 = 4096
+
+/// Whether asking for the next ones again and again is likely to be worth it, by the first documents where a field starts with the only
+/// word, in a tenth of the windows at most. If it isn't finished, those with the word as it is come first, and longer ones are only looked
+/// at if there are too few of these. A beginning of very many words is known to be worth it without opening them all.
+fn pays<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, part: Part, all: bool) -> bool {
+    let page = Page.new(s, q, settings.maximum)
+    let want = page.offset + page.limit
+    if want == 0 || !rules(settings, q, false).any({ rule => rule == "wordPosition" }) { return true }
+    let least = std.num.min(STEP, want * 2 + 24)
+    let most = if all { std.u64.MAX } else { settings.maximum + want }
+    if opens_well(s, disk, q, disk.postings(part.words[0]), least, most) is .Some(good) { return good }
+    if !part.prefix { return false }
+    let longer = disk.prefix_postings(part.words[0])
+    longer.many() || (opens_well(s, disk, q, longer, least, most) ?? false)
+}
+
+/// What the first documents that start with a word say, or none if there are fewer than `least`: then finding the first ones takes as long
+/// as going through all. If a thousand of them have so few values that all rounds can't bring what's needed, there's no use in starting.
+/// And if a few thousand have every value, other ways, which go through them in the same order, are done with these.
+fn opens_well<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, q: Query, cursor: sic.index.Postings, least: u64, most: u64) -> Option<bool> {
+    let .Some(name) = q.distinct else { return .None }
+    if cursor.is_empty() { return .None }
+    let seen = Source.unseen(s, name)
+    let values = seen.largest(disk)
+    // How many were gone through, and how many of them had something new or no value.
+    let (count, found) = (0u64, 0u64)
+    for n in 0..std.num.max(1, disk.windows() / 10) {
+        let (w, allowed) = (sic.index.Window.new(n), Vec.new<u64>())
+        if !Source.allows(s, w, mut allowed) { continue }
+        let bits = cursor.first_bitmap(disk, w, .None, false, allowed)
+        for j in 0..bits.len() {
+            while bits[j] != 0 {
+                let d = w.start + (j * 64 + bits[j].trailing_zeros()).to_u32()
+                bits[j] &= bits[j] - 1
+                if !seen.has(disk, d) { let _ = seen.add(disk, d); found += 1 }
+                count += 1
+                // Without a filter it's known how many values there are, and with enough documents without one those count as well.
+                if count == STEP && found * ROUNDS < values { return .Some(!(Source.selection(s) is .All) || (found * ROUNDS >= most || seen.bound(disk) >= most)) }
+                if count == OPENING { return .Some(!seen.complete(disk)) }
+            }
+        }
+    }
+    if count < least { .None } else { .Some(count < STEP || !seen.complete(disk)) }
+}
+
+/// Whether it's about one word that so many documents have that [[unlike]] is worth trying before columns: with fewer, going through
+/// all of them costs no more than asking twice.
+fn one_frequent<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, all: bool) -> bool {
+    let .Some(disk) = Source.disk(s) else { return false }
+    let least = std.num.max(disk.len() / 20 + 1, if all || Page.new(s, q, settings.maximum).exhaustive { FREQUENT_FOR_ALL } else { FREQUENT })
+    q.distinct.is_some() && parsed.parts.len() == 1 && q.fields.is_none() && often(s, parsed, least) && !rules(settings, q, false).any({ rule => rule.contains(":") }) &&
+        pays(s, disk, settings, q, parsed.parts[0], all)
+}
+
 /// The answer to a question with words and `distinct`, if every document's rank only depends on itself, or if it's about few
 /// documents after the first hits. With `all` also what finds the documents that count.
-fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, all: bool) -> Option<(Answer, Option<sic.filter.Finder>)> {
+///
+/// If the first hits aren't enough, `ahead` still gets those that are sure. Where the only word isn't `frequent`, ranking all that it
+/// finds once comes before asking again and again.
+fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, all: bool, mut ahead: Sure, frequent: bool = false) -> Option<(Answer, Option<sic.filter.Finder>)> {
     let .Some(field) = q.distinct else { return .None }
     let .Some(disk) = Source.disk(s) else { return .None }
     if settings.over(start) { return .None }
@@ -110,6 +205,7 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
         let .Some(answer) = quick(s, few, plain, parsed, capacity, start, mut Given {}, nobody, synonyms) else { return .None }
         // What was skipped looks like typos, and asking again would take as long.
         if answer.degraded { return .None }
+        if !synonyms { ahead = Sure.new(s, answer.hits, first) }
         let mixed = false
         if !answer.hits.all({ h => clean(h) }) {
             let p = if parsed.parts.len() > 1 { prepared(s, settings, parsed, Plan {}, true) } else { Plan {} }
@@ -133,52 +229,100 @@ fn unlike<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
         over = kept.add(s, disk, answer.hits, want)
         if mixed && !over { return .None }
     }
-    plain.limit = 0
     if kept.hits.len() >= most || (kept.hits.len() >= want && !all && !page.exhaustive && q.fields.is_none() && many(s, disk, settings, q, parsed, field, most, start)) {
         for i in page.offset..want { page.answer.hits.push(kept.hits[i].clone()) }
         page.answer.total = most
         return .Some((page.answer, .None))
     }
+    // The total depends on the values of all that come out equal to the last hit, and there can be very many of these. Most have a value
+    // seen before, so asking again without those soon gets to the end.
+    let size = first
+    // With several words the levels go on from here.
+    let one = parsed.parts.len() == 1
+    if !over && next == size && one && !frequent && run_out(s, settings, q, parsed, start, all, .Some(TOGETHER)) is .Some(found) { return .Some(found) }
+    // Whether no document is left that starts with the word. Later rounds only take more away.
+    let (rounds, through, before) = (0u64, false, 0u64)
+    // With a filter nobody knows how many values there are.
+    let counted = frequent && Source.selection(s) is .All
+    while !over && next == size && one && q.fields.is_none() {
+        if kept.seen.complete(disk) { over = true; break }
+        if settings.over(start) || rounds == ROUNDS { return .None }
+        if counted && rounds > 0 {
+            // As many new values as the last time for each document may have to be enough for all that are left.
+            let missing = std.num.min(most, kept.seen.largest(disk)).saturating_sub(kept.hits.len() - kept.blank.len())
+            if (kept.hits.len() - before) * STEP * (ROUNDS - rounds) / size < missing { return .None }
+        }
+        rounds += 1
+        before = kept.hits.len()
+        // A word as it is takes no longer for more of them.
+        size = if parsed.parts[0].prefix { std.num.min(size * 4, STEP) } else { STEP }
+        plain.limit = size
+        let left: Only<S> = Only { all: s, disk, only: kept.left(disk, Source.selection(s)), alone: !(Source.selection(s) is .Windows) }
+        if !synonyms && !through {
+            let (some, ended) = openers(left, disk, few, plain, parsed, order, capacity, start)
+            if settings.over(start) { return .None }
+            if ended || some.hits.len() == size {
+                next = some.hits.len()
+                // The others come after the last hit only if it's one that starts with the word too, or one before these.
+                over = kept.add(s, disk, some.hits, want) || kept.hits.len() >= most || (ended && !some.hits.is_empty() && kept.hits.len() >= want)
+                through = ended
+                if over || !ended { continue }
+                left = Only { all: s, disk, only: kept.left(disk, Source.selection(s)), alone: !(Source.selection(s) is .Windows) }
+            }
+        }
+        let .Some(more) = first_ones(left, few, plain, parsed, capacity, start, synonyms) else { return .None }
+        next = more.hits.len()
+        over = kept.add(s, disk, more.hits, want) || next < size || kept.hits.len() >= most
+    }
+    plain.limit = 0
     if over && !all && !page.exhaustive {
         for i in page.offset..std.num.min(kept.hits.len(), want) { page.answer.hits.push(kept.hits[i].clone()) }
         few.maximum = most
         let left: Only<S> = Only { all: s, disk, only: kept.seen.others(disk, sic.filter.Finder.all(disk)) }
+        page.answer.total = kept.seen.docs.len()
+        if kept.seen.complete(disk) { return .Some((page.answer, .None)) }
         let .Some(rest) = quick(left, few, plain, parsed, capacity, start, mut Given {}, nobody) else { return .None }
         if rest.degraded { return .None }
-        page.answer.total = kept.seen.docs.len() + rest.total
+        page.answer.total += rest.total
         return .Some((page.answer, .None))
     }
-    if !over && next == first { return run_out(s, settings, q, parsed, start, all, .Some(TOGETHER)) }
+    if !over && next == size { return if frequent { run_out(s, settings, q, parsed, start, all, .Some(TOGETHER)) } else { .None } }
     // Everything that matches and has no seen value.
-    let found = Vec.filled<Vec<u64>>(Source.windows(s), [])
-    let plan = prepared(s, settings, parsed, Plan {}, true)
-    if plan.loose(settings) || (synonyms && !plan.simple_synonyms(settings, q)) { return .None }
-    let job = bucket_plan(s, disk, settings, plain, move plan, order, capacity, start)
-    let .Some(every) = job.buckets(s, disk, settings, plain, true, mut Given {}, nobody, { w, ids =>
-        if ids.len > 0 {
-            let bits = Vec.filled<u64>(1024, 0)
-            for id in ids { bits[((id - w.start) >> 6).to_u64()] |= 1u64 << (id & 63) }
-            found[(w.start >> 16).to_u64()] = bits
-        }
-    }) else { return .None }
-    if every.degraded { return .None }
-    kept.seen.strike_all(disk, mut found)
+    let left = found(s, disk, settings, plain, parsed, start)
+    if settings.over(start) { return .None }
     for i in page.offset..std.num.min(kept.hits.len(), want) { page.answer.hits.push(kept.hits[i].clone()) }
-    let (total, finder) = rest(disk, mut kept.seen, move found, page.exhaustive, true, most, Source.numbers(s))
+    let (total, finder) = rest(disk, mut kept.seen, move left, page.exhaustive, true, most, Source.numbers(s))
     page.answer.total = total
     .Some((page.answer, finder))
+}
+
+/// The first hits there would be without `distinct`, as far as they have every word without typos.
+struct Sure {
+    hits: Vec<Hit> = []
+    /// Whether there may be more of these.
+    more: bool = false
+}
+
+/// From the first `count` hits, if there are as many. Others may be equal to the last one, so what's equal to it isn't known.
+fn Sure.new<S: ?Discard + Source>(s: S, hits: [Hit], count: u64) -> Sure {
+    let sure = 0u64
+    while sure != hits.len && clean(hits[sure]) { sure += 1 }
+    let more = sure == hits.len && hits.len == count
+    if more { while sure != 0 && tied(s, hits[sure - 1], hits[hits.len - 1]) { sure -= 1 } }
+    Sure { hits: hits[0..sure].to_vec(), more }
 }
 
 /// Whether the documents with the words as they are, which all match, are enough to know that at least `most` count.
 fn many<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, parsed: Parsed, field: str, most: u64, start: u64) -> bool {
     let seen = Source.unseen(s, field)
-    if seen.several(disk) { return false }
+    if seen.several(disk) || seen.bound(disk) < most { return false }
     let needed = if q.strategy == "last" { 1u64 } else { parsed.parts.len() }
     let cursors: Vec<sic.index.Postings> = []
     for part in parsed.parts.slice(0, needed) {
         let word = part.words[0]
         if word.len() > sic.text.MAX_WORD { return false }
         cursors.push(if part.prefix { disk.prefix_postings(word) } else { disk.postings(word) })
+        if cursors[cursors.len() - 1].df() < most { return false }
     }
     let (kept, room) = (Vec.new<u32>(), sic.filter.Room.new())
     for n in 0..disk.windows() {
@@ -211,9 +355,9 @@ fn Plan.doubtful(p: Plan, q: Query, h: Hit) -> bool {
     p.differs(kept)
 }
 
-/// Whether more than one of the first `kept` words can have a typo.
-fn Plan.differs(p: Plan, kept: u64) -> bool {
-    [t.first for t in p.terms if t.first < kept && t.forms.any({ f => f.edits > 0 })].len() > 1
+/// Whether more than one of the first `kept` words can have a typo, without splitting it if it has to be `spelled` differently.
+fn Plan.differs(p: Plan, kept: u64, spelled: bool = false) -> bool {
+    [t.first for t in p.terms if t.first < kept && t.forms.any({ f => f.edits > 0 && !(spelled && f.phrase) })].len() > 1
 }
 
 /// Down to where the rank of these hits, of which `most` were asked for, isn't up to other documents. Where all with as many words and
@@ -286,19 +430,10 @@ fn Search.nowhere_else<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.
         t.forms.retain { f => f.edits.to_u64() <= total }
         words.push(t)
     }
-    // A rare word is only in some of the windows.
-    let rare = job.amounts()[terms[0]] < disk.windows() * 64
+    // The few documents of a rare word are looked up one by one, and only windows of those that may have theirs in others are gone through.
+    let rare = job.amounts()[terms[0]] < disk.windows() * SCARCE
     let reached = Vec.filled<bool>(disk.windows(), !rare)
-    if rare {
-        let ids: Vec<u32> = []
-        for f in words[0].forms {
-            let least = GAP
-            for w in f.words { if w != GAP && (least == GAP || job.plan.cursors[w].df() < job.plan.cursors[least].df()) { least = w } }
-            if least == GAP { continue }
-            job.plan.cursors[least].ids(disk, sic.index.Window { start: 0, end: 1u64 << 32 }, mut ids)
-            for id in ids { reached[(id >> 16).to_u64()] = true }
-        }
-    }
+    if rare { for id in job.may_differ(disk, settings, q, words, [typos[i] for i in terms], total) { reached[(id >> 16).to_u64()] = true } }
     let x = Slots.first(job.plan)
     for n in 0..disk.windows() {
         if !reached[n] { continue }
@@ -342,6 +477,68 @@ fn Search.nowhere_else<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.
         for j in rows { if others[total][j] & (if allowed.is_empty() { std.u64.MAX } else { allowed[j] }) != 0 { return false } }
     }
     true
+}
+
+/// A document and what its words so far can have for typos.
+struct Doubt {
+    id: u32
+    /// Whether that can be the same as in the hits.
+    same: bool = true
+    /// Otherwise a bit for each number of typos they can have together.
+    sums: u64 = 0
+}
+
+/// All documents that can have these words with `total` typos, but not with those that each word has in `typos`. Some of them don't, as it
+/// doesn't look at the fields and places of words. The first word has to be rare.
+fn Search.may_differ(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, words: [Term], typos: [u64], total: u64) -> Vec<u32> {
+    let cursors = job.plan.cursors.view_of()
+    let (ids, some) = (Vec.new<u32>(), Vec.new<u32>())
+    for f in words[0].forms {
+        let least = GAP
+        for w in f.words { if w != GAP && (least == GAP || cursors[w].df() < cursors[least].df()) { least = w } }
+        if least == GAP { continue }
+        cursors[least].ids(disk, sic.index.Window { start: 0, end: 1u64 << 32 }, mut some)
+        for id in some { ids.push(id) }
+    }
+    ids.sort_unstable()
+    ids.dedup()
+    let left: Vec<Doubt> = [Doubt { id } for id in ids]
+    let before = 0u64
+    for k in 0..words.len {
+        if left.is_empty() || settings.over(job.start) { break }
+        ids = [d.id for d in left]
+        let slots: Vec<u64> = []
+        for f in words[k].forms { for w in f.words { if w != GAP { slots.push(w) } } }
+        let _ = disk.expect_lists(cursors, slots, ids)
+        // A bit for each number of typos that the word can have, and which documents have it with fewer for sure.
+        let can = Vec.filled<u64>(ids.len(), 0)
+        let settled = Vec.filled<u64>((ids.len() + 63) / 64, 0)
+        for f in words[k].forms {
+            let found = [~bits for bits in settled]
+            for w in f.words {
+                if w == GAP { continue }
+                let having = Vec.filled<u64>(found.len(), 0)
+                cursors[w].mark_ids(disk, ids, mut having)
+                for j in 0..found.len() { found[j] &= having[j] }
+            }
+            for i in 0..ids.len() { if found[i >> 6] >> (i & 63) & 1 == 1 { can[i] |= 1u64 << f.edits.to_u64() } }
+            if f.words.len() == 1 && counted_fields(settings, q, words[k].size > 1 || f.edits > 0).is_none() { for j in 0..found.len() { settled[j] |= found[j] } }
+        }
+        for i in 0..left.len() {
+            let sums = 0u64
+            for edits in 0..=std.num.min(total, 2) {
+                if can[i] >> edits & 1 == 0 { continue }
+                sums |= left[i].sums << edits
+                if left[i].same && edits != typos[k] { sums |= 1u64 << (before + edits) }
+            }
+            left[i].sums = sums & ((2u64 << total) - 1)
+            left[i].same = left[i].same && can[i] >> typos[k] & 1 == 1
+        }
+        before += typos[k]
+        // With one word left, it has to have the same number too.
+        left.retain { d => d.sums != 0 || (d.same && k + 2 < words.len) }
+    }
+    [d.id for d in left if d.sums >> total & 1 == 1]
 }
 
 /// Whether it has as many words and typos as another.

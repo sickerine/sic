@@ -105,6 +105,26 @@ fn Search.inside<S: ?Discard + Source>(search: Search, s: S, settings: Settings,
     true
 }
 
+/// The documents that have all words and those that don't, by window, if missing one is enough to fall short of the threshold. Without it
+/// every document would be read only to find that, where the first rules sort and so no bucket comes before all of the others.
+fn Search.whole<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, pairs: Pairs) -> Option<(Vec<Vec<u64>>, Vec<Vec<u64>>)> {
+    let .Some(least) = q.threshold else { return .None }
+    let .Some(disk) = Source.disk(s) else { return .None }
+    let at = 0u64
+    while at < job.order.len() && job.order[at].contains(":") { at += 1 }
+    if at == 0 || at == job.order.len() || job.order[at] != "words" || job.order[0..at].any({ rule => rule.starts_with("_geoPoint(") }) { return .None }
+    let max = job.initial.maximum(job.plan, settings, "words")
+    if max < 2 || score([Detail { rule: "words", rank: max - 1, maximum: max }]) >= least { return .None }
+    // Then which documents miss a word can matter to the others, or a rule leaves some out.
+    if pairs.follows(job.plan) || settings.limits(q) || settings.over(job.start) { return .None }
+    let parsed = parse(Source.splitter(s), q, settings)
+    let strict = q.clone()
+    strict.strategy = "all"
+    let (some, low) = (found(s, disk, settings, strict, parsed.clone(), job.start), found(s, disk, settings, q, parsed, job.start))
+    for w in 0..low.len() { for i in 0..std.num.min(low[w].len(), some[w].len()) { low[w][i] &= ~some[w][i] } }
+    .Some((some, low))
+}
+
 struct Pool {
     docs: Vec<Document> = []
     rows: Vec<Place> = []
@@ -165,9 +185,14 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
     if depth == search.order.len() || skipped {
         if skipped { details.push(skipped_rule()) }
         let reject = skipped && score(details) < (q.threshold ?? 0.0)
-        if reject && page.replay { page.rejected.push(cuts.clone()) }
+        // Time is up, so nobody reads what falls short if it's known which ones that are.
+        let known = among.len != 0
+        if reject && known {
+            page.answer.total -= count_of(among)
+            if page.replay { page.fall_short(among) }
+        } else if reject && page.replay { page.rejected.push(cuts.clone()) }
         for w in 0..Source.windows(s) {
-            if !reject && page.full(q) && (q.distinct.is_none() || depth == 0) { break }
+            if (reject && known) || (!reject && page.full(q) && (q.distinct.is_none() || depth == 0)) { break }
             let block = search.block(s, w, among)
             for id in block.ids {
                 if !reject && page.full(q) && (q.distinct.is_none() || depth == 0) { break }
@@ -184,11 +209,14 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
     let rule = search.order[depth].clone()
     let geo = rule.starts_with("_geoPoint(")
     if geo { search.points(s, settings, q, graph, mut page, cuts, mut details, rule, among) }
+    if !geo && rule.contains(":") && among.len != 0 && Source.disk(s) is .Some(disk) {
+        if count_of(among) <= IN_LINE && in_store(s, rule) { return search.in_value_order(s, disk, settings, q, graph, mut page, mut cuts, mut details, rule, among) }
+    }
     let max = graph.maximum(search.plan, settings, rule)
     let literal = if rule == "exactness" { graph.literal(search.plan) } else { Literal {} }
     let pairs = page.pairs.clone()
     if rule == "proximity" && search.plan.needs_visible(settings, q) {
-        let visible = Set.new<u64>()
+        let (visible, there) = (Set.new<u64>(), Set.new<u64>())
         for w in 0..Source.windows(s) {
             if page.halt(s, settings, q, mut steps, true) { return }
             let block = search.block(s, w, among)
@@ -197,10 +225,10 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
                 // Those whose value is on the page already aren't left.
                 if page.duplicate(s, q, id) { continue }
                 let d = block.read(s, search.plan, settings, q, id)
-                if among.len != 0 || search.inside(s, settings, q, d, cuts) { d.mark(mut visible) }
+                if among.len != 0 || search.inside(s, settings, q, d, cuts) { d.mark(mut visible); if settings.limits(q) { d.mention(search.plan, mut there) } }
             }
         }
-        if !pairs.see(s, search.plan, settings, q, move visible, page.start) { let _ = page.halt(s, settings, q, mut steps, true); return }
+        if !pairs.see(s, search.plan, settings, q, move visible, there, page.start) { let _ = page.halt(s, settings, q, mut steps, true); return }
         pairs.start(search.plan, graph)
     }
     let fleeting = if rule == "proximity" { pairs.fleeting(search.plan, graph) } else { [] }
@@ -341,6 +369,89 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
         let _ = try details.pop()
     }
     if attribute { page.pairs.remember(search.plan, probes, q.last(details, rule, max)) }
+}
+
+/// Whether the store itself says how a rule sorts. Not every source has columns, and then such a rule tells nothing apart or goes by others.
+fn in_store<S: ?Discard + Source>(s: S, rule: str) -> bool {
+    Source.sorted(s, sic.filter.Page { rules: [rule.clone()], offset: 0, limit: 0, most: 0, among: .Some([]) }).is_some()
+}
+
+/// How many documents may be in line at once.
+const IN_LINE: u64 = 1 << 20
+
+/// The groups of a rule that sorts by a field, in order: small ones together, as many as can be ranked at once, and each larger one on its
+/// own. The documents are put in line once for all of them, unlike in [[Search.by_values]], as many groups can be gone through before the
+/// page is full. What's in line shrinks as it's gone through, so with one such rule after the other no document is held more than twice.
+fn Search.in_value_order<S: ?Discard + Source>(search: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, graph: Graph, mut page: Page, mut cuts: Vec<Cut>, mut details: Vec<Detail>, rule: str, among: [Vec<u64>]) {
+    // Once time is up no more than these are of use, and with a threshold or distinct values none.
+    let few = if q.threshold.is_some() || q.distinct.is_some() { 0u64 } else { page.offset + page.limit }
+    let line = sic.filter.Line.new(disk, rule, among, settings.ends(page.start), few)
+    if line.late {
+        let _ = page.halt(s, settings, q, mut 0u64, true)
+        return page.in_line(s, q, rule, line.first(disk, few), details)
+    }
+    let next: Vec<u32> = []
+    line.next(disk, mut next)
+    // The first ones are often enough.
+    let most = std.num.min(search.capacity, (page.offset + page.limit).saturating_sub(page.visited) + 44)
+    while !next.is_empty() && !page.full(q) && !page.interrupted && !page.late {
+        // This asks the clock each time, as the order is known already.
+        let steps = 15u64
+        if page.halt(s, settings, q, mut steps) {
+            next.append_move(line.first(disk, few.saturating_sub(next.len())))
+            return page.in_line(s, q, rule, next, details)
+        }
+        let some = std.mem.replace(mut next, [])
+        while true {
+            line.next(disk, mut next)
+            if next.is_empty() || some.len() + next.len() > most { break }
+            some.append_copy(next)
+        }
+        most = std.num.min(search.capacity, most * 2)
+        // What's a duplicate by now counts for nothing.
+        if q.distinct.is_some() {
+            let left: Vec<u32> = []
+            for i in 0..some.len() {
+                if i % 1024 == 1023 && page.halt(s, settings, q, mut steps, true) { return }
+                if !page.duplicate(s, q, some[i]) { left.push(some[i]) }
+            }
+            some = move left
+        }
+        if some.is_empty() { continue }
+        if some.len() <= search.capacity {
+            let pool = search.read(s, settings, q, move some)
+            page.fresh = .Some(page.seen.docs.len())
+            page.refine(s, settings, q, search.plan, search.order, graph, pool.docs, pool.rows, mut details)
+            continue
+        }
+        let doc = some[0]
+        let group = as_windows(among.len, move some)
+        details.push(Detail { rule: rule.clone(), rank: 1, maximum: 1 })
+        cuts.push(Cut { graph: graph.clone(), rule: rule.clone(), literal: Literal {}, cost: 0, doc, pairs: page.pairs.clone() })
+        search.large(s, settings, q, graph, mut page, mut cuts, mut details, group)
+        let _ = try cuts.pop()
+        let _ = try details.pop()
+    }
+}
+
+// The documents as bits, and no longer as numbers.
+fn as_windows(windows: u64, move some: Vec<u32>) -> Vec<Vec<u64>> {
+    let group = Vec.filled<Vec<u64>>(windows, [])
+    for id in some { mark(mut group, id) }
+    group
+}
+
+// Puts the first of these on the page, in the order they have by a rule, as time was up before the next rules.
+fn Page.in_line<S: ?Discard + Source>(mut page: Page, s: S, q: Query, rule: str, ids: [u32], details: [Detail]) {
+    if page.late || q.threshold.is_some() { return }
+    let some = details.to_vec()
+    some.push(Detail { rule: rule.clone(), rank: 1, maximum: 1 })
+    if page.waits { page.waiting.push(Known { details: some, ids: ids.to_vec() }); return }
+    some.push(skipped_rule())
+    for id in ids {
+        if page.full(q) { return }
+        page.take(s, q, id, some)
+    }
 }
 
 // Puts on the page what a pass over the windows found until time was up.

@@ -87,4 +87,30 @@ Milliseconds, half of 15 questions within, the middle of five rounds. All files 
 - **Elasticsearch's** log of writes isn't counted in its size.
 - **Clock**: the processor's own counter for sic. Some of the other engines ran while Linux's clock was 10% fast; those times were divided by 1.1.
 
+## Settings that aren't their own
+
+sic and Meilisearch ran with their defaults, except that they take uploads of any size. For the others this differs from what they do by themselves, as far as we know their manuals:
+
+| engine | setting | by itself | here | why, and whom it helps |
+|---|---|---|---|---|
+| Elasticsearch | everything | | | The same as [for 10 million records](elasticsearch.md#settings-that-arent-elasticsearchs-own). `translog.durability: async` helps it load, but isn't as safe. Merges are slowed as they are by itself. |
+| Tantivy | documents | LZ4 | zstd | Helps its size, may cost time. |
+| Tantivy | merging | while it loads | once, into one segment | Helps its searches. |
+| Quickwit | `partial_request_cache_capacity` | 64 MB | 0 | Helps the others: it would answer a question that comes again partly from memory. |
+| Quickwit | `commit_timeout_secs` | 60 | 3,600 | Helps its searches: everything ends up in one split. |
+| Typesense | `--snapshot-interval-seconds` | 3,600 | 20 | Helps its size: the log of writes goes sooner. May cost time while loading. |
+| Typesense | `max_candidates` | 4 | 10,000 | Helps the others: it has to try as many spellings and beginnings as they do. |
+| Manticore | `rt_mem_limit` | 128 MB | 1 GB | Helps it load. |
+| Manticore | `docstore_compression` | `lz4` | `lz4hc` | Helps its size, may cost time while loading. |
+| Manticore | `min_prefix_len` | 0 | 2 | Needed for beginnings of words. Costs it space and time while loading. |
+| Manticore | `qcache_max_bytes` | 16 MB | 0 | Meant to keep it from answering out of memory. Helps the others, if anybody. |
+| Manticore | Buddy, its helper | on | off | Helps its memory, but it can't search for misspelled words without it. |
+| Vespa | compression of summaries | zstd 3 | zstd 9 | Helps its size, may cost time while loading. |
+| Vespa | `fast-search` on fields to filter by | off | on | Helps its filters, costs memory. |
+| Vespa | heap of its container | not looked up | 512 MB | Helps its memory. |
+| Vespa | `targetHits` for any word | 100 | 10 | Helps it: it looks for no more than are asked for. |
+| Vespa | `ranking.softtimeout.enable` | on | off | Helps the others: it may not stop early and leave records out. |
+
+**When an upload is answered.** sic has each upload on the disk before it answers. Meilisearch writes its list of tasks to the disk first, but not the file with the documents: [uploads.md](uploads.md) shows its system calls and how to see them. If the power fails in the next moments, it can know of an upload whose documents are gone. It has no setting for that. We didn't look at the others.
+
 To repeat it: [setup.sh](engines/setup.sh) fetches the engines, [flat.py](engines/flat.py) prepares the files, [run.py](engines/run.py) measures one engine and [table.py](engines/table.py) writes the tables.
