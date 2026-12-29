@@ -66,6 +66,8 @@ An index is a few immutable files, plus a manifest that says which of them count
 
 Meilisearch goes through its ranking rules bucket by bucket: a rule splits the documents still tied into buckets, best first, and the next rule splits each of those. In effect every document gets a list of costs, one per rule, and documents are in the order of those lists. We compute that per document, and only as far as it can still matter: a document whose first costs are already worse than the worst of the best so far needs no more work.
 
+A search that turns out long goes on with cores that have nothing to do. One thread goes through the first windows, which fill the page and tell how long the rest takes. Then each takes a few windows at a time, and they show each other their best hits. A thread only uses hits of documents before its own window, because ties go to the earlier document. So each page is one that a single thread could have too, and the best of all pages are the same every time.
+
 What matches at all has to be exactly the same too, including the limits Meilisearch has on typos, prefixes, synonyms and joined words, because they're visible in the results.
 
 ## Writing

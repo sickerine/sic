@@ -395,7 +395,7 @@ def measure(engine, kind, plan, name):
         engine.settle()
         engine.rest()
         out |= {"cpu": engine.group.cpu() - before, "memory": engine.group.result()["peak"]}
-    out |= {"disk": sum(machine.sizes(engine.files()).values())}
+    out |= {"disk": sum(machine.sizes(engine.files()).values()), "version": engine.version}
     if hasattr(engine, "about"):
         out["about"] = engine.about()
     os.remove(file)
@@ -442,12 +442,13 @@ def write(found, times, names=SCIENCE + OTHER):
         """nDCG@10, Recall@100 and MRR@10 of every question."""
         return np.column_stack([score.each(ids, judged), score.first(ids, judged)])
 
-    rows, base = [], {}
+    rows, base, versions = [], {}, {}
     for kind, ways in PLANS.items():
         for way, plan in ways.items():
             kept = {n: read(found, kind, plan, n) for n in names}
             if None in kept.values():
                 continue
+            versions.setdefault(kind, set()).update(out.get("version") for _, out in kept.values())
             end = way.removeprefix("built-in ")
             options = [k[:-4] for k in kept[names[0]][0] if k.endswith(" ids") and (k[:-4] == end or k[:-4].startswith(end + " "))]
             every = {o: {n: points(kept[n][0][o + " ids"], load(n)["judged"]) for n in names} for o in options}
@@ -467,13 +468,16 @@ def write(found, times, names=SCIENCE + OTHER):
             timed = {n: read(times, kind, plan, n) for n in names}
             usual = max(options, key=list(best.values()).count)
             if None not in timed.values() and all(usual + " ms" in t[0] for t in timed.values()):
+                versions[kind].update(out.get("version") for _, out in timed.values())
                 ms = [np.percentile(timed[n][0][usual + " ms"], [50, 95]) for n in names]
                 row |= {"ms": np.mean(ms, 0).tolist(), **{k: sum(timed[n][1][k] for n in names) for k in ("seconds", "cpu", "disk")}, "memory": max(timed[n][1]["memory"] for n in names)}
             rows.append(row)
     for way, theirs in ("words", "words"), ("same questions", "questions"):
         both = [(read(found, "sic", "words", n)[0][way + " ids"], read(found, "meilisearch", "words", n)[0][theirs + " ids"]) for n in names]
         print(way, "answered the same by sic and Meilisearch:", [f"{(a == b).all(1).sum()} of {len(a)}" for a, b in both])
-    json.dump({"sets": {n: [len(load(n)["title"]), len(load(n)["query"])] for n in names}, "rows": rows}, open(os.path.join(HERE, "retrieval.json"), "w"), indent=1)
+    if mixed := {kind: v for kind, v in versions.items() if len(v) > 1 or None in v}:
+        raise SystemExit(f"not all of one known version: {mixed}")
+    json.dump({"versions": {kind: v for kind, (v,) in versions.items()}, "sets": {n: [len(load(n)["title"]), len(load(n)["query"])] for n in names}, "rows": rows}, open(os.path.join(HERE, "retrieval.json"), "w"), indent=1)
     for r in rows:
         print(r["engine"].ljust(14), r["way"].ljust(17), " ".join("%5.1f" % x[0] for x in r["sets"].values()), "| %5.1f %5.1f %5.1f" % tuple(r["mean"]),
               "| %+.1f ±%.1f" % tuple(r["against sic"]) if "against sic" in r else "", r.get("weights", ""), "| %.2f / %.2f ms, %.0f s, %.0f s, %.0f MB" % (*r["ms"], r["seconds"], r["cpu"], r["disk"] / 1e6) if "ms" in r else "")
