@@ -16,7 +16,7 @@ Files of the snapshot that are in the FOLDER of --files aren't downloaded; with 
 After each group it notes how many papers are in segments of 1.5 million and more, and how many of them sic learned from: that should be all. It stops
 when sic broke down, since it doesn't learn again before it's started anew.
 
-If the disk has less than --room (60) GB left, it loads no further group and goes on as if all were there. If it's stopped, the same command
+If the disk has less than --room (60) GB left, it stops before taking another group. If it's stopped, the same command
 goes on: what was downloaded stays, and what sic has taken isn't sent again. Each file of the snapshot has to have as many
 records as its manifest says, or it's fetched again, and in the end the store has to have as many papers as all these files together.
 
@@ -31,8 +31,8 @@ from pathlib import Path
 
 # A process that's started from here also has the folder conformance in its path, with another large.py.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bench import create, disk, settle, start, stop, to_merge
-from grow import Run, load, numbered
+from bench import create, disk, start, stop
+from grow import Run, load, numbered, taken
 from large import NEW, OPENALEX, index_settings, program, short, tied, told_load, write, written
 from openalex import PLACE, chosen, dealt
 
@@ -145,9 +145,16 @@ def main():
         for file in a.sorted.glob("*.ndjson"):
             shutil.copy(file, sample)
     whole = groups(picked)
+    expected = counted(picked)
+    names = [[f"{i:04}-{n:04}.ndjson.zst" for n in range(len(group))] if a.sorted else
+             [f"{i:04}-{n:04}.ndjson.gz" for n in range(max(1, counted(group) // 100_000))] for i, group in enumerate(whole)]
     print(f"snapshot of {listed['date']}: {sum(map(len, whole)):,} files, {sum(map(counted, whole)):,} records, "
           f"{sum(map(packed, whole)) / 1e9:.1f} GB packed, {len(whole)} groups", flush=True)
     rested = store / "at-rest.json"
+    if rested.exists():
+        saved = json.loads(rested.read_text())
+        if saved["documents"] != expected or saved.get("succeeded") != sum(map(len, names)):
+            raise SystemExit("the saved load doesn't account for every file and paper")
     if not rested.exists():
         run = Run(str(store))
         state = run.state
@@ -168,17 +175,23 @@ def main():
             if not client.ask("GET", "/indexes")["total"]:
                 create(client, index_settings(OPENALEX))
             run.watch(process, client.port, sys.maxsize)
+            tasks = taken(client)
+            for group in names[:state["loaded"]]:
+                for name in group:
+                    if tasks.get(name, {}).get("status") != "succeeded":
+                        raise SystemExit(f"no successful task for an earlier upload: {name}")
             for i in range(state["loaded"], len(whole)):
                 if shutil.disk_usage(work).free < a.room * 1e9:
-                    print(f"less than {a.room:.0f} GB left: {i} of {len(whole)} groups are loaded", flush=True)
-                    break
+                    raise SystemExit(f"less than {a.room:.0f} GB left: {i} of {len(whole)} groups are loaded")
                 here = papers / f"{i:04}"
                 while not here.exists():
                     if fetching.exitcode is not None and not here.exists():
                         raise SystemExit("the papers didn't come: the same command tries again")
                     time.sleep(0.2)
                 dealt_out = sorted(map(str, here.iterdir()), key=numbered)
-                load(process, client, dealt_out)
+                if list(map(os.path.basename, dealt_out)) != names[i]:
+                    raise SystemExit(f"group {i} has the wrong files")
+                load(process, client, dealt_out, tasks)
                 with run.lock:
                     state["loaded"], state["files"] = i + 1, state["files"] + len(dealt_out)
                     state["packed"] += sum(map(os.path.getsize, dealt_out))
@@ -194,11 +207,11 @@ def main():
             fetching.join()
             for path in papers.iterdir():
                 shutil.rmtree(path)
-            run.note("at rest", settle(process, client))
-            if to_merge(client):
-                raise SystemExit("sic doesn't finish joining: the same command tries again")
-            found = {"written by": short(known), "documents": client.ask("GET", "/indexes/docs/stats")["numberOfDocuments"], "bytes": disk(str(store)),
-                     "segments": len(glob.glob(f"{store}/data/indexes/*/*.seg")), "records": sum(map(counted, whole[:state["loaded"]])), **learned(store)}
+            count = run.rest(process, client, expected)
+            if "Merging segments:" in (store / "log").read_text(errors="replace"):
+                raise SystemExit("a join failed during the final wait")
+            found = {"written by": short(known), "documents": count, "bytes": disk(str(store)), "succeeded": sum(map(len, names)),
+                     "segments": len(glob.glob(f"{store}/data/indexes/*/*.seg")), "records": expected, **learned(store)}
             of_all = share([f for g in whole[:state["loaded"]] for f in g])
         finally:
             run.end()
@@ -211,8 +224,8 @@ def main():
             stop(process)
         write(rested, json.dumps(found))
         write(work / "load.txt", told_load(found, state, state["files"], state["packed"], cores) + f"\n\nat rest, for the whole snapshot by the bytes of its files: {found['bytes'] * of_all / 1e9:.0f} GB\n"
-            f"learned from {found['learned_from'] / 1e6:.1f} of {found['in_large'] / 1e6:.1f} million papers in large segments, {found['models']} models\n" + (
-            "as many papers as the snapshot's list says\n" if found["documents"] == found["records"] else f"PAPERS MISSING: the snapshot's list says {found['records']:,}\n"))
+            f"learned from {found['learned_from'] / 1e6:.1f} of {found['in_large'] / 1e6:.1f} million papers in large segments, {found['models']} models\n"
+            f"all {found['succeeded']:,} uploads succeeded, {count:,} papers as expected, no join pending\n")
     print((work / "load.txt").read_text(), flush=True)
 
 
