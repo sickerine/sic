@@ -51,6 +51,10 @@ only the points that weren't there for the one before, of the others all. A poin
 - Searches whose last word is still being typed and may belong to the one before, such as `P e`, take less work since 0.1.0-nightly.23: eight of them together need 69.5% fewer processor instructions among 50 million papers (11665aa against 9958d08, which searches as 0.1.0-nightly.22 does). The hits are the same.
 - Facets sorted by count no longer list every value first since 0.1.0-nightly.23 if a field has very many, as the authors of all papers, also when the index is a single file. We haven't timed it against an earlier version.
 - Filters that name values which few documents have, such as an author, are checked with less reading since 0.1.0-nightly.23 where a search looks at single documents, as questions to `/ask` do. The answers are the same.
+- The image takes the place of `getmeili/meilisearch` since 0.1.0-nightly.24: the same folder and user, `meilisearch --master-key KEY` after its name, and `curl`, `wget` and a shell for health checks. It's 36 MB to download instead of 27.
+- If you already use sic's image, check how you start it: since 0.1.0-nightly.24 options need the program's name in front, `sic --master-key KEY` instead of `--master-key KEY`. It runs as root instead of user 65532, so set a user yourself where root isn't allowed, one that may write to the folder of the data.
+- Mended in 0.1.0-nightly.24: in chats, when the model asked an index without documents something wrong, such as a filter that can't be read, the client got an internal error. Now the model is told what's wrong, as in Meilisearch. And the message to the model about a wrong name of an index could give a column that was off by one.
+- `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` are named at the start since 0.1.0-nightly.24 among what does nothing. sic still asks other servers directly, such as those of embedders, chats and webhooks.
 
 ## What got slower
 
