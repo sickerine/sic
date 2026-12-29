@@ -7,6 +7,10 @@ namespace sic.bm25
 priv const WORDS: u64 = 1024
 /// If one in so many rows has the rarest word of a phrase, looking for the others goes by bits and not row by row.
 priv const MANY: u64 = 64
+/// So many stretches of rare words are counted at once, if one thread goes through all of them.
+priv const AHEAD: u64 = 8
+/// Fewer rare words are quicker one by one.
+priv const FEW_RARE: u64 = 16
 
 enum Node {
     Nothing
@@ -56,6 +60,20 @@ struct Work {
     /// The places in the row looked at that more than one word of a NEAR could be found at, in order.
     shared: Vec<u32> = []
     numbers: Vec<Vec<u32>> = []
+    rare: Rare = Rare {}
+    ahead: u64 = AHEAD
+}
+
+/// How many of a question's rare words are in each row of some stretches from `from` on. A block of such a word's rows is spread
+/// over several stretches, and is read only once if those are counted together.
+priv struct Rare {
+    from: u32 = std.u32.MAX
+    /// Which parts of the question these words are, once that's known, and how many.
+    parts: Vec<bool> = []
+    many: u64 = 0
+    /// By stretch.
+    counts: Vec<Count> = []
+    bytes: Vec<u8> = []
 }
 
 /// How often a leaf is in some rows of the stretch that begins with `from`. It's in no others of those that were `asked` about,
@@ -273,6 +291,20 @@ fn Builder.add(mut b: Builder, part: sic.index.Segment, clause: Clause, counts: 
             b.push(.Not { inner: n }, docs + 1, b.tree.checks[n])
         }
     }
+}
+
+/// How many of its words a row needs if the question asks for nothing else, or 0.
+fn Tree.least_words(t: Tree) -> u64 {
+    match t.nodes[t.top] {
+        .All { parts } => if t.plain(parts) { parts.len() } else { 0 }
+        .Least { parts, least } => if t.plain(parts) { least } else { 0 }
+        _ => 0
+    }
+}
+
+/// Whether these are words in any field, and all that counts for the score.
+priv fn Tree.plain(t: Tree, parts: [u64]) -> bool {
+    parts.len == t.leaves.len() && parts.all({ n => t.nodes[n] is .Words { .. } })
 }
 
 /// Whether what a side of a NEAR finds can have places between its words that it doesn't use.
@@ -506,7 +538,8 @@ fn Work.find(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: Vec<
             let (count, rest, some) = (Count {}, w.take(), w.take())
             let late = 0u64
             for p in parts { if t.checks[p] { late += 1 } }
-            w.sift(t, x, parts, least, among, late > 1, mut count, mut out, mut rest)
+            let rare = if n == t.top && many_rows(among) { w.count_rare(t, x, parts, least, mut count) } else { 0 }
+            w.sift(t, x, parts, least, among, late > 1, rare, mut count, mut out, mut rest)
             for p in parts {
                 if !t.checks[p] { continue }
                 count.keep(least.saturating_sub(late), mut rest)
@@ -529,13 +562,13 @@ fn Work.find(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: Vec<
 /// Counts up to any number for each row of a stretch: the first bits of all counts, then the second ones and so on.
 priv struct Count { planes: Vec<Vec<u64>> = [] }
 
-/// Adds one for the rows whose bits are set.
-priv fn Count.add(mut c: Count, mut w: Work, rows: [u64]) requires rows.len() == 1024 {
+/// Adds 2^`digit` for the rows whose bits are set.
+priv fn Count.add(mut c: Count, mut w: Work, rows: [u64], digit: u64 = 0) requires rows.len() == 1024 {
     let carry = w.take()
     copy(rows, mut carry)
-    let k = 0u64
+    let k = digit
     while !none(carry) {
-        if k == c.planes.len() { let plane = w.take(); clear(mut plane); c.planes.push(plane) }
+        while k >= c.planes.len() { let plane = w.take(); clear(mut plane); c.planes.push(plane) }
         carry_over(mut c.planes[k], mut carry)
         k += 1
     }
@@ -565,14 +598,82 @@ priv fn Count.keep(c: Count, least: u64, mut rows: Vec<u64>) {
 
 priv fn Count.close(mut c: Count, mut w: Work) { while c.planes.len() > 0 { w.give(c.planes.pop() catch { _ => [] }) } }
 
+/// Whether there are enough rows to count something for all of a stretch.
+priv fn many_rows(rows: [u64]) -> bool {
+    let n = 0u64
+    for word in rows { n += word.popcount() }
+    n >= 2048
+}
+
+/// Starts `count` with how many of the rare words each row of the stretch has, if there are many, and returns how many words those
+/// are. The parts come in the order of their sizes, and of the last ones only the rows matter that are in enough of the others.
+priv fn Work.count_rare(mut w: Work, t: Tree, x: Place, parts: [u64], least: u64, mut count: Count) -> u64 {
+    if w.rare.parts.is_empty() {
+        for i in 0..parts.len {
+            let yes = if t.nodes[parts[i]] is .Words { set } { i + least <= parts.len && t.sizes[parts[i]] < x.part.docs.to_u64() / 32 && w.sets[set].lists() == 1 } else { false }
+            w.rare.parts.push(yes)
+            if yes { w.rare.many += 1 }
+        }
+        if w.rare.many < FEW_RARE { w.rare.many = 0; for i in 0..parts.len { w.rare.parts[i] = false } }
+    }
+    if w.rare.many == 0 { return 0 }
+    let at = (x.from >> 16).to_u64() % w.ahead
+    let from = x.from - (at << 16).to_u32()
+    let r = std.mem.replace(mut w.rare, Rare {})
+    if r.from != from {
+        r.from = from
+        if r.bytes.is_empty() {
+            r.bytes = Vec.filled<u8>(w.ahead << 16, 0)
+            for _ in 0..w.ahead { r.counts.push(Count {}) }
+        }
+        for c in mut r.counts { c.close(mut w) }
+        let n = 0u64
+        for i in 0..parts.len {
+            if !r.parts[i] { continue }
+            let .Words { set } = t.nodes[parts[i]] else { continue }
+            w.sets[set].add_one(x.part, from, mut r.bytes)
+            n += 1
+            // A byte holds no more.
+            if n == 255 { r.move_bytes(mut w, n); n = 0 }
+        }
+        if n > 0 { r.move_bytes(mut w, n) }
+    }
+    for plane in r.counts[at].planes { let own = w.take(); copy(plane, mut own); count.planes.push(own) }
+    w.rare = move r
+    w.rare.many
+}
+
+/// Adds the bytes, none of them above `most`, to the counts, and sets them to 0.
+priv fn Rare.move_bytes(mut r: Rare, mut w: Work, most: u64) {
+    let some = w.take()
+    for i in 0..r.counts.len() {
+        for digit in 0..8 {
+            if most >> digit == 0 { break }
+            digits(r.bytes[i << 16..(i + 1) << 16], digit, mut some)
+            r.counts[i].add(mut w, some, digit)
+        }
+    }
+    w.give(move some)
+    std.slice.fill(mut r.bytes, 0)
+}
+
+/// Sets the bits of the rows whose byte has this binary digit.
+@inline(never)
+priv fn digits(bytes: [u8], digit: u64, mut out: [u64]) requires bytes.len() == 65536 && out.len() == 1024 {
+    let one = std.simd.u8x64.splat((1u64 << digit).to_u8())
+    for i in 0..1024 { out[i] = std.simd.u8x64.in_range(std.simd.u8x64.load_slice(bytes, 64 * i) & one, 1, 255).bitmask() }
+}
+
 /// Counts in how many of the parts each row is that don't need the places of words. Sets `out` to the rows that are in enough
 /// of those, and `rest` to the others that may be in enough of all. With `narrow` it asks the remaining parts too whether they
-/// may have a row. Each of them is asked about the whole rest: what one may have, it may not have after all.
-priv fn Work.sift(mut w: Work, t: Tree, x: Place, parts: [u64], least: u64, among: [u64], narrow: bool, mut count: Count, mut out: Vec<u64>, mut rest: Vec<u64>) {
+/// may have a row. Each of them is asked about the whole rest: what one may have, it may not have after all. The `rare` parts are
+/// counted already.
+priv fn Work.sift(mut w: Work, t: Tree, x: Place, parts: [u64], least: u64, among: [u64], narrow: bool, rare: u64, mut count: Count, mut out: Vec<u64>, mut rest: Vec<u64>) {
     copy(among, mut rest)
-    let (left, some) = (parts.len, w.take())
-    for p in parts {
-        if t.checks[p] { continue }
+    let (left, some) = (parts.len - rare, w.take())
+    for i in 0..parts.len {
+        let p = parts[i]
+        if t.checks[p] || (rare > 0 && w.rare.parts[i]) { continue }
         // The common parts come last, when only the rows matter that are in enough of the rare ones.
         if left < least { count.keep(least - left, mut rest) }
         if none(rest) { break }
@@ -652,7 +753,7 @@ fn Work.bound(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut out: Vec
         }
         .Least { parts, least } => {
             let (count, rest) = (Count {}, w.take())
-            w.sift(t, x, parts, least, among, true, mut count, mut out, mut rest)
+            w.sift(t, x, parts, least, among, true, 0, mut count, mut out, mut rest)
             either(mut out, rest)
             count.close(mut w)
             w.give(move rest)
@@ -790,7 +891,7 @@ fn Work.want(mut w: Work, t: Tree, x: Place, n: u64, among: [u64], mut wanted: s
         }
         .Least { parts, least } => {
             let (count, some, rest) = (Count {}, w.take(), w.take())
-            w.sift(t, x, parts, least, among, true, mut count, mut some, mut rest)
+            w.sift(t, x, parts, least, among, true, 0, mut count, mut some, mut rest)
             if !none(rest) { for p in parts { w.want(t, x, p, rest, mut wanted) } }
             count.close(mut w)
             w.give(move some)

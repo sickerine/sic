@@ -21,6 +21,9 @@ fn Result.failed(mut r: Result, uid: u32, move details: Option<std.json.Value>, 
 
 /// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes.
 pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    if (Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unswept) }) is .Some(why) {
+        std.Log.error("The disk refused to make the log safe at the start, so nothing was removed that may be left over, and changes are refused: $why")
+    }
     loop {
         let over: bool = Shared.with_mutex(e.busy) { mut b =>
             b.called_off = b.over
@@ -283,12 +286,6 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
     // The clock may have been set back.
     let finished = try e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()))
     if finished is .Err(x) {
-        if x.code == "aborted" {
-            // The disk didn't take one of its tasks. The others are done again without it.
-            e.take_back(d.dir)
-            Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() }
-            return true
-        }
         // What was done isn't done again. The next step tries once more to write down how it ended.
         Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
         fail x
@@ -369,14 +366,15 @@ priv fn Engine.make_room(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { 
 
 /// The tasks to do next. The last cancelation comes first, then what's about more than one index.
 fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Error } {
+    let last: u32 = e.ledger.last_safe()? ?? return .None
     let most: Option<u64> = e.at_a_time()
     // Whether the group is complete, or only tells the index.
     let first: Option<(Group, bool)> = Shared.with_mutex(e.ledger.queue) { mut q =>
-        if q.open.len() == 0 { return .None }
         for (kind, step, all) in [(Kind.Cancelation, Step.Cancel, false), (Kind.TaskDeletion, Step.Forget, true), (Kind.Compaction, Step.Compact, false), (Kind.Export, Step.Export, false), (Kind.Snapshot, Step.Snapshot, true), (Kind.Dump, Step.Dump, false)] {
             if q.waiting[kind.number()] == 0 { continue }
             let g = Group { step }
             for u in q.open {
+                if u > last { break }
                 let .Some(i) = q.find(u) else { continue }
                 if q.rows[i].kind != kind { continue }
                 if step == .Cancel {
@@ -388,10 +386,12 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
                 g.jobs.push(job)
                 if (!all || most == .Some(1)) && step != .Cancel { break }
             }
+            if g.uids.is_empty() { continue }
             g.index = g.jobs[0].index() ?? ""
             g.reason = if all { same_kind(kind) } else { alone(g.uids[0], kind) }
             return .Some((g, true))
         }
+        if q.open.is_empty() || q.open[0] > last { return .None }
         let uid: u32 = q.open[0]
         let .Some(i) = q.find(uid) else { return .None }
         let job: Job = q.load(q.rows[i])?.0
@@ -409,7 +409,7 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
     let limits = Limits { tasks: if e.options.batching { std.num.min(std.num.max(e.options.batch_tasks, 1), most ?? std.u64.MAX) } else { 1 }, bytes: e.options.batch_bytes ?? std.num.min(e.options.memory / 2, 10 << 30) }
     let at: u64 = 0
     group(index, exists, key, limits, all) { =>
-        let next: Option<(u32, Job, u64)> = Shared.with_mutex(e.ledger.queue) { mut q => q.next_about(index, mut at)? }
+        let next: Option<(u32, Job, u64)> = Shared.with_mutex(e.ledger.queue) { mut q => q.next_about(index, last, mut at)? }
         match next {
             .Some((uid, job, logged)) => {
                 // What isn't in the log is in a file.
@@ -422,11 +422,13 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
     }?
 }
 
-/// The next open task that has to do with an index, from place `at` on, and how many bytes of documents the log has with it.
-priv fn Queue.next_about(q: Queue, index: str, mut at: u64) -> Option<(u32, Job, u64)> needs { std.sys.Fs } fails { Error } {
+/// The next open task up to `last` that has to do with an index, from place `at` on, and how many bytes of documents the log has
+/// with it.
+priv fn Queue.next_about(q: Queue, index: str, last: u32, mut at: u64) -> Option<(u32, Job, u64)> needs { std.sys.Fs } fails { Error } {
     let place: u32 = q.places.lookup(index) ?? NONE
     while at < q.open.len() {
         let uid: u32 = q.open[at]
+        if uid > last { break }
         at += 1
         let .Some(i) = q.find(uid) else { continue }
         let r: Row = q.rows[i]
