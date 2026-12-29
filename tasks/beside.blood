@@ -1,0 +1,108 @@
+namespace sic.tasks
+
+// A batch beside the end of the one before.
+//
+// A batch counts once the log has it, and for that the disk has to be waited for. If the batch is light, `write_ends` does this
+// on a thread of its own, and the worker begins with the next one. That one stays the worker's secret: it writes files that no
+// state names, and just before its commit it waits until the one before is over. So the log has the same records in the same
+// order as if nobody had hurried, there's never more than one commit that the log doesn't have, and the queue never has more
+// than one batch that's being processed.
+//
+// If the end can't be written, the batch beside it is given up, and the end is left to the worker as `unfinished`. It tries again
+// and does nothing else before it's safe.
+
+/// A batch that's being written down.
+struct Ahead { uids: Vec<u32>, dir: u32 }
+
+/// A batch that the queue isn't told of yet, with what `begin` needs.
+struct Beside { uids: Vec<u32>, started: i64, reason: str }
+
+/// Writes down how light batches ended, until `stop`. That's for one thread, and without it the worker does it.
+pub fn Engine.write_ends(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    Shared.with_mutex(e.busy) { mut b => b.helped = true }
+    e.ends.with { c =>
+        while true {
+            let (next, over): (Option<Done>, bool) = Shared.with_mutex(e.busy) { mut b =>
+                // From now on nothing is handed over any more.
+                if b.over && b.ending is .None { b.helped = false }
+                (std.mem.take(mut b.left), !b.helped)
+            }
+            if next is .Some(d) {
+                let end = try e.write_end(d)
+                if end is .Err(x) { std.Log.error("${x.message}") }
+                Shared.with_mutex(e.busy) { mut b =>
+                    if end is .Err(_) { b.unfinished = .Some(d) }
+                    b.ending = .None
+                }
+                Shared.with_mutex(e.ledger.queue) { mut q => q.tell([]) }
+                continue
+            }
+            if over { return }
+            c.recv() ?? return
+        }
+    }
+}
+
+/// Whether a batch is being written down by the other thread.
+fn Engine.is_ending(e: Engine) -> bool { Shared.with_mutex(e.busy) { mut b => b.ending is .Some(_) } }
+
+/// Waits until no batch is being written down, and tells whether the last one was.
+fn Engine.await_end(e: Engine) -> bool {
+    loop {
+        // The flag is taken first, so that an end that comes meanwhile isn't missed.
+        let bell: Shared<std.sync.WaitFlag> = Shared.with_mutex(e.ledger.queue) { mut q => q.bell.share() }
+        let (waits, safe): (bool, bool) = Shared.with_mutex(e.busy) { mut b => (b.ending is .Some(_), b.unfinished is .None) }
+        if waits { bell.with { f => { let _ = f.wait_timeout(3_600_000_000_000) } } }
+        Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+        if !waits { return safe }
+    }
+}
+
+/// Lets a batch that was done beside another go on as any other: waits until that one is over, and then shows this one as begun.
+/// This fails if the end of the other couldn't be written, or if this one was called off, and then nothing of it may stay. Any
+/// other batch has nothing to wait for. The worker holds the index's lock for writing here, which `write_end` never takes.
+fn Engine.follow(e: Engine) fails { Error } {
+    if (Shared.with_mutex(e.busy) { mut b => b.beside is .None }) { return }
+    let safe: bool = e.await_end()
+    let next: Option<Beside> = Shared.with_mutex(e.busy) { mut b =>
+        if !safe || b.called_off { fail aborted() }
+        std.mem.take(mut b.beside)
+    }
+    if next is .Some(x) { let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(x.uids, x.started, x.reason) } }
+}
+
+/// Whether tasks only add, change or delete documents of an index that's there and knows its key, without asking an embedder,
+/// and nothing has gone wrong lately that calls for one batch at a time.
+priv fn Engine.is_light(e: Engine, g: Group) -> bool {
+    if g.step != .Write && g.step != .Delete { return false }
+    let plain: bool = Shared.with_mutex(e.ledger.catalog) { mut c =>
+        let .Some(x) = c.indexes.get_cloned(g.index) else { return false }
+        x.primary is .Some(_) && (match c.settings_of(g.index).get("embedders") ?? .Null { .Object { keys, .. } => keys.len() == 0, .Null => true, _ => false })
+    }
+    plain && e.at_a_time() is .None && Shared.with_mutex(e.busy) { mut b => b.attempt.deaths == 0 && !b.hindered }
+}
+
+/// Whether a group may be done beside the batch that's just ending. It has to be about the same index, for that one can't be
+/// closed while the log doesn't have all of it.
+fn Engine.fits_beside(e: Engine, g: Group) -> bool {
+    if !e.is_light(g) { return false }
+    let dir: Option<u32> = match e.entry(g.index) { .Some(x) => .Some(x.dir), .None => .None }
+    Shared.with_mutex(e.busy) { mut b => match b.ending { .Some(x) => dir == .Some(x.dir), .None => true } }
+}
+
+/// Leaves the end of a batch to the other thread, if there's one and nothing has to be done afterwards that the next batch has
+/// to wait for. Otherwise it's given back.
+fn Engine.hand_over(e: Engine, move d: Done) -> Option<Done> {
+    if !e.is_light(d.group) || d.result.made is .Some(_) { return .Some(d) }
+    let .Some(dir) = d.dir else { return .Some(d) }
+    if !(Shared.with_mutex(e.shelf) { mut s => s.is_light(dir) }) { return .Some(d) }
+    if (Shared.with_mutex(e.ledger.queue) { mut q => !q.commits.large().is_empty() }) || e.log_is_long() { return .Some(d) }
+    let helped: bool = Shared.with_mutex(e.busy) { mut b =>
+        if b.helped && !b.over { b.ending = .Some(Ahead { uids: d.group.uids.clone(), dir }) }
+        b.ending is .Some(_)
+    }
+    if !helped { return .Some(d) }
+    Shared.with_mutex(e.busy) { mut b => b.left = .Some(move d) }
+    e.ends.with { c => { let _ = c.try_send(()) } }
+    .None
+}

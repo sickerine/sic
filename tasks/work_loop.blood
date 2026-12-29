@@ -2,6 +2,9 @@ namespace sic.tasks
 
 // The worker: one batch after the other, each with its index first and the log last. If a crash comes
 // between the two, the batch is done again.
+//
+// The log has to wait for the disk. For a light batch another thread does that, and the worker writes the files of the
+// next one meanwhile (beside.blood).
 
 /// What came of a batch: how its tasks ended and what changed besides.
 struct Result {
@@ -28,7 +31,10 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
             b.written = 0
             b.over
         }
-        if over { return }
+        if over {
+            e.await_end()
+            return
+        }
         // The flag is taken first, so that a task that comes while looking for one isn't missed.
         let bell: Shared<std.sync.WaitFlag> = Shared.with_mutex(e.ledger.queue) { mut q => q.bell.share() }
         let again: bool = match try e.step() {
@@ -46,6 +52,11 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
         } else {
             bell.with { f =>
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
+                // Nothing is merged or made safe before the last batch is over, and that rings too.
+                if e.is_ending() {
+                    let _ = f.wait_timeout(3_600_000_000_000)
+                    return
+                }
                 e.tidy_up(f, room)
                 let _ = f.wait_timeout(if e.crowded() || e.lacks_room() { AGAIN } else { 3_600_000_000_000 })
                 Shared.with_mutex(e.shelf) { mut s => s.asleep = false }
@@ -70,7 +81,7 @@ fn Engine.tidy_up(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool) needs
 
 /// Gives a batch up that failed on the way, for it to be done again. One that's only to be written down isn't.
 fn Engine.recover(e: Engine) {
-    if (Shared.with_mutex(e.busy) { mut b => b.unfinished is .None }) { Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() } }
+    if (Shared.with_mutex(e.busy) { mut b => b.unfinished is .None && b.ending is .None }) { Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() } }
 }
 
 /// How long it is, in nanoseconds, until segments are merged after there was no room for it, the disk refused to make an index
@@ -143,7 +154,7 @@ fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.C
         let many: bool = snap.needs_trim(memory, SEGMENTS)
         sic.index.Snapshot.close(move snap)
         // For small batches the cost of starting a join outweighs the cost of copying records.
-        if many { e.merge(store, dir, memory, std.sync.WaitFlag.new(), room, false, memory > LITTLE)? }
+        if many && e.await_end() { e.merge(store, dir, memory, std.sync.WaitFlag.new(), room, false, memory > LITTLE)? }
     }
 }
 
@@ -208,14 +219,23 @@ priv fn Engine.note_merge(e: Engine, store: sic.index.Store, dir: u32) needs { s
 /// A batch that's over, but may not have been written down yet. `dir` is the index that it was about.
 struct Done { group: Group, result: Result, started: i64, dir: Option<u32> }
 
-/// Does a batch, unless it's to be given up.
-fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+/// Does a batch, unless it's to be given up. One that's done `beside` the end of the one before only begins for others once that's
+/// over, and is given up without a trace if it couldn't be written down.
+fn Engine.outcome(e: Engine, g: Group, beside: bool = false) -> Option<Done> needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     let started: i64 = now()
-    let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(g.uids, started, g.reason) }
+    if beside { Shared.with_mutex(e.busy) { mut b => b.beside = .Some(Beside { uids: g.uids.clone(), started, reason: g.reason.clone() }) } } else {
+        let _ = Shared.with_mutex(e.ledger.queue) { mut q => q.begin(g.uids, started, g.reason) }
+    }
     let tally = sic.embedders.Tally.new()
     Shared.with_mutex(e.asked) { mut t => t = tally }
     let r = Result {}
     let end = try e.attempt(g, mut r)
+    // It may have failed before it had to wait. Nothing below may happen before it's known that the batch before counts, for what's
+    // taken back is all that the log doesn't have.
+    if (try e.follow()) is .Err(_) {
+        Shared.with_mutex(e.busy) { mut b => b.beside = .None }
+        return .None
+    }
     let dir: Option<u32> = Shared.with_mutex(e.busy) { mut b => b.dir }
     match end {
         .Ok(_) => Shared.with_mutex(e.busy) { mut b => b.hindered = false },
@@ -268,6 +288,17 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
         sync_dir("${e.options.dir}/indexes/.")?
         Shared.with_mutex(e.busy) { mut b => b.named = true }
     }
+    if e.is_ending() {
+        e.make_room()?
+        let .Some(g) = e.next_group()? else { return false }
+        if e.fits_beside(g) {
+            let .Some(d) = e.outcome(g, true) else { return true }
+            if e.hand_over(move d) is .Some(own) { e.finish(move own)? }
+            return true
+        }
+        // By then there may be more tasks that go along with these.
+        let _ = e.await_end()
+    }
     let left: Option<Done> = Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unfinished) }
     let d: Done = match move left {
         .Some(d) => d,
@@ -275,25 +306,22 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
             e.make_room()?
             let .Some(g) = e.next_group()? else { return false }
             let .Some(d) = e.outcome(g) else { return true }
-            d
+            e.hand_over(move d) ?? return true
         },
     }
+    e.finish(move d)?
+    true
+}
+
+/// Ends a batch, and does what's to be done after it.
+priv fn Engine.finish(e: Engine, move d: Done) needs { std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
     // Afterwards the catalog doesn't know them any more.
     let gone: Vec<u32> = e.dropped(d.result.effects)
-    // The clock may have been set back.
-    let finished = try e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()))
-    if finished is .Err(x) {
+    if (try e.write_end(d)) is .Err(x) {
         // What was done isn't done again. The next step tries once more to write down how it ended.
         Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
         fail x
     }
-    let Done { group: g, result: r, dir, .. } = d
-    if dir is .Some(n) { Shared.with_mutex(e.shelf) { mut s => s.accept(n) } }
-    // From now on a log that doesn't have this index isn't all that was written.
-    if r.made is .Some(n) { let _ = try write_quickly("${e.options.dir}/indexes/$n/known", []) }
-    for i in 0..g.jobs.len() { e.remove_documents(g.uids[i], g.jobs[i]) }
-    if g.step == .Cancel { e.sweep_files(r.endings) }
-    if (try e.notify(r.endings)) is .Err(x) { std.Log.error("Telling webhooks: ${x.message}") }
     for d in gone {
         let path: str = Shared.with_mutex(e.shelf) { mut s =>
             s.drop(d)
@@ -304,10 +332,27 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
         e.forget_doubt(d)
     }
     // The tasks are done. If there's no room for any of this, it's for after another batch.
-    if (try e.settle_indexes(dir)) is .Err(x) { std.Log.error("Making an index safe: ${x.message}") }
+    if (try e.settle_indexes(d.dir)) is .Err(x) { std.Log.error("Making an index safe: ${x.message}") }
+    if e.log_is_long() { if (try e.rewrite_log()) is .Err(x) { std.Log.error("Writing the log anew: ${x.message}") } }
+}
+
+/// Writes down how a batch ended, waits until that's safe, and tells everyone.
+fn Engine.write_end(e: Engine, d: Done) needs { std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    // The clock may have been set back.
+    e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()))?
+    let Done { group: g, result: r, dir, .. } = d
+    if dir is .Some(n) { Shared.with_mutex(e.shelf) { mut s => s.accept(n) } }
+    // From now on a log that doesn't have this index isn't all that was written.
+    if r.made is .Some(n) { let _ = try write_quickly("${e.options.dir}/indexes/$n/known", []) }
+    for i in 0..g.jobs.len() { e.remove_documents(g.uids[i], g.jobs[i]) }
+    if g.step == .Cancel { e.sweep_files(r.endings) }
+    if (try e.notify(r.endings)) is .Err(x) { std.Log.error("Telling webhooks: ${x.message}") }
+}
+
+/// Whether the log is worth to be written anew.
+fn Engine.log_is_long(e: Engine) -> bool {
     let (size, living) = e.ledger.size()
-    if size > living * 2 + SLACK { if (try e.rewrite_log()) is .Err(x) { std.Log.error("Writing the log anew: ${x.message}") } }
-    true
+    size > living * 2 + SLACK
 }
 
 /// How many bytes of the log may be dead without being worth a new one.
@@ -373,7 +418,7 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
             for u in q.open {
                 if u > last { break }
                 let .Some(i) = q.find(u) else { continue }
-                if q.rows[i].kind != kind { continue }
+                if q.rows[i].kind != kind || q.rows[i].status == .Processing { continue }
                 if step == .Cancel {
                     g.uids.clear()
                     g.jobs.clear()
@@ -388,8 +433,7 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
             g.reason = if all { same_kind(kind) } else { alone(g.uids[0], kind) }
             return .Some((g, true))
         }
-        if q.open.is_empty() || q.open[0] > last { return .None }
-        let uid: u32 = q.open[0]
+        let .Some(uid) = q.first_open(last) else { return .None }
         let .Some(i) = q.find(uid) else { return .None }
         let job: Job = q.load(q.rows[i])?.0
         if job is .Do { work } {
@@ -401,7 +445,7 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
     if complete { return .Some(start.clone()) }
     let index: str = start.index
     let entry: Option<Entry> = e.entry(index)
-    let (all, exists): (u64, bool) = (Shared.with_mutex(e.ledger.queue) { mut q => q.open.len() }, entry is .Some(_) || (index == RULES_INDEX && e.has_rules()))
+    let (all, exists): (u64, bool) = (Shared.with_mutex(e.ledger.queue) { mut q => q.open.len() - (match q.doing { .Some(d) => d.uids.len(), .None => 0 }) }, entry is .Some(_) || (index == RULES_INDEX && e.has_rules()))
     let key: Option<str> = match entry { .Some(x) => x.primary.clone(), .None => .None }
     let limits = Limits { tasks: if e.options.batching { std.num.min(std.num.max(e.options.batch_tasks, 1), most ?? std.u64.MAX) } else { 1 }, bytes: e.options.batch_bytes ?? std.num.min(e.options.memory / 2, 10 << 30) }
     let at: u64 = 0
@@ -419,6 +463,15 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
     }?
 }
 
+/// The first open task up to `last`. Those of a batch that's just ending have been done.
+priv fn Queue.first_open(q: Queue, last: u32) -> Option<u32> {
+    for u in q.open {
+        if u > last { break }
+        if q.find(u) is .Some(i) && q.rows[i].status != .Processing { return .Some(u) }
+    }
+    .None
+}
+
 /// The next open task up to `last` that has to do with an index, from place `at` on, and how many bytes of documents the log has
 /// with it.
 priv fn Queue.next_about(q: Queue, index: str, last: u32, mut at: u64) -> Option<(u32, Job, u64)> needs { std.sys.Fs } fails { Error } {
@@ -429,6 +482,7 @@ priv fn Queue.next_about(q: Queue, index: str, last: u32, mut at: u64) -> Option
         at += 1
         let .Some(i) = q.find(uid) else { continue }
         let r: Row = q.rows[i]
+        if r.status == .Processing { continue }
         if r.index == place || r.other == place || (q.swaps.lookup(uid) ?? []).contains(place) { return .Some((uid, q.load(r)?.0, r.body.to_u64())) }
     }
     .None
@@ -576,11 +630,16 @@ priv fn Engine.opened(e: Engine, g: Group, mut r: Result) -> (Entry, std.json.Va
 
 /// Writes to an index that will have these settings and completes the vectors of its documents.
 fn write_filled(store: sic.index.Store, batch: sic.index.Batch, settings: std.json.Value, lenient: Lenient, asked: Shared<Mutex<sic.embedders.Tally>>, o: Options) -> sic.index.Change needs { sic.index.Files, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sic.index.Error } {
+    let f = filler(store, batch, settings, lenient, o)?
+    store.write_with(batch, o.memory) { chunk => try f.fill(chunk, asked) }?
+}
+
+/// What completes the vectors of a batch's documents.
+priv fn filler(store: sic.index.Store, batch: sic.index.Batch, settings: std.json.Value, lenient: Lenient, o: Options) -> Filler needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sic.index.Error } {
     let s = store.snapshot()?
     let (before, fields): (sic.index.Settings, Vec<(str, u64)>) = (s.settings().to_owned(), s.distribution())
     sic.index.Snapshot.close(move s)
-    let f = Filler.new(before, batch.settings ?? before, settings, lenient, fields, o.models()) catch { x => fail sic.index.Error { code: x.code, message: x.why } }
-    store.write_with(batch, o.memory) { chunk => try f.fill(chunk, asked) }?
+    Filler.new(before, batch.settings ?? before, settings, lenient, fields, o.models()) catch { x => fail sic.index.Error { code: x.code, message: x.why } }
 }
 
 priv fn Engine.lenient(e: Engine) -> Lenient { if e.features().ignore_embedder_failure { Lenient { texts: true, vectors: true } } else { e.options.lenient } }
@@ -594,7 +653,10 @@ priv fn Engine.commit(e: Engine, store: sic.index.Store, batch: sic.index.Batch,
     defer Shared.release_mutex_with(move sampled) { move _ => () }
     let queue = e.ledger.queue.share()
     defer Shared.release_mutex_with(move queue) { move q => Queue.close(move q) }
-    let change = provide { StoredFiles(read, sampled, queue, logged) } { write_filled(store, batch, settings, e.lenient(), e.asked, e.options) catch { x => fail about(entry.uid, x) } }
+    let f = filler(store, batch, settings, e.lenient(), e.options) catch { x => fail about(entry.uid, x) }
+    let change = provide { StoredFiles(read, sampled, queue, logged) } {
+        store.write_when(batch, e.options.memory, { chunk => try f.fill(chunk, e.asked) }, { => (try e.follow()).map_err({ move x => sic.index.Error { code: x.code, message: x.message } }) }) catch { x => fail about(entry.uid, x) }
+    }
     let written: u64 = 0
     for o in change.outcomes { written += o.documents }
     Shared.with_mutex(e.busy) { mut b => b.written = written }
