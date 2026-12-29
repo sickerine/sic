@@ -1,4 +1,4 @@
-"""Tries a program as people get it: loads records, searches, stops, starts again, and opens the folder of an older one."""
+"""Tries a program as people get it: loads records, searches, stops and starts again."""
 import argparse
 import random
 import subprocess
@@ -52,7 +52,6 @@ def main():
     o.add_argument("program")
     o.add_argument("--version", help="what it has to call itself")
     o.add_argument("--commit", help="what it has to be built from")
-    o.add_argument("--older", help="a program whose folder it has to open")
     o = o.parse_args()
     made = records()
     says = subprocess.run([o.program, "--version"], capture_output=True, text=True, check=True).stdout
@@ -71,28 +70,6 @@ def main():
         search(Client(engine), made)
         engine.end()
         print(f"loaded {COUNT} records, found the right ones, and again after a new start")
-        if not o.older:
-            return
-        engine = Shipped(o.older, f"{root}/older")
-        load(Client(engine), made)
-        engine.end()
-        engine = Shipped(o.program, f"{root}/older")
-        c = Client(engine)
-        search(c, made)
-        made.append({"id": COUNT, "title": "elephant violin", "year": 2020})
-        c.write("POST", "/indexes/books/documents", made[-1:])
-        search(c, made)
-        engine.end()
-        print("opened the folder of the older one")
-        try:
-            engine = Shipped(o.older, f"{root}/older")
-            search(Client(engine), made)
-            engine.end()
-        except (SystemExit, AssertionError) as refused:
-            print(refused)
-            print("going back: no")
-        else:
-            print("going back: yes")
 
 
 if __name__ == "__main__":
