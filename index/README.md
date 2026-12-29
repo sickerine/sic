@@ -463,7 +463,9 @@ again, but after three times in a row none does ([joining.blood](joining.blood))
 are joined all the same.
 The immutable model file belongs to the generation and all its segments.
 
-A segment has a checksum of each 16 KB of it. A join compares all it copies and fails with
+A segment has a checksum of each 16 KB of it. The manifest and log keep the checksum of the segment's
+end, including those checksums, so opening the wrong file fails even when its number and size match.
+A join compares all it copies and fails with
 the segment's number and the damaged place, so damage never gets into a new segment. The
 damaged one is left out of joins until the index is opened anew, and the others are joined. Opening
 one compares its end, the checksums themselves and the starts of its directories, not the rest:
