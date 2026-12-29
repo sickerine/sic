@@ -4,6 +4,7 @@
     nearest.py make FOLDER ROWS PAPERS...            makes the set, see below
     nearest.py graph FOLDER ROWS LINKS               a graph (HNSW, of faiss) over the vectors in full
     nearest.py meilisearch FOLDER ROWS PROGRAM
+    nearest.py sic FOLDER ROWS PROGRAM               the same requests, as both have the same interface
     nearest.py elasticsearch FOLDER ROWS HOME [sorted]
                                                      HOME is its unpacked download. It refuses to run as root. For `sorted` see below
     nearest.py show FOLDER                           what's been found so far
@@ -39,7 +40,7 @@ if "THREADS" in os.environ:
     os.environ["OMP_NUM_THREADS"] = os.environ["OPENBLAS_NUM_THREADS"] = os.environ["THREADS"]
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
-from bench import Client, free_port, start, stop
+from bench import Client, free_port, named, start, stop
 
 WIDTH, WANTED, TARGET, PART = 384, 20, 98.5, 8192
 
@@ -214,9 +215,9 @@ def graph(folder, count, links):
     show(found.known)
 
 
-def meilisearch(folder, count, program):
+def meilisearch(folder, count, program, name="meilisearch"):
     import orjson
-    set, found, home = Set(folder, count), Found(folder, f"meilisearch {count}"), f"{folder}/meilisearch-{count}"
+    set, found, home = Set(folder, count), Found(folder, f"{name} {count}"), f"{folder}/{name}-{count}"
     os.makedirs(home, exist_ok=True)
     process, client, _ = start(os.path.abspath(program), home)
     try:
@@ -232,8 +233,8 @@ def meilisearch(folder, count, program):
             client.wait(client.ask("POST", index + "/documents", body, "application/x-ndjson")["taskUid"])
             at = some.stop
             print(f"{at:,} rows", flush=True)
-        found.about(version=client.ask("GET", "/version")["pkgVersion"], documents=client.ask("GET", index + "/stats")["numberOfDocuments"])
-        # It has no setting for the effort: it looks for ten candidates for each hit that's asked for, at least 100.
+        found.about(version=named(program) if name == "sic" else client.ask("GET", "/version")["pkgVersion"], documents=client.ask("GET", index + "/stats")["numberOfDocuments"])
+        # Meilisearch has no setting for the effort: it looks for ten candidates for each hit that's asked for, at least 100.
         for limit in (20, 100, 200, 500, 1000, 2000, 5000, 10000):
             def ask(i):
                 a = client.send("POST", index + "/search", orjson.dumps({"vector": set.asked[i], "hybrid": {"embedder": "mine", "semanticRatio": 1.0}, "limit": limit, "attributesToRetrieve": ["id"]}, option=orjson.OPT_SERIALIZE_NUMPY))
@@ -329,7 +330,7 @@ def elasticsearch(folder, count, program, order=""):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] not in ("make", "graph", "meilisearch", "elasticsearch", "show"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("make", "graph", "meilisearch", "sic", "elasticsearch", "show"):
         raise SystemExit(__doc__)
     what, folder, *rest = sys.argv[1:]
     if what == "show":
@@ -338,4 +339,4 @@ if __name__ == "__main__":
     elif what == "make":
         make(folder, int(rest[0]), rest[1:])
     else:
-        {"graph": graph, "meilisearch": meilisearch, "elasticsearch": elasticsearch}[what](folder, int(rest[0]), *rest[1:])
+        {"graph": graph, "meilisearch": meilisearch, "sic": lambda *a: meilisearch(*a, "sic"), "elasticsearch": elasticsearch}[what](folder, int(rest[0]), *rest[1:])
