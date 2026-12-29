@@ -85,6 +85,9 @@ Nothing says how long the JSON is until it has been read. The coder begins with
 the lowest 16 bits of the length in its state, so the reader has to end up with
 them. JSON that wouldn't get shorter is stored as it is, with a zero byte after
 it, which no compressed body ends with.
+So is an object whose top-level names, in their order, no object of the sample
+had, or only one: the first symbol has to be the shape of the whole, as
+readers find the fields by it.
 
 Without a model the first four bytes give the uncompressed size, as with
 SICDOCB. A body as long as that size is the JSON.
@@ -149,6 +152,9 @@ The learner chooses its rules by about the first thousand rows it gets. If the
 sample is sorted, those are all alike, so give it row `turns.row(i)` as the `i`th
 in both passes, with `let turns = Turns.new(rows, mean_bytes)`: some from all over
 the sample first, then the others. `learn` and `learn_for` do that themselves.
+If you choose the sample from more rows, take row `turns.place(i, all_rows)`: one
+of each equal share, but not at equal steps, which rows that repeat could line up
+with. It's the same row each time.
 
 When reading back records from a model, pass the decoded bytes directly to
 `trainer.add_clean(bytes)?` and `trainer.replay_clean(bytes)?`, one object
@@ -156,12 +162,13 @@ per call. Both expect validated objects with duplicate keys resolved. Reuse
 the decode buffer between calls.
 
 When the sample already fits in memory, `learn_for` handles both passes. It
-takes `rows_to_learn(expected_rows)` rows evenly from the sample: 5% of the
+takes `rows_to_learn(expected_rows)` rows from all over the sample: 5% of the
 expected collection, but at least 5,000 and at most 100,000, or the whole
 sample if that's smaller.
 
 An index learns from its first large write, and again after ninefold growth if
 the new sample has at least four times as many rows. After a sample of more
-than 50,000 rows it never does. So if a large collection arrives sorted, send
+than 50,000 rows only merges of 1.5 million documents or more learn again, from
+what they merge. If a large collection arrives sorted, it still helps to send
 documents from all over it first and let the merges finish: at least 1.2 million,
 of which 125,000 in the first write, as its size decides when it learns again.

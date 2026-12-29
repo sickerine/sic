@@ -44,6 +44,40 @@ sic 23d108fb and Elasticsearch 9.5.5, from 22:23 UTC on 28 December 2026 to 00:5
 - **A close row.** *All words, as spelled* counts as level because sic's typical time is 4% behind. That depends on the runs: without sic's last one it would be 7%, a narrow loss. All other rows stay on their side without that run.
 - **Measured by itself:** *BM25, any word, with a filter* is sic 0.1.0-nightly.1, five runs of each engine in turns from 04:14 to 04:20 UTC on 29 December, asked the same way. All runs settled. On 27 December f4f8447a took 9.9 ms typically and gave 713 answers a second.
 
+### Long questions
+
+sic 23d108fb and Elasticsearch 9.5.5, five runs of each in turns from 03:38 to 05:12 UTC on 29 December 2026, measured like the kinds above. The words come from abstracts, each only once in a question, and a paper needs 10% of them. There are 50 questions of 40 words and 30 of 200.
+
+| one client, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
+|---|---:|---:|---:|---:|
+| 40 words | 110 | **5.09** | 198 | **7.34** |
+| 200 words | 363 | **15.1** | 398 | **22.1** |
+
+| 16 clients, answers a second | Elasticsearch | lowest and highest run | sic | lowest and highest run |
+|---|---:|---:|---:|---:|
+| 40 words | 122 | 110 to 132 | **414** | 360 to 430 |
+| 200 words | 36.3 | 32.7 to 37.8 | **93.0** | 84.4 to 102 |
+
+With nothing in memory it's sic 1e0f8c1a, three runs of each in turns from 05:20 to 05:43 UTC on 29 December, 50 questions of each length:
+
+| nothing in memory, ms | Elasticsearch, typical | sic, typical | Elasticsearch, slow | sic, slow |
+|---|---:|---:|---:|---:|
+| 40 words | 113 | **18.9** | 253 | **23.0** |
+| 200 words | 486 | **41.2** | 537 | **46.3** |
+
+With files in memory again, sic 23d108fb:
+
+| one client, for a question | Elasticsearch, processor time | threads busy | sic, processor time | threads busy |
+|---|---:|---:|---:|---:|
+| 40 words | 121 ms | 1.1 | **55.9 ms** | 10.3 |
+| 200 words | 351 ms | 1.0 | **215 ms** | 11.6 |
+
+- **Threads.** With one client sic spreads a long question over threads that have nothing else to do, and Elasticsearch uses one. So sic's lead in time is much larger there than its lead in processor time. The 8 cores have 16 threads, and two that share a core each get less done, which counts against sic's processor time. That time is the middle of the last three runs, as the first two didn't record it.
+- **Counts.** Elasticsearch got its quickest way at each length: no count for 40 words, and all counted for 200. sic reports up to 1,000, its default, but both versions here go through all matches anyway. For 40 words 1e0f8c1a does the same work with a limit of 1,000, of 10,000 and with none.
+- **Nothing in memory.** Everything was measured as [below](#with-nothing-in-memory-again), right after the rest but with a newer version. It looks up fewer lengths of records when it ranks. What that does to these questions wasn't measured. Elasticsearch takes about as long for 40 words as with files in memory, so there it's the processor's work that counts and not the disk. 6 of its 300 answers were disturbed by others and are left out, none of sic's. Each question counts with the middle of its undisturbed runs.
+- **The same records.** For 10 questions of each length both gave the same records with the same scores, except where scores tie.
+- **Warming up.** Elasticsearch hadn't settled after 30 s in one of its five runs at each length. Questions of 2,000 words aren't here: it settled in none of the five, so they are being measured again.
+
 ### Why 16 clients change the order
 
 The number of answers a second goes with the mean time, and a few slow questions make up much of it. The last two columns say which part of all time the slowest 20% of the questions take:
@@ -279,5 +313,23 @@ AMD Ryzen 9 9950X3D2 with Linux (Ubuntu 24.04 under WSL2), 8 cores with 16 threa
 - **Cold**, but for the times measured again: all files out of the cache before each question, with the engine running. 43 MB of sic's 6.5 GB stayed in it, probably because they're mapped twice. That helps sic a little.
 - **Others on the disk.** The machine wasn't ours alone, and during the searches of 8839ace others moved some 70 MB/s, which may have slowed its cold ones a little. [engines/disk.py](engines/disk.py) wrote down every 10 s what we moved and what others did. A load counts as disturbed if others moved over 60 MB/s on average, or over 20 while something had to wait for the disk more than 5% of the time.
 - **Clock**: the processor's own counter for all times, and what Linux counts for the group of processes for processor time. Neither was corrected by a factor. Linux's usual clock ran 10% fast on this machine the day before; during the race it agreed with the counter to within 0.4%.
+
+### Settings that aren't Elasticsearch's own
+
+What Elasticsearch 9.5.5 has by itself comes from an empty index of its own. sic ran with its defaults, but for what the text above says.
+
+| setting | by itself | here | why, and whom it helps |
+|---|---|---|---|
+| `translog.durability` | `request` | `async` | **Helps Elasticsearch load.** It answers an upload before it's safe on the disk, and a failure can cost up to five seconds of uploads it has answered. sic, like Elasticsearch by itself, writes each upload to the disk first. |
+| `refresh_interval` | `1s` | off while loading, then once | Helps Elasticsearch load. Nobody searches meanwhile. |
+| `merge.scheduler.auto_throttle` | `true` | `false` | Helps Elasticsearch settle. It was the quickest of the seven settings tried. |
+| `translog.flush_threshold_size` | `10gb` | `2gb` | Helps Elasticsearch's size while it loads. We didn't measure what it costs in time. |
+| `codec` | `default` | `best_compression` | Helps Elasticsearch's size on disk, and may slow its loads and the reading of records. |
+| merging into one segment | never | after the load | Meant to help Elasticsearch's searches. The time it takes isn't in the loads. |
+| heap | chosen from the memory there is | 2 GB, or 4 GB where that's said | The quickest load of those tried. A small heap also leaves more memory for cached files. |
+| `request_cache`, with each search | on, if no records are asked for | off | **Helps sic** in groups that are asked for again, such as *all records by author*: Elasticsearch would answer them from memory, while sic works them out each time. We wanted to time the work. |
+| `track_total_hits` | up to 10,000 | differs by row | See *Counts* above. |
+| `number_of_replicas` | 1 | 0 | Helps nobody. With a single server there is no place for a copy. |
+| security, machine learning, places of IP addresses, the watch on free disk space, the question to Amazon's cloud | on | off | Helps Elasticsearch start sooner and use less memory. None of it is needed here. |
 
 To repeat it: [engines/race.py](engines/race.py) and [engines/same.py](engines/same.py) say how.

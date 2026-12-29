@@ -323,49 +323,19 @@ struct Pairs {
     // The phrases that the first to read a pair in this bucket had, before and behind it. Milli keeps the pair for the
     // documents with those and gives it to whoever asks next, whether these have the other's phrases or not.
     first: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
-    // Milli looks up a pair when a way first asks for it, and by then the documents that cost less are placed. So a pair that's
-    // first asked for at more than a cost goes by what the documents left after that have. Of ways that cost the same, the first ones
-    // place theirs before the others ask. See `Winner.turn`.
-    left: Vec<Left> = []
-    // The first way that asks for two terms as far apart as that.
-    asked: Map<u64, Winner> = Map.new<u64, Winner>()
-    shared: bool = false
+    // Milli looks up two terms when a way first gets to them, and by then the documents of other ways can be placed. These are the forms
+    // that none has any more that's left, by the terms, with a bit for each distance at which they're looked up.
+    gone: Map<(u64, u64), u64> = Map.new<(u64, u64), u64>()
 }
 
-struct Left { after: Winner, visible: Set<u64> }
-
-// Whether any document that's left when a pair is first asked for has this form.
-fn Pairs.shows(pairs: Pairs, key: u64, pair: u64) -> bool {
-    let there = pairs.visible.contains(key)
-    let .Some(asked) = pairs.asked.lookup(pair) else { return there }
-    for some in pairs.left { if some.after.turn(asked, pairs.shared) == .Less { there = some.visible.contains(key) } }
-    there
+// How far apart two terms are looked up while a document that's left has this form, a bit for each.
+fn Pairs.shows(pairs: Pairs, key: u64, pair: u64) -> u64 {
+    if !pairs.visible.contains(key) { return 0 }
+    if pairs.gone.is_empty() { 7 } else { 7 & ~(pairs.gone.lookup((pair, key)) ?? 0) }
 }
 
-// From here on the documents up to a way are placed, and those that are left have only these forms.
-fn Pairs.leave(mut pairs: Pairs, p: Plan, g: Graph, after: Winner, move visible: Set<u64>) {
-    if pairs.left.is_empty() {
-        pairs.shared = g.shared
-        for i in 0..g.paths.len() {
-            let path = g.paths[i]
-            let joins = p.joins(path)
-            path.each_pair(p) { a, b =>
-                for cost in 0..3 {
-                    let win = Winner { cost: joins + cost, index: i, path, steps: cost << (2 * b) }
-                    let key = path.pair(a, b, cost)
-                    if pairs.asked.lookup(key) is .Some(other) && other.turn(win, g.shared) != .Greater { continue }
-                    pairs.asked.insert(key, win)
-                }
-            }
-        }
-    }
-    pairs.left.push(Left { after, visible: move visible })
-}
-
-// The two terms of a way in these places, how they may be spelled and how far they are apart.
-fn Path.pair(path: Path, a: u64, b: u64, cost: u64) -> u64 {
-    cost << 32 | path.terms[a].to_u64() << 24 | path.modes[a].to_u64() << 16 | path.terms[b].to_u64() << 8 | path.modes[b].to_u64()
-}
+// Two terms and how they may be spelled.
+fn link(a: u64, am: u8, b: u64, bm: u8) -> u64 { (a + 1) << 24 | am.to_u64() << 16 | (b + 1) << 8 | bm.to_u64() }
 
 // The places of terms that stand next to each other in the query.
 fn Path.each_pair(path: Path, p: Plan, use: (u64, u64) -> ()) {
@@ -377,15 +347,27 @@ fn Path.each_pair(path: Path, p: Plan, use: (u64, u64) -> ()) {
     }
 }
 
-// The forms of a bucket that proximity goes by only as long as one of the documents that are left has them.
+// The forms of a bucket that proximity goes by only as long as one of the documents that are left has them. By attribute that's
+// phrases, since what a pair is known for from others also counts for a document without the phrase.
 fn Pairs.fleeting(pairs: Pairs, p: Plan, g: Graph) -> Vec<u64> {
     let out: Vec<u64> = []
-    if p.together.is_some() || pairs.visible.is_empty() { return out }
+    if pairs.visible.is_empty() { return out }
     for path in g.paths {
         path.each_pair(p) { a, b =>
-            if !p.terms[path.terms[b].to_u64() - 1].multiple(path.modes[b], false) { return }
+            if p.together.is_some() {
+                let (some, others) = (pairs.phrases(p, path, a), pairs.phrases(p, path, b))
+                for key in some { for other in others { if pairs.visible.contains(both(key, other)) { out.push(both(key, other)) } } }
+                out.append_move(move some)
+                out.append_move(move others)
+                return
+            }
+            let next: view Term = p.terms[path.terms[b].to_u64() - 1]
+            // A beginning that many words share counts next to a phrase that the document itself doesn't have.
+            let (multiple, prefix) = (next.multiple(path.modes[b], false), next.forms.any({ f => f.indexed_prefix && accepts(path.modes[b], f) }))
+            if !multiple && !prefix { return }
             let i = path.terms[a].to_u64() - 1
             for j in 0..p.terms[i].forms.len() {
+                if !multiple && !p.terms[i].forms[j].phrase { continue }
                 let key = pair_key(i, j)
                 if pairs.visible.contains(key) && accepts(path.modes[a], p.terms[i].forms[j]) { out.push(key) }
             }
@@ -396,34 +378,32 @@ fn Pairs.fleeting(pairs: Pairs, p: Plan, g: Graph) -> Vec<u64> {
     out
 }
 
-// Leaves the forms that are still there, and says whether that's fewer.
-fn still(mut fleeting: Vec<u64>, left: Set<u64>) -> bool {
-    let before = fleeting.len()
-    fleeting.retain { key => left.contains(key) }
-    fleeting.len() < before
-}
-
-fn set_of(keys: [u64]) -> Set<u64> {
-    let out = Set.new<u64>()
-    for key in keys { let _ = out.insert(key) }
+// Which phrases of the term in this place the documents of a bucket have.
+priv fn Pairs.phrases(pairs: Pairs, p: Plan, path: Path, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = path.terms[at].to_u64() - 1
+    for j in 0..p.terms[i].forms.len() {
+        let f: view Form = p.terms[i].forms[j]
+        if f.phrase && accepts(path.modes[at], f) && pairs.visible.contains(pair_key(i, j)) { out.push(pair_key(i, j)) }
+    }
     out
 }
 
-// Starts a bucket, with the forms that its documents have, and if it's known, those with a word that one has anywhere. False if time
-// runs out before that's known. Then the bucket can't be ranked.
-fn Pairs.see<S: ?Discard + Source>(mut pairs: Pairs, s: S, p: Plan, settings: Settings, q: Query, move visible: Set<u64>, start: u64, there: Option<Set<u64>> = .None) -> bool {
+// Starts a bucket, with the forms that its documents have and those with a word that one has anywhere. False if time runs out before it's
+// known which words the index has. Then the bucket can't be ranked.
+fn Pairs.see<S: ?Discard + Source>(mut pairs: Pairs, s: S, p: Plan, settings: Settings, q: Query, move visible: Set<u64>, there: Set<u64>, start: u64) -> bool {
     pairs.absent = Set.new<u64>()
-    pairs.left = []
-    pairs.asked = Map.new<u64, Winner>()
+    pairs.gone = Map.new<(u64, u64), u64>()
+    pairs.first = Map.new<u64, (u64, u64)>()
     if settings.limits(q) {
         for i in 0..p.terms.len() {
             let t: view Term = p.terms[i]
-            if !p.terms.any({ next => next.start == t.end && next.forms.len() > 1 }) { continue }
+            if !p.leads(i) { continue }
             let hidden = [j for j in 0..t.forms.len() if !visible.contains(pair_key(i, j))]
             for j in hidden {
                 let f: view Form = t.forms[j]
                 if f.phrase { continue }
-                if there is .Some(some) && !some.contains(pair_key(i, j)) { continue }
+                if !there.contains(pair_key(i, j)) { continue }
                 let .Some(fields) = counted_fields(settings, q, t.size > 1 || f.edits > 0) else { continue }
                 let .Some(found) = p.found(s, f.words[0], fields, { => settings.over(start) }) else { return false }
                 if !found { let _ = pairs.absent.insert(pair_key(i, j)) }
@@ -433,6 +413,9 @@ fn Pairs.see<S: ?Discard + Source>(mut pairs: Pairs, s: S, p: Plan, settings: Se
     pairs.visible = move visible
     true
 }
+
+// Whether one with several spellings can come right after a term.
+fn Plan.leads(p: Plan, i: u64) -> bool { p.terms.any({ next => next.start == p.terms[i].end && next.forms.len() > 1 }) }
 
 // Whether any document of the index has a word in one of the fields, or none if it's told to stop.
 fn Plan.found<S: ?Discard + Source>(p: Plan, s: S, word: u64, fields: [u16], stop: () -> bool) -> Option<bool> {
@@ -500,10 +483,31 @@ fn Plan.sees_late(p: Plan, settings: Settings, q: Query, order: [str], start: u6
     p.needs_visible(settings, q) && start < order.len && order.any({ rule => rule == "proximity" }) && order[start] != "proximity"
 }
 
-fn Document.mark(d: Document, mut present: Set<u64>) { d.each_form { key => let _ = present.insert(key) } }
+fn Document.mark(d: Document, p: Plan, mut present: Set<u64>) { d.each_mark(p) { key => let _ = present.insert(key) } }
+
+// The forms that a document has, and by attribute also which phrases it has right behind each other.
+fn Document.each_mark(d: Document, p: Plan, use: (u64) -> ()) {
+    d.each_form { key => use(key) }
+    if p.together.is_none() { return }
+    let phrases: Vec<u64> = []
+    d.each_form { key => if p.terms[key >> 32].forms[key & 0xffffffff].phrase { phrases.push(key) } }
+    for i in 0..phrases.len() {
+        for j in 0..phrases.len() {
+            let (a, b) = (phrases[i], phrases[j])
+            let next = p.terms[a >> 32].end == p.terms[b >> 32].start
+            if next { use(both(a, b)) }
+        }
+    }
+}
 
 fn Document.each_form(d: Document, use: (u64) -> ()) {
     for i in 0..d.matches.terms { for j in d.matches.of(i) { use(pair_key(i, j.to_u64())) } }
+}
+
+// Whether a document has all words of a form of the term, wherever they are.
+fn Document.mentions(d: Document, p: Plan, term: u64) -> bool {
+    for n in 0..d.forms(p, term) { if p.terms[term].forms[d.form(term, n)].words.all({ w => w != GAP && d.places(w).len != 0 }) { return true } }
+    false
 }
 
 // The words that a document has, wherever they are.
@@ -518,6 +522,14 @@ fn Document.mention(d: Document, p: Plan, mut present: Set<u64>) {
 
 fn pair_key(a: u64, b: u64) -> u64 { (a << 32) | b }
 
+// A word and the first one of what may come next. All words with a beginning that many have are looked up at once.
+fn Form.after(b: Form, left: u64, term: u64) -> u64 { pair_key(left, if b.indexed_prefix { 1u64 << 31 | term } else { b.words[0] }) }
+
+// Two forms at once, by their keys. It's no form's key, since there are at most 255 terms.
+fn both(a: u64, b: u64) -> u64 {
+    pair_key((((a >> 32) + 1) << 24) | (a & 0xffffff), (((b >> 32) + 1) << 24) | (b & 0xffffff))
+}
+
 // Before probing multiple right spellings, milli skips left spellings
 // absent from the bucket. At attribute precision even a split with no
 // matching pairs can be the second right spelling in the one-edit class.
@@ -530,46 +542,19 @@ fn Term.multiple(t: Term, mode: u8, by_attribute: bool) -> bool {
         count += 1
         if count > 1 { return true }
     }
-    if by_attribute && !split && (mode == 0 || mode == 3) && t.size == 1 && !t.quoted {
+    if by_attribute && !split && (mode == 0 || mode == 3) && !t.quoted {
+        if t.size > 1 { return t.cut }
         for i in 1..t.parts[0].len() { if t.parts[0].is_char_boundary(i) { return true } }
     }
     false
 }
 
 /// Whether the words rule can still make a difference by the joins it looks up.
-fn Pairs.follows(pairs: Pairs, p: Plan) -> bool { !p.primed.is_empty() && pairs.probed != std.u64.MAX }
+fn Pairs.follows(pairs: Pairs, p: Plan) -> bool {
+    p.primed.values_view().any({ some => some & pairs.probed == 0 })
+}
 
 fn Pairs.primed(pairs: Pairs, p: Plan, a: u64, b: u64) -> bool {
     let key = pair_key(a, b)
     (p.primed.lookup(key) ?? 0) & pairs.probed != 0
-}
-
-fn Pairs.start(mut pairs: Pairs, p: Plan, g: Graph) {
-    pairs.first = Map.new<u64, (u64, u64)>()
-    if p.together.is_none() { return }
-    for path in g.paths {
-        let prior: u64 = GAP
-        for i in 0..p.count {
-            if path.terms[i] == 0 { continue }
-            let right = path.terms[i].to_u64() - 1
-            if prior != GAP && p.terms[path.terms[prior].to_u64() - 1].end == p.terms[right].start {
-                let left = path.terms[prior].to_u64() - 1
-                let multiple = p.terms[right].multiple(path.modes[i], true)
-                for (before, behind) in [(false, false), (false, true), (true, false), (true, true)] {
-                    for j in 0..p.terms[left].forms.len() {
-                        let a: view Form = p.terms[left].forms[j]
-                        if a.phrase != before || !accepts(path.modes[prior], a) || (multiple || before) && !pairs.visible.contains(pair_key(left, j)) { continue }
-                        for n in 0..p.terms[right].forms.len() {
-                            let b: view Form = p.terms[right].forms[n]
-                            if b.phrase != behind || !accepts(path.modes[i], b) || behind && !pairs.visible.contains(pair_key(right, n)) { continue }
-                            let (x, y) = (a.words[a.words.len() - 1], b.words[0])
-                            if x == GAP || y == GAP || pairs.primed(p, x, y) || pairs.first.contains(pair_key(x, y)) { continue }
-                            pairs.first.insert(pair_key(x, y), (if before { pair_key(left, j) } else { GAP }, if behind { pair_key(right, n) } else { GAP }))
-                        }
-                    }
-                }
-            }
-            prior = i
-        }
-    }
 }

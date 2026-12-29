@@ -3,6 +3,9 @@ namespace sic.rank
 // What a search finds as a set for each window, without reading a document or ranking it. It's the same as asking
 // `Search.inside` about each one. The plan has to be `numeric`.
 
+/// How many documents in a window a rare word has at most, on average.
+priv const SCARCE: u64 = 64
+
 /// The documents in one window with each word in a field where it counts, looked up once: as it is, and as something else's typo
 /// or part.
 struct Slots {
@@ -42,34 +45,18 @@ fn counted_fields(settings: Settings, q: Query, derived: bool) -> Option<Vec<u16
     .Some([f for f in q.fields ?? settings.fields.clone() if derived_allowed(settings, q, f)])
 }
 
-/// The documents with a word in a field where it counts.
-fn Slots.word(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, i: u64, derived: bool) -> Vec<u64> {
+/// The documents with a word in a field where it counts. With `keep` it's asked for again.
+fn Slots.word(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, i: u64, derived: bool, keep: bool = false) -> Vec<u64> {
     let k = if derived { 1u64 } else { 0 }
     if x.known[k][i].is_empty() {
-        let bits = if counted_fields(settings, q, derived) is .Some(some) { p.in_fields(disk, x.window, i, some) }
+        let bits = if counted_fields(settings, q, derived) is .Some(some) { p.cursors[i].fields_bitmap(disk, x.window, some) }
                    else if !x.known[1 - k][i].is_empty() && counted_fields(settings, q, !derived).is_none() { x.known[1 - k][i].clone() }
                    else { x.ahead.read(p, i, disk, x.window) { => false } }
         // Of thousands of words hardly any is asked for again.
-        if !p.uses.is_empty() && p.uses[i].len() == 1 { return bits }
+        if !keep && !p.uses.is_empty() && p.uses[i].len() == 1 { return bits }
         x.known[k][i] = bits
     }
     x.known[k][i].clone()
-}
-
-// Count each document once, even if a spelling occurs in several fields.
-// Bits leave out documents that don't matter.
-fn Plan.in_fields(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, i: u64, fields: [u16], bits: [u64] = []) -> Vec<u64> {
-    if !p.inside.is_empty() { return p.inside[i][(w.start >> 16).to_u64()].clone() }
-    p.cursors[i].fields_bitmap(disk, w, fields, bits)
-}
-
-// The words' frequencies and then the words themselves ask for the same
-// sets. Keep at most 8 MiB of them.
-fn Plan.remember(mut p: Plan, disk: sic.index.Snapshot, fields: [u16]) {
-    if p.cursors.len() * disk.windows() > 1024 { return }
-    let all: Vec<Vec<Vec<u64>>> = []
-    for c in p.cursors { all.push([c.fields_bitmap(disk, sic.index.Window.new(n), fields) for n in 0..disk.windows()]) }
-    p.inside = all
 }
 
 /// The documents with a form, `within` some or all. Each pair of words in a slice of three has to be at its distance,
@@ -78,7 +65,8 @@ fn Slots.form(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Setting
     let out: Vec<u64> = []
     for i in f.words {
         if i == GAP { continue }
-        let bits = x.word(p, disk, settings, q, i, derived && !f.phrase)
+        // Other ways may ask for the same words side by side in more documents.
+        let bits = x.word(p, disk, settings, q, i, derived && !f.phrase, f.words.len() > 1)
         if out.is_empty() { out = bits } else { for j in 0..1024 { out[j] &= bits[j] } }
     }
     if out.is_empty() { return Vec.filled<u64>(1024, 0) }
@@ -143,15 +131,17 @@ priv fn together(spots: [u64], distance: u64, disk: sic.index.Snapshot, start: u
     }
 }
 
-/// The documents with a term in any of its forms.
-fn Slots.term(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, t: Term) -> Vec<u64> {
+/// The documents with a term in any of its forms, at least all `within` some.
+fn Slots.term(mut x: Slots, p: Plan, disk: sic.index.Snapshot, settings: Settings, q: Query, t: Term, within: [u64] = []) -> Vec<u64> {
     if t.quoted && t.forms.len() == 1 && t.forms[0].words.len() == 1 && q.fields.is_none() {
         let i = t.forms[0].words[0]
         if i != GAP { return p.cursors[i].bitmap(disk, x.window) }
     }
     let out = Vec.filled<u64>(1024, 0)
     for f in t.forms {
-        let bits = x.form(p, disk, settings, q, f, t.size > 1 || f.edits > 0)
+        // Only what's left needs the places of several words compared.
+        let left: Vec<u64> = if f.words.len() < 2 { [] } else if within.is_empty() { [~out[j] for j in 0..1024] } else { [within[j] & ~out[j] for j in 0..1024] }
+        let bits = x.form(p, disk, settings, q, f, t.size > 1 || f.edits > 0, left)
         for j in 0..1024 { out[j] |= bits[j] }
     }
     out
@@ -231,6 +221,30 @@ fn narrowed<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, w: sic.index.W
     some
 }
 
+/// The windows that can have a document with all terms of one of these paths, without typos if they have to be `clean`. Only a path with a rare
+/// word rules any out, by the documents that have it.
+fn Search.reached(job: Search, disk: sic.index.Snapshot, paths: [Vec<u64>], clean: bool = false) -> Vec<bool> {
+    let out = Vec.filled<bool>(disk.windows(), false)
+    let ids: Vec<u32> = []
+    for path in paths {
+        let (least, rarest) = (SCARCE * disk.windows(), GAP)
+        for i in path {
+            let count = job.plan.rarest(job.plan.terms[i], clean)
+            if count < least { least = count; rarest = i }
+        }
+        if rarest == GAP { return Vec.filled<bool>(disk.windows(), true) }
+        for f in job.plan.terms[rarest].forms {
+            if clean && f.edits != 0 { continue }
+            let slot = GAP
+            for w in f.words { if w != GAP && (slot == GAP || job.plan.cursors[w].df() < job.plan.cursors[slot].df()) { slot = w } }
+            if slot == GAP { continue }
+            job.plan.cursors[slot].ids(disk, sic.index.Window { start: 0, end: 1u64 << 32 }, mut ids)
+            for id in ids { out[(id >> 16).to_u64()] = true }
+        }
+    }
+    out
+}
+
 /// What it finds in a window, or nothing at all if that's no document. `paths` come from [[Search.shortest]].
 fn Search.members<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, paths: [Vec<u64>], w: sic.index.Window, sorting: bool = false) -> Vec<u64> {
     job.members_in(mut Slots.new(job.plan, w), s, disk, settings, q, paths, sorting)
@@ -239,16 +253,16 @@ fn Search.members<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
 /// The same in the window that `x` is at.
 fn Search.members_in<S: ?Discard + Source>(job: Search, mut x: Slots, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, paths: [Vec<u64>], sorting: bool = false) -> Vec<u64> {
     let w = x.window.clone()
+    let terms = Vec.filled<Vec<u64>>(job.plan.terms.len(), [])
     let allowed: Vec<u64> = []
     // Source.sorted applies the filter itself to the windows in Page.among.
     if !sorting && !Source.allows(s, w, mut allowed) { return [] }
-    let terms = Vec.filled<Vec<u64>>(job.plan.terms.len(), [])
     let out = Vec.filled<u64>(1024, 0)
     if job.plan.count == 0 { for id in Source.documents(s, w) { out[((id - w.start) >> 6).to_u64()] |= 1u64 << (id & 63) } }
     for path in paths {
         let some: Vec<u64> = []
         for t in path {
-            if terms[t].is_empty() { terms[t] = x.term(job.plan, disk, settings, q, job.plan.terms[t]) }
+            if terms[t].is_empty() { terms[t] = x.term(job.plan, disk, settings, q, job.plan.terms[t], allowed) }
             if some.is_empty() { some = terms[t].clone() } else { for j in 0..1024 { some[j] &= terms[t][j] } }
             if some.all({ b => b == 0 }) { break }
         }
@@ -275,7 +289,9 @@ fn found<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Setting
     let (job, paths) = finding(s, disk, settings, q, parsed, start)
     let x = Slots.through(job.plan)
     let all: Vec<Vec<u64>> = []
+    let reached = job.reached(disk, paths)
     for n in 0..disk.windows() {
+        if !reached[n] { all.push([]); continue }
         x.next(n)
         all.push(job.members_in(mut x, s, disk, settings, q, paths, sorting))
     }
@@ -283,13 +299,16 @@ fn found<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Setting
 }
 
 /// How many match, up to the cap, and the first `k` of them, for when there's no time left to rank. Counting goes by sets alone and
-/// time doesn't end it, so a total is never less than there is. The first windows can have been counted already.
+/// time doesn't end it, so a total is never less than there is, unless nobody asks for it. The first windows can have been counted already.
 fn matches<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, start: u64, k: u64, windows: u64 = 0, count: u64 = 0) -> (u64, Vec<u32>) {
     let (total, ids) = (count, Vec.new<u32>())
+    if q.uncounted && settings.over(start) { return (total, ids) }
     let (job, paths) = finding(s, disk, settings, q, parse(Source.splitter(s), q, settings), start)
     let x = Slots.through(job.plan)
+    let reached = job.reached(disk, paths)
     for n in windows..disk.windows() {
         if total >= settings.maximum && ids.len() >= k { break }
+        if !reached[n] { continue }
         x.next(n)
         let bits = job.members_in(mut x, s, disk, settings, q, paths)
         for j in 0..bits.len() {

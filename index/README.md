@@ -41,8 +41,16 @@ store. A snapshot and its segment views must stay together with any cursors made
   group can merge. Document numbers and old snapshots stay valid.
   After ninefold growth, training samples live rows across every segment
   once the new sample fits at least four times as many rows as the last one.
-  A sample has at most 200,000 rows, so after one of more than 50,000 it doesn't learn again, however large the store gets.
+  A sample has at most 200,000 rows, so after one of more than 50,000 only large merges learn again.
   Each segment keeps its model until a merge rewrites its records.
+- A merge of 1.5 million documents or more first learns from up to 56,500 of them, from all over. It takes the new model if that
+  makes a thousand of them at least 20% smaller. To find out cheaply, it learns from a tenth of these first, and stops there
+  unless that already saves 5%. That's a call of its own: it publishes the model, the next one merges. So an
+  interrupted merge doesn't learn again, and learning has given its memory back before the merge takes any. Documents that come
+  sorted need this, since the first ones say little about the last. What was already learned from this way has to grow 4.5-fold
+  before it's learned from again, so up to 30 million documents each is rewritten for a new model at most twice.
+- Every merge writes its records with one model: the latest, or the one most of them have, whichever makes a thousand of them
+  smaller. [refit.blood](refit.blood) decides all of this.
 - `b.put(json: str)` replaces, `b.update(json: str)` replaces supplied top-level fields, including null.
   Both insert on a miss. A new key reserves the lowest number free at the start of the batch. A deletion
   or skipped create also reserves that key’s number until the next batch. `b.load(path: str, partial: bool, create: bool = true)` does the same for a file of JSON lines.
@@ -419,7 +427,9 @@ can skip that work. Merges copy the live vector rows in document order.
 
 Each row can be read on its own. A compact list of lengths locates it in the
 segment. On the first substantial write the index learns a document model
-from a bounded sample. Smaller writes use the codec without a learned model.
+from a bounded sample. Smaller writes use the codec without a learned model. Once there is one,
+their segments are written with it, by a join or, if nothing is left to join, one by one. Only those of an index that can filter by
+`_geojson` stay as they are, for they are never joined.
 A model written before SIC.S9.5 is only read. New records do without one until
 there are enough of them, or until the next quiet moment, when the index learns a
 new model once. Merges then write older records with it too, and the older model

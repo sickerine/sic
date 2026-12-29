@@ -54,14 +54,14 @@ test "an index and the records of its small commits survive every power cut and 
                             for _ in 0..n {
                                 let id = rng.below(900)
                                 if rng.below(4) == 0 { b.delete("$id"); let _ = model.remove("$id"); continue }
-                                let json = "{\"id\":$id,\"text\":\"${if rng.below(2) == 0 { "red" } else { "blue" }} ${"x${rng.next()} ".repeat(if what == 4 { 30 } else { 1 })}\"}"
+                                let json = "{\"id\":$id,\"text\":\"${if rng.below(2) == 0 { "red" } else { "blue" }} ${"x${rng.next()} ".repeat(if what == 4 { 120 } else { 1 })}\"}"
                                 b.put(json)
                                 model.insert("$id", json)
                             }
                             let change = store.write(b, ROOM)?
                             assert change.durability is .None && change.documents == model.len()
                         }
-                        let new = store.records()
+                        let new = some_lightened(store, store.records(), mut rng)?
                         assert what < 4 || new.len() == 1
                         small += new.len()
                         log.append_move(move new)
@@ -74,7 +74,7 @@ test "an index and the records of its small commits survive every power cut and 
                     // A commit whose record never got into the log never was, however large it is, and whether the process goes on or not.
                     if rng.below(2) == 0 {
                         let b = Batch.new()
-                        b.put("{\"id\":\"lost\",\"text\":\"red ${"x${rng.next()} ".repeat(if rng.below(2) == 0 { 30_000 } else { 1 })}\"}")
+                        b.put("{\"id\":\"lost\",\"text\":\"red ${"x${rng.next()} ".repeat(if rng.below(2) == 0 { 80_000 } else { 1 })}\"}")
                         let _ = store.write(b, ROOM)?
                         if rng.below(2) == 0 {
                             let (generation, next) = store.marks()
@@ -139,6 +139,35 @@ test "small commits and joining them sync nothing, also if one builds the index 
     }
 }
 
+test "commits are left to the log up to 1 MiB, and joins only up to 256 KiB" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for (words, joined) in [(1000u64, true), (25_000, false)] {
+            let store = Store.open_logged("/data/$words", [])?
+            defer Store.close(move store)
+            for i in 0..2 {
+                let b = Batch.new()
+                let text = ""
+                for _ in 0..words { text.push("${rng.below(100_000_000)} ") }
+                b.put("{\"id\":$i,\"text\":\"$text\"}")
+                let _ = store.write(b, ROOM)?
+                assert !store.is_large()
+                let size = 0u64
+                for r in store.records() { size += r.len() }
+                assert if joined { size > 0 && size < SMALL_JOIN / 2 } else { size > SMALL_JOIN && size < SMALL }
+                store.accept()
+            }
+            assert store.merge(ROOM)?
+            // If it isn't in the log, it's safe without one.
+            assert store.records().is_empty() != joined
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            // A commit of this size would be left to it.
+            assert s.len() == 2 && s.segments() == 1 && s.bytes() < SMALL
+        }
+    }
+}
+
 test "what's safe without the log is safe, also after a sync that failed and lost what it was to write" (seed: u64) {
     let (at, edges) = (0u64, 0u64)
     // The first pass only counts changes. There are fewer writes and syncs, of which one fails in each of the others.
@@ -172,7 +201,7 @@ test "what's safe without the log is safe, also after a sync that failed and los
                     continue
                 }
                 let b = Batch.new()
-                let text = "red ${if large { "x${rng.next()} ".repeat(20_000) } else { "" }}"
+                let text = "red ${if large { "x${rng.next()} ".repeat(80_000) } else { "" }}"
                 if vectors { b.settings = .Some(built_in()) }
                 let json = if vectors { text.clone() } else { "{\"id\":$i,\"text\":\"$text\"}" }
                 b.put(if vectors { generated_row(i, rng.below(9), false, text) } else { json })
@@ -251,10 +280,130 @@ test "a join that isn't safe because the disk failed is nothing that the next re
     }
 }
 
+test "a join of files that the log doesn't have can't take them along if its record is lost" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let (log, joined): (Vec<std.bytes.Bytes>, Vec<std.bytes.Bytes>) = ([], [])
+        {
+            let store = Store.open_logged("/data/db", [])?
+            defer Store.close(move store)
+            for i in 0..3 {
+                let b = Batch.new()
+                let json = "{\"id\":$i,\"text\":\"${if i == 1 { "red" } else { "blue" }}\"}"
+                b.put(json)
+                model.insert("$i", json)
+                let _ = store.write(b, ROOM)?
+                for r in store.records() {
+                    let light = store.lighten(r)?
+                    assert light.len() < r.len()
+                    log.push(move light)
+                }
+                store.accept()
+                // The engine makes it safe as soon as it can, which a full disk may not let it.
+                assert store.is_large()
+            }
+            joined = log.clone()
+            assert store.merge(ROOM)?
+            joined.append_move(store.records())
+        }
+        // The process is killed, the next one has a look at what there is, and then the power goes.
+        {
+            let store = Store.open_logged("/data/db", joined)?
+            defer Store.close(move store)
+            assert is_like(store, model)?
+        }
+        std.sim.Disk.crash(rng.next())
+        let store = Store.open_logged("/data/db", log)?
+        defer Store.close(move store)
+        assert is_like(store, model)?
+    }
+}
+
+test "a disk that fails or a process that's killed while a join learns leaves every document as it was" (seed: u64) {
+    let (at, edges) = (0u64, 0u64)
+    while at <= edges {
+        let rng = std.rand.seeded(seed)
+        let kills = at > 0 && (seed / 4 + at / 4) % 2 == 0
+        let disk: Shared<Mutex<Illness>> = Illness.new((seed + at) % 5, kills)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            let model: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let log: Vec<std.bytes.Bytes> = []
+            let store = Store.open_logged("/data/db", log)?
+            defer Store.close(move store)
+            // Most are unlike those that the first model learned from.
+            for (n, kind) in [(3000u64, 1u64), (1500, 2), (1500, 2), (1500, 2), (1500, 2), (1500, 2)] {
+                let b = Batch.new()
+                for i in model.len()..model.len() + n {
+                    let json = "{\"id\":$i,\"more\":\"${phrase(kind, i * 11 + 3)} $i\",\"kind$kind\":\"${phrase(kind, i * 7)}\"}"
+                    b.put(json)
+                    model.insert("$i", json)
+                }
+                let _ = store.write(b, 1 << 30)?
+                log.append_move(store.records())
+                store.accept()
+            }
+            store.large_join = 4000
+            let first = store.sizes()?.2
+            assert first != 0
+            let before: u64 = requests_of(disk)
+            fail_after(disk, at)
+            // It learns, and then joins.
+            loop {
+                match try store.merge(1 << 30) {
+                    .Ok(true) => log.append_move(store.records()),
+                    .Ok(false) => break,
+                    .Err(_) => { assert at > 0; break },
+                }
+            }
+            if at == 0 {
+                edges = requests_of(disk) - before
+                let after = store.sizes()?
+                assert after.1 < 6 && after.2 != first
+            }
+            heal(disk)
+            if !kills {
+                assert store.is_lost() || is_like(store, model)?
+                if store.is_lost() { reopen(mut store, log)? }
+                let b = Batch.new()
+                b.put("{\"id\":\"last\",\"kind2\":\"red\"}")
+                let _ = store.write(b, 1 << 30)?
+                model.insert("last", "{\"id\":\"last\",\"kind2\":\"red\"}")
+                log.append_move(store.records())
+                store.accept()
+            }
+            if !kills || rng.below(2) == 0 { cut_power(disk, rng.next())? }
+            let next = Store.open_logged("/data/db", log)?
+            defer Store.close(move next)
+            assert is_like(next, model, false)?
+            // Nothing is in the way of learning and joining after that.
+            next.large_join = 4000
+            while next.merge(1 << 30)? { log.append_move(next.records()) }
+            let end = next.sizes()?
+            assert end.1 < 6 && end.2 != first
+            assert is_like(next, model, false)?
+        }
+        // One in four each time, and others with another seed, as each takes a load of its own.
+        at += if at == 0 { 1 + seed % 4 } else { 4 }
+    }
+    assert edges > 4
+}
+
 fn reopen(mut store: Store, log: [std.bytes.Bytes]) needs { std.sys.Fs } fails { Error } {
     let again = Store.open_logged("/data/db", log, store.has_failed(), .Some(store.marks()))?
     std.mem.swap(mut again, mut store)
     Store.close(move again)
+}
+
+/// As a log on a full disk gets the records: now and then without the files in them.
+fn some_lightened(store: Store, move records: Vec<std.bytes.Bytes>, mut rng: std.rand.Rng) -> Vec<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
+    if rng.below(4) > 0 { return records }
+    [store.lighten(r)? for r in records]
 }
 
 /// Whether there are so many documents, and no files but those of the index as it is.
@@ -271,7 +420,7 @@ test "a commit counts once its owner says so, and until then nothing is written 
             let log: Vec<std.bytes.Bytes> = []
             let store = Store.open_logged("/data/db", log)?
             defer Store.close(move store)
-            let long = "x".repeat(if large { 400_000 } else { 1 })
+            let long = "x".repeat(if large { 1_500_000 } else { 1 })
             for i in 0..12 {
                 let b = Batch.new()
                 b.put("{\"id\":$i,\"text\":\"red $long\"}")
@@ -321,7 +470,7 @@ test "the first large commit of a new index makes the name of its directory safe
         for large in [false, true, true] {
             Shared.with_mutex(synced) { mut all => all.clear() }
             let b = Batch.new()
-            b.put("{\"id\":1,\"text\":\"red ${"x".repeat(if large { 400_000 } else { 1 })}\"}")
+            b.put("{\"id\":1,\"text\":\"red ${"x".repeat(if large { 1_500_000 } else { 1 })}\"}")
             let _ = store.write(b, ROOM)?
             store.accept()
             named.push(Shared.with_mutex(synced) { mut all => all.any({ dir => dir == "/data" }) })
@@ -336,7 +485,7 @@ test "a start keeps the files of the manifest while only the log knows a newer s
             let log: Vec<std.bytes.Bytes> = []
             let (old, new): (std.OrderedMap<str, str>, std.OrderedMap<str, str>) = (std.OrderedMap.new(), std.OrderedMap.new())
             old.insert("1", "{\"id\":1,\"text\":\"red\"}")
-            new.insert("2", "{\"id\":2,\"text\":\"red ${"x".repeat(if large { 400_000 } else { 1 })}\"}")
+            new.insert("2", "{\"id\":2,\"text\":\"red ${"x".repeat(if large { 1_500_000 } else { 1 })}\"}")
             {
                 let store = Store.open_logged("/data/db", log)?
                 defer Store.close(move store)
@@ -387,6 +536,7 @@ priv fn a_manifest(mut r: std.rand.Rng, before: Option<Manifest>) -> Manifest {
         if r.below(3) == 0 { m.assets.push(Asset { id: m.next, name: .None, bytes: r.below(99), hash: r.next(), owner: .Some(m.next - 1) }); m.next += 1 }
     }
     for p in mut m.pieces {
+        if r.below(4) == 0 { p.fitted = r.below(3) }
         // One row, some, or nearly all.
         let n = [0u64, 0, 1, 5, 400][r.below(5)]
         if n > 0 && p.dead.is_empty() { p.dead = Vec.filled<u64>((p.docs.to_u64() + 63) / 64, 0) }

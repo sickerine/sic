@@ -1,0 +1,452 @@
+namespace sic.tasks
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    b
+}
+
+priv fn text_at(l: Log, at: u64) -> str needs { std.sys.Fs } fails { Error } { std.text.from_utf8_lossy(l.whole(at)?) }
+
+/// The records of the file as the next start would find them.
+priv fn found(path: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let l = Log.open(path)?
+    defer Log.close(move l)
+    let out: Vec<str> = []
+    let _ = l.each(l.end) { r, _ => out.push(if r[0] == VOID { "void" } else { std.text.from_utf8_lossy(r) }) }?
+    out
+}
+
+test "a record that was taken back is gone, also after everything was written again" {
+    provide { std.sys.MemFs } {
+        let l = Log.open("/log")?
+        defer Log.close(move l)
+        l.keep()
+        let first: u64 = l.append(bytes_of("first"))?
+        let second: u64 = l.append(bytes_of("the second one, which is longer"))?
+        l.rewind(second - HEAD)
+        l.write_again()?
+        assert found("/log")? == ["first"]
+        // The next one takes its place, and is what's read there.
+        let third: u64 = l.append(bytes_of("third"))?
+        assert third == second && text_at(l, third)? == "third" && text_at(l, first)? == "first"
+        l.write_again()?
+        assert found("/log")? == ["first", "third"]
+    }
+}
+
+test "of several records that aren't safe only the one that was meant is written over, and reads so at once" {
+    provide { std.sys.MemFs } {
+        let l = Log.open("/log")?
+        defer Log.close(move l)
+        l.keep()
+        let places: Vec<u64> = [l.append(bytes_of(text))? for text in ["one", "two", "three"]]
+        l.void([places[1]])
+        assert text_at(l, places[0])? == "one" && text_at(l, places[2])? == "three"
+        assert l.whole(places[1])?.view_of()[0] == VOID
+        assert found("/log")? == ["one", "two", "three"]
+        l.write_again()?
+        assert found("/log")? == ["one", "void", "three"]
+    }
+}
+
+test "a log from before there were titles doesn't get one when it's written again" {
+    provide { std.sys.MemFs } {
+        let old = std.bytes.Bytes.new()
+        push_frame(mut old, bytes_of("a record from before"))
+        std.sys.Fs.write("/log", old.view_of().to_vec())?
+        let l = Log.open("/log")?
+        defer Log.close(move l)
+        l.keep()
+        assert l.start == 0
+        let _ = l.append(bytes_of("a new one"))?
+        l.write_again()?
+        assert found("/log")? == ["a record from before", "a new one"]
+    }
+}
+
+test "a record that isn't whole was only safe if one behind it says so" {
+    provide { std.sys.MemFs } {
+        // As long as one that says what's safe, but another. Then those that speak of less and of enough.
+        for (kind, safe, damaged) in [(1u8, 0u64, false), (1, 40, false), (SAFE, 0, false), (SAFE, 1, true)] {
+            let l = Log.open("/log$kind$safe")?
+            defer Log.close(move l)
+            let _ = l.append(bytes_of("whole"))?
+            let hurt: u64 = l.end
+            let at: u64 = l.append(bytes_of("hurt"))?
+            let end: u64 = l.end
+            let b = std.bytes.Bytes.new()
+            b.push_byte(kind)
+            b.push_u64_le(if kind != SAFE { safe } else if safe == 0 { hurt } else { end })
+            let _ = l.append(b)?
+            write_all_at(l.fd, at, [0])?
+            assert l.is_damaged(hurt)? == damaged
+        }
+    }
+}
+
+test "every folder of an index has to be known, not only the first" {
+    provide { std.sys.MemFs } {
+        {
+            let l = Ledger.open("/log")?
+            defer Ledger.close(move l)
+            let entry = Entry { uid: "films", dir: 3, created: 5, updated: 6 }
+            let _ = l.change { _ => ([.Index { entry: entry.clone() }], "") }?
+        }
+        let l = Ledger.open("/log", [(3, true), (2, true)])?
+        Ledger.close(move l)
+        match try Ledger.open("/log", [(3, true), (9, true)]) {
+            .Ok(l) => {
+                Ledger.close(move l)
+                std.test.fail_msg("a folder that the log doesn't know was taken")
+            },
+            .Err(x) => { assert x.message.contains("indexes/9") },
+        }
+    }
+}
+
+/// The tasks of which those who wait were told last.
+priv fn recently_told(q: Queue) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..q.recent.len() { if q.recent.get(i) is .Some(u) { out.push(u.to_owned()) } }
+    out
+}
+
+test "a log that was written anew goes on counting and has what indexes committed meanwhile" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        for _ in 0..3 {
+            let (uid, _, _) = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+            let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
+            l.finish([Ending { uid, status: .Succeeded }], Effects {}, 2, object_of([]))?
+        }
+        Shared.with_mutex(l.queue) { mut q => q.commits.add(7, [bytes_of("a record of an index")]) }
+        let before = Shared.with_mutex(l.queue) { mut q => (q.changes, q.written) }
+        let told: Vec<u32> = Shared.with_mutex(l.queue) { mut q => recently_told(q) }
+        assert before.0 > 0 && !told.is_empty()
+        l.rewrite()?
+        assert Shared.with_mutex(l.queue) { mut q => recently_told(q) } == told
+        assert Shared.with_mutex(l.queue) { mut q => (q.changes, q.written) } == before
+        l.note { _ => [] }?
+        assert Shared.with_mutex(l.queue) { mut q => q.commits_of(7)?.len() } == 1
+    }
+}
+
+/// Notes which directories were synced, and refuses to as long as it's told.
+priv struct Names { seen: Vec<str> = [], refuses: bool = false }
+
+priv layer Naming(names: Shared<Mutex<Names>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let bad: bool = Shared.with_mutex(names) { mut n =>
+            n.seen.push(std.path.OsPath.display_safe(path))
+            n.refuses
+        }
+        std.sys.Fs.sync_dir_os(if bad { std.path.OsPath.from_str("/missing") } else { path.clone() })?
+    }
+    ..
+}
+
+test "after a log was put in its place no task is safe before its name is" {
+    let names: Shared<Mutex<Names>> = Shared.new_mutex(Names {})
+    defer Shared.release_mutex(move names)
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/data/sic")?
+        provide { Naming(names) } {
+            let l = Ledger.open("/data/sic/log")?
+            defer Ledger.close(move l)
+            let _ = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+            Shared.with_mutex(names) { mut n => n.refuses = true }
+            assert (try l.rewrite()) is .Err(_)
+            assert (try l.add(.Some("<refused>"), []) { _, _ => Job.Do { work: .Dump } }) is .Err(_)
+            assert !is_settled("/data/sic/log")
+            Shared.with_mutex(names) { mut n => { n.refuses = false; n.seen.clear() } }
+            let _ = l.add(.Some("<safe>"), []) { _, _ => Job.Do { work: .Dump } }?
+            // Both that of the file and that of the directory it's in.
+            assert Shared.with_mutex(names) { mut n => n.seen.clone() } == ["/data/sic", "/data"]
+            assert is_settled("/data/sic/log")
+            let there: str = everything(l)?
+            assert there.contains("<safe>") && !there.contains("<refused>")
+            // Once they are, no task waits for that again.
+            l.rewrite()?
+            Shared.with_mutex(names) { mut n => n.seen.clear() }
+            let _ = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+            assert Shared.with_mutex(names) { mut n => n.seen.is_empty() }
+        }
+    }
+}
+
+test "on a full disk changes of the settings leave room for deleting an index" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        let _ = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.sys.Fs.stat("/log")?.len + 1 })
+        let made = 0u64
+        let long = "x".repeat(9000)
+        while (try l.change { _ => ([.Rule { uid: "r", rule: texts([long.clone()]) }], "") }) is .Ok(_) {
+            made += 1
+            assert made < 10_000
+        }
+        assert made > 0
+        let clear = Job.Do { work: .DropIndex { index: "films" } }
+        let (uid, _, _) = l.add(.None, []) { _, _ => clear.clone() }?
+        let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
+        l.finish([Ending { uid, status: .Failed, error: .Some(Error.new(FULL, long.clone())) }], Effects {}, 2, object_of([]))?
+    }
+}
+
+test "a batch goes on and ends in a log that was written anew meanwhile" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        let (uid, _, _) = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+        let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
+        l.rewrite()?
+        assert everything(l)?.contains("processing")
+        l.finish([Ending { uid, status: .Succeeded }], Effects {}, 2, object_of([]))?
+        assert everything(l)?.contains("succeeded")
+    }
+}
+
+test "a batch whose end couldn't be made safe is written down once, and no new log comes in between" {
+    let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate { most: std.u64.MAX })
+    defer Shared.release_mutex(move gate)
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { Gated(gate) } {
+            let l = Ledger.open("/log")?
+            defer Ledger.close(move l)
+            let (uid, _, _) = l.add(.None, []) { _, _ => Job.Do { work: .Dump } }?
+            let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
+            Shared.with_mutex(gate) { mut g => g.fails = 1 }
+            assert (try l.finish([Ending { uid, status: .Succeeded }], Effects {}, 2, object_of([]))) is .Err(_)
+            Shared.with_mutex(gate) { mut g => g.fails = 0 }
+            let written: u64 = Shared.with_mutex(l.queue) { mut q => q.written }
+            assert (try l.rewrite()) is .Err(x) && x.message.contains("just ending")
+            l.finish([Ending { uid, status: .Succeeded }], Effects {}, 2, object_of([]))?
+            assert Shared.with_mutex(l.queue) { mut q => q.written } == written
+            assert everything(l)?.contains("succeeded")
+        }
+    }
+}
+
+test "a change that the disk refused counts and is told, and no other is written until it's safe" {
+    let gate: Shared<Mutex<Gate>> = Shared.new_mutex(Gate { most: std.u64.MAX })
+    defer Shared.release_mutex(move gate)
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { Gated(gate) } {
+            let l = Ledger.open("/log")?
+            defer Ledger.close(move l)
+            for i in 0..4 {
+                Shared.with_mutex(gate) { mut g => g.fails = if i == 1 || i == 2 { 1 } else { 0 } }
+                let result = try l.change { _ => ([.Rule { uid: "rule$i", rule: texts(["word"]) }], "") }
+                assert (result is .Ok(_)) == (i == 0 || i == 3)
+                let has: bool = Shared.with_mutex(l.catalog) { mut c => c.changes().any({ x => std.text.from_utf8_lossy(change_record(x)).contains("rule$i") }) }
+                assert has == (i != 2)
+            }
+        }
+    }
+}
+
+/// A disk with room up to a byte of each file. What fits is written before it refuses the rest.
+priv layer Filling(room: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let end: u64 = Shared.with_mutex(room) { mut r => r }
+        if at >= end { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        std.sys.Fs.write_at(fd, at, bytes[0..std.num.min(bytes.len(), end.saturating_sub(at))])?
+    }
+    ..
+}
+
+test "a record that's whole in the file but was refused for what has to be left behind it is found by no start" {
+    let room: Shared<Mutex<u64>> = Shared.new_mutex(std.u64.MAX)
+    defer Shared.release_mutex(move room)
+    provide { std.sys.MemFs } {
+        provide { Filling(room) } {
+            // One lies in room that the file had before, the other behind its end.
+            for (name, first, size) in [("/within", std.u64.MAX, 600_000u64), ("/behind", TITLE.len() + HEAD + 5, 50)] {
+                Shared.with_mutex(room) { mut r => r = first }
+                let l = Log.open(name)?
+                defer Log.close(move l)
+                let _ = l.append(bytes_of("first"))?
+                let next: u64 = l.end + HEAD + size + 10
+                Shared.with_mutex(room) { mut r => r = std.num.max(next, if l.filled > l.end { l.filled + 10 } else { 0 }) }
+                assert (try l.append(bytes_of("x".repeat(size)), KEPT)) is .Err(_)
+                Shared.with_mutex(room) { mut r => r = std.u64.MAX }
+                assert found(name)? == ["first"]
+                let _ = l.append(bytes_of("second"))?
+                assert found(name)? == ["first", "second"]
+            }
+        }
+    }
+}
+
+test "a start keeps the room that the log had behind its end, and drops what isn't zeros there" {
+    provide { std.sys.MemFs } {
+        let l = Log.open("/log")?
+        defer Log.close(move l)
+        let _ = l.append(bytes_of("first"))?
+        let (end, filled) = (l.end, l.filled)
+        assert filled > end + KEPT
+        for rest in [0u8, 7] {
+            write_all_at(l.fd, end, Vec.filled<u8>(9, rest))?
+            let next = Log.open("/log")?
+            defer Log.close(move next)
+            let blank: bool = next.is_blank(end)?
+            assert blank == (rest == 0)
+            next.go_on_from(end, blank, 0)?
+            assert next.end == end && next.filled == (if rest == 0 { filled } else { end })
+            assert std.sys.Fs.stat("/log")?.len == next.filled
+            // What isn't there is no reason to wait for it.
+            assert next.read(end - 1, filled)?.len() == next.filled - (end - 1)
+        }
+        assert found("/log")? == ["first"]
+    }
+}
+
+test "making everything in a directory safe takes the names in each directory along" {
+    let names: Shared<Mutex<Names>> = Shared.new_mutex(Names {})
+    defer Shared.release_mutex(move names)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/all/some")?
+        std.sys.Fs.write("/all/some/file", [1u8])?
+        provide { Naming(names) } { sync_tree("/all")? }
+        assert Shared.with_mutex(names) { mut n => n.seen.clone() } == ["/all/some", "/all"]
+    }
+}
+
+/// The records of a log but those that only say what's safe.
+priv fn Log.told(l: Log) -> (Vec<str>, u64) needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    let end: u64 = l.each(l.end) { r, _ => if r[0] != SAFE { out.push(std.text.from_utf8_lossy(r)) } }?
+    (move out, end)
+}
+
+test "a record that was taken back doesn't come back behind one that's safe, wherever the power goes" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    // As long as the first that was taken back, so that the second would follow it. Then shorter, and longer.
+    for size in [20u64, 7, 60] {
+        let (at, edges) = (0u64, 0u64)
+        loop {
+            provide { std.sim.SimDisk } {
+                let safe = provide { std.sys.SimFs } {
+                    let l = Log.open("/log")?
+                    defer Log.close(move l)
+                    l.keep()
+                    let _ = l.append(bytes_of("first"))?
+                    l.sync()?
+                    sync_dir("/log")?
+                    l.synced(l.end)
+                    let _ = std.sim.Disk.run(.Cut { at: (at + 1) / 2, before: at % 2 == 1 })?
+                    let result = try {
+                        let before: u64 = l.end
+                        for text in ["a", "b", "c"] { let _ = l.append(bytes_of(text.repeat(20)))? }
+                        // It may be on the disk already.
+                        if seed % 2 == 0 { l.sync()? }
+                        l.rewind(before)
+                        let _ = l.append(bytes_of("n".repeat(size)))?
+                        l.sync()?
+                    }
+                    result is .Ok(_)
+                }
+                let state = std.sim.Disk.run(.CutState)?
+                if at == 0 { if state is .Cut { edges: n, .. } { edges = n } } else { assert state is .Cut { hit: true, .. } }
+                assert at > 0 || safe && edges >= 5
+                let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+                provide { std.sys.SimFs } {
+                    let l = Log.open("/log")?
+                    defer Log.close(move l)
+                    let (there, _) = l.told()?
+                    assert there[0] == "first"
+                    if safe { assert there == ["first", "n".repeat(size)] }
+                }
+            }
+            if at == edges * 2 { break }
+            at += 1
+        }
+    }
+}
+
+test "behind the last record there are always zeros, and what was safe is there after every power cut and kill" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // The records that are safe, and those that were taken back and written over before something was made safe.
+        let (safe, gone): (Vec<str>, Vec<str>) = ([], [])
+        let next = 1000u64
+        for life in 0..6 {
+            {
+                let l = Log.open("/log")?
+                defer Log.close(move l)
+                l.keep()
+                let (there, end) = l.told()?
+                assert there.len() >= safe.len() && there[..safe.len()] == safe[..]
+                for x in there { assert !gone.contains(x) }
+                let blank: bool = l.is_blank(end)?
+                l.go_on_from(end, blank, 0)?
+                l.write_again()?
+                l.sync()?
+                if life == 0 { sync_dir("/log")? }
+                l.synced(l.end)
+                safe = move there
+                // Those that aren't safe, with their places. Those that were taken back and may still be there, and those that can't be.
+                let (open, back, over): (Vec<(u64, str)>, Vec<str>, Vec<str>) = ([], [], [])
+                for _ in 0..rng.below(40) {
+                    let kind = rng.below(10)
+                    if kind == 0 {
+                        l.sync()?
+                        l.synced(l.end)
+                        for x in std.mem.replace(mut open, []) { safe.push(x.1.clone()) }
+                        gone.append_move(std.mem.replace(mut over, []))
+                        if rng.below(2) == 0 { l.vouch(l.end) }
+                    } else if kind < 3 && !open.is_empty() {
+                        let k = rng.below(open.len())
+                        let from: u64 = open[k].0
+                        while open.len() > k { back.push(open.pop()?.1.clone()) }
+                        l.rewind(from)
+                    } else {
+                        // Often of the same length, sometimes so long that the file grows.
+                        let size = [20u64, 20, 20, 21, 33, 150_000, 700_000][rng.below(if rng.below(3) == 0 { 7 } else { 5 })]
+                        let text: str = "$next${"x".repeat(size - 4)}"
+                        next += 1
+                        let at: u64 = l.append(bytes_of(text))? - HEAD
+                        open.push((at, move text))
+                        over.append_move(std.mem.replace(mut back, []))
+                        assert l.is_blank(l.end)? && l.filled >= l.end + KEPT && std.sys.Fs.stat("/log")?.len == l.filled
+                    }
+                }
+            }
+            if rng.below(3) > 0 { std.sim.Disk.crash(rng.next()) }
+        }
+    }
+}
+
+/// While it's `on` it writes what it's given and refuses it nevertheless, and doesn't write zeros at all.
+priv layer Lying(on: Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let lies: bool = Shared.with(on) { x => x.load(.SeqCst) }
+        if lies {
+            if bytes.any({ b => b != 0 }) { let _ = std.sys.Fs.write_at(fd, at, bytes)? }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))?
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "what a refused record left is cleared by the next one if it couldn't be at once" {
+    let on: Shared<std.sync.Atomic<bool>> = Shared.new(std.sync.Atomic.new(false))
+    defer Shared.release(move on)
+    provide { std.sys.MemFs } {
+        provide { Lying(on) } {
+            let l = Log.open("/log")?
+            defer Log.close(move l)
+            let _ = l.append(bytes_of("first"))?
+            Shared.with(on) { x => x.store(true, .SeqCst) }
+            assert (try l.append(bytes_of("r".repeat(100)))) is .Err(_)
+            Shared.with(on) { x => x.store(false, .SeqCst) }
+            assert !l.is_blank(l.end)?
+            let _ = l.append(bytes_of("second"))?
+            assert l.is_blank(l.end)? && found("/log")? == ["first", "second"]
+        }
+    }
+}
