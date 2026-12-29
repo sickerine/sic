@@ -2,13 +2,13 @@
 """Loads a folder of files into sic and notes how it grows, then how fast it opens and answers. For many millions of documents.
 
     grow.py SERVER FOLDER FILES PLAN [--files N] [--questions FILE] [--searches N] [--clients N] [--every N] [--seconds N]
-            [--commit HASH] [-- OPTIONS]
+            [--name NAME] [-- OPTIONS]
 
 SERVER is a sic binary and FOLDER where its data goes, on a disk of this computer. FILES is a folder with one JSON document per line
 in .gz or plain files, each with an `id`. They are sent whole, in the order of the numbers in their names, one ahead of the one
 that's being worked on. PLAN is a small file like papers.json: the settings of the index, the field that questions are made from,
 and what they filter, sort and count by. What follows `--` goes to the server, such as `--max-indexing-memory 4GiB`.
-A sic that was built in a clone doesn't know its commit, so --commit has to say it.
+The sic has to say which one it is, or --name does. See version.sh.
 
 FOLDER/grow.json always has all that's known so far. If the script, the server or the computer stops, the same command goes on after the last file
 that sic took. The same command with more files, or a larger --files, goes on from there too, and measures again at the end.
@@ -24,7 +24,7 @@ The first start finds the files in memory that loading left there: nothing is ta
 Of the computer grow.json says the model of the processor, the cores and the memory this may use, and nothing else. It needs Linux and Python 3.8.
 """
 import argparse, glob, http.client, json, multiprocessing, os, platform, re, signal, sys, threading, time
-from bench import Client, clock, create, disk, processes, questions, settle, start, stop, summary, used
+from bench import Client, clock, create, disk, named, processes, questions, settle, start, stop, summary, used
 
 # What is the most since the last mark, besides what is so now.
 MOST = ("memory_bytes", "disk_bytes", "segments")
@@ -281,7 +281,7 @@ def main():
     p.add_argument("server"), p.add_argument("folder"), p.add_argument("source", metavar="FILES"), p.add_argument("plan")
     p.add_argument("--files", type=int, help="load only the first of the files")
     p.add_argument("--questions"), p.add_argument("--searches", type=int, default=56), p.add_argument("--clients", type=int, default=16)
-    p.add_argument("--commit", help="what the server was built from, if it doesn't know")
+    p.add_argument("--name", help="which sic it is, if it doesn't say so itself")
     p.add_argument("--every", type=int, default=5_000_000), p.add_argument("--seconds", type=float, default=60)
     a = p.parse_args(own)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside; the same command goes on"))
@@ -296,13 +296,11 @@ def main():
         plan = json.load(f)
     os.makedirs(folder, exist_ok=True)
     run = Run(folder)
+    name = a.name or named(server)
     process, client, _ = start(server, folder, *options)
     try:
-        commit = client.ask("GET", "/version")["commitSha"]
-        if commit == "unknown" and not a.commit:
-            raise SystemExit("this sic doesn't know its commit: say it with --commit")
         run.state["sessions"].append({
-            "commit": a.commit if commit == "unknown" else commit, "options": options, "from_documents": run.state["documents"],
+            "sic": name, "options": options, "from_documents": run.state["documents"],
             "processor": processor(), "cores": len(os.sched_getaffinity(0)), "memory_limit_bytes": memory_limit()})
         if not client.ask("GET", "/indexes")["total"]:
             create(client, plan["settings"])
