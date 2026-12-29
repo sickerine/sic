@@ -7,8 +7,8 @@
     race.py warm|cold|many SIDE...       times of `elastic`, `sic`, `alone` (sic on one core), `until` (Elasticsearch counting up to
                                          10,000) and `before` (an older sic, BEFORE in the environment), one after the other
     race.py again STEP SIDE              measure a side once more, keep nothing, and end with 1 if it's more than 15% from what is kept
-    race.py tables SIC NAME              write the numbers to ../boolean.json and print them as tables. SIC is its commit, and
-                                         the Elasticsearch measured under NAME is the one that counts
+    race.py tables NAME                  write the numbers to ../boolean.json and print them as tables. The Elasticsearch
+                                         measured under NAME is the one that counts
 
 Both are asked over HTTP and give 10 whole records by relevance, or 100 by year, and the exact number of all. sic gets the text
 of a search, Elasticsearch the same tree as its own queries: `term`, `prefix`, `wildcard`, `match_phrase`, `intervals` and
@@ -408,7 +408,7 @@ def one_round(side, step, some, others):
     try:
         times, refused, more = {"warm": warm, "cold": cold, "many": many}[step](side, some, others)
         used = side.stop()
-        return {**race.summary(times), "worst": max(times), "times": times, **more, "refused": refused, "used": used, "date": datetime.date.today().isoformat()} if times else None
+        return {**race.summary(times), "worst": max(times), "times": times, **more, "refused": refused, "used": used, "date": datetime.date.today().isoformat(), "version": side.version} if times else None
     finally:
         side.stop()
 
@@ -447,11 +447,11 @@ def again(side, step, kind, some, others):
     return all(max(before[k], now[k]) <= 1.15 * min(before[k], now[k]) for k in ("p50", "p95"))
 
 
-def tables(commit, state):
+def tables(state):
     """`state` is the NAME of the Elasticsearch that goes by that name alone; others keep theirs too."""
     all = kept()
     names = {side: "elasticsearch" if side == "elastic, " + state else side.replace("elastic", "elasticsearch") for side in all if side != "check"}
-    searches, memory, worst, dates, cpu, faults, read = {}, {}, {}, {}, {}, {}, {}
+    searches, memory, worst, dates, cpu, faults, read, versions = {}, {}, {}, {}, {}, {}, {}, {}
     for side, name in names.items():
         for step, kinds in all[side].items():
             how = "clients" if step == "many" else step
@@ -459,6 +459,7 @@ def tables(commit, state):
                 x = kinds.get(kind, {})
                 if "p50" in x:
                     dates.setdefault(name, set()).add(x["date"])
+                    versions.setdefault(name.split(",")[0], set()).add(x.get("version"))
                     searches.setdefault(text, {}).setdefault(name, {})[how] = [round(x["a_second"]), None] if step == "many" else [round(x["p50"], 2), round(x["p95"], 2)]
                     worst.setdefault(text, {}).setdefault(name, {})[how] = round(x["worst"], 1)
                     if "cpu" in x:
@@ -471,11 +472,13 @@ def tables(commit, state):
                     # Megabytes besides cached files.
                     most = memory.setdefault("16 clients" if step == "many" else "one client", {})
                     most[name] = max(most.get(name, 0), round(x["used"]["peak"] / 1e6))
+    if mixed := {name: v for name, v in versions.items() if len(v) > 1 or None in v}:
+        sys.exit(f"Not all of one known version: {mixed}")
     counts = {NAMES[kind]: {k: x[k] for k in ("asked", "refused", "same")} for some in all.get("check", {}).values() for kind, x in some.items()}
     folders = {"sic": f"{WORK}/sic/data", "elasticsearch": f"{WORK}/elastic/data"}
     disk = {name: round(sum(machine.sizes(machine.files(os.path.realpath(folder))).values()) / 1e9, 2) for name, folder in folders.items()}
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../boolean.json"), "w") as f:
-        json.dump({"sic": commit, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "cpu": cpu, "disk": faults, "read": read, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
+        json.dump({"versions": {name: v for name, (v,) in versions.items()}, "dates": {name: sorted(d) for name, d in dates.items()}, "searches": searches, "worst": worst, "cpu": cpu, "disk": faults, "read": read, "memory_mb": memory, "disk_gb": disk, "counts": counts}, f, indent=1)
     print("memory", memory, "disk", disk)
     for how in ("warm", "cold", "clients"):
         print(f"\n{how}\n\n| | " + " | ".join(names.values()) + " |\n|---|" + "---:|" * len(names))
