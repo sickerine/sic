@@ -15,14 +15,17 @@ MEILISEARCH = "https://github.com/meilisearch/meilisearch/releases/download/v1.6
 MEILISEARCH_IS = "26c0be1309175050ce9b4d86b0f7653575af77595c1c4504a9892c1d1ecf7a27"
 ELASTICSEARCH = "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-9.5.5-linux-x86_64.tar.gz"
 # Engine, which fields are searched, how Elasticsearch refreshes, and what the summary calls it.
+# An engine's runs follow each other, so that its stores can go before the next one's come.
 RUNS = [
     ("sic", "all", None, "sic, all fields"),
-    ("elasticsearch", "texts", "asked", "Elasticsearch, the four texts, refresh each second and when asked"),
-    ("meilisearch", "all", None, "Meilisearch, all fields"),
     ("sic", "texts", None, "sic, the four texts"),
+    ("elasticsearch", "texts", "asked", "Elasticsearch, the four texts, refresh each second and when asked"),
     ("elasticsearch", "texts", "100ms", "Elasticsearch, the four texts, refresh every 100 ms"),
+    ("meilisearch", "all", None, "Meilisearch, all fields"),
     ("meilisearch", "texts", None, "Meilisearch, the four texts"),
 ]
+# A round counts if the clients and what else ran on its cores stayed under these shares of the time in all its runs.
+CLIENTS, OTHERS = 0.8, 0.05
 
 
 def versions():
@@ -91,7 +94,7 @@ def machine_facts(a, groups):
         if (a.folder + "/").startswith(at.rstrip("/") + "/") and len(at) >= len(longest):
             kind, longest = k, at
     return {"processor": names[0] if names else platform.machine(), "cores": len(os.sched_getaffinity(0)), "memory": f"{memory} GB", "system": platform.release(),
-            "file system": kind, "a sync of 4 KB, ms": syncs(a.folder), "each engine's memory": "at most 8 GB, cached files included" if groups else "not limited"}
+            "file system": kind, "a sync of 4 KB, ms": syncs(a.folder), "each engine's memory": "at most 8 GB, cached files included" if groups else "limited by nothing but its own setting"}
 
 
 def last_line(text):
@@ -126,7 +129,7 @@ def race(a):
     else:
         program, about = versions().program(SIC, pathlib.Path(a.folder))
     groups = limited()
-    how = {"commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "rates": a.rates, "limited": groups}
+    how = {"commit": about["commit"], "sic": hashlib.sha256(open(program, "rb").read()).hexdigest()[:16], "products": a.products, "seconds": a.seconds, "hold": a.hold, "rates": a.rates, "cores": a.cores, "only": a.only or ["sic", "elasticsearch", "meilisearch"], "limited": groups}
     path = f"{a.folder}/results.jsonl"
     lines = [json.loads(line) for line in open(path)] if os.path.exists(path) else []
     if not lines:
@@ -136,7 +139,10 @@ def race(a):
         raise SystemExit(f"{path} is of a race with other options: move it away first")
     stores = f"{a.folder}/stores"
     os.makedirs(stores, exist_ok=True)
-    env = {**os.environ, "SIC": program, "MEILISEARCH": f"{a.folder}/app/meilisearch", "ENGINES": f"{a.folder}/app", "MEMORY": str(8 << 30)}
+    env = {**os.environ, "SIC": program, "MEILISEARCH": f"{a.folder}/app/meilisearch", "ENGINES": f"{a.folder}/app", "MEMORY": str(8 << 30), "TMPDIR": f"{stores}/tmp"}
+    os.makedirs(env["TMPDIR"], exist_ok=True), os.chmod(env["TMPDIR"], 0o1777)
+    if a.cores:
+        env["SERVER"], env["CLIENTS"] = map(str, a.cores)
     front = [sys.executable, "-B", f"{HERE}/race.py"]
     if not groups:
         env["LOOSE"] = "1"
@@ -183,13 +189,15 @@ def race(a):
                 with open(f"{a.folder}/loads.jsonl", "a") as f:
                     f.write(json.dumps(said) + "\n")
                 os.rename(store, loaded)
-            # Each run starts from the same store. Elasticsearch's settings name the folder, so they're made anew.
-            subprocess.run(["cp", "-a", loaded, store], check=True)
+            # Each run starts from the same store. The last one that needs it takes it, as two of Meilisearch's may not fit on the disk.
+            # Elasticsearch's settings name the folder, so they're made anew.
+            later = [x for x in RUNS[RUNS.index((engine, searched, refresh, name)) + 1 :] if x[:2] == (engine, searched) and (r, x[3]) not in done]
+            os.rename(loaded, store) if r == a.rounds and not later else subprocess.run(["cp", "-a", loaded, store], check=True)
             for x in ("config", "log", "logs"):
                 shutil.rmtree(f"{store}/{x}", ignore_errors=True) if os.path.isdir(f"{store}/{x}") else os.path.exists(f"{store}/{x}") and os.remove(f"{store}/{x}")
             os.sync()
             s = a.seconds
-            ended, said = called([*front, "run", engine, store, f"{a.folder}/shop", str(a.products), "--parts", "most", "both", "--most", str(max(3, s // 3)), "--hold", str(s),
+            ended, said = called([*front, "run", engine, store, f"{a.folder}/shop", str(a.products), "--parts", "most", "both", "--most", str(max(3, min(60, s // 3))), "--hold", str(s if a.hold is None else a.hold),
                                   "--seconds", str(s), "--rates", *map(str, a.rates), "--batch", "100", "--senders", "4", "--connections", "4", "--window", "1000",
                                   *(["--refresh", refresh] if refresh else [])], a.limit, env, log)
             note(round=r, name=name, ended=ended, result=said)
@@ -206,6 +214,28 @@ def middle(values, form="{:,.0f}"):
     return text if len(values) == 1 else f"{text} ({form.format(min(values))} to {form.format(max(values))})"
 
 
+def against(x):
+    """What speaks against a run, if anything. That an engine fell behind is a result."""
+    r, out = x["result"], []
+    if x["ended"] != 0 or not r:
+        return [f"{x['name']}: ended with {x['ended']}"]
+    if r.get("wrong") != 0 and not isinstance(r.get("wrong"), str):
+        out.append(f"{x['name']}: {r.get('wrong', 'unknown')} wrong answers")
+    for p in [r.get("most", {}), *r.get("held", []), *r.get("both", [])]:
+        c = p.get("clients")
+        if c and max(c["busy"], c["busiest"]) >= CLIENTS:
+            out.append(f"{x['name']}: the clients used {c['busy']:.0%} of their cores, one of them {c['busiest']:.0%} of a core")
+    if (u := r.get("used")) and u["others"] + u["stolen"] >= OTHERS:
+        out.append(f"{x['name']}: others had {u['others']:.1%} of the time of our cores, the host {u['stolen']:.1%}")
+    return out
+
+
+def seen(both, which, form):
+    """How long until changes were seen. The race gives up on one after a minute."""
+    values = [b["visible"].get(which) for b in both]
+    return "over 60,000" if any(v and v >= 60000 for v in values) else middle(values, form)
+
+
 def highest(result, rule):
     """The highest rate that was held by a rule, 0 if none of those tried was."""
     return max((x["a second"] for x in result.get("held", []) if x[rule]), default=0) if result.get("held") else None
@@ -218,39 +248,61 @@ def summary(a, lines, last=False):
            "The middle of the rounds, with the lowest and highest.", ""]
     out += [f"- {k}: {json.dumps(v) if isinstance(v, dict) else v}" for k, v in head["machine"].items()]
     by = {name: [x["result"] for x in runs if x["name"] == name and x["result"]] for *_, name in RUNS}
+    behind, uncounted = [], False
     for rate in head["how"]["rates"]:
         out += ["", f"## With {rate:,} changes and 100 searches a second, for {head['how']['seconds']} seconds", "",
-                "| | visible, half within, ms | 99 of 100 within, ms | changes looked at | seconds behind at most | written per change, bytes | searches, 99 of 100 within, ms | most memory, MB |",
-                "|---|---:|---:|---:|---:|---:|---:|---:|"]
+                "| | done a second | visible, half within, ms | 99 of 100 within, ms | changes looked at | seconds behind at most | written per change, bytes | searches, 99 of 100 within, ms | most memory, MB |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
         for name, rs in by.items():
             both = [b for r in rs for b in r.get("both", []) if b["a second"] == rate]
             if not both:
                 continue
-            out.append(f"| {name} | {middle([b['visible'].get('p50') for b in both], '{:,.1f}')} | {middle([b['visible'].get('p99') for b in both], '{:,.0f}')} | {sum(b['visible']['of'] for b in both):,} | {middle([b['most behind'] / rate for b in both], '{:,.1f}')} | "
+            fell = [b["fell behind after"] for b in both if "fell behind after" in b]
+            behind.extend(f"- {name}, {rate:,} a second: ended after {t} seconds" for t in fell)
+            out.append(f"| {name}{', fell behind' if fell else ''} | {middle([b['done a second'] for b in both])}{' or more' if any(b.get('still waiting') for b in both) else ''} | {seen(both, 'p50', '{:,.1f}')} | {seen(both, 'p99', '{:,.0f}')} | {sum(b['visible']['of'] for b in both):,} | {middle([b['most behind'] / rate for b in both], '{:,.1f}')} | "
                        f"{middle([b['written until done'] / b['changes'] for b in both])} | {middle([b['searches']['all'].get('p99') for b in both], '{:,.1f}')} | {middle([r['memory'] / 1e6 for r in rs if 'memory' in r])} |")
-    out += ["", "*Visible* is from sending a change until a search shows the new number. The memory is without cached files.", "", "## Changes a second, without searches", "",
+    if behind:
+        out += ["", "Fell behind, by the rule in the README that was set before these runs. *Done a second* is what they reached until the last change that was done. A batch that was still in the works doesn't count, hence \"or more\":", "", *behind]
+    out += ["", "*Visible* is from when a change was due until a search shows the new number. One that isn't seen within a minute counts as that. The memory is without cached files.", "", "## Changes a second, without searches", "",
             "| | most | keeps up: never more than 5 s behind | keeps up by the rule before: at most 1 s behind at the end |", "|---|---:|---:|---:|"]
     for name, rs in by.items():
         if any("most" in r for r in rs):
             out.append(f"| {name} | {middle([r['most']['a second'] for r in rs if 'most' in r])} | {middle([highest(r, 'held') for r in rs])} | {middle([highest(r, 'one second at the end') for r in rs])} |")
-    out += ["", "Rates of 90, 70, 50 and 30% of the most were tried, from the highest down; 0 means that none of them was held. The rule with five seconds was chosen after first results had been seen: by the "
-            "one before, Meilisearch, which does many changes together, held none of the rates tried on it. So both are here.", ""]
+    if any("held" in r for rs in by.values() for r in rs):
+        out += ["", "Rates of 90, 70, 50 and 30% of the most were tried, from the highest down; 0 means that none of them was held. The rule with five seconds was chosen after first results had been seen: by the "
+                "one before, Meilisearch, which does many changes together, held none of the rates tried on it. So both are here.", ""]
     clients = [(p["clients"], x["name"]) for x in runs if x["result"] for p in [x["result"].get("most", {}), *x["result"].get("held", []), *x["result"].get("both", [])] if "clients" in p]
     if clients:
         busy, busiest = max(clients, key=lambda c: c[0]["busy"]), max(clients, key=lambda c: c[0]["busiest"])
         out += [f"The clients had {busy[0]['cores']} cores and used at most {busy[0]['busy']:.0%} of them ({busy[1]}). The busiest of their processes used {busiest[0]['busiest']:.0%} of a core ({busiest[1]}). "
                 f"They held at most {max(c['memory'] for c, _ in clients) / 1e9:.1f} GB.", ""]
-    out += ["## Were they right?", ""]
-    bad = [x for x in runs if x["ended"] != 0 or not x["result"] or x["result"].get("wrong") != 0]
+    used = [(name, [r["used"] for r in rs if "used" in r]) for name, rs in by.items()]
+    if any(u for _, u in used):
+        out += ["## What they used", "", "| | its share of pages in memory, MB (PSS) | most in memory, MB (VmHWM) | disk, GB | others on our cores | taken by the host | load of the machine, mean and most |", "|---|---:|---:|---:|---:|---:|---:|"]
+        out += [f"| {name} | {middle([x['PSS'] / 1e6 for x in u])} | {middle([x['VmHWM'] / 1e6 for x in u])} | {middle([x['disk'] / 1e9 for x in u], '{:,.1f}')} | {middle([x['others'] * 100 for x in u], '{:.1f}%')} | "
+                f"{middle([x['stolen'] * 100 for x in u], '{:.1f}%')} | {middle([x['load']['mean'] for x in u], '{:.1f}')}, {max(x['load']['most'] for x in u):.1f} |" for name, u in used if u]
+        out += ["", "This is what was used, not a limit. PSS and VmHWM contain cached files that the engine has mapped. *Others* is the time that programs which aren't of this race ran on its cores.", ""]
+    out += ["## Do the rounds count?", ""]
+    for r in sorted({x["round"] for x in runs}):
+        why = [w for x in runs if x["round"] == r for w in against(x)]
+        missing = [name for engine, *_, name in RUNS if engine in head["how"]["only"] and not any(x["name"] == name and x["round"] == r for x in runs)]
+        why += [f"{name}: not run yet" for name in missing]
+        out += [f"Round {r} " + ("counts." if not why else "doesn't count:")] + [f"- {w}" for w in why] + [""]
+        uncounted = uncounted or bool(why)
+    out += [f"It counts if every engine came to the end of its run or was stopped by the rule for falling behind, everything that was read back is right, the clients used under {CLIENTS:.0%} of their cores, "
+            f"and other programs and the host took under {OTHERS:.0%} of the time of its cores, in each run.", "", "## Were they right?", ""]
+    left = [x for x in runs if x["ended"] == 0 and x["result"] and isinstance(x["result"].get("wrong"), str)]
+    out += [f"- {x['name']}, round {x['round']}: {x['result']['wrong']}, as it fell behind" for x in left]
+    bad = [x for x in runs if x not in left and (x["ended"] != 0 or not x["result"] or x["result"].get("wrong") != 0)]
     out += [f"- {x['name']}, round {x['round']}: ended with {x['ended']}, wrong answers: {(x['result'] or {}).get('wrong', 'not compared')}" for x in bad]
-    out.append(f"{len(runs) - len(bad)} of {len(runs)} runs ended well, with 0 wrong of 304 comparisons each.")
+    out.append(f"{len(runs) - len(bad)} of {len(runs)} runs ended well, {len(runs) - len(bad) - len(left)} of them with 0 wrong of 304 comparisons each.")
     text = "\n".join(out) + "\n"
     with open(f"{a.folder}/summary.new", "w") as f:
         f.write(text)
     os.replace(f"{a.folder}/summary.new", f"{a.folder}/summary.md")
     if last:
         print(text)
-        sys.exit(bool(bad) or not runs)
+        sys.exit(bool(bad) or uncounted or not runs)
 
 
 def main():
@@ -258,9 +310,11 @@ def main():
     p.add_argument("what", choices=["fetch", "race"]), p.add_argument("folder", type=os.path.abspath)
     p.add_argument("--products", type=int, default=500_000), p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--seconds", type=int, default=60, help="how long each part lasts. Less than 60 is only good for trying")
+    p.add_argument("--hold", type=int, help="seconds for each of the rates that are tried without searches, if not --seconds. 0 leaves them out")
     p.add_argument("--rates", type=int, nargs="*", default=[1000], help="changes a second beside the searches, one part for each")
     p.add_argument("--limit", type=int, default=900, help="seconds that one run may take, and a third of what a load may")
     p.add_argument("--hours", type=float, default=3.7, help="no run is begun that might not end within this")
+    p.add_argument("--cores", type=int, nargs=2, metavar=("SERVER", "CLIENTS"), help="how many of the cores given each side gets, if not three quarters and the rest")
     p.add_argument("--only", nargs="*", choices=["sic", "meilisearch", "elasticsearch"])
     a = p.parse_args()
     fetch(a) if a.what == "fetch" else race(a)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Counts what all works of OpenAlex have, and how many bytes sic needs for an even share of them, with and without an abstract.
 
-    census.py FILES OUT [--server SIC] [--every N] [--cores N] [--files N] [--seed N] [--commit HASH] [-- OPTIONS]
+    census.py FILES OUT [--server SIC] [--every N] [--cores N] [--files N] [--seed N] [--name NAME] [-- OPTIONS]
 
 FILES is the folder of a snapshot's works, with files such as updated_date=2026-10-14/part_0000.gz. Each is read whole, since the works in a
 file lie in groups that are alike: the start of a file isn't like the rest of it. Every 46th work (--every) goes into a sample
@@ -9,15 +9,15 @@ in OUT/sample, from a place in each file that depends on its name, so that the s
 --files takes only so many files, picked by chance.
 
 With --server, a sic binary, that sample is loaded three times: all of it, the works with an abstract, and those without. The settings are those of the 10.3 million
-papers in elasticsearch.md. A load is over once nothing is left to merge. What follows `--` goes to the server. A sic that
-was built in a clone doesn't know its commit, so --commit has to say it.
+papers in elasticsearch.md. A load is over once nothing is left to merge. What follows `--` goes to the server. The sic has to
+say which one it is, or --name does. See version.sh.
 
 OUT/census.json has the counts of each file and the bytes of each part of the three indexes. Files that are counted and loads that are over aren't
 done again, so the same command goes on after a stop. Every core (--cores) reads a file of its own. It needs Linux and Python 3.8.
 """
 import argparse, collections, glob, gzip, itertools, json, math, multiprocessing, os, platform, random, re, shutil, sys, time, zlib
 sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "engines")]
-from bench import create, settle, start, stop, used
+from bench import create, named, settle, start, stop, used
 from openalex import document
 from parts import parts
 from race import CITED, FILTERABLE, SEARCHABLE, YEAR
@@ -149,12 +149,10 @@ def show(result):
 def main():
     own, options = (sys.argv[1:sys.argv.index("--")], sys.argv[sys.argv.index("--") + 1:]) if "--" in sys.argv else (sys.argv[1:], [])
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("works"), a.add_argument("out"), a.add_argument("--server"), a.add_argument("--commit")
+    a.add_argument("works"), a.add_argument("out"), a.add_argument("--server"), a.add_argument("--name")
     a.add_argument("--every", type=int, default=46), a.add_argument("--files", type=int), a.add_argument("--seed", type=int, default=7)
     a.add_argument("--cores", type=int, default=len(os.sched_getaffinity(0)))
     a = a.parse_args(own)
-    if a.server and not a.commit:
-        raise SystemExit("--commit has to say which sic this is")
     paths = sorted(glob.glob(a.works + "/**/*.gz", recursive=True))
     if not paths:
         raise SystemExit(f"no .gz files in {a.works}")
@@ -171,7 +169,7 @@ def main():
     if os.path.exists(kept):
         with open(kept) as f:
             result = json.load(f)
-    asked, loading = {"every": a.every, "files": a.files, "seed": a.seed}, {"commit": a.commit, "options": options}
+    asked, loading = {"every": a.every, "files": a.files, "seed": a.seed}, {"sic": a.server and (a.name or named(a.server)), "options": options}
     if result.get("asked", asked) != asked or (a.server and result.get("loads") and result["loading"] != loading):
         raise SystemExit(f"{a.out} is from {result['asked']}, {result['loading']}")
     result = {"asked": asked, "loading": loading if a.server else result.get("loading"), "cores": a.cores, "loads": result.get("loads", {}), "files": []}

@@ -46,19 +46,25 @@ pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Clie
         } else {
             bell.with { f =>
                 if (Shared.with_mutex(e.busy) { mut b => b.over }) { return }
-                loop {
-                    let opened: u64 = Shared.with_mutex(e.shelf) { mut s => s.opened }
-                    for large in e.sizes() {
-                        let patience: u64 = e.patience(large)
-                        if patience == 0 || !f.wait_timeout(patience) { e.rest(f, room, large) }
-                    }
-                    if f.is_set() || (Shared.with_mutex(e.shelf) { mut s => s.fall_asleep(opened) }) { break }
-                }
-                let _ = f.wait_timeout(if e.crowded() { AGAIN } else { 3_600_000_000_000 })
+                e.tidy_up(f, room)
+                let _ = f.wait_timeout(if e.crowded() || e.lacks_room() { AGAIN } else { 3_600_000_000_000 })
                 Shared.with_mutex(e.shelf) { mut s => s.asleep = false }
             }
         }
         Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+    }
+}
+
+/// Does what's left to do in a pause, also for the indexes that somebody opens meanwhile.
+fn Engine.tidy_up(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    loop {
+        let opened: u64 = Shared.with_mutex(e.shelf) { mut s => s.opened }
+        for large in e.sizes() {
+            let patience: u64 = e.patience(large)
+            if patience == 0 || !bell.wait_timeout(patience) { e.rest(bell, room, large) }
+        }
+        // An index whose files have to be written again is opened for it each time, so a disk that's ill would never let this end.
+        if bell.is_set() || (Shared.with_mutex(e.shelf) { mut s => s.fall_asleep(opened) }) || e.crowded() { return }
     }
 }
 
@@ -67,7 +73,8 @@ fn Engine.recover(e: Engine) {
     if (Shared.with_mutex(e.busy) { mut b => b.unfinished is .None }) { Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() } }
 }
 
-/// How long it is, in nanoseconds, until segments are merged after there was no room for it, or after a breakdown.
+/// How long it is, in nanoseconds, until segments are merged after there was no room for it, the disk refused to make an index
+/// safe, or a breakdown.
 priv const AGAIN: u64 = 60_000_000_000
 
 /// Whether that's still to come. A merge may be what the server broke down with, and if it did so again and again within
@@ -77,6 +84,15 @@ priv fn Engine.crowded(e: Engine) -> bool needs { std.sys.Clock } {
     Shared.with_mutex(e.busy) { mut b => match b.refused { .Some(at) => t < at + AGAIN, .None => false } }
 }
 
+/// The same for an index that there was no room for, or any. Others may need less.
+priv fn Engine.lacks_room(e: Engine, dir: Option<u32> = .None) -> bool needs { std.sys.Clock } {
+    let t: u64 = std.sys.Clock.now()
+    Shared.with_mutex(e.busy) { mut b =>
+        b.no_room.retain { x => t < x.1 + AGAIN }
+        b.no_room.any({ x => dir is .None || dir == .Some(x.0) })
+    }
+}
+
 // The queue is empty and the last batch is durable. An enqueue or shutdown
 // rings the same bell that wakes the worker from its wait.
 fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, large: bool = true) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
@@ -84,7 +100,10 @@ fn Engine.rest(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, large: b
     for dir in open {
         if bell.is_set() { return }
         // A start may have found it like that.
-        if (try e.settle_indexes(.Some(dir))) is .Err(x) { std.Log.error("Making an index safe: ${x.message}") }
+        if (try e.settle_indexes(.Some(dir))) is .Err(x) {
+            std.Log.error("Making an index safe: ${x.message}")
+            e.leave_the_disk()
+        }
         let held = Shared.with_mutex(e.shelf) { mut s => s.held_store(dir) }
         if move held is .Some(store) {
             defer sic.index.Store.close(move store)
@@ -133,12 +152,12 @@ fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.C
 /// while `more` large batches come each record is copied as seldom as possible.
 priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, idle: bool, more: bool = false)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
-    if e.crowded() { return }
+    if e.crowded() || e.lacks_room(.Some(dir)) { return }
     let mark = e.desk.set(dir)
     defer mark.clear()
     loop {
         let began: u64 = std.sys.Clock.now()
-        let changed = store.merge_with_room(memory, bell, { bytes => e.asks(bytes, room) }, e.options.broke_down, idle, more) catch {
+        let changed = store.merge_with_room(memory, bell, { bytes => e.asks(dir, bytes, room) }, e.options.broke_down, idle, more) catch {
             x => {
                 e.found(dir, from_index(x))
                 fail from_index(x)
@@ -153,11 +172,17 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
     }
 }
 
-priv fn Engine.asks(e: Engine, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Clock } {
+priv fn Engine.asks(e: Engine, dir: u32, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Clock } {
     if room(bytes) { return true }
     let t: u64 = std.sys.Clock.now()
-    Shared.with_mutex(e.busy) { mut b => b.refused = .Some(t) }
+    Shared.with_mutex(e.busy) { mut b => b.no_room.push((dir, t)) }
     false
+}
+
+/// Notes that the disk has refused something that can be tried again in a while.
+priv fn Engine.leave_the_disk(e: Engine) needs { std.sys.Clock } {
+    let t: u64 = std.sys.Clock.now()
+    Shared.with_mutex(e.busy) { mut b => b.refused = .Some(t) }
 }
 
 /// Writes down that an index has other segments now.
@@ -230,6 +255,7 @@ fn Engine.outcome(e: Engine, g: Group) -> Option<Done> needs { std.sys.Fs, http.
 /// Whether a batch failed because of what one of its tasks asks for, and not because of the disk, an embedder or ourselves.
 priv fn Engine.lies_in_a_task(e: Engine, x: Error) -> bool {
     if x.group() == "system" { return false }
+    if documents_damaged(x) { return true }
     let misasked: bool = Shared.with_mutex(e.asked) { mut t => t.misasked }
     misasked || (x.group() != "internal" && x.code != "vector_embedding_error" && x.code != "index_not_found")
 }

@@ -48,6 +48,12 @@ def spawn(command, **options):
     return subprocess.Popen(["/bin/sh", "-c", WATCHED, "sh", *command], stdin=subprocess.PIPE, **options)
 
 
+def breakdown(log):
+    """The part of a log about the last breakdown, or its end."""
+    at = log.rfind("\n  #0 ")
+    return log[max(0, at - 5000) : at + 4000] if at >= 0 else log[-2000:]
+
+
 class Engine:
     """A server of its own in `folder`, listening once this returns."""
 
@@ -57,7 +63,8 @@ class Engine:
         os.makedirs(folder, exist_ok=True)
         command = [str(binary), "--http-addr", f"127.0.0.1:{self.port}", "--no-analytics"]
         command += ["--db-path", f"{folder}/data", "--dump-dir", f"{folder}/dumps", "--snapshot-dir", f"{folder}/snapshots"]
-        command += ["--max-indexing-threads", "2", *options]
+        # Two threads load, so that many servers can run side by side. Whoever measures loads has to say how many.
+        command += [*([] if "--max-indexing-threads" in options else ["--max-indexing-threads", "2"]), *options]
         with open(f"{folder}/log", "ab") as log:
             self.process = spawn(command, stdout=log, stderr=log)
         until = time.monotonic() + 20
@@ -76,6 +83,10 @@ class Engine:
             return False
         finally:
             connection.close()
+
+    def breakdown(self):
+        """What it wrote when it last broke down, or last of all."""
+        return breakdown(self.log())
 
     def log(self):
         with open(f"{self.folder}/log", errors="replace") as log:

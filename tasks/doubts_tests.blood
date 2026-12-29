@@ -22,6 +22,22 @@ priv fn leave_marks(dirs: [u32]) needs { std.sys.Fs } fails { std.sys.IoError } 
     std.sys.Fs.write("/data/reading", b)?
 }
 
+/// Puts 2000 documents with numbers from `from` on into each of some indexes: enough for most blocks not to be compared when they're opened.
+priv fn fill(e: Engine, uids: [str], mut rng: std.rand.Rng, from: u64 = 0, words: u64 = 40) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks, http.Client, std.Log } fails { Error, std.sys.IoError } {
+    let lines = ""
+    for i in from..from + 2000 {
+        lines.push("{\"id\":$i,\"text\":\"")
+        for _ in 0..words { lines.push("${rng.below(100_000)} ") }
+        lines.push("\"}\n")
+    }
+    for uid in uids {
+        let file = e.new_file()
+        std.sys.Fs.write(file, std.bytes.of_str(lines))?
+        let _ = e.enqueue(.Add { index: uid.clone(), file, count: 2000, primary: .None, partial: false, create: true, new_index: true }, .None)?
+    }
+    while e.step()? { }
+}
+
 test "after a breakdown the indexes that were open are read through, and a damaged one is refused" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let rng = std.rand.seeded(seed)
@@ -30,19 +46,7 @@ test "after a breakdown the indexes that were open are read through, and a damag
         {
             let e = Engine.open(sound)?
             defer Engine.close(move e)
-            // Large enough for most blocks not to be compared when it's opened.
-            let lines = ""
-            for i in 0..2000 {
-                lines.push("{\"id\":$i,\"text\":\"")
-                for _ in 0..40 { lines.push("${rng.below(100_000)} ") }
-                lines.push("\"}\n")
-            }
-            for uid in ["films", "books"] {
-                let file = e.new_file()
-                std.sys.Fs.write(file, std.bytes.of_str(lines))?
-                let _ = e.enqueue(.Add { index: uid.clone(), file, count: 2000, primary: .None, partial: false, create: true, new_index: true }, .None)?
-            }
-            while e.step()? { }
+            fill(e, ["films", "books"], mut rng)?
         }
         let file = "/data/indexes/0/1.seg"
         let whole = std.sys.Fs.read(file)?
@@ -86,6 +90,13 @@ test "after a breakdown the indexes that were open are read through, and a damag
             assert asked(mut e, "films") == "elsewhere " && asked(mut e, "books") == "2001"
             while e.look_on() {}
             assert asked(mut e, "films").starts_with("invalid_store_file")
+            // Damage to the index affects both additions. Neither needs a second attempt.
+            let first = e.next_uid()
+            for i in 0..2 { send(e, "films", 2000 + i, "cobalt")? }
+            assert e.step()?
+            for i in 0..2u32 {
+                assert e.task(first + i, Access {})?.contains("\"code\":\"invalid_store_file\"")
+            }
         }
         let mended = rng.below(2) == 0
         if mended { std.sys.Fs.write(file, whole)? }
@@ -104,11 +115,280 @@ test "after a breakdown the indexes that were open are read through, and a damag
     }
 }
 
-test "what was read through stays known when the server breaks down again" {
-    let left = [Doubt { dir: 3, sound: [1, 4] }, Doubt { dir: 5, damage: .Some("segment 2 at byte 0") }]
+/// Tells which run of the machine this is.
+priv fn boot_as(name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/sys/kernel/random")?
+    std.sys.Fs.write("/proc/sys/kernel/random/boot_id", std.bytes.of_str("$name\n"))?
+}
+
+/// What a thread that doesn't wait gets to hear, before and after all is read through, if the server broke down twice with `films` open.
+priv fn twice_broken() -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks, http.Client, std.Log } fails { Error, std.sys.IoError } {
+    let broken = Options { dir: "/data", broke_down: true }
+    leave_marks([0])?
+    Engine.close(Engine.open(broken)?)
+    leave_marks([0])?
+    let e = Engine.open(broken)?
+    defer Engine.close(move e)
+    let before = asked(mut e, "films")
+    while e.look_on() {}
+    (before, asked(mut e, "films"))
+}
+
+test "a file that was found right isn't read again for an hour, unless the machine went down or it's another file" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let rng = std.rand.seeded(seed)
+        let o = Options { dir: "/data" }
+        boot_as("one")?
+        {
+            let e = Engine.open(o)?
+            defer Engine.close(move e)
+            fill(e, ["films"], mut rng)?
+        }
+        let file = "/data/indexes/0/1.seg"
+        let whole: Vec<u8> = std.sys.Fs.read(file)?
+        for how in 0..5u64 {
+            boot_as("one")?
+            std.sys.Fs.write(file, whole)?
+            assert twice_broken()?.1 == "2000"
+            let noted: Attempt = o.last_attempt()
+            if std.os.target() is .Linux { assert noted.right.len() == 1 && noted.doubts.is_empty() }
+            // Damage shows whether the file is read.
+            let bad = whole.clone()
+            let at = whole.len() / 8 + rng.below(whole.len() / 8)
+            bad[at] ^= 1u8 << rng.below(8).to_u8()
+            std.sys.Fs.write(file, bad)?
+            assert twice_broken()? == ("elsewhere ", "2000")
+            if how == 0 { std.sys.Clock.sleep(std.time.millis(3_600_000)) }
+            if how == 1 { boot_as("two")? }
+            if how == 2 { std.sys.Fs.remove("/proc/sys/kernel/random/boot_id")? }
+            let other: Attempt = o.last_attempt()
+            if how == 3 { other.right[0].end ^= 1 }
+            if how == 4 { other.right[0].size += 1 }
+            if how > 2 { o.save(other) }
+            // Elsewhere the clocks tell when the machine was started.
+            if (how == 1 || how == 2) && !(std.os.target() is .Linux) { continue }
+            assert twice_broken()? == ("elsewhere ", "invalid_store_file The database file is in an invalid state. Index `films`: segment 1 at byte ${at / 16384 * 16384}.")
+            // Now it isn't right anymore, whatever was noted before.
+            assert o.last_attempt().right.is_empty()
+        }
+    }
+}
+
+test "a file that was found right is read again once a merge has found damage in it" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let rng = std.rand.seeded(seed)
+        let o = Options { dir: "/data" }
+        boot_as("one")?
+        {
+            let e = Engine.open(o)?
+            defer Engine.close(move e)
+            fill(e, ["films"], mut rng)?
+        }
+        assert twice_broken()? == ("elsewhere ", "2000")
+        let file = "/data/indexes/0/1.seg"
+        let bad: Vec<u8> = std.sys.Fs.read(file)?
+        let at = bad.len() / 8 + rng.below(bad.len() / 8)
+        bad[at] ^= 1u8 << rng.below(8).to_u8()
+        std.sys.Fs.write(file, bad)?
+        {
+            // Searches don't compare what they read, so only the merge notices.
+            let e = Engine.open(o)?
+            defer Engine.close(move e)
+            assert asked(mut e, "films") == "2000"
+            fill(e, ["films"], mut rng, 2000)?
+            idle(e)
+            assert segments(e, "films")? == 2
+        }
+        let left: Attempt = o.last_attempt()
+        assert left.right.is_empty() && left.doubts.len() == 1 && left.doubts[0].found.is_some()
+        assert twice_broken()?.1.starts_with("invalid_store_file")
+    }
+}
+
+/// A clock on which a second passes each time somebody looks, and with which the server ends once that was done so many times.
+priv layer Halting(busy: Shared<Mutex<Busy>>, looks: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        if looks.fetch_sub(1, .SeqCst) == 1 { Shared.with_mutex(busy) { mut b => b.over = true } }
+        std.sys.Clock.now()
+    }
+    ..
+}
+
+test "a large file is read on from where the last run got to, and damage behind that is found" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let rng = std.rand.seeded(7)
+        let o = Options { dir: "/data" }
+        let broken = Options { dir: "/data", broke_down: true }
+        let number: u64 = 0
+        boot_as("one")?
+        {
+            let e = Engine.open(o)?
+            defer Engine.close(move e)
+            fill(e, ["films"], mut rng, 0, 500)?
+            idle(e)
+            // So much is written in parts that are joined, and the whole has a later number.
+            let r = e.read("films")?
+            defer Reader.close(move r)
+            assert r.snapshot.segments() == 1
+            number = r.snapshot.files()[0]
+        }
+        let file = "/data/indexes/0/$number.seg"
+        let whole: Vec<u8> = std.sys.Fs.read(file)?
+        assert whole.len() > 5 << 20
+        if std.os.target() is .Linux {
+            // The last time it's read in two parts, forty minutes apart. After as long again the first one is over an hour old.
+            for (place, found, slow) in [(100_000u64, false, false), (whole.len() / 3 * 2, true, false), (100_000, true, true)] {
+                std.sys.Fs.write(file, whole)?
+                boot_as("run $place $slow")?
+                leave_marks([0])?
+                let before: u64 = 0
+                let times: u64 = if slow { 2 } else { 1 }
+                for _ in 0..times {
+                    {
+                        let e = Engine.open(broken)?
+                        defer Engine.close(move e)
+                        provide { Halting(e.busy, std.sync.Atomic.new(3u64)) } { assert !e.look_on() }
+                    }
+                    let left: Attempt = o.last_attempt()
+                    assert left.right.len() == 1 && left.doubts.len() == 1
+                    let to = left.right[0].to
+                    assert to >= before + (1 << 20) && to < whole.len() / 3 * 2 && place / 16384 != to / 16384 && (place > to) == (found && !slow)
+                    before = to
+                    if slow { std.sys.Clock.sleep(std.time.millis(2_400_000)) }
+                }
+                let bad = whole.clone()
+                bad[place] ^= 1
+                std.sys.Fs.write(file, bad)?
+                // What was read before isn't read again. A merge would find that, or the next reading in an hour.
+                assert twice_broken()?.1.starts_with("invalid_store_file") == found
+                let after: Attempt = o.last_attempt()
+                if found { assert after.right.is_empty() } else { assert after.right.len() == 1 && after.right[0].to == whole.len() }
+            }
+        }
+    }
+}
+
+test "a segment that was read to the end before the reading was cut short counts for an hour too, and only for the same file" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        if std.os.target() is .Linux {
+            let rng = std.rand.seeded(seed)
+            let o = Options { dir: "/data", broke_down: true }
+            boot_as("one")?
+            {
+                let e = Engine.open(Options { dir: "/data" })?
+                defer Engine.close(move e)
+                fill(e, ["films"], mut rng, 0, 15)?
+                fill(e, ["films"], mut rng, 2000, 15)?
+                assert segments(e, "films")? == 2
+            }
+            for how in 0..3u64 {
+                boot_as("run $how")?
+                leave_marks([0])?
+                {
+                    let e = Engine.open(o)?
+                    defer Engine.close(move e)
+                    provide { Halting(e.busy, std.sync.Atomic.new(3u64)) } { assert !e.look_on() }
+                }
+                let left: Attempt = o.last_attempt()
+                assert left.doubts.len() == 1 && left.right.len() == 1 && left.right[0].to == left.right[0].size
+                let file = "/data/indexes/0/${left.right[0].file}.seg"
+                let whole: Vec<u8> = std.sys.Fs.read(file)?
+                let bad = whole.clone()
+                bad[whole.len() / 8 + rng.below(whole.len() / 8)] ^= 1
+                std.sys.Fs.write(file, bad)?
+                if how == 1 { std.sys.Clock.sleep(std.time.millis(3_600_000)) }
+                if how == 2 {
+                    left.right[0].end ^= 1
+                    o.save(left)
+                }
+                {
+                    let e = Engine.open(o)?
+                    defer Engine.close(move e)
+                    while e.look_on() {}
+                    assert asked(mut e, "films").starts_with("invalid_store_file") == (how > 0)
+                }
+                std.sys.Fs.write(file, whole)?
+            }
+        }
+    }
+}
+
+test "a file that was found right says nothing of the same one in another index" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let rng = std.rand.seeded(3)
+        boot_as("one")?
+        {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            fill(e, ["films", "books"], mut rng)?
+        }
+        let (one, other) = ("/data/indexes/0/1.seg", "/data/indexes/1/1.seg")
+        let whole: Vec<u8> = std.sys.Fs.read(one)?
+        assert whole == std.sys.Fs.read(other)?
+        assert twice_broken()?.1 == "2000"
+        let bad = whole.clone()
+        bad[whole.len() / 6] ^= 1
+        std.sys.Fs.write(other, bad)?
+        leave_marks([1])?
+        let e = Engine.open(Options { dir: "/data", broke_down: true })?
+        defer Engine.close(move e)
+        while e.look_on() {}
+        assert asked(mut e, "films") == "2000" && asked(mut e, "books").starts_with("invalid_store_file")
+    }
+}
+
+/// A disk on which the server ends once so many bytes of a file are written, or before that file gets another name.
+priv layer Cut(after: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let _ = std.sys.Fs.write_at(fd, at, bytes[..std.num.min(after, bytes.len())])?
+        if after < bytes.len() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        bytes.len()
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+    ..
+}
+
+test "what was noted stays until something else was, wherever the server ends in between" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let o = Options { dir: "/data" }
+        let damaged = Attempt { deaths: 1, doubts: [Doubt { dir: 3, damage: .Some("segment 2 at byte 0") }] }
+        o.save(damaged)
+        let size: u64 = std.sys.Fs.read("/data/attempt")?.len()
+        assert size > 100
+        for n in 0..size + 50 {
+            // Longer than what's there, and shorter.
+            for next in [Attempt { deaths: 2, doubts: damaged.doubts.clone(), boot: "a longer one" }, Attempt { deaths: 2 }] {
+                provide { Cut(n) } { o.save(next) }
+                let a: Attempt = o.last_attempt()
+                assert a.deaths == 1 && a.doubts.len() == 1 && a.doubts[0].damage.is_some()
+            }
+        }
+        o.save(Attempt { deaths: 2 })
+        let b: Attempt = o.last_attempt()
+        assert b.deaths == 2 && b.doubts.is_empty()
+    }
+}
+
+test "what was noted of a file counts for an hour, and not if the clock was put back" {
+    let r = Right { dir: 1, file: 2, size: 3, end: 4, to: 3, at: 10 * HOUR }
+    assert r.counts(10 * HOUR) && r.counts(11 * HOUR - 1)
+    assert !r.counts(11 * HOUR) && !r.counts(10 * HOUR - 1)
+    assert same_boot("a-b", "a-b") && !same_boot("a-b", "a-c") && !same_boot("", "")
+    assert same_boot("1000", "1002") && !same_boot("1000", "1003") && !same_boot("1003", "1000")
+    let a = Attempt { right: [r], boot: "a-b", doubts: [Doubt { dir: 1 }] }
+    a.recall("a-b")
+    assert a.right.len() == 1 && a.doubts.len() == 1
+    a.recall("a-c")
+    assert a.right.is_empty() && a.doubts.len() == 1 && a.boot == "a-c"
+}
+
+test "an index that wasn't read through to the end is waited for when the server breaks down again" {
+    let left = [Doubt { dir: 3 }, Doubt { dir: 5, damage: .Some("segment 2 at byte 0") }]
     let next = doubts_after(left, [5, 7], true)
     assert next.len() == 3
-    assert next[0].dir == 3 && next[0].sound == [1, 4] && next[0].waits
+    assert next[0].dir == 3 && next[0].waits
     assert next[1].dir == 5 && next[1].waits && next[1].damage is .None
     assert next[2].dir == 7 && !next[2].waits
     // After an end in order only the one with damage waits.
@@ -228,5 +508,44 @@ test "what a thread has open is in a real file as soon as it's marked" {
         assert read_marks(path) == [5]
         second.clear()
         assert read_marks(path).is_empty()
+    }
+}
+
+/// A disk with room for so many bytes. What fits is written before it refuses the rest.
+priv layer Brimful(room: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let n: u64 = Shared.with_mutex(room) { mut r =>
+            let n: u64 = std.num.min(r, bytes.len())
+            r -= n
+            n
+        }
+        std.sys.Fs.write_all(fd, bytes[0..n])?
+        if n < bytes.len() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+    }
+    ..
+}
+
+test "all places have their room on the disk before anything is marked, and where it's full nothing is" {
+    let room: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    defer Shared.release_mutex(move room)
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("reading")?
+        for (size, fits) in [(MARKED, true), (MARKED - 1, false), (4096, false), (0, false)] {
+            Shared.with_mutex(room) { mut r => r = size }
+            let m = provide { Brimful(room) } { Marks.new(path) }
+            defer Marks.close(move m)
+            let left: u64 = Shared.with_mutex(room) { mut r => r }
+            assert left == 0
+            // What did fit is given back.
+            assert std.sys.Fs.read(path)?.len() == if fits { MARKED } else { 0 }
+            // The first thread marks in the first page of the file, the last one in the last.
+            let desks: Vec<Mark> = [m.desk() for _ in 0..THREADS]
+            let _ = desks[0].set(3)
+            let _ = desks[THREADS - 1].set(5)
+            let expected: Vec<u32> = if fits { [3, 5] } else { [] }
+            assert read_marks(path) == expected
+        }
     }
 }
