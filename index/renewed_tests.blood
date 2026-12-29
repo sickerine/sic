@@ -619,3 +619,154 @@ test "replay changed columns after renumbering and discarding an unpublished rep
         }
     }
 }
+
+test "a new number replaces whatever a document had, and its texts aren't read if the column can tell that it's another" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("db", [])?
+        defer Store.close(move store)
+        // What a document has, what it gets, and whether its column can tell.
+        let cases: Vec<(str, str, bool)> = [
+            ("5", "6", true), ("5.0", "6.0", true), ("9.90", "8", true), ("1e1", "8", true), ("[5]", "6", true), ("[5,5]", "6", true), ("[null,5]", "6", true),
+            ("\"5\"", "5", true), ("true", "false", true), ("true", "3", true), ("3", "true", true), ("\"many\"", "3", true),
+            // The same number may be written in another way, and a text may be one that says what a value does.
+            ("5", "5", false), ("9.90", "9.9", false), ("1e1", "10", false), ("5", "5.0", false), ("-0", "0", false), ("true", "true", false), ("\"true\"", "true", false),
+            // There's no value, or not just one.
+            ("null", "6", false), ("\"\"", "6", false), ("[]", "6", false), ("", "6", false), ("[5,7]", "6", false), ("{\"net\":5}", "6", false),
+        ]
+        // Its column doesn't have what's inside, which has to go too.
+        cases.push(("[5,{\"net\":1}]", "6", false))
+        cases.push(("5", "6", false))
+        let field: Vec<str> = [if i >= cases.len() - 2 { "cost" } else if cases[i].0.contains("net") { "weight" } else { "price" } for i in 0..cases.len()]
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "cost", "cost.net", "weight"] })
+        for i in 0..cases.len() {
+            let own = if cases[i].0.is_empty() { "" } else { ",\"${field[i]}\":${cases[i].0}" }
+            b.put("{\"id\":$i,\"text\":\"red\"$own}")
+        }
+        // A name that comes twice counts once, the last time.
+        let twice = cases.len()
+        b.put("{\"id\":$twice,\"text\":\"red\",\"price\":1,\"price\":2}")
+        // A key can be a text as well.
+        b.put("{\"id\":${twice + 1},\"text\":\"red\",\"price\":1}")
+        let _ = store.write(b, 256 << 20)?
+        store.accept()
+        {
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.document(s.number("$twice") ?? 0)? == .Some("{\"id\":$twice,\"text\":\"red\",\"price\":2}")
+            for i in 0..cases.len() {
+                let doc = std.json.Doc.new()
+                parse_object(mut doc, "{\"id\":$i,\"${field[i]}\":${cases[i].1}}")?
+                let r = Renewing { room: 1 << 30 }
+                let _ = r.read(Fields.new(s.state.info.names), s.state, s.state.place(s.number("$i") ?? 0) ?? fail damaged("place"), doc.root())?
+                if r.partly.names.is_empty() != cases[i].2 { std.test.fail_msg("${cases[i].0} to ${cases[i].1}: it read ${r.partly.names.len()} fields") }
+            }
+        }
+        let c = Batch.new()
+        for i in 0..cases.len() { c.update("{\"id\":$i,\"${field[i]}\":${cases[i].1}}") }
+        c.update("{\"id\":$twice,\"price\":3,\"price\":4}")
+        c.update("{\"id\":\"${twice + 1}\",\"price\":4}")
+        let _ = store.write(c, 256 << 20)?
+        store.accept()
+        for joined in [false, true] {
+            if joined {
+                store.settle()?
+                let _ = store.merge(256 << 20)?
+            }
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.len() == twice + 2
+            for i in 0..cases.len() { assert s.document(s.number("$i") ?? 0)? == .Some("{\"id\":$i,\"text\":\"red\",\"${field[i]}\":${cases[i].1}}") }
+            assert s.document(s.number("$twice") ?? 0)? == .Some("{\"id\":$twice,\"text\":\"red\",\"price\":4}")
+            assert s.document(s.number("${twice + 1}") ?? 0)? == .Some("{\"id\":\"${twice + 1}\",\"text\":\"red\",\"price\":4}")
+            // Nobody has what was inside anymore.
+            for i in 0..s.segments() { if s.field("cost.net") is .Some(f) && s.segment(i).column_bytes(f) is .Some(bytes) { assert !joined || Column.open(bytes).values == 0 } }
+        }
+    }
+}
+
+priv const DAMAGED: u64 = 9000
+
+test "a new number isn't compared with one from a damaged column" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let (path, from, to) = ("", 0u64, 0u64)
+        {
+            let store = Store.open_logged("db", [])?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+            // Many different ones, so that they fill some blocks by themselves.
+            for id in 0..DAMAGED { b.put("{\"id\":$id,\"text\":\"red\",\"price\":$id.${r.below(1 << 40)}7}") }
+            let _ = store.write(b, 256 << 20)?
+            store.accept()
+            store.settle()?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.segments() == 1
+            let x = s.segment(0)
+            path = segment_path("db", s.state.info.pieces[0].id)
+            let .Some((a, b)) = x.column_span(s.field("price") ?? 0) else { fail damaged("column") }
+            from = x.columns_start() + a
+            to = x.columns_start() + b
+        }
+        let whole = std.sys.Fs.read(path)?
+        for turn in 0..40 {
+            let bad = whole.clone()
+            // Half of them where the last values are. They are read past the end if they say so.
+            let at = if turn % 2 == 0 { from + r.below(to - from) } else { to - 1 - r.below(100) }
+            bad[at] ^= 1u8 << r.below(8).to_u8()
+            std.sys.Fs.write(path, bad)?
+            let .Ok(store) = try Store.open_logged("db", []) else { continue }
+            defer Store.close(move store)
+            {
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                let r = Renewing { room: 1 << 30 }
+                assert !r.tells(s.state, 0, s.field("price") ?? 0)
+            }
+            let b = Batch.new()
+            for id in 0..40 { b.update("{\"id\":${if id < 32 { DAMAGED - 1 - id } else { r.below(DAMAGED) }},\"price\":800}") }
+            assert (try store.write(b, 256 << 20)) is .Err(_)
+        }
+    }
+}
+
+test "one other number is enough to leave a document's texts unread, whatever comes with it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open_logged("db", [])?
+        defer Store.close(move store)
+        // What's sent for a price of 2, a stock of 9.90 and no weight, whether nothing but the key is read for it, and what's there then.
+        // A column can't show 9.90 as it was written, so such a number is refused without a look at the document.
+        let cases: Vec<(str, bool, str)> = [
+            ("\"price\":3,\"stock\":4", true, "\"price\":3,\"stock\":4"), ("\"price\":2,\"stock\":4", true, "\"price\":2,\"stock\":4"),
+            ("\"price\":3,\"stock\":9.9", true, "\"price\":3,\"stock\":9.9"), ("\"price\":2.0,\"stock\":4", true, "\"price\":2.0,\"stock\":4"),
+            ("\"price\":2,\"stock\":9.9", false, "\"price\":2,\"stock\":9.9"), ("\"price\":2,\"stock\":9.90", true, "\"price\":2,\"stock\":9.90"),
+            ("\"price\":3,\"weight\":1", false, "\"price\":3,\"stock\":9.90,\"weight\":1"), ("\"weight\":1,\"price\":3", false, "\"price\":3,\"stock\":9.90,\"weight\":1"),
+        ]
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock", "weight"] })
+        for i in 0..cases.len() { b.put("{\"id\":$i,\"text\":\"red\",\"price\":2,\"stock\":9.90}") }
+        b.put("{\"id\":100,\"text\":\"red\",\"price\":2,\"stock\":9.90,\"weight\":7}")
+        let _ = store.write(b, 256 << 20)?
+        store.accept()
+        {
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            for i in 0..cases.len() {
+                let doc = std.json.Doc.new()
+                parse_object(mut doc, "{\"id\":$i,${cases[i].0}}")?
+                let r = Renewing { room: 1 << 30 }
+                let _ = r.read(Fields.new(s.state.info.names), s.state, s.state.place(s.number("$i") ?? 0) ?? fail damaged("place"), doc.root())?
+                if r.partly.names.is_empty() != cases[i].1 { std.test.fail_msg("${cases[i].0}: it read ${r.partly.names.len()} fields") }
+            }
+        }
+        let c = Batch.new()
+        for i in 0..cases.len() { c.update("{\"id\":$i,${cases[i].0}}") }
+        let _ = store.write(c, 256 << 20)?
+        store.accept()
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        for i in 0..cases.len() { assert s.document(s.number("$i") ?? 0)? == .Some("{\"id\":$i,\"text\":\"red\",${cases[i].2}}") }
+    }
+}
