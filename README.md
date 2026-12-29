@@ -134,7 +134,7 @@ Five comparisons, measured again when sic changes enough to matter. *Typical* is
 | sic answers a typical search | files in memory | nothing in memory | 16 at once |
 |---|---:|---:|---:|
 | as people type them | 2.8× slower | 1.4× slower | 3.6× slower |
-| all words, typos allowed | 2.2× slower | **1.1× faster** | 1.4× slower |
+| all words, typos allowed | 2.2× slower | **1.09× faster** | 1.4× slower |
 | all words, as spelled | 3.2× slower | **1.2× faster** | 4.1× slower |
 | the same with a filter | 11× slower | 1.2× slower | 6.3× slower |
 | BM25, all words | **2.2× faster** | **3.4× faster** | **1.3× faster** |
@@ -229,7 +229,7 @@ sic also takes a search as it stands in Ovid, PubMed, Embase, Scopus, Web of Sci
 | search for a review, 20 to 183 terms | **3.6× faster** | **1.2× faster** | **1.8× faster** |
 | the same, only counted | **3.5× faster** | **3.2× faster** | **2.8× faster** |
 | the same with a filter | **3.4× faster** | **1.9× faster** | **2.2× faster** |
-| the same, newest 100 | **2.8× faster** | 1.1× slower | **2.7× faster** |
+| the same, newest 100 | **2.8× faster** | 1.09× slower | **2.7× faster** |
 | searches of other databases | **3.4× faster** | 1.7× slower | **3.2× faster** |
 | a phrase of two words, none stored as a pair | **2.6× faster** | – | – |
 

@@ -83,7 +83,7 @@ def than(mine, other, words=("faster", "slower"), more=False):
         return bold("nothing")
     better = times(mine, other, more)
     by = max(better, 1 / better)
-    text = "the same" if by < 1.05 else f"{by:,.0f}× {words[better < 1]}" if by >= 9.95 else f"{by:.1f}× {words[better < 1]}"
+    text = "the same" if by < 1.05 else f"{by:,.0f}× {words[better < 1]}" if by >= 9.95 else f"{by:.{2 if by < 1.095 else 1}f}× {words[better < 1]}"
     return bold(text, better > 1 / 1.05)
 
 
@@ -181,7 +181,7 @@ def elasticsearch():
         *([all["note"]] if "note" in all else []),
         table(["sic loads", "", "Elasticsearch", "sic"],
               [[name, than(m, o, WORDS[name]), f"{number(o)} {unit}", f"{number(m)} {unit}"] for name, (unit, o, m) in all["loads"].items()]),
-        numbers])
+        *([all["loads note"]] if "loads note" in all else []), numbers])
 
 
 def boolean():
