@@ -73,10 +73,12 @@ test "with a high limit on hits a word whose time runs out is still counted whol
         let snapshot = store.snapshot()?
         defer sic.index.Snapshot.close(move snapshot)
         let settings = Settings.of(snapshot)
-        settings.rules = ["words", "typo", "proximity", "attributeRank", "wordPosition", "exactness"]
         settings.maximum = 100_000
         let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
-        for text in ["river", "river ", "rivxer"] {
+        // With typos late in the order all windows are gone through for the page too, and time can run out in any of them.
+        for (text, rules) in [("river", "words typo proximity attributeRank wordPosition exactness"), ("river ", "words typo proximity attributeRank wordPosition exactness"),
+            ("rivxer", "words typo proximity attributeRank wordPosition exactness"), ("river hill", "words proximity attributeRank wordPosition typo exactness")] {
+            settings.rules = rules.split(" ")
             let q = Query { q: text.clone(), limit: 20 }
             settings.cutoff_ms = .None
             let took = std.u64.MAX
@@ -92,6 +94,104 @@ test "with a high limit on hits a word whose time runs out is still counted whol
                 q.started = .Some(std.perf.now_ns() + took * i / 80 - 300 * 1_000_000)
                 let page = search(s, settings, q)
                 if page.total != whole.total || page.hits.len() != 20 { std.test.fail_msg("${page.hits.len()} of ${page.total} hits for 20 of ${whole.total}: $text, moment $i") }
+            }
+        }
+    }
+}
+
+test "with a high limit on hits the page and the total are what ranking every document gives, whatever is asked" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        // Where looking for the page stops to count is only seen with several windows.
+        let far = r.below(3) == 0
+        let made = 0u64
+        for part in 0..2 {
+            let batch = sic.index.Batch.new()
+            if part == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], filterable: ["g"], sortable: ["g"] }) }
+            if part == 1 && far { for _ in 0..66_000 { batch.put("{\"id\":$made}"); made += 1 } }
+            for _ in 0..200 + r.below(500) {
+                batch.put("{\"id\":$made,\"title\":\"${some_words(mut r, 1 + r.below(4))}\",\"body\":\"${some_words(mut r, r.below(3))}\",\"g\":${r.below(40)}}")
+                made += 1
+            }
+            if part == 1 { for _ in 0..20 { batch.delete("${r.below(200)}") } }
+            let _ = store.write(batch, 64_000_000)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        for _ in 0..24 {
+            let settings = Settings.of(snapshot)
+            if r.below(3) != 0 { settings.one = 3; settings.two = 5 }
+            settings.maximum = 100_000
+            settings.counted = 1 + r.below(60)
+            settings.rules = ["words typo proximity attributeRank sort wordPosition exactness", "words typo exactness proximity attributeRank wordPosition",
+                "typo words proximity attributeRank wordPosition sort"][[0u64, 0, 1, 2][r.below(4)]].split(" ")
+            if r.below(4) == 0 { settings.synonyms = Synonyms.new([Synonym { words: ["mad"], alternatives: [["sky", "sea"], ["red"]] }, Synonym { words: ["red", "map"], alternatives: [["sea", "map"]] }]) }
+            let parts: Vec<str> = []
+            for _ in 0..1 + r.below(4) {
+                let word = if r.below(6) == 0 { "\"${some_words(mut r, 1 + r.below(2))}\"" } else { some_words(mut r, 1) }
+                parts.push(if r.below(12) == 0 { "-$word" } else { word })
+            }
+            if r.below(2) == 0 { parts.push("") }
+            let q = Query { q: std.text.join(parts, " "), strategy: ["last", "last", "last", "all", "frequency"][r.below(5)].clone(), offset: r.below(2) * r.below(9), limit: 1 + r.below(20) }
+            if r.below(4) == 0 { q.sort = ["g:asc"] }
+            let columns = Table { sort: sic.filter.Sort.prepare(snapshot, q.sort) }
+            if r.below(3) == 0 {
+                let .Some(f) = sic.filter.Filter.read("\"g > ${r.below(40)}\"", sic.filter.Features {})? else { assert false; return }
+                columns.filter = .Some(f.prepare(snapshot, sic.filter.Rules.read("[\"g\"]")?)?)
+            }
+            let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns }
+            let parsed = parse(s.tokenizer, q, settings)
+            if parsed.parts.is_empty() { continue }
+            let kind = r.below(5)
+            if kind == 0 { q.distinct = .Some("g") }
+            if kind == 1 {
+                // Close to a score that there is.
+                let scores: Vec<f64> = [h.score for h in search(s, settings, q).hits]
+                q.threshold = .Some(if scores.is_empty() { r.below(101).to_f64() / 100.0 } else { scores[r.below(scores.len())] })
+            }
+            let want = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), 0).collect(s, settings, q, true) { _, _ => () }
+            let got = search(s, settings, q)
+            if told(s, got) != told(s, want) || got.total != want.total { std.test.fail_msg("${got.total} ${want.total} \"${q.q}\" ${q.strategy} from ${q.offset} for ${q.limit}, few ${settings.counted}, typos ${settings.one}, synonyms ${parsed.uses_synonyms(settings)}, ${settings.rules}, filter ${columns.filter.is_some()}, far $far, sort ${q.sort}, ${q.distinct}, ${q.threshold}, windows ${snapshot.windows()}: ${first_apart(s, got, want)}") }
+        }
+    }
+}
+
+test "with a high limit on hits the total has all that comes after the page is full" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let made = 0u64
+        // The second part starts in the second window.
+        let parts: Vec<Vec<(str, u64)>> = [[("sky sea", 5200), ("redmap sky", 3000), ("redmap zoo", 5), ("", 60_000)], [("red map", 200), ("sky sea", 1000)]]
+        for part in parts {
+            let batch = sic.index.Batch.new()
+            if made == 0 { batch.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["g"] }) }
+            for (title, count) in part { for _ in 0..count { batch.put("{\"id\":$made,\"title\":\"$title\",\"g\":1}"); made += 1 } }
+            let _ = store.write(batch, 64_000_000)?
+        }
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() == 2
+        let settings = Settings.of(snapshot)
+        settings.maximum = 100_000
+        settings.counted = 100
+        // A first word cut in two, where too few documents have the other word for a page, one joined with the next, and more of them than
+        // are kept. Each goes through all windows with some of the rules or a filter, and stops early without.
+        for (text, total) in [("redmap zoo", 3205u64), ("redmap sky", 3205), ("red map", 3205), ("sky \"sea\"", 6200), ("sky ", 9200), ("sky sea", 9200)] {
+            for rules in ["words typo proximity attributeRank wordPosition exactness", "typo words proximity attributeRank wordPosition exactness", "words proximity attributeRank wordPosition typo exactness"] {
+                settings.rules = rules.split(" ")
+                for filtered in [false, true] {
+                    let columns = Table { sort: sic.filter.Sort.prepare(snapshot, []) }
+                    if filtered {
+                        let .Some(f) = sic.filter.Filter.read("\"g = 1\"", sic.filter.Features {})? else { assert false; return }
+                        columns.filter = .Some(f.prepare(snapshot, sic.filter.Rules.read("[\"g\"]")?)?)
+                    }
+                    let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns }
+                    let page = search(s, settings, Query { q: text.clone(), limit: 20 })
+                    if page.total != total || page.hits.len() != 20 { std.test.fail_msg("${page.hits.len()} of ${page.total} hits for 20 of $total: $text, $rules, filter $filtered") }
+                }
             }
         }
     }
