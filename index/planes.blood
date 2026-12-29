@@ -128,16 +128,24 @@ priv fn spread_eight(x: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
 }
 
 /// The bits of `some` from the bit `from` on, moved one after another to where `mask` has its ones. Then `from` is after the last one
-/// that was needed, and `some` has 8 more bytes there.
+/// that was needed, and `some` has [[AFTER]] more bytes there.
 @inline(always)
+@overflow(wrap)
 fn spread_from(some: [u8], mut from: u64, mask: [u32; 8]) -> simd<u32, 8> {
     let x: [u32; 8] = [0u32; 8]
+    // One look at how long it is does for all eight.
+    let own: [u8] = some[from >> 3..(from >> 3) + AFTER]
+    let k: u64 = from & 7
     for j in 0..8 {
-        x[j] = ((std.bytes.load_u64_le(some, from >> 3) >> (from & 7)) & 0xffffffff).to_u32()
-        from += mask[j].popcount().to_u64()
+        x[j] = ((std.bytes.load_u64_le(own, (k >> 3) & 31) >> (k & 7)) & 0xffffffff).to_u32()
+        k += mask[j].popcount().to_u64()
     }
+    from += k - (from & 7)
     spread_eight(std.simd.u32x8.from_array(x), std.simd.u32x8.from_array(mask))
 }
+
+/// How many bytes there have to be after the bits that are spread.
+const AFTER: u64 = 40
 
 /// Puts the bits of `x` where `mask` has ones next to each other, the lowest first.
 @inline
@@ -194,6 +202,51 @@ priv fn all_or_none(x: u32, b: u64) -> simd<u8, 16> { std.simd.u8x16.splat(if (x
 
 // ---- one layer ----
 
+/// The most bytes that a group's planes take.
+const PLANES: u64 = 512
+
+/// What bytes of two groups have at the same place, one after the other.
+@inline(always)
+priv fn pair(a: [u8], b: [u8], at: u64) -> simd<u8, 32> {
+    let both: [u8; 32] = [0u8; 32]
+    std.simd.u8x16.store(std.simd.u8x16.load(a, at), mut both, 0)
+    std.simd.u8x16.store(std.simd.u8x16.load(b, at), mut both, 16)
+    std.simd.u8x32.load(both, 0)
+}
+
+/// A number that codes are compared with bit by bit from the lowest up. Whether what's been seen of a code is at least the same bits
+/// of the number becomes that and the code's bit where the number has a one, or that or the code's bit where it has a zero. Turned
+/// around at a zero it's always an and, which needs no choice for each bit.
+priv struct Bound {
+    turn: [simd<u8, 32>; 32]
+    flip: [simd<u8, 32>; 32]
+    last: simd<u8, 32>
+}
+
+priv fn Bound.new(y: u32, w: u64) -> Bound {
+    let none: simd<u8, 32> = std.simd.u8x32.splat(0)
+    let b = Bound { turn: [none; 32], flip: [none; 32], last: none }
+    for i in 0..w {
+        let flip: simd<u8, 32> = std.simd.u8x32.splat(if (y >> i.to_u32()) & 1 == 1 { 0 } else { 255 })
+        b.turn[i & 31] = b.last ^ flip
+        b.flip[i & 31] = flip
+        b.last = flip
+    }
+    b
+}
+
+/// The next bit of the codes.
+@inline(always)
+priv fn Bound.add(b: Bound, i: u64, seen: simd<u8, 32>, v: simd<u8, 32>) -> simd<u8, 32> { (seen ^ b.turn[i & 31]) & (v ^ b.flip[i & 31]) }
+
+/// How many of `groups` groups from `g` on can be read [[PLANES]] bytes at a time without going past the end, two at a time.
+priv fn Planes.paired(p: Planes, l: u64, g: u64, groups: u64) -> u64 {
+    let w: u64 = p.layers[l].width * 16
+    let at: u64 = p.layers[l].planes + g * w
+    if w == 0 || at + PLANES > p.bytes.len() { return 0 }
+    std.num.min(groups, (p.bytes.len() - at - PLANES) / w + 1) & ~1u64
+}
+
 /// Leaves only those of the entries in `run`, which starts with group `g`, that have a code in `[lo, hi)`.
 @overflow(wrap)
 priv fn Planes.cut(p: Planes, l: u64, lo: u32, hi: u32, g: u64, mut run: [u8]) {
@@ -201,48 +254,65 @@ priv fn Planes.cut(p: Planes, l: u64, lo: u32, hi: u32, g: u64, mut run: [u8]) {
     let full: bool = hi.to_u64() >> w != 0
     if lo >= hi { for i in 0..run.len() { run[i] = 0 }; return }
     if lo == 0 && full { return }
-    let planes: [u8] = p.bytes
-    let at: u64 = p.layers[l].planes + g * w * 16
-    let all: simd<u8, 16> = std.simd.u8x16.splat(255)
-    let none: simd<u8, 16> = std.simd.u8x16.splat(0)
+    let size: u64 = w * 16
+    let at: u64 = p.layers[l].planes + g * size
+    let (n, two) = (run.len() / 16, p.paired(l, g, run.len() / 16))
+    if two < n {
+        // The last ones are read from where there's enough after them.
+        let own: Vec<u8> = p.bytes[at + two * size..at + n * size].to_vec()
+        own.append_copy(Vec.zeroed_u8(PLANES + size))
+        let rest: Planes = Planes { bytes: own, ..p }
+        rest.layers[l].planes = 0
+        let some: Vec<u8> = run[two * 16..n * 16].to_vec()
+        some.append_copy(Vec.zeroed_u8(16))
+        let even: u64 = (n - two + 1) / 2 * 32
+        rest.cut(l, lo, hi, 0, mut some.slice_mut(0, even))
+        for i in two * 2..n * 2 { set_word(mut run, i, word(some, i - two * 2)) }
+    }
+    let all: simd<u8, 32> = std.simd.u8x32.splat(255)
+    let none: simd<u8, 32> = std.simd.u8x32.splat(0)
     if hi == lo + 1 {
-        let other: [simd<u8, 16>; 32] = [none; 32]
-        for b in 0..w { other[b] = std.simd.u8x16.splat(if (lo >> b.to_u32()) & 1 == 1 { 0 } else { 255 }) }
-        for i in 0..run.len() / 16 {
-            let x: simd<u8, 16> = std.simd.u8x16.load(run, i * 16)
+        let one: Bound = Bound.new(lo, w)
+        for i in 0..two / 2 {
+            let x: simd<u8, 32> = std.simd.u8x32.load(run, i * 32)
             if (x == none).all() { continue }
-            for b in 0..w { x = x & (std.simd.u8x16.load(planes, at + (i * w + b) * 16) ^ other[b & 31]) }
-            std.simd.u8x16.store(x, mut run, i * 16)
+            let from: u64 = at + i * 2 * size
+            let (a, b) = (p.bytes[from..from + PLANES], p.bytes[from + size..from + size + PLANES])
+            for k in 0..w { x = x & (pair(a, b, (k & 31) * 16) ^ one.flip[k & 31]) }
+            std.simd.u8x32.store(x, mut run, i * 32)
         }
         return
     }
-    // Bits from the lowest up: whether what's been seen of a code is at least the same bits of the other number. Nothing has to be
-    // seen of those below its lowest one.
     if lo == 0 || full {
-        let (y, flip) = if full { (lo, none) } else { (hi, all) }
-        let first: u64 = y.trailing_zeros().to_u64()
-        for i in 0..run.len() / 16 {
-            let x: simd<u8, 16> = std.simd.u8x16.load(run, i * 16)
+        // Nothing has to be seen of the bits below the number's lowest one.
+        let y: u32 = if full { lo } else { hi }
+        let (first, bound) = (y.trailing_zeros().to_u64(), Bound.new(y, w))
+        let start: simd<u8, 32> = if first == 0 { all } else { all ^ bound.flip[(first - 1) & 31] }
+        let last: simd<u8, 32> = if full { bound.last } else { ~bound.last }
+        for i in 0..two / 2 {
+            let x: simd<u8, 32> = std.simd.u8x32.load(run, i * 32)
             if (x == none).all() { continue }
-            let least: simd<u8, 16> = std.simd.u8x16.load(planes, at + (i * w + first) * 16)
-            for b in first + 1..w {
-                let v: simd<u8, 16> = std.simd.u8x16.load(planes, at + (i * w + b) * 16)
-                least = if (y >> b.to_u32()) & 1 == 1 { least & v } else { least | v }
-            }
-            std.simd.u8x16.store(x & (least ^ flip), mut run, i * 16)
+            let from: u64 = at + i * 2 * size
+            let (a, b) = (p.bytes[from..from + PLANES], p.bytes[from + size..from + size + PLANES])
+            let least: simd<u8, 32> = start
+            for k in first..w { least = bound.add(k, least, pair(a, b, (k & 31) * 16)) }
+            std.simd.u8x32.store(x & (least ^ last), mut run, i * 32)
         }
         return
     }
-    for i in 0..run.len() / 16 {
-        let x: simd<u8, 16> = std.simd.u8x16.load(run, i * 16)
+    let (low, high) = (Bound.new(lo, w), Bound.new(hi, w))
+    for i in 0..two / 2 {
+        let x: simd<u8, 32> = std.simd.u8x32.load(run, i * 32)
         if (x == none).all() { continue }
+        let from: u64 = at + i * 2 * size
+        let (a, b) = (p.bytes[from..from + PLANES], p.bytes[from + size..from + size + PLANES])
         let (least, past) = (all, all)
-        for b in 0..w {
-            let v: simd<u8, 16> = std.simd.u8x16.load(planes, at + (i * w + b) * 16)
-            least = if (lo >> b.to_u32()) & 1 == 1 { least & v } else { least | v }
-            past = if (hi >> b.to_u32()) & 1 == 1 { past & v } else { past | v }
+        for k in 0..w {
+            let v: simd<u8, 32> = pair(a, b, (k & 31) * 16)
+            least = low.add(k, least, v)
+            past = high.add(k, past, v)
         }
-        std.simd.u8x16.store(x & least & ~past, mut run, i * 16)
+        std.simd.u8x32.store(x & (least ^ low.last) & ~(past ^ high.last), mut run, i * 32)
     }
 }
 
@@ -425,7 +495,7 @@ fn Planes.narrow(p: Planes, lo: u32, hi: u32, g: u64, mut run: [u8], l: u64 = 0,
     for i in 0..run.len() / 8 { left += word(run, i).popcount() }
     if left == 0 { return }
     let at: u64 = p.rank(l, g * GROUP)
-    if left < run.len() / 32 {
+    if left * 8 < run.len() {
         let own: Vec<u8> = run.to_vec()
         p.cut(l, from, to, g, mut own)
         for i in 0..run.len() / 8 {
@@ -445,49 +515,60 @@ fn Planes.narrow(p: Planes, lo: u32, hi: u32, g: u64, mut run: [u8], l: u64 = 0,
     // The next layer has as many of the run's entries as there are up to the last group, which ends before the next rank.
     let last: u64 = g * 2 + run.len() / 8 - 1
     let size: u64 = ((at & 127) + p.rank(l, last * 64) + p.passed(l, last).popcount() - at + 127) / 128 * 16
-    let some: Vec<u8> = Vec.filled<u8>(size + 8, 255)
+    let some: Vec<u8> = Vec.filled<u8>(size + AFTER, 255)
     p.narrow(lo, hi, at >> 7, mut some.slice_mut(0, size), l + 1, if below { floor } else { std.num.max(floor, end) })
     p.join(l, from, to, g, some, at & 127, mut run)
 }
 
 /// Leaves only those of the entries in `run`, which starts with group `g`, that have a code in `[lo, hi)`, or for which the next bit
-/// of `some` from the bit `from` on is set if the next layer has them. After the last one there are 8 more bytes.
+/// of `some` from the bit `from` on is set if the next layer has them. After the last one there are [[AFTER]] more bytes.
 @overflow(wrap)
 priv fn Planes.join(p: Planes, l: u64, lo: u32, hi: u32, g: u64, some: [u8], from: u64, mut run: [u8]) {
     let y: Layer = p.layers[l]
-    let (w, groups) = (y.width, run.len() / 16)
-    let all: simd<u8, 16> = std.simd.u8x16.splat(255)
-    let (at, i) = (from, 0u64)
-    let (own, masks) = ([0u8; 32], [0u8; 32])
-    let (any, least_all, past_none) = (lo < hi, lo == 0, hi == y.top())
-    while i < groups {
-        let many: u64 = std.num.min(groups - i, 2)
-        for j in 0..many {
-            let planes: u64 = y.planes + (g + i + j) * w * 16
-            let (top, least, past) = (all, all, all)
-            for b in 0..w {
-                let v: simd<u8, 16> = std.simd.u8x16.load(p.bytes, planes + b * 16)
+    let size: u64 = y.width * 16
+    let (n, two) = (run.len() / 16, p.paired(l, g, run.len() / 16))
+    if two < n {
+        // The last ones are read from where there's enough after them.
+        let start: u64 = y.planes + (g + two) * size
+        let own: Vec<u8> = p.bytes[start..start + (n - two) * size].to_vec()
+        own.append_copy(Vec.zeroed_u8(PLANES + size))
+        let rest: Planes = Planes { bytes: own, ..p }
+        rest.layers[l].planes = 0
+        let left: Vec<u8> = run[two * 16..n * 16].to_vec()
+        left.append_copy(Vec.zeroed_u8(16))
+        let even: u64 = (n - two + 1) / 2 * 32
+        rest.join(l, lo, hi, 0, some, from + p.between(l, g, two), mut left.slice_mut(0, even))
+        for i in two * 2..n * 2 { set_word(mut run, i, word(left, i - two * 2)) }
+    }
+    let all: simd<u8, 32> = std.simd.u8x32.splat(255)
+    let none: simd<u8, 32> = std.simd.u8x32.splat(0)
+    let (low, high, any, at) = (Bound.new(lo, y.width), Bound.new(hi, y.width), lo < hi, from)
+    for i in 0..two / 2 {
+        let start: u64 = y.planes + (g + i * 2) * size
+        let (a, b) = (p.bytes[start..start + PLANES], p.bytes[start + size..start + size + PLANES])
+        // From the highest code on is what isn't here.
+        let (top, own) = (all, none)
+        if any {
+            let (least, past) = (all, all)
+            for k in 0..y.width {
+                let v: simd<u8, 32> = pair(a, b, (k & 31) * 16)
                 top = top & v
-                if !least_all { least = if (lo >> b.to_u32()) & 1 == 1 { least & v } else { least | v } }
-                if !past_none { past = if (hi >> b.to_u32()) & 1 == 1 { past & v } else { past | v } }
+                least = low.add(k, least, v)
+                past = high.add(k, past, v)
             }
-            // From the highest code on is what isn't here.
-            if past_none { past = top }
-            std.simd.u8x16.store(if any { least & ~past } else { std.simd.u8x16.splat(0) }, mut own, j * 16)
-            std.simd.u8x16.store(top, mut masks, j * 16)
-        }
-        if many == 1 { std.simd.u8x16.store(std.simd.u8x16.splat(0), mut masks, 16) }
+            own = (least ^ low.last) & ~(past ^ high.last)
+        } else { for k in 0..y.width { top = top & pair(a, b, (k & 31) * 16) } }
+        let (masks, others) = ([0u8; 32], [0u8; 32])
+        std.simd.u8x32.store(top, mut masks, 0)
         let mask: [u32; 8] = [0u32; 8]
         for j in 0..8 { mask[j] = std.bytes.load_u32_le(masks, j * 4) }
-        let others: [u8; 32] = [0u8; 32]
         std.simd.u32x8.store(spread_from(some, mut at, mask), mut others, 0)
-        for j in 0..many {
-            let x: simd<u8, 16> = std.simd.u8x16.load(own, j * 16) | std.simd.u8x16.load(others, j * 16)
-            std.simd.u8x16.store(x & std.simd.u8x16.load(run, (i + j) * 16), mut run, (i + j) * 16)
-        }
-        i += many
+        std.simd.u8x32.store(std.simd.u8x32.load(run, i * 32) & (own | std.simd.u8x32.load(others, 0)), mut run, i * 32)
     }
 }
+
+/// How many entries of so many groups are in the next layer.
+priv fn Planes.between(p: Planes, l: u64, g: u64, groups: u64) -> u64 { p.rank(l, (g + groups) * GROUP) - p.rank(l, g * GROUP) }
 
 /// Adds the entries with a place in `[lo, hi)`, from group `g` on, to `out`. After the last entry it can be anything.
 fn Planes.scan(p: Planes, lo: u32, hi: u32, g: u64, mut out: [u8]) {

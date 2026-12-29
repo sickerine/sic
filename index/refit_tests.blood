@@ -1,0 +1,299 @@
+namespace sic.index
+
+// A model that learned from one kind of documents knows nothing about the texts of another.
+fn phrase(kind: u64, i: u64) -> str {
+    let r = std.rand.seeded(1000 * kind + i % 40)
+    let words: Vec<str> = ["${["ba", "ke", "lo", "mi", "su", "te"][r.below(6)]}${["dra", "fin", "gor", "lup"][r.below(4)]}$kind${r.below(90)}" for _ in 0..25]
+    std.text.join(words, " ")
+}
+
+// Writes some documents of a kind, and remembers them.
+priv fn Store.send(store: Store, mut all: std.OrderedMap<str, str>, n: u64, kind: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    if all.is_empty() { b.settings = .Some(Settings { searchable: [] }) }
+    for i in all.len()..all.len() + n {
+        let json = "{\"id\":\"d$i\",\"more\":\"${phrase(kind, i * 11 + 3)} $i\",\"kind$kind\":\"${phrase(kind, i * 7)}\"}"
+        b.put(json)
+        all.insert("d$i", json)
+    }
+    let _ = store.write(b, 1 << 30)?
+}
+
+// The bytes of all records, their segments and the model that new ones get.
+fn Store.sizes(store: Store) -> (u64, u64, u64) needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let st: view Generation = s.state
+    let n = 0u64
+    for i in 0..st.info.pieces.len() { n += st.segment(i).records().len() }
+    (n, st.info.pieces.len(), st.writing_model())
+}
+
+test "a large join first learns from what it joins if that's much better, and only once" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let each = 1500 + r.below(200)
+        store.send(mut all, 2 * each, 1)?
+        for _ in 0..5 { store.send(mut all, each, 2)? }
+        let (bytes, segments, model) = store.sizes()?
+        store.large_join = 3 * each
+        // The first step only learns, and nothing is written again.
+        assert store.merge(1 << 30)?
+        let learned = store.sizes()?
+        assert learned.0 == bytes && learned.1 == segments && learned.2 != model
+        // One that's interrupted then finds the model, and so does one after a restart.
+        let bell = std.sync.WaitFlag.new()
+        bell.notify_all()
+        assert !store.merge(1 << 30, bell)?
+        assert stored(store, all)?
+        Store.close(std.mem.replace(mut store, Store.open("/db")?))
+        store.large_join = 3 * each
+        while store.merge(1 << 30)? {}
+        let joined = store.sizes()?
+        assert joined.2 == learned.2 && joined.1 < segments
+        assert joined.0 * 10 < bytes * 9
+        assert stored(store, all)?
+    }
+}
+
+test "joins of any segments keep every document and make the records no larger, whichever models they have" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        // The uploads always come to more than that, half of them unlike the first ones, so something is learned.
+        store.large_join = 2000 + r.below(4000)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        store.send(mut all, 1200, 0)?
+        let models: std.OrderedMap<u64, bool> = std.OrderedMap.new()
+        models.insert(store.sizes()?.2, true)
+        for i in 0..12 {
+            store.send(mut all, 500 + r.below(1100), if i < 6 { 1 + r.below(2) } else { r.below(3) })?
+            if r.below(3) == 0 { continue }
+            let steps = r.below(4)
+            loop {
+                let before = store.sizes()?.0
+                if !store.merge(1 << 30)? { break }
+                let (after, _, model) = store.sizes()?
+                models.insert(model, true)
+                // What a thousand documents say about the others isn't exact.
+                assert after * 100 <= before * 103
+                if steps == 0 { break }
+                steps -= 1
+            }
+        }
+        while store.merge(1 << 30)? { models.insert(store.sizes()?.2, true) }
+        assert stored(store, all)?
+        assert models.len() > 1
+    }
+}
+
+// What the segments say about how many documents they were learned from with.
+priv fn Store.learned_from(store: Store) -> Vec<u64> needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let st: view Generation = s.state
+    [p.fitted for p in st.info.pieces]
+}
+
+test "a join that isn't large, or gains little, learns nothing" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        for alike in [true, false] {
+            let store = Store.open("/$alike")?
+            defer Store.close(move store)
+            let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let each = 1500 + r.below(200)
+            store.send(mut all, 2 * each, 1)?
+            for _ in 0..5 { store.send(mut all, each, if alike { 1 } else { 2 })? }
+            let model = store.sizes()?.2
+            store.large_join = if alike { each } else { 100 * each }
+            loop {
+                let before = store.learned_from()?
+                let asked = 0u64
+                if !store.merge_if(1 << 30, std.sync.WaitFlag.new(), { _ => true }, { => asked += 1; false })? { break }
+                assert store.sizes()?.2 == model
+                // It finds out from a tenth of the rows, of which it asks at every 64th whether to stop.
+                if store.learned_from()? != before && store.sizes()?.1 == before.len() { assert asked < 50 }
+            }
+            assert store.learned_from()?.any({ n => n > 0 }) == alike
+            assert stored(store, all)?
+        }
+    }
+}
+
+// How many percent smaller records would be with a model of so many of the documents.
+priv fn Store.would_save(store: Store, rows: u64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let st: view Generation = s.state
+    let end = st.info.pieces.len()
+    let some = st.some_rows(0, end)?
+    let new = st.learn_from(0, end, rows, { => false })? ?? fail damaged("model")
+    let model = try { sic.documents.Model.open(new)? } catch { _ => fail damaged("model") }
+    100 - (100 * size_with(model, some)? / size_with(st.model(st.writing_model())?, some)?).to_i64()
+}
+
+test "a join doesn't take a new model that saves something, but less than a fifth" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        // There are 40 texts of a kind. With 1,641, a small sample at equal steps would take every 20th document and only see two of them.
+        let each = if seed % 2 == 0 { 1641 } else { 1500 + r.below(200) }
+        store.send(mut all, 2 * each, 1)?
+        // A few of another kind, which the model spells out.
+        for (n, kind) in [(each, 1u64), (each, 1), (150u64, 2), (each, 1), (each, 1)] { store.send(mut all, n, kind)? }
+        store.large_join = 3 * each
+        // The small sample is no reason to stop, so it's the full one that decides.
+        assert store.would_save(500)? > 5 && store.would_save(5000)? < 20
+        let before = store.sizes()?.2
+        while store.merge(1 << 30)? {}
+        assert store.sizes()?.2 == before && store.learned_from()?.any({ n => n > 0 })
+        assert stored(store, all)?
+    }
+}
+
+test "a join takes the model that makes its records smaller, the latest or the one most of them have" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let each = 1500 + r.below(200)
+        store.send(mut all, 2 * each, 1)?
+        store.send(mut all, each, 1)?
+        for _ in 0..3 { store.send(mut all, each, 2)? }
+        let st = store.acquire()?
+        let first = st.writing_model()
+        // Learned from the second kind only, so it's worse for the first.
+        let refit = try st.refit("/db", 2, 5, 1 << 30, { _ => true }, { => false })
+        let latest = st.writing_model()
+        let models = (try st.join_model(0, 2), try st.join_model(2, 5))
+        store.discard(move st)
+        assert refit is .Ok(true) && latest != first
+        assert models.0? == first && models.1? == latest
+    }
+}
+
+// The segments and how often the documents of each were written again for a new model, at most.
+priv struct Rewritten { times: std.OrderedMap<u64, u64> = std.OrderedMap.new(), learned: bool = false, model: u64 = 0 }
+
+// Follows what one step did. A step that only learned changes the model and no segment.
+priv fn Rewritten.follow(mut r: Rewritten, store: Store) needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let st: view Generation = s.state
+    let now: std.OrderedMap<u64, u64> = std.OrderedMap.new()
+    let (gone, new) = (0u64, false)
+    for (id, n) in r.times.entries() { if !st.info.pieces.any({ p => p.id == id }) { gone = std.num.max(gone, n) } }
+    for p in st.info.pieces {
+        if !r.times.contains(p.id) { new = true }
+        now.insert(p.id, r.times.get(p.id) ?? (gone + if r.learned { 1u64 } else { 0u64 }))
+    }
+    r.learned = !new && st.writing_model() != r.model
+    r.model = st.writing_model()
+    r.times = move now
+}
+
+test "however long small documents come in, none is written again for a new model more than twice" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        store.large_join = 700
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        // Up to nearly 20 times as many. New ones are always unlike all before, so a new model is worth it each time.
+        store.send(mut all, 1300, 0)?
+        let (seen, most, learned) = (Rewritten {}, 0u64, 0u64)
+        seen.follow(store)?
+        let kind = 0u64
+        while all.len() < 13_600 {
+            kind += 1
+            store.send(mut all, 100 + r.below(300), kind)?
+            // An upload is written with the model that's there, whatever was learned.
+            seen.learned = false
+            seen.follow(store)?
+            while store.merge(1 << 30)? {
+                seen.follow(store)?
+                if seen.learned { learned += 1 }
+                for (_, n) in seen.times.entries() { most = std.num.max(most, n) }
+            }
+        }
+        assert stored(store, all)?
+        assert learned > 1
+        assert most == 2
+    }
+}
+
+test "deleting documents, other columns and a restart leave what a segment says it was learned from" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("/db")?
+        defer Store.close(move store)
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        let each = 1500 + r.below(200)
+        store.send(mut all, 2 * each, 1)?
+        for _ in 0..5 { store.send(mut all, each, 2)? }
+        assert store.learned_from()?.all({ n => n == 0 })
+        store.large_join = 3 * each
+        while store.merge(1 << 30)? {}
+        let (n, model) = (all.len(), store.sizes()?.2)
+        assert store.learned_from()? == [n]
+        let b = Batch.new()
+        b.settings = .Some(Settings { searchable: [], filterable: ["kind2"] })
+        let _ = store.write(b, 1 << 30)?
+        assert store.learned_from()? == [n]
+        // Few are left of what was learned from, so that new ones alone make the join large.
+        let gone = Batch.new()
+        for i in 0..n { if i % 20 != seed % 20 { gone.delete("d$i"); let _ = all.remove("d$i") } }
+        let _ = store.write(gone, 1 << 30)?
+        assert store.learned_from()? == [n]
+        Store.close(std.mem.replace(mut store, Store.open("/db")?))
+        store.large_join = 3 * each
+        let more = Batch.new()
+        for i in n..n + 4 * each {
+            let json = "{\"id\":\"d$i\",\"more\":\"${phrase(3, i * 11 + 3)} $i\",\"kind3\":\"${phrase(3, i * 7)}\"}"
+            more.put(json)
+            all.insert("d$i", json)
+        }
+        let _ = store.write(more, 1 << 30)?
+        while store.merge(1 << 30)? { assert store.sizes()?.2 == model }
+        assert store.learned_from()? == [n]
+        assert stored(store, all)?
+    }
+}
+
+test "a stop while a join learns loses nothing, and it learns again afterwards" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let each = 1500 + r.below(200)
+        // How often learning asks whether to stop. The last time comes right before the model is saved.
+        let questions = 0u64
+        for round in 0..3 {
+            let store = Store.open("/$round")?
+            defer Store.close(move store)
+            let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+            store.send(mut all, 2 * each, 1)?
+            for _ in 0..5 { store.send(mut all, each, 2)? }
+            let before = store.sizes()?
+            store.large_join = 3 * each
+            let asked = 0u64
+            if round > 0 {
+                let last = if round == 1 { questions } else { 1 + r.below(questions) }
+                assert !store.merge_if(1 << 30, std.sync.WaitFlag.new(), { _ => true }, { => asked += 1; asked >= last })?
+                assert store.sizes()? == before
+                asked = 0
+            }
+            assert store.merge_if(1 << 30, std.sync.WaitFlag.new(), { _ => true }, { => asked += 1; false })?
+            questions = asked
+            let after = store.sizes()?
+            assert after.0 == before.0 && after.1 == before.1 && after.2 != before.2
+            assert stored(store, all)?
+        }
+    }
+}
