@@ -844,6 +844,27 @@ class Maker:
             path = "/indexes/a/settings/prefix-search"
             self.steps += [{"method": "PUT", "path": path, "body": value} for value in ("disabled", "indexingTime")]
 
+    def distinct_offsets(self):
+        """Offsets around both the group count and the document count, through both search pipelines."""
+        n = self.random.randint(2, 10)
+        docs = [{"id": i, "g": 1, "t": "red blue"} for i in range(n)] + [{"id": n, "g": 2, "t": "red"}]
+        steps = [{"method": "PATCH", "path": "/indexes/a/settings",
+                  "body": {"filterableAttributes": ["g"], "sortableAttributes": ["id"], "searchableAttributes": ["t"]}},
+                 {"method": "POST", "path": "/indexes/a/documents", "body": docs}]
+        query = {"distinct": "g", "filter": "g = 1", "facets": ["g"], "limit": 1}
+        past = {**query, "offset": n + 1}
+        for legacy in (False, True):
+            if legacy:
+                steps.append({"method": "PATCH", "path": "/experimental-features", "body": {"legacySearch": True}})
+            for body in (past, {**query, "offset": n}, {**query, "offset": 1, "limit": 0, "sort": ["id:desc"]},
+                         {**past, "q": "red blue", "rankingScoreThreshold": 0.9}):
+                steps.append({"method": "POST", "path": "/indexes/a/search", "body": body})
+            steps.append({"method": "POST", "path": "/multi-search", "body": {"queries": [{"indexUid": "a", **past}]}})
+            steps.append({"method": "POST", "path": "/multi-search", "body": {
+                "queries": [{"indexUid": "a", "filter": "g = 1"}],
+                "federation": {"offset": n + 1, "limit": 1, "distinct": "g", "facetsByIndex": {"a": ["g"]}}}})
+        return steps
+
     def make(self):
         documents = self.prepare()
         settings = {"method": "PATCH", "path": "/indexes/a/settings", "body": self.settings()}
@@ -897,4 +918,8 @@ def make(seed, documents=None, whole=False, skip=(), large=0, network=False, oft
     It may also have `languages` for words of many languages together, `beginnings` for ones that 100 words
     have, `far` for texts of 300 to 1,500 words, `federation` for searches in several indexes, and `settings`
     for changes of settings with the same questions before and after."""
-    return Maker(seed, documents, whole, skip, large, network, often).make()
+    maker = Maker(seed, documents, whole, skip, large, network, often)
+    # Keep the sequence of random choices unchanged for ordinary cases.
+    if not (documents or large or network) and ("legacySearch" in often or (not any(often) and random.Random(f"offset:{seed}").randrange(50) == 0)):
+        return maker.distinct_offsets()
+    return maker.make()

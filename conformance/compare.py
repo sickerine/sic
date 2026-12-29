@@ -266,6 +266,7 @@ class Pair:
     """Meilisearch and the other program, side by side."""
 
     def __init__(self, options, folder):
+        self.changed_features = False
         self.order, self.panics, self.made, self.ties, self.large, self.any_time = options.order, 0, [], False, options.large, options.any_time
         # The steps before the one that's asked, and what ended a server: these steps, how, and what it wrote.
         self.before, self.endings = [], []
@@ -329,6 +330,10 @@ class Pair:
 
     def empty(self, steps):
         """Deletes what the last case made, and notes what this one will."""
+        # Shrinking can drop the switch to legacy search. Each replay must start in the default mode.
+        if self.changed_features:
+            self.both(lambda side: side.ask({"method": "PATCH", "path": "/experimental-features", "body": {"legacySearch": False}}))
+        self.changed_features = any(step["path"] == "/experimental-features" for step in steps)
         for name in self.made:
             for to in ["near", "far"][: 1 + bool(self.sides[0].far)]:
                 self.both(lambda side: side.ask({"method": "DELETE", "path": f"/indexes/{name}", "to": to}))

@@ -51,6 +51,7 @@ Its summary is the README's table with both versions. What the tests said is kep
     ./compare.py BINARY --documents movies.json
     ./compare.py BINARY --documents movies.json --whole --cases 1
     ./compare.py BINARY --large --seconds 600
+    ./compare.py BINARY --often legacySearch --cases 1
     ./compare.py BINARY --network both --seconds 600
     ./compare.py BINARY --replay FAILURE.json
 
