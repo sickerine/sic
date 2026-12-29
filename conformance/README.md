@@ -82,14 +82,14 @@ An earlier run with other searches found one more, also with default settings: f
     ./aimed.py distance MEILISEARCH BINARY OTHER --distinct .6
     ./aimed.py numbers MEILISEARCH BINARY --documents 70000
 
-Some faults need thousands of documents of one shape, which `compare.py` hardly ever makes. [aimed.py](aimed.py) makes them, for four ways to go wrong: `distance` for a sort by distance after a rule about words, `letter` and `uneven` for a word or a letter that thousands of documents have, and `numbers` for many small uploads that change numbers, with `kill -9` in between. What each can notice, and what it can't, is at its top, tried with versions broken on purpose. It takes several programs at once, prints the first differences of each and ends with 1 if there are any. `distance` also works out the answer from Meilisearch's rule, so it says if it's Meilisearch that doesn't follow it. `letter` and `uneven` load 440,000 and 1.5 million documents first, most of the latter empty, so they take minutes to begin.
+Some faults need thousands of documents of one shape, or a search and an index that `compare.py` hardly ever has together. [aimed.py](aimed.py) makes them, for five ways to go wrong: `distance` for a sort by distance after a rule about words, `letter` and `uneven` for a word or a letter that thousands of documents have, and `numbers` for many small uploads that change numbers, with `kill -9` in between. `rivals` is for `distinct` on a field with several values: it asks many small indexes, not a large one. What each can notice, and what it can't, is at its top, tried with versions broken on purpose. It takes several programs at once, prints the first differences of each and ends with 1 if there are any. `distance` also works out the answer from Meilisearch's rule, so it says if it's Meilisearch that doesn't follow it. `letter` and `uneven` load 440,000 and 1.5 million documents first, most of the latter empty, so they take minutes to begin.
 
 ## On a machine of its own
 
     CORES=8 MINUTES=60 ./batch.sh random 7001
     CORES=8 MINUTES=60 ./batch.sh large 7001
 
-[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in six ways and with `lives.py` in short and long lives, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases. If the machine is held still during a round, what differs in it is asked again, up to twice.
+[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in six ways, `aimed.py rivals`, and `lives.py` in short and long lives, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases. If the machine is held still during a round, what differs in it is asked again, up to twice.
 
 ## Whole lives
 
