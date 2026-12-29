@@ -229,6 +229,163 @@ test "a queue agrees with a plain list, also after it was closed or its log rewr
     }
 }
 
+test "what's damaged in a log isn't copied to a new one, where nobody could tell any more" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        // The catalog is in memory, so nobody needs this record any more.
+        let _ = l.change { _ => ([.Rule { uid: "r", rule: text("outdated") }], "") }?
+        let _ = l.change { _ => ([.Rule { uid: "r", rule: .Null }], "") }?
+        for (n, body) in [(1u32, ""), (2u32, ""), (3u32, "a document that waits")] {
+            let (uid, _, _) = l.add(.Some("metadata $n"), std.bytes.of_str(body)) { _, _ => Job.Do { work: .Dump } }?
+            if n == 3 { break }
+            let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
+            l.finish([Ending { uid, status: .Failed, error: .Some(internal("reason $n")) }], Effects {}, 2, object_of([]))?
+        }
+        let shown: str = everything(l)?
+        // At first tasks ended in the records of their batches, and in the new log each in its own.
+        for round in 0..2 {
+            let whole: Vec<u8> = std.sys.Fs.read("/log")?
+            let outdated: u64 = std.bytes.find(whole, 0, whole.len(), std.bytes.of_str("outdated"))
+            assert (outdated < whole.len()) == (round == 0)
+            // With damage in front that doesn't matter it isn't known beforehand which of the others are whole.
+            let parts = ["metadata 1", "reason 1", "metadata 2", "reason 2", "progressTrace", "document that waits"]
+            for i in 0..parts.len() * if round == 0 { 2u64 } else { 1u64 } {
+                let part: str = parts[i % parts.len()].clone()
+                let second = i >= parts.len()
+                Shared.with_mutex(l.queue) { mut q => if round == 0 { let _ = std.sys.Fs.write_at(q.log.fd, outdated, [if second { whole[outdated] ^ 1 } else { whole[outdated] }])? } }
+                let at: u64 = std.bytes.find(whole, 0, whole.len(), std.bytes.of_str(part))
+                assert at < whole.len() && (round == 1 || at > outdated)
+                Shared.with_mutex(l.queue) { mut q => let _ = std.sys.Fs.write_at(q.log.fd, at, [whole[at] ^ 1])? }
+                assert (try l.rewrite()) is .Err(x) && x.message.contains("The log is damaged at byte")
+                assert std.bytes.find(std.sys.Fs.read("/log")?, 0, whole.len(), std.bytes.of_str(part)) != at
+                Shared.with_mutex(l.queue) { mut q => let _ = std.sys.Fs.write_at(q.log.fd, at, [whole[at]])? }
+                assert everything(l)? == shown
+            }
+            // That one is still damaged.
+            l.rewrite()?
+            assert everything(l)? == shown
+        }
+    }
+}
+
+/// What a disk was asked for while a log is written anew.
+priv struct Asked {
+    /// How often the new log was opened: once it's begun the queue is locked, and the second time it's read.
+    opened: u64 = 0
+    /// How many bytes were read in between.
+    bytes: u64 = 0
+    /// A place that can't be read until then.
+    sore: Option<u64> = .None
+}
+
+priv layer Reads(asked: Shared<Mutex<Asked>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("log.new") { Shared.with_mutex(asked) { mut a => a.opened += 1 } }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let hurts: bool = Shared.with_mutex(asked) { mut a => if a.opened < 2 && a.sore is .Some(s) { at <= s && s < at + len } else { false } }
+        if hurts { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/missing"))? }
+        let n: u64 = std.sys.Fs.read_at(fd, at, len, mut into)?
+        Shared.with_mutex(asked) { mut a => if a.opened == 1 { a.bytes += n } }
+        n
+    }
+    ..
+}
+
+test "whoever sends a task doesn't wait until the documents of all others were compared with their hashes" {
+    let asked: Shared<Mutex<Asked>> = Shared.new_mutex(Asked {})
+    defer Shared.release_mutex(move asked)
+    provide { std.sys.MemFs, std.sys.Clock.Test, Reads(asked) } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        let body: str = std.text.repeat("1", 60_000)
+        for n in 0..5 {
+            let (uid, _, _) = l.add(.None, std.bytes.of_str(body)) { _, _ => Job.Do { work: .Dump } }?
+            let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
+            l.finish([Ending { uid, status: .Succeeded }], Effects {}, 2, object_of([]))?
+        }
+        let shown: str = everything(l)?
+        Shared.with_mutex(asked) { mut a => a = Asked {} }
+        l.rewrite()?
+        let (opened, bytes): (u64, u64) = Shared.with_mutex(asked) { mut a => (a.opened, a.bytes) }
+        assert opened > 1 && bytes > 0 && bytes < body.len()
+        assert everything(l)? == shown
+    }
+}
+
+test "a log is written anew although the disk can't read what nobody needs, or its title is damaged" {
+    for title in [false, true] {
+        let asked: Shared<Mutex<Asked>> = Shared.new_mutex(Asked {})
+        defer Shared.release_mutex(move asked)
+        provide { std.sys.MemFs, std.sys.Clock.Test, Reads(asked) } {
+            let l = Ledger.open("/log")?
+            defer Ledger.close(move l)
+            let _ = l.change { _ => ([.Rule { uid: "r", rule: text("outdated") }], "") }?
+            let _ = l.change { _ => ([.Rule { uid: "r", rule: .Null }], "") }?
+            let _ = l.add(.Some("a note"), []) { _, _ => Job.Do { work: .Dump } }?
+            let shown: str = everything(l)?
+            let whole: Vec<u8> = std.sys.Fs.read("/log")?
+            let at: u64 = std.bytes.find(whole, 0, whole.len(), std.bytes.of_str("outdated"))
+            assert at < whole.len()
+            if title { Shared.with_mutex(l.queue) { mut q => let _ = std.sys.Fs.write_at(q.log.fd, 0, [whole[0] ^ 1])? } }
+            Shared.with_mutex(asked) { mut a => a = Asked { sore: if title { .None } else { .Some(at) } } }
+            l.rewrite()?
+            assert everything(l)? == shown
+            let new: Vec<u8> = std.sys.Fs.read("/log")?
+            assert new[0] == whole[0] && std.bytes.find(new, 0, new.len(), std.bytes.of_str("outdated")) == new.len()
+        }
+    }
+}
+
+test "a damaged record isn't looked for in all that follows it" {
+    let asked: Shared<Mutex<Asked>> = Shared.new_mutex(Asked {})
+    defer Shared.release_mutex(move asked)
+    provide { std.sys.MemFs, Reads(asked) } {
+        let l = Log.open("/log")?
+        defer Log.close(move l)
+        let first: u64 = l.append([1, 2, 3])?
+        let long: Vec<u8> = Vec.filled<u8>(5 << 20, 1)
+        for _ in 0..3 { let _ = l.append(long)? }
+        let n = 0u64
+        // Each of the long ones takes more than a piece.
+        assert l.each(l.end) { _, _ => n += 1 }? == l.end && n == 4
+        let _ = std.sys.Fs.write_at(l.fd, first, [9])?
+        Shared.with_mutex(asked) { mut a => a = Asked { opened: 1 } }
+        assert l.each(l.end) { _, _ => n += 1 }? == l.start && n == 4
+        assert Shared.with_mutex(asked) { mut a => a.bytes } <= 4 << 20
+    }
+}
+
+test "damage isn't copied either if a task's details are all that's left of a batch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        let swap = Exchange { a: "films", b: "books" }
+        // The second swap changes the names in the details of the first, and then the third batch deletes it.
+        for n in 0u32..3 {
+            let (uid, _, _) = l.add(.None, []) { _, _ => Job.Do { work: if n < 2 { .Swap { swaps: [swap.clone()] } } else { .Dump } } }?
+            let _ = Shared.with_mutex(l.queue) { mut q => q.begin([uid], 1, "") }
+            let details: std.json.Value = object_of([("swaps", list([object_of([("indexes", texts(["films", "books"]))])]))])
+            let effects: Effects = if n < 2 { Effects { swaps: [swap.clone()], before: uid } } else { Effects { forgotten: runs_of([1]) } }
+            l.finish([Ending { uid, status: .Succeeded, details: if n < 2 { .Some(details) } else { .None } }], effects, 2, object_of([]))?
+        }
+        let whole: Vec<u8> = std.sys.Fs.read("/log")?
+        let at: u64 = std.bytes.find(whole, 0, whole.len(), std.bytes.of_str("[\"books\",\"films\"]")) + 2
+        let shown: str = everything(l)?
+        Shared.with_mutex(l.queue) { mut q =>
+            assert [b.uid for b in q.batches] == [0, 2] && q.rows[0].uid == 0
+            assert at > q.rows[0].done && at < q.rows[0].done + q.rows[0].done_size.to_u64()
+            let _ = std.sys.Fs.write_at(q.log.fd, at, [whole[at] ^ 1])?
+        }
+        assert (try l.rewrite()) is .Err(x) && x.message.contains("The log is damaged at byte")
+        Shared.with_mutex(l.queue) { mut q => let _ = std.sys.Fs.write_at(q.log.fd, at, [whole[at]])? }
+        l.rewrite()?
+        assert everything(l)? == shown
+    }
+}
+
 test "changes of the catalog survive" {
     provide { std.sys.MemFs } {
         let l = Ledger.open("/log")?
@@ -669,9 +826,9 @@ test "a start refuses a log that lost a whole block where a record begins" {
             for _ in 0..4 { let _ = l.add(.None, Vec.filled<u8>(6000, 7)) { _, _ => Job.Do { work: .Dump } }? }
         }
         let log: Vec<u8> = std.sys.Fs.read("/log")?
-        let end: u64 = TITLE.len()
+        let end: u64 = START
         let first: u64 = end
-        loop { first = end; let .Some((from, _)) = next_record(log, mut end) else { break }; if first > 6000 && log[from] == TASK { break } }
+        loop { first = end; let .Some((from, _)) = next_record(log, mut end, 1) else { break }; if first > 6000 && log[from] == TASK { break } }
         for i in first..first + 4096 { log[i] = 0 }
         std.sys.Fs.write("/log", log)?
         match try Ledger.open("/log") {
