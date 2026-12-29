@@ -31,6 +31,14 @@ The log goes to the standard error output, a line for each request and each batc
 first one wakes a thread, which gathers for 50 ms, makes the lines and writes them all at once, so that a server at rest
 does nothing. `--log-level OFF` turns it off.
 
+## Memory
+
+What's given back to the system, and when:
+
+- What's free inside the heaps, and what searches keep for the next ones, once there was nothing to do for two seconds
+  ([rest.blood](rest.blood)). glibc has up to eight heaps for each processor, and what's free at the end of each stays there.
+- The buffers a thread has for requests and answers, if they're over 1 MB, once it had nothing to do for 1.5 seconds.
+
 ## HTTPS
 
     sic-server --ssl-cert-path chain.pem --ssl-key-path key.pem

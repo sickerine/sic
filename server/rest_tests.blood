@@ -1,0 +1,92 @@
+namespace sic.server
+
+test "memory is given back once after each stretch of work, and only when nothing was done for a while" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let rest = Rest {}
+    // How long nothing was done, and whether something was since memory was given back. A start counts as work.
+    let (still, owed) = (0u64, true)
+    for _ in 0..200 {
+        let worked = rng.below(5) == 0
+        if worked {
+            still = 0
+            owed = true
+        } else { still += 1 }
+        let due = owed && still >= QUIET
+        assert rest.tick(worked) == due
+        if due { owed = false }
+    }
+}
+
+test "searches, other calls and tasks count as work until they're over, and questions after the server's health don't" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
+        let app = App.new(Options {})?
+        defer App.close(move app)
+        let e = sic.tasks.Engine.open(sic.tasks.Options { dir: "/db" })?
+        defer sic.tasks.Engine.close(move e)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer { let _ = std.sync.Channel.into_vec(move jobs) }
+        let patient = jobs.sink()
+        defer std.sync.Sink.release(move patient)
+        for _ in 0..20 {
+            let (kind, asleep) = (rng.below(3), rng.below(4) > 0)
+            let client = app.caller(if kind == 0 { SEARCH } else if kind == 1 { "GET /stats HTTP/1.1\r\nhost: a\r\n\r\n" } else { "GET /health HTTP/1.1\r\nhost: a\r\n\r\n" })?
+            defer std.sys.Net.close_quiet(move client)
+            app.work_off(e, patient)
+            assert app.has_worked(asleep) == (kind < 2 || !asleep)
+            assert app.has_worked(asleep) == !asleep
+            // Whatever memory is being given back when one begins has to stay.
+            app.begin_work()
+            assert app.stirred.load(.SeqCst)
+            for _ in 0..3 { assert app.has_worked(asleep) }
+            app.end_work()
+            assert app.has_worked(asleep)
+            assert app.has_worked(asleep) == !asleep
+        }
+        assert !e.is_asleep()
+    }
+}
+
+/// The memory of this process that's in no file, in MB.
+priv fn own() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.Overflow } {
+    let status = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/status")?)
+    let line = status.lines().find({ l => l.starts_with("RssAnon:") }) ?? fail std.Malformed { at: 0 }
+    std.num.parse_u64(line[8..].trim().split_once(" ")?.before)? / 1024
+}
+
+/// Whether `hurry`, in another thread, gives memory between used blocks back after something was done, once it has dropped what's in `later`.
+priv fn App.gives_back(app: App, later: Mutex<Vec<Vec<u8>>>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.NotFound, std.Overflow } {
+    if !soon({ => app.dozing.load(.SeqCst) == 1 }) { return false }
+    let before = own()?
+    let (kept, freed): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+    for i in 0..5000 { if i % 25 == 0 { kept.push(Vec.filled(40_000, 1)) } else { freed.push(Vec.filled(40_000, 1)) } }
+    later.with({ mut kept => kept = std.mem.replace(mut freed, move []) })
+    app.stir()
+    soon({ => (own() ?? 1_000_000) <= before + 40 }) && kept.len() == 200
+}
+
+test "memory between blocks that are used goes back once there's nothing to do, also after the server slept" {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.os.Libc, std.os.KqueueSys, std.os.EpollSys, std.tasks.PoolTasks } {
+            let app = App.new(Options {})?
+            defer App.close(move app)
+            let jobs = std.sync.Channel.unbounded<Job>()
+            defer { let _ = std.sync.Channel.into_vec(move jobs) }
+            let patient = jobs.sink()
+            defer std.sync.Sink.release(move patient)
+            let later: Mutex<Vec<Vec<u8>>> = Mutex.new([])
+            defer { let _ = Mutex.into_inner(move later) }
+            scope {
+                let looking = fork { app.hurry(patient, { => true }, { =>
+                    later.with({ mut kept => kept = [] })
+                    let _ = std.mem.trim_heap()
+                }) }
+                // The first time it was awake since the start. After that it sleeps and has to be woken.
+                let given: Option<bool> = try { app.gives_back(later)? && app.gives_back(later)? }
+                std.sync.Channel.close(app.bell)
+                std.tasks.Task.join_ok(move looking)
+                assert given ?? false
+            }
+        }
+    }
+}

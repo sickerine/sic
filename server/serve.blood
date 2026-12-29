@@ -10,6 +10,9 @@ priv const QUICK_BODY: u64 = 1 << 20
 const READ: u64 = 1 << 16
 /// Bytes of answers that wait to be sent, after which no more requests of the connection are answered until they're gone.
 priv const MUCH: u64 = 1 << 20
+/// Up to which size a thread keeps its buffers for good, and how long it keeps larger ones without a request, in milliseconds.
+const WIDE: u64 = 1 << 20
+priv const BREAK: i32 = 1500
 /// Marks the tag of a socket that has something set aside. Its number follows.
 const PARKED: u64 = 1 << 32
 /// Nanoseconds in which the head of a request has to arrive, as in Meilisearch: from the start of a connection, or else from its first byte.
@@ -61,6 +64,10 @@ struct App {
     /// How many quick threads there are, and how many of them have something to do.
     pub quick: u64
     busy: std.sync.Atomic<u64>
+    /// How many requests are being answered now, whichever threads do it.
+    working: std.sync.Atomic<u64>
+    /// Whether anything was done since that was last asked.
+    stirred: std.sync.Atomic<bool>
     /// How many connections there are.
     open: std.sync.Atomic<u64>
     /// Whether the parent waits to hear that somebody has asked something.
@@ -181,7 +188,7 @@ pub fn App.new(move options: Options, processors: u64 = 1) -> App needs { std.os
         options: move options, queue: move queue, places: move places, forms: Forms.new(), followers: std.sync.Channel.unbounded(), talks: std.sync.Channel.unbounded(), talking: Mutex.new(0), parked: Mutex.new(Parking { all: Map.new() }), packed: Mutex.new(Packed {}), shut_out: Mutex.new(ShutOut {}), promised: Mutex.new(Promised {})
         questions: sic.bm25.Cache.new(), counted: sic.filter.Counted.new(), numbered: sic.filter.Numberings.new(), recent: move recent, tuned: Mutex.new([]), steering: Mutex.new(Steering {}), tally: Mutex.new(move tally), logs: Mutex.new(Logs { unsent: Pile.new(), own, unwritten: Pile.new() }), heard: std.sync.Atomic.new(0u64), unwritten: std.sync.Channel.new(1), told: Mutex.new(Told {})
         searches: std.sync.Atomic.new(0u64), waiting: std.sync.Atomic.new(0u64), room, line: Mutex.new(Crowd {}), standing: std.sync.Atomic.new(0u64)
-        quick: quick_threads(processors), busy: std.sync.Atomic.new(0u64), open: std.sync.Atomic.new(0u64), unasked: std.sync.Atomic.new(false), bell: std.sync.Channel.new(1), dozing: std.sync.Atomic.new(0u64)
+        quick: quick_threads(processors), busy: std.sync.Atomic.new(0u64), working: std.sync.Atomic.new(0u64), stirred: std.sync.Atomic.new(false), open: std.sync.Atomic.new(0u64), unasked: std.sync.Atomic.new(false), bell: std.sync.Channel.new(1), dozing: std.sync.Atomic.new(0u64)
     }
     app.logs.with({ all => app.listen(all) })
     move app
@@ -335,7 +342,7 @@ fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) needs {
             let _ = app.busy.fetch_add(1, .SeqCst)
             continue
         }
-        let tag = app.queue.next(watch)
+        let tag = app.next_tag(watch, mut rx, mut out, mut desk)
         if app.busy.fetch_add(1, .SeqCst) + 1 >= app.quick { app.ring() }
         watch = .None
         let held: Option<Parked> = .None
@@ -345,6 +352,15 @@ fn App.serve(app: App, e: sic.tasks.Engine, patient: std.sync.Sink<Job>) needs {
         }
         watch = app.see_to(e, (tag & 0xffff_ffff).to_i32(), move held, patient, mut rx, mut out, mut desk)
     }
+}
+
+/// Waits for a connection. A thread that has large buffers and gets nothing to do lets them go first.
+fn App.next_tag(app: App, watch: Option<Watch>, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, mut desk: Desk) -> u64 needs { std.os.KqueueSys, std.os.EpollSys } {
+    if rx.cap() <= WIDE && !desk.is_wide(out) { return app.queue.next(watch) }
+    if app.queue.ready(watch, BREAK) is .Some(tag) { return tag }
+    if rx.cap() > WIDE { rx = std.bytes.Bytes.with_capacity(READ) }
+    desk.let_go(mut out)
+    app.queue.next(.None)
 }
 
 /// Gives a connection its turn, with what was set aside for it, and tells what to wait for then.
@@ -504,12 +520,23 @@ priv fn send_on(fd: std.os.Fd, mut out: std.bytes.Bytes, mut sent: u64) -> bool 
 
 priv const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
 
+/// Waits for something to do, like `next_tag`. None once nothing comes anymore.
+fn next_job(jobs: std.sync.Receiver<Job>, mut out: std.bytes.Bytes, mut desk: Desk) -> Option<Job> {
+    if desk.is_wide(out) {
+        let soon = jobs.recv_timeout(BREAK.to_u64() * 1_000_000)
+        if move soon is .Ok(job) { return .Some(move job) }
+        desk.let_go(mut out)
+    }
+    let job = jobs.recv() ?? return .None
+    .Some(move job)
+}
+
 /// A patient thread's work. It doesn't return.
 pub fn App.attend(app: App, e: sic.tasks.Engine, jobs: std.sync.Receiver<Job>, patient: std.sync.Sink<Job>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, http.Client, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.os.Libc, std.os.KqueueSys, std.os.EpollSys } {
     let desk = Desk.new(true)
     let out = std.bytes.Bytes.new()
     while true {
-        let job = jobs.recv() ?? return
+        let job = next_job(jobs, mut out, mut desk) ?? return
         let fd = std.os.from_raw(job.socket)
         out.clear()
         let since = job.since
@@ -613,6 +640,16 @@ struct Desk {
     priv today: Today
     priv answer: Answer
     priv packer: Packer
+}
+
+/// Whether an answer was so large that its buffers shouldn't be kept for long.
+fn Desk.is_wide(d: Desk, out: std.bytes.Bytes) -> bool { out.cap() > WIDE || d.answer.body.cap() > WIDE || d.packer.out.cap() > WIDE }
+
+/// Gives the large ones of them back.
+fn Desk.let_go(mut d: Desk, mut out: std.bytes.Bytes) {
+    if out.cap() > WIDE { out = std.bytes.Bytes.new() }
+    if d.answer.body.cap() > WIDE { d.answer.body = std.bytes.Bytes.new() }
+    if d.packer.out.cap() > WIDE { d.packer.out = [] }
 }
 
 pub fn Desk.new(patient: bool) -> Desk { Desk { patient, today: Today {}, answer: Answer.new(), packer: Packer.new() } }
