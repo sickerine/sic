@@ -51,6 +51,14 @@ def clock():
     return time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
 
 
+def named(program):
+    """Which sic a program is, as it says itself, such as 0.1.0-nightly.12+abc1234. Without that nobody can tell later what was measured."""
+    said = subprocess.run([program, "--version"], capture_output=True, text=True, check=True).stdout
+    if name := re.match(r"sic (\d\S*(-nightly\.|\+)\S+)\n", said):
+        return name[1]
+    raise SystemExit(f"{program} doesn't say which sic it is: build it through version.sh")
+
+
 class Client:
     def __init__(self, port):
         self.port, self.connection = port, None
@@ -84,10 +92,10 @@ class Client:
             raise SystemExit(f"task failed: {state['error']}")
 
 
-def create(client, settings):
-    """Makes the index that every measurement here uses."""
-    client.wait(client.ask("POST", "/indexes", json.dumps({"uid": "docs", "primaryKey": "id"}))["taskUid"])
-    client.wait(client.ask("PATCH", "/indexes/docs/settings", json.dumps(settings))["taskUid"])
+def create(client, settings, name="docs"):
+    """Makes the index that every measurement here uses, or another one."""
+    client.wait(client.ask("POST", "/indexes", json.dumps({"uid": name, "primaryKey": "id"}))["taskUid"])
+    client.wait(client.ask("PATCH", f"/indexes/{name}/settings", json.dumps(settings))["taskUid"])
 
 
 def start(server, folder, *options):
