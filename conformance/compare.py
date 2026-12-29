@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cases
+import nested
 from engine import Engine
 from score import WORK, program
 
@@ -660,8 +661,11 @@ class Search:
 
     def one(self, pair, case):
         skip = set(filter(None, self.options.skip.split(",")))
-        steps = cases.make(f"{self.options.seed}:{case}", self.documents, self.options.whole, skip, self.options.large, bool(self.options.network),
-                           self.options.often.split(","))
+        seed = f"{self.options.seed}:{case}"
+        if self.options.nested:
+            steps = nested.make(seed)
+        else:
+            steps = cases.make(seed, self.documents, self.options.whole, skip, self.options.large, bool(self.options.network), self.options.often.split(","))
         if skip and not self.big:
             paths = {cases.kebab(name) for name in skip}
             steps = [
@@ -771,6 +775,7 @@ def main():
     parser.add_argument("--whole", action="store_true", help="load all of --documents and ask a lot")
     parser.add_argument("--large", type=int, nargs="?", const=10000, default=0,
                         help="about so many documents, in several parts, 10000 if no number is given; above 20000, only questions are made small")
+    parser.add_argument("--nested", action="store_true", help="fields inside other fields wherever one can be named, among some thousand documents (see nested.py)")
     parser.add_argument("--network", choices=["both", "near", "far"],
                         help="two servers that search each other, both of them the program, or only the one that's asked, or only the other")
     parser.add_argument("--case", type=int, help="only the case of this number")
