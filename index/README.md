@@ -493,7 +493,9 @@ those of each `segment.attachment(name)` stay valid for the snapshot's lifetime.
 The writer takes consecutive segments that fit the working memory budget, up to 4 GiB.
 It counts keys, row maps, column ranks, field starts and a spelling cursor per input
 and worker. Stored records stream from their mappings. Large posting lists pass through
-three temporary streams. The input mappings have already closed their file descriptors.
+three temporary streams. What the workers have of them in memory is counted too: a sixteenth of the budget
+for all together, however many they are. If documents were changed, each worker also collects the rows of up to
+two letters at a time, with three bits a row. The input mappings have already closed their file descriptors.
 Vectors of clients pass from file to file a megabyte at a time, and aren't counted against the budget. What is counted for
 them are the lists beside them. So with 1 GB of memory, a million vectors of 384 numbers settle in one segment.
 
