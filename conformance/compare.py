@@ -397,8 +397,12 @@ KNOWN = read_known()
 
 def came_before(earlier, before, then):
     """Whether some of the requests fit each line of `before`, and one after these each line of `then`."""
-    first = [next((at for at, step in enumerate(earlier) if one.search(step)), None) for one in before]
-    return None not in first and all(any(one.search(step) for step in earlier[max(first) + 1 :]) for one in then)
+    first = [next(((at, fits) for at, step in enumerate(earlier) if (fits := one.search(step))), None) for one in before]
+    if None in first:
+        return False
+    word = next((fits["word"] for _, fits in first if fits.groupdict().get("word")), "")
+    then = [one.pattern.replace("{word}", re.escape(word)) for one in then]
+    return all(any(re.search(one, step) for step in earlier[max((at for at, _ in first), default=-1) + 1 :]) for one in then)
 
 
 def known(steps, found=(), once=False):

@@ -76,6 +76,14 @@ sic 0.1.0-nightly.13 and Meilisearch 1.60.1, 29 December 2026, 5,000 of the movi
 
 An earlier run with other searches found one more, also with default settings: for `danis in`, two of 5,000 movies came too early, because `danis` can be `dan is` and more than 100 words begin with `in`. The total that differs is [described with the other differences](not-tested.md#3-not-in-the-random-comparison).
 
+## Indexes made for one fault
+
+    ./aimed.py distance MEILISEARCH BINARY --seed 1 --seconds 60
+    ./aimed.py distance MEILISEARCH BINARY OTHER --distinct .6
+    ./aimed.py numbers MEILISEARCH BINARY --documents 70000
+
+Some faults need thousands of documents of one shape, which `compare.py` hardly ever makes. [aimed.py](aimed.py) makes them, for four ways to go wrong: `distance` for a sort by distance after a rule about words, `letter` and `uneven` for a word or a letter that thousands of documents have, and `numbers` for many small uploads that change numbers, with `kill -9` in between. What each can notice, and what it can't, is at its top, tried with versions broken on purpose. It takes several programs at once, prints the first differences of each and ends with 1 if there are any. `distance` also works out the answer from Meilisearch's rule, so it says if it's Meilisearch that doesn't follow it. `letter` and `uneven` load 440,000 and 1.5 million documents first, most of the latter empty, so they take minutes to begin.
+
 ## On a machine of its own
 
     CORES=8 MINUTES=60 ./batch.sh random 7001
