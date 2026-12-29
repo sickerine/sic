@@ -4,7 +4,8 @@
     bash engines/setup.sh load                fetches the other two into WORK/app, and a Python for these scripts into WORK/env
     WORK/env/bin/python load.py all SIC       does all of this, one step after the other:
 
-    load.py fill SIC    fetches a million Hacker News records into DATA and loads them into each; SIC is sic's program
+    load.py fill SIC    fetches a million Hacker News records into DATA and loads them into each; SIC is sic's program.
+                        Removes the results from before and writes down the versions
     load.py loaded      memory once a server has loaded all that and has nothing left to do
     load.py rest        starting, then memory and processor time while nobody asks
     load.py many        1 to 4,000 clients, each asking the next question when its answer is there
@@ -106,10 +107,16 @@ def fill(a):
     if any([l.wait() for l in loads]):
         raise SystemExit("not all could be loaded")
     # sic writes its files once more when it has nothing else to do, and an answer from before says nothing about a server at rest.
-    for e in servers().values():
+    versions = {}
+    for name, e in servers().items():
         e.start()
+        versions[name] = e.version
         calm(e, 5)
         e.stop()
+    # What was measured before was with other programs or other data.
+    shutil.rmtree(WORK + "/load", ignore_errors=True)
+    os.makedirs(WORK + "/load")
+    json.dump(versions, open(WORK + "/load/versions.json", "w"))
 
 
 def unjoined(engine):
@@ -429,7 +436,7 @@ def middle(rows):
 
 def table(a):
     rows = lambda step: json.load(open(f"{WORK}/load/{step}.json"))
-    out = {"sic": a.name or subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], cwd=HERE, text=True).strip(), "date": datetime.date.today().isoformat(),
+    out = {"versions": rows("versions"), "date": datetime.date.today().isoformat(),
            "rounds": min(len(rows("loaded")), len(rows("rest")), len(rows("open")), len([r for r in rows("many") if r["way"] == "typos"])), "loaded": middle(rows("loaded")), "rest": middle(rows("rest")), "open": middle(rows("open")), "limit": middle(rows("limit"))["a second"]}
     for way in LEVELS:
         out[way] = middle([{k: v for k, v in r.items() if k != "way"} for r in rows("many") if r["way"] == way])
@@ -443,7 +450,7 @@ def main():
     p.add_argument("step", choices=["all", *steps]), p.add_argument("sic", nargs="?", metavar="SIC")
     p.add_argument("--rounds", type=int, default=5), p.add_argument("--seconds", type=float, help="how long is measured, if not 60 at rest and 3 or 5 with clients")
     p.add_argument("--settle", type=float, default=25, help="seconds after a start before `rest` measures")
-    p.add_argument("--warm", type=float, default=40, help="seconds of searches before `many` measures"), p.add_argument("--name", help="sic's commit, if it isn't this one")
+    p.add_argument("--warm", type=float, default=40, help="seconds of searches before `many` measures")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(65536, resource.getrlimit(resource.RLIMIT_NOFILE)[1]),) * 2)

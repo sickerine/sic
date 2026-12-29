@@ -89,7 +89,7 @@ def normal(path, body):
         if isinstance(body.get("indexes"), dict):
             body["indexes"] = {name: hide(index, SIZES) for name, index in body["indexes"].items()}
     elif path == "/version":
-        body = hide(body, {"commitSha", "commitDate"})
+        body = {k: v for k, v in hide(body, {"commitSha", "commitDate"}).items() if k != "sicVersion"}
     if "taskUid" in body:
         body = hide(body, NUMBERS)
     return body
@@ -266,6 +266,8 @@ class Pair:
 
     def __init__(self, options, folder):
         self.order, self.panics, self.made, self.ties, self.large, self.any_time = options.order, 0, [], False, options.large, options.any_time
+        # The steps before the one that's asked, and what ended a server: these steps, how, and what it wrote.
+        self.before, self.endings = [], []
         # Meilisearch reads the last digit of some scores wrong when they come from another server.
         self.tolerance = max(options.tolerance, 1e-14 if options.network else 0)
         self.pool = ThreadPoolExecutor(2)
@@ -288,11 +290,26 @@ class Pair:
     def alive(self):
         return all(one.engine.process.poll() is None for side in self.sides for one in (side, side.far) if one)
 
+    def note_ending(self, step, answers):
+        """Keeps what's known of a server that gave no answer. sic starts itself again, so it has to be asked for."""
+        until = time.monotonic() + 20
+        for side, answer in zip(self.sides, answers):
+            if "no answer" not in str(answer["status"]):
+                continue
+            engine = side.engine
+            while engine.process.poll() is None and not engine.healthy() and time.monotonic() < until:
+                time.sleep(0.05)
+            code = engine.process.poll()
+            how = f"{side.binary}: {answer['status']}, " + ("runs again" if code is None else f"exit code {code}")
+            self.endings.append(([*self.before, step], how, engine.breakdown()))
+
     def ask(self, step):
         """The answers to one request, and where they differ."""
         if calls_out(step):
             return None, None, []
         real, other = self.both(lambda side: side.ask(step))
+        if any("no answer" in str(answer["status"]) for answer in (real, other)):
+            self.note_ending(step, (real, other))
         if PANIC in str(real.get("body")):
             # There's no right answer then.
             self.panics += 1
@@ -325,6 +342,7 @@ class Pair:
         documents = [step for step in writes if "/documents" in step["path"]]
         self.ties = bool(documents) and writes[-1] is not documents[0] and '": "count"' in json.dumps([step for step in steps if step not in documents])
         for place, step in enumerate(steps):
+            self.before = steps[:place]
             try:
                 real, other, found = self.ask(step)
             except Ended as ended:
@@ -581,6 +599,33 @@ def describe(steps, found, real, other, most=2000):
     return "\n".join(lines)
 
 
+class Endings:
+    """How often a server broke down, by where."""
+
+    def __init__(self, out):
+        self.out, self.places, self.lock = out, {}, threading.Lock()
+
+    def tell(self, name, steps, how, wrote):
+        """Reports the first one in each place."""
+        traps = re.findall(r"blood trap: .*|thread .* panicked at .*", wrote)
+        place = traps[-1] if traps else how
+        with self.lock:
+            self.places[place] = self.places.get(place, 0) + 1
+            if self.places[place] > 1:
+                return
+            path = self.out / f"ended-{len(self.places)}.json"
+            path.write_text(json.dumps([step for step in steps[:-1] if not is_question(step)] + steps[-1:], ensure_ascii=False, indent=1))
+            path.with_suffix(".log").write_text(wrote)
+            print(f"\nended: {how}  [{name}, {path}, what it wrote beside it]")
+            print(describe(steps[-1:], [], None, None) + f"\n    {place}", flush=True)
+
+    def sum_up(self):
+        if self.places:
+            print(f"a server broke down {sum(self.places.values())} times:")
+        for place, times in self.places.items():
+            print(f"{times:6}  {place}")
+
+
 class Search:
     """Goes through cases until time, cases or patience run out."""
 
@@ -591,6 +636,7 @@ class Search:
         self.next = self.asked = self.differing = self.taken = 0
         # How many differences of each kind are new, and how many of each entry of known.txt there were.
         self.seen, self.known, self.failures, self.panics = {}, {}, 0, 0
+        self.ended = Endings(options.out)
         # Too many documents to load them again and again.
         self.big = options.large > 20000
 
@@ -630,10 +676,14 @@ class Search:
             taken = not maybe and self.wants(kind)
             if maybe or taken:
                 if is_question(step) and pair.alive():
-                    step = ask_less(pair, step, kind, self.options.shrink / 3)
-                    again = pair.ask(step)
-                    # What was seen only once is told as it was seen.
-                    real, other, found = again if again[2] else (real, other, found)
+                    try:
+                        step = ask_less(pair, step, kind, self.options.shrink / 3)
+                        again = pair.ask(step)
+                        # What was seen only once is told as it was seen.
+                        real, other, found = again if again[2] else (real, other, found)
+                    except Ended:
+                        new.append((kind, taken, [*steps[:place], step], found, real, other))
+                        break
                 new.append((kind, taken, [*steps[:place], step], found, real, other))
             if not is_question(step):
                 # From here on they may hold different things.
@@ -655,6 +705,9 @@ class Search:
             told = last[0] if sure and last else first[0]
             if not (told and self.excused(small, told, kind, taken, not sure)) and (taken or self.wants(kind)):
                 self.report(case, kind, small, first, last if sure else None)
+        for ending in pair.endings:
+            self.ended.tell(f"case {self.options.seed}:{case}", *ending)
+        pair.endings = []
         if differed:
             pair.fresh()
 
@@ -768,12 +821,13 @@ def main():
     print(f"\nseed {options.seed}: {search.next} cases with {search.asked} requests in {seconds:.0f} seconds, {search.differing} differ")
     if search.panics:
         print(f"{search.panics} requests made Meilisearch panic, and don't count")
+    search.ended.sum_up()
     for name, times in sorted(search.known.items(), key=lambda item: -item[1]):
         print(f"{times:6}  known: {name}")
     print(f"{sum(search.seen.values()):6}  new")
     for kind, times in sorted(search.seen.items(), key=lambda item: -item[1])[:30]:
         print(f"{times:6}  {kind}")
-    sys.exit(1 if search.seen else 0)
+    sys.exit(1 if search.seen or search.ended.places else 0)
 
 
 if __name__ == "__main__":

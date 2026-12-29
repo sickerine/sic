@@ -1,5 +1,5 @@
-"""Checks that a server ends when it's told to, whatever it's doing and whichever of its two processes is told, and that
-nothing is missing after the next start."""
+"""Checks that a server ends when it's told to, whatever it's doing and whichever of its two processes is told, that
+nothing is missing after the next start, and which breakdowns end it for good."""
 import argparse
 import http.client
 import os
@@ -70,6 +70,41 @@ def open_servers(binary, folder):
                      lambda child: os.kill(child if whom == "child" else engine.process.pid, sent), code)
     engine = Engine(binary, tempfile.mkdtemp(dir=folder), *snapshots)
     ends("a parent that's killed", engine.process, lambda _: engine.process.kill(), -signal.SIGKILL)
+
+
+def begin_upload(engine):
+    """A request that the server has begun with and never answers, as one that breaks it down."""
+    asked = socket.create_connection(("127.0.0.1", engine.port), PATIENCE)
+    asked.sendall(b"POST /indexes/docs/documents HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: 5000000\r\nExpect: 100-continue\r\n\r\n")
+    assert b"100 Continue" in asked.recv(100)
+    return asked
+
+
+def broken_down(binary, folder):
+    """A server that breaks down again and again ends after five times, unless somebody has asked it something since."""
+    for what, ask, lasts in ("health checks", lambda _: None, False), ("a request each time", begin_upload, True):
+        engine = Engine(binary, tempfile.mkdtemp(dir=folder))
+        times, last = 0, None
+        while times < 12 and engine.process.poll() is None:
+            child = child_of(engine.process)
+            if child == last or not engine.healthy():
+                time.sleep(0.005)
+                continue
+            asked = ask(engine)
+            os.kill(child, signal.SIGKILL)
+            times, last = times + 1, child
+            if asked:
+                asked.close()
+            until = time.monotonic() + PATIENCE
+            while runs(child) and time.monotonic() < until:
+                time.sleep(0.005)
+            if times == 5 and not lasts:
+                engine.process.wait(PATIENCE)
+        code = engine.process.poll()
+        assert (times, code) == ((12, None) if lasts else (5, 128 + signal.SIGKILL)), f"{what}: broke down {times} times, ended with {code}"
+        engine.stop()
+        print(f"{what}: {'goes on after' if lasts else 'ended after'} {times} breakdowns")
 
 
 def start(binary, folder, *options):
@@ -260,6 +295,6 @@ if __name__ == "__main__":
     binary = os.path.abspath(options.server)
     print("seed", options.seed)
     with tempfile.TemporaryDirectory() as root:
-        for check in unreadable_key, opening_one, one_with_tls, open_servers:
+        for check in unreadable_key, opening_one, one_with_tls, open_servers, broken_down:
             check(binary, tempfile.mkdtemp(dir=root))
         long_starts(binary, root, options.seed, options.older and os.path.abspath(options.older), options.documents)
