@@ -184,7 +184,9 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
     let rule = search.order[depth].clone()
     let geo = rule.starts_with("_geoPoint(")
     if geo { search.points(s, settings, q, graph, mut page, cuts, mut details, rule, among) }
-    if !geo && rule.contains(":") && among.len != 0 && count_of(among) <= VALUES { return search.in_value_order(s, settings, q, graph, mut page, mut cuts, mut details, rule, among) }
+    if !geo && rule.contains(":") && among.len != 0 && Source.disk(s) is .Some(disk) {
+        if count_of(among) <= VALUES { return search.in_value_order(s, disk, settings, q, graph, mut page, mut cuts, mut details, rule, among) }
+    }
     let max = graph.maximum(search.plan, settings, rule)
     let literal = if rule == "exactness" { graph.literal(search.plan) } else { Literal {} }
     let pairs = page.pairs.clone()
@@ -344,50 +346,79 @@ fn Search.large<S: ?Discard + Source>(search: Search, s: S, settings: Settings, 
     if attribute { page.pairs.remember(search.plan, probes, q.last(details, rule, max)) }
 }
 
-/// Of how many documents the values may be in memory at once.
+/// How many documents may be in line at once.
 const VALUES: u64 = 1 << 20
 
 /// The groups of a rule that sorts by a field, in order: small ones together, as many as can be ranked at once, and each larger one on its
-/// own. The values are read once for all of them, unlike in [[Search.by_values]], as many groups can be gone through before the page is full.
-fn Search.in_value_order<S: ?Discard + Source>(search: Search, s: S, settings: Settings, q: Query, graph: Graph, mut page: Page, mut cuts: Vec<Cut>, mut details: Vec<Detail>, rule: str, among: [Vec<u64>]) {
-    let ids = members_of(among)
-    let keys = Source.ranks(s, rule, ids)
-    let left: Vec<(u64, u32)> = [(keys[i], ids[i]) for i in 0..ids.len()]
-    left.sort_unstable()
-    let from = 0u64
+/// own. The documents are put in line once for all of them, unlike in [[Search.by_values]], as many groups can be gone through before the
+/// page is full. What's in line shrinks as it's gone through, so with one such rule after the other no document is held more than twice.
+fn Search.in_value_order<S: ?Discard + Source>(search: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, graph: Graph, mut page: Page, mut cuts: Vec<Cut>, mut details: Vec<Detail>, rule: str, among: [Vec<u64>]) {
+    // No more are needed once time is up.
+    let few = if page.whole { std.u32.MAX.to_u64() } else { page.offset + page.limit }
+    let line = sic.filter.Line.new(disk, rule, among, settings.ends(page.start), few)
+    if line.late {
+        let _ = page.halt(s, settings, q, mut 0u64, true)
+        return page.in_line(s, q, rule, line.first(disk, few), details)
+    }
+    let next = line.next(disk)
     // The first ones are often enough.
     let most = std.num.min(search.capacity, (page.offset + page.limit).saturating_sub(page.visited) + 44)
-    while from < left.len() && !page.full(q) && !page.interrupted && !page.late {
+    while !next.is_empty() && !page.full(q) && !page.interrupted && !page.late {
         // This asks the clock each time, as the order is known already.
         let steps = 15u64
         if page.halt(s, settings, q, mut steps) {
-            let rows: Vec<(u32, u64)> = [(r.1, 0u64) for r in left[from..left.len()]]
-            return page.unfinished(s, q, rule, 1, mut rows, details)
+            next.append_move(line.first(disk, few.saturating_sub(next.len())))
+            return page.in_line(s, q, rule, next, details)
         }
-        let end = from
-        while end < left.len() {
-            let next = end + 1
-            while next < left.len() && left[next].0 == left[end].0 { next += 1 }
-            if end != from && next - from > most { break }
-            end = next
+        let some = std.mem.replace(mut next, [])
+        while true {
+            next = line.next(disk)
+            if next.is_empty() || some.len() + next.len() > most { break }
+            some.append_move(std.mem.replace(mut next, []))
         }
-        // What's a duplicate by now counts for nothing.
-        let some: Vec<u32> = [r.1 for r in left[from..end] if !page.duplicate(s, q, r.1)]
-        from = end
         most = std.num.min(search.capacity, most * 2)
+        // What's a duplicate by now counts for nothing.
+        if q.distinct.is_some() {
+            let left: Vec<u32> = []
+            for i in 0..some.len() {
+                if i % 1024 == 1023 && page.halt(s, settings, q, mut steps, true) { return }
+                if !page.duplicate(s, q, some[i]) { left.push(some[i]) }
+            }
+            some = move left
+        }
         if some.is_empty() { continue }
         if some.len() <= search.capacity {
             let pool = search.read(s, settings, q, move some)
             page.refine(s, settings, q, search.plan, search.order, graph, pool.docs, pool.rows, mut details)
             continue
         }
-        let group = Vec.filled<Vec<u64>>(among.len, [])
-        for id in some { mark(mut group, id) }
+        let doc = some[0]
+        let group = as_windows(among.len, move some)
         details.push(Detail { rule: rule.clone(), rank: 1, maximum: 1 })
-        cuts.push(Cut { graph: graph.clone(), rule: rule.clone(), literal: Literal {}, cost: 0, doc: some[0], pairs: page.pairs.clone() })
+        cuts.push(Cut { graph: graph.clone(), rule: rule.clone(), literal: Literal {}, cost: 0, doc, pairs: page.pairs.clone() })
         search.large(s, settings, q, graph, mut page, mut cuts, mut details, group)
         let _ = try cuts.pop()
         let _ = try details.pop()
+    }
+}
+
+// The documents as bits, and no longer as numbers.
+fn as_windows(windows: u64, move some: Vec<u32>) -> Vec<Vec<u64>> {
+    let group = Vec.filled<Vec<u64>>(windows, [])
+    for id in some { mark(mut group, id) }
+    group
+}
+
+// Puts the first of these on the page, in the order they have by a rule, as time was up before the next rules.
+fn Page.in_line<S: ?Discard + Source>(mut page: Page, s: S, q: Query, rule: str, ids: [u32], details: [Detail]) {
+    if page.late || q.threshold.is_some() { return }
+    let some = details.to_vec()
+    some.push(Detail { rule: rule.clone(), rank: 1, maximum: 1 })
+    if page.waits { page.waiting.push(Known { details: some, ids: ids.to_vec() }); return }
+    some.push(skipped_rule())
+    for id in ids {
+        if page.full(q) { return }
+        page.take(s, q, id, some)
     }
 }
 
