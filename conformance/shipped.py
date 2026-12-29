@@ -86,12 +86,12 @@ def main():
         print("opened the folder of the older one")
         try:
             engine = Shipped(o.older, f"{root}/older")
-        except SystemExit as refused:
+            search(Client(engine), made)
+            engine.end()
+        except (SystemExit, AssertionError) as refused:
             print(refused)
             print("going back: no")
         else:
-            search(Client(engine), made)
-            engine.end()
             print("going back: yes")
 
 
