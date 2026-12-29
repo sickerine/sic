@@ -1,0 +1,273 @@
+namespace sic.rank
+
+// Offline only. No changes to stored data. Each key has one list shared by four offsets.
+@derive(std.Json)
+priv struct Probe {
+    text: str
+    left: str
+    prefix: str
+    offset: u64
+    covered: bool
+}
+
+@derive(Copy)
+priv struct Witness {
+    doc: u32
+    costs: [u64; 4]
+}
+
+priv struct Shortlist {
+    rows: Vec<Witness> = []
+    docs: Vec<u32> = []
+    omitted: [u64; 4] = [21; 4]
+}
+
+priv fn cheapest(places: [sic.index.Position], start: u64) -> u64 {
+    let t = Term { first: start, size: 1, start, end: start + 1, quoted: false }
+    let best = 10u64
+    for place in places { best = std.num.min(best, position_cost(t, place.at.to_u64())) }
+    best
+}
+
+priv fn occurrences_of(s: sic.index.Snapshot, p: sic.index.Postings, w: sic.index.Window, bits: [u64]) -> Vec<Vec<sic.index.Position>> {
+    let numbers = row_numbers(bits)
+    let out = Vec.filled<Vec<sic.index.Position>>(row_count(bits), [])
+    p.filtered(s, w, bits) { doc, _, field, at =>
+        out[row_number(numbers, bits, (doc - w.start).to_u64())].push(sic.index.Position { field, at })
+    }
+    out
+}
+
+priv fn witnesses(s: sic.index.Snapshot, probe: Probe, title: u16) -> Shortlist {
+    let x = Shortlist {}
+    if probe.left.is_empty() { return x }
+    let left = s.postings(probe.left)
+    let right = s.prefix_postings(probe.prefix, true, .Lists)
+    for i in 0..s.windows() {
+        let w = sic.index.Window.new(i)
+        let first = left.fields_bitmap(s, w, [title])
+        if row_count(first) == 0 { continue }
+        let bits = right.fields_bitmap(s, w, [title], first)
+        if row_count(bits) == 0 { continue }
+        let docs: Vec<u32> = []
+        sic.filter.push_documents(bits, w, mut docs)
+        let a = occurrences_of(s, left, w, bits)
+        let b = occurrences_of(s, right, w, bits)
+        for j in 0..docs.len() {
+            if !adjacent(a[j], b[j], 1, .None) { continue }
+            let costs: [u64; 4] = [0; 4]
+            for start in 0..4 { costs[start] = cheapest(a[j], start) + cheapest(b[j], start + 1) }
+            x.rows.push(Witness { doc: docs[j], costs })
+        }
+    }
+    // Round robin in increasing bound then document order. Charge the full
+    // 512 IDs per key across the snapshot, even if a key has fewer matches.
+    let order = Vec.filled<Vec<u64>>(4, [])
+    for start in 0..4 {
+        for cost in 0..21 {
+            for j in 0..x.rows.len() {
+                if x.rows[j].costs[start] == cost { order[start].push(j) }
+                if order[start].len() == 512 { break }
+            }
+            if order[start].len() == 512 { break }
+        }
+    }
+    let seen = Vec.filled<bool>(x.rows.len(), false)
+    for i in 0..order[0].len() {
+        for start in 0..4 {
+            let j = order[start][i]
+            if seen[j] || x.docs.len() == 512 { continue }
+            x.docs.push(x.rows[j].doc)
+            seen[j] = true
+        }
+    }
+    x.docs.sort()
+    for j in 0..x.rows.len() {
+        if seen[j] { continue }
+        for start in 0..4 { x.omitted[start] = std.num.min(x.omitted[start], x.rows[j].costs[start]) }
+    }
+    x
+}
+
+priv fn cutoff_position(a: Answer, k: u64) -> u64 {
+    if a.degraded || a.hits.len() != k { return std.u64.MAX }
+    let first = ["words", "typo", "proximity", "attributeRank"]
+    let details = a.hits[k - 1].details
+    let i = 0u64
+    for d in details {
+        if d.rule == "wordPosition" && i == 4 { return d.maximum - d.rank }
+        if i >= 4 || d.rule != first[i] || d.rank != d.maximum { break }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+priv fn run_on(source: Reader<Plain>, settings: Settings, q: Query, filter: Option<sic.filter.Finder>) -> Answer {
+    if filter is .Some(f) {
+        let only: Only<Reader<Plain>> = Only { all: source, disk: source.snapshot, only: f.clone(), alone: true }
+        return search(only, settings, q)
+    }
+    search(source, settings, q)
+}
+
+@derive(std.Json)
+priv struct Trial {
+    k: u64
+    filtered: bool
+    total: u64 = 0
+    position: u64 = 0
+    candidate: u64 = 0
+    proved: bool = false
+    same: bool = true
+    normal: Vec<u64> = []
+    proposed: Vec<u64> = []
+    rows: Vec<u64> = []
+    blocks: Vec<u64> = []
+}
+
+priv fn measure(source: Reader<Plain>, settings: Settings, q: Query, filter: Option<sic.filter.Finder>, x: Shortlist, probe: Probe,
+    attempt: bool, mut trial: Trial) -> Answer fails { sic.index.Error } {
+    let begin = std.perf.now_ns()
+    let s: view sic.index.Snapshot = source.snapshot
+    let a = Answer {}
+    let proved = false
+    if attempt && probe.covered {
+        let docs = x.docs.clone()
+        if filter is .Some(f) { f.keep(s, mut docs) }
+        a = run_on(source, settings, q, .Some(sic.filter.Finder.of(s, docs)))
+        trial.candidate = cutoff_position(a, q.limit)
+        proved = trial.candidate < x.omitted[probe.offset] || trial.candidate != std.u64.MAX && x.omitted[probe.offset] == 21
+        if proved {
+            let count = Query { q: q.q.clone(), limit: 0 }
+            a.total = run_on(source, settings, count, filter).total
+        }
+    }
+    if !proved { a = run_on(source, settings, q, filter) }
+    // Include fetching the hits and serializing the ranking response.
+    let bytes = std.json.encode<Answer>(a).len()
+    for h in a.hits { bytes += (s.document(h.doc)? ?? "").len() }
+    let ns = std.perf.now_ns() - begin
+    if attempt { trial.proposed.push(ns); trial.proved = proved } else { trial.normal.push(ns) }
+    if bytes == 0 || a.degraded { trial.same = false }
+    a
+}
+
+// Literal rows then passing the test then kept then omitted but no dearer
+// than the true last hit. Finally the ordinary rows reopened on fallback.
+priv fn footprint(s: sic.index.Snapshot, parsed: Parsed, x: Shortlist, offset: u64, filter: Option<sic.filter.Finder>, mut t: Trial) {
+    let words: Vec<sic.index.Postings> = []
+    for part in parsed.parts {
+        let word = part.words[0]
+        words.push(if part.prefix { s.prefix_postings(word, true, .Lists) } else { s.postings(word) })
+    }
+    let room = sic.filter.Room.new()
+    let sets: Vec<Set<(u64, u64)>> = []
+    for _ in 0..5 { sets.push(Set.new<(u64, u64)>()) }
+    t.rows = Vec.filled<u64>(5, 0)
+    let (j, k) = (0u64, 0u64)
+    for i in 0..s.windows() {
+        if words.is_empty() { break }
+        let w = sic.index.Window.new(i)
+        let bits = words[0].bitmap(s, w)
+        if filter is .Some(f) {
+            let keep = Vec.new<u64>()
+            if !f.find(s, w, mut room, mut keep) { continue }
+            for h in 0..bits.len() { bits[h] &= keep[h] }
+        }
+        for m in 1..words.len() {
+            if row_count(bits) == 0 { break }
+            let keep = words[m].bitmap(s, w)
+            for h in 0..bits.len() { bits[h] &= keep[h] }
+        }
+        if row_count(bits) == 0 { continue }
+        let docs: Vec<u32> = []
+        sic.filter.push_documents(bits, w, mut docs)
+        let flags = Vec.filled<u8>(65536, 0)
+        for doc in docs {
+            while j < x.rows.len() && x.rows[j].doc < doc { j += 1 }
+            while k < x.docs.len() && x.docs[k] < doc { k += 1 }
+            let mask = if t.proved { 1u8 } else { 17u8 }
+            if j < x.rows.len() && x.rows[j].doc == doc {
+                mask |= 2
+                if k < x.docs.len() && x.docs[k] == doc { mask |= 4 }
+                else if x.rows[j].costs[offset] <= t.position { mask |= 8 }
+            }
+            flags[(doc - w.start).to_u64()] = mask
+            for h in 0..5 { if mask & (1u8 << h.to_u8()) != 0 { t.rows[h] += 1 } }
+        }
+        for p in words {
+            p.position_groups(s, w, bits) { doc, piece, at =>
+                let mask = flags[(doc - w.start).to_u64()]
+                for h in 0..5 { if mask & (1u8 << h.to_u8()) != 0 { let _ = sets[h].insert((piece, at)) } }
+            }
+        }
+    }
+    t.blocks = [group.len() for group in sets]
+}
+
+priv fn usable(p: Parsed, probe: Probe) -> bool {
+    if probe.left.is_empty() || probe.offset >= 4 || probe.offset + 1 >= p.parts.len() || !p.negatives.is_empty() { return false }
+    for i in 0..p.parts.len() {
+        let part = p.parts[i]
+        if part.quoted || part.words.len() != 1 || part.start != i { return false }
+    }
+    p.parts[probe.offset].words[0] == probe.left && p.parts[probe.offset + 1].words[0].starts_with(probe.prefix)
+}
+
+priv fn replay(dir: str, probes: [Probe]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, sic.index.Error } {
+    let store = sic.index.Store.open(dir)?
+    defer sic.index.Store.close(move store)
+    let s = store.snapshot()?
+    defer sic.index.Snapshot.close(move s)
+    let settings = Settings.of(s)
+    settings.maximum = s.len()
+    let splitter = settings.splitter()
+    let columns = Plain {}
+    let source: Reader<Plain> = Reader { snapshot: s, tokenizer: splitter, columns }
+    let .Some(title) = s.field("title") else { return }
+    if settings.fields.is_empty() || settings.fields[0] != title || settings.weight(0) != 0 || settings.fields.len() > 1 && settings.weight(1) == 0 { return }
+    let rules = sic.filter.Rules.read("[\"publication_year\"]")?
+    let .Some(condition) = sic.filter.Filter.read("\"publication_year >= 2020\"", sic.filter.Features {})? else { return }
+    let recent = condition.prepare(s, rules)?
+    for n in 0..probes.len {
+        let probe = probes[n].clone()
+        let parsed = parse(splitter, Query { q: probe.text.clone() }, settings)
+        if !usable(parsed, probe) { probe.covered = false; probe.left = ""; probe.offset = 0 }
+        let x = witnesses(s, probe, title)
+        for filtered in [false, true] {
+            let filter: Option<sic.filter.Finder> = if filtered { .Some(recent.clone()) } else { .None }
+            for k in [10u64, 20u64] {
+                let q = Query { q: probe.text.clone(), limit: k }
+                let t = Trial { k, filtered }
+                for round in 0..5 {
+                    let alternate = (round + n) & 1 == 1
+                    let a = measure(source, settings, q, filter, x, probe, alternate, mut t)?
+                    let b = measure(source, settings, q, filter, x, probe, !alternate, mut t)?
+                    if std.json.encode<Answer>(a) != std.json.encode<Answer>(b) { t.same = false }
+                    let answer = if alternate { b } else { a }
+                    t.position = cutoff_position(answer, k)
+                    t.total = answer.total
+                }
+                footprint(s, parsed, x, probe.offset, filter, mut t)
+                std.sys.Stdio.write_out("$n\t${s.len()}\t${s.segments()}\t${probe.covered}\t${x.rows.len()}\t${x.omitted[probe.offset]}\t${std.json.encode<Trial>(t)}\n")?
+            }
+        }
+    }
+}
+
+/// Read a private snapshot copy and a JSON array of probes.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.len() != 2 { return 2 }
+        try {
+            let probes = std.json.decode<Vec<Probe>>(std.text.from_utf8_lossy(std.sys.Fs.read(a[1])?))?
+            replay(a[0], probes)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid input"); 1 }
+            sic.index.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+        }
+    }
+}
