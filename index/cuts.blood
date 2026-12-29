@@ -1,0 +1,268 @@
+namespace sic.index
+
+// Where a word is best cut in two, for a search that found pages missing. Every step asks at once for all that it reads. What can't
+// change the answer is left out: the positions of a cut that's behind for certain, and where fields end unless the halves are neighbours.
+
+// Two halves in a segment.
+@derive(Copy)
+struct Halves { piece: u64, left: List, right: List }
+
+// A place of the right half right after the left one, though maybe that's in the field before.
+@derive(Copy)
+struct Beside { piece: u64, row: u32, at: u32 }
+
+struct Cut {
+    at: u64
+    parts: Vec<Halves> = []
+    // It goes on from this row of this part.
+    part: u64 = 0
+    row: u32 = 0
+    // At most so many rows with both halves are still to be found.
+    left: u64 = 0
+    // Rows gone through of the rarer halves.
+    gone: u64 = 0
+    // The rows with neighbours, those of them that are checked, and in how many the neighbours are in one field.
+    found: u64 = 0
+    checked: u64 = 0
+    sure: u64 = 0
+    near: Vec<Beside> = []
+    seen: u64 = 0
+}
+
+// The next step goes through at most so many times `Snapshot.many` rows of a cut, however long its lists are. What a step asks for and
+// what's kept of it stays the same in an index of any size.
+priv const MOST_MORE: u64 = 16
+
+fn Halves.rarer(h: Halves) -> u64 { std.num.min(h.left.df, h.right.df) }
+
+fn Cut.maybe(c: Cut) -> u64 { c.sure + c.found - c.checked }
+fn Cut.most(c: Cut) -> u64 { c.maybe() + c.left }
+
+// The rows to go through next, with about so many of the rarer half: (part, first, end).
+fn Cut.next(mut c: Cut, s: Snapshot, rows: u64) -> Vec<(u64, u32, u32)> {
+    let out: Vec<(u64, u32, u32)> = []
+    let want = std.num.max(rows, 1)
+    while want > 0 && c.part < c.parts.len() {
+        let h = c.parts[c.part]
+        let docs = s.segment(h.piece).docs
+        let rest = (docs - c.row).to_u64()
+        let some = std.num.max(1, h.rarer() * rest / docs.to_u64())
+        if some <= want {
+            out.push((c.part, c.row, docs))
+            want -= some
+            c.part += 1
+            c.row = 0
+        } else {
+            let end = c.row + (rest * want / some + 1).to_u32()
+            out.push((c.part, c.row, end))
+            c.row = end
+            want = 0
+        }
+    }
+    out
+}
+
+fn Snapshot.cut_at(s: Snapshot, word: str, at: u64) -> Cut {
+    let c = Cut { at }
+    for piece in 0..s.segments() {
+        let d = s.segment(piece).dictionary()
+        let .Some(left) = d.find(word[0..at]) else { continue }
+        let .Some(right) = d.find(word[at..word.len()]) else { continue }
+        c.parts.push(Halves { piece, left, right })
+    }
+    c.left = c.rest(s)
+    c
+}
+
+// Go on with these cuts, each for about so many rows of its rarer half. First the disk is asked for the rows of all, then for their positions.
+fn Snapshot.go_on(s: Snapshot, mut cuts: Vec<Cut>, which: [(u64, u64)], stop: () -> bool) -> bool {
+    let work: Vec<(u64, u64, u32, u32)> = []
+    for (i, rows) in which { for (part, from, end) in cuts[i].next(s, rows) { work.push((i, part, from, end)) } }
+    let asked = Vec.filled<Vec<(u64, u64)>>(s.segments(), [])
+    for (i, part, from, end) in work {
+        if stop() { return false }
+        let h = cuts[i].parts[part]
+        let b = s.segment(h.piece).words()
+        let (few, many) = if h.left.df < h.right.df { (h.left, h.right) } else { (h.right, h.left) }
+        if few.df > POSTING_BLOCK {
+            let first = few.jump(b, 0, from)
+            if first == few.blocks() { continue }
+            let last = std.num.min(few.jump(b, first, end - 1), few.blocks() - 1)
+            asked[h.piece].push((few.block_bytes(b, first).0, few.block_bytes(b, last).1))
+        }
+        if many.df <= POSTING_BLOCK { continue }
+        if few.df > s.many {
+            // Looking for the blocks would wait for the rarer rows. Most have one.
+            let first = many.jump(b, 0, from)
+            if first == many.blocks() { continue }
+            let last = std.num.min(many.jump(b, first, end - 1), many.blocks() - 1)
+            asked[h.piece].push((many.block_bytes(b, first).0, many.block_bytes(b, last).1))
+        } else { many.near(b, few, from, end) { block => asked[h.piece].push(many.block_bytes(b, block)) } }
+    }
+    s.expect_all(mut asked)
+    let common: Vec<Vec<u32>> = []
+    for (i, part, from, end) in work {
+        let h = cuts[i].parts[part]
+        let seg = s.segment(h.piece)
+        let b = seg.words()
+        let rows: Vec<u32> = []
+        let seen = [std.u64.MAX, std.u64.MAX]
+        seg.common(h.left.cursor(h.piece), h.right.cursor(h.piece), from) { x, y =>
+            let row = x.ids[x.index]
+            if row >= end { return false }
+            if rows.len() % 4096 == 4095 && stop() { return false }
+            rows.push(row)
+            for (k, block, list) in [(0u64, x.block, x.c.list), (1, y.block, y.c.list)] {
+                if block == seen[k] { continue }
+                seen[k] = block
+                asked[h.piece].push(list.block_places(b, block - 1))
+            }
+            true
+        }
+        if stop() { return false }
+        common.push(move rows)
+    }
+    s.expect_all(mut asked)
+    let steps: Vec<u32> = []
+    for k in 0..work.len() {
+        let (i, part, _, end) = work[k]
+        let h = cuts[i].parts[part]
+        let seg = s.segment(h.piece)
+        let b = seg.words()
+        let x = BlockRows { c: h.left.cursor(h.piece) }
+        let y = BlockRows { c: h.right.cursor(h.piece) }
+        for n in 0..common[k].len() {
+            if n % 1024 == 1023 && stop() { return false }
+            let row = common[k][n]
+            if !x.seek(b, row) || !y.seek(b, row) { break }
+            x.pick(b)
+            y.pick(b)
+            steps.clear()
+            x.c.combined(b) { at => steps.push(at) }
+            let j = 0u64
+            let any = false
+            y.c.combined(b) { at =>
+                while j < steps.len() && steps[j] + 1 < at { j += 1 }
+                if j < steps.len() && steps[j] + 1 == at {
+                    cuts[i].near.push(Beside { piece: h.piece, row, at })
+                    any = true
+                }
+            }
+            if any { cuts[i].found += 1 }
+        }
+        cuts[i].gone += h.rarer() * (end - work[k].2).to_u64() / seg.docs.to_u64()
+    }
+    for (i, _) in which {
+        cuts[i].left = cuts[i].rest(s)
+        // Neighbours found over many steps aren't all kept.
+        while cuts[i].found - cuts[i].checked > s.many * MOST_MORE { if !s.check(mut cuts[i], s.many, stop) { return false } }
+    }
+    true
+}
+
+// An upper bound, whatever the rows gone through had.
+priv fn Cut.rest(c: Cut, s: Snapshot) -> u64 {
+    let n = 0u64
+    for k in c.part..c.parts.len() {
+        let h = c.parts[k]
+        n += if k == c.part { std.num.min(h.rarer(), (s.segment(h.piece).docs - c.row).to_u64()) } else { h.rarer() }
+    }
+    n
+}
+
+// Look in which of so many more rows the neighbours are in one field, or of the first of them.
+fn Snapshot.check(s: Snapshot, mut c: Cut, rows: u64, stop: () -> bool) -> bool {
+    let rows = std.num.min(rows, s.many)
+    let (end, n) = (c.seen, 0u64)
+    let docs: Vec<u32> = []
+    while end < c.near.len() {
+        let x = c.near[end]
+        if end == c.seen || c.near[end - 1].row != x.row || c.near[end - 1].piece != x.piece {
+            if n == rows { break }
+            n += 1
+            docs.push(s.segment(x.piece).global(x.row))
+        }
+        end += 1
+    }
+    s.expect_ends(docs)
+    let last: Option<(u64, u32)> = .None
+    for k in c.seen..end {
+        if k % 64 == 63 && stop() { return false }
+        let x = c.near[k]
+        if last is .Some((piece, row)) && piece == x.piece && row == x.row { continue }
+        if s.segment(x.piece).field_bounds(x.row, x.at).0 == x.at { continue }
+        last = .Some((x.piece, x.row))
+        c.sure += 1
+    }
+    c.checked += n
+    c.seen = end
+    // Those that are checked are dropped once they are half of all, so that each is moved about once.
+    if end * 2 >= c.near.len() {
+        c.near = c.near[end..c.near.len()].to_vec()
+        c.seen = 0
+    }
+    true
+}
+
+/// The cut of a word that has its halves next to each other in a field of the most live documents, the first of several, or 0 if none
+/// has. It's also 0 if that's `original`, where two typed words were joined. It's for a search that found pages missing before. None once
+/// stop says so.
+pub fn Snapshot.widest_cut(s: Snapshot, word: str, original: u64, stop: () -> bool) -> Option<u64> {
+    let cuts: Vec<Cut> = []
+    for at in 1..word.len() {
+        if !word.is_char_boundary(at) { continue }
+        if stop() { return .None }
+        let c = s.cut_at(word, at)
+        if c.left != 0 { cuts.push(move c) }
+    }
+    // Mostly no other cut has a document, and then nothing is read of the original one, whose halves are often in very many.
+    let others: Vec<u64> = [i for i in 0..cuts.len() if cuts[i].at != original]
+    if others.is_empty() { return .Some(0) }
+    // The largest mostly has to beat what the others have, which takes few of its rows. The first ones tell about how many.
+    let largest = others[0]
+    for i in others { if cuts[i].left > cuts[largest].left { largest = i } }
+    if !s.go_on(mut cuts, [(i, if i == largest && others.len() == cuts.len() { s.many / MOST_MORE } else { s.many }) for i in others], stop) { return .None }
+    loop {
+        if stop() { return .None }
+        if !others.any({ i => cuts[i].most() != 0 }) { return .Some(0) }
+        if others.len() != cuts.len() && !cuts.any({ c => c.sure != 0 }) {
+            // The same if they are only neighbours from one field to the next. That takes less than the first rows of the original one.
+            let doubted = others.find({ i => cuts[i].checked < cuts[i].found })
+            if doubted is .Some(i) {
+                let rows = std.num.max(cuts[i].checked, 16)
+                if !s.check(mut cuts[i], rows, stop) { return .None }
+                continue
+            }
+        }
+        // Cuts are in order, so of several with as many this is the first.
+        let best = 0u64
+        for i in 1..cuts.len() { if cuts[i].most() > cuts[best].most() { best = i } }
+        // With so many it can't lose any more.
+        let enough = 1u64
+        for i in 0..cuts.len() {
+            if i != best { enough = std.num.max(enough, cuts[i].most() + if i < best { 1u64 } else { 0 }) }
+        }
+        if cuts[best].sure >= enough { return .Some(if cuts[best].at == original { 0 } else { cuts[best].at }) }
+        if cuts[best].maybe() >= enough || cuts[best].left == 0 {
+            // Some more, since a few turn out to be in two fields.
+            let need = enough - cuts[best].sure
+            if !s.check(mut cuts[best], need + need / 8 + 8, stop) { return .None }
+            continue
+        }
+        // Finish the smaller ones that may still win, and the original one or else the largest only as far as it has to be.
+        let lead = 0u64
+        for c in cuts { lead = std.num.max(lead, c.maybe()) }
+        let open: Vec<u64> = [i for i in 0..cuts.len() if cuts[i].left != 0 && cuts[i].most() > lead]
+        let which: Vec<(u64, u64)> = []
+        if open.len() > 1 {
+            largest = open[0]
+            for i in open { if cuts[largest].at != original && (cuts[i].at == original || cuts[i].left > cuts[largest].left) { largest = i } }
+            for i in open { if i != largest { which.push((i, s.many * MOST_MORE)) } }
+        } else {
+            let c: view Cut = cuts[best]
+            let need = (enough - c.maybe()).saturating_mul(c.gone + 1) / (c.found + 1)
+            which.push((best, std.num.min(std.num.max(need + need / 4, s.many / MOST_MORE), s.many * MOST_MORE)))
+        }
+        if !s.go_on(mut cuts, which, stop) { return .None }
+    }
+}
