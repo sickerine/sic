@@ -480,7 +480,7 @@ rows removed since it was written. Each segment with removals has a bit per row.
 directory entry are synced before either the manifest or the log can name it. See [removed.blood](removed.blood).
 
 One number says how all files of a folder are written, `FORMAT` in [manifest.blood](manifest.blood). It goes up with every
-change to a file that the version before can't read, and is in the file `VERSION`, in the title of the log and in the checksum of a
+change to a file that the version before can't read, and is in the file `VERSION`, in the title of the log and in each
 manifest. A folder, a snapshot or an index with another number isn't opened, and the documents have to be loaded again. The
 titles within the files only tell what kind they are: a segment ends in `SIC.S9.6`, or in `SIC.N9.6` if its keys are numbers.
 
