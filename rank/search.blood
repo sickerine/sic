@@ -696,10 +696,14 @@ fn slowly<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pars
 
 /// The search that reads every document that matches. Once time is up it reads none, and looking up each spelling would take long for
 /// nothing: with a single letter at the end there can be hundreds of thousands.
-fn last_resort<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64) -> Search {
-    let hurry = Source.disk(s).is_some() && !rules(settings, q, parsed.parts.is_empty()).is_empty()
+fn last_resort<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, facets: bool = false) -> Search {
+    let hurry = Source.disk(s).is_some() && !rules(settings, q, parsed.parts.is_empty()).is_empty() && (!facets || q.breaks_off())
     from_plan(s, settings, q, capacity, if hurry && settings.over(start) { skeleton(parsed, true) } else { prepared(s, settings, parsed, Plan {}) }, start, hurry)
 }
+
+/// Whether reading documents ends for good once time is up, also for facets. Distinct values are then found by sets, and with a threshold
+/// only what's ranked counts. Otherwise all that match still have to be read.
+fn Query.breaks_off(q: Query) -> bool { q.distinct.is_some() || (q.threshold ?? 0.0) > 0.0 }
 
 /// The answer if there's a way to it that doesn't read the words of everything that matches.
 fn ready<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, mut given: Given, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Option<Answer> {
@@ -773,7 +777,7 @@ fn reached<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Par
         let both: Only<S> = Only { all: s, disk, only: sic.filter.Finder.of(disk, ids) }
         ids.truncate(sure)
         // The page is ranked with those that fall short, as they were here.
-        let seen = from_plan(unsure, settings, q, capacity, prepared(unsure, settings, parsed, Plan {}), start).collect(unsure, settings, q, true) { _, some => for d in some { ids.push(d) } }
+        let seen = last_resort(unsure, settings, q, parsed, capacity, start, true).collect(unsure, settings, q, true) { _, some => for d in some { ids.push(d) } }
         if seen.degraded { return .None }
         let once = q.clone()
         once.page = .None
@@ -1119,6 +1123,9 @@ fn matching_most<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parse
     matching_kept(s, settings, q, parsed, start, emit)
 }
 
+/// How many documents have to have the first word for a page to be looked for before everything that matches.
+const WORTH_A_PAGE: u64 = 1024
+
 fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, start: u64,
     emit: (sic.index.Window, [u32]) -> ()) -> (Answer, Option<sic.filter.Finder>) {
     if reached(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(only))) { return (answer, .Some(only)) }
@@ -1148,13 +1155,31 @@ fn matching_kept<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parse
     if by_column(s, settings, q, parsed, 4096, start, true, mut Given {}) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if one_of_each(s, settings, q, parsed, 4096, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
     if run_out(s, settings, q, parsed, start, true) is .Some((answer, .Some(all))) { return (answer, .Some(all)) }
-    if q.threshold.is_none() && q.distinct.is_none() && (fast_order(settings, q, parsed, true).is_empty() || parsed.intricate(s, settings, q)) && Source.disk(s) is .Some(disk) {
-        let windows = found(s, disk, settings, q, parsed, start)
-        let all = sic.filter.Finder.among(disk, windows)
-        // Without a page there's nothing to rank.
-        if Page.new(s, q, settings.maximum).limit == 0 { return (Answer { total: std.num.min(count_of(windows), settings.maximum) }, .Some(all)) }
-        let some: Only<S> = Only { all: s, disk, only: all.clone() }
-        return (run_words(some, settings, q, parsed, 4096, start, nobody), .Some(all))
+    let fast = !fast_order(settings, q, parsed, true).is_empty() && !parsed.intricate(s, settings, q)
+    if q.threshold.is_none() && q.distinct.is_none() && (!fast || (q.strategy == "last" && parsed.parts.len() > 1)) && Source.disk(s) is .Some(disk) {
+        let page = Page.new(s, q, settings.maximum)
+        // What matches is settled by few of the words if the last ones may be missing, and a page that is full early leaves out most of the
+        // others. One that isn't has to go through all of them, and then they're counted on the way.
+        let early: Option<Answer> = .None
+        // With few documents that have the first word everything is soon gone through, and looking for a page before that doubles the work.
+        if fast && page.limit != 0 && disk.reaches(parsed.parts[0].words[0], WORTH_A_PAGE) {
+            let less = settings.clone()
+            less.maximum = page.offset + page.limit
+            early = bucketed(s, less, q, parsed, 4096, start, false, mut .None, mut Given {}, nobody, true)
+        }
+        if !fast || page.limit == 0 || early.is_some() {
+            let windows = found(s, disk, settings, q, parsed, start)
+            let all = sic.filter.Finder.among(disk, windows)
+            let total = std.num.min(count_of(windows), settings.maximum)
+            // Without a page there's nothing to rank.
+            if page.limit == 0 { return (Answer { total }, .Some(all)) }
+            if early is .Some(answer) {
+                answer.total = total
+                return (answer, .Some(all))
+            }
+            let some: Only<S> = Only { all: s, disk, only: all.clone() }
+            return (run_words(some, settings, q, parsed, 4096, start, nobody), .Some(all))
+        }
     }
     if given.sure.is_none() { return (matching_words(s, settings, q, parsed, start, emit), .None) }
     // What's been emitted can't be taken back.
@@ -1178,7 +1203,7 @@ fn matching_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, pars
         let p = prepared(s, settings, parsed, Plan {}, true)
         if p.loose(settings) || (parsed.uses_synonyms(settings) && !p.simple_synonyms(settings, q)) {
             if level_job(s, disk, settings, q, parsed, 4096, start, false, .Some(move p)) is .Some(job) && job.outright(s, disk, settings, q, true, emit) is .Some(answer) { return answer }
-            return from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start).collect(s, settings, q, true, emit)
+            return last_resort(s, settings, q, parsed, 4096, start, true).collect(s, settings, q, true, emit)
         }
         let job = bucket_plan(s, disk, settings, q, move p, order, 4096, start)
         // The bitmap pass emits all windows before it can decline ranking.
@@ -1190,7 +1215,7 @@ fn matching_words<S: ?Discard + Source>(s: S, settings: Settings, q: Query, pars
         if search.buckets(s, disk, settings, q, true, mut given, nobody, emit, false, together) is .Some(answer) { return answer }
         return given.join(settings, q, levelled(s, settings, q, parsed, 4096, start) ?? last_resort(s, settings, q, parsed, 4096, start).execute(s, settings, q))
     }
-    let job = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), start)
+    let job = last_resort(s, settings, q, parsed, 4096, start, true)
     if job.independent(settings, q) {
         for w in 0..Source.windows(s) { emit(sic.index.Window.new(w), job.ids(s, w)) }
         return job.execute(s, settings, q)
@@ -1247,7 +1272,9 @@ fn Search.evaluate_all<S: ?Discard + Source>(job: Search, s: S, settings: Settin
 }
 
 fn Search.collect<S: ?Discard + Source>(job: Search, s: S, settings: Settings, q: Query, facets: bool, emit: (sic.index.Window, [u32]) -> ()) -> Answer {
-    if Source.disk(s) is .Some(disk) && Source.windows(s) != 0 && job.opened.is_none() {
+    // The lists aren't needed if nothing is read any more.
+    let done = settings.over(job.start) && !job.order.is_empty() && q.breaks_off()
+    if !done && Source.disk(s) is .Some(disk) && Source.windows(s) != 0 && job.opened.is_none() {
         let open = job.clone()
         open.look_up(disk)
         if open.opened.is_some() { return open.collect(s, settings, q, facets, emit) }
