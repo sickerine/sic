@@ -437,6 +437,10 @@ priv fn Postings.chosen(p: Postings, s: Snapshot, w: Window, bits: [u64], counte
     }
 }
 
+// The most records to read for a window, and about how many bytes of rows in lists take as long to go through as one of them.
+priv const MOST_RECORDS: u64 = 64
+priv const RECORD_ROWS: u64 = 10240
+
 // For a selection of at most `most` in each window, read the matching records instead of
 // opening thousands of lists, unless that's done already and they're short. The literal and unsummarized pieces still use their lists.
 priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64], most: u64,
@@ -456,9 +460,11 @@ priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u
     for i in 0..n {
         mask[i] &= bits[i]
         hits += mask[i].popcount()
-        if hits > 16 * windows { return false }
+        if hits > MOST_RECORDS * windows { return false }
     }
     if hits == 0 { return true }
+    // More than a few only pay if they cost less than what these windows have of the lists.
+    if hits > 16 * windows && (!p.long(s) || hits * RECORD_ROWS * s.windows() > s.beginning(p.prefix).1 * windows) { return false }
     // Reading one record costs about as much as going through this many rows of open lists, and opening the lists about three times that again.
     if p.long(s) && hits * 65536 > p.df() * if ready { 1u64 } else { 4u64 } { return false }
     // The lists have to be gone through again for each window, so a few long records are worth more bytes the longer the lists are.
@@ -1072,6 +1078,43 @@ pub fn Postings.first_bitmap(p: Postings, s: Snapshot, w: Window, field: Option<
     p.matching(s, w, field, .Some(last), single, bits)
 }
 
+/// Adds the documents among `bits` with a match no later in a field than each of the limits, which go up, to the bits for that limit.
+/// Leaves the cursor unchanged.
+pub fn Postings.earliest(p: Postings, s: Snapshot, w: Window, limits: [u16], bits: [u64], mut out: Vec<Vec<u64>>) requires limits.len != 0 && out.len() == limits.len {
+    let base = w.start.to_u64()
+    let steps = Steps {}
+    p.scan(s, w.start, std.num.min(END_DOC, w.end), true, base, bits) { c, segment =>
+        let (place, first) = (FieldPosition {}, std.u16.MAX)
+        steps.combined(c, segment) { value =>
+            if first > limits[0] {
+                let at = place.locate(segment, c.row, value, false)
+                if at < first { first = at }
+            }
+        }
+        let bit = c.doc - base
+        for i in 0..limits.len { if first <= limits[i] { out[i][bit >> 6] |= 1u64 << (bit & 63) } }
+    }
+}
+
+// Whether it pays to look at every row of a word's long lists for those in the first field: with few rows asked for it doesn't.
+priv fn Postings.by_blocks(p: Postings, s: Snapshot, start: u32, end: u64, field: u16, bits: [u64]) -> bool {
+    if p.pages { return false }
+    if bits.len != 0 {
+        let some = 0u64
+        for word in bits { some += word.popcount() }
+        if 8 * some < end - start.to_u64() { return false }
+    }
+    let lists = p.covering(s, start, end)
+    if lists.is_empty() { return false }
+    let (piece, segment, any) = (lists[0].piece, s.segment(lists[0].piece), false)
+    for c in lists {
+        if c.piece != piece { piece = c.piece; segment = s.segment(piece) }
+        if segment.layout.field != field { return false }
+        if !segment.layout.single && c.list.dense_in(segment) { any = true }
+    }
+    any
+}
+
 priv fn Postings.matching(p: Postings, s: Snapshot, w: Window, field: Option<u16>, limit: Option<u16>, single: bool, bits: [u64] = []) -> Vec<u64> {
     let base = w.start.to_u64()
     let end = std.num.min(END_DOC, w.end)
@@ -1087,6 +1130,18 @@ priv fn Postings.matching(p: Postings, s: Snapshot, w: Window, field: Option<u16
         if bits.len() != 0 && !p.summaries.is_empty() {
             for i in 0..result.len() { result[i] &= bits[i] }
         }
+    }
+    if field is .Some(first) && stored && p.by_blocks(s, w.start, end, first, bits) {
+        if s.ahead().cold { p.expect_places(s, w.start, end, base, bits) }
+        let (rows, places): ([u32; 128], [u32; 128]) = ([0; 128], [0; 128])
+        let _ = p.lists_in(s, w.start, end, { => false }) { c, x =>
+            if !x.segment.layout.single && c.list.dense_in(x.segment) { c.list.leading(x, base, bits, mut rows, mut places, mut result); return }
+            let cursor = c.list.cursor(c.piece, c.tag)
+            cursor.scan(x, base, bits, [], mut rows) { c, segment =>
+                if segment.layout.single || c.leading(segment).is_some() { result[(c.doc - base) >> 6] |= 1u64 << ((c.doc - base) & 63) }
+            }
+        }
+        return result
     }
     p.scan(s, w.start, end, !stored, base, bits) { c, segment =>
         let bit = c.doc - base

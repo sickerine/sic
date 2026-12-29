@@ -70,9 +70,10 @@ fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
 
 // When words and typo come first, a full bucket of unedited matches
 // determines both the page and the capped total before any split or edit. If only the synonyms are in the way, `known` gets the plan.
-fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, apart: bool, mut known: Option<Plan>, mut given: Given, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>) -> Option<Answer> {
+fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, apart: bool, mut known: Option<Plan>, mut given: Given, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>, early: bool = false) -> Option<Answer> {
     let order = fast_order(settings, q, parsed, true, true)
     let .Some(disk) = Source.disk(s) else { return .None }
+    if early && (order.is_empty() || parsed.uses_synonyms(settings) || parsed.parts.len() < 2) { return .None }
     if order.is_empty() {
         if apart { return .None }
         let .Some((job, together)) = reordered(s, disk, settings, q, parsed, capacity, start) else { return .None }
@@ -93,9 +94,13 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
         let counts = Counts {}
         let seen = Intersections {}
         let all = q.strategy == "all"
+        let count_rest = all && k != 0 && k < settings.maximum && settings.maximum <= capacity && p.count > 1 &&
+            !apart && q.fields.is_none() && !settings.typos && !settings.prefix && !settings.by_attribute &&
+            order.view_of() == ["typo", "proximity", "attributeRank", "wordPosition", "exactness", "exactWords"] && Source.selection(s) is .All
         if settings.over(start) || (!all && q.strategy != "last") ||
-            !p.settled(s, disk, settings, k, start, mut counts, mut seen, capacity, all, q.fields, q.again) {
+            !p.settled(s, disk, settings, k, start, mut counts, mut seen, capacity, all, count_rest, q.fields, q.again) {
             if settings.cutoff_ms.is_some() && !seen.full.ids.is_empty() { seen.known.push((0, std.mem.replace(mut seen.full.ids, []))) }
+            if early { return .None }
             // Every path starts with the first word. Unless that alone reaches the cap, all of its spellings
             // have to be counted, and then the walk below is faster. So it is where all words are needed without a filter.
             if p.count > 1 && k != 0 && 2 * k <= capacity && q.fields.is_none() && !settings.by_attribute && !settings.over(start) &&
@@ -393,7 +398,7 @@ priv fn Plan.rows_until(p: Plan, slot: u64, disk: sic.index.Snapshot, w: sic.ind
 // each joined term allows at most one edit in addition to its join cost.
 // With trailing drops, the first word can fill the capped total on
 // its own. With every word required, only the intersection counts.
-fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut counts: Counts, mut seen: Intersections, capacity: u64, all: bool, fields: Option<Vec<u16>> = .None, again: bool = false) -> bool {
+fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapshot, settings: Settings, k: u64, start: u64, mut counts: Counts, mut seen: Intersections, capacity: u64, all: bool, count_rest: bool = false, fields: Option<Vec<u16>> = .None, again: bool = false) -> bool {
     let required = if all { settings.maximum } else { k }
     let words: Vec<u64> = []
     for i in 0..p.terms.len() {
@@ -463,6 +468,8 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         // With few documents allowed there won't be enough.
         if fields.is_none() {
             if n >= 3 && total * disk.windows() / (n + 1) < settings.maximum / 4 { return false }
+            // Nor if hardly any of the first windows' documents have all words.
+            if n >= 3 && 8 * (n + 1) >= disk.windows() && 4 * seen.full.count * disk.windows() < required * (n + 1) { return false }
             continue
         }
         if seen.windows != 0 { continue }
@@ -474,7 +481,7 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
             for i in 1..count + 1 {
                 let at = i * disk.windows() / (count + 1)
                 if at == 0 || settings.over(start) { break }
-                ahead.push(p.look(s, disk, at, words, endings, mut Suffix { slot: p.extension(), windows: 1 }, fields, !all && total < settings.maximum, required != 0, all, settings.cutoff_ms.is_some() && !all) { => settings.over(start) })
+                ahead.push(p.look(s, disk, at, words, endings, mut Suffix {}, fields, !all && total < settings.maximum, required != 0, all, settings.cutoff_ms.is_some() && !all) { => settings.over(start) })
             }
         }
         let known = n + ahead.len() - next
@@ -484,6 +491,15 @@ fn Plan.settled<S: ?Discard + Source>(mut p: Plan, s: S, disk: sic.index.Snapsho
         for i in next..ahead.len() { counts += ahead[i].total; hits += counted(ahead[i].full) }
         if hits + (hits - first.1) * left / known < required { return false }
         if total < settings.maximum && counts + (counts - first.0) * left / known < settings.maximum / 4 { return false }
+    }
+    // Only a dense intersection that filled the page but fell short of the cap needs this.
+    // Joins and splits cost at least one typo, so they can add to the total but not to the page.
+    if count_rest && seen.windows == 0 && seen.full.count >= k && !settings.over(start) {
+        let more = p.clone()
+        let total = more.count_rest(s, disk, settings, start, mut counts, seen.full.ids)
+        if settings.over(start) { return false }
+        seen.total = .Some(total)
+        seen.windows = disk.windows()
     }
     seen.windows != 0
 }
@@ -608,6 +624,10 @@ fn Term.members(t: Term, ids: [u32], p: Plan, disk: sic.index.Snapshot, w: sic.i
         if !f.phrase || f.words.len() == 1 {
             // Forms are in edit order. Every bit enters at its cheapest cost.
             let hits = slots[i][..width]
+            // Most misspellings are in none of a window's documents.
+            let some = 0u64
+            for x in hits { some |= x }
+            if some == 0 { continue }
             if f.edits == 1 { for j in 0..width { result.one[j] |= hits[j] & ~result.any[j] } }
             if f.edits == 2 { for j in 0..width { result.two[j] |= hits[j] & ~result.any[j] } }
             for j in 0..width { result.any[j] |= hits[j] }
@@ -627,6 +647,16 @@ fn Term.members(t: Term, ids: [u32], p: Plan, disk: sic.index.Snapshot, w: sic.i
             }
             some[j] = bits
             found |= bits
+        }
+        if found != 0 && ids.is_empty() && !f.listed.is_empty() {
+            let matched = Vec.filled<u64>(width, 0)
+            for (k, list) in f.listed { list.narrow(disk.segment(k), w, mut some, mut matched) }
+            found = 0
+            for j in 0..width {
+                result.any[j] |= matched[j]
+                result.one[j] |= matched[j]
+                found |= some[j]
+            }
         }
         if found == 0 { continue }
         p.cursors[i].followed(disk, p.cursors[other], w.start, ids, some) { at =>
@@ -911,7 +941,7 @@ priv fn bar(buckets: [Bucket], choices: [u64; 10], spelled: [bool], together: bo
 // So many documents are looked up at a time.
 const PART: u64 = 32768
 // Once the page is full, going through so many of the rarest word in a window is less than joining the lists of all words.
-priv const RARE: u64 = 128
+const RARE: u64 = 128
 
 fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snapshot, settings: Settings, q: Query, facets: bool, mut given: Given, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>, emit: (sic.index.Window, [u32]) -> (), apart: bool = false, together: bool = false, move seen: Intersections = Intersections {}) -> Option<Answer> {
     if apart && !job.separate() { return .None }
@@ -1451,6 +1481,7 @@ fn bucket_plan<S: ?Discard + Source>(s: S, disk: sic.index.Snapshot, settings: S
     if !q.again { for c in mut p.cursors { c.forget() } }
     let _ = disk.expect_lists(p.cursors, [])
     p.list_uses()
+    p.list_pairs(disk)
     let graph = initial(s, p, settings, q)
     Search { start, plan: p, initial: graph, order: order.clone(), anchors: [], capacity }
 }

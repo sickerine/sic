@@ -4,7 +4,7 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** The format of its files may still change. To try it, take the [nightly](https://github.com/sickerine/sic/releases) with the highest number, for Linux, macOS or Docker.
+**Don't use it for real work yet.** The format of its files changes, and a new version needn't open the folder of an older one. To try it, take the [nightly](https://github.com/sickerine/sic/releases) with the highest number, for Linux, macOS or Docker.
 
 **Changing over from Meilisearch 1.60.1:** make a dump there with `POST /dumps`, and start sic with the same master key, a folder of its own and `--import-dump FILE`. It can't read Meilisearch's own files.
 Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](conformance/not-tested.md#4-where-sic-differs-on-purpose).
@@ -110,12 +110,11 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 | systems | Linux and macOS |
 | processors | Arm, or x86-64 with AVX2 |
 | to install | [built from source](CONTRIBUTING.md#build-and-run) |
-| data of an older sic | opens as it is, see below |
-| data of a newer sic | refused if its files are written differently. Nothing is changed then |
+| data of another version of sic | don't count on it: files may change with any nightly. Load your documents again |
 | checksums | of each 16 KB of the files with documents and words, compared when they're joined and before a document in them is changed, not when they're searched. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. A document that's damaged can't be updated anymore, but replaced or deleted. `fieldDistribution` still counts it then, until a change of settings makes the index anew. Not of the lists that find your own vectors |
-| after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in files without checksums, which are those of older versions of sic and the lists that find your own vectors |
+| after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in the lists that find your own vectors, which have no checksums |
 
-**A new version of sic** opens every folder that an older one wrote. It rewrites the log when it starts, but none of the files with documents and words. Those keep their form until they're joined with others, as happens anyway while documents are added, and old and new ones are searched together. So the index gets smaller bit by bit, and a large file that nothing is joined with stays as it was, unless it has its documents as plain JSON, from before the index had enough of them to learn from. That one is written again. To have all of it in the new form at once, load a dump into an empty folder. Older versions open the folder too, unless the notes of a version say otherwise. To be sure that you can go back, **copy the folder before you start a newer version**.
+**A new version of sic** needn't open the folder of an older one. For speed and size, the files may change with any nightly. Start it with an empty folder and load your documents again, or make a dump with the old version (`POST /dumps`) and start the new one with `--import-dump FILE`.
 
 ### Clients that work unchanged
 
