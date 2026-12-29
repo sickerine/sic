@@ -57,6 +57,9 @@ def breakdown(log):
 class Engine:
     """A server of its own in `folder`, listening once this returns."""
 
+    # How many seconds a start may take.
+    START = 20
+
     def __init__(self, binary, folder, *options, port=None):
         self.port = port or free_port()
         self.folder = folder
@@ -66,7 +69,7 @@ class Engine:
         command += ["--max-indexing-threads", "2", *options]
         with open(f"{folder}/log", "ab") as log:
             self.process = spawn(command, stdout=log, stderr=log)
-        until = time.monotonic() + 20
+        until = time.monotonic() + self.START
         while not self.healthy():
             if self.process.poll() is not None or time.monotonic() > until:
                 self.stop()
