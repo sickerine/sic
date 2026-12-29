@@ -36,12 +36,12 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 
 | Small and fast, 10.3 million papers | now | goal | still to go |
 |---|---:|---:|---:|
-| on disk per paper | 632 bytes | 400 bytes | 1.6× smaller |
-| a typical search | 12 ms | 3 ms | 3.9× faster |
-| a slow search³ | 77 ms | 15 ms | 5.1× faster |
-| a typical search, nothing in memory | 193 ms | 25 ms | 7.7× faster |
-| 16 clients at once | 733 a second | 5,000 a second | 6.8× more |
-| processor time to load them | 1,541 s | 700 s | 2.2× less |
+| on disk per paper | 536 bytes | 400 bytes | 1.3× smaller |
+| a typical search | 11 ms | 3 ms | 3.6× faster |
+| a slow search³ | 54 ms | 15 ms | 3.6× faster |
+| a typical search, nothing in memory | 51 ms | 25 ms | 2.1× faster |
+| 16 clients at once | 1,485 a second | 5,000 a second | 3.4× more |
+| processor time to load them⁵ | 1,056 s | 700 s | 1.5× less |
 | a typical search after deleting 1.7%⁴ | 9% slower | 10% slower at most | reached |
 | a question to `/ask` after deleting 1.7%⁴ | 14% slower | 10% slower at most | 1.04× faster |
 
@@ -49,7 +49,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 |---|---:|---:|---:|
 | papers in one index | 50 million | 465 million | 9.3× more |
 
-The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s.
+The 50 million loaded in 85 minutes with less than 2 GB of memory. Searching them isn't fast enough yet: a typical search that was asked before takes 49 ms and a slow one 375 ms, and with nothing in memory a typical one takes 1.6 s. The machine's clock ran fast that day, so these times are up to 6% too long.
 
 All of OpenAlex, with all fields, would take about 375 GB. That's an estimate from these 50 million, which take 809 bytes each: they're whole files picked by chance, and 55% of them have an abstract, against 53% of all works. The 10.3 million above are smaller records, and 46% have one.
 
@@ -57,6 +57,8 @@ All of OpenAlex, with all fields, would take about 375 GB. That's an estimate fr
 - ² Many features at once, on a million books. None is wrong: 3 take longer than the limit of 1.5 s, and in 10 Meilisearch is the slow one, so that there's no whole answer to compare with.
 - ³ 95 of 100 take less. These are searches asked for the first time, on one core.
 - ⁴ Processor time, against the same papers with none deleted. Of twelve kinds of search ten are at most 10% slower. `/ask` is in the next row, and exact words are 17% slower in the middle but 2% on average. For both rows hundreds of questions were asked once each, of a server started anew for every hundred or so, which is the harder case: asked again, a question to `/ask` costs 1% more.
+- ⁵ On 8 cores with 16 threads, 8 uploads at once.
+- **Which sic was measured.** Meilisearch's own tests and those of its SDK: b03da3a4. Hard searches: b1bd5d79. On disk per paper and processor time to load: 129870fd. A typical and a slow search, and after deleting: c9d9038f. A typical search with nothing in memory: 3c485caa. 16 clients at once: 23d108fb. 50 million papers: loaded with 1d515d00, searched with 51c272d6.
 
 ## What each can do
 
@@ -100,7 +102,7 @@ Meilisearch 1.60.1 and Elasticsearch 9.5.5. ¹ With the right subscription. ² E
 
 ### Clients that work unchanged
 
-The tests that Meilisearch's SDKs and integrations bring along, [run against both servers](conformance/README.md#other-clients) on 27 December 2026. **Bold** is where as many pass with sic.
+The tests that Meilisearch's SDKs and integrations bring along, [run against both servers](conformance/README.md#other-clients) on 27 December 2026, sic's version not recorded. **Bold** is where as many pass with sic.
 
 | Client | tests | pass with Meilisearch | pass with sic |
 |---|---:|---:|---:|
@@ -151,14 +153,14 @@ Each kind is asked until its typical time stays within 3%, for at most 30 second
 
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
-| ready to search | **1.4× faster** | 456 s | 332 s |
-| merging is done | **1.6× faster** | 723 s | 444 s |
-| processor time | **the same** | 1,841 s | 1,884 s |
-| on disk | **2.3× smaller** | 14.7 GB | 6.5 GB |
-| most on disk while loading | **3.4× less** | 52.3 GB | 15.5 GB |
+| ready to search | **1.4× faster** | 406 s | 298 s |
+| merging is done | **1.9× faster** | 655 s | 346 s |
+| processor time | **1.8× less** | 1,948 s | 1,056 s |
+| on disk | **2.7× smaller** | 14.6 GB | 5.5 GB |
+| most on disk while loading | **3.0× less** | 42.6 GB | 14.2 GB |
 | most memory | **2.1× less** | 3.0 GB | 1.4 GB |
 
-These loads are from 27 December, sic f4f8447a, and nothing else disturbed them.
+One load each, sic 129870fd and Elasticsearch one after the other, from 01:56 to 02:14 UTC on 29 December 2026. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six.
 
 <details>
 <summary>All numbers</summary>
@@ -433,7 +435,7 @@ Typical is the middle one of 200 searches. sic is faster there in 36 of 36 cases
 
 Runs that something else on the machine disturbed were done again, by themselves and not in turns.
 
-These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, 95 of 100 took at most 0.40 s, against 0.09 s in Meilisearch, and 3 passed sic's limit of 1.5 s.
+These are ordinary questions. Unusual ones can still be much slower than in Meilisearch: of 1,128 random searches with many features at once on a million records, asked of sic b1bd5d79, 95 of 100 took at most 0.40 s, against 0.09 s in Meilisearch, and 3 passed sic's limit of 1.5 s.
 
 <!-- facet_search -->
 Looking for values of a field with `/facet-search`, here for authors by what's typed of a name. sic f09f530d and Meilisearch 1.60.1, 2026-12-28, files in memory, on 16 threads, one search at a time in turns. Median in milliseconds. Both give the same replies.
@@ -685,7 +687,7 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 | nDCG@10, `semanticRatio` 0.5 | | 41.9 (2.4×) | 40.5 (2.3×) |
 | nDCG@10, by meaning alone | | 44.0 (2.5×) | 41.9 (2.4×) |
 
-- The program is the one that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on, 27 December 2026. Loading: medians of five runs, over 150 abstracts on one core and 1,000 on eight. A question: the median of 100, and of 15 with nothing in memory.
+- The program is the one that runs on any x86-64 processor with AVX2, on Zen 5 with other work going on, 27 December 2026. It was a trial build, 38d36f27, which today's history doesn't have; its code came in with b2f8019f. The machine's clock ran fast that day, so the times are up to 6% too long. The factors aren't affected. Which version took the 200 bytes per document isn't recorded. Loading: medians of five runs, over 150 abstracts on one core and 1,000 on eight. A question: the median of 100, and of 15 with nothing in memory.
 - [Built for AVX-512](CONTRIBUTING.md), it makes the same vectors in less time: 1,000 abstracts take 19 s with `english` and 13 s with `multilingual` on one core, and 4.5 and 2.0 s on eight.
 - The abstracts have about 310 tokens (pieces of words), and the time grows with the length: on one core a text of 32, 128 and 512 tokens takes 5, 21 and 97 ms with `english`, and 4, 14 and 64 ms with `multilingual`.
 - `documentTemplateMaxBytes` is 400 unless you set it, as in Meilisearch: about 100 tokens, so a third of the time, and most of an abstract isn't read. `english` reads at most 512 tokens and `multilingual` 8,192.
@@ -694,7 +696,7 @@ What to expect, with titles and abstracts of papers in English. In brackets: how
 - In other languages than English use `multilingual`: `english` finds next to nothing in many of them.
 - A search reads the 196,608 vectors that promise most, wherever they are in the index, 20 to 30 MB. With fewer documents it reads all of them.
 
-Vectors that you send, or that any other embedder makes, are compared with every question as long as at most 65,536 documents may be found. With more, sic looks in lists for those that may be the nearest and compares only these, so the nearest are found approximately, as in Meilisearch: of the true nearest 20 among a million, sic finds 99% in 5 ms. Meilisearch finds 66% in 10 ms as it comes, and 95% in 143 ms if it's asked for 1,000 hits, the only way to make it look further ([how that was measured](conformance/vector/clients.md)).
+Vectors that you send, or that any other embedder makes, are compared with every question as long as at most 65,536 documents may be found. With more, sic looks in lists for those that may be the nearest and compares only these, so the nearest are found approximately, as in Meilisearch: of the true nearest 20 among a million, sic finds 99% in 5 ms. Meilisearch finds 66% in 10 ms as it comes, and 95% in 143 ms if it's asked for 1,000 hits, the only way to make it look further (28 December 2026, sic's version not recorded; [how that was measured](conformance/vector/clients.md)).
 
 ## Licence
 
