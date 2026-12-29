@@ -247,7 +247,7 @@ def boolean():
 
 def engines():
     all = json.load(open(kept("engines")))
-    said = versions({"versions": all.pop("versions", {})}, "sic")
+    said, note = versions({"versions": all.pop("versions", {})}, "sic"), all.pop("note")
     mine, others = all["sic"], {n: e for n, e in all.items() if n != "sic"}
     loads = {"ready to search": "s", "processor time": "s", "on disk": "MB"}
     kinds = ["one word", "all words", "misspelled"]
@@ -264,6 +264,7 @@ def engines():
         f"{said}, and the others in the versions beside their names.",
         table(["to load, sic is", *loads], [[n, *(than(mine[k], e[k], WORDS[k]) for k in loads)] for n, e in others.items()]),
         table(["to answer, sic is", *kinds, cold], [[n, *(than(mine[k][0], first(e[k])) for k in kinds), than(mine[cold], e[cold])] for n, e in others.items()]),
+        note,
         folded("All numbers",
                table(["loading", *loads], [[n, *(cell(n, e, lambda e: e[k], f" {unit}") for k, unit in loads.items())] for n, e in all.items()]),
                *(table([f"{which} time, ms", *kinds, *([cold] if i == 0 else [])],
