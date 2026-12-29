@@ -96,11 +96,11 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | In the directory | |
 |---|---|
 | `VERSION` | how the files are written, as `sic` and a number. A start refuses a higher one than it knows, and changes nothing |
-| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). It's written anew once more than half of it and 16 MB are over, or 256 KB after five seconds in which nothing came. One from before 28 December 2026 is written anew by the first start |
+| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). It's written anew once more than half of it and 16 MB are over, or 256 KB after five seconds in which nothing came. |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
 | `files/N` | the documents of a task that isn't done, packed above 1 MiB if received compressed or if JSON lines arrived while another upload waited |
 | `models` | what `huggingFace` embedders run |
-| `attempt` | what the current batch is, for the case that the server breaks down with it, and how far the log was safe, and whether the server was stopped in a pause, see [attempt.blood](attempt.blood). After any other end, indexes that have commits in the log get the files of those written again when they're opened, up to 4 MB each. It may be lost when the machine stops, and a hash tells if it's garbled |
+| `attempt` | what the current batch is and how often its tasks were begun in vain, for the case that the server breaks down or is killed with it, and how far the log was safe, and whether the server was stopped in a pause, see [attempt.blood](attempt.blood). After any other end, indexes that have commits in the log get the files of those written again when they're opened, up to 4 MB each. It may be lost when the machine stops, and a hash tells if it's garbled |
 | `scratch`, `log.new`, `attempt.new` | only there while something is made |
 | `importing` | there while a start makes all this from a dump or a snapshot, so that the next one begins anew if that was cut short, or refuses to start if it isn't told to import |
 
@@ -144,6 +144,10 @@ pause as soon as it has waited for four seconds in vain, in all pauses since tog
 learning is given up, about ten milliseconds, and the next try needs a pause twice as long as all that was given up. So changes
 that come steadily aren't held up again and again. An index that takes longer to learn than the pauses between them does so when
 they stop, and its segments are merged meanwhile.
+
+A load may bring no pauses at all. An index that has nine times as many documents as when it last learned then learns between two
+large tasks, which can take ten seconds. It only does so after one that made it grow, by at least half as many documents as the task wrote.
+Changes to documents that are there, such as prices, don't wait for it.
 
 ## Webhooks and exports
 

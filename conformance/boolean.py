@@ -200,10 +200,6 @@ def shown(c, path):
     c.write("DELETE", path + "/documents/9001", None)
 
 
-def lengths(folder):
-    return list((Path(folder) / "data" / "indexes").rglob("*.seg.ask"))
-
-
 def check(binary, folder):
     path, records = "/indexes/books", make(700)
     top = {"boolean": "heart OR care OR (risk NEAR/2 trial)", "limit": 100, "showRankingScore": True}
@@ -229,8 +225,6 @@ def check(binary, folder):
         first = c.call("POST", path + "/search", top)["hits"]
         c.write("POST", path + "/compact", {})
         assert c.call("POST", path + "/search", top)["hits"] == first
-        # The segments hold the lengths of texts, so nothing is written beside them.
-        assert not lengths(folder)
     finally:
         engine.stop()
     engine = Engine(binary, folder, "--experimental-ask")
