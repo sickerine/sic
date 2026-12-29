@@ -101,6 +101,7 @@ messages and the exit codes. `--help` lists what each option does. These are dif
 | `--ssl-resumption`, `--ssl-tickets`, `--ssl-ocsp-path` | do nothing: each connection agrees on its encryption anew |
 | `--ssl-auth-path`, `--ssl-require-auth` | sic can't check who a client is by its certificate, and refuses to start with them |
 | `--s3-…`, `--experimental-s3-…` | aren't there yet, and sic refuses to start with them |
+| `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` | do nothing yet: sic asks other servers directly, such as those of embedders and webhooks |
 
 What does nothing is named at the start if it was given, except `--no-analytics`, and so is every variable that begins with
 `MEILI_` and isn't known. [options.blood](options.blood) has them all,

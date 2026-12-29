@@ -166,6 +166,12 @@ The first sends some 1,500 heads that are unusual or wrong, with every byte in e
 
 It asks a network of two servers while the other one has trouble: a wrong key, no such index, networks switched off, twelve kinds of wrong answers, one that comes too late, or nobody there. Errors that only come up in a network with a leader need the Enterprise Edition and [aren't tested](not-tested.md).
 
+## Chats
+
+    server/chat.py MEILISEARCH BINARY
+
+Has random conversations with both. The model behind them is a script: it asks for searches, good ones and bad ones, several at once, and talks, sends errors or nonsense, or breaks off, in pieces cut anywhere. What the client gets has to be the same to the byte, apart from random ids, and so has everything that the model is asked: the prompts, the descriptions of the indexes and their facets, and the documents found. Settings, sources, keys and tenant tokens change from one conversation to the next. Meilisearch does several searches of one request in any order, so they're put in order before. At the end it looks whether each piece of an answer comes at once, and whether the model hears that a client has left.
+
 ## An hour of use
 
     server/endurance.py BINARY --minutes 60 --records 50000
