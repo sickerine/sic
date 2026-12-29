@@ -163,7 +163,7 @@ In what the server itself does:
 - Stored secrets are left as Meilisearch has them: a key that may only change webhooks, the network or chat settings can change a URL alone, and the headers or keys stored with it then go to the new address.
 - `/mcp`: the tools are described in other words and without `inlineRule`, and the last digits of a number may differ.
 - `writeChannelCongestion` in the statistics of a batch is there when documents were written, always without waits. Meilisearch also has it for a change of settings that makes it index again.
-- `/version` doesn't know its commit, `internalDatabaseSizes` has parts of its own (for one index `segmentsToMerge` says how many bytes are merged next, and is 0 once searches are as fast as they get), and the steps in `showPerformanceDetails` and in batches have names of their own.
+- `/version` only knows its commit if it was built through `version.sh`, and also tells `sicVersion`, sic's own version. `internalDatabaseSizes` has parts of its own (for one index `segmentsToMerge` says how many bytes are merged next, and is 0 once searches are as fast as they get), and the steps in `showPerformanceDetails` and in batches have names of their own.
 
 Copied on purpose, though it looks like a fault: words that start like the last word of a search aren't marked if 100 or more words of the index share that beginning, which has up to four bytes, unless the beginning is a word itself. Typing `st` in a large index then marks nothing.
 
