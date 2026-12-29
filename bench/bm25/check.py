@@ -13,7 +13,7 @@ count = int(sys.argv[5]) if len(sys.argv) > 5 else 300
 
 
 def split(lines):
-    text = subprocess.run([lucene, "words"], input=lines, stdout=subprocess.PIPE, check=True).stdout
+    text = subprocess.run([lucene, "words", "title", "abstract", "authorships.author.display_name"], input=lines, stdout=subprocess.PIPE, check=True).stdout
     return [json.loads(l) for l in text.split(b"\n")[:-1]]
 
 

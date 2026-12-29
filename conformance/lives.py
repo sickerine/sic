@@ -16,7 +16,8 @@ With --long a life has one index with about so many documents, which 300 changes
 each the servers get some of the questions they had before, and some new ones.
 
 A difference is made small and written to a file that --replay runs again. Then both servers start from a
-dump of their own and are asked once more, to see whether one of them contradicts itself.
+dump of their own and are asked once more, to see whether one of them contradicts itself. If only Meilisearch does, and then
+answers a question as sic did all along, that's counted by itself and not as new. The first one is kept in a file.
 
 guides.json has lives that aren't random: what Meilisearch's documentation tells people to do, with each value it
 names, and also twice, halfway, in another order or as an older client would.
@@ -62,7 +63,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "tasks"))
 import both
 import cases
 import keys
-from compare import PANIC, ask_less, describe, differences, is_question, known, shrink, signature, untie
+from compare import PANIC, Endings, ask_less, describe, differences, is_question, known, shrink, signature, untie
+from engine import breakdown
 from score import WORK, program
 
 # What can't be the same twice, wherever it is. Everything else has to be. Of times only the form is
@@ -73,8 +75,8 @@ HIDDEN = {"processingTimeMs", "requestUid", "dumpUid", "performanceDetails", "co
           # The room something takes, and how a batch went about its work.
           "databaseSize", "usedDatabaseSize", "rawDocumentDbSize", "avgDocumentSize", "indexSize", "usedIndexSize",
           "preCompactionSize", "postCompactionSize", "progress", "progressTrace"}
-# These aren't even there in the same batches, see not-tested.md.
-ABSENT = {"writeChannelCongestion", "internalDatabaseSizes"}
+# These aren't there in both, or not in the same batches, see not-tested.md.
+ABSENT = {"writeChannelCongestion", "internalDatabaseSizes", "sicVersion"}
 # Seconds to wait for an answer, and for a task.
 SLOW, SLOW_TASK = 60, 120
 UIDS = "abcd"
@@ -432,6 +434,8 @@ class Side(both.Server):
 
     def __init__(self, program, folder, ours):
         self.root, self.ours, self.starts, self.asking, self.held = Path(folder), ours, 0, None, False
+        # How it ended without being told to, and what it wrote.
+        self.endings = []
         self.fresh(program)
 
     def fresh(self, program, *more):
@@ -481,12 +485,24 @@ class Side(both.Server):
         except (OSError, http.client.HTTPException) as error:
             self.asking.close()
             self.asking = None
+            self.note_ending(type(error).__name__)
             return {"status": f"no answer: {type(error).__name__}"}
         try:
             answer = json.loads(text)
         except ValueError:
             answer = text.decode(errors="replace")
         return {"status": response.status, "type": response.getheader("content-type"), "body": answer}
+
+    def note_ending(self, error):
+        """sic starts itself again, and what it wrote is complete then."""
+        until, up = time.monotonic() + 20, False
+        while self.process.poll() is None and not up and time.monotonic() < until:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                up = self.ask("GET", "/health")[0] == 200
+            time.sleep(0.02)
+        code = self.process.poll()
+        how = f"{self.program}: no answer: {error}, " + (f"exit code {code}" if code is not None else "runs again" if up else "doesn't answer")
+        self.endings.append((how, breakdown((self.folder / "output").read_text(errors="replace"))))
 
     def get(self, path, **query):
         return self.send({"method": "GET", "path": path, "query": query})
@@ -603,6 +619,8 @@ class Pair:
         self.options, self.folder, self.lives, self.panics = options, Path(folder), 0, 0
         self.pool = ThreadPoolExecutor(2)
         self.sides = []
+        # What ended a server: the steps up to there, how, and what it wrote.
+        self.endings = []
 
     def fresh(self):
         self.stop()
@@ -708,14 +726,21 @@ class Pair:
             for body in (real, ours):
                 body["total"] = body["next"] = body["from"] = "<not counted>"
 
+    def note_endings(self, steps):
+        for side in self.sides:
+            self.endings += [(steps, *ending) for ending in side.endings]
+            side.endings = []
+
     def run(self, steps, last=False):
         """Yields the place and differences of each step that has any, or looks only at the last one, which is quicker."""
         self.fresh()
         for place, step in enumerate(steps):
             if last and place < len(steps) - 1 and step["method"] not in STEPS:
                 self.both(lambda side: side.act(step, looks=False))
+                self.note_endings(steps[: place + 1])
                 continue
             real, ours, found = self.ask(step)
+            self.note_endings(steps[: place + 1])
             if found:
                 yield place, found, real, ours
                 if not is_question(step) or "no answer" in str((real.get("status"), ours.get("status"))):
@@ -723,8 +748,12 @@ class Pair:
                     return
 
 
+# How differences count that come from something old which Meilisearch keeps until it starts from a dump.
+KEPT = "answers that Meilisearch changes to sic's after a start from a dump, Meilisearch's"
+
+
 def contradicts(pair, steps):
-    """Whether one of the two answers otherwise after a start from its own dump."""
+    """Whether one of the two answers otherwise after a start from its own dump: what to say, and whether only Meilisearch does, and then as sic did."""
     pair.fresh()
     for step in steps[:-1]:
         pair.ask(step)
@@ -737,8 +766,10 @@ def contradicts(pair, steps):
     pair.ask({"method": "LOAD", "path": "/dumps", "body": "own"})
     after = pair.both(look)
     changed = [name for name, one, two in zip(("Meilisearch", "sic"), before, after) if differences(one, two)]
-    same = "agree" if not differences(after[0], untie(*after)) else "still differ"
-    return f"after a start from a dump both {same}; " + (f"{' and '.join(changed)} changed its answer" if changed else "neither changed its answer")
+    agree = not differences(after[0], untie(*after))
+    note = f"after a start from a dump both {'agree' if agree else 'still differ'}; " + (f"{' and '.join(changed)} changed its answer" if changed else "neither changed its answer")
+    # After something written, all there is was compared, and what changed may not be what differed.
+    return note, bool(question) and agree and changed == ["Meilisearch"] and not any("no answer" in str(answer["status"]) for answer in (*before, *after))
 
 
 class Search:
@@ -750,6 +781,7 @@ class Search:
         self.next = self.steps = self.differing = self.failures = self.panics = 0
         # How many differences of each kind are new, and how many of each entry of known.txt there were.
         self.seen, self.known = {}, {}
+        self.ended = Endings(options.out)
 
     def claim(self):
         with self.lock:
@@ -771,6 +803,10 @@ class Search:
                     self.one(pair, life)
                 except Exception:
                     print(f"\nlife {self.options.seed}:{life} broke this program:\n{traceback.format_exc()}", flush=True)
+                    self.wants("this program broke")
+                for ending in pair.endings:
+                    self.ended.tell(f"life {self.options.seed}:{life}", *ending)
+                pair.endings = []
         finally:
             pair.stop()
             with self.lock:
@@ -805,7 +841,10 @@ class Search:
                     with self.lock:
                         self.known[name] = self.known.get(name, 0) + 1
                     continue
-                note = contradicts(pair, small)
+                note, kept = contradicts(pair, small)
+                if kept:
+                    self.keep(seed, kind, small, maybe)
+                    continue
             if maybe and not self.wants(kind):
                 continue
             self.report(seed, kind, small, last, sure, note)
@@ -815,6 +854,19 @@ class Search:
         with self.lock:
             self.seen[kind] = self.seen.get(kind, 0) + 1
             return self.seen[kind] <= self.options.each
+
+    def keep(self, seed, kind, steps, counted):
+        """Counts a difference as Meilisearch's, and writes the first one to a file."""
+        with self.lock:
+            if not counted:
+                self.seen[kind] -= 1
+                if not self.seen[kind]:
+                    del self.seen[kind]
+            self.known[KEPT] = self.known.get(KEPT, 0) + 1
+            if self.known[KEPT] == 1:
+                path = self.options.out / f"kept-{seed.replace(':', '-')}.json"
+                path.write_text(json.dumps(steps, indent=1))
+                print(f"\nthe first of the {KEPT}: {kind}  [life {seed}, {path}]", flush=True)
 
     def report(self, seed, kind, steps, last, sure, note):
         with self.lock:
@@ -897,9 +949,11 @@ def main():
         print(f"{search.panics} requests made Meilisearch panic, and don't count")
     for name, times in sorted(search.known.items(), key=lambda item: -item[1]):
         print(f"{times:6}  known: {name}")
+    print(f"{sum(search.seen.values()):6}  new")
     for kind, times in sorted(search.seen.items(), key=lambda item: -item[1]):
         print(f"{times:6}  {kind}")
-    sys.exit(1 if search.seen else 0)
+    search.ended.sum_up()
+    sys.exit(1 if search.seen or search.ended.places else 0)
 
 
 if __name__ == "__main__":

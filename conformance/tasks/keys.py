@@ -118,6 +118,7 @@ def plain(answer, path):
     text = re.sub(r"we're now `\d+`", "we're now", text)
     text = re.sub(r'"(processingTimeMs|databaseSize|usedDatabaseSize|indexSize|usedIndexSize|rawDocumentDbSize|avgDocumentSize)":\d+', r'"\1":0', text)
     text = re.sub(r'"(requestUid|commitSha|commitDate)":"[^"]*"', r'"\1":""', text)
+    text = re.sub(r',"sicVersion":"[^"]*"', "", text)
     # The keys that are there from the start have random uids.
     text = re.sub(r'("name":"Default [^{}]*?"key":)"[^"]*","uid":"[^"]*"', r'\1"","uid":""', text)
     if path.startswith("/batches") and status == 200:

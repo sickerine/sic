@@ -51,6 +51,14 @@ def clock():
     return time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
 
 
+def named(program):
+    """Which sic a program is, as it says itself, such as 0.1.0-nightly.12+abc1234. Without that nobody can tell later what was measured."""
+    said = subprocess.run([program, "--version"], capture_output=True, text=True, check=True).stdout
+    if name := re.match(r"sic (\d\S*(-nightly\.|\+)\S+)\n", said):
+        return name[1]
+    raise SystemExit(f"{program} doesn't say which sic it is: build it through version.sh")
+
+
 class Client:
     def __init__(self, port):
         self.port, self.connection = port, None

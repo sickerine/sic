@@ -48,6 +48,12 @@ def spawn(command, **options):
     return subprocess.Popen(["/bin/sh", "-c", WATCHED, "sh", *command], stdin=subprocess.PIPE, **options)
 
 
+def breakdown(log):
+    """The part of a log about the last breakdown, or its end."""
+    at = log.rfind("\n  #0 ")
+    return log[max(0, at - 5000) : at + 4000] if at >= 0 else log[-2000:]
+
+
 class Engine:
     """A server of its own in `folder`, listening once this returns."""
 
@@ -79,9 +85,7 @@ class Engine:
 
     def breakdown(self):
         """What it wrote when it last broke down, or last of all."""
-        log = self.log()
-        at = log.rfind("\n  #0 ")
-        return log[max(0, at - 5000) : at + 4000] if at >= 0 else log[-2000:]
+        return breakdown(self.log())
 
     def log(self):
         with open(f"{self.folder}/log", errors="replace") as log:
