@@ -23,7 +23,7 @@ In these parts we looked at the words of up to 400 records that only Elasticsear
 
 **With 16 clients sic answers more in all 13 kinds**, 1.7 to 3.2 times as many.
 
-**Since f66bc12, the version compared before,** sic got slower with nothing in memory for phrases, NEAR, beginnings and the newest 100. The old times may have been too good, as other programs had its files open then. It also takes more memory: up to 425 MB with one client, before 55.
+**Since f66bc12, the version compared before** (its name in today's history isn't recorded), sic got slower with nothing in memory for phrases, NEAR, beginnings and the newest 100. The old times may have been too good, as other programs had its files open then. It also takes more memory: up to 425 MB with one client, before 55.
 
 ## Times
 

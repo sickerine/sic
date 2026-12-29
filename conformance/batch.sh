@@ -42,7 +42,7 @@ if [ ! -x "$sic" ]; then
     echo "$(grep -oP "BLOOD_SHA256:.*\|\| '\K[0-9a-f]{64}" .github/workflows/checks.yml)  $TMPDIR/blood.tar.gz" | sha256sum -c >&2
     mkdir "$TMPDIR/blood"; tar -C "$TMPDIR/blood" -xzf "$TMPDIR/blood.tar.gz"; PATH=$TMPDIR/blood:$PATH
   fi
-  { BLOOD_CACHE_DIR=$TMPDIR/cache blood pkg fetch && BLOOD_CACHE_DIR=$TMPDIR/cache blood build --release sic.server.main -o "$TMPDIR/sic"; } >&2
+  { BLOOD_CACHE_DIR=$TMPDIR/cache blood pkg fetch && BLOOD_CACHE_DIR=$TMPDIR/cache sh version.sh -- blood build --release sic.server.main -o "$TMPDIR/sic"; } >&2
   mv "$TMPDIR/sic" "$sic"; rm -rf "$TMPDIR/cache"
 fi
 

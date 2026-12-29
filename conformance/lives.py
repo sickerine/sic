@@ -62,7 +62,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "tasks"))
 import both
 import cases
 import keys
-from compare import PANIC, ask_less, describe, differences, is_question, known, shrink, signature, untie
+from compare import PANIC, Endings, ask_less, describe, differences, is_question, known, shrink, signature, untie
+from engine import breakdown
 from score import WORK, program
 
 # What can't be the same twice, wherever it is. Everything else has to be. Of times only the form is
@@ -73,8 +74,8 @@ HIDDEN = {"processingTimeMs", "requestUid", "dumpUid", "performanceDetails", "co
           # The room something takes, and how a batch went about its work.
           "databaseSize", "usedDatabaseSize", "rawDocumentDbSize", "avgDocumentSize", "indexSize", "usedIndexSize",
           "preCompactionSize", "postCompactionSize", "progress", "progressTrace"}
-# These aren't even there in the same batches, see not-tested.md.
-ABSENT = {"writeChannelCongestion", "internalDatabaseSizes"}
+# These aren't there in both, or not in the same batches, see not-tested.md.
+ABSENT = {"writeChannelCongestion", "internalDatabaseSizes", "sicVersion"}
 # Seconds to wait for an answer, and for a task.
 SLOW, SLOW_TASK = 60, 120
 UIDS = "abcd"
@@ -432,6 +433,8 @@ class Side(both.Server):
 
     def __init__(self, program, folder, ours):
         self.root, self.ours, self.starts, self.asking, self.held = Path(folder), ours, 0, None, False
+        # How it ended without being told to, and what it wrote.
+        self.endings = []
         self.fresh(program)
 
     def fresh(self, program, *more):
@@ -481,12 +484,24 @@ class Side(both.Server):
         except (OSError, http.client.HTTPException) as error:
             self.asking.close()
             self.asking = None
+            self.note_ending(type(error).__name__)
             return {"status": f"no answer: {type(error).__name__}"}
         try:
             answer = json.loads(text)
         except ValueError:
             answer = text.decode(errors="replace")
         return {"status": response.status, "type": response.getheader("content-type"), "body": answer}
+
+    def note_ending(self, error):
+        """sic starts itself again, and what it wrote is complete then."""
+        until, up = time.monotonic() + 20, False
+        while self.process.poll() is None and not up and time.monotonic() < until:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                up = self.ask("GET", "/health")[0] == 200
+            time.sleep(0.02)
+        code = self.process.poll()
+        how = f"{self.program}: no answer: {error}, " + (f"exit code {code}" if code is not None else "runs again" if up else "doesn't answer")
+        self.endings.append((how, breakdown((self.folder / "output").read_text(errors="replace"))))
 
     def get(self, path, **query):
         return self.send({"method": "GET", "path": path, "query": query})
@@ -603,6 +618,8 @@ class Pair:
         self.options, self.folder, self.lives, self.panics = options, Path(folder), 0, 0
         self.pool = ThreadPoolExecutor(2)
         self.sides = []
+        # What ended a server: the steps up to there, how, and what it wrote.
+        self.endings = []
 
     def fresh(self):
         self.stop()
@@ -708,14 +725,21 @@ class Pair:
             for body in (real, ours):
                 body["total"] = body["next"] = body["from"] = "<not counted>"
 
+    def note_endings(self, steps):
+        for side in self.sides:
+            self.endings += [(steps, *ending) for ending in side.endings]
+            side.endings = []
+
     def run(self, steps, last=False):
         """Yields the place and differences of each step that has any, or looks only at the last one, which is quicker."""
         self.fresh()
         for place, step in enumerate(steps):
             if last and place < len(steps) - 1 and step["method"] not in STEPS:
                 self.both(lambda side: side.act(step, looks=False))
+                self.note_endings(steps[: place + 1])
                 continue
             real, ours, found = self.ask(step)
+            self.note_endings(steps[: place + 1])
             if found:
                 yield place, found, real, ours
                 if not is_question(step) or "no answer" in str((real.get("status"), ours.get("status"))):
@@ -750,6 +774,7 @@ class Search:
         self.next = self.steps = self.differing = self.failures = self.panics = 0
         # How many differences of each kind are new, and how many of each entry of known.txt there were.
         self.seen, self.known = {}, {}
+        self.ended = Endings(options.out)
 
     def claim(self):
         with self.lock:
@@ -771,6 +796,9 @@ class Search:
                     self.one(pair, life)
                 except Exception:
                     print(f"\nlife {self.options.seed}:{life} broke this program:\n{traceback.format_exc()}", flush=True)
+                for ending in pair.endings:
+                    self.ended.tell(f"life {self.options.seed}:{life}", *ending)
+                pair.endings = []
         finally:
             pair.stop()
             with self.lock:
@@ -899,7 +927,8 @@ def main():
         print(f"{times:6}  known: {name}")
     for kind, times in sorted(search.seen.items(), key=lambda item: -item[1]):
         print(f"{times:6}  {kind}")
-    sys.exit(1 if search.seen else 0)
+    search.ended.sum_up()
+    sys.exit(1 if search.seen or search.ended.places else 0)
 
 
 if __name__ == "__main__":
