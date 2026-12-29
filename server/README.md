@@ -82,7 +82,7 @@ The default limit is **100 MB (100,000,000 bytes) per request after unpacking**.
 ## Docker
 
 ```sh
-docker run --rm -p 127.0.0.1:7700:7700 -v sic-data:/meili_data ghcr.io/sickerine/sic:nightly --db-path data
+docker run --rm -p 127.0.0.1:7700:7700 -v sic-data:/meili_data ghcr.io/sickerine/sic:nightly /usr/bin/sic --db-path data
 ```
 
 The volume keeps `data` when the container stops. Run the same command to start it again.
@@ -234,16 +234,16 @@ its stack of 28 KB gets a whole one. With `madvise` only programs that ask get a
 
 ## Adding things
 
-- A route: a `Page`, a line in `all_places`, and an arm in `App.answer`. Set `quick` only if it never waits
+- A route: a `Page`, a line in `all_places`, and an arm in `Call.turn`. Set `quick` only if it never waits
   for a disk, the network or a task. A page that finds out too late that it has to wait fails with
-  `elsewhere()`, and a patient thread begins the request anew.
+  `sic.tasks.elsewhere()`, and a patient thread begins the request anew.
 - A member of a body: a line in its form, at the place where Meilisearch has it. The order shows in the
   messages.
 - An error: `sic.tasks.Error.new(code, message)`. Status, type and link come from the code.
 
 ## Checks
 
-[conformance/README.md](../conformance/README.md) tells how to run them. `server/compare.py` sends good and
-bad requests to Meilisearch and to sic and compares the answers. `server/held.py` holds many slow clients and
+[conformance/README.md](../conformance/README.md) tells how to run them. [`conformance/server/compare.py`](../conformance/server/compare.py) sends good and
+bad requests to Meilisearch and to sic and compares the answers. [`conformance/server/held.py`](../conformance/server/held.py) holds many slow clients and
 sees whether others are still answered. What differs on purpose is in
 [not-tested.md](../conformance/not-tested.md).

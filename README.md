@@ -744,13 +744,19 @@ sic 3d6367af, Meilisearch 1.60.1 and Elasticsearch 9.5.5.
 
 ## Search by meaning without a service
 
-An embedder can run inside sic. It's off unless an index's settings name it:
+An embedder can run inside sic. For an index where every document has a `title` and an `abstract`, send these settings with `PATCH /indexes/{uid}/settings`.
 
 ```json
 {"embedders": {"mine": {"source": "builtIn", "documentTemplate": "{{doc.title}} {{doc.abstract}}", "documentTemplateMaxBytes": 2000}}}
 ```
 
-Then search with `"hybrid": {"embedder": "mine", "semanticRatio": 0.5}` as in Meilisearch, which doesn't have this source. `"model": "multilingual"` takes the second of two models:
+Once the task succeeds, send a search to `POST /indexes/{uid}/search` as in Meilisearch.
+
+```json
+{"q": "heart failure", "hybrid": {"embedder": "mine", "semanticRatio": 0.5}}
+```
+
+Only sic has the `builtIn` source. Set `"model": "multilingual"` beside `"source"` for the second model.
 
 | `model` | runs | for | licence | file |
 |---|---|---|---|---|
