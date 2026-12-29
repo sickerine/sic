@@ -18,6 +18,8 @@ from engine import Engine, free_port, spawn
 
 # A server that's asked to end while it's open needs a tenth of a second. A busy machine may take longer.
 PATIENCE = 10
+# Nothing can end a process while it waits for the disk, so that time doesn't count. It may be so much altogether.
+DISK = 120
 
 
 def child_of(process):
@@ -48,13 +50,41 @@ def children_in(folder):
     return subprocess.run(["pgrep", "-f", f"^[^ ]* --kept.*{folder}/data"], stdout=subprocess.DEVNULL).returncode == 0
 
 
+def waits_for_disk(pid):
+    """Whether a thread of this process or of its children does."""
+    for each in [pid, *subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()]:
+        try:
+            for thread in os.listdir(f"/proc/{each}/task"):
+                with open(f"/proc/{each}/task/{thread}/stat") as stat:
+                    if stat.read().rsplit(")", 1)[1].split()[0] == "D":
+                        return True
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    return False
+
+
+def in_time(ended, *pids):
+    """Waits until they've ended. False if they haven't after PATIENCE, not counting what they waited for the disk."""
+    began = last = time.monotonic()
+    disk = 0
+    while not ended() and last - began - disk < PATIENCE and disk < DISK:
+        time.sleep(0.005)
+        now = time.monotonic()
+        # That a disk is slow is only of interest once it takes long.
+        if now - began > 1 and any(waits_for_disk(pid) for pid in pids):
+            disk += now - last
+        last = now
+    if disk > 1:
+        print(f"  waited {disk:.0f} s for the disk")
+    return ended()
+
+
 def ends(what, process, tell, code):
     """Tells it, and checks that both processes end in time, with this code."""
     child = child_of(process)
     began = time.monotonic()
     tell(child)
-    while time.monotonic() - began < PATIENCE and (process.poll() is None or runs(child)):
-        time.sleep(0.005)
+    in_time(lambda: process.poll() is not None and not runs(child), process.pid, child)
     left = [pid for pid in (process.pid, child) if runs(pid)]
     for pid in left:
         os.kill(pid, signal.SIGKILL)
@@ -237,10 +267,7 @@ def cut_short(what, binary, make, count, options, rng, rounds, twice=False):
                 time.sleep(rng.uniform(0, 0.01))
                 if process.poll() is None:
                     process.send_signal(sent)
-            asked = time.monotonic()
-            while time.monotonic() - asked < PATIENCE and (process.poll() is None or children_in(folder)):
-                time.sleep(0.005)
-            assert process.poll() is not None and not children_in(folder), f"{what}: still there after {PATIENCE} s"
+            assert in_time(lambda: process.poll() is not None and not children_in(folder), process.pid), f"{what}: still there after {PATIENCE} s"
             # One that doesn't listen for signals yet is ended by the signal itself.
             assert process.wait() in (130 if sent == signal.SIGINT else 0, 128 + sent, -sent), f"{what}: ended with {process.wait()}"
             cuts += 1
