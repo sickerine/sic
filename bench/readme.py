@@ -10,7 +10,7 @@ that's there already isn't done again. Each file has the `versions` that were me
 missing, or if sic was a trial build. A sic from before they had names goes by its commit. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
 facet_search.json is written by hand from a race of its own.
-boolean.json is written by boolean/race.py, retrieval.json by retrieval.py and load.json by load.py.
+boolean.json is written by boolean/race.py, retrieval.json by retrieval.py, load.json by load.py and fetch.json by fetch.py.
 """
 import argparse, datetime, json, os, re, statistics, subprocess, sys, tempfile
 from bench import named
@@ -163,6 +163,20 @@ def facet_search():
         "on 16 threads, one search at a time in turns. Median in milliseconds. Both give the same replies.",
         table(["typed", *(f"{of}, {engine}" for of in all["sets"] for engine in ("Meilisearch", "sic"))],
               [[f"`{typed}`" if typed else "nothing", *(cell for o, m in zip(row["meilisearch"], row["sic"]) for cell in (number(o), ours(m, [o])))] for typed, row in all["ms"].items()])])
+
+
+def fetch():
+    """Returning stored documents."""
+    all = json.load(open(kept("fetch")))
+    kinds, records = all["kinds"], all["documents"]
+    rows = {"one": "one paper by its ID", "many": "1,000 whole papers", "fields": "1,000 papers, three fields of each"}
+    other, rounded = (sum(k[x] for k in kinds.values()) for x in ("other_replies", "other_digits"))
+    return "\n\n".join([
+        f"Returning stored documents over HTTP, on one local connection and one request at a time: {records:,} papers with {all['input_bytes'] / records:,.0f} bytes of JSON each on average. sic {all['sic']} and "
+        f"Meilisearch 1.60.1, {all['date']}, on 4 cores with 8 GB of memory, files in memory. Medians of {all['rounds']} rounds in turns. " +
+        (f"{other} of {sum(k['asked'] for k in kinds.values())} replies differ." if other else "Both give the same documents" +
+         (", but Meilisearch changes the last digit of some long numbers." if rounded else ".")),
+        pairs("milliseconds", "Meilisearch", [(text, kinds[k]["meilisearch"], kinds[k]["sic"]) for k, text in rows.items()])])
 
 
 def short():
@@ -320,7 +334,7 @@ def load():
 
 
 def write():
-    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "facet_search": facet_search, "engines": engines, "retrieval": retrieval, "load": load},
+    blocks = {"../README.md": {"short": short, "elasticsearch": elasticsearch, "boolean": boolean, "meilisearch": meilisearch, "facet_search": facet_search, "fetch": fetch, "engines": engines, "retrieval": retrieval, "load": load},
               "retrieval.md": {"every": every}}
     for file, parts in blocks.items():
         text = open(os.path.join(HERE, file)).read()
