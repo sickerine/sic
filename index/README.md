@@ -423,7 +423,8 @@ from a bounded sample. Smaller writes use the codec without a learned model. Fro
 and 512 KB of them on, `merge` learns one if it may take its time (`full`). Then their segments are
 written with it, by a join or, if nothing is left to join, one by one. Only those of an index that can filter by
 `_geojson` stay as they are, for they are never joined. `snapshot.learns(memory)`
-tells that learning is due, so that a caller can wait until nothing has been written for a moment.
+tells that learning is due, so that a caller can wait until nothing has been written for a moment. It takes seconds, but
+ends within a few hundredths of one when the flag is set.
 A model written before SIC.S9.5 is only read. New records do without one until
 there are enough of them, or until the next quiet moment, when the index learns a
 new model once. Merges then write older records with it too, and the older model

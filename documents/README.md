@@ -144,9 +144,13 @@ Start `let trainer = sic.documents.Trainer.new(n, expected_rows)` with the
 actual sample count, or `rows_to_learn(expected_rows)` if that's fewer. Feed the sample in order with `trainer.add(rows)?` for
 each chunk of JSON strings. Read the same rows in the same order again with
 `trainer.replay(rows)?`. The chunk boundaries may differ. Finish with
-`let bytes = sic.documents.Trainer.finish(move trainer)?`. Each pass must
+`let bytes = sic.documents.Trainer.finish(move trainer, { => false })?`. Each pass must
 have exactly n rows. The caller is responsible for replaying the same data.
 Discard the trainer on error.
+
+All of this can take seconds. If something else may have to be done meanwhile, give `finish` a closure that says so, and
+`add_clean` and `replay_clean` as well. It's asked every few milliseconds. After it said yes the trainer learns
+nothing more, and the model is empty.
 
 The learner chooses its rules by about the first thousand rows it gets. If the
 sample is sorted, those are all alike, so give it row `turns.row(i)` as the `i`th
@@ -154,7 +158,7 @@ in both passes, with `let turns = Turns.new(rows, mean_bytes)`: some from all ov
 the sample first, then the others. `learn` and `learn_for` do that themselves.
 
 When reading back records from a model, pass the decoded bytes directly to
-`trainer.add_clean(bytes)?` and `trainer.replay_clean(bytes)?`, one object
+`trainer.add_clean(bytes, stop)?` and `trainer.replay_clean(bytes, stop)?`, one object
 per call. Both expect validated objects with duplicate keys resolved. Reuse
 the decode buffer between calls.
 
