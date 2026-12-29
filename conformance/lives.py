@@ -63,7 +63,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "tasks"))
 import both
 import cases
 import keys
-from compare import PANIC, Endings, ask_less, describe, differences, is_question, known, shrink, signature, untie
+from compare import PANIC, Endings, ask_less, changed, describe, differences, is_question, known, shrink, signature, untie
 from engine import breakdown
 from score import WORK, program
 
@@ -818,6 +818,10 @@ class Search:
         new, differed = [], False
         for place, found, real, ours in pair.run(steps):
             differed = True
+            if name := changed(pair, steps[place], found, ours):
+                with self.lock:
+                    self.known[name] = self.known.get(name, 0) + 1
+                continue
             kind = signature(steps[place], found, real)
             maybe = known(steps[: place + 1])
             if maybe or self.wants(kind):
@@ -887,7 +891,7 @@ def replay(options, folder, steps):
     pair, told, counts = Pair(options, folder), [], [0, 0]
     try:
         for place, found, real, ours in pair.run(steps):
-            name = known(steps[: place + 1], found)
+            name = changed(pair, steps[place], found, ours) or known(steps[: place + 1], found)
             counts[name is None] += 1
             told.append(describe([steps[place]], found, real, ours) + (f"\n  known: {name}" if name else ""))
     finally:
