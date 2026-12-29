@@ -58,9 +58,9 @@ linear struct Writer {
     // Whether records are missing in memory, and whether they have been requested for all that's still to come.
     ahead: Ahead
     asked: bool = false
-    // What small files of partial documents from an operation on only change, if that's all.
+    // The small files of partial documents among the operations from one on, as far as they were read ahead.
     ahead_of: u64 = 0
-    numbers: Vec<Option<Vec<Renewed>>> = []
+    files_ahead: Vec<Option<Small>> = []
     // Which rows were removed before the batch, by piece, if an operation goes by their numbers.
     dead: Vec<Vec<u64>> = []
 }
@@ -1144,8 +1144,7 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
     -> Outcome needs { Files, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let size = Files.size(path)?
     if size <= FEW {
-        if partial && w.renews && w.now >= w.ahead_of + w.numbers.len() { w.read_ahead(st, ops) }
-        if w.renew_all(st) is .Some(count) { return counted(count) }
+        if partial && w.renews && w.now >= w.ahead_of + w.files_ahead.len() { w.read_ahead(st, ops) }
         return w.few(mut st, path, size, partial, create, ops)?
     }
     w.flush(mut st, store, ops, complete)?
@@ -1194,87 +1193,100 @@ priv fn Writer.file(mut w: Writer, mut st: Generation, store: Store, path: str, 
 /// A line of a file that only changes numbers of a stored document: where that is and its number, and what changes, if anything.
 struct Renewed { place: Place, number: u32, values: Vec<(u16, NewNumber)>, same: bool }
 
+/// A line of a small file, and what it changes if it was read ahead and that's only numbers.
+struct Line { from: u64, to: u64, renewed: Option<Renewed> }
+
+/// The text of a small file with its lines.
+struct Small { text: std.bytes.Bytes, lines: Vec<Line> }
+
 /// How many bytes of small files a thread takes at once, and how many files are read ahead.
 priv const PART_AHEAD: u64 = 1 << 12
 priv const FILES_AHEAD: u64 = 64
 
-// Reads the small files with partial documents that come next on all threads, as most of the time goes into finding the documents. If all
-// lines of one only change numbers, that's kept for its turn. Any other is read again then, from its beginning.
+// Reads the small files with partial documents that come next on all threads, as most of the time goes into finding the documents. What
+// other operations between them do is seen when it's their turn, but after a clear nothing is where it was.
 priv fn Writer.read_ahead(mut w: Writer, st: Generation, ops: [Operation]) needs { Files, std.tasks.Tasks } {
     w.ahead_of = w.now
-    w.numbers = [.None]
+    w.files_ahead = [.None]
     // After a start the files would wait for the disk one page after the other.
     if w.ahead.cold || st.info.primary is .None || !w.validators.is_empty() || !w.can_renew() { return }
-    let src = std.bytes.Bytes.new()
+    let texts: Vec<Option<std.bytes.Bytes>> = []
     let parts: Vec<(u64, u64, u64)> = []
-    let n = 0u64
-    while w.now + n < ops.len() && n < std.num.clamp(w.budget / (16 * FEW), 1, FILES_AHEAD) && ops[w.now + n] is .File { path, partial: true, .. } {
-        let start = src.len()
+    let (n, most) = (0u64, std.num.clamp(w.budget / (16 * FEW), 1, FILES_AHEAD))
+    while w.now + texts.len() < ops.len() && n < most {
+        let op = ops[w.now + texts.len()]
+        if op is .Clear { break }
+        let .File { path, partial: true, .. } = op else { texts.push(.None); continue }
         // What's wrong with a file is told when it's its turn.
         let read = try {
             let size = Files.size(path)?
             if size > FEW { fail damaged("size") }
-            while Files.read(path, src.len() - start, size + 1, mut src)? != 0 {}
+            small_text(path, size)?
         }
-        if read is .Err(_) { src.truncate(start); break }
-        let at = start
-        for (from, to) in ranges_in(src, mut at, PART_AHEAD, std.u64.MAX) { parts.push((n, from, to)) }
+        let .Ok(text) = move read else { break }
+        let at = 0u64
+        for (from, to) in ranges_in(text, mut at, PART_AHEAD, std.u64.MAX) { parts.push((texts.len(), from, to)) }
+        texts.push(.Some(move text))
         n += 1
     }
+    if texts.is_empty() { return }
     let room = w.renewing.room
-    let made = std.tasks.par_map_dynamic(parts, 1) { p =>
-        only_numbers(w.fields, st, w.origin, src.view_range(p.1, p.2), room) catch { _ => .None }
-    }
-    let files: Vec<Option<Vec<Renewed>>> = [.Some([]) for _ in 0..std.num.max(n, 1)]
-    if n == 0 { files[0] = .None }
+    let made = std.tasks.par_map_dynamic(parts, 1) { p => match texts[p.0] { .Some(text) => lines_of(w.fields, st, w.origin, text, p.1, p.2, room), .None => [] } }
+    let found: Vec<Vec<Line>> = [[] for _ in 0..texts.len()]
     let k = 0u64
     for lines in move made {
-        let i = parts[k].0
+        found[parts[k].0].append_move(lines)
         k += 1
-        match (move lines, files[i].take()) {
-            (.Some(more), .Some(all)) => {
-                all.append_move(more)
-                files[i] = .Some(move all)
-            },
-            _ => (),
-        }
     }
-    w.numbers = move files
+    w.files_ahead.clear()
+    for i in 0..texts.len() {
+        let text = texts[i].take()
+        w.files_ahead.push(match move text { .Some(text) => .Some(Small { text: move text, lines: std.mem.replace(mut found[i], []) }), .None => .None })
+    }
 }
 
-// What some lines change, if that's only numbers of documents that are stored.
-fn only_numbers(fields: Fields, st: Generation, origin: u64, src: [u8], room: u64) -> Option<Vec<Renewed>> fails { Error } {
+priv fn small_text(path: str, size: u64) -> std.bytes.Bytes needs { Files } fails { Error } {
+    let text = std.bytes.Bytes.new()
+    while Files.read(path, text.len(), size + 1, mut text)? != 0 {}
+    text
+}
+
+/// The lines between two places of a file, with what those change that only change numbers of a stored document.
+fn lines_of(fields: Fields, st: Generation, origin: u64, text: [u8], from: u64, to: u64, room: u64) -> Vec<Line> {
     let r = Renewing { room }
     let doc = std.json.Doc.new()
-    let out: Vec<Renewed> = []
-    let at = 0u64
-    while next_line(src, mut at) is .Some(line) {
-        input_object(mut doc, line)?
-        let place = st.sound_lookup(st.key(doc.root())?, origin)? ?? return .None
-        if place.piece >= origin { return .None }
-        st.trust_names(place)?
-        st.trust_record(place)?
-        let (values, same) = r.read(fields, st, place, doc.root())? ?? return .None
-        out.push(Renewed { place, number: st.segment(place.piece).global(place.local), values, same })
+    let out: Vec<Line> = []
+    let at = from
+    while true {
+        let start = at
+        let line = next_line(text[..to], mut at) ?? break
+        // What's wrong with it is told when it's its turn.
+        let renewed = only_numbers(mut r, mut doc, fields, st, origin, line) catch { _ => .None }
+        out.push(Line { from: start, to: std.num.min(at, to), renewed })
     }
-    .Some(out)
+    out
 }
 
-// Notes what the file whose turn it is changes, if it was read ahead, and tells how many documents that are. Not if an operation before it
-// in the batch wrote or deleted one of them, for then it isn't where it was found.
-priv fn Writer.renew_all(mut w: Writer, st: Generation) -> Option<u64> {
-    if w.now < w.ahead_of || w.now >= w.ahead_of + w.numbers.len() { return .None }
-    let lines = w.numbers[w.now - w.ahead_of].take() ?? return .None
-    if w.renewals.list.len() + lines.len() > w.budget / 128 { return .None }
-    for x in lines { if !st.segment(x.place.piece).alive(x.place.local) { return .None } }
-    let seen: Map<u32, bool> = Map.new()
-    for x in move lines {
-        let Renewed { place, number, values, same } = move x
-        seen.insert(number, true)
-        w.renew(number, place, (move values, same))
+priv fn only_numbers(mut r: Renewing, mut doc: std.json.Doc, fields: Fields, st: Generation, origin: u64, line: [u8]) -> Option<Renewed> fails { Error } {
+    input_object(mut doc, line)?
+    let place = st.sound_lookup(st.key(doc.root())?, origin)? ?? return .None
+    if place.piece >= origin { return .None }
+    st.trust_names(place)?
+    st.trust_record(place)?
+    let (values, same) = r.read(fields, st, place, doc.root())? ?? return .None
+    .Some(Renewed { place, number: st.segment(place.piece).global(place.local), values, same })
+}
+
+// The small file whose turn it is, as it was read ahead or as it is.
+priv fn Writer.small(mut w: Writer, path: str, size: u64) -> Small needs { Files } fails { Error } {
+    if w.now >= w.ahead_of && w.now < w.ahead_of + w.files_ahead.len() && w.files_ahead[w.now - w.ahead_of].take() is .Some(f) { return f }
+    let (text, lines, at) = (small_text(path, size)?, Vec<Line>.new(), 0u64)
+    while true {
+        let from = at
+        if next_line(text, mut at) is .None { break }
+        lines.push(Line { from, to: std.num.min(at, text.len()), renewed: .None })
     }
-    w.looked += seen.len()
-    .Some(seen.len())
+    Small { text, lines }
 }
 
 // A file of at most this many bytes joins the operations around it. A larger one starts a run of its own.
@@ -1283,15 +1295,16 @@ priv const FEW: u64 = 1 << 16
 // Checks all documents of a small file before it changes anything, so that there's nothing to take back.
 priv fn Writer.few(mut w: Writer, mut st: Generation, path: str, size: u64, partial: bool, create: bool, ops: [Operation])
     -> Outcome needs { Files, std.sys.Fs } fails { Error } {
-    let src = std.bytes.Bytes.new()
-    while Files.read(path, src.len(), size + 1, mut src)? != 0 {}
+    let Small { text, lines } = w.small(path, size)?
     let docs: Vec<(std.json.Doc, bool)> = []
     let keys: Vec<str> = []
     let seen: Map<str, bool> = Map.new()
     let names = st.info.names.len()
-    let at: u64 = 0
     try {
-        while next_line(src, mut at) is .Some(line) {
+        for x in lines {
+            if x.renewed is .Some(_) { continue }
+            let at = x.from
+            let line = next_line(text.view_range(0, x.to), mut at) ?? continue
             let doc = std.json.Doc.new()
             input_object(mut doc, line)?
             if docs.is_empty() {
@@ -1311,16 +1324,34 @@ priv fn Writer.few(mut w: Writer, mut st: Generation, path: str, size: u64, part
         }
     } catch { e => return w.refuse(mut st, e, names, st.info.free)? }
     let checked = st.info.pieces.len()
-    w.looked += keys.len()
+    w.looked += lines.len()
     if w.ahead.cold && !w.asked { w.ask_ahead(st, ops[w.now..]) }
-    let places = if w.asked { st.sound_places(keys, w.origin) } else { st.find_places(keys, w.origin, w.looked, mut w.ahead) }
+    let places: Vec<Option<Place>> = if keys.is_empty() { [] } else if w.asked { st.sound_places(keys, w.origin) } else { st.find_places(keys, w.origin, w.looked, mut w.ahead) }
     if w.ahead.cold && !w.asked { w.ask_ahead(st, ops[w.now + 1..]) }
-    for i in 0..docs.len() {
+    // Each document counts once, however many lines it has.
+    let (numbers, i) = (Map<u32, bool>.new(), 0u64)
+    for x in move lines {
+        let Line { from, to, renewed } = move x
+        if move renewed is .Some(r) {
+            let Renewed { place, number, values, same } = move r
+            numbers.insert(number, true)
+            if st.segment(place.piece).alive(place.local) && w.can_renew() {
+                w.renew(number, place, (move values, same))
+                continue
+            }
+            // An operation or a line before it wrote or deleted the document, so it isn't where it was found.
+            let (doc, at) = (std.json.Doc.new(), from)
+            input_object(mut doc, next_line(text.view_range(0, to), mut at) ?? continue)?
+            let _ = w.put(mut st, doc.root(), partial, create, checked)?
+            continue
+        }
         let a = w.assign(mut st, keys[i], Hint { checked, found: places[i] })?
+        numbers.insert(a.number, true)
         let key = std.mem.replace(mut keys[i], "")
         let _ = w.take(mut st, a, move key, .Object { doc: docs[i].0.root(), ordered: docs[i].1, partial }, create, checked)?
+        i += 1
     }
-    counted(seen.len())
+    counted(numbers.len())
 }
 
 /// Requests the records for all small files among these operations. One after the other, each would wait for its own.
@@ -1334,9 +1365,7 @@ priv fn Writer.ask_ahead(mut w: Writer, st: Generation, ops: [Operation]) needs 
         let _ = try {
             let size = Files.size(path)?
             if size > FEW { continue }
-            let src = std.bytes.Bytes.new()
-            while Files.read(path, src.len(), size + 1, mut src)? != 0 {}
-            let at: u64 = 0
+            let (src, at) = (small_text(path, size)?, 0u64)
             while next_line(src, mut at) is .Some(line) {
                 input_object(mut doc, line)?
                 keys.push(st.key(doc.root())?)
