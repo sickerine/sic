@@ -21,6 +21,9 @@ fn Result.failed(mut r: Result, uid: u32, move details: Option<std.json.Value>, 
 
 /// Does the tasks as they come, until `stop`. `room` tells whether the disk has room for so many bytes.
 pub fn Engine.work(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    if (Shared.with_mutex(e.busy) { mut b => std.mem.take(mut b.unswept) }) is .Some(why) {
+        std.Log.error("The disk refused to make the log safe at the start, so nothing was removed that may be left over, and changes are refused: $why")
+    }
     let tried = false
     loop {
         let over: bool = Shared.with_mutex(e.busy) { mut b =>
@@ -76,11 +79,11 @@ priv const FOR_A_BYTE: u64 = 10_000
 /// `tried` in this pause, for one that's damaged stays as it is. Returns whether it was.
 fn Engine.sleep(e: Engine, bell: std.sync.WaitFlag, room: (u64) -> bool, tried: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let left: u64 = if tried || e.crowded() { 0 } else { e.unmerged_bytes() }
-    let quiet = !bell.wait_timeout(if left > 0 { left.saturating_mul(FOR_A_BYTE) } else if e.crowded() { AGAIN } else { 3_600_000_000_000 })
+    let quiet = !bell.wait_timeout(if left > 0 { left.saturating_mul(FOR_A_BYTE) } else if e.crowded() || e.lacks_room() { AGAIN } else { 3_600_000_000_000 })
     Shared.with_mutex(e.shelf) { mut s => s.asleep = false }
     if quiet && left > 0 { e.rest(bell, room, true, true) }
     // Without room there's another try in a while.
-    quiet && (tried || left > 0 && !e.crowded())
+    quiet && (tried || left > 0 && !e.crowded() && !e.lacks_room())
 }
 
 /// The bytes of the segments that are still to be merged, of all open indexes.
@@ -113,6 +116,15 @@ priv const AGAIN: u64 = 60_000_000_000
 priv fn Engine.crowded(e: Engine) -> bool needs { std.sys.Clock } {
     let t: u64 = std.sys.Clock.now()
     Shared.with_mutex(e.busy) { mut b => match b.refused { .Some(at) => t < at + AGAIN, .None => false } }
+}
+
+/// The same for an index that there was no room for, or any. Others may need less.
+priv fn Engine.lacks_room(e: Engine, dir: Option<u32> = .None) -> bool needs { std.sys.Clock } {
+    let t: u64 = std.sys.Clock.now()
+    Shared.with_mutex(e.busy) { mut b =>
+        b.no_room.retain { x => t < x.1 + AGAIN }
+        b.no_room.any({ x => dir is .None || dir == .Some(x.0) })
+    }
 }
 
 // The queue is empty and the last batch is durable. An enqueue or shutdown
@@ -174,12 +186,12 @@ fn Engine.thin_out(e: Engine, room: (u64) -> bool) needs { std.sys.Fs, std.sys.C
 /// while `more` large batches come each record is copied as seldom as possible. With `whole` a small index ends up in one.
 priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, bell: std.sync.WaitFlag, room: (u64) -> bool, idle: bool, more: bool = false, whole: bool = false)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error } {
-    if e.crowded() { return }
+    if e.crowded() || e.lacks_room(.Some(dir)) { return }
     let mark = e.desk.set(dir)
     defer mark.clear()
     loop {
         let began: u64 = std.sys.Clock.now()
-        let changed = store.merge_with_room(memory, bell, { bytes => e.asks(bytes, room) }, e.options.broke_down, idle, more, whole) catch {
+        let changed = store.merge_with_room(memory, bell, { bytes => e.asks(dir, bytes, room) }, e.options.broke_down, idle, more, whole) catch {
             x => {
                 e.found(dir, from_index(x))
                 fail from_index(x)
@@ -194,9 +206,10 @@ priv fn Engine.merge(e: Engine, store: sic.index.Store, dir: u32, memory: u64, b
     }
 }
 
-priv fn Engine.asks(e: Engine, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Clock } {
+priv fn Engine.asks(e: Engine, dir: u32, bytes: u64, room: (u64) -> bool) -> bool needs { std.sys.Clock } {
     if room(bytes) { return true }
-    e.leave_the_disk()
+    let t: u64 = std.sys.Clock.now()
+    Shared.with_mutex(e.busy) { mut b => b.no_room.push((dir, t)) }
     false
 }
 
@@ -304,12 +317,6 @@ fn Engine.step(e: Engine) -> bool needs { std.sys.Fs, http.Client, std.sys.Env, 
     // The clock may have been set back.
     let finished = try e.ledger.finish(d.result.endings, d.result.effects, std.num.max(now(), d.started), object_of(d.result.stats.clone()))
     if finished is .Err(x) {
-        if x.code == "aborted" {
-            // The disk didn't take one of its tasks. The others are done again without it.
-            e.take_back(d.dir)
-            Shared.with_mutex(e.ledger.queue) { mut q => q.abandon() }
-            return true
-        }
         // What was done isn't done again. The next step tries once more to write down how it ended.
         Shared.with_mutex(e.busy) { mut b => b.unfinished = .Some(d) }
         fail x
@@ -390,14 +397,15 @@ priv fn Engine.make_room(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { 
 
 /// The tasks to do next. The last cancelation comes first, then what's about more than one index.
 fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Error } {
+    let last: u32 = e.ledger.last_safe()? ?? return .None
     let most: Option<u64> = e.at_a_time()
     // Whether the group is complete, or only tells the index.
     let first: Option<(Group, bool)> = Shared.with_mutex(e.ledger.queue) { mut q =>
-        if q.open.len() == 0 { return .None }
         for (kind, step, all) in [(Kind.Cancelation, Step.Cancel, false), (Kind.TaskDeletion, Step.Forget, true), (Kind.Compaction, Step.Compact, false), (Kind.Export, Step.Export, false), (Kind.Snapshot, Step.Snapshot, true), (Kind.Dump, Step.Dump, false)] {
             if q.waiting[kind.number()] == 0 { continue }
             let g = Group { step }
             for u in q.open {
+                if u > last { break }
                 let .Some(i) = q.find(u) else { continue }
                 if q.rows[i].kind != kind { continue }
                 if step == .Cancel {
@@ -409,10 +417,12 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
                 g.jobs.push(job)
                 if (!all || most == .Some(1)) && step != .Cancel { break }
             }
+            if g.uids.is_empty() { continue }
             g.index = g.jobs[0].index() ?? ""
             g.reason = if all { same_kind(kind) } else { alone(g.uids[0], kind) }
             return .Some((g, true))
         }
+        if q.open.is_empty() || q.open[0] > last { return .None }
         let uid: u32 = q.open[0]
         let .Some(i) = q.find(uid) else { return .None }
         let job: Job = q.load(q.rows[i])?.0
@@ -430,7 +440,7 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
     let limits = Limits { tasks: if e.options.batching { std.num.min(std.num.max(e.options.batch_tasks, 1), most ?? std.u64.MAX) } else { 1 }, bytes: e.options.batch_bytes ?? std.num.min(e.options.memory / 2, 10 << 30) }
     let at: u64 = 0
     group(index, exists, key, limits, all) { =>
-        let next: Option<(u32, Job, u64)> = Shared.with_mutex(e.ledger.queue) { mut q => q.next_about(index, mut at)? }
+        let next: Option<(u32, Job, u64)> = Shared.with_mutex(e.ledger.queue) { mut q => q.next_about(index, last, mut at)? }
         match next {
             .Some((uid, job, logged)) => {
                 // What isn't in the log is in a file.
@@ -443,11 +453,13 @@ fn Engine.next_group(e: Engine) -> Option<Group> needs { std.sys.Fs } fails { Er
     }?
 }
 
-/// The next open task that has to do with an index, from place `at` on, and how many bytes of documents the log has with it.
-priv fn Queue.next_about(q: Queue, index: str, mut at: u64) -> Option<(u32, Job, u64)> needs { std.sys.Fs } fails { Error } {
+/// The next open task up to `last` that has to do with an index, from place `at` on, and how many bytes of documents the log has
+/// with it.
+priv fn Queue.next_about(q: Queue, index: str, last: u32, mut at: u64) -> Option<(u32, Job, u64)> needs { std.sys.Fs } fails { Error } {
     let place: u32 = q.places.lookup(index) ?? NONE
     while at < q.open.len() {
         let uid: u32 = q.open[at]
+        if uid > last { break }
         at += 1
         let .Some(i) = q.find(uid) else { continue }
         let r: Row = q.rows[i]

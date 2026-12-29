@@ -1,6 +1,6 @@
 # Boolean searches in sic and Elasticsearch on 10 million documents
 
-10,300,310 works of OpenAlex, the same as in [elasticsearch.md](elasticsearch.md), both on the same machine, one at a time, each with 8 GB of memory, cached files included. 28 December 2026, sic c9d9038f in one segment and Elasticsearch 9.5.5. Elasticsearch in 14 segments is from the day before. With nothing in memory sic 23d108fb and Elasticsearch in one segment were measured again that evening, in all kinds but *a phrase*.
+10,300,310 works of OpenAlex, the same as in [elasticsearch.md](elasticsearch.md), both on the same machine, one at a time, each with 8 GB of memory, cached files included. 28 December 2026, sic c9d9038f in one segment and Elasticsearch 9.5.5. Elasticsearch in 14 segments is from the day before. With nothing in memory sic 23d108fb and Elasticsearch in one segment were measured again that evening, and *a phrase* the next morning.
 
 **Both find the same, with five exceptions.** Of 2,613 searches both counted 2,591 exactly alike. Five that reviews published differ:
 
@@ -19,11 +19,11 @@ In these parts we looked at the words of up to 400 records that only Elasticsear
 
 **Phrases of two words that sic hasn't stored as a pair** were raced later and only against one segment, so they aren't among the 13 kinds. sic stores which records have up to 14 pairs of very common words side by side, and such phrases say little about others. Both engines count the same for each of the 200 others. With files in memory and on 8 cores sic is quicker with 199 of them, 2.6 times in the middle and 5 times in the time for 95 of 100. On a single core it's quicker with 186, 1.9 times in the middle. The time for 95 of 100 is level with Elasticsearch's (28.2 ms against 27.5) and longer than when that stops counting at 10,000 (20.6).
 
-**With nothing in memory sic leads in 12 of 14 kinds** in the middle, by 1.7 to 4.3 times. Elasticsearch leads in NEAR, by 1.9 times, and in *a phrase*, which still has the number of c9d9038f. The time for 95 of 100 is 1.4 to 4.9 times shorter with sic in the same 12 kinds, and level for NEAR. sic reads three times as much from the disk as Elasticsearch in one segment for NEAR and twice as much for phrases of two words that aren't stored as a pair. In nine kinds it reads as much or less.
+**With nothing in memory sic leads in 13 of 14 kinds** in the middle, by 1.7 to 4.3 times. Elasticsearch leads in NEAR, by 1.9 times. The time for 95 of 100 is 1.4 to 4.9 times shorter with sic in the same 13 kinds, and level for NEAR. sic reads three times as much from the disk as Elasticsearch in one segment for NEAR and twice as much for phrases of two words that aren't stored as a pair. In nine kinds it reads as much or less.
 
 **With 16 clients sic answers more in all 13 kinds**, 1.7 to 3.2 times as many.
 
-**Since c9d9038f** sic's middle with nothing in memory got 1.8 to 11 times shorter in the 12 kinds that were measured with both, and it reads less from the disk in each. Not all of that is sic: Elasticsearch read about as much as before, and its middle got up to 2.3 times shorter too, probably because other programs disturbed less this time. c9d9038f took more memory than f66bc12, the version compared before it (its name in today's history isn't recorded): up to 425 MB with one client, before 55.
+**Since c9d9038f** sic's middle with nothing in memory got 1.8 to 11 times shorter in the 13 kinds that were measured with both, and it reads less from the disk in each. Not all of that is sic: Elasticsearch read about as much as before, and its middle got up to 2.3 times shorter too, probably because other programs disturbed less this time. c9d9038f took more memory than f66bc12, the version compared before it (its name in today's history isn't recorded): up to 425 MB with one client, before 55.
 
 ## Times
 
@@ -54,14 +54,14 @@ For each question the middle of five rounds. The same kind measured twice in Ela
 
 ### Nothing in memory before each question
 
-sic 23d108fb and Elasticsearch in one segment on 28 December 2026 from 21:53 to 22:18 UTC. The other two columns are older: 14 segments of 27 December, and c9d9038f of earlier on the 28th.
+sic 23d108fb and Elasticsearch in one segment on 28 December 2026 from 21:53 to 22:18 UTC, and *a phrase* on the 29th from 05:36 to 05:38, since others had disturbed 36 of its 50 questions the evening before. The other two columns are older: 14 segments of 27 December, and c9d9038f of earlier on the 28th.
 
 | | Elasticsearch, one segment | 14 segments | sic | sic c9d9038f on one core |
 |---|---:|---:|---:|---:|
 | 2 to 4 words joined by AND | 30.7 / 59.6 / 63.4 | 42.8 / 165 / 228 | 10.4 / 22.4 / 25.1 | 63.4 / 145 / 170 |
 | groups of OR joined by AND | 47.6 / 65.8 / 136 | 71.8 / 92.2 / 95.4 | 11.7 / 17.3 / 17.6 | 93.4 / 257 / 366 |
 | NOT a common word | 34.4 / 51.9 / 79.0 | 38.3 / 54.2 / 118 | 10.4 / 14.3 / 49.4 | 79.0 / 412 / 588 |
-| a phrase † | 32.7 / 258 / 433 | 40.0 / 98.2 / 133 | 62.3 / 277 / 428 | 73.4 / 455 / 708 |
+| a phrase | 21.8 / 148 / 175 | 40.0 / 98.2 / 133 | 6.07 / 40.4 / 52.8 | 73.4 / 455 / 708 |
 | two words with NEAR/3 | 18.4 / 113 / 400 | 36.8 / 65.3 / 129 | 35.0 / 63.4 / 104 | 99.9 / 464 / 521 |
 | a beginning of a word and a word | 38.1 / 52.0 / 108 | 42.9 / 64.9 / 87.1 | 8.84 / 17.1 / 22.2 | 92.2 / 170 / 199 |
 | phrases of common words | 226 / 466 / 466 | 146 / 1,493 / 1,493 | 80.8 / 94.4 / 94.4 | 293 / 801 / 801 |
@@ -73,13 +73,11 @@ sic 23d108fb and Elasticsearch in one segment on 28 December 2026 from 21:53 to 
 | searches of other databases | 51.8 / 243 / 473 | – | 19.0 / 61.1 / 95.7 | 140 / 646 / 988 |
 | a phrase of two words, none stored as a pair | 33.5 / 65.1 / 106 | – | 20.2 / 47.8 / 49.4 | – |
 
-† Still sic c9d9038f and Elasticsearch, from earlier that day. Others disturbed 36 of the 50 when all kinds were measured again, so it waits for another round.
-
 50 questions of each kind, 12 phrases of common words. All files were taken out before each. sic's index was a copy that no other program had open, with `searchCutoffMs` at 60,000, so that no search was cut short.
 
 - **Only undisturbed questions count.** Each waited for others to leave the disk alone. If they still moved more than a tenth of what the question itself read, it's left out for both engines. The number left is in the next table.
 - **Warming up.** Both were first asked other questions until their typical time stayed within 3%, for at most 30 seconds. Elasticsearch hadn't settled by then for *a beginning of a word and a word*, so it may be a little quicker there than this.
-- **The better number.** Where Elasticsearch was quicker in 14 segments the day before, that number counts against sic: the middle of *phrases of common words*, 146 ms instead of 226, and the time for 95 of 100 of NEAR, 65.3 instead of 113.
+- **The better number.** Where Elasticsearch was quicker in 14 segments the day before, that number counts against sic: the middle of *phrases of common words*, 146 ms instead of 226, and the time for 95 of 100 of NEAR, 65.3 instead of 113, and of *a phrase*, 98.2 instead of 148.
 
 What was read from the disk for a question, on average, and in how many reads:
 
@@ -88,7 +86,7 @@ What was read from the disk for a question, on average, and in how many reads:
 | 2 to 4 words joined by AND | 41 of 50 | 8.9 MB, 108 | 10.3 MB, 242 |
 | groups of OR joined by AND | 34 of 50 | 17.2 MB, 190 | 13.3 MB, 691 |
 | NOT a common word | 46 of 50 | 12.6 MB, 151 | 12.1 MB, 554 |
-| a phrase † | all 50 | 11.3 MB, 174 | 25.6 MB, 593 |
+| a phrase | 50 of 50 | 11.5 MB, 174 | 17.5 MB, 628 |
 | two words with NEAR/3 | 44 of 50 | 7.4 MB, 113 | 23.7 MB, 888 |
 | a beginning of a word and a word | 50 of 50 | 14.0 MB, 165 | 12.4 MB, 478 |
 | phrases of common words | 8 of 12 | 73.8 MB, 645 | 83.9 MB, 1,284 |
