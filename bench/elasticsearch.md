@@ -67,7 +67,7 @@ Commits have other names since then: a97d925 is 4e5bcca1 in today's history and 
 
 ### How long Elasticsearch takes to get warm
 
-In the first two comparisons each row was asked for 5 s before it was measured. That's too short for Java, which compiles what it runs often a little at a time, most of all in the first row after a start. On 28 December both were asked the same 200 questions for 25 s a row, by one client, in the order of this table and after a single start each. Typical times of a round in milliseconds:
+In the first two comparisons each row was asked for 5 s before it was measured. That's too short for Java, which compiles what it runs often a little at a time, most of all in the first row after a start. On 28 December both, sic at 3c485caa, were asked the same 200 questions for 25 s a row, by one client, in the order of this table and after a single start each. Typical times of a round in milliseconds:
 
 | | the first round | after 3 s | the last 10 s |
 |---|---:|---:|---:|
