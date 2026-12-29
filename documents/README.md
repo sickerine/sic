@@ -110,6 +110,8 @@ A number of four digits or more that no alphabet has is written as a symbol for
 the text around its digits, followed by the digits (`numbers.blood`). Where the
 first digits aren't evenly spread, as in ids and scores, learning makes them
 part of the symbol. In a time like `2026-10-14T06:00:48` all digits count.
+The pattern of a time is kept even if all times of the sample are common and have
+their own symbols, and so is one that two common strings share: others may come.
 Models learned before that was so don't have such symbols, and with them a time is
 written as it always was.
 
@@ -142,6 +144,11 @@ each chunk of JSON strings. Read the same rows in the same order again with
 `let bytes = sic.documents.Trainer.finish(move trainer)?`. Each pass must
 have exactly n rows. The caller is responsible for replaying the same data.
 Discard the trainer on error.
+
+The learner chooses its rules by about the first thousand rows it gets. If the
+sample is sorted, those are all alike, so give it row `turns.row(i)` as the `i`th
+in both passes, with `let turns = Turns.new(rows, mean_bytes)`: some from all over
+the sample first, then the others. `learn` and `learn_for` do that themselves.
 
 When reading back records from a model, pass the decoded bytes directly to
 `trainer.add_clean(bytes)?` and `trainer.replay_clean(bytes)?`, one object

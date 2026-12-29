@@ -2,6 +2,7 @@
 """Elasticsearch against sic on many records of OpenAlex, with the same words, the same scores and the same records.
 
     race.py questions FILE...                    make WORK/questions.json from the titles in FILE
+    race.py long WORDS FILE...                   make WORK/questions.json from the abstracts, WORDS words each, as if pasted
     race.py load elastic|plain|sic FILE...       load files (.ndjson or .ndjson.zst)
     race.py merge elastic|plain                  make one segment of it
     race.py check elastic|plain                  compare its answers with those of sic
@@ -80,6 +81,25 @@ def make_questions(files):
             [(YEAR, ">=", chance.randint(1980, 2024)), (CITED, ">=", chance.choice([1, 5, 10, 50]))]])})
     json.dump(out[:1000], open(WORK + "/questions.json", "w"), indent=1)
     print(len(out[:1000]), "questions")
+
+
+def make_long_questions(count, files):
+    """The words of abstracts, one abstract after another, until there are `count`. Each word is there once: of a word that comes
+    again Elasticsearch counts every time for the share of the words that a record needs, sic only one."""
+    chance, texts, out = random.Random(1), [], []
+    for file in files:
+        texts += [a for line in opened(file).stdout if (a := json.loads(line).get("abstract"))]
+    chance.shuffle(texts)
+    words = {}
+    for part in split(b"".join(json.dumps({"title": t}).encode() + b"\n" for t in texts)):
+        words |= dict.fromkeys(w for w in part if w.isascii() and w.isalnum())
+        if len(words) >= count:
+            out.append({"words": list(words)[:count], "filter": []})
+            words = {}
+        if len(out) == 200:
+            break
+    json.dump(out, open(WORK + "/questions.json", "w"), indent=1)
+    print(len(out), "questions")
 
 
 def new_filters(count):
@@ -200,7 +220,8 @@ class Elastic(Elasticsearch):
         """The path and body for a question. With `tell` the answer has keys, scores and a total."""
         body, parts = {"size": 0 if "groups" in row else 10, "track_total_hits": bool(row.get("total") or tell)}, {}
         if "any" in row:
-            match = {"match": {"text": {**self.words(q), "operator": "or" if row["any"] else "and"}}}
+            share = {"minimum_should_match": f"{row['share']}%"} if "share" in row else {}
+            match = {"match": {"text": {**self.words(q), "operator": "or" if row["any"] else "and", **share}}}
             parts["must" if row.get("top") else "filter"] = [match]
         if row.get("filter"):
             parts.setdefault("filter", []).extend({"range": {f: {"gte": v}}} if op == ">=" else {"range": {f: {"gte": v[0], "lte": v[1]}}} if op == "TO" else {"term": {f: v}} for f, op, v in q["filter"])
@@ -574,6 +595,8 @@ def main():
     step, rest = sys.argv[1], sys.argv[2:]
     if step == "questions":
         return make_questions(rest)
+    if step == "long":
+        return make_long_questions(int(rest[0]), rest[1:])
     if step == "check":
         return check(rest[0])
     side = SIDES[rest[0]]()
