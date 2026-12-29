@@ -4,7 +4,7 @@
 
 An experimental search engine written from scratch in [Blood](https://github.com/anomalyco/blood). It searches by words, by meaning, or by both at once. The aim is a drop-in replacement for [Meilisearch](https://github.com/meilisearch/meilisearch): the same API and the same answers, with less time and disk space.
 
-**Don't use it for real work yet.** The format of its files may still change. To try it, take the newest numbered [nightly](https://github.com/sickerine/sic/releases), for Linux, macOS or Docker.
+**Don't use it for real work yet.** The format of its files may still change. To try it, take the [nightly](https://github.com/sickerine/sic/releases) with the highest number, for Linux, macOS or Docker.
 
 **Changing over from Meilisearch 1.60.1:** make a dump there with `POST /dumps`, and start sic with the same master key, a folder of its own and `--import-dump FILE`. It can't read Meilisearch's own files.
 Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](conformance/not-tested.md#4-where-sic-differs-on-purpose).
@@ -32,6 +32,7 @@ It isn't faster everywhere. With 10 million papers Elasticsearch is still ahead 
 |---|---:|---:|
 | Meilisearch's own tests¹ | 1,172 of 1,179 | all but the [differences on purpose](conformance/not-tested.md) |
 | tests of its JavaScript SDK | 1,763 of 1,765 | the same |
+| [ordinary searches](conformance/README.md#ordinary-searches), sic nightly.13 | 54,000 of 54,000 | the same |
 | random hard searches, right and in time² | 1,125 of 1,128 | 1,128 |
 
 | Small and fast, 10.3 million papers | now | goal | still to go |

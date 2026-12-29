@@ -58,6 +58,24 @@ Each failure is made as small as possible and written to a file, which `--replay
 
 [known.txt](known.txt) describes the differences that are known, most of them Meilisearch's own, by what the request, the ones before it and the differing places look like. `compare.py` makes such a case small too, and if what's left fits an entry it only counts it: `19  known: maps, Meilisearch's`. The rest is new, and only that makes it end with 1. An entry can hide a new fault that looks the same, so keep its lines narrow and take it out when its cause is gone; [filter/shapes.py](filter/shapes.py) checks the maps against the true answer.
 
+## Ordinary searches
+
+    ./ordinary.py BINARY MEILISEARCH movies.json --seed 1
+    ./ordinary.py BINARY MEILISEARCH papers.ndjson --text abstract --documents 3000 --seed 1
+
+The random comparison above looks for rare things. [ordinary.py](ordinary.py) says how often people would see them: it takes two to five words from a real document, misspells or joins some, leaves the last one unfinished in 40% of the searches, and compares the whole answers, scores and totals too.
+
+sic 0.1.0-nightly.13 and Meilisearch 1.60.1, 29 December 2026, 5,000 of the movies from Meilisearch's documentation with title and overview, and 3,000 works of [OpenAlex](https://openalex.org) with title and abstract. Two thirds of the searches use the default ranking rules, the others put nearness before typos:
+
+| | searches | other documents or order | only other scores | only another total |
+|---|---|---|---|---|
+| default settings, seeds 1 to 3 | 54,000 | 0 | 0 | 0 |
+| `proximityPrecision: "byAttribute"`, `matchingStrategy: "all"`, seed 4 | 18,000 | 0 | 2 | 0 |
+| the same without typos in titles, half of the searches in one field, seed 5 | 18,000 | 1 | 0 | 0 |
+| in one field with a `rankingScoreThreshold`, seed 6 | 18,000 | 0 | 0 | 1 |
+
+An earlier run with other searches found one more, also with default settings: for `danis in`, two of 5,000 movies came too early, because `danis` can be `dan is` and more than 100 words begin with `in`. The total that differs is [described with the other differences](not-tested.md#3-not-in-the-random-comparison).
+
 ## On a machine of its own
 
     CORES=8 MINUTES=60 ./batch.sh random 7001
