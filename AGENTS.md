@@ -4,6 +4,7 @@ Read [DESIGN.md](DESIGN.md) first: it says what sic is for and what each package
 
 ## Rules
 
+- **Older versions of sic don't count.** No code that reads, changes over or guards older files, and no tests between versions. If another form of the files is faster or smaller with the same results, change it, raise the format number, and refuse everything else with one clear error. Within one version nothing is ever lost.
 - **Blood and its official libraries only** (`std` and the packages in `anomalyco/blood`). No C, no other runtimes, no code from other search engines. Tools in `conformance/` and `bench/` may use anything.
 - **Read Meilisearch to learn what it does, then write our own.** Its MIT parts and charabia are there to settle questions of behaviour. Don't translate them file by file, and don't open anything named `enterprise_edition`, which has another licence.
 - **Same results first, then speed.** When you claim something is faster, give both numbers, measured one after the other in turns, medians of at least five runs, on a release build.
