@@ -33,7 +33,7 @@ def parts(path):
             f.seek(words + 2)
             if struct.unpack("<H", f.read(2))[0] == 3:
                 spans = rows + (rows + 7) // 8
-        ranking = [(inside[0] - rows - 17, "ranking")] if magic.endswith(b"9.5") else []
+        ranking = [(inside[0] - rows - 17, "ranking")] if magic in SUMMED else []
         if spans > prefix or words + prefix > (ranking[0][0] if ranking else inside[0]):
             raise SystemExit(f"{path}: invalid start of word counts")
         sums = u64s(size - 56, 1)[0] if magic in SUMMED else size - 40
