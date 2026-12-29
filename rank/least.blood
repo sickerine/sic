@@ -1,0 +1,237 @@
+namespace sic.rank
+
+// The least that a document can cost, told from where its words are and before anything of it is ranked. Where all fields count the
+// same, as they do until some are chosen, no word has to be in one of them, so every document with the words stays in the running once
+// the page is full. In a large document a word can come a hundred times in fifty fields. Most such documents are out after going
+// through the places once.
+
+priv const OTHER: u8 = 0
+priv const FIELD: u8 = 1
+priv const PLACE: u8 = 2
+priv const EXACT: u8 = 3
+priv const LITERAL: u8 = 4
+
+priv const ANY: u64 = std.u64.MAX - 1
+
+// What nearness costs by where the word after one is, from two places before it to three behind it.
+priv const NEAR: [u8; 6] = [2, 1, 3, 0, 1, 2]
+
+struct Least {
+    // What the rules after nearness look at.
+    rules: Vec<u8> = []
+    // For each term its first word, the word as it was typed, where that has to be for a field to begin like the query, and what each of
+    // the first 64 places costs.
+    words: Vec<u64> = []
+    typed: Vec<u64> = []
+    spots: Vec<u64> = []
+    costs: Vec<u8> = []
+    // Whether a field can begin like the query at all.
+    opens: bool = true
+    // The places of each term in the rows of a window, in order: 16 bits for which row it is, 32 for the offset and 16 for the word.
+    places: Vec<Vec<u64>> = []
+    // Those of the row that's looked at.
+    from: Vec<u64> = []
+    to: Vec<u64> = []
+    // Where its fields begin, and the places of two words with a gap behind each field.
+    starts: Vec<u32> = []
+    before: Vec<u64> = []
+    after: Vec<u64> = []
+}
+
+/// For a plan of single words with nearness as the first rule from `start` on.
+fn Least.new(p: Plan, literal: Literal, settings: Settings, order: [str], start: u64) -> Least {
+    let x = Least {}
+    for i in start + 1..order.len {
+        let rule = order[i]
+        x.rules.push(if rule == "attributeRank" { FIELD } else if rule == "wordPosition" { PLACE } else if rule == "exactness" { EXACT }
+            else if rule == "exactWords" { LITERAL } else { OTHER })
+    }
+    x.opens = settings.position && !literal.words.is_empty()
+    for t in p.terms {
+        x.words.push(t.forms[0].words[0])
+        // Of several that count as typed any will do, which isn't told apart here.
+        let (typed, spot) = (GAP, GAP)
+        for f in t.forms {
+            if f.exact { typed = if typed == GAP { f.words[0] } else { ANY } }
+            for i in 0..literal.words.len() { if literal.words[i] == f.words[0] { spot = literal.positions[i] } }
+        }
+        x.typed.push(typed)
+        x.spots.push(spot)
+        for at in 0..64 { x.costs.push(position_cost(t, at).to_u8()) }
+        x.places.push([])
+        x.from.push(0)
+        x.to.push(0)
+    }
+    x.words.push(p.cursors.len())
+    x
+}
+
+/// The words that a later document has to have at their own place to come before the last hit, each with that place. None if it could do without.
+fn Least.needed(x: Least, p: Plan, literal: Literal, last: Candidate, start: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if x.rules != [FIELD, PLACE, EXACT, LITERAL] { return out }
+    let c = last.costs
+    if c[start] != 0 || c[start + 1] != 0 || c[start + 3] != 2 || c[start + 4] != 0 { return out }
+    if c[start + 2] == 0 {
+        // Only a field that begins like the query can be better.
+        if x.opens { for i in 0..literal.words.len() { if literal.positions[i] < 16 { out.push((literal.words[i], literal.positions[i])) } } }
+        out.sort_unstable_by({ a, b => p.cursors[a.0].df().cmp(p.cursors[b.0].df()) })
+    } else if c[start + 2] == 1 {
+        // Only having every word at its place can, and one spelling away from that is a tie.
+        for t in p.terms { if t.forms.len() == 1 && t.start < 16 { out.push((t.forms[0].words[0], t.start)) } }
+    }
+    out
+}
+
+/// Leaves the rows that have the word at this place of some field.
+fn Plan.placed(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, word: u64, place: u64, mut bits: Vec<u64>) {
+    if place == 0 && disk.field_starts(p.words[word]) is .Some(list) {
+        let starts = list.bitmap(disk, w)
+        for j in 0..bits.len() { bits[j] &= starts[j] }
+        return
+    }
+    let found = Vec.filled<u64>(bits.len(), 0)
+    p.cursors[word].filtered(disk, w, bits) { id, _, _, at =>
+        if at.to_u64() == place { let bit = (id - w.start).to_u64(); found[bit >> 6] |= 1u64 << (bit & 63) }
+    }
+    for j in 0..bits.len() { bits[j] &= found[j] }
+}
+
+/// Leaves the rows that can still come before the last hit of a full page, going by the first `count` words. False if stopped.
+fn Least.keep(mut x: Least, p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, count: u64, last: Candidate, start: u64, stop: () -> bool, mut bits: Vec<u64>) -> bool {
+    let rank = row_numbers(bits)
+    for i in 0..count {
+        let list = std.mem.replace(mut x.places[i], [])
+        list.clear()
+        let (end, sorted) = (0u64, true)
+        for word in x.words[i]..x.words[i + 1] {
+            // A document has all places of a word one after the other.
+            let doc = std.u32.MAX
+            let row = 0u64
+            let done = p.cursors[word].combined(disk, w, bits, stop) { id, at =>
+                if id != doc { doc = id; row = (row_number(rank, bits, (id - w.start).to_u64()) << 48) | word }
+                let place = row | (at.to_u64() << 16)
+                if place < end { sorted = false }
+                end = place
+                list.push(place)
+            }
+            if !done { return false }
+        }
+        if !sorted { list.sort_unstable() }
+        x.places[i] = list
+        x.to[i] = 0
+    }
+    let row = 0u64
+    for j in 0..bits.len() {
+        let mask = bits[j]
+        while mask != 0 {
+            let bit = mask.trailing_zeros()
+            mask &= mask - 1
+            for i in 0..count {
+                let list: view Vec<u64> = x.places[i]
+                let n = x.to[i]
+                x.from[i] = n
+                while n < list.len() && list[n] >> 48 == row { n += 1 }
+                x.to[i] = n
+            }
+            row += 1
+            if !x.may_beat(p, disk, w.start + (j * 64 + bit).to_u32(), count, last, start) { bits[j] &= ~(1u64 << bit) }
+        }
+    }
+    true
+}
+
+// Whether the rules leave the document a chance.
+priv fn Least.may_beat(mut x: Least, p: Plan, disk: sic.index.Snapshot, doc: u32, count: u64, last: Candidate, start: u64) -> bool {
+    let limit = last.costs[start].to_u64()
+    // As if the fields were one, which can only make words nearer.
+    let (sum, most) = (0u64, 0u64)
+    for i in 1..count {
+        if p.terms[i - 1].end != p.terms[i].start { continue }
+        most += 3
+        sum += nearest(x.places[i - 1][x.from[i - 1]..x.to[i - 1]], x.places[i][x.from[i]..x.to[i]])
+        if sum > limit { return false }
+    }
+    disk.borders(doc, mut x.starts)
+    let tie = sum == limit
+    if tie && !x.wins(p, doc, count, last, start) { return false }
+    if sum < most {
+        sum = 0
+        for i in 1..count {
+            if p.terms[i - 1].end != p.terms[i].start { continue }
+            spread(x.places[i - 1][x.from[i - 1]..x.to[i - 1]], x.starts, mut x.before)
+            spread(x.places[i][x.from[i]..x.to[i]], x.starts, mut x.after)
+            sum += nearest(x.before, x.after)
+            if sum > limit { return false }
+        }
+        if sum < limit { return true }
+    }
+    tie || x.wins(p, doc, count, last, start)
+}
+
+// The least that nearness costs for two words that follow each other in the query.
+priv fn nearest(words: [u64], next: [u64]) -> u64 {
+    let (best, j) = (3u8, 0u64)
+    for place in words {
+        let at = place >> 16
+        while j < next.len && (next[j] >> 16) + 2 < at { j += 1 }
+        let k = j
+        while k < next.len {
+            let far = (next[k] >> 16) + 2 - at
+            if far > 5 { break }
+            best = std.num.min(best, NEAR[far])
+            k += 1
+        }
+        if best == 0 || j == next.len { break }
+    }
+    best.to_u64()
+}
+
+// With a gap behind each field no words of two fields are near.
+priv fn spread(places: [u64], starts: [u32], mut out: Vec<u64>) {
+    out.clear()
+    let field = 0u64
+    for place in places {
+        let at = ((place >> 16) & 0xffffffff).to_u32()
+        while field + 1 < starts.len && starts[field + 1] <= at { field += 1 }
+        out.push(place + ((4 * field) << 16))
+    }
+}
+
+// Whether the rules after nearness leave the document a chance.
+priv fn Least.wins(x: Least, p: Plan, doc: u32, count: u64, last: Candidate, start: u64) -> bool {
+    let starts: view Vec<u32> = x.starts
+    let (place, missing, opens) = (0u64, 0u64, x.opens)
+    // With the default rules the places decide, and mostly the first word looked at has none that's good enough.
+    let most = if x.rules.len() > 1 && x.rules[0] == FIELD && x.rules[1] == PLACE && last.costs[start + 1] == 0 { last.costs[start + 2].to_u64() } else { GAP }
+    for n in 0..count {
+        let i = count - 1 - n
+        let (typed, spot) = (x.typed[i], x.spots[i])
+        let (best, has, opened) = (GAP, typed == ANY, spot == GAP || typed == ANY)
+        let costs = x.costs[64 * i..64 * i + 64]
+        let field = 0u64
+        for one in x.places[i][x.from[i]..x.to[i]] {
+            let offset = ((one >> 16) & 0xffffffff).to_u32()
+            while field + 1 < starts.len() && starts[field + 1] <= offset { field += 1 }
+            let at = (offset - starts[field]).to_u64()
+            let cost = if at < 64 { costs[at].to_u64() } else { position_cost(p.terms[i], at) }
+            if cost < best { best = cost }
+            if one & 0xffff == typed {
+                has = true
+                if !opened && (if spot < 16 { at } else { bucket(at) }) == spot { opened = true }
+            }
+        }
+        if best != GAP { place += best }
+        if place > most { return false }
+        if !has { missing += 1 }
+        if !opened { opens = false }
+    }
+    for i in 0..x.rules.len() {
+        let rule = x.rules[i]
+        if rule == OTHER { return true }
+        let cost = if rule == FIELD { 0u64 } else if rule == PLACE { place } else if rule == LITERAL { missing } else if opens { 0u64 } else { 2u64 }
+        let limit = last.costs[start + 1 + i].to_u64()
+        if cost != limit { return cost < limit }
+    }
+    doc < last.doc
+}
