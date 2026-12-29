@@ -59,6 +59,9 @@ pub linear struct Store {
     large_join: u64 = LARGE_JOIN
     // Group short prefixes only above this many live rows. Tests set it lower.
     group_after: u64 = 1048576
+    /// How many kilobytes the system may hold for mappings before sets are given up, and how long each stays. Tests set them lower.
+    tables: u64 = std.u64.MAX
+    patience: u64 = PATIENCE
 }
 
 /// A stable view of a whole generation, including its settings and deletions.
@@ -110,13 +113,13 @@ pub fn Store.open(dir: str) -> Store needs { std.sys.Fs } fails { Error } {
     idle.push_linear(move state)
     Store {
         dir: dir.clone(), pool: Shared.new_mutex(Pool { info, idle, checked })
-        writer: Shared.new_mutex(Carried {}), stops: Shared.new_atomic<u64>(0)
+        writer: Shared.new_mutex(Carried {}), stops: Shared.new_atomic<u64>(0), tables: tables_allowed()
     }
 }
 
 /// Gives another worker a handle on the same index.
 pub fn Store.share(s: Store) -> Store {
-    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), stops: s.stops.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after }
+    Store { dir: s.dir.clone(), pool: s.pool.share(), writer: s.writer.share(), stops: s.stops.share(), logged: s.logged, hints: share_sink(s.hints), large_join: s.large_join, group_after: s.group_after, tables: s.tables, patience: s.patience }
 }
 
 /// Releases this handle. Readers can finish on their own snapshots.
@@ -135,30 +138,56 @@ pub fn Store.stop(s: Store) {
 
 fn Store.stopped(s: Store) -> u64 { Shared.with(s.stops) { word => word.load(.Acquire) } }
 
-fn Store.acquire(s: Store) -> Generation needs { std.sys.Fs } fails { Error } {
-    let state = s.mapped()?
+fn Store.acquire(s: Store, ahead: bool = false) -> Generation needs { std.sys.Fs } fails { Error } {
+    let state = s.mapped(ahead)?
     state.take_models()
     state
 }
 
-priv fn Store.mapped(s: Store) -> Generation needs { std.sys.Fs } fails { Error } {
+// The set that this is true for and that came back last.
+priv fn take(mut sets: Vec<Generation>, wanted: (Wear) -> bool) -> Option<Generation> {
+    let i = sets.len_linear()
+    while i > 0 {
+        i -= 1
+        if wanted(sets.view_linear()[i].wear) { return match try sets.swap_remove(i) { .Ok(g) => .Some(move g), .Err(_) => .None } }
+    }
+    .None
+}
+
+/// Whether a reader may have these mappings. If the system holds too much, a set that nobody has used for long goes first, such as
+/// those of many searches at once.
+priv fn Store.serves(s: Store, mut own: Wear) -> bool needs { std.sys.Fs } {
+    if !own.begin() || !tables_over(s.tables) { return true }
+    let latest = std.perf.now_ns().saturating_sub(s.patience)
+    let found: Option<Generation> = Shared.with_mutex(s.pool) { mut p => 
+        match take(mut p.idle, { w => w.since <= latest }) { .Some(g) => .Some(move g), .None => take(mut p.old, { w => w.since <= latest }) }
+    }
+    if move found is .Some(g) { Generation.close(move g); return true }
+    !own.ahead && own.used < s.patience
+}
+
+priv fn Store.mapped(s: Store, ahead: bool) -> Generation needs { std.sys.Fs } fails { Error } {
     loop {
         let pick: Result<Generation, (Generation, Manifest, Vec<Checked>)> = Shared.with_mutex(s.pool) { mut p =>
-            match try p.idle.pop_linear() {
-                .Ok(state) => .Ok(move state),
-                .Err(_) => {
-                    let older = match try p.old.pop_linear() { .Ok(g) => move g, .Err(_) => Generation.none(s.dir) }
+            match take(mut p.idle, { w => w.ahead == ahead }) {
+                .Some(state) => .Ok(move state),
+                .None => {
+                    let older = match take(mut p.old, { w => w.ahead == ahead }) { .Some(g) => move g, .None => Generation.none(s.dir) }
                     .Err((move older, p.info.clone(), share_checked(p.checked)))
                 }
             }
         }
         match move pick {
-            .Ok(state) => return move state,
+            .Ok(state) => if s.serves(mut state.wear) { return move state } else { Generation.close(move state) },
             .Err((older, info, checked)) => {
                 defer close_checked(move checked)
                 let generation = info.generation
                 match try Generation.renew(move older, move info, checked) {
-                    .Ok(state) => return move state,
+                    .Ok(state) => {
+                        state.wear.ahead = ahead
+                        if s.serves(mut state.wear) { return move state }
+                        Generation.close(move state)
+                    },
                     .Err(e) => {
                         // Publication may have unlinked a file before we got to map it.
                         if (Shared.with_mutex(s.pool) { mut p => p.info.generation }) == generation { fail e }
@@ -170,8 +199,11 @@ priv fn Store.mapped(s: Store) -> Generation needs { std.sys.Fs } fails { Error 
 }
 
 /// Holds the current view until Snapshot.close, without stopping writes.
-pub fn Store.snapshot(s: Store) -> Snapshot needs { std.sys.Fs } fails { Error } {
-    let state = s.acquire()?
+pub fn Store.snapshot(s: Store) -> Snapshot needs { std.sys.Fs } fails { Error } { s.view(false)? }
+
+/// The same, with a set of mappings for reading ahead if `ahead`.
+fn Store.view(s: Store, ahead: bool) -> Snapshot needs { std.sys.Fs } fails { Error } {
+    let state = s.acquire(ahead)?
     Snapshot { pool: s.pool.share(), state, opened: Shared.new_mutex(Openings {}), hints: share_sink(s.hints), group_after: s.group_after }
 }
 
@@ -182,6 +214,7 @@ pub fn Snapshot.close(move s: Snapshot) {
     Shared.release_atomic(move missing)
     drop_sink(move hints)
     close_all(pool, move opened)
+    state.wear.end()
     keep(pool, move state)
     release(move pool)
 }

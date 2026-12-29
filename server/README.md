@@ -112,6 +112,7 @@ for each processor and at least 10 (`QUICK`), however many clients ask, and up t
 | Tables to count facets | 4 bytes for each value of the fields asked for, **with no limit** | thread that counts | `Part.counts` in [facets.blood](../filter/facets.blood) |
 | A long question | 60 bytes for each list and 5.4 MB for blocks | search at once | `HELD` in [long.blood](../bm25/long.blood) |
 | Buffers left for the next search | 32 of each of two kinds, about 3 MB each, and no more than searches ran at once in the index | index | `MOST_SPARE`, `MOST_LINKED` and `MOST_OPENED` in [spare.blood](../index/spare.blood) |
+| What the system needs to find pages of the files | 1/25 of the memory of the machine or of the server's control group, but each search at once keeps up to 1/512 of the files for 15 seconds of use | server | `SHARE_OF_MEMORY`, `PATIENCE` and `LOOK_AFTER` in [tables.blood](../index/tables.blood) |
 | Open indexes | 64 | server | `OPEN` in [shelf.blood](../tasks/shelf.blood) |
 | Models of documents | 256 MiB, but at most 1/16 of `--max-indexing-memory`. Those of a single index always stay | server | `MODELS` in [shelf.blood](../tasks/shelf.blood) |
 | Remembered counts of filters | 4 MiB | server | `MOST` in [counted.blood](../filter/counted.blood) |

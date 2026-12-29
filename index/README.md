@@ -410,6 +410,11 @@ not before, so a server without changes doesn't read them.
 A search holds a mapping of all files. Of the mappings that nobody holds anymore one is closed after each small commit, so that
 a commit doesn't have to wait for all of them.
 
+For each 2 MB of a file that a mapping has touched the system needs 4 KB, and only closing the mapping gives them back. If they
+take over 1/25 of the machine's memory, or of what its control group lets the server have, mappings are closed that nobody has used
+for 15 seconds, then those that searches have used for 15 seconds in all, which is a hundred times as long as mapping them again
+costs. Threads that read ahead of searches have mappings of their own, which touch little and are closed without waiting.
+
 Merging follows the same order of surviving documents as the stored records and
 embeddings. A segment can omit a field. When a segment contains deletions, only
 values still used by live rows enter the merged dictionary. A heap orders those

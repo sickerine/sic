@@ -183,3 +183,113 @@ test "a removed row makes an index a bit larger, not by what writing its bits as
         assert after.bytes() == before.bytes() + 6400 / 8
     }
 }
+
+// What the system would say if it held this many kilobytes to find pages of the files, on a machine where 40,000 are allowed.
+priv fn system_holds(kilobytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self")?
+    std.sys.Fs.write("/proc/meminfo", b"MemFree:  5 kB\nMemTotal:        1000000 kB\n")?
+    std.sys.Fs.write("/proc/self/status", std.bytes.of_str("Name:\tsic\nVmPTE:\t $kilobytes kB\nThreads:\t9\n"))?
+}
+
+// Opens so many readers at once and closes them.
+priv fn Store.read_at_once(s: Store, n: u64) needs { std.sys.Fs } fails { Error } {
+    let readers: Vec<Snapshot> = []
+    defer readers.drain_with { move x => Snapshot.close(move x) }
+    for _ in 0..n { readers.push_linear(s.snapshot()?) }
+}
+
+test "mappings are given up only when the system holds much for them, and those of searches only after they were used for long" {
+    for (kilobytes, patience, left) in [(39_000u64, 0u64, 5u64), (41_000, 0, 1), (41_000, std.u64.MAX, 5)] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            system_holds(kilobytes)?
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            store.patience = patience
+            store.read_at_once(5)?
+            assert store.waiting().0 == 5
+            for _ in 0..5 * LOOK_AFTER { store.read_at_once(1)? }
+            assert store.waiting().0 == left
+            // One for reading ahead goes at the first look, unless another has waited long enough.
+            for _ in 0..LOOK_AFTER { Snapshot.close(store.view(true)?) }
+            let readers = Shared.with_mutex(store.pool) { mut p => [g.wear.readers for g in p.idle.view_linear() if g.wear.ahead] }
+            assert readers == [if kilobytes > 40_000 && patience > 0 { 1 } else { LOOK_AFTER }]
+        }
+    }
+}
+
+test "a reader keeps its own mappings and generation while others are given up, and those for reading ahead stay apart" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        system_holds(1_000_000)?
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        store.patience = 0
+        let now = Expected { docs: [], table: "" }
+        let readers: Vec<Reader> = []
+        defer readers.drain_with { move x => Reader.drop(move x) }
+        let useless = 0u64
+        for step in 0..150u64 {
+            match r.below(8) {
+                0 => {
+                    let b = Batch.new()
+                    let json = "{\"id\":${now.docs.len()},\"text\":\"paper $step\"}"
+                    b.put(json)
+                    let _ = store.write(b, 64 << 20)?
+                    now.docs.push(.Some(json))
+                },
+                1 => { let _ = store.merge(64 << 20)? },
+                2 => store.follow(Upcoming { dir: "db", generation: 0 }, mut useless)?,
+                3 | 4 => if readers.len_linear() > 0 {
+                    if (try readers.swap_remove(r.below(readers.len_linear()))) is .Ok(x) { Reader.drop(move x) }
+                },
+                _ => {
+                    let ahead = r.below(3) == 0
+                    let snapshot = store.view(ahead)?
+                    let right = snapshot.state.wear.ahead == ahead
+                    readers.push_linear(Reader { snapshot, sees: now.clone() })
+                    assert right
+                },
+            }
+            for x in readers.view_linear() { assert x.snapshot.has(x.sees)? }
+        }
+    }
+}
+
+test "a search never gets mappings that a thread reading ahead has used" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        store.read_at_once(1)?
+        let useless = 0u64
+        store.follow(Upcoming { dir: "db", generation: 0 }, mut useless)?
+        assert Shared.with_mutex(store.pool) { mut p => [g.wear.ahead for g in p.idle.view_linear()] } == [false, true]
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        assert !s.state.wear.ahead
+    }
+}
+
+test "the system may hold a share of the least memory that the machine or a control group above the server has" {
+    let v2 = "/sys/fs/cgroup"
+    let v1 = "/sys/fs/cgroup/memory"
+    let cases: Vec<(str, Vec<(str, str)>, u64)> = [
+        ("", [], 1_000_000)
+        ("0::/\n", [("$v2/memory.max", "102400000\n")], 100_000)
+        ("0::/a/b\n", [("$v2/a/b/memory.max", "max\n"), ("$v2/a/memory.max", "204800000\n")], 200_000)
+        ("0::/a/b\n", [("$v2/a/b/memory.max", "102400000\n"), ("$v2/a/memory.max", "204800000\n")], 100_000)
+        ("0::/a/b\n", [("$v2/a/b/memory.max", "max\n")], 1_000_000)
+        ("3:cpu:/x\n9:cpuset,memory:/a\n0::/\n", [("$v1/a/memory.limit_in_bytes", "9223372036854771712\n"), ("$v1/memory.limit_in_bytes", "102400000\n")], 100_000)
+    ]
+    for (group, files, least) in cases {
+        provide { std.sys.MemFs } {
+            assert tables_allowed() == std.u64.MAX
+            system_holds(0)?
+            if group != "" { std.sys.Fs.write("/proc/self/cgroup", std.bytes.of_str(group))? }
+            for (path, text) in files {
+                std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+                std.sys.Fs.write(path, std.bytes.of_str(text))?
+            }
+            assert tables_allowed() == least / 25
+        }
+    }
+}
