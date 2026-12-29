@@ -151,14 +151,14 @@ Each kind is asked until its typical time stays within 3%, for at most 30 second
 
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
-| ready to search | **1.4× faster** | 456 s | 332 s |
-| merging is done | **1.6× faster** | 723 s | 444 s |
-| processor time | **the same** | 1,841 s | 1,884 s |
-| on disk | **2.3× smaller** | 14.7 GB | 6.5 GB |
-| most on disk while loading | **3.4× less** | 52.3 GB | 15.5 GB |
+| ready to search | **1.4× faster** | 406 s | 298 s |
+| merging is done | **1.9× faster** | 655 s | 346 s |
+| processor time | **1.8× less** | 1,948 s | 1,056 s |
+| on disk | **2.7× smaller** | 14.6 GB | 5.5 GB |
+| most on disk while loading | **3.0× less** | 42.6 GB | 14.2 GB |
 | most memory | **2.1× less** | 3.0 GB | 1.4 GB |
 
-These loads are from 27 December, sic f4f8447a, and nothing else disturbed them.
+One load each, sic 129870fd and Elasticsearch one after the other, from 01:56 to 02:14 UTC on 29 December 2026. Nothing else was meant to run, but another job took some of the machine for two and a half minutes of Elasticsearch's load. That cost it about 25 s by our estimate, so sic is ready 1.3 to 1.4 times as fast. It was still Elasticsearch's fastest of six.
 
 <details>
 <summary>All numbers</summary>
