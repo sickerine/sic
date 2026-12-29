@@ -1,0 +1,251 @@
+namespace sic.index
+
+priv const BYTES_PER_HUNDRED_ROWS: u64 = 38
+priv const CANDIDATES: u64 = 128
+const BEGINNING_BYTES: u64 = 12
+
+// A shorter expansion can narrow the earlier words on its own.
+// The lists then give the matching positions in the same pass.
+priv fn broad_minimum(rows: u64) -> u64 { rows / 8 }
+
+@derive(Copy)
+struct Beginning {
+    key: u64
+    first: u64
+    end: u64
+    rows: u64
+    bytes: u64
+    literal: bool
+    counted: bool = false
+}
+
+@derive(std.Default)
+struct Beginnings {
+    enabled: bool = false
+    least: u64 = 0
+    ranges: Vec<Beginning> = []
+}
+
+// A longer prefix can have a limit on its expansion across all segments.
+priv fn two_letters(word: [u8]) -> (u64, u64) {
+    if word.len() < 2 { return (0, 0) }
+    let first = std.text.scalar_len(word[0])
+    if first >= word.len() { return (0, 0) }
+    let end = first + std.text.scalar_len(word[first])
+    if end > PREFIX_BYTES || end > word.len() { return (0, 0) }
+    ((first_letter(word).to_u64() << 32) | first_letter(word[first..]).to_u64(), end)
+}
+
+// Bound the candidate table even if every word begins differently.
+// The sum of the list lengths bounds the number of distinct rows.
+priv fn Beginnings.trim(mut b: Beginnings) {
+    if b.ranges.len() <= CANDIDATES { return }
+    b.ranges.sort_unstable_by { a, c => if a.rows == c.rows { a.key.cmp(c.key) } else { c.rows.cmp(a.rows) } }
+    b.ranges.truncate(CANDIDATES)
+    b.least = b.ranges[CANDIDATES - 1].rows
+}
+
+// The final dictionary sees all spellings in order, even across worker
+// cuts. Both paths read the literal, so only count bytes for extensions.
+fn Beginnings.include(mut b: Beginnings, word: [u8], i: u64, df: u64, bytes: u64) {
+    if !b.enabled { return }
+    let (key, end) = two_letters(word)
+    if end == 0 { return }
+    let n = b.ranges.len()
+    if n > 0 && b.ranges[n - 1].key == key {
+        b.ranges[n - 1].end = i + 1
+        b.ranges[n - 1].rows += df
+        b.ranges[n - 1].bytes += bytes
+    } else {
+        if n != 0 && (b.ranges[n - 1].bytes <= BEGINNING_BYTES || b.ranges[n - 1].rows <= b.least) {
+            b.ranges.truncate(n - 1)
+        }
+        if b.ranges.len() >= 2 * CANDIDATES { b.trim() }
+        let literal = end == word.len()
+        b.ranges.push(Beginning { key, first: i, end: i + 1, rows: df, literal,
+            bytes: if literal { 0 } else { bytes } })
+    }
+}
+
+priv fn Beginnings.before(b: Beginnings, i: u64, j: u64) -> bool {
+    let a = b.ranges[i].rows
+    let c = b.ranges[j].rows
+    a > c || (a == c && b.ranges[i].key < b.ranges[j].key)
+}
+
+// The side file keeps skips together and cuts a list only between blocks.
+// In memory the whole stream is one piece, in order.
+priv struct ListParts { parts: [Away], i: u64 = 0, start: u64 = 0 }
+
+priv fn ListParts.locate(mut p: ListParts, at: u64) -> u64 {
+    if p.parts.is_empty() { return at }
+    while at >= p.start + p.parts[p.i].size {
+        p.start += p.parts[p.i].size
+        p.i += 1
+    }
+    p.parts[p.i].at + (at - p.start)
+}
+
+priv fn Beginning.collect(b: Beginning, d: Lexicon, entries: [u8], docs: [u8], parts: [Away],
+    extensions: bool, mut bits: [u64], pending: || -> bool) -> Option<u64> fails { Error } {
+    for i in 0..bits.len() {
+        if i % 16384 == 0 && pending() { return .None }
+        bits[i] = 0
+    }
+    let first = b.first + if extensions && b.literal { 1 } else { 0 }
+    let from = first / HEAD_WORDS * HEAD_WORDS
+    let rows: [u32; 128] = [0; 128]
+    let blocks = 0u64
+    let source = ListParts { parts }
+    while from < b.end {
+        let at = from / HEAD_WORDS * 32
+        let r = Spelling { at: std.bytes.load_u64_le(d.directory, at + 8),
+            docs: std.bytes.load_u64_le(d.directory, at + 16) }
+        r.open(entries, std.num.min(HEAD_WORDS, d.words - from), entries.len())
+        for j in from..std.num.min(from + HEAD_WORDS, b.end) {
+            r.read_list(entries)
+            if j < first { continue }
+            let start = r.list.docs
+            let at = source.locate(start)
+            r.list.docs = at
+            if r.docs > docs.len() || !r.list.skips(docs, at + (r.docs - start)) { fail damaged("two-letter postings") }
+            let split = !parts.is_empty() && r.docs > source.start + parts[source.i].size
+            let c = r.list.cursor(0)
+            for block in 0..r.list.blocks() {
+                if blocks % 32 == 0 && pending() { return .None }
+                blocks += 1
+                let n = if split {
+                    let (offset, _, base) = r.list.offsets(docs, block)
+                    c.next = block * POSTING_BLOCK
+                    let _ = c.block_at(docs, source.locate(start + (offset - at)), 0, base, false)
+                    c.decode_rows(docs, mut rows)
+                } else { c.read_rows(docs, block, mut rows) }
+                for i in 0..n {
+                    let row = rows[i].to_u64()
+                    bits[row >> 6] |= 1u64 << (row & 63)
+                }
+            }
+        }
+        from += HEAD_WORDS
+    }
+    let count = 0u64
+    for i in 0..bits.len() {
+        if i % 16384 == 0 && pending() { return .None }
+        count += bits[i].popcount()
+    }
+    .Some(count)
+}
+
+struct BeginningList {
+    key: u64
+    docs: u32
+    bits: Vec<u64>
+}
+
+priv fn Beginnings.order(b: Beginnings, mut heap: Vec<u64>, root: u64) {
+    sift(mut heap, root) { a, c => b.before(a, c) }
+}
+
+// Count a literal when choosing a prefix. Only extensions go into the list.
+fn Beginnings.pick(mut b: Beginnings, d: Lexicon, entries: [u8], docs: [u8], parts: [Away], rows: u64,
+    pending: || -> bool) -> Option<Vec<BeginningList>> fails { Error } {
+    let size = BEGINNING_BYTES + plane_size(rows)
+    let available = rows * BYTES_PER_HUNDRED_ROWS / 100 / size
+    if available == 0 { return .Some([]) }
+    let minimum = broad_minimum(rows)
+    b.ranges.retain { r => r.bytes > size && r.rows >= PREFIX_HITS && r.rows >= minimum }
+    b.trim()
+    let heap: Vec<u64> = []
+    for i in 0..b.ranges.len() { heap.push(i) }
+    if heap.is_empty() { return .Some([]) }
+    let h = heap.len() / 2
+    while h > 0 { h -= 1; b.order(mut heap, h) }
+    let picked: Vec<BeginningList> = []
+    let bits: Vec<u64> = []
+    while !heap.is_empty() && picked.len() < available {
+        let i = heap[0]
+        let r = b.ranges[i]
+        if r.rows < minimum { break }
+        if bits.is_empty() { bits = Vec.filled<u64>((rows + 63) >> 6, 0) }
+        let .Some(n) = r.collect(d, entries, docs, parts, r.counted, mut bits, pending)? else { return .None }
+        if !r.counted {
+            b.ranges[i].rows = n
+            b.ranges[i].counted = true
+        } else {
+            if n >= minimum {
+                picked.push(BeginningList { key: r.key, docs: n.to_u32(), bits: std.mem.take(mut bits) })
+            }
+            heap[0] = heap[heap.len() - 1]
+            heap.truncate(heap.len() - 1)
+        }
+        if !heap.is_empty() { b.order(mut heap, 0) }
+    }
+    .Some(move picked)
+}
+
+// Each directory entry is two scalars and a document count, all u32.
+// The bitmaps follow in the same order. At one row in eight they are
+// always dense, so their size and offsets follow from the row count.
+fn Prefixes.write_beginnings(p: Prefixes, mut out: std.bytes.Bytes) {
+    for list in p.beginnings {
+        out.push_u64_le(list.key)
+        out.push_u32_le(list.docs)
+    }
+    for list in p.beginnings { write_bits(list.bits, mut out) }
+}
+
+fn Dictionary.prefix_count(d: Dictionary) -> u64 { load32(d.bytes, 4) & 0xffffff }
+
+priv fn Dictionary.beginnings(d: Dictionary) -> u64 { load32(d.bytes, 4) >> 24 }
+
+fn Dictionary.prefix_end(d: Dictionary) -> u64 {
+    let stride = 8 * (1 + std.bytes.load_u16_le(d.bytes, 2).to_u64())
+    8 + d.prefix_count() * stride
+}
+
+/// Least frequency of each earlier word for a trial of the best positions.
+pub fn Snapshot.opening_minimum(s: Snapshot) -> u64 { broad_minimum(s.len()) }
+
+/// Use the lists after several common words. Ask about them only if
+/// a segment would otherwise use a stored set without positions.
+pub fn Snapshot.prefix_use(s: Snapshot, word: str, earlier: u64, common: () -> bool) -> Extensions {
+    if earlier >= 2 && !one_letter(word) && uncapped(word) {
+        for i in 0..s.segments() {
+            if s.segment(i).prefix_summary(i, word, .Stored) is .Some(_) {
+                if common() { return .Lists }
+                break
+            }
+        }
+    }
+    .Stored
+}
+
+fn Segment.prefix_summary(s: Segment, piece: u64, word: str, how: Extensions) -> Option<Summary> {
+    if one_letter(word) { return s.summary(piece, first_letter(word)) }
+    if how is .Lists { return .None }
+    let (key, size) = two_letters(word)
+    if size == 0 || size != word.len() { return .None }
+    let d = s.dictionary()
+    if !s.has_prefixes(d) { return .None }
+    let start = d.prefix_end()
+    let count = d.beginnings()
+    for i in 0..count {
+        let entry = start + i * BEGINNING_BYTES
+        if std.bytes.load_u64_le(d.bytes, entry) == key {
+            let at = start + count * BEGINNING_BYTES + i * plane_size(s.docs.to_u64())
+            return .Some(Summary { piece, field: 0, planes: 1, at, docs: load32(d.bytes, entry + 8) })
+        }
+    }
+    .None
+}
+
+fn Dictionary.check_beginnings(d: Dictionary, from: u64, limit: u64, rows: u64) -> u64 fails { Error } {
+    let count = d.beginnings()
+    let end = from + count * (BEGINNING_BYTES + plane_size(rows))
+    if end > limit { fail damaged("prefix directory") }
+    for i in 0..count {
+        let n = load32(d.bytes, from + i * BEGINNING_BYTES + 8)
+        if n == 0 || n > rows || n < broad_minimum(rows) { fail damaged("two-letter list") }
+    }
+    end
+}
