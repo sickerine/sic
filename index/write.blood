@@ -51,6 +51,8 @@ linear struct Writer {
     renews: bool = false
     renewals: Renewals = Renewals {}
     renewing: Renewing
+    // How many threads make new columns.
+    threads: u64
     // How many keys it has looked for.
     looked: u64 = 0
     // Whether records are missing in memory, and whether they have been requested for all that's still to come.
@@ -466,19 +468,30 @@ priv fn Writer.renew(mut w: Writer, number: u32, p: Place, move x: (Vec<(u16, Ne
 // Those that wait take memory. Once there are that many, documents are written as others are.
 priv fn Writer.can_renew(w: Writer) -> bool { w.renews && w.renewals.list.len() < w.budget / 128 }
 
-// Documents of a segment that few of the batch are in are written anew after all, and so are those of the largest segments if all new columns
-// together would take too long.
+// Documents are written anew after all if that costs less than new columns for the fields that they change.
 priv fn Writer.write_few(mut w: Writer, mut st: Generation) fails { Error } {
-    let counts = Vec.filled<u64>(w.origin, 0)
     let fields: Vec<Vec<u16>> = [[] for _ in 0..w.origin]
+    // Which fields each document changes, as bits, by their place in the list of its segment. There's no telling more than 63 apart.
+    let changed: Vec<u64> = []
+    let changes: Vec<Map<u64, u64>> = [Map.new() for _ in 0..w.origin]
     for r in w.renewals.list {
-        if !r.values.is_empty() { counts[r.place.piece] += 1 }
-        for (f, _) in r.values { if !fields[r.place.piece].contains(f) { fields[r.place.piece].push(f) } }
+        let (piece, bits) = (r.place.piece, 0u64)
+        for (f, _) in r.values {
+            let k = fields[piece].find_index({ x => x == f }) ?? fields[piece].len()
+            if k == fields[piece].len() { fields[piece].push(f) }
+            bits |= 1u64 << std.num.min(k, 63)
+        }
+        changed.push(bits)
+        if bits != 0 { changes[piece].insert(bits, (changes[piece].get_cloned(bits) ?? 0) + 1) }
     }
-    let stays = worth_it([(st.info.pieces[i].docs.to_u64() * fields[i].len(), counts[i]) for i in 0..w.origin], w.renewing.rows)
+    let stays: Vec<u64> = []
+    for i in 0..w.origin {
+        let all: Vec<(u64, u64)> = [(bits, n) for (bits, n) in changes[i].entries()]
+        stays.push(if fields[i].len() > 63 { 0 } else { worth_it(st.info.pieces[i].docs.to_u64(), w.threads, all) })
+    }
     for i in 0..w.renewals.list.len() {
         let p = w.renewals.list[i].place
-        if w.renewals.list[i].values.is_empty() || stays[p.piece] { continue }
+        if changed[i] & ~stays[p.piece] == 0 { continue }
         let s = st.segment(p.piece)
         let text = w.renewals.merged(i, w.fields, st.info, s.record(p.local, st.model_for(p.piece)?)?)?
         let (key, number) = (s.key(p.local), s.global(p.local))
@@ -944,8 +957,8 @@ priv fn renewal(fields: Fields, st: Generation, p: Place, mut doc: std.json.Doc,
 // Partial documents that only change numbers don't touch their records if columns may take as much memory and have as many rows as `renews` says. Others are
 // merged into the stored ones until the results fill the `room`. With `write`, whole ones are compared by writing their new records.
 priv fn prepare_lines(fields: Fields, st: Generation, origin: u64, src: [u8], start: u64, direct: bool, partial: bool, room: u64,
-    write: bool, symbols: sic.documents.Symbols, renews: Option<(u64, u64)>) -> Prepared {
-    let r = Renewing { room: (renews ?? (0, 0)).0, rows: (renews ?? (0, 0)).1 }
+    write: bool, symbols: sic.documents.Symbols, renews: Option<u64>) -> Prepared {
+    let r = Renewing { room: renews ?? 0 }
     let doc = std.json.Doc.new()
     let keys: Vec<str> = []
     let lines: Vec<(u64, str, Vec<u16>)> = []
@@ -1065,7 +1078,7 @@ priv fn Writer.lines(mut w: Writer, mut st: Generation, store: Store, mut input:
             if brief { step = std.num.max(65536u64, ROUND / workers) }
             let ranges = ranges_in(src, mut at, step, if partial { workers } else if brief { (ROUND + step - 1) / step } else { std.u64.MAX })
             let checked = st.info.pieces.len()
-            let renews: Option<(u64, u64)> = if merges && w.can_renew() { .Some((w.renewing.room, w.renewing.rows)) } else { .None }
+            let renews: Option<u64> = if merges && w.can_renew() { .Some(w.renewing.room) } else { .None }
             let blocks = std.tasks.par_map_dynamic(ranges, 1, { r =>
                 prepare_lines(w.fields, st, w.origin, src[r.0..r.1], r.0, direct, partial, room, write, w.symbols, renews)
             })
@@ -1207,9 +1220,9 @@ priv fn Writer.read_ahead(mut w: Writer, st: Generation, ops: [Operation]) needs
         for (from, to) in ranges_in(src, mut at, PART_AHEAD, std.u64.MAX) { parts.push((n, from, to)) }
         n += 1
     }
-    let (rows, room) = (w.renewing.rows, w.renewing.room)
+    let room = w.renewing.room
     let made = std.tasks.par_map_dynamic(parts, 1) { p =>
-        only_numbers(w.fields, st, w.origin, src.view_range(p.1, p.2), room, rows) catch { _ => .None }
+        only_numbers(w.fields, st, w.origin, src.view_range(p.1, p.2), room) catch { _ => .None }
     }
     let files: Vec<Option<Vec<Renewed>>> = [.Some([]) for _ in 0..std.num.max(n, 1)]
     if n == 0 { files[0] = .None }
@@ -1229,8 +1242,8 @@ priv fn Writer.read_ahead(mut w: Writer, st: Generation, ops: [Operation]) needs
 }
 
 // What some lines change, if that's only numbers of documents that are stored.
-fn only_numbers(fields: Fields, st: Generation, origin: u64, src: [u8], room: u64, rows: u64) -> Option<Vec<Renewed>> fails { Error } {
-    let r = Renewing { room, rows }
+fn only_numbers(fields: Fields, st: Generation, origin: u64, src: [u8], room: u64) -> Option<Vec<Renewed>> fails { Error } {
+    let r = Renewing { room }
     let doc = std.json.Doc.new()
     let out: Vec<Renewed> = []
     let at = 0u64
@@ -1530,7 +1543,7 @@ priv fn Store.commit(s: Store, batch: Batch, memory: u64, fill: bool, mut last: 
         fill
         fields: Fields.new(st.info.names), symbols: std.mem.replace(mut last.symbols, sic.documents.Symbols.new()), pending: Run.new(sic.documents.Written.new())
         change: Change { generation: 0, documents: 0, outcomes: [] }
-        budget: run_budget(memory), stops, renews: s.logged && s.brief, renewing: Renewing { room: join_limit(memory) / 2, rows: SOON * std.tasks.Tasks.width() }
+        budget: run_budget(memory), stops, renews: s.logged && s.brief, renewing: Renewing { room: join_limit(memory) / 2 }, threads: std.tasks.Tasks.width()
         ahead: if cold { Ahead { cold: true } } else { Ahead.for_files() }
     }
     let before = if cold { fetched() } else { Option<u64>.None }
