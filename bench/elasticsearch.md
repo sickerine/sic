@@ -2,7 +2,7 @@
 
 10,300,310 works of OpenAlex with title, abstract, authors, source, field, year, type, language and citations, 8.2 GB packed with zstd. Both on the same machine, one at a time, each with 8 GB of memory, cached files included.
 
-**With everything in memory and one client, sic 23d108fb is typically faster in seven of ten kinds of search, level in one and slower in two:** *by default* and all words with a filter. With 16 clients it gives more answers in six and fewer in four. In three kinds its slow searches take two to three and a half times as long as Elasticsearch's. With nothing in memory sic is [typically faster in eight of ten kinds](#with-nothing-in-memory-again), but its slow searches take up to five times as long. **sic wins the load**: everything can be searched in 73% of the time and is settled in 61%, in less than half the room, for about the same processor time.
+**With everything in memory and one client, sic 23d108fb is typically faster in seven of ten kinds of search, level in one and slower in two:** *by default* and all words with a filter. With 16 clients it gives more answers in six and fewer in four. In three kinds its slow searches take two to three and a half times as long as Elasticsearch's. With nothing in memory sic is [typically faster in eight of ten kinds](#with-nothing-in-memory-again), but its slow searches take up to five times as long. **sic wins the load**: everything can be searched in 73% of the time and is settled in 53%, in 38% of the room and with 54% of the processor time.
 
 ## Five runs in turns
 
@@ -67,7 +67,7 @@ Commits have other names since then: a97d925 is 4e5bcca1 in today's history and 
 
 ### How long Elasticsearch takes to get warm
 
-In the first two comparisons each row was asked for 5 s before it was measured. That's too short for Java, which compiles what it runs often a little at a time, most of all in the first row after a start. On 28 December both were asked the same 200 questions for 25 s a row, by one client, in the order of this table and after a single start each. Typical times of a round in milliseconds:
+In the first two comparisons each row was asked for 5 s before it was measured. That's too short for Java, which compiles what it runs often a little at a time, most of all in the first row after a start. On 28 December both, sic at 3c485caa, were asked the same 200 questions for 25 s a row, by one client, in the order of this table and after a single start each. Typical times of a round in milliseconds:
 
 | | the first round | after 3 s | the last 10 s |
 |---|---:|---:|---:|
@@ -216,13 +216,27 @@ sic 3c485caa on 28 December 2026, against Elasticsearch measured again on the sa
 
 ## Loads
 
+29 December 2026, one after the other from 01:56 to 02:23 UTC, one load each:
+
+| | everything can be searched | settled | processor time | on disk | most on disk | memory besides files |
+|---|---:|---:|---:|---:|---:|---:|
+| sic 129870fd | **298 s** | **346 s** | **1,056 s** | **5.5 GB** | **14.2 GB** | **1.4 GB** |
+| sic 4e5bcca1, the build of the first comparison | 330 s | 444 s | 2,106 s | 6.5 GB | 15.9 GB | 1.3 GB |
+| Elasticsearch 9.5.5 | 406 s | 655 s | 1,948 s | 14.6 GB | 42.6 GB | 3.0 GB |
+
+*Settled* is when merging is done. We kept every other job of ours away, but one still ran on ten cores from 01:59:50 to 02:02:26, during Elasticsearch's load, and read and wrote a few GB. Meanwhile Elasticsearch took in records about 15% slower than before and after, so without it the load may have been about 25 s shorter. sic would then be ready 1.3 times as fast instead of 1.4. During sic's two loads others moved 9 and 12 MB/s on average.
+
+The old build took 330 s here and 312 s two days before, so 5% between two loads is chance. Since then sic has a new file format.
+
+### The loads of 27 December
+
 | | everything can be searched | settled | processor time | on disk | most on disk | memory besides files |
 |---|---:|---:|---:|---:|---:|---:|
 | sic 8839ace | 332 s | 444 s | 1,884 s | 6.5 GB | 15.5 GB | 1.4 GB |
 | sic a97d925 | 312 s | 424 s | 2,136 s | 6.5 GB | 15.9 GB | 1.3 GB |
 | Elasticsearch 9.5.5 | 456 s | 723 s | 1,841 s | 14.7 GB | 52.3 GB | 3.0 GB |
 
-*Settled* is when merging is done. These are the loads that nobody else disturbed. Elasticsearch and sic 8839ace had the machine to themselves; during a97d925's load others still moved 15 MB/s. Processor time depends on that: Elasticsearch needed 2,032 s in both loads where others were at work, and 1,841 s alone. So we can't say how much of what 8839ace saves is its own, nor whether its 20 s more mean anything. All of them:
+These are the loads that nobody else disturbed. Elasticsearch and sic 8839ace had the machine to themselves; during a97d925's load others still moved 15 MB/s. Processor time depends on that: Elasticsearch needed 2,032 s in both loads where others were at work, and 1,841 s alone. So we can't say how much of what 8839ace saves is its own, nor whether its 20 s more mean anything. All of them:
 
 | | searched | settled | processor time | most on disk | others on the disk | |
 |---|---:|---:|---:|---:|---:|---|
@@ -234,7 +248,7 @@ sic 3c485caa on 28 December 2026, against Elasticsearch measured again on the sa
 | Elasticsearch, third | 726 s | 856 s | 4,362 s | 40.9 GB | 863 MB/s | other jobs of ours ran out of memory for 6 minutes; not used |
 | Elasticsearch, fourth | 456 s | 723 s | 1,841 s | 52.3 GB | 9 MB/s | |
 
-Of sic's 632 bytes for a record 380 are the record itself, 211 the words and 34 the fields to filter, sort and group by. Of Elasticsearch's 1,398, once merged into one segment, 1,118 are records and 238 words.
+Of 8839ace's 632 bytes for a record (129870fd takes 536) 380 are the record itself, 211 the words and 34 the fields to filter, sort and group by. Of Elasticsearch's 1,398, once merged into one segment, 1,118 are records and 238 words.
 
 ## Same answers
 

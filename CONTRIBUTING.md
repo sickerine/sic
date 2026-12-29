@@ -10,7 +10,7 @@ Please open an issue before you write a larger change, so that nobody does the s
 
 ```sh
 BLOOD_TOOLCHAIN_AUTO=1 blood pkg fetch    # once: the version of Blood that sic is built with, and libraries
-blood build --release sic.server.main -o ./sic-server
+sh version.sh -- blood build --release sic.server.main -o ./sic-server
 ./sic-server --db-path data --http-addr 127.0.0.1:7700
 ```
 
@@ -26,6 +26,17 @@ blood test --release
 ```
 
 Both have to pass on every commit. [conformance/README.md](conformance/README.md) says how to compare a build with Meilisearch, and `bench/bench.py` measures one. `bench/grow.py` loads many millions of documents into one and notes how it grows. `bench/census.py` counts what all works of OpenAlex have and how many bytes an even share of them takes. `bench/count.py` counts the processor's instructions of two builds, which shows a slower kind of search even on a busy machine. If something got slower that nobody touched, `bench/inlined.py` lists the functions that the compiler no longer builds into their callers. On GitHub the workflow Checks does that for a branch's last commit against the one before, if it's run with `count`.
+
+## Versions
+
+Every batch that lands on main gets the next number, a tag such as `v0.1.0-nightly.12`. [The tags](https://github.com/sickerine/sic/tags) say what changed in each, and so does `sh version.sh list`. A number is never used twice.
+
+A program tells which it is with `--version`, in the first line of its log, and as `sicVersion` in `GET /version`: `0.1.0-nightly.12`, or `0.1.0-nightly.12+abc1234` for a commit after that one. That's what a measurement has to name. A build knows it only if it's made through `version.sh`, as above. Others call themselves `unnamed`. `version.sh` also has the version that the numbers lead to.
+
+Every three hours [nightly.yml](.github/workflows/nightly.yml) publishes the newest number whose checks passed. It tries each file with `conformance/shipped.py` before. Run by hand with `dry`, or on a branch, it does all of that and publishes nothing.
+
+- What the tags don't say goes into [notes.md](.github/nightly/notes.md): what's new, what got slower, known faults.
+- The last 14 downloads stay, and those with `kept` in their title: the last before the files changed gets that by itself.
 
 ## What makes Blood code slow
 
