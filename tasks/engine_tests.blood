@@ -1132,6 +1132,94 @@ test "a refused upload leaves the nested fields of the one before it alone" (see
     }
 }
 
+priv fn send_lines(e: Engine, lines: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let file = e.new_file()
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(lines, "\n"))) catch { x => fail from_io(x) }
+    let _ = e.enqueue(.Add { index: "films", file, count: lines.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+}
+
+priv fn filtered_keys(e: Engine, filter: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let r = e.read("films")?
+    defer Reader.close(move r)
+    let found = e.chosen(r.snapshot, "films", r.settings, text(filter))?
+    let .Some(p) = found else { fail internal("empty filter") }
+    let keys: Vec<str> = []
+    for i in 0..p.parts() {
+        for d in documents_in(r.snapshot, found, i) { keys.push(r.snapshot.key(d) ?? fail internal("missing document")) }
+    }
+    keys.sort_by { a, b => a.cmp(b) }
+    keys
+}
+
+priv fn same_uploads(e: Engine, plain: Engine, filters: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    assert contents(e, "films")? == contents(plain, "films")?
+    let a = parsed(e.index_stats("films", false, false)?)
+    let b = parsed(plain.index_stats("films", false, false)?)
+    assert value_of(a, "fieldDistribution") == value_of(b, "fieldDistribution")
+    for f in filters { assert filtered_keys(e, f)? == filtered_keys(plain, f)? }
+}
+
+test "a refused upload leaves nested fields intact across runs, joins and restarts" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let r = std.rand.seeded(seed)
+        let options = Options { dir: "/batch", memory: 2 << 20 }
+        let plain = Engine.open(Options { dir: "/plain" })?
+        defer Engine.close(move plain)
+        let filters: Vec<str> = ["id EXISTS", "x EXISTS", "pad EXISTS", "_geoRadius(2, 3, 100)"]
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            let settings = object_of([("filterableAttributes", texts(["id", "x", "pad", "_geo"]))])
+            let configure = Work.Configure { index: "films", settings, reset: false, new_index: true }
+            let _ = e.enqueue(configure, .None)?
+            let _ = plain.enqueue(configure, .None)?
+            assert e.step()? && plain.step()?
+            let files = 4 + r.below(3)
+            let refused: Vec<bool> = []
+            for i in 0..files {
+                // Two files take more than a run. The first may come through the small file reader.
+                let pad = "a".repeat(if i == 0 && r.below(2) == 0 { 60 } else { 84 })
+                let start = 10000 + 1000 * i
+                let lines: Vec<str> = []
+                for k in 0..600 + r.below(32) {
+                    let (id, value) = (start + k, r.below(5))
+                    lines.push("{\"id\":$id,\"x\":{\"f$i\":$value},\"pad\":\"$pad\"}")
+                }
+                filters.push("x.f$i EXISTS")
+                filters.push("x.f$i = 1")
+                // The final refusal leaves no later field to take the number of a lost name.
+                let bad = i + 1 == files || (i > 1 && i + 2 < files && r.below(3) == 0)
+                refused.push(bad)
+                if bad {
+                    lines[r.below(lines.len())] = "{}"
+                } else {
+                    // Only the last place counts. The batch has to try this file twice.
+                    let retry = i == 1 || (i > 1 && r.below(3) == 0)
+                    let id = start + lines.len()
+                    if retry { lines.push("{\"id\":$id,\"_geo\":{\"lat\":2,\"lng\":3}}") }
+                    send_lines(plain, lines)?
+                    assert plain.step()?
+                    if retry { lines.insert(r.below(lines.len() - 1), "{\"id\":$id,\"_geo\":\"here\"}") ?? () }
+                }
+                send_lines(e, lines)?
+            }
+            assert e.step()? && !e.step()?
+            for i in 0..files {
+                let task = parsed(e.task((i + 1).to_u32(), Access {})?)
+                assert text_of(task, "status") == .Some(if refused[i] { "failed" } else { "succeeded" })
+            }
+            same_uploads(e, plain, filters)?
+            let before = segments(e, "films")?
+            idle(e)
+            assert segments(e, "films")? < before
+            same_uploads(e, plain, filters)?
+        }
+        let again = Engine.open(options)?
+        defer Engine.close(move again)
+        same_uploads(again, plain, filters)?
+    }
+}
+
 test "an upload that can't be read fails alone, and all others that waited with it go into one segment" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
         let r = std.rand.seeded(seed)
@@ -1156,9 +1244,7 @@ test "an upload that can't be read fails alone, and all others that waited with 
             let distinct: Map<u64, bool> = Map.new()
             for d in docs { distinct.insert(d.0, true) }
             wanted.push((code, if wrong == "" { distinct.len() } else { 0 }))
-            let file: str = e.new_file()
-            std.sys.Fs.write_atomic(file, std.bytes.of_str(std.text.join(lines, "\n"))) catch { x => fail from_io(x) }
-            let _ = e.enqueue(.Add { index: "films", file, count: lines.len(), primary: .None, partial: false, create: true, new_index: true }, .None)?
+            send_lines(e, lines)?
         }
         assert e.step()? && !e.step()?
         for i in 0..wanted.len() {
@@ -2571,20 +2657,25 @@ test "a small index is put into one segment in the next pause if a task came whi
     }
 }
 
-test "an index opened while another is put into one segment gets its turn in the same pause" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
-        let e = Engine.open(Options { dir: "/db" })?
-        defer Engine.close(move e)
-        uneven_segments(e, "b", seed)?
-        close_index(e, (e.entry("b") ?? fail index_missing("b")).dir)
-        uneven_segments(e, "a", seed)?
-        let quiet = std.sync.WaitFlag.new()
-        defer std.sync.WaitFlag.close(move quiet)
-        e.tidy_up(quiet, { _ => true })
-        let since = e.sleep(quiet, { _ => (segments(e, "b") ?? 0) == 2 }, .Some(std.sys.Clock.now()))
-        assert segments(e, "a")? == 1 && since.is_some()
-        e.tidy_up(quiet, { _ => true })
-        assert e.sleep(quiet, { _ => true }, since).is_none() && segments(e, "b")? == 1
+test "an index opened during or just after the last join gets its turn in the same pause" (seed: u64) {
+    for during in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/db" })?
+            defer Engine.close(move e)
+            uneven_segments(e, "b", seed)?
+            close_index(e, (e.entry("b") ?? fail index_missing("b")).dir)
+            uneven_segments(e, "a", seed)?
+            let quiet = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move quiet)
+            e.tidy_up(quiet, { _ => true })
+            let since = e.sleep(quiet, { _ => !during || (segments(e, "b") ?? 0) == 2 }, .Some(std.sys.Clock.now()))
+            assert segments(e, "a")? == 1
+            if !during { assert segments(e, "b")? == 2 }
+            e.tidy_up(quiet, { _ => true })
+            assert e.nap(since).1
+            let next = e.sleep(quiet, { _ => true }, since)
+            assert segments(e, "b")? == 1 && !e.nap(next).1
+        }
     }
 }
 
