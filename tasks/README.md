@@ -137,6 +137,14 @@ after a restart of the machine. Searches compare nothing. If the server breaks d
 wants the index waits for it, and so do the tasks behind one for that index, also those of other indexes. What's open is noted
 through a mapping, so on file systems that write every change to a new place, as btrfs and ZFS do, a full disk may end the server.
 
+## Learning between tasks
+
+An index learns how to pack its documents once no task has come for two seconds. If tasks keep coming, it tries in a shorter
+pause as soon as it has waited for four seconds in vain, in all pauses since together. A task that comes then waits until
+learning is given up, about ten milliseconds, and the next try needs a pause twice as long as all that was given up. So changes
+that come steadily aren't held up again and again, and with one every 50 ms an index only learns when they stop. Its segments
+are merged meanwhile.
+
 ## Webhooks and exports
 
 `e.call_webhooks()` sends what finished batches have to tell and returns after `e.stop()`. Call it on `CALLERS` threads of its
