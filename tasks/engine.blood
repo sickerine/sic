@@ -54,10 +54,16 @@ struct Busy {
     named: bool = false
     /// When the disk refused to make an index safe, or when the server was started after a breakdown.
     refused: Option<u64> = .None
-    /// The indexes with segments that there was no room on the disk to merge, and when that was.
-    no_room: Vec<(u32, u64)> = []
-    /// How many nanoseconds were spent on small merges and on others that a new task cut off, since none were left to do.
-    wasted: [u64; 2] = [0, 0]
+    /// The indexes with segments that there was no room on the disk to merge.
+    no_room: Waits = Waits {}
+    /// Those that couldn't learn a model, for want of room or as the disk refused it. Their segments are merged without.
+    unlearned: Waits = Waits {}
+    /// How many bytes the log had when it was last written anew that aren't of tasks, batches or commits.
+    others: u64 = 0
+    /// How many nanoseconds were spent on each of the chores of a pause that a new task cut off, since none was left to do.
+    wasted: [u64; 3] = [0, 0, 0]
+    /// How many were only waited, for an index that's about to learn, until a new task came.
+    in_vain: u64 = 0
     /// What the server has died with, and what it's at.
     attempt: Attempt = Attempt {}
     /// The tasks of a batch that failed because of one of them, as runs, and how many of them are done at a time now.
@@ -65,6 +71,8 @@ struct Busy {
     most: u64 = 1
     /// The last batch failed because of something else, such as an embedder that doesn't answer.
     hindered: bool = false
+    /// Why the start couldn't make the log safe, until that's told.
+    unswept: Option<str> = .None
 }
 
 /// Opens the directory, or starts it.
@@ -75,8 +83,6 @@ pub fn Engine.open(options: Options) -> Engine needs { std.sys.Fs, http.Client, 
     let folders: Vec<(u32, bool)> = folders_in(indexes).map({ n => (n, is_there("$indexes/$n/known") || is_there("$indexes/$n/manifest")) })
     let last: Attempt = options.last_attempt()
     let ledger = Ledger.open("${options.dir}/log", folders, last.safe)?
-    // Not if it was refused, for then nothing was changed.
-    mark_folder(options.dir)
     let _ = try remove_staged(options.dir, ["log.moved", "importing"])
     let e = assembled(options, move ledger)
     errdefer Engine.close(move e)
@@ -92,12 +98,13 @@ pub fn Engine.open(options: Options) -> Engine needs { std.sys.Fs, http.Client, 
         e.add_default_keys()?
         e.add_features()
     }
-    e.sweep()
+    // A server that was killed may have written that a task is over without a sync, and a power cut can still take that back. So
+    // nothing is removed before the log is safe. If the disk refuses that, everything stays, and the start goes on: what's there
+    // can be searched, and changes are refused as long as the disk is like that.
+    let found = try e.ledger.settle_found()
+    e.sweep(found.is_ok())
+    if found is .Err(x) { Shared.with_mutex(e.busy) { mut b => b.unswept = .Some(x.message.clone()) } }
     e.look_back()
-    // If there's no room for that, commits stay as older versions wrote them.
-    if !e.ledger.is_titled() { let _ = try e.rewrite_log() }
-    let brief: bool = e.ledger.is_titled()
-    Shared.with_mutex(e.shelf) { mut s => s.brief = brief }
     move e
 }
 
@@ -151,6 +158,8 @@ pub fn Engine.stop(e: Engine) needs { std.sys.Fs } {
     e.note_stop()
     e.call_off()
     Shared.with_mutex(e.ledger.queue) { mut q => q.tell([]) }
+    // Nobody waits for the worker, which may be learning a model.
+    Shared.with_mutex(e.shelf) { mut s => s.excuse() }
 }
 
 /// Gives up the current batch as soon as possible.
@@ -177,7 +186,7 @@ pub fn elsewhere() -> Error { Error.new(ELSEWHERE, "") }
 pub const ELSEWHERE: str = "elsewhere"
 
 /// Removes what no task and no index needs. A crash can leave such files.
-priv fn Engine.sweep(mut e: Engine) needs { std.sys.Fs } {
+priv fn Engine.sweep(mut e: Engine, safe: bool) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree("${e.options.dir}/scratch")
     let used: Map<str, bool> = Map.new()
     let sure: bool = true
@@ -195,8 +204,13 @@ priv fn Engine.sweep(mut e: Engine) needs { std.sys.Fs } {
         }
     }
     let files: str = "${e.options.dir}/files"
-    if sure { for x in std.sys.Fs.list(files) ?? [] { if !used.contains(x.name) { let _ = try std.sys.Fs.remove("$files/${x.name}") } } }
+    for x in std.sys.Fs.list(files) ?? [] {
+        if used.contains(x.name) { continue }
+        // The name of one that stays isn't given to another, for its task may come back.
+        if safe && sure { let _ = try std.sys.Fs.remove("$files/${x.name}") } else { next = std.num.max(next, (std.num.parse_u64(x.name) ?? 0) + 1) }
+    }
     e.files.with { a => a.store(next, .Relaxed) }
+    if !safe { return }
     // The log knows them all, so what isn't in the catalog was dropped or never finished.
     let dirs: Map<u32, bool> = Map.new()
     Shared.with_mutex(e.ledger.catalog) { mut c => for x in c.indexes.values() { dirs.insert(x.dir, true) } }
@@ -241,8 +255,8 @@ fn Engine.logged_documents(e: Engine, uid: u32) -> std.bytes.Bytes needs { std.s
 fn Engine.logged_size(e: Engine, uid: u32) -> u64 { Shared.with_mutex(e.ledger.queue) { mut q => match q.find(uid) { .Some(i) => q.rows[i].body.to_u64(), .None => 0 } } }
 
 /// Up to how many bytes of documents go into the log with their task, and stay there. One sync makes all safe that arrives
-/// at the same time, where a file takes two of its own.
-pub const IN_LOG: u64 = 128 << 10
+/// at the same time, where a file takes two of its own. If too much waits there already, they go to a file all the same.
+pub const IN_LOG: u64 = 1 << 20
 
 /// Whether an earlier upload is waiting for its turn, apart from the batch being indexed.
 pub fn Engine.upload_waits(e: Engine) -> bool {
@@ -311,14 +325,32 @@ pub fn Engine.propose(e: Engine, w: Work, metadata: Option<str>, documents: [u8]
         // The log tells how many bytes of documents it has, which count for a batch.
         if body.is_empty() || is_packed(body) {
             body = []
-            sync_file(path)?
-            sync_dir(path)?
+            sync_entry(path)?
         }
     }
-    let (uid, record, at, job) = e.ledger.propose(metadata, body) { _, _ => Job.Do { work: work.clone() } }?
+    let full = false
+    let made = try e.ledger.propose(metadata, body) { q, _ =>
+        full = !q.has_room(body.len())
+        if full { fail internal("Too many documents wait in the log.") }
+        Job.Do { work: work.clone() }
+    }
+    if full && work is .Add { file, .. } {
+        let path: str = e.file_path(file)
+        if !documents.is_empty() { write_quickly(path, body)? }
+        body = []
+        sync_entry(path)?
+        made = try e.ledger.propose(metadata, body) { _, _ => Job.Do { work: work.clone() } }
+    }
+    let (uid, record, at, job) = made?
     // The task has its documents with it now, or isn't there.
     if body.len() > 0 && documents.is_empty() { if job.file() is .Some(f) { let _ = try std.sys.Fs.remove(e.file_path(f)) } }
     (Pledge { uid, record }, summary(uid, at, job, metadata))
+}
+
+/// Makes a file and its name safe.
+priv fn sync_entry(path: str) needs { std.sys.Fs } fails { Error } {
+    sync_file(path)?
+    sync_dir(path)?
 }
 
 /// An index may be named once in a swap.
@@ -434,16 +466,28 @@ fn Engine.asked_so_far(e: Engine) -> Vec<(str, std.json.Value)> {
 priv fn progress(tasks: u64) -> str { "{\"steps\":[{\"currentStep\":\"processing tasks\",\"finished\":0,\"total\":$tasks}],\"percentage\":0.0}" }
 
 /// The documents of a task, one a line, as long as it isn't done.
-pub fn Engine.task_documents(e: Engine, uid: u32, a: Access) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
-    let missing: Error = Error.new("task_file_not_found", "Task `$uid` does not contain any documents. Only `documentAdditionOrUpdate` tasks with the statuses `enqueued` or `processing` contain documents")
+pub fn Engine.task_documents(e: Engine, uid: u32, a: Access) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    e.documents_in(e.waiting_file(uid, a)?, uid, a)?
+}
+
+/// The name of the file with the documents of a task that isn't done.
+fn Engine.waiting_file(e: Engine, uid: u32, a: Access) -> str needs { std.sys.Fs } fails { Error } {
     let name: Option<str> = Shared.with_mutex(e.ledger.queue) { mut q =>
         let r: Row = q.the_task(uid, a)?
         if r.is_over() { .None } else { q.load(r)?.0.file() }
     }
-    // It may have been done meanwhile.
-    let .Some(n) = name else { fail missing }
-    let logged: std.bytes.Bytes = e.logged_documents(uid)?
-    if logged.len() > 0 { logged } else { stored_documents(e.file_path(n)) ?? std.bytes.Bytes.new() }
+    name ?? fail Error.new("task_file_not_found", "Task `$uid` does not contain any documents. Only `documentAdditionOrUpdate` tasks with the statuses `enqueued` or `processing` contain documents")
+}
+
+/// What's in such a file. The task may have been done since its name was looked up, and then it's no error that the file is gone.
+fn Engine.documents_in(e: Engine, name: str, uid: u32, a: Access) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    try {
+        let logged: std.bytes.Bytes = e.logged_documents(uid)?
+        if logged.len() > 0 { logged } else { stored_documents(e.file_path(name))? }
+    } catch { x => {
+        let _ = e.waiting_file(uid, a)?
+        fail x
+    } }
 }
 
 /// The batches that are over and later than `last`, of those that some tasks are in, as `changes` tells them. The

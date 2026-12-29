@@ -53,7 +53,19 @@ SIC = [("as in race.py", {"rankingRules": ["sort"], **ALL, **FACETS}, list(COUNT
        ("ask, all counted", ALL, ["ask, all counted", "ask, share, all counted", "ask, all words, all counted"])]
 
 
+def splits(ask, index, field):
+    """Whether a field splits what's asked into words. That of `race.py load elastic` gets them split already, so it would take a
+    whole question for one word and find nothing, very quickly."""
+    return len(ask("POST", f"{index}/_analyze", json.dumps({"field": field, "text": "two words"}))["tokens"]) > 1
+
+
 class Theirs(Plain):
+    def start(self):
+        super().start()
+        if not splits(self.http.ask, "/docs", "text"):
+            self.stop()
+            raise SystemExit(f"{self.folder} isn't from `race.py load plain`: its text doesn't split a question into words")
+
     def request(self, row, q, limit=10):
         if row["name"] in RACE:
             return super().request(RACE[row["name"]], q)
@@ -162,7 +174,7 @@ def measured(side, called, rows, asked):
         print("==", called, how, flush=True)
         cut()
         try:
-            keep(called, how, marked(side, getattr(race, how)(side, asked[:200])))
+            keep(called, how, marked(side, getattr(race, how)(side, asked)))
         finally:
             side.stop()
         if times := cut():
@@ -207,13 +219,13 @@ def main(called, folder=None):
     asked = json.load(open(WORK + "/questions.json"))
     theirs = Theirs() if os.path.exists(f"{WORK}/plain/data") else None
     if called == "elasticsearch":
-        return measured(theirs, called, ROWS, asked)
+        return measured(theirs, called, ROWS, asked[:200])
     shutil.rmtree(folder, ignore_errors=True)
     shutil.copytree(f"{WORK}/sic", folder + "/sic", ignore=shutil.ignore_patterns("side"))
     for name, settings, rows in SIC:
         ours = Copy(folder + "/sic", *(["--experimental-ask"] if name.startswith("ask") else []))
         ours.arrange(called, name, settings)
-        measured(ours, called, rows, asked)
+        measured(ours, called, rows, asked[:200])
         for row in rows:
             if row not in RACE or row.startswith("ask") and ROWS[row]["total"]:
                 totals(ours, theirs, called, row, asked)

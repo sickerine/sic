@@ -7,8 +7,7 @@ namespace sic.tasks
 //   record   a byte that tells which, then its fields; numbers are little endian, texts have their
 //            length in front as u32
 //
-// The file begins with `TITLE`. One that doesn't is from before 28 December 2026 and is read as well. Versions from then
-// take a marked one for no log at all, and so don't misread the changes that the commits in it may be.
+// The file begins with `TITLE`, by which a snapshot of another version is known too.
 //
 // What a crash left at the end without being whole is cut off when the file is opened, and so are the zeros
 // that the file has behind the last record while it's in use. Only what was never synced may be cut, so syncs
@@ -24,8 +23,7 @@ namespace sic.tasks
 
 const HEAD: u64 = 12
 
-/// Read as the length of a record it's more than such a version would find in the file.
-const TITLE: str = "sic log2"
+const TITLE: str = "sic log${sic.index.FORMAT}"
 
 const SAFE: u8 = 6
 const VOID: u8 = 7
@@ -33,12 +31,14 @@ const VOID: u8 = 7
 /// The file, open for appending.
 linear struct Log {
     priv fd: std.os.Fd
-    /// Where the first frame is.
+    /// Where the first frame is, or 0 if there's no title yet.
     start: u64
     /// Where the next frame goes.
     end: u64
-    /// Up to where the file has blocks.
+    /// Up to where the file has blocks. Behind the last frame there's nothing but zeros in them, or a start could read what's there.
     priv filled: u64
+    /// Unless that's behind `end`: up to here there may be bytes of frames that were taken back. The next write clears them.
+    priv stale: u64 = 0
     /// Where frames start that weren't synced yet, and the frames, if they're to be kept until then.
     priv unsynced: Vec<(u64, std.bytes.Bytes)> = []
     priv keeps: bool = false
@@ -78,16 +78,11 @@ fn Log.open(path: str, shown: Option<str> = .None) -> Log needs { std.sys.Fs } f
     Log { fd, start: if first.view_of() == std.bytes.of_str(TITLE) { TITLE.len() } else { 0 }, end, filled: end }
 }
 
-/// Refuses a title of ours that isn't this version's. The last letter goes up when older versions can't read the file any more.
-/// If only one is wrong otherwise, it's damaged, for a log without a title doesn't begin with anything like it.
+/// Refuses a file that begins otherwise. Nothing is there yet if the title isn't, or only zeros.
 priv fn check_title(first: [u8], shown: str) fails { Error } {
     let title: [u8] = std.bytes.of_str(TITLE)
-    if first.len() < title.len() || first[0..title.len()] == title { return }
-    let last = title.len() - 1
-    let same = 0u64
-    for i in 0..title.len() { if first[i] == title[i] { same += 1 } }
-    if same < last { return }
-    if first[last] > title[last] && first[last] <= '9' { fail internal("$shown was written by a newer version of sic. Nothing was changed. $GO_BACK") }
+    if first.len() < title.len() || first == title || first.all({ b => b == 0 }) { return }
+    if first.starts_with(std.bytes.of_str("sic log")) && first[7] >= '0' && first[7] <= '9' { fail another_version(shown) }
     fail internal("$shown is damaged at byte 0: it doesn't begin as it was written. Nothing was changed. Put back a snapshot or a copy of the whole folder.")
 }
 
@@ -118,24 +113,34 @@ fn Log.append(mut l: Log, record: [u8], keep: u64 = 0) -> u64 needs { std.sys.Fs
     at
 }
 
-/// Writes a frame and sees to it that the file has so many bytes behind it.
+/// Writes a frame and sees to it that the file has so many bytes behind it. Blocks that are there already have their zeros.
 priv fn Log.put(mut l: Log, frame: std.bytes.Bytes, more: u64) needs { std.sys.Fs } fails { Error } {
     let end: u64 = l.end + frame.len()
     let bytes: std.bytes.Bytes = frame.clone()
-    if end + more > l.filled { bytes.resize(frame.len() + more, 0) }
-    if (try write_all_at(l.fd, l.end, bytes)) is .Err(x) {
+    // What was taken back is cleared by the same write, so nothing can follow this frame that isn't cleared.
+    if l.stale > end { bytes.resize(l.stale - l.end, 0) }
+    let to: u64 = std.num.max(l.filled, end + more)
+    let written = try {
+        if end > l.filled { bytes.resize(to - l.end, 0) } else if to > l.filled { write_all_at(l.fd, l.filled, Vec.filled<u8>(to - l.filled, 0))? }
+        write_all_at(l.fd, l.end, bytes)?
+    }
+    if written is .Err(x) {
         // Nobody will be told that the record is there, so the next start mustn't find it.
-        let _ = try write_all_at(l.fd, l.end, Vec.filled<u8>(std.num.min(bytes.len(), l.filled - l.end), 0))
+        let behind: u64 = std.num.min(l.end + bytes.len(), l.filled)
+        let cleared = try write_all_at(l.fd, l.end, Vec.filled<u8>(behind - l.end, 0))
+        l.stale = if cleared is .Ok(_) { 0 } else { behind }
         let _ = try std.sys.Fs.truncate(l.fd, l.filled)
         fail x
     }
     l.end = end
-    l.filled = std.num.max(l.filled, end + more)
+    l.filled = to
+    l.stale = 0
 }
 
 /// Takes back everything from a point on that was written since the last sync.
 fn Log.rewind(mut l: Log, at: u64) {
     l.unsynced.retain { x => x.0 < at }
+    l.stale = std.num.max(l.stale, l.end)
     l.end = at
 }
 
@@ -154,6 +159,12 @@ fn Log.void(mut l: Log, places: Vec<u64>) {
         x.1 = frame
     }
 }
+
+/// Whether everything that another process has written is known to be safe.
+fn Log.is_sure(l: Log) -> bool { l.found <= std.num.max(l.start, l.sure) }
+
+/// Whether the record at `at` can't get lost any more.
+fn Log.has_safe(l: Log, at: u64) -> bool { at < std.num.max(l.safe, l.sure) }
 
 /// Keeps what's written until it's synced.
 fn Log.keep(mut l: Log) { l.keeps = true }
@@ -201,8 +212,8 @@ fn Log.is_damaged(l: Log, at: u64) -> bool needs { std.sys.Fs } fails { Error } 
 fn Log.write_again(mut l: Log) needs { std.sys.Fs } fails { Error } {
     l.failed = true
     if l.start > 0 { write_all_at(l.fd, 0, std.bytes.of_str(TITLE))? }
-    let from: u64 = std.num.max(l.start, l.sure)
-    if l.found > from {
+    if !l.is_sure() {
+        let from: u64 = std.num.max(l.start, l.sure)
         let end: u64 = l.each(l.found, from) { record, at =>
             let frame = std.bytes.Bytes.new()
             push_frame(mut frame, record)
@@ -212,6 +223,7 @@ fn Log.write_again(mut l: Log) needs { std.sys.Fs } fails { Error } {
     }
     for (at, frame) in l.unsynced { write_all_at(l.fd, at, frame)? }
     write_all_at(l.fd, l.end, Vec.filled<u8>(l.filled - l.end, 0))?
+    l.stale = 0
 }
 
 fn push_frame(mut out: std.bytes.Bytes, record: [u8]) {
@@ -250,6 +262,7 @@ fn Log.cut(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.truncate(l.fd, at) catch { e => fail from_io(e) }
     l.end = at
     l.filled = at
+    l.stale = 0
 }
 
 /// Bytes of the file. What isn't safe yet is there even if the disk has failed.
@@ -264,6 +277,13 @@ fn Log.read(l: Log, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } f
         let n: u64 = std.sys.Fs.read_at(l.fd, at + out.len(), len - out.len(), mut out) catch { e => fail from_io(e) }
         if n == 0 { break }
     }
+    out
+}
+
+/// The same of something that's known to be there. What's missing would look like empty fields, and be written into a new log.
+fn Log.read_all(l: Log, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let out: std.bytes.Bytes = l.read(at, len)?
+    if out.len() < len { fail lost() }
     out
 }
 
