@@ -1,6 +1,6 @@
 # At rest and with many clients
 
-What sic, Meilisearch and Elasticsearch take while nobody asks, how long they take to start, and how many clients at once they serve. [load.py](load.py) measures it, and [readme.py](readme.py) writes the tables into the [README](../README.md#at-rest-and-with-many-clients). The numbers there are from sic c9d9038f, Meilisearch 1.60.1 and Elasticsearch 9.5.5, 28 December 2026.
+What sic, Meilisearch and Elasticsearch take while nobody asks, how long they take to start, and how many clients at once they serve. [load.py](load.py) measures it, and [readme.py](readme.py) writes the tables into the [README](../README.md#at-rest-and-with-many-clients).
 
 ## Repeat it
 
