@@ -144,14 +144,14 @@ sic 23d108fb and Elasticsearch 9.5.5. With nothing in memory: sic 3c485caa and E
 | BM25, all words | **2.3× faster** | **3.4× faster** | **2.2× faster** |
 | BM25, any word | **2.2× faster** | **3.9× faster** | **2.1× faster** |
 | BM25, any word, all counted | **5.1× faster** | **4.8× faster** | **6.1× faster** |
-| BM25, any word, with a filter | 1.6× slower | **2.9× faster** | 3.0× slower |
+| BM25, any word, with a filter | **3.0× faster** | **2.9× faster** | **1.6× faster** |
 | how many match a filter asked before | **18× faster** | – | **2.0× faster** |
 | how many match a new filter | **2.4× faster** | **2.5× faster** | 1.1× slower |
 | all records by author | **4.7× faster** | **4.1× faster** | **Elasticsearch failed** |
 
 *By default* isn't the same work: Elasticsearch takes records with any of the words, sic wants all of them and drops some from the end until it has enough. With 16 at once the mean time decides and not the typical one, so sic's slow searches weigh more: for *all words, as spelled* its typical time is the same as Elasticsearch's, its mean twice as long.
 
-Each kind is asked until its typical time stays within 3%, for at most 30 seconds. It hadn't settled by then in one of the five runs of Elasticsearch for *BM25, any word, all counted* and for *a filter asked before*, and in one of sic's for *all words, as spelled* and for *all records by author*. *BM25, any word, with a filter* wasn't measured again: with files in memory and with 16 at once it's sic f4f8447a of 27 December, against Elasticsearch with words of its own.
+Each kind is asked until its typical time stays within 3%, for at most 30 seconds. It hadn't settled by then in one of the five runs of Elasticsearch for *BM25, any word, all counted* and for *a filter asked before*, and in one of sic's for *all words, as spelled* and for *all records by author*. *BM25, any word, with a filter* was measured by itself: with files in memory and with 16 at once it's sic 0.1.0-nightly.1, five runs of each engine in turns from 04:14 to 04:20 UTC on 29 December.
 
 | sic loads |  | Elasticsearch | sic |
 |---|---:|---:|---:|
@@ -176,7 +176,7 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 | BM25, all words | 2.15 | **0.94** | 5.49 | **3.39** |
 | BM25, any word | 3.84 | **1.71** | 10.8 | **6.45** |
 | BM25, any word, all counted | 15.5 | **3.03** | 51.7 | **9.53** |
-| BM25, any word, with a filter | 6.2 | 9.9 | 17.8 | 30.7 |
+| BM25, any word, with a filter | 7.85 | **2.62** | 18.4 | **4.79** |
 | how many match a filter asked before | 4.61 | **0.25** | 15.0 | **0.29** |
 | how many match a new filter | 4.30 | **1.81** | 10.4 | **2.90** |
 | all records by author | 1,740 | **369** | 1,897 | **372** |
@@ -203,7 +203,7 @@ sic 129870fd and Elasticsearch 9.5.5. One load each, one after the other, from 0
 | BM25, all words | 4,871 | **10,842** |
 | BM25, any word | 3,244 | **6,693** |
 | BM25, any word, all counted | 608 | **3,696** |
-| BM25, any word, with a filter | 2,168 | 713 |
+| BM25, any word, with a filter | 1,521 | **2,439** |
 | how many match a filter asked before | 20,388 | **39,936** |
 | how many match a new filter | 3,075 | 2,681 |
 | all records by author | failed | **11.1** |
