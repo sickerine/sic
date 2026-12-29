@@ -21,4 +21,4 @@ A language is a constant made of a few strings of characters below U+0080, since
 - **`Tree`**: the words, as a tree of characters. Nodes are numbered level by level, so that the children of a node are next to each other and a node needs only its character and three bits: whether it has children, whether it's its parent's last child, and whether a word ends there. Counting bits gives the rest.
 - **`Weighted`** (Chinese): a tree and how likely each word is.
 - **`Costed`** (Japanese and Korean): a tree and what MeCab knows of each word, which is its cost and its class before and after others. The costs of having one class after another are a big table, 4613 by 4595 for Japanese. It's kept as the sum of two small ones and what is left over, which is nothing in four of five cells.
-- **`Recent`**: the last steps through a tree, for whoever walks it a lot.
+- **`Recent`**: the last nodes of a tree that were visited, for whoever walks it a lot.
