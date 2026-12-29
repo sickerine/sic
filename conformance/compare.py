@@ -414,7 +414,11 @@ def known(steps, found=(), once=False):
     for name, where, asks, before, then, ones in KNOWN:
         if once and not ones or found and not all(any(one.search(line) for line in told) for one in ones):
             continue
-        if asks.search(last) and all(where.search(place) for place, *_ in found) and came_before(earlier, before, then):
+        if not (asked := asks.search(last)) or not all(where.search(place) for place, *_ in found):
+            continue
+        if word := asked.groupdict().get("word"):
+            before = [re.compile(line.pattern.replace("{word}", re.escape(word))) for line in before]
+        if came_before(earlier, before, then):
             return name
     return None
 
