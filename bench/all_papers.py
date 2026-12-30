@@ -29,6 +29,7 @@ each group as they were sent, for all_searches.py. large.py compares versions in
 It needs the internet, Linux and Python 3.8. All 465 million papers are 675 GB to download.
 """
 import argparse, glob, gzip, json, os, random, shutil, signal, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # A process that's started from here also has the folder conformance in its path, with another large.py.
@@ -40,6 +41,8 @@ from openalex import PLACE, chosen, dealt
 
 GROUP = 7_500_000_000
 UPLOAD = 300_000_000
+# So much of a sorted batch is read at once.
+CHUNK = 8 << 20
 # From how many documents on a join learns how to pack them, see index/refit.blood.
 LARGE = 1_500_000
 
@@ -95,16 +98,38 @@ def check_uploads(tasks, groups):
                 raise SystemExit(f"no successful task for upload: {name}")
 
 
-def gather(group, out, folder):
-    """Puts files that were sorted by subject together from their parts. zstd takes such parts one behind the other."""
+def gather(group, out, folder, readers):
+    """Puts files that were sorted by subject together from their parts. zstd takes such parts one behind the other.
+
+    Within a group the parts of a batch lie side by side, but each file needs some of every batch. On storage that's shared each new place takes
+    long, so a batch is read once from front to back, `readers` of them at a time, and each part goes straight to its place in its file."""
     os.makedirs(out)
-    for n, pieces in enumerate(group):
-        with open(f"{out}/{n:04}.ndjson.zst", "wb") as whole:
+    files, batches = [], {}
+    try:
+        for n, pieces in enumerate(group):
+            files.append(os.open(f"{out}/{n:04}.ndjson.zst", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+            place = 0
             for batch, at, size in pieces:
-                with open(f"{folder}/{batch:04}.zst", "rb") as part:
-                    part.seek(at)
-                    if whole.write(part.read(size)) != size:
-                        raise OSError(f"batch {batch} is cut short")
+                batches.setdefault(batch, []).append((at, size, files[-1], place))
+                place += size
+
+        def carry(batch):
+            with open(f"{folder}/{batch:04}.zst", "rb", buffering=CHUNK) as parts:
+                for at, size, file, place in sorted(batches[batch]):
+                    parts.seek(at)
+                    while size:
+                        some = parts.read(min(size, CHUNK))
+                        if not some:
+                            raise OSError(f"batch {batch} is cut short")
+                        if os.pwrite(file, some, place) != len(some):
+                            raise OSError("no room for the papers")
+                        size, place = size - len(some), place + len(some)
+
+        with ThreadPoolExecutor(readers) as pool:
+            list(pool.map(carry, batches))
+    finally:
+        for file in files:
+            os.close(file)
 
 
 def fetch(todo, papers, processes, ahead, kept, keep, sample, arranged):
@@ -119,7 +144,7 @@ def fetch(todo, papers, processes, ahead, kept, keep, sample, arranged):
         for left in range(9, -1, -1):
             shutil.rmtree(coming, ignore_errors=True)
             try:
-                gather(group, str(coming), arranged) if arranged else dealt(group, counted(group), str(coming), processes, 1, kept, keep)
+                gather(group, str(coming), arranged, processes) if arranged else dealt(group, counted(group), str(coming), processes, 1, kept, keep)
                 break
             except OSError as error:
                 print(f"group {i} didn't come: {error}", flush=True)
