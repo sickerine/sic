@@ -162,6 +162,7 @@ In what the server itself does:
 - A start that's refused because of a dump or a snapshot leaves an empty folder for the data in sic, and none in Meilisearch, where it's the other way round with an address that can't be listened at. A certificate that can't be used also leaves none in sic, and one in Meilisearch. Dumps and snapshots that can't be written fail with another message.
 - A dump that was changed on its way, so that its checksum is wrong: sic refuses it, and Meilisearch starts with whatever it could read. Both take one that lacks only the last bytes, behind its last file.
 - A start that was killed while it read a dump: Meilisearch's next start without `--import-dump` succeeds with only a part, even with no index at all, and so does one with `--ignore-dump-if-db-exists`. sic refuses the first, and with the same dump it begins again.
+- A dump made while an update with `skipCreation` waits: sic remembers after the import that this update mustn't create documents. Meilisearch 1.60.2 forgets it and creates them.
 - A dynamic search rule with `scale`, `proximityPrecision` set to `byAttribute` and a search of two words with a typo: Meilisearch ranks the scaled documents first and keeps what it learnt of the word pairs in them, so the other documents lose proximity, and two with the same text can get different scores. sic scores them alike.
 - `schedule_snapshot = -5` in the configuration file is refused. Meilisearch starts.
 - A folder of data in which nobody may make files is taken if the files in it can be written. Meilisearch doesn't start.
