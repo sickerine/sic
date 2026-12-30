@@ -467,7 +467,7 @@ def load():
 
 
 def large_load():
-    """Loading 93 million papers, and joining their segments with more or less memory."""
+    """Loading 93 million papers, joining their segments with more or less memory, and what each of these costs a search."""
     all = json.load(open(kept("large_load")))
     load, seconds, gigabytes = all["load"], lambda x: f"{x:,.0f} s", lambda x: f"{x / 1e9:.1f} GB"
     return "\n\n".join([
@@ -477,7 +477,10 @@ def large_load():
                ["most memory", number(load["load_memory_bytes"] / 1e6) + " MB"], ["most on disk while loading", gigabytes(load["most_disk_bytes"])],
                ["on disk", gigabytes(load["disk_bytes"])], ["on disk per paper", f"{load['disk_bytes'] / all['documents']:.0f} bytes"], ["segments", str(load["segments"])]]),
         table(["joined with", "segments", "it took", "most memory", "most on disk"],
-              [[j["with"], str(j["segments"]), seconds(j["seconds"]), number(j["memory_bytes"] / 1e6) + " MB", gigabytes(j["most_disk_bytes"])] for j in all["joined"]])])
+              [[j["with"], str(j["segments"]), seconds(j["seconds"]), number(j["memory_bytes"] / 1e6) + " MB", gigabytes(j["most_disk_bytes"])] for j in all["joined"]]),
+        table(["a typical search in", "nothing in memory", "read from the disk", "files in memory", "over 1.5 s"],
+              [[f"{n} segments", number(s["nothing in memory"]) + " ms", number(s["read_bytes"] / 1e6) + " MB", number(s["files in memory"]) + " ms", f"{s['over 1.5 s']} of {s['asked']}"]
+               for n, s in all["searches"].items()])])
 
 
 def write():

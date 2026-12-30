@@ -91,13 +91,22 @@ sic nightly.29, 2026-12-30.
 | 256 MiB | 91 | 11 s | 46.2 MB | 56.4 GB |
 | 512 MiB | 13 | 647 s | 434 MB | 71.6 GB |
 | 2 GiB, stopped early | 23 | 1,231 s | 556 MB | 62.4 GB |
+
+| a typical search in | nothing in memory | read from the disk | files in memory | over 1.5 s |
+|---|---:|---:|---:|---:|
+| 13 segments | 724 ms | 243 MB | 14.3 ms | 5 of 50 |
+| 23 segments | 843 ms | 286 MB | 16.0 ms | 10 of 50 |
+| 91 segments | 1,307 ms | 357 MB | 19.2 ms | 25 of 50 |
 <!-- end -->
 
 - **The load** ran on 16 cores of an AMD EPYC 7313 with `--max-indexing-memory 2GiB`. The papers came in 3,027 uploads, up to three of which waited while sic worked on another. They had been sorted by subject before, which took 13 minutes and isn't in the table.
 - **sic was killed once,** after 65 million papers, and started again. It went on where it was: in the end every upload had been taken once, and the number of papers was right. We didn't compare their contents. The 96 seconds before it had papers again aren't in the table either.
 - **Joining.** sic writes new papers into segments of their own and joins these, while it loads and when it has nothing else to do. How many are left depends on the memory it may use for that. Each row began with a copy of the 93 segments, on 4 cores. The last one was stopped before a join of 38.9 million papers.
+- **The searches** are ten questions of two to five words, five times each, on 9 cores of an AMD EPYC 7713P with 32 GB of memory, cached files included. *Nothing in memory* is a server that has just started, with none of the index's files in memory, and has shown one page of papers. *Files in memory* is the third time that the same is asked. *Over 1.5 s* counts those with nothing in memory that took longer. There sic [normally stops](goals.md#100-million-papers) and answers with what it has. Here they could take as long as they needed. Each question found the same ten papers in all three.
 
-It's one load, on computers that others used too.
+**With nothing in memory these searches take too long, and the more segments there are, the longer.** We haven't measured fewer than 13 with this version.
+
+It's one load, and others used the computers and their disks too.
 
 ## Repeat it
 
