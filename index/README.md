@@ -417,13 +417,14 @@ positions. A missing pair says nothing. Ordered `NEAR`, a word next to itself,
 prefixes and chosen fields still use positions.
 
 The writer takes up to five of the most frequent words that are in at least an
-eighth of the rows, and lists each pair of them. A row is in one list, by the
-least distance between the two words: 1, 2, 3, 4, up to 6, up to 11 or up to
-16. `NEAR/2` allows two words between, which is a distance of 3, so it takes
-the first three lists. A distance between two of these limits needs positions,
-but only in the rows of one list.
+eighth of the rows, and lists each pair of them. The seven lists have the rows
+by the least distance between the two words: 1, 2, up to 3, 4, 5 or 6, 7 to
+11, and 12 to 16. The third one repeats the rows of the first two. `NEAR/2`
+allows two words between, which is a distance of 3, so it takes only that
+list. A distance between two of these limits needs positions, but only in the
+rows of one list.
 
-Rows are also in blocks of up to 128. For each pair, limit and block there is
+Rows are also in blocks of up to 64. For each pair, limit and block there is
 a code for the most that the pair's occurrences within the limit, divided by
 what makes half the BM25 score at the row's length, come to. The code is 0 for
 none, or 96 plus eight times the binary logarithm, rounded up, between 1 and
@@ -432,7 +433,7 @@ average, it multiplies by the quotient of both.
 
 A join copies the lists of inputs whose rows stay together and that have all
 the pairs, without removed rows. Blocks move as they are and only shrink, or
-are joined while both fit into 128 rows. A block at the edge of a stretch is
+are joined while both fit into 64 rows. A block at the edge of a stretch is
 split, and both parts keep the code. The footer gets the smallest average of
 those inputs. The rows of other inputs are read from the joined positions.
 Later deletions leave the lists alone. Readers apply the mask of live rows.
