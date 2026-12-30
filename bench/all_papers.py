@@ -280,8 +280,9 @@ def main():
             for i in range(state["loaded"], min(state["loaded"] + 1 + min(a.ahead, 1), len(whole))):
                 arrived(i)
             gathered = round(clock() - began, 1)
+            # After a stop two uploads may be waiting. As one batch they would count as one upload with the papers of both.
             process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores),
-                                       born=lambda pid: guards.append(tied(pid)))
+                                       "--experimental-max-number-of-batched-tasks", "1", born=lambda pid: guards.append(tied(pid)))
             free = time.time()
             try:
                 configure(client, OPENALEX)
