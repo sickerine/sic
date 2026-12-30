@@ -80,5 +80,6 @@ Five rounds on Zen 5, one engine at a time. With one client we took the median r
 - **Meilisearch.** We asked for 20 hits by default. To reach the higher shares we asked for 2,000 and 20,000 and counted the first 20.
 - **Elasticsearch.** One shard, no replicas, `bbq_hnsw` with rescoring by default on the papers. For 90% we used unquantized HNSW with 32 links, 200 candidates at construction and 10,000 at search, with early termination off.
 - **Words and meaning.** We used a weight of 0.9 on sic’s `/ask`, 0.6 on Meilisearch with `matchingStrategy` set to `frequency`, and a vector boost of 500 on Elasticsearch.
+- **What sic leaves out.** From nightly.31 on, sic skips full vectors that its short codes rule out by a limit from experience, not proof: compared with checking every candidate, it lost none of the hits of 480 questions each on the papers and on NYTimes, and 12 of about 87,000 in made-up sets with tight groups of nearly equal vectors.
 
 [Results, settings and checks](vectors.json), without the times of single questions
