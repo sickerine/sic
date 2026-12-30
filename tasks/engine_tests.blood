@@ -4809,3 +4809,96 @@ test "on a full disk settings or names of indexes larger than what the log keeps
         }
     }
 }
+
+/// The first ends of batches reach the disk before the log says that it's full. Those after them are refused before anything of
+/// them is written. All else can still be written, so what was refused is cleared, but nobody syncs that.
+priv layer LandingCleared(inode: u64, left: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode && bytes.len() > HEAD && bytes[HEAD] == BATCH {
+            if Shared.with_mutex(left) { mut n => n } > 0 {
+                let _ = std.sys.Fs.write_at(fd, at, bytes)?
+                std.sys.Fs.sync(fd, .Stable)?
+                Shared.with_mutex(left) { mut n => n -= 1 }
+            }
+            fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "/data/log" }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// The first sync of the log fails, and what it should have written is dropped. The next ones say that all is well, but only what's
+/// written again since then gets to the disk. `state` is 0 before the failure, 1 after it and 2 once something was written again.
+priv layer DroppedOnce(inode: u64, state: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > 0 && std.sys.Fs.stat_fd(fd)?.inode == inode { Shared.with_mutex(state) { mut s => if s == 1 { s = 2 } } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode {
+            let before: u64 = Shared.with_mutex(state) { mut s => let was = s; if s == 0 { s = 1 }; was }
+            if before == 0 { fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "/data/log" } }
+            if before == 1 { return }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+/// Leaves a refused end of a batch on the disk that only memory says is cleared, opens the indexes in one of two ways and cuts the
+/// power. Tells what the task and the index say then.
+priv fn after_refused_end(restart: bool, words: str, cut: u64) -> (bool, u64) needs { std.sim.Disk, std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    let options = Options { dir: "/data" }
+    {
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        send(e, "books", 0, "other")?
+        send(e, "films", 1, "first")?
+        assert work_off(e) == ""
+    }
+    let inode = (std.sys.Fs.stat("/data/log") catch { x => fail from_io(x) }).inode
+    {
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        send(e, "films", 2, words)?
+        let left: Shared<Mutex<u64>> = Shared.new_mutex(4)
+        defer Shared.release_mutex(move left)
+        provide { LandingCleared(inode, left) } { assert (try e.step()) is .Err(_) }
+        assert Shared.with_mutex(left) { mut n => n } == 0
+        if !restart {
+            // Opening the first index meets the sync that fails, opening the second one the next.
+            let state: Shared<Mutex<u64>> = Shared.new_mutex(0)
+            defer Shared.release_mutex(move state)
+            provide { DroppedOnce(inode, state) } { assert all_texts(e, "books")?.len() == 1 && all_texts(e, "films")?.len() == 1 }
+            assert Shared.with_mutex(state) { mut s => s } > 0
+        }
+    }
+    if restart {
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        assert all_texts(e, "films")?.len() == 1
+    }
+    std.sim.Disk.crash(cut)
+    let again = Engine.open(options)?
+    defer Engine.close(move again)
+    let told: str = work_off(again)
+    if told != "" { std.test.fail_msg("restart $restart: $told") }
+    (again.task(2, Access {})?.contains("\"status\":\"succeeded\""), all_texts(again, "films")?.len())
+}
+
+test "the end of a batch that was refused and cleared without a sync stays away, whether a sync fails or the server starts again" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words: str = many_words(mut rng)
+    let wrong: str = ""
+    for restart in [false, true] {
+        let lost: u64 = 0
+        for _ in 0..8 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let (succeeded, texts) = after_refused_end(restart, words, rng.next())?
+                if succeeded != (texts == 2) { lost += 1 }
+            }
+        }
+        if lost > 0 { wrong.push("${if restart { "started again" } else { "a failed sync" }}: $lost of 8 power cuts left a task that succeeded without its documents. ") }
+    }
+    if wrong != "" { std.test.fail_msg(wrong) }
+}
