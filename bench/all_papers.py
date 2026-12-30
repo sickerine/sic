@@ -171,6 +171,8 @@ def main():
     a = p.parse_args()
     if a.keep and not a.files:
         p.error("--keep needs --files")
+    if a.ahead < 1:
+        p.error("--ahead has to be 1 at least, for sic mustn't wait between two groups")
     if a.sorted and a.files:
         p.error("sorted papers don't need --files")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside; the same command goes on"))
@@ -278,7 +280,7 @@ def main():
             # Whenever sic has nothing to do it joins what it has, however much that is, and learns from it. So it only starts once nothing keeps it waiting:
             # of the first group little may be left to send.
             began = clock()
-            for i in range(state["loaded"], min(state["loaded"] + 1 + min(a.ahead, 1), len(whole))):
+            for i in range(state["loaded"], min(state["loaded"] + 2, len(whole))):
                 arrived(i)
             gathered = round(clock() - began, 1)
             # After a stop two uploads may be waiting. As one batch they would count as one upload with the papers of both.
