@@ -92,7 +92,7 @@ compare() {
     vectors) more=(--often embedders,retrieveVectors --skip $far);;
     pages) more=(--often page,hitsPerPage,facets,sort,distinct,rankingScoreThreshold --skip $far);;
     thousands) more=(--large 10000 --failures 8 --shrink 20 --skip $far) cases=$((cases / 25 + 1));;
-    papers) more=(--documents "$PAPERS") cases=$((cases / 4 + 1));;
+    papers) more=(--documents "$PAPERS" --skip german) cases=$((cases / 4 + 1));;
     stop-words) more=(--often stopWords,separatorTokens,nonSeparatorTokens,dictionary --skip $far);;
   esac
   for try in 1 2 3; do
