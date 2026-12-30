@@ -4,22 +4,31 @@ namespace sic.index
 // change then. So each segment is written once more in the format it has, with its keys, documents, words and vectors as
 // they are. Like a join, this compares what it copies with the segment's sums and fails if it's damaged.
 
-/// The rows of a segment that are read at once by a worker, and the new columns that came out.
-priv struct Portion { from: u32, to: u32, columns: Vec<EncodedColumn> = [] }
+/// The rows of a segment that are read at once by a worker, and the new columns that came out. Those of a large segment aren't kept
+/// in memory: `away` says where they are in a file beside it.
+priv struct Portion { from: u32, to: u32, columns: Vec<EncodedColumn> = [], entries: Vec<u64> = [], away: Vec<Away> = [] }
+
+priv fn Portion.column(p: Portion, k: u64, beside: [u8]) -> [u8] from { p, beside } {
+    if p.away.is_empty() { return p.columns[k].bytes }
+    beside[p.away[k].at..p.away[k].at + p.away[k].size]
+}
 
 /// Gives all segments the columns of the current settings. `before` are those they were made with.
 fn Writer.recolumn(mut w: Writer, mut st: Generation, store: Store, before: Settings, memory: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let (now, names) = (st.info.settings.clone(), st.info.names.clone())
     let all: Vec<u16> = [i.to_u16() for i in 0..names.len() if now.column(names[i])]
     let new: Vec<u16> = [f for f in all if !(before.column(names[f.to_u64()]) && before.same_column(now, names[f.to_u64()]))]
-    for i in 0..st.info.pieces.len() {
+    // The one with the most rows comes first, for if a column gets too large it's there.
+    let order: Vec<(u64, u64)> = [(std.u32.MAX.to_u64() - st.info.pieces[i].docs.to_u64(), i) for i in 0..st.info.pieces.len()]
+    order.sort_unstable()
+    for (_, i) in order {
         store.check(w.stops)?
         if new.is_empty() && !st.segment(i).has_others(all) { continue }
         st.segment(i).compare_renewed()?
         let path = segment_path(store.dir, st.info.next)
         let file = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
         let out = Output.new(move file)
-        let piece = match try w.rewrite(st, store, i, all, new, memory, mut out) {
+        let piece = match try w.rewrite(st, store, i, all, new, path, memory, mut out) {
             .Ok(p) => move p,
             .Err(e) => { std.sys.AtomicFile.abort(Output.into_file(move out)); fail e },
         }
@@ -52,47 +61,70 @@ priv fn Segment.has_others(s: Segment, fields: [u16]) -> bool {
     count != found
 }
 
+/// Fails if a new column of so many rows gets more entries than its numbers can say. `most` is only for tests.
+fn check_new(name: str, entries: u64, rows: u64, most: u64 = MOST) fails { Error } {
+    // A row without a value can have an entry too.
+    if entries + rows <= most { return }
+    fail Error { code: "internal", message: "The attribute `$name` has more than $most values in the documents that are in one file of the index, so it can't be filtered or sorted by any more. Nothing was changed. Give these settings to a new index before its documents, for then they go to several files." }
+}
+
 // Writes the segment with all these columns, of which some are new, and returns its manifest entry.
-priv fn Writer.rewrite(w: Writer, st: Generation, store: Store, i: u64, all: [u16], new: [u16], memory: u64, mut out: Output)
+priv fn Writer.rewrite(w: Writer, st: Generation, store: Store, i: u64, all: [u16], new: [u16], path: str, memory: u64, mut out: Output)
+    -> Piece needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let room = std.num.min(join_limit(memory) / 4, 64 << 20)
+    // Before any document is read, or damage in one would be told without its place.
+    w.pass_on(store, st, i, 0, st.segment(i).columns_start(), mut out)?
+    if new.is_empty() || st.segment(i).record_size() <= room / 8 {
+        // Nothing gets this long, so the file isn't needed.
+        let portions = w.portions(st, store, i, new, Side { path: std.path.OsPath.from_str(path), chunk: std.u64.MAX })?
+        return w.put_together(st, store, i, all, new, portions, [], path, room, mut out)?
+    }
+    let file = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+    defer std.sys.AtomicFile.abort(move file)
+    let side = Side { path: file.temp_path().clone(), chunk: 0 }
+    // An empty file can't be read as memory.
+    let _ = side.write([0])?
+    let portions = w.portions(st, store, i, new, side)?
+    let beside = map_beside(file)?
+    defer unmap(move beside)
+    w.put_together(st, store, i, all, new, portions, beside.view_of(), path, room, mut out)?
+}
+
+priv fn map_beside(file: std.sys.AtomicFile) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.mmap_ro_os(file.temp_path())? } catch { e => fail io(e) }
+}
+
+// The rest of the segment, behind its keys and documents, with the new columns of all portions.
+priv fn Writer.put_together(w: Writer, st: Generation, store: Store, i: u64, all: [u16], new: [u16], portions: [Portion], beside: [u8], path: str, room: u64, mut out: Output)
     -> Piece needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let s = st.segment(i)
     let (columns, words, vectors) = (s.columns_start(), s.words_start(), s.vectors_start())
-    w.pass_on(store, st, i, 0, columns, mut out)?
     let list = ColumnList {}
-    let next = 0u64
-    let left = new
-    while next < all.len {
-        // As many new ones at a time as there's memory for.
-        let portions: Vec<Portion> = if left.is_empty() { [] } else { w.portions(st, store, i, left, memory)? }
-        let made = if portions.is_empty() { 0u64 } else { portions[0].columns.len() }
-        let end = if made == left.len { all.len } else { position(all, left[made]) }
-        let costs: Vec<u64> = [join_cost_of(portions, k) for k in 0..made]
-        let limit = join_limit(memory) / 2
-        let done: Vec<std.bytes.Bytes> = []
-        while done.len() < made {
-            let from = done.len()
-            // One that's too large is written while it's made, once it's its turn.
-            if costs[from] > limit { done.push(std.bytes.Bytes.new()); continue }
-            done.append_move(std.tasks.par_map_dynamic(left[from..from + as_many(costs[from..], limit)], 1, { field => whole_column(portions, field) }))
-        }
-        let k = 0u64
-        for field in all[next..end] {
-            if k < made && left[k] == field {
-                if costs[k] > limit {
-                    list.add(field, write_column(portions, field, std.num.min(limit / 2, 128 << 20), mut out)?)
-                } else if !done[k].is_empty() {
-                    check_entries(done[k])?
-                    list.add(field, done[k].len())
-                    out.write(done[k])?
+    let costs: Vec<u64> = [join_cost_of(portions, beside, k) for k in 0..new.len]
+    let limit = 2 * room
+    // As many at a time as there's memory for, from the `first` on.
+    let (first, done): (u64, Vec<std.bytes.Bytes>) = (0, [])
+    let k = 0u64
+    for field in all {
+        if k < new.len && new[k] == field {
+            if costs[k] > limit {
+                list.add(field, w.write_column(store, portions, beside, k, path, room, mut out)?)
+            } else {
+                if k >= first + done.len() {
+                    first = k
+                    done = std.tasks.par_map_dynamic([x for x in k..k + as_many(costs[k..], limit)], 1, { x => whole_column(portions, beside, x) })
                 }
-                k += 1
-            } else if s.column_span(field) is .Some((from, to)) {
-                list.add(field, to - from)
-                w.pass_on(store, st, i, columns + from, columns + to, mut out)?
+                let made: [u8] = done[k - first]
+                if !made.is_empty() {
+                    list.add(field, made.len())
+                    out.write(made)?
+                }
             }
+            k += 1
+        } else if s.column_span(field) is .Some((from, to)) {
+            list.add(field, to - from)
+            w.pass_on(store, st, i, columns + from, columns + to, mut out)?
         }
-        left = left[made..]
-        next = end
     }
     let bytes = std.bytes.Bytes.new()
     list.finish(mut bytes)
@@ -109,8 +141,6 @@ priv fn Writer.rewrite(w: Writer, st: Generation, store: Store, i: u64, all: [u1
     piece
 }
 
-priv fn position(fields: [u16], field: u16) -> u64 { fields.find_index({ f => f == field }) ?? fields.len }
-
 // Copies these bytes of a segment if they're what was written.
 priv fn Writer.pass_on(w: Writer, store: Store, st: Generation, i: u64, from: u64, to: u64, mut out: Output)
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -124,35 +154,39 @@ priv fn Writer.pass_on(w: Writer, store: Store, st: Generation, i: u64, from: u6
     }
 }
 
-// The columns of the first of some fields, for some rows at a time. How many fields depends on the memory they take, but it's
-// at least one, and each portion has an entry for each, which is empty if no row has the field.
-priv fn Writer.portions(w: Writer, st: Generation, store: Store, i: u64, fields: [u16], memory: u64)
-    -> Vec<Portion> needs { std.tasks.Tasks } fails { Error } {
+// The columns of some fields, for some rows at a time. Each portion has one for each field, which is empty if no row has it.
+priv fn Writer.portions(w: Writer, st: Generation, store: Store, i: u64, fields: [u16], side: Side)
+    -> Vec<Portion> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let out: Vec<Portion> = []
+    if fields.is_empty() { return out }
     let s = st.segment(i)
     let width = std.tasks.Tasks.width()
-    let rows = std.num.clamp(w.budget / (4 * width) * s.docs.to_u64() / (s.record_size() + 1), 256, 65536)
-    let out: Vec<Portion> = []
-    let sizes = Vec.filled<u64>(fields.len, 0)
-    let count = fields.len
+    let all = s.docs.to_u64()
+    let rows = std.num.clamp(w.budget / (4 * width) * all / (s.record_size() + 1), 256, 65536)
+    let entries = Vec.filled<u64>(fields.len, 0)
     let from = 0u64
-    while from < s.docs.to_u64() {
+    while from < all {
         store.check(w.stops)?
         let some: Vec<Portion> = []
-        while from < s.docs.to_u64() && some.len() < 2 * width {
-            let to = std.num.min(s.docs.to_u64(), from + rows)
+        while from < all && some.len() < 2 * width {
+            let to = std.num.min(all, from + rows)
             some.push(Portion { from: from.to_u32(), to: to.to_u32() })
             from = to
         }
-        let done = std.tasks.par_map_dynamic(some, 1, { p => try st.read_columns(i, p, fields[..count]) })
+        let done = std.tasks.par_map_dynamic(some, 1, { p => try {
+            let made = st.read_columns(i, p, fields)?
+            if side.chunk < std.u64.MAX {
+                for c in made.columns { made.away.push(Away { at: side.write(c.bytes)?, size: c.bytes.len() }) }
+                made.columns = []
+            }
+            move made
+        } })
         for answer in move done {
             let p = match move answer { .Ok(p) => move p, .Err(e) => fail e }
-            for k in 0..p.columns.len() { sizes[k] += p.columns[k].bytes.len() }
+            for k in 0..fields.len { entries[k] += p.entries[k] }
             out.push(move p)
         }
-        let total = 0u64
-        for k in 0..count { total += sizes[k] }
-        while count > 1 && total > join_limit(memory) / 4 { count -= 1; total -= sizes[count] }
-        for p in mut out { p.columns.truncate(count) }
+        for k in 0..fields.len { check_new(st.info.names[fields[k].to_u64()], entries[k], all)? }
     }
     out
 }
@@ -188,48 +222,208 @@ priv fn Generation.read_columns(st: Generation, i: u64, p: Portion, fields: [u16
             x.columns[k].end()
             if !x.columns[k].docs.is_empty() || !x.columns[k].bare.is_empty() { x.columns[k].finish(p.to - p.from, mut c.bytes) }
         }
+        out.entries.push(if c.bytes.is_empty() { 0 } else { Column.open(c.bytes).entries })
         out.columns.push(move c)
     }
     out
 }
 
 /// About how much memory it takes to make one column of those of the portions.
-priv fn join_cost_of(portions: [Portion], k: u64) -> u64 {
+priv fn join_cost_of(portions: [Portion], beside: [u8], k: u64) -> u64 {
     let c = Planned { field: 0 }
-    for p in portions { c.add((p.to - p.from).to_u64(), p.columns[k].bytes) }
+    for p in portions { c.add((p.to - p.from).to_u64(), p.column(k, beside)) }
     if c.finish() { c.whole } else { 0 }
-}
-
-// A column for all rows from those of the portions, or nothing if no row has the field.
-priv fn whole_column(portions: [Portion], field: u16) -> std.bytes.Bytes {
-    let (runs, quiet) = (stretches(portions), std.sync.WaitFlag.new())
-    defer std.sync.WaitFlag.close(move quiet)
-    let all = joined_portions(portions, field, runs, quiet)
-    let out = Draft {}
-    if !all.columns.is_empty() { let _ = (move all).write(std.u64.MAX, mut out) { _ => true } }
-    out.bytes
-}
-
-/// Writes that column while it's made and returns its size. `room` is as in [[Layout.finish]].
-priv fn write_column(portions: [Portion], field: u16, room: u64, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
-    let (runs, quiet) = (stretches(portions), std.sync.WaitFlag.new())
-    defer std.sync.WaitFlag.close(move quiet)
-    let all = joined_portions(portions, field, runs, quiet)
-    check_count(all.entries() + row_count(runs))?
-    let .Some(numbered) = all.numbered() else { return 0 }
-    out.column(move all, move numbered, room)? ?? 0
 }
 
 priv fn stretches(portions: [Portion]) -> Vec<Stretch> {
     [Stretch { piece: i, local: 0, first: portions[i].from, count: portions[i].to - portions[i].from } for i in 0..portions.len]
 }
 
-priv fn joined_portions(portions: [Portion], field: u16, runs: [Stretch], quiet: std.sync.WaitFlag) -> ColumnMerge from { portions, runs, quiet } {
-    let k = position([c.field for c in portions[0].columns], field)
+priv fn joined_portions(portions: [Portion], beside: [u8], k: u64, runs: [Stretch], quiet: std.sync.WaitFlag) -> ColumnMerge from { portions, beside, runs, quiet } {
     let all = ColumnMerge.new(0, portions.len, runs, quiet)
     for i in 0..portions.len {
-        let p = portions[i]
-        if !p.columns[k].bytes.is_empty() { all.add(i, Column.open(p.columns[k].bytes), false) }
+        let bytes = portions[i].column(k, beside)
+        if !bytes.is_empty() { all.add(i, Column.open(bytes), false) }
     }
     all
+}
+
+// A column for all rows from those of the portions, or nothing if no row has the field.
+priv fn whole_column(portions: [Portion], beside: [u8], k: u64) -> std.bytes.Bytes {
+    let (runs, quiet) = (stretches(portions), std.sync.WaitFlag.new())
+    defer std.sync.WaitFlag.close(move quiet)
+    let all = joined_portions(portions, beside, k, runs, quiet)
+    let out = Draft {}
+    if !all.columns.is_empty() { let _ = (move all).write(std.u64.MAX, mut out) { _ => true } }
+    out.bytes
+}
+
+/// Writes a column that takes more memory than there is, and returns its size. `room` is as in [[Layout.finish]].
+///
+/// First the values of all portions get their places, which go to a file. With these the entries are written to another, behind the
+/// values. Everything else is made from that one, which is only read from its beginning to its end.
+priv fn Writer.write_column(w: Writer, store: Store, portions: [Portion], beside: [u8], k: u64, path: str, room: u64, mut out: Output)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    let (runs, quiet) = (stretches(portions), std.sync.WaitFlag.new())
+    defer std.sync.WaitFlag.close(move quiet)
+    let all = joined_portions(portions, beside, k, runs, quiet)
+    let laid = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+    defer std.sys.AtomicFile.abort(move laid)
+    let places = std.sys.AtomicFile.create(path, 420) catch { e => fail io(e) }
+    defer std.sys.AtomicFile.abort(move places)
+
+    let l = Layout {}
+    let sheet = Sheet.new(all, room)
+    let values = w.number_values(store, all, mut l, mut sheet, places, mut laid)?
+    let entries = {
+        let table = map_beside(places)?
+        defer unmap(move table)
+        w.write_entries(store, all, sheet, table.view_of(), mut laid)?
+    }
+    let s = all.shape(mut l) ?? fail damaged("column")
+    let file = map_beside(laid)?
+    defer unmap(move file)
+    let whole = Laid { values: file.view_of()[..values], entries: file.view_of()[values..values + 4 * entries], store, stops: w.stops }
+    let size = out.layout(mut l, whole, s, room)?
+    store.check(w.stops)?
+    size ?? fail damaged("column")
+}
+
+/// Where the places of each portion's values start in a file with those of all, four bytes for each, and what isn't written yet. What goes to
+/// the other file is written `at_once` bytes at a time.
+priv struct Sheet { starts: Vec<u64>, written: Vec<u64>, open: Vec<std.bytes.Bytes>, chunk: u64, at_once: u64 }
+
+priv fn Sheet.new(all: ColumnMerge, room: u64) -> Sheet {
+    let (starts, end): (Vec<u64>, u64) = ([0], 0)
+    for c in all.columns {
+        end += 4 * c.values.to_u64()
+        starts.push(end)
+    }
+    let n = all.columns.len()
+    Sheet { starts: starts.clone(), written: starts, open: [std.bytes.Bytes.new() for _ in 0..n], chunk: std.num.clamp(room / 4 / (n + 1), 64, 65536), at_once: std.num.clamp(room / 16, 1024, AT_ONCE) }
+}
+
+priv fn Sheet.put(mut t: Sheet, fd: std.os.Fd, i: u64) needs { std.sys.Fs } fails { Error } {
+    let done = 0u64
+    while done < t.open[i].len() { done += (std.sys.Fs.write_at(fd, t.written[i] + done, t.open[i].view_of()[done..]) catch { e => fail io(e) }) }
+    t.written[i] += done
+    t.open[i].clear()
+}
+
+// Writes each value once to one file and the places of all to the other. Returns how many bytes the values take.
+priv fn Writer.number_values(w: Writer, store: Store, all: ColumnMerge, mut l: Layout, mut sheet: Sheet, places: std.sys.AtomicFile, mut laid: std.sys.AtomicFile)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open_os(places.temp_path(), .WriteOnly) catch { e => fail io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (size, some, failed) = (0u64, std.bytes.Bytes.new(), Option<Error>.None)
+    all.order(mut l) { i, at, new, fresh =>
+        if fresh { push_value(mut some, at, at.place < all.columns[i].numbers) }
+        sheet.open[i].push_u32_le(new)
+        let result = try {
+            if sheet.open[i].len() >= sheet.chunk { sheet.put(fd, i)? }
+            if some.len() >= sheet.at_once {
+                store.check(w.stops)?
+                size += some.len()
+                laid.write_all(some) catch { e => fail io(e) }
+                some.clear()
+            }
+        }
+        if result is .Err(e) { failed = .Some(e) }
+        failed.is_none()
+    }
+    match move failed {
+        .Some(e) => fail e,
+        .None => {},
+    }
+    for i in 0..sheet.open.len() { sheet.put(fd, i)? }
+    // An empty file can't be read as memory.
+    sheet.open.push(std.bytes.Bytes.from_vec([0]))
+    sheet.put(fd, sheet.open.len() - 1)?
+    laid.write_all(some) catch { e => fail io(e) }
+    size + some.len()
+}
+
+// Writes the places of all rows' values in order, four bytes for each, and returns how many there are.
+priv fn Writer.write_entries(w: Writer, store: Store, all: ColumnMerge, sheet: Sheet, table: [u8], mut laid: std.sys.AtomicFile)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    let (n, some, failed) = (0u64, std.bytes.Bytes.new(), Option<Error>.None)
+    all.each_entry(false) { i, own =>
+        let (values, start) = (all.columns[i].values, sheet.starts[i])
+        for p in own { if p < values { some.push_u32_le(std.bytes.load_u32_le(table, start + 4 * p.to_u64())) } }
+        if some.len() >= sheet.at_once {
+            n += some.len() / 4
+            if failed.is_none() {
+                let result = try {
+                    store.check(w.stops)?
+                    laid.write_all(some) catch { e => fail io(e) }
+                }
+                if result is .Err(e) { failed = .Some(e) }
+            }
+            some.clear()
+        }
+    }
+    match move failed {
+        .Some(e) => fail e,
+        .None => {},
+    }
+    n += some.len() / 4
+    // An empty file can't be read as memory.
+    some.push_u32_le(0)
+    laid.write_all(some) catch { e => fail io(e) }
+    n
+}
+
+/// A column that was put into a file: its values, see `push_value`, and the places of all rows' values.
+priv struct Laid { values: [u8], entries: [u8], store: view Store, stops: u64 }
+
+/// A number, or a text with its key. The lengths of these come first.
+priv fn push_value(mut out: std.bytes.Bytes, w: Walk, is_number: bool) {
+    if is_number {
+        out.push_u32_le(std.u32.MAX)
+        out.push_u64_le(w.number.to_bits())
+        return
+    }
+    out.push_u32_le(w.key.len().to_u32())
+    out.push_u32_le(w.text.len().to_u32())
+    out.push_bytes(w.key)
+    out.push_bytes(w.text)
+}
+
+@inline
+priv fn Laid.place(c: Laid, e: u64) -> u32 { std.bytes.load_u32_le(c.entries, 4 * e) }
+
+impl Contents for Laid {
+    fn each_place(c: Laid, s: Shape, none: Option<u32>, emit: ([u32]) -> ()) {
+        let few = Few {}
+        let .Some(other) = none else {
+            for e in 0..c.entries.len / 4 { few.add(c.place(e), emit) }
+            few.end(emit)
+            return
+        }
+        let e = 0u64
+        for d in 0..s.docs.to_u64() {
+            if !has_bit(s.having, d) { few.add(other, emit); continue }
+            loop {
+                few.add(c.place(e), emit)
+                e += 1
+                if !s.several || has_bit(s.ends, e - 1) { break }
+            }
+        }
+        few.end(emit)
+    }
+    fn each_value(c: Laid, emit: (f64, [u8], [u8]) -> bool) {
+        let at = 0u64
+        while at < c.values.len {
+            let n = std.bytes.load_u32_le(c.values, at)
+            if n == std.u32.MAX {
+                if !emit(std.f64.from_bits(std.bytes.load_u64_le(c.values, at + 4)), [], []) { return }
+                at += 12
+                continue
+            }
+            let (key, text) = (at + 8, at + 8 + n.to_u64())
+            at = text + std.bytes.load_u32_le(c.values, at + 4).to_u64()
+            if !emit(0.0, c.values[key..text], c.values[text..at]) { return }
+        }
+    }
+    fn stopped(c: Laid) -> bool { c.store.stopped() != c.stops }
 }
