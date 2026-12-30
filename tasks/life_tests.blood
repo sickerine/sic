@@ -1,0 +1,165 @@
+namespace sic.tasks
+
+// The task number is its place here, even after a deletion. Names of earlier tasks follow the index in a swap.
+priv struct Receipt {
+    index: str = ""
+    kind: Kind
+    canceled: Option<u64> = .None
+    gone: bool = false
+}
+
+priv struct Books {
+    values: Map<u64, u64> = Map.new()
+    field: str = "*"
+}
+
+priv struct Life {
+    indexes: Vec<Books> = [Books {}, Books {}, Books {}]
+    history: Vec<Receipt> = []
+}
+
+priv fn Life.upload(mut life: Life, e: Engine, i: u64, id: u64, n: u64, partial: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    send_line(e, "i$i", "{\"id\":$id,\"n\":$n}", partial)?
+    life.history.push(Receipt { index: "i$i", kind: .Addition })
+    life.indexes[i].values.insert(id, n)
+}
+
+priv fn Life.exchange(mut life: Life, e: Engine, i: u64, j: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = e.enqueue(.Swap { swaps: [Exchange { a: "i$i", b: "i$j" }] }, .None)?
+    let other = life.indexes[j].clone()
+    life.indexes[j] = life.indexes[i].clone()
+    life.indexes[i] = move other
+    for t in mut life.history {
+        if t.index == "i$i" { t.index = "i$j" } else if t.index == "i$j" { t.index = "i$i" }
+    }
+    life.history.push(Receipt { kind: .IndexSwap })
+}
+
+// All requests are acknowledged before the cut. Only their execution can be in doubt.
+// Keep row zero in every index so that doing an edit twice always shows.
+priv fn Life.queue(mut life: Life, e: Engine, mut r: std.rand.Rng, dump: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let past: Vec<u64> = [i for i in 0..life.history.len() if !life.history[i].gone && life.history[i].kind == .Addition && life.history[i].canceled.is_none()]
+    let old = past[r.below(past.len())]
+    let victim = life.history.len()
+    let target = r.below(3)
+    send(e, "i$target", 99, "canceled")?
+    life.history.push(Receipt { index: "i$target", kind: .Addition })
+    let swap_at = r.below(5)
+    let edit_at = r.below(5)
+    for k in 0..5 {
+        let i = r.below(3)
+        if k == swap_at { life.exchange(e, i, (i + 1 + r.below(2)) % 3)? }
+        let id = 1 + r.below(5)
+        if k == edit_at {
+            let _ = e.enqueue(.Edit { index: "i$i", filter: .None, context: .None, function: "doc.n += 1" }, .None)?
+            life.history.push(Receipt { index: "i$i", kind: .Edition })
+            for key in life.indexes[i].values.keys() {
+                let n = life.indexes[i].values.lookup(key) ?? 0
+                life.indexes[i].values.insert(key, n + 1)
+            }
+        }
+        match k {
+            1 => {
+                let _ = e.enqueue(.Delete { index: "i$i", keys: ["$id"] }, .None)?
+                life.history.push(Receipt { index: "i$i", kind: .Deletion })
+                let _ = life.indexes[i].values.remove(id)
+            },
+            3 => {
+                let field = if r.below(2) == 0 { "id" } else { "n" }
+                let settings = object_of([("searchableAttributes", texts([field.clone()]))])
+                let _ = e.enqueue(.Configure { index: "i$i", settings, reset: false, new_index: true }, .None)?
+                life.history.push(Receipt { index: "i$i", kind: .Settings })
+                life.indexes[i].field = field
+            },
+            _ => life.upload(e, i, id, r.below(1000), k == 2)?,
+        }
+    }
+    // Cancellation and task deletion run before the dump. The other work goes into it still waiting.
+    let _ = e.cancel(Query { uids: .Some([victim.to_u32()]) }, "?uids=$victim", Access {})?
+    life.history[victim].canceled = .Some(life.history.len())
+    life.history.push(Receipt { kind: .Cancelation })
+    let _ = e.forget(Query { uids: .Some([old.to_u32()]) }, "?uids=$old", Access {})?
+    life.history[old].gone = true
+    life.history.push(Receipt { kind: .TaskDeletion })
+    if dump {
+        let _ = e.enqueue(.Dump, .None)?
+        life.history.push(Receipt { kind: .Dump })
+    }
+}
+
+priv fn Life.check(life: Life, e: Engine) needs { std.sys.Fs } fails { Error } {
+    assert e.next_uid().to_u64() == life.history.len()
+    for i in 0..life.indexes.len() {
+        let books = life.indexes[i].clone()
+        let want: Vec<(str, str)> = [("$id", "{\"id\":$id,\"n\":$n}") for (id, n) in books.values.entries()]
+        want.sort_by { a, b => a.0.cmp(b.0) }
+        assert contents(e, "i$i")? == want
+        let settings = e.settings("i$i")?
+        assert texts_of(value_of(settings, "searchableAttributes") ?? .Null) == [books.field.clone()]
+    }
+    let page = parsed(e.tasks(Query { reverse: true, limit: .Some(100) }, Access {})?)
+    let got = items_of(value_of(page, "results") ?? .Null)
+    let at = 0u64
+    for uid in 0..life.history.len() {
+        let t = life.history[uid]
+        if t.gone { continue }
+        assert at < got.len()
+        let row = got[at]
+        assert number_of(row, "uid") == .Some(uid)
+        assert member_text(row, "indexUid") == t.index
+        assert member_text(row, "type") == t.kind.name()
+        assert member_text(row, "status") == (if t.canceled.is_some() { "canceled" } else { "succeeded" })
+        assert number_of(row, "canceledBy") == t.canceled
+        at += 1
+    }
+    assert at == got.len() && number_of(page, "total") == .Some(at)
+}
+
+test "a life of acknowledged tasks survives kills, rewritten logs and a dump with work waiting" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let options = Options { dir: "/db", dumps: "/dumps", batching: r.below(2) == 0 }
+        let life = Life {}
+        {
+            let e = Engine.open(options)?
+            defer Engine.close(move e)
+            for i in 0..3 { life.upload(e, i, 0, 100 * i, false)? }
+            while e.step()? { }
+        }
+        for round in 0..5 {
+            let dump = round == 2
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                life.check(e)?
+                life.queue(e, mut r, dump)?
+                // Sometimes interrupt the rewrite itself. Sometimes kill a later batch with the new log in place.
+                let done = if dump { 2u64 } else { r.below(5) }
+                if round == 1 { let _ = e.compact()? }
+                for _ in 0..done { assert e.step()? }
+                let _ = std.sim.Disk.run(.Cut { at: 1 + r.below(8), before: r.below(2) == 0 })?
+                if round == 3 { let _ = try e.compact() }
+                while !(std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. }) {
+                    if !((try e.step()) is .Ok(true)) { break }
+                }
+            }
+            assert std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. }
+            if round % 2 == 0 { let _ = std.sim.Disk.run(.CutCrash { seed: r.next() })? }
+            else { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? }
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                while e.step()? { }
+                life.check(e)?
+                if dump {
+                    let task = parsed(e.task((life.history.len() - 1).to_u32(), Access {})?)
+                    let name = member_text(value_of(task, "details") ?? .Null, "dumpUid")
+                    let restored = Engine.open(Options { dir: "/restored", dump: .Some("/dumps/$name.dump") })?
+                    defer Engine.close(move restored)
+                    while restored.step()? {}
+                    life.check(restored)?
+                }
+            }
+        }
+    }
+}
