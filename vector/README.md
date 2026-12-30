@@ -83,7 +83,7 @@ With at most 65,536 documents that may be found, all are compared as before.
   `first(most)` names the best of those to compare with `Search.list`. They tell how far the codes are off for this question,
   so that `rest(most, scores, search.least())` can leave out others that wouldn't come onto the page. A question about all documents reads at least 131,072 rows. From 375,000 vectors on it's more, 1.35 million of
   5 million and 1.87 times as many whenever there are twice as many vectors, because the nearest 20 lie in more lists of a larger index
-  ([measured](../conformance/vector/clients.md#longer-vectors-and-more-of-them)). It keeps the best 2,400, or ten times as many as it wants, and compares about 1,300 of them. With a filter it reads 1.6 times as many rows and keeps 5,000 (`near_effort`).
+  ([measured](../conformance/vector/clients.md#longer-vectors-and-more-of-them)). It keeps the best 2,400, or ten times as many as it wants, and compares about 1,700 of them. With a filter it reads 1.6 times as many rows and keeps 5,000 (`near_effort`).
 
 No score comes from this file, so damage to it can only hide a vector, and the next join writes it anew.
 Opening it checks where its lists are, and `check()?` all of them.
