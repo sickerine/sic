@@ -88,6 +88,21 @@ set. The index keeps these vectors in [172 bytes](../vector/README.md) and
 runs the model again for `retrieveVectors`. Another `model` makes all of them
 again.
 
+On Linux x86-64 the release carries a second build of the encoder for processors
+with x86-64-v4 and AVX-512 VNNI. The server starts it on the first question
+or document of up to 2,048 bytes, including any prefix. Longer texts run in
+the server so a slow calculation does not have to start over after a timeout.
+It starts in a private directory under `/tmp` and removes the program
+and socket names once connected. No shell or second installation is needed.
+The encoder maps the same files as the server and releases them when it exits
+after a minute idle. Moving the data to a different processor needs no change.
+
+If the processor or operating system lacks the instructions, the server
+computes the vectors itself. It also does so when `/tmp` is read-only or
+mounted `noexec`, all streams are busy, or the encoder stops answering.
+A failed encoder is stopped and reaped. A new text can start it again after
+a minute.
+
 ## What the built-in models cost
 
 | `model` | runs | for | licence | file |
