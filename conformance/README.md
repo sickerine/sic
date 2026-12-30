@@ -129,7 +129,7 @@ An earlier run with other searches found one more, also with default settings: f
     ./everyday.py MEILISEARCH BINARY papers.ndjson --seed 1
     ./everyday.py MEILISEARCH BINARY papers.ndjson shop keys --seed 2 --out FOLDER
 
-[everyday.py](everyday.py) does what people do who move over, with 20,000 works of [OpenAlex](https://openalex.org), as `bench/openalex.py` writes them, and a made-up shop. Two Meilisearch get the same requests, so what Meilisearch answers in two ways isn't counted. Where a search differs, a new Meilisearch and a new sic get the same documents and are asked too. All parts take about three minutes. It ends with 1 if anything differs.
+[everyday.py](everyday.py) does what people do who move over, with 20,000 works of [OpenAlex](https://openalex.org), as `bench/openalex.py --first 20000 FOLDER` writes them, and a made-up shop. Two Meilisearch get the same requests, so what Meilisearch answers in two ways isn't counted. Where a search differs, a new Meilisearch and a new sic get the same documents and are asked too. All parts take about three minutes. It ends with 1 if anything differs. Each push to main does the shop, CSV, the lists of tasks and words with meaning, and each nightly all of it, on x86, ARM and macOS.
 
 sic c5eeeccc4 and Meilisearch 1.60.2 on [an ARM machine at GitHub](https://github.com/sickerine/sic/actions/runs/52857094634), 30 December 2026, one to six seeds a part:
 
@@ -164,7 +164,7 @@ Some faults need thousands of documents of one shape, or a search and an index t
     CORES=8 MINUTES=60 ./batch.sh random 7001
     CORES=8 MINUTES=60 ./batch.sh large 7001
 
-[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in six ways, `aimed.py rivals`, `lives.py` in short and long lives, and `hurried.py`, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases. If the machine is held still during a round, what differs in it is asked again, up to twice.
+[batch.sh](batch.sh) is for a machine that has nothing of ours, such as a node of a cluster. It gets Meilisearch, builds sic and compares until the time is over: `random` with `compare.py` in six ways, `aimed.py rivals`, `lives.py` in short and long lives, `everyday.py` and `hurried.py`, `large` with [large.py](large.py) and [filter/distinct.py](filter/distinct.py) in indexes of 200,000 documents. The summary counts what's new and what's known. The same command again goes on where it stopped, and another number gives other cases. If the machine is held still during a round, what differs in it is asked again, up to twice.
 
     ./hurried.py BINARY --seed 1 --indexes 4 --seconds 120
 

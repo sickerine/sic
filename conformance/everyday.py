@@ -3,8 +3,9 @@
 
     everyday.py MEILISEARCH SIC PAPERS [PART ...] [--seed N] [--out FOLDER]
 
-PAPERS has an OpenAlex work per line, as bench/openalex.py writes them. Two Meilisearch get the same requests. An answer only
-counts as different if both Meilisearch give the same one, twice, and sic another. Without PART it does all of them:
+PAPERS has an OpenAlex work per line, as `bench/openalex.py --first 20000 FOLDER` writes them. Shop, csv, hurry, tasks and
+meaning don't read it, so it may be `-` for them. Two Meilisearch get the same requests. An answer only counts as different if
+both Meilisearch give the same one, twice, and sic another. Without PART it does all of them:
 
     languages   papers in all languages in one index with default settings
     shop        products with filters, facets, sorting, pages and what InstantSearch sends, and again after prices and stock changed
@@ -842,7 +843,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--out", type=Path, help="gets PART.json with every answer that differs")
     options = parser.parse_args()
-    bad = 0
+    asked = bad = 0
     for name in options.parts or PARTS:
         began = time.monotonic()
         p = PARTS[name](options)
@@ -854,7 +855,9 @@ def main():
         if options.out:
             options.out.mkdir(exist_ok=True)
             (options.out / f"{name}.json").write_text(json.dumps(p.found, indent=1, ensure_ascii=False))
-        bad += p.count["DIFFERENT"]
+        asked += p.count["asked"]
+        bad += p.count["DIFFERENT"] + p.count[f"BREAKDOWNS of {options.sic.name}"]
+    print(f"{asked} questions on {len(options.parts or PARTS)} everyday uses, {bad} differ")
     sys.exit(bad > 0)
 
 
