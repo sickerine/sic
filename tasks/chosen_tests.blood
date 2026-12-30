@@ -1,0 +1,278 @@
+namespace sic.tasks
+
+/// Keys that follow each other take no room in a file. So these have gaps or are texts.
+priv fn film(id: u64, gaps: bool) -> str { if gaps { "film-$id" } else { "$id-film" } }
+
+/// Writes `n` films, some of which are gone again with `gaps`, and changes some bytes in a block of the only segment, or all to zeros
+/// without `flips`. The keys end with `tail`. Gives how many blocks there are.
+priv fn damage_films(mut r: std.rand.Rng, n: u64, gaps: bool, block: u64, flips: u64, tail: str = "") -> u64
+    needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, sic.index.Error, std.sys.IoError } {
+    {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let _ = e.enqueue(.Configure { index: "films", settings: object_of([("filterableAttributes", texts(["y"]))]), reset: false, new_index: true }, .None)?
+        let docs: Vec<std.json.Value> = [parsed("{\"id\":\"${film(id, gaps)}$tail\",\"y\":${id * 7919 % 1000},\"n\":0}") for id in 0..n]
+        let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: n, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+        while e.step()? { }
+        if gaps {
+            let _ = e.enqueue(.Delete { index: "films", keys: ["${film(id, gaps)}$tail" for id in 0..n if id % 7 == 3] }, .None)?
+            while e.step()? { }
+            // Numbers get a table when what's left of the segment is joined with another one.
+            for n in [1u64, 0] {
+                let _ = e.enqueue(.Add { index: "films", file: write_lines(e, [parsed("{\"id\":\"${film(0, gaps)}$tail\",\"n\":$n}")])?, count: 1, primary: .None, partial: true, create: true, new_index: true }, .None)?
+                while e.step()? { }
+            }
+            let quiet = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move quiet)
+            e.rest(quiet, { _ => true }, .Whole)
+        }
+        // Otherwise the next start would write the files again from the log.
+        e.settle_index(0)?
+    }
+    let path: str = ""
+    for f in std.sys.Fs.list("/data/indexes/0")? { if f.name.ends_with(".seg") { assert path == ""; path = "/data/indexes/0/${f.name}" } }
+    let bytes = std.sys.Fs.read(path)?
+    // The film with the number 3 is gone.
+    if gaps { assert std.bytes.load_u32_le(bytes, 8) == 2 && std.bytes.load_u32_le(bytes, 12) == 4 }
+    let blocks = (bytes.len() + 16383) / 16384
+    if flips == 0 { for i in block * 16384..std.num.min((block + 1) * 16384, bytes.len()) { bytes[i] = 0 } }
+    for _ in 0..flips { bytes[std.num.min(block * 16384 + r.below(16384), bytes.len() - 1)] ^= 1u8 << r.below(8).to_u8() }
+    std.sys.Fs.write(path, bytes)?
+    blocks
+}
+
+// Damages an index, and then does what goes by its keys, columns and documents. It either does what
+// it would do with a whole file, or fails and leaves everything as it was. Gives how many blocks there are, and whether it was done
+// unless the index can't be opened.
+priv fn beside_damage(mut r: std.rand.Rng, kind: u64, block: u64, gaps: bool) -> (u64, Option<bool>)
+    needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, sic.index.Error, std.sys.IoError } {
+    let n = 4000u64
+    let there: Vec<u64> = [id for id in 0..n if !gaps || id % 7 != 3]
+    // Mostly much of the block, for a single byte is seldom one that matters here.
+    let flips: u64 = if r.below(4) == 0 { 1 } else { 500 }
+    let blocks = damage_films(mut r, n, gaps, block, flips)?
+    let e = Engine.open(Options { dir: "/data" })?
+    defer Engine.close(move e)
+    let least = r.below(1000)
+    let wanted: Vec<u64> = [id for id in there if if kind == 0 { id % 5 == 1 } else { kind == 3 || id * 7919 % 1000 >= least }]
+    let uid: u32 = e.next_uid()
+    let sent = try { match kind {
+        0 => e.enqueue(.Delete { index: "films", keys: [film(id, gaps) for id in 0..n if id % 5 == 1] }, .None)?,
+        1 => e.enqueue(.DeleteBy { index: "films", filter: text("y >= $least") }, .None)?,
+        2 => e.enqueue(.Edit { index: "films", filter: .Some(text("y >= $least")), context: .None, function: "doc.n = 1" }, .None)?,
+        _ => e.enqueue(.Edit { index: "films", filter: .None, context: .None, function: "doc.n = 1" }, .None)?,
+    } }
+    // The index can't be opened if the end of the file is damaged.
+    if sent is .Err(_) { return (blocks, .None) }
+    while e.step()? { }
+    let task: std.json.Value = std.json.Value.parse(e.task(uid, Access {})?) ?? .Null
+    let well = member_text(task, "status") == "succeeded"
+    if !well { assert member_text(value_of(task, "error") ?? .Null, "code") == "invalid_store_file" }
+    let details = value_of(task, "details") ?? .Null
+    if well { assert number_of(details, if kind < 2 { "deletedDocuments" } else { "editedDocuments" }) == .Some(wanted.len()) }
+    let .Ok(reader) = try e.read("films") else { assert !well; return (blocks, .Some(well)) }
+    defer Reader.close(move reader)
+    let left = if well && kind < 2 { there.len() - wanted.len() } else { there.len() }
+    assert reader.snapshot.len() == left
+    // What isn't about these documents may still be damaged.
+    let .Ok(numbers) = try reader.snapshot.sound_numbers([film(id, gaps) for id in there]) else { return (blocks, .Some(well)) }
+    for i in 0..there.len() {
+        let mine = well && wanted.contains(there[i])
+        assert numbers[i].is_some() == !(mine && kind < 2)
+        let id = there[i]
+        if numbers[i] is .Some(doc) && (try reader.snapshot.document(doc)) is .Ok(.Some(json)) { assert json == "{\"id\":\"${film(id, gaps)}\",\"y\":${id * 7919 % 1000},\"n\":${if mine { 1u64 } else { 0 }}}" }
+    }
+    (blocks, .Some(well))
+}
+
+test "a deletion by ids does what it would with a whole file, or fails, whichever block of the index is damaged" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for gaps in [false, true] {
+        let (block, blocks, done, failed) = (0u64, 1u64, 0u64, 0u64)
+        while block < blocks {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let (n, end) = beside_damage(mut r, 0, block, gaps)?
+                blocks = n
+                match end { .Some(true) => done += 1, .Some(false) => failed += 1, .None => () }
+            }
+            block += 1
+        }
+        // Otherwise this would show nothing.
+        assert failed > 0 && done > 0
+    }
+}
+
+test "a deletion by a filter does what it would with a whole file, or fails, whichever block of the index is damaged" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for gaps in [false, true] {
+        let (block, blocks, done, failed) = (0u64, 1u64, 0u64, 0u64)
+        while block < blocks {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let (n, end) = beside_damage(mut r, 1, block, gaps)?
+                blocks = n
+                match end { .Some(true) => done += 1, .Some(false) => failed += 1, .None => () }
+            }
+            block += 1
+        }
+        // Otherwise this would show nothing.
+        assert failed > 0 && done > 0
+    }
+}
+
+test "an edit by a filter does what it would with a whole file, or fails, whichever block of the index is damaged" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for gaps in [false, true] {
+        let (block, blocks, done, failed) = (0u64, 1u64, 0u64, 0u64)
+        while block < blocks {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let (n, end) = beside_damage(mut r, 2, block, gaps)?
+                blocks = n
+                match end { .Some(true) => done += 1, .Some(false) => failed += 1, .None => () }
+            }
+            block += 1
+        }
+        // Otherwise this would show nothing.
+        assert failed > 0 && done > 0
+    }
+}
+
+test "an edit of all documents does what it would with a whole file, or fails, whichever block of the index is damaged" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for gaps in [false, true] {
+        let (block, blocks, done, failed) = (0u64, 1u64, 0u64, 0u64)
+        while block < blocks {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let (n, end) = beside_damage(mut r, 3, block, gaps)?
+                blocks = n
+                match end { .Some(true) => done += 1, .Some(false) => failed += 1, .None => () }
+            }
+            block += 1
+        }
+        // Otherwise this would show nothing.
+        assert failed > 0
+    }
+}
+
+test "a document whose key is damaged isn't taken for one that isn't there when it's to be deleted" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for gaps in [false, true] {
+        let (block, blocks, done, failed) = (0u64, 1u64, 0u64, 0u64)
+        while block < blocks {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                blocks = damage_films(mut r, 4000, gaps, block, 500)?
+                block += 1
+                let e = Engine.open(Options { dir: "/data" })?
+                defer Engine.close(move e)
+                let first: u32 = e.next_uid()
+                // One each, for if a task asks for others in the same block, comparing those is enough.
+                let ids: Vec<u64> = [r.below(500) * 7 for _ in 0..60]
+                ids.sort()
+                ids.dedup()
+                let sent = true
+                for id in ids { if (try e.enqueue(.Delete { index: "films", keys: [film(id, gaps)] }, .None)) is .Err(_) { sent = false; break } }
+                if !sent { continue }
+                while e.step()? { }
+                for i in 0..ids.len() {
+                    let task: std.json.Value = std.json.Value.parse(e.task(first + i.to_u32(), Access {})?) ?? .Null
+                    if member_text(task, "status") == "succeeded" {
+                        assert number_of(value_of(task, "details") ?? .Null, "deletedDocuments") == .Some(1)
+                        done += 1
+                    } else {
+                        assert member_text(value_of(task, "error") ?? .Null, "code") == "invalid_store_file"
+                        failed += 1
+                    }
+                }
+            }
+        }
+        // Otherwise this would show nothing.
+        assert failed > 0 && done > 0
+    }
+}
+
+test "an edit that deletes by what's in a document goes by nothing that's damaged" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (failed, blocks, gaps) = (0u64, 1u64, false)
+    for _ in 0..60u64 {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            // One byte, because more of them seldom leave a document that can be read.
+            blocks = damage_films(mut r, 3000, gaps, r.below(blocks), 1)?
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            let uid: u32 = e.next_uid()
+            let edit = Work.Edit { index: "films", filter: .None, context: .None, function: "if doc.y >= 500 { doc = () }" }
+            if (try e.enqueue(edit, .None)) is .Err(_) { continue }
+            while e.step()? { }
+            let task: std.json.Value = std.json.Value.parse(e.task(uid, Access {})?) ?? .Null
+            if member_text(task, "status") != "succeeded" { failed += 1; continue }
+            let reader = e.read("films")?
+            defer Reader.close(move reader)
+            let numbers = reader.snapshot.numbers([film(id, gaps) for id in 0..3000u64])
+            for id in 0..3000u64 { assert numbers[id].is_some() == (id * 7919 % 1000 < 500) }
+        }
+    }
+    // Otherwise this would show nothing.
+    assert failed > 0
+}
+
+test "an edit of all documents doesn't leave out those whose numbers are lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let r = std.rand.seeded(1)
+        // The numbers come first in the file and take three blocks. Zeros in the middle one leave none of its documents to be compared.
+        // The keys are so long that a deletion doesn't compare all of them and the numbers, but only what it finds its documents by.
+        let _ = damage_films(mut r, 12000, true, 1, 0, " and some more to make the table of keys larger than half a megabyte")?
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        let uid: u32 = e.next_uid()
+        let _ = e.enqueue(.Edit { index: "films", filter: .None, context: .None, function: "if doc.y == 7 { doc = () }" }, .None)?
+        while e.step()? { }
+        let task: std.json.Value = std.json.Value.parse(e.task(uid, Access {})?) ?? .Null
+        // Without comparing them it would delete the others and say that it's done.
+        assert member_text(value_of(task, "error") ?? .Null, "message").contains(" at byte 16384")
+    }
+}
+
+test "a deletion by a damaged column fails alone among additions" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let (n, bad, block, blocks) = (12000u64, false, 0u64, 1u64)
+        while block < blocks {
+            // The column fills blocks of its own. But what additions need may be damaged too. That's to end them with a deletion beside them as it does without.
+            let without: Vec<str> = []
+            for deleting in [false, true] {
+                let dir = "/data$block-$deleting"
+                {
+                    let e = Engine.open(Options { dir: dir.clone() })?
+                    defer Engine.close(move e)
+                    let _ = e.enqueue(.Configure { index: "films", settings: object_of([("filterableAttributes", texts(["y"]))]), reset: false, new_index: true }, .None)?
+                    let docs: Vec<std.json.Value> = [parsed("{\"id\":\"film-$id\",\"y\":${id * 7919 % 12007}}") for id in 0..n]
+                    let _ = e.enqueue(.Add { index: "films", file: write_lines(e, docs)?, count: n, primary: .Some("id"), partial: false, create: true, new_index: true }, .None)?
+                    while e.step()? { }
+                    e.settle_index(0)?
+                }
+                let path: str = ""
+                for f in std.sys.Fs.list("$dir/indexes/0")? { if f.name.ends_with(".seg") { path = "$dir/indexes/0/${f.name}" } }
+                let bytes = std.sys.Fs.read(path)?
+                blocks = (bytes.len() + 16383) / 16384
+                bytes[std.num.min(block * 16384 + 100, bytes.len() - 1)] ^= 1
+                std.sys.Fs.write(path, bytes)?
+                let e = Engine.open(Options { dir: dir.clone() })?
+                defer Engine.close(move e)
+                let first: u32 = e.next_uid()
+                let sent = try e.enqueue(.Add { index: "films", file: write_lines(e, [parsed("{\"id\":\"new\",\"y\":5}")])?, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)
+                // An index that's damaged where it's opened takes nothing.
+                if sent is .Err(_) { continue }
+                if deleting { let _ = e.enqueue(.DeleteBy { index: "films", filter: text("y >= 6000") }, .None)? }
+                let _ = e.enqueue(.Add { index: "films", file: write_lines(e, [parsed("{\"id\":\"newer\",\"y\":5}")])?, count: 1, primary: .None, partial: false, create: true, new_index: true }, .None)?
+                let last = if deleting { first + 2 } else { first + 1 }
+                while e.step()? { }
+                let states: Vec<str> = [member_text(std.json.Value.parse(e.task(uid, Access {})?) ?? .Null, "status") for uid in [first, last]]
+                if !deleting { without = states.clone() } else {
+                    assert states == without
+                    if states[0] == "succeeded" && member_text(std.json.Value.parse(e.task(first + 1, Access {})?) ?? .Null, "status") == "failed" { bad = true }
+                }
+            }
+            block += 1
+        }
+        // Otherwise this would show nothing.
+        assert bad
+    }
+}

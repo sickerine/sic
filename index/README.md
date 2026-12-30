@@ -82,6 +82,7 @@ s.field(name: str) -> Option<u16>
 s.len() -> u64
 s.number(key: str) -> Option<u32>
 s.numbers(keys: [str]) -> Vec<Option<u32>>  // In request order, including duplicates and misses.
+s.sound_numbers(keys: [str]) -> Vec<Option<u32>> fails  // The same, but fails if anything that it goes by is damaged.
 s.key(doc: u32) -> Option<str>
 s.document(doc: u32) -> Option<str> fails { Error }
 Selection.new(names: [str]) -> Selection
