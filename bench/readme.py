@@ -232,14 +232,25 @@ def few_boolean():
 
 
 def meaning():
-    """How good the answers to questions are, for the README. retrieval.md has the rest."""
-    all = json.load(open(kept("retrieval")))
-    names = {e: ENGINES[e] for e in ("sic", "meilisearch", "elasticsearch")}
-    ways = {"words": "questions", "meaning": "meaning", "words and meaning": "mixed"}
+    """How much of the nearest papers engines find by meaning, and how fast, for the README. vectors.md has the rest."""
+    all = json.load(open(kept("vectors")))
+    engines = ("sic", "meilisearch", "elasticsearch")
+    steady = [all["sustained"]["papers"]["summary"][e] for e in engines]
+
+    def alone(goal):
+        """The time of a search with one client, in the setting with the least work that finds so many."""
+        return [next(s["1"]["p50_ms"] for s in all["searches"] if s["store"].startswith(e + "-") and s["mode"] == "vector" and goal in s["goals"]) for e in engines]
+
+    def row(name, values, more, unit=""):
+        mine, *others = values
+        return [name, ours(mine, others, more, unit), *(number(x) + unit for x in others)]
+    public = [all["sustained"]["nyt"]["summary"][e] for e in engines]
     return "\n\n".join([
-        table(["how good the answers are", *names.values()], [[text, *judged(all, (way,) * 3, lambda r: r["mean"][0], names)] for text, way in ways.items()]),
-        f"<sub>nDCG@10, from 0 to 100: the mean of {len(all['sets'])} public sets of questions with judged documents. Each engine was set up for questions, sic with its experimental `/ask`, and all got the same vectors. "
-        f"With its own model instead sic gets {next(r['mean'][0] for r in all['rows'] if r['way'] == 'built-in meaning'):.1f} by meaning and {next(r['mean'][0] for r in all['rows'] if r['way'] == 'built-in mixed'):.1f} with both. {versions(all, *names)}.</sub>"])
+        table(["by meaning, 1 million papers", *(ENGINES[e] for e in engines)],
+              [row("right results, with the defaults", [s["equal_question_percent"] for s in steady], True, "%"), row("a search, with the defaults", alone("default"), False, " ms"),
+               row("searches a second, 16 clients", [s["qps"] for s in steady], True), row("a search that finds at least 90%", alone("90"), False, " ms")]),
+        f"<sub>Right results: how many of the 20 nearest papers are among the first 20 hits. {versions(all, *engines)}, all with the same vectors and files in memory, without the time to make a question's vector. On the public NYTimes set they find "
+        + ", ".join(f"{number(s['equal_question_percent'])}%" for s in public) + " with " + ", ".join(number(s["qps"]) for s in public) + " searches a second. [Everything measured](bench/vectors.md)</sub>"])
 
 
 WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 at once"}
@@ -334,6 +345,73 @@ def judged(all, ways, get, engines):
     return [bold(f"{mine:.1f}", mine >= max(others) - 1), *(f"{x:.1f}" for x in others)]
 
 
+def vectors():
+    """Use the long runs for defaults at 16 clients, and equal batches for the higher targets."""
+    data = json.load(open(kept("vectors")))
+    engines = ("sic", "meilisearch", "elasticsearch")
+    heads = [ENGINES[e] for e in engines]
+
+    def row(label, values, digits=2, unit="", lower=False):
+        measured = [v for v in values if v is not None]
+        best = (min if lower else max)(measured)
+        return [label, *("missed" if v is None else bold(f"{v:,.{digits}f}" + unit, i == 0 and v == best) for i, v in enumerate(values))]
+
+    def defaults(dataset):
+        return [data["sustained"][dataset]["summary"][e] for e in engines]
+
+    def comparison(mode, goals):
+        rows = []
+        for goal in goals:
+            found, latency, rates = [], [], []
+            for e, steady in zip(engines, defaults("papers")):
+                choices = [s for s in data["searches"] if s["store"].startswith(e + "-") and s["mode"] == mode and goal in s["goals"]]
+                if not choices:
+                    found.append(None)
+                    latency.append(None)
+                    rates.append(None)
+                    continue
+                case, = choices
+                found.append(steady["equal_question_percent"] if goal == "default" else case["1"]["percent"])
+                latency.append(case["1"]["p50_ms"])
+                rates.append(steady["qps"] if goal == "default" else case["16"]["qps"])
+            label = "Default" if goal == "default" else goal + "%"
+            rows.extend([[label, *row("Found" if mode == "vector" else "Nearest neighbours kept", found, unit="%")],
+                         [label, *row("1 client", latency, unit=" ms", lower=True)],
+                         [label, *row("16 clients, searches/s", rates, 0)]])
+        return table(["Goal", "By meaning" if mode == "vector" else "Words and meaning", *heads], rows)
+
+    reference = data["nytimes"]["plain_hnsw_check"]
+    stores = data["stores"]
+    es = data["checks"]["elasticsearch-default"]
+    meili = stores["meilisearch-default"]
+    stored = [data["stored_papers"]["engines"][e]["21"]["recall"] for e in engines]
+    return "\n\n".join([
+        versions(data, *engines) + ". " + data["date"] + ".",
+        comparison("vector", ["default", "90", "95"]),
+        "## When a paper is the question",
+        "The questions account for part of the gap. We used 200 of the indexed papers as queries, requested 21 hits and left the paper itself out of the answers and the exact search.",
+        table(["Default settings", *heads], [row("Found", stored, unit="%")]),
+        f"On a separate check with {es['searches']['default']['n']} questions, Elasticsearch found {es['searches']['default']['recall']:.2f}% at its defaults. "
+        f"Asking for 200 candidates raised that to {es['searches']['200']['recall']:.2f}%. Merging the {len(es['segments'])} segments into one and asking for 200 gave {es['searches']['merged 200']['recall']:.2f}%.",
+        "## With words as well",
+        "A good match on words can displace a nearer paper. This counts how many of the nearest 20 remain. For how useful the answers are, see [the questions with human judgments](retrieval.md).",
+        comparison("hybrid", ["90", "95"]),
+        "## A public set",
+        "On [NYTimes](https://ann-benchmarks.com/nytimes-256-angular_10_angular.html) we used the supplied questions and checked their nearest neighbours by cosine. "
+        f"We omitted 239 zero vectors and 9 zero queries because their angle is undefined. That leaves {data['nytimes']['rows']:,} documents with {data['nytimes']['dimensions']} numbers each. Elasticsearch chose `int8_hnsw` here.",
+        table(["NYTimes, defaults", *heads], [row("Found", [s["equal_question_percent"] for s in defaults("nyt")], unit="%"),
+                                             row("16 clients, searches/s", [s["qps"] for s in defaults("nyt")], 0)]),
+        "As a separate check we ran plain HNSW on Elasticsearch with 16 links, 500 candidates at construction and 200 at search. "
+        f"It found {reference['percent_ann']:.2f}% of the nearest ten across all 9,991 nonzero queries using the ANN-Benchmarks tolerance. "
+        f"The closest comparison we found is hnswlib at {reference['baseline']['published_percent']:.2f}%. We inferred its search setting from the [published list]({reference['baseline']['settings']}).",
+        "## Space on disk, including the text",
+        table(["OpenAlex, defaults", *heads], [row("After loading", [stores[e + "-default"]["load"]["disk"] / 1e9 for e in engines], unit=" GB", lower=True)]),
+        f"Meilisearch’s own compaction command took {meili['compaction_seconds']:.0f} seconds and brought its store down to {meili['compacted_disk_bytes'] / 1e9:.2f} GB. We timed it on that smaller store.",
+        "## What the clients used",
+        "The 16 HTTP clients shared the server’s 16 logical CPUs. These are the CPU seconds they used per second of the sustained run, including sending and receiving. They parsed the answers afterwards.",
+        table(["Client CPU, defaults", *heads], [[label, *(f"{s['client_cores']:.2f}" for s in defaults(dataset))] for label, dataset in [("OpenAlex", "papers"), ("NYTimes", "nyt")]])])
+
+
 def retrieval():
     """How good the answers of three engines are in four ways of asking, over all sets and in each."""
     all = json.load(open(kept("retrieval")))
@@ -395,6 +473,7 @@ def write():
               "boolean.md": {"boolean": boolean},
               "engines.md": {"engines": engines},
               "load.md": {"load": load},
+              "vectors.md": {"vectors": vectors},
               "retrieval.md": {"retrieval": retrieval, "every": every}}
     for file, parts in blocks.items():
         text = open(os.path.join(HERE, file)).read()

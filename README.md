@@ -93,16 +93,17 @@ Then ask for both words and meaning with `POST /indexes/{uid}/search`:
 ```
 
 <!-- meaning -->
-| how good the answers are | sic | Meilisearch | Elasticsearch |
+| by meaning, 1 million papers | sic | Meilisearch | Elasticsearch |
 |---|---:|---:|---:|
-| words | **43.2** | 22.3 | 42.6 |
-| meaning | **52.4** | 52.3 | 52.1 |
-| words and meaning | **53.2** | 52.3 | 52.9 |
+| right results, with the defaults | **98.8%** | 49.9% | 16.9% |
+| a search, with the defaults | **3.76 ms** | 5.79 ms | 6.34 ms |
+| searches a second, 16 clients | 3,456 | 2,805 | 6,626 |
+| a search that finds at least 90% | **3.76 ms** | 178 ms | 17.0 ms |
 
-<sub>nDCG@10, from 0 to 100: the mean of 8 public sets of questions with judged documents. Each engine was set up for questions, sic with its experimental `/ask`, and all got the same vectors. With its own model instead sic gets 51.3 by meaning and 52.2 with both. sic 3d6367af, Meilisearch 1.60.1 and Elasticsearch 9.5.5.</sub>
+<sub>Right results: how many of the 20 nearest papers are among the first 20 hits. sic nightly.26, Meilisearch 1.60.2 and Elasticsearch 9.5.5, all with the same vectors and files in memory, without the time to make a question's vector. On the public NYTimes set they find 95.6%, 87.2%, 79.9% with 6,712, 3,515, 8,757 searches a second. [Everything measured](bench/vectors.md)</sub>
 <!-- end -->
 
-[How good the answers are](bench/retrieval.md) · [What the models cost, and other languages](embedders/README.md#what-the-built-in-models-cost)
+[How good the answers to questions are](bench/retrieval.md) · [What the model costs, and other languages](embedders/README.md#what-the-built-in-models-cost)
 
 ## Boolean search
 
@@ -158,6 +159,7 @@ Give a search `boolean` in place of `q`, and it takes brackets, phrases, wildcar
 
 - **The default search among 10 million papers**, by 1.6 times. Elasticsearch takes papers with any of the words, sic looks for all of them first.
 - **Its slowest searches.** In that race one in twenty took sic more than 21 ms, and Elasticsearch more than 8.8.
+- **Many searches by meaning at once.** With 16 clients Elasticsearch gives 1.9 times as many answers, though it finds 17% of the nearest papers there and sic 99%.
 - **Many features in one search.** Among a million records one in twenty of such searches takes sic 0.29 seconds or more, and Meilisearch 0.03.
 - **Common words in larger shops.** With 100,000 products one in twenty takes 2.7 ms or more, and 2.0 in Meilisearch.
 - **Whole questions in the ordinary search.** It's made for a few words, as in Meilisearch, and Elasticsearch finds better answers. sic has [`/ask`](bm25/README.md) for questions, which is still experimental.
