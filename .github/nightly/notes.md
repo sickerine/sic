@@ -150,11 +150,11 @@ only the points that weren't there for the one before, of the others all. A poin
 - Among 20,000 papers with five files of 50 more beside them, 13 of 44 common words with a space after them need 1 to 5% more processor instructions since 0.1.0-nightly.28, such as `this`. In the same place `the` needs 79% fewer (9513d5f).
 - Ten new prices sent at once take 1.59 ms to be searchable with 0.1.0-nightly.29 instead of 1.12 among 900,000 products, and write a quarter as much to the disk (4318a00).
 - Uploads of 32 to 100 documents need 0.5 to 1.9% more processor instructions since 0.1.0-nightly.29, because their files now keep more about single letters (31d9060).
-- With a built-in model the first answer after a start takes 9 to 11% longer since 0.1.0-nightly.30 on processors with AVX-512 VNNI, 41 ms instead of 38 with `english`, because the second program starts then. While documents load the two hold 186 MB together instead of 119, and 383 instead of 301 with `multilingual` (363fa24a8).
+- With a built-in model the first question with nothing in memory takes 9 to 11% longer since 0.1.0-nightly.30 on processors with AVX-512 VNNI, 41 ms instead of 38 with `english`, because the second program starts then. While documents load the two hold 186 MB together instead of 119, and 383 instead of 301 with `multilingual` (363fa24a8).
 
 ## Known faults
 
-- If documents change without a pause for minutes, sic gets slower and slower. With 2,000 price changes a second among 2 million products a new price was found after 47 ms in the first minute and after 716 in the tenth, and a search took 56 ms instead of 8. It recovers once the changes pause.
+- If documents change without a pause for minutes, sic gets slower and slower. With 2,000 price changes a second among 2 million products a new price was found after 47 ms in the first minute and after 716 in the tenth, and a search took 56 ms instead of 8.
 - A search can give missing or garbled documents without an error if a file was damaged on disk and sic hasn't checked it yet.
 - A nested Boolean `NEAR` can still run out of memory if an inner expression has many matching pairs in one document.
 - If the same field appears both as a dotted name and inside an object, changing the searchable fields can still give different matches or scores from rebuilding the index.
