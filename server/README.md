@@ -8,6 +8,8 @@ Nothing depends on this package, so it has no interface other than HTTP.
 
 ## Moving from Meilisearch
 
+sic can't read Meilisearch's own files, so moving takes a dump. Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](../conformance/not-tested.md#4-where-sic-differs-on-purpose).
+
 A dump misses any writes that come later. Keep Meilisearch serving reads until you switch.
 
 Run these commands in one terminal with `curl` and `jq`. Put the unpacked `sic` program in the folder where you started Meilisearch. Work from there with its master key exported as `MEILI_MASTER_KEY`. This example uses port 7700 and the default `dumps` folder.
@@ -71,7 +73,22 @@ uid=$(curl -sS -X PATCH "$url/indexes/products/settings" \
 
 If the status is `enqueued` or `processing`, repeat `curl -fsS "$url/tasks/$uid" | jq .` until it says `succeeded`. If it says `failed`, read `error.message`.
 
-In the [upload example](../README.md#running-it), skip the line that writes the sample. Replace `@products.json` with `@` followed by your filename. If the key is `sku`, use `"$url/indexes/products/documents?primaryKey=sku"` for the upload. Replace `boots` in the search with a word from your file.
+Then upload the file. This sends `products.json`, waits for the task and searches for `boots`:
+
+```sh
+url=http://127.0.0.1:7700
+uid=$(curl -sS "$url/indexes/products/documents" -H 'Content-Type: application/json' \
+  --data-binary @products.json | jq -er '.taskUid // error(.message)') &&
+while task=$(curl -fsS "$url/tasks/$uid"); do
+  case $(printf '%s' "$task" | jq -r .status) in
+    enqueued|processing) sleep 1 ;;
+    succeeded) curl -fsS "$url/indexes/products/search?q=boots" | jq .hits; break ;;
+    *) printf '%s\n' "$task" | jq .; break ;;
+  esac
+done
+```
+
+Replace `@products.json` with `@` followed by your filename. If the key is `sku`, use `"$url/indexes/products/documents?primaryKey=sku"` for the upload. Replace `boots` in the search with a word from your file.
 
 For `Content-Type`, use `application/json` for a JSON array, `application/x-ndjson` for one object per line or `text/csv` for CSV with a header. In CSV, write `price:number` in the header to sort prices as numbers.
 
@@ -121,6 +138,17 @@ The log goes to the standard error output, a line for each request and each batc
 ([logs.blood](logs.blood)). Threads that answer only leave the head of the request and how it went in memory. The
 first one wakes a thread, which gathers for 50 ms, makes the lines and writes them all at once, so that a server at rest
 does nothing. `--log-level OFF` turns it off.
+
+## What it needs, and after a crash
+
+| | sic |
+|---|---|
+| systems | Linux and macOS |
+| processors | Arm, or x86-64 with AVX2 |
+| to install | [built from source](../CONTRIBUTING.md#build-and-run) |
+| data of another version of sic | don't count on it: files may change with any nightly. Load your documents again |
+| checksums | of each 16 KB of the files with documents and words, compared when they're joined, before a document in them is changed and before ids or a filter choose what to delete, change or export, not when they're searched. If what a task chooses by is damaged, the task fails and changes nothing. So a vector of yours that was damaged on the disk is returned as it is, without an error, until a join finds it and names the file in the log. A document that's damaged can't be updated anymore, but replaced or deleted. `fieldDistribution` still counts it then, until a change of settings makes the index anew. Not of the lists that find your own vectors |
+| after a crash | starts again, open requests are lost. Meanwhile it compares the files of the indexes that were open with their checksums, and one that's damaged is refused from then on with an error that names the place, until you delete it or put the file back. That finds nothing in the lists that find your own vectors, which have no checksums |
 
 ## HTTPS
 
