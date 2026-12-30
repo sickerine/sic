@@ -160,7 +160,7 @@ sixteenth of `--max-indexing-memory` for all indexes together, and no more than 
 ```blood
 s.df(word: str) -> u64
 s.adjacent(left: str, right: str, together: Option<Vec<u16>>, limit: u64 = std.u64.MAX) -> u64
-s.prefix(word: str, numbers: bool = true) -> Vec<str>
+s.prefix(word: str, numbers: bool = true, limited: bool = false) -> Vec<str>
 s.frequent_prefix(word: str, exact: [u16] = [], numbers: bool = true) -> bool
 s.typos(word: str, prefix: bool, max: u8, numbers: bool = true) -> Typos
 s.typo_postings(word: str, prefix: bool, max: u8, numbers: bool = true) -> Postings
@@ -208,7 +208,9 @@ p.tagged(s: Snapshot, w: Window, emit: (u32, u32, u16, u16) -> ())
 
 Pass normalized words. Zero frequency means absent. Prefix expansion excludes the exact word,
 in byte order, up to 1,000 other words except for indexed prefixes (up to four bytes with at
-least 100 words outside exact-only fields). `prefix_postings` includes the exact word and avoids allocating the list of
+least 100 words outside exact-only fields). With `limited` the same 1,000-word cap
+applies even to short prefixes. Use it when the query rules exclude enough spellings
+to rule out the indexed prefix. `prefix_postings` includes the exact word and avoids allocating the list of
 spellings. With `tagged`, the literal gets 0 and every extension gets 1. `adjacent` counts
 live documents containing the two words in order one position apart. In attribute mode
 it only requires both words to occur in one field. Counting stops at `limit`.
