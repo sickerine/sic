@@ -46,7 +46,7 @@ NAMES = ["odd", "odd_ä", "odd key", "odd.dot", "odd\"q", "odd\n", "Odd", "odd$"
 class Outside:
     """The services that servers ask: an embedder, webhooks, a chat model and another server of a network."""
 
-    def __init__(self):
+    def __init__(self, reply=None):
         self.asked, self.lock = [], threading.Lock()
         outside = self
 
@@ -80,7 +80,7 @@ class Outside:
                 with outside.lock:
                     secrets = {k: v for k, v in self.headers.items() if k.lower() in ("authorization", "openai-organization", "openai-project") or k.lower().startswith("x-mine")}
                     outside.asked.append((self.path, sorted((k.lower(), v) for k, v in secrets.items()), body.decode()))
-                self.send_response(200)
+                self.send_response(reply(self.path) if reply else 200)
                 self.send_header("Content-Type", kind)
                 self.send_header("Content-Length", str(len(sent)))
                 self.end_headers()

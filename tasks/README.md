@@ -20,7 +20,8 @@ defer sic.tasks.Engine.close(move e)
 - `e.share() -> Engine` for another thread, `Engine.close(move e)` once per handle.
 - `e.work(room: (u64) -> bool)` does the tasks and returns after `e.stop()`. Call it once, on a thread of its own with its
   own handle. It needs `Net` and `std.Log` as well. `room` tells whether the disk has room for so many bytes, for which there's
-  `e.has_room(bytes)`.
+  `e.has_room(bytes)`. If there's none for a merge, it's tried again every minute. The log says so once, and again when another size
+  is needed.
 - `e.stop()` gives up the current batch, which is done again after the next start.
 
 No call waits for a task, and none but `work` and `Engine.open` needs `Tasks`. Reads take a lock only long
@@ -62,7 +63,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 - `e.indexes(offset: u64, limit: u64, a: Access) -> str`, `e.index(uid: str) -> str`
 - `e.stats(a: Access, human: bool, parts: bool) -> str`, `e.index_stats(uid: str, human: bool, parts: bool) -> str`, where `human`
   stands for `sizeFormat=human` and `parts` for `showInternalDatabaseSizes=true`. For one index `parts` also gives
-  `segmentsToMerge`, the bytes that are merged next. `isIndexing` doesn't tell about merging, as in Meilisearch.
+  `segmentsToMerge`, the bytes that are merged next, without those of small indexes that only wait for a long pause to be put into one
+  segment. `isIndexing` doesn't tell about merging, as in Meilisearch.
 - `e.settings(uid: str) -> std.json.Value`: all of them, with defaults and hidden secrets, in the order
   of `GET /indexes/{uid}/settings`, without those of features that are off. A sub-route answers with one
   member.
@@ -96,20 +98,22 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | In the directory | |
 |---|---|
 | `VERSION` | how the files are written, as `sic` and a number. A start refuses a higher one than it knows, and changes nothing |
-| `log` | the tasks, batches and everything that isn't in an index, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). It's written anew once more than half of it and 16 MB are over, or 256 KB after five seconds in which nothing came. |
+| `log` | the tasks, batches and everything that isn't in an index, and how often a batch was begun in vain, see [log.blood](log.blood) and [ledger.blood](ledger.blood), and small commits of the indexes, see [commits.blood](commits.blood). It's written anew once more than half of it and 16 MB are over, or 256 KB after five seconds in which nothing came. |
 | `indexes/N` | an index each, see `sic.index`. Without the log it may lack its last commits |
 | `files/N` | the documents of a task that isn't done, packed above 1 MiB if received compressed or if JSON lines arrived while another upload waited |
 | `models` | what `huggingFace` embedders run |
-| `attempt` | what the current batch is and how often its tasks were begun in vain, for the case that the server breaks down or is killed with it, and how far the log was safe, and whether the server was stopped in a pause, see [attempt.blood](attempt.blood). After any other end, indexes that have commits in the log get the files of those written again when they're opened, up to 4 MB each. It may be lost when the machine stops, and a hash tells if it's garbled |
-| `scratch`, `log.new`, `attempt.new` | only there while something is made |
+| `attempt` | how far the log was safe about a second ago, and which files may be damaged, and whether the server was stopped in a pause, see [attempt.blood](attempt.blood). After any other end, indexes that have commits in the log get the files of those written again when they're opened, up to 4 MB each. It may be lost when the machine stops, and a hash tells if it's garbled |
+| `log.new` | the next log while it's written. Then the two files swap their names, and this one is the log before, up to 64 MB. While tasks keep coming the next log goes into it again, so that its blocks don't have to be written with zeros first. It's removed when the disk is full, at a start, and after five seconds in which nothing came. Then `log` gives back the room that it doesn't need either |
+| `scratch`, `attempt.new` | only there while something is made |
 | `importing` | there while a start makes all this from a dump or a snapshot, so that the next one begins anew if that was cut short, or refuses to start if it isn't told to import |
 
 Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 1 MiB, and once
-when its batch ends, with what the index committed if that's at most 1 MiB. A join goes there only up to
-256 KiB, as the log would grow with the same records again and again. At most 64 MiB of documents wait in the log
-for their batch, and those that come then are files, so that the log stays small however much is sent. After a start,
-whatever the disk lacks is written again from the log. Larger documents and commits are files that are synced themselves
-before the log names them.
+when its batch ends, with what the index committed if that's at most 1 MiB. New values for a few fields of documents, under
+128 bytes each on average, are packed from 1 KB on if that saves an eighth, whole documents aren't. A join goes there only
+up to 256 KiB, as the log would grow with the same records again and again. At most 64 MiB of documents, packed ones as they
+are, wait in the log for their batch, and those that come then are files, so that the log stays small however much is sent.
+After a start, whatever the disk lacks is written again from the log. Larger documents and commits are files that are synced
+themselves before the log names them.
 
 The log always keeps some room for the ends of batches, which a commit may not use up. If a full disk leaves no more than
 that, the files of the commit are synced where they are and the log only gets the manifest. If that's still too much, which it can be with
@@ -121,14 +125,15 @@ says up to where the log is safe, or one of the next does if others are waiting 
 before such a point that can't be read, or an index that the log doesn't know, or no log beside indexes and files, it fails,
 says which file and byte, and changes nothing. So the log also has the number of an index before its folder is made. An
 index is only ever removed because a log with all of this says that it was deleted, or that its first batch never ended.
-`attempt` tells each start up to where the log was safe when the last batch began, so a log that was cut short before that,
-or is an old copy, is refused too. What was cut from the last batch on, or without `attempt`, can't be told from what never
+`attempt` tells each start up to where the log was safe about a second before the end, so a log that was cut short before that,
+or is an old copy, is refused too. What was cut behind that, or without `attempt`, can't be told from what never
 was. An index that lost its manifest or folder fails by itself: every request and task for it, until it's deleted.
 
 When a sync fails, the system may drop what it was to write and call the next sync a success. So nothing is synced twice:
 what wasn't safe yet is written again first, the log from memory, and the small commits of an index from the log. If that
-fails too, new tasks and changes are refused until it succeeds, and searches go on. A request that was refused because its
-own sync failed may be done nevertheless.
+fails too, new tasks and changes are refused until it succeeds, and searches go on. If a start finds a batch that the disk
+won't confirm, reading tasks, batches or metrics returns `io_error` until the log is safe. The worker tries again even
+when the queue is empty. A request that was refused because its own sync failed may be done nevertheless.
 
 `Options.broke_down` tells a start that the last run ended by itself. A task that was there twice when that happened fails.
 The indexes that were open then are read through and compared with their checksums, see [doubts.blood](doubts.blood). A file
@@ -147,7 +152,13 @@ they stop, and its segments are merged meanwhile.
 
 A load may bring no pauses at all. An index that has nine times as many documents as when it last learned then learns between two
 large tasks, which can take ten seconds. It only does so after one that made it grow, by at least half as many documents as the task wrote.
-Changes to documents that are there, such as prices, don't wait for it.
+Up to 100,000 documents are then written anew with what it has learned, all in one segment.
+Changes to documents that are there, such as prices, don't wait for it, unless the index has been due for an hour without a pause that
+was long enough. Then it learns once between two tasks, whatever they are. Searches go on meanwhile, and new tasks are taken and wait.
+After such a stop no index learns between tasks for ten times as long as it took. If learning fails, the next try is an hour
+later. The hour begins anew when the server starts. If the server went down by itself while an index learned, it was perhaps short
+of memory. Then that index doesn't learn again until somebody starts the server, or it might go down every hour. After three such
+ends in a row a start doesn't help either, until the file `joining` in the index's folder is removed.
 
 ## Webhooks and exports
 
@@ -156,7 +167,7 @@ own, each of which sends one request at a time. One that doesn't answer keeps no
 
 ## Checks
 
-They need a Meilisearch 1.60.1. Every one takes `--seed` and prints what differs.
+They need a Meilisearch 1.60.2. Every one takes `--seed` and prints what differs.
 
 - `conformance/tasks/both.py MEILISEARCH SIC`: random tasks, with everything that comes of them. `--vectors`, `--dumps` and `--kill` add those.
 - `conformance/tasks/keys.py MEILISEARCH SIC`: what keys and tenant tokens may do.

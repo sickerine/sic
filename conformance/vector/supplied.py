@@ -145,7 +145,7 @@ def upload(args, corpus, binary, folder, begin, end, digest, state):
     proc, client, _ = start(str(binary), folder)
     try:
         if begin == 0:
-            assert client.ask('GET', '/version')['pkgVersion'] == '1.60.1'
+            assert client.ask('GET', '/version')['pkgVersion'] == '1.60.2'
             config = dict(source='userProvided', dimensions=args.width)
             settings = dict(embedders=dict(m=config), filterableAttributes=['bucket'])
             client.wait(client.ask('POST', '/indexes', orjson.dumps(dict(uid='papers', primaryKey='id')))['taskUid'])

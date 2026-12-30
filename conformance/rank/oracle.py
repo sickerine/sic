@@ -1,4 +1,4 @@
-"""Use a disposable Meilisearch 1.60.1 on loopback. Only modify a fresh index."""
+"""Use a disposable Meilisearch 1.60.2 on loopback. Only modify a fresh index."""
 import http.client
 import json
 import time
@@ -31,7 +31,7 @@ class Oracle:
         raise TimeoutError(task)
 
     def __enter__(self):
-        assert self.call("GET", "/version")["pkgVersion"] == "1.60.1"
+        assert self.call("GET", "/version")["pkgVersion"] == "1.60.2"
         self.write("PATCH", "/settings", {"searchableAttributes": ["title", "body"]})
         return self
 

@@ -60,7 +60,7 @@ def main():
         engine = Shipped(o.program, f"{root}/own")
         c = Client(engine)
         about = c.call("GET", "/version")
-        assert about["pkgVersion"] == "1.60.1", about
+        assert about["pkgVersion"] == "1.60.2", about
         assert says.startswith(f"sic {o.version or about['sicVersion']}\n") and says.split()[1] == about["sicVersion"], (says, about)
         assert (o.commit or about["commitSha"]) == about["commitSha"] and f"commit {about['commitSha']}, {about['commitDate']}" in says, (says, about)
         load(c, made)

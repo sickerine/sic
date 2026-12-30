@@ -17,7 +17,7 @@ of a search, Elasticsearch the same tree as its own queries: `term`, `prefix`, `
 A side that's measured isn't measured again until its program, files, memory or questions change. So a new sic can be raced
 without the hours that Elasticsearch takes, after `again` has shown that the machine is still as it was.
 
-KINDS in the environment has the kinds of questions to ask, with `;` between them. WORK, SIC and BOOLEAN there are the folder of engines/race.py, sic, and the program that sic.boolean.main builds.
+KINDS in the environment has the kinds of questions to ask, with `;` between them. WORK, SIC and BOOLEAN there are the folder of engines/race.py, sic, and the program that sic.programs.boolean.main builds.
 The rest is as in engines/race.py. Results go to WORK/boolean-results.json.
 """
 import datetime, hashlib, json, multiprocessing, os, random, statistics, subprocess, sys, time
@@ -122,6 +122,9 @@ def make_questions(raw, published):
     for kind, some in texts.items():
         some = list(dict.fromkeys(some))[:200]
         out[kind] = [{"text": t, "tree": tree, "filter": f} for t, tree, f in zip(some, trees(some), filters)]
+    # Only now, so that the others keep their filters.
+    broken = {r["text"] for r in raw["reviews"] if "broken" in r}
+    out["reviews"] = [q for q in out["reviews"] if q["text"] not in broken]
     ours = list(dict.fromkeys(random.Random(4).sample(ours, len(ours))))
     out["published"] = [{"text": t, "tree": tree} for t, tree in zip(ours, trees(ours))]
     for more in "count", "filter", "sort":

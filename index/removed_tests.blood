@@ -1,0 +1,473 @@
+namespace sic.index
+
+// Start with a manifest that already needs a file of removed rows.
+priv fn first_removal(count: u64 = 128) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store = Store.open("/db")?
+    defer Store.close(move store)
+    let first = Batch.new()
+    for id in 0..count { first.put("{\"id\":$id,\"word\":\"red\"}") }
+    let _ = store.write(first, ROOM)?
+    let next = Batch.new()
+    next.delete("0")
+    let _ = store.write(next, ROOM)?
+}
+
+test "every cut while settling removed rows leaves the log or the new manifest sufficient" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (edges, at) = (0u64, 0u64)
+    loop {
+        provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+            let log: Vec<std.bytes.Bytes> = []
+            let safe = provide { std.sys.SimFs } {
+                first_removal()?
+                let store = Store.open_logged("/db", [])?
+                defer Store.close(move store)
+                // The whole record names the older bits and must include this deletion too.
+                for key in ["63", "64"] {
+                    let b = Batch.new()
+                    b.delete(key)
+                    let _ = store.write(b, ROOM)?
+                    log.append_move(store.records())
+                    store.accept()
+                }
+                let _ = std.sim.Disk.run(.Cut { at: (at + 1) / 2, before: at % 2 == 1 })?
+                (try store.settle()) is .Ok(_)
+            }
+            let state = std.sim.Disk.run(.CutState)?
+            if at == 0 {
+                assert safe && log.len() == 2
+                if state is .Cut { edges: n, .. } { edges = n }
+            } else { assert state is .Cut { hit: true, .. } }
+            let _ = std.sim.Disk.run(.CutCrash { seed: rng.next() })?
+            if safe { log.clear() }
+            for _ in 0..2 {
+                provide { std.sys.SimFs } {
+                    let store = Store.open_logged("/db", log)?
+                    defer Store.close(move store)
+                    let s = store.snapshot()?
+                    defer Snapshot.close(move s)
+                    assert s.df("red") == 125 && s.len() == 125
+                    for id in 0..128 { assert (s.number("$id") is .None) == (id == 0 || id == 63 || id == 64) }
+                    store.settle()?
+                    log.clear()
+                }
+                std.sim.Disk.crash(rng.next())
+            }
+        }
+        if at == edges * 2 { break }
+        at += 1
+    }
+}
+
+// Observe a directory sync after the new bitmap exists but before the manifest names it.
+priv layer WatchingBits(path: str, old: Vec<u8>, seen: Shared<Mutex<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        if std.path.OsPath.display_safe(dir) == "/db" && (try std.sys.Fs.stat(path)) is .Ok(_) && std.sys.Fs.read("/db/manifest")? == old {
+            Shared.with_mutex(seen) { mut yes => yes = true }
+        }
+    }
+    ..
+}
+
+test "a full disk cannot replace the removed rows, and changed bits are refused" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        first_removal(129)?
+        let (files, used) = contents("/db")?
+        {
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.delete("1")
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 + seed % 24 })
+            assert (try store.write(b, ROOM)) is .Err(e) && e.code == "no_space_left_on_device"
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert contents("/db")?.0 == files
+        }
+        {
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.number("0") is .None && s.number("1") is .Some(_)
+            assert s.number("128") is .Some(_)
+            let old = std.sys.Fs.read("/db/manifest")?
+            let next = bits_path("/db", Manifest.read("/db")?.next)
+            let seen: Shared<Mutex<bool>> = Shared.new_mutex(false)
+            defer Shared.release_mutex(move seen)
+            let last = Batch.new()
+            last.delete("128")
+            provide { WatchingBits(next, old, seen) } { let _ = store.write(last, ROOM)? }
+            assert Shared.with_mutex(seen) { mut yes => yes }
+        }
+        {
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.number("127") is .Some(_) && s.number("128") is .None
+        }
+        let file = Manifest.read("/db")?.bits ?? fail damaged("missing bits")
+        let path = bits_path("/db", file.id)
+        let bytes = std.sys.Fs.read(path)?
+        for swap in [false, true] {
+            let bad = bytes.clone()
+            // Swapping removals 0 and 1 keeps the number of bits set.
+            if swap { bad[0] ^= 3 } else { bad[seed % bad.len()] ^= 1 }
+            std.sys.Fs.write(path, bad)?
+            match try Store.open("/db") {
+                .Ok(store) => { Store.close(move store); assert false },
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+test "a reader across a settle cannot give the next writer the old file of removed rows" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        first_removal()?
+        {
+            let store = Store.open_logged("/db", [])?
+            defer Store.close(move store)
+            for key in ["1", "2"] {
+                let b = Batch.new()
+                b.delete(key)
+                let _ = store.write(b, ROOM)?
+                let _ = store.records()
+                store.accept()
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                store.settle()?
+                assert s.number(key) is .None
+            }
+        }
+        let next = Store.open("/db")?
+        defer Store.close(move next)
+        let s = next.snapshot()?
+        defer Snapshot.close(move s)
+        assert s.len() == 125 && s.df("red") == 125
+    }
+}
+
+test "an old reader keeps its rows when the log replaces a whole mask then names individual losses" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let log: Vec<std.bytes.Bytes> = []
+        let held: Vec<Snapshot> = []
+        defer held.drain_with { move s => Snapshot.close(move s) }
+        {
+            let store = Store.open_logged("db", [])?
+            defer Store.close(move store)
+            let first = Batch.new()
+            for i in 0..65536 { first.put("{\"id\":$i,\"word\":\"red\"}") }
+            let _ = store.write(first, ROOM)?
+            let _ = store.records()
+            store.accept()
+            store.settle()?
+            for (start, end) in [(0u64, 1u64), (1, 3001), (3001, 3002)] {
+                let edit = Batch.new()
+                for i in start..end { edit.delete("$i") }
+                let _ = store.write(edit, ROOM)?
+                log.append_move(store.records())
+                store.accept()
+                held.push_linear(store.snapshot()?)
+            }
+        }
+        let store = Store.open_logged("db", log)?
+        defer Store.close(move store)
+        held.push_linear(store.snapshot()?)
+        store.settle()?
+        let n = 0u64
+        for s in held.view_linear() {
+            let cut = [1u64, 3001, 3002, 3002][n]
+            assert s.len() == 65536 - cut && s.df("red") == 65536 - cut
+            let previous = cut - 1
+            assert s.number("$previous") is .None && s.number("$cut") is .Some(_)
+            n += 1
+        }
+    }
+}
+
+priv fn remove_range(store: Store, from: u64, to: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let b = Batch.new()
+    for id in from..to { b.delete("$id") }
+    let _ = store.write(b, ROOM)?
+    store.accept()
+}
+
+// Two readers at once, a join that leaves no removed rows, a settle, then one more removal.
+test "idle readers don't keep the name of a file of removed rows that's gone" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        {
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            for from in [0u64, 1000] {
+                let b = Batch.new()
+                for id in from..from + 1000 { b.put("{\"id\":$id,\"word\":\"red\"}") }
+                let _ = store.write(b, ROOM)?
+            }
+            remove_range(store, 0, 20)?
+        }
+        assert Manifest.read("/db")?.bits is .Some(_)
+        let store = Store.open_logged("/db", [])?
+        defer Store.close(move store)
+        // A small commit first, so that the join is a change of it in the log and doesn't look at the file's name.
+        remove_range(store, 20, 21)?
+        while store.merge(ROOM)? {}
+        {
+            let a = store.snapshot()?
+            defer Snapshot.close(move a)
+            let b = store.snapshot()?
+            defer Snapshot.close(move b)
+            assert a.segments() == 1 && a.segment(0).removed_rows == 0 && a.len() == 1979
+        }
+        store.settle()?
+        assert Manifest.read("/db")?.bits is .None
+        remove_range(store, 21, 22)?
+        store.settle()?
+        remove_range(store, 22, 23)?
+        store.settle()?
+    }
+}
+
+priv struct Followed { model: std.OrderedMap<str, bool>, log: Vec<std.bytes.Bytes> = [], synced: u64 = 0 }
+
+// Whether each document that should be there is, once, and no other.
+priv fn agrees_with(store: Store, k: Followed, ids: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    if s.len() != k.model.len() { return false }
+    let red = 0u64
+    let live = 0u64
+    for i in 0..s.segments() {
+        let x = s.segment(i)
+        for local in 0..x.docs { if x.alive(local) { live += 1 } }
+    }
+    for id in 0..ids {
+        let there = s.number("$id")
+        match k.model.get_cloned("$id") {
+            .Some(r) => {
+                if r { red += 1 }
+                let .Some(n) = there else { return false }
+                if s.document(n)? != .Some("{\"id\":$id,\"text\":\"${if r { "red" } else { "blue" }}\"}") { return false }
+            },
+            .None => if there is .Some(_) { return false },
+        }
+    }
+    live == k.model.len() && s.df("red") == red
+}
+
+priv fn step_on(store: Store, mut k: Followed, mut rng: std.rand.Rng, ids: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let what = rng.below(12)
+    if what < 3 {
+        store.settle()?
+        if rng.below(2) == 0 { k.log.clear(); k.synced = 0 }
+        return
+    }
+    if what < 6 {
+        let _ = store.merge(ROOM)?
+        k.log.append_move(store.records())
+        return
+    }
+    let b = Batch.new()
+    // One removal, a few, or many, alone or with new documents.
+    let n = [1u64, 1, 2, 30, 400][rng.below(5)]
+    let puts = rng.below(3) == 0
+    for _ in 0..n {
+        let id = rng.below(ids)
+        if puts && rng.below(2) == 0 {
+            let red = rng.below(2) == 0
+            b.put("{\"id\":$id,\"text\":\"${if red { "red" } else { "blue" }}\"}")
+            k.model.insert("$id", red)
+        } else {
+            b.delete("$id")
+            let _ = k.model.remove("$id")
+        }
+    }
+    let c = store.write(b, ROOM)?
+    assert c.durability is .None && c.documents == k.model.len()
+    k.log.append_move(store.records())
+    k.synced = k.log.len()
+    store.accept()
+}
+
+priv fn load_thirds(mut k: Followed, ids: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store = Store.open("/data/db")?
+    defer Store.close(move store)
+    for part in 0..3 {
+        let b = Batch.new()
+        for id in 0..ids {
+            if id * 3 / ids != part { continue }
+            b.put("{\"id\":$id,\"text\":\"${if id % 2 == 0 { "red" } else { "blue" }}\"}")
+            k.model.insert("$id", id % 2 == 0)
+        }
+        let _ = store.write(b, ROOM)?
+    }
+}
+
+test "removals, joins, settles, readers and power cuts leave the documents of a plain list" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let ids = 1500 + rng.below(1500)
+    provide { std.sim.SimDisk, std.tasks.PoolTasks } {
+        let k = Followed { model: std.OrderedMap.new() }
+        provide { std.sys.SimFs } { load_thirds(mut k, ids)? }
+        for _ in 0..6 {
+            provide { std.sys.SimFs } {
+                let store = Store.open_logged("/data/db", k.log)?
+                defer Store.close(move store)
+                assert agrees_with(store, k, ids)?
+                for _ in 0..rng.below(14) {
+                    let readers: Vec<Snapshot> = []
+                    defer readers.drain_with { move s => Snapshot.close(move s) }
+                    for _ in 0..rng.below(4) { readers.push_linear(store.snapshot()?) }
+                    let before: Vec<u64> = [readers[i].len() for i in 0..readers.len()]
+                    step_on(store, mut k, mut rng, ids)?
+                    for i in 0..readers.len() { assert readers[i].len() == before[i] }
+                    assert agrees_with(store, k, ids)?
+                }
+            }
+            if rng.below(2) == 0 {
+                std.sim.Disk.crash(rng.next())
+                k.log.truncate(k.synced + rng.below(k.log.len() - k.synced + 1))
+            }
+        }
+        provide { std.sys.SimFs } {
+            let store = Store.open_logged("/data/db", k.log)?
+            defer Store.close(move store)
+            assert agrees_with(store, k, ids)?
+            store.settle()?
+            // Nothing is left over that the manifest doesn't name.
+            let m = Manifest.read("/data/db")?
+            for f in std.sys.Fs.list("/data/db")? {
+                if f.name.ends_with(".bits") { assert m.bits is .Some(b) && "${b.id}.bits" == f.name }
+                assert !staged(f.name)
+            }
+        }
+    }
+}
+
+test "whatever write or sync fails around removed rows, no document is lost or comes back" (seed: u64) {
+    let (at, edges) = (0u64, 0u64)
+    let ids = 1500u64
+    while at <= edges {
+        let rng = std.rand.seeded(seed)
+        let disk: Shared<Mutex<Illness>> = Illness.new((seed + at) % 4, (seed + at) % 3 == 0)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            let k = Followed { model: std.OrderedMap.new() }
+            load_thirds(mut k, ids)?
+            let before = requests_of(disk)
+            let store = Store.open_logged("/data/db", [])?
+            defer Store.close(move store)
+            fail_after(disk, at)
+            for _ in 0..8 {
+                if (Shared.with_mutex(disk) { mut d => d.killed }) { break }
+                if store.is_lost() { if (try reopen(mut store, k.log)) is .Err(_) { continue } }
+                let what = rng.below(4)
+                let id = rng.below(ids)
+                let n = [1u64, 3, 60][rng.below(3)]
+                if what == 0 { if (try store.settle()) is .Ok(_) { k.log.clear() }; continue }
+                if what == 1 {
+                    if (try store.merge(ROOM)) is .Ok(true) {
+                        let new = store.records()
+                        if new.is_empty() { k.log.clear() } else { k.log.append_move(move new) }
+                    }
+                    continue
+                }
+                let b = Batch.new()
+                for i in id..id + n { b.delete("$i") }
+                if (try store.write(b, ROOM)) is .Ok(_) {
+                    for i in id..id + n { let _ = k.model.remove("$i") }
+                    k.log.append_move(store.records())
+                    store.accept()
+                }
+            }
+            if at == 0 { edges = requests_of(disk) - before }
+            heal(disk)
+            cut_power(disk, rng.next())?
+            let next = Store.open_logged("/data/db", k.log)?
+            defer Store.close(move next)
+            assert agrees_with(next, k, ids)?
+            next.settle()?
+            assert agrees_with(next, k, ids)?
+        }
+        at += 1
+    }
+}
+
+// A store as a version with another hash left it: `format` is its number, if its manifest has one at all. After a kill there are a
+// half written file and one that no manifest names.
+test "a store of another version is refused by its number and left as it is" {
+    let own = "\"format\":$FORMAT,"
+    for format in ["${FORMAT - 1}", "", "$FORMAT"] {
+        for logged in [false, true] {
+            provide { std.sys.MemFs, std.tasks.PoolTasks } {
+                {
+                    let store = Store.open("/db")?
+                    defer Store.close(move store)
+                    let b = Batch.new()
+                    for id in 0..1000 { b.put("{\"id\":$id,\"word\":\"red\"}") }
+                    let _ = store.write(b, ROOM)?
+                    remove_range(store, 0, 20)?
+                }
+                std.sys.write_text("/db/99.seg", "left")?
+                std.sys.write_text("/db/.7.seg.blood-tmp-1-2", "half")?
+                let bytes = std.sys.Fs.read("/db/manifest")?
+                let text = std.text.from_utf8_lossy(bytes[..bytes.len() - 8])
+                assert text.contains(own)
+                let old = std.bytes.Bytes.new()
+                old.push_str(text.replace(own, if format == "" { "" } else { "\"format\":$format," }))
+                // What another hash gives.
+                old.push_u64_le(0x1234_5678_9abc_def0)
+                std.sys.Fs.write_atomic("/db/manifest", old)?
+                let before = contents("/db")?.0
+                let result = if logged { try Store.open_logged("/db", []) } else { try Store.open("/db") }
+                let said = match move result {
+                    .Ok(store) => { Store.close(move store); "opened" },
+                    .Err(e) => "${e.message}",
+                }
+                assert contents("/db")?.0 == before
+                assert said == if format == "$FORMAT" { "Invalid index manifest." } else { another_version().message }
+            }
+        }
+    }
+}
+
+// Finds out only at the sync that there's no room, as a file system does that looks for blocks late. Once, if it's asked to.
+priv layer FullAtSync(next: Shared<Mutex<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if Shared.with_mutex(next, { mut n => std.mem.replace(mut n, false) }) { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a file of removed rows whose sync finds the disk full doesn't stay behind the segment that gets its number" {
+    let next: Shared<Mutex<bool>> = Shared.new_mutex(false)
+    defer Shared.release_mutex(move next)
+    provide { std.sys.MemFs, FullAtSync(next), std.tasks.PoolTasks } {
+        {
+            let store = Store.open("/db")?
+            defer Store.close(move store)
+            let b = Batch.new()
+            for id in 0..2000 { b.put("{\"id\":$id,\"word\":\"red\"}") }
+            let _ = store.write(b, ROOM)?
+        }
+        let store = Store.open_logged("/db", [])?
+        defer Store.close(move store)
+        Shared.with_mutex(next) { mut n => n = true }
+        // The first record is a whole one, and too many rows for it to name them if there's room.
+        remove_range(store, 0, 600)?
+        assert !Shared.with_mutex(next) { mut n => n }
+        let b = Batch.new()
+        b.put("{\"id\":5000,\"word\":\"red\"}")
+        let _ = store.write(b, ROOM)?
+        store.accept()
+        store.settle()?
+        let m = Manifest.read("/db")?
+        let named = if m.bits is .Some(x) { "${x.id}.bits" } else { "" }
+        let left = [f.name.clone() for f in std.sys.Fs.list("/db")? if f.name.ends_with(".bits") && f.name != named]
+        if !left.is_empty() { std.test.fail_msg("left behind: ${left[0]}, named: $named, segments: ${[p.id for p in m.pieces]}") }
+    }
+}

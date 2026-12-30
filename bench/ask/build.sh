@@ -12,8 +12,7 @@ case "${2:-measure}" in
     *) exit 2 ;;
 esac
 cp "$entry" "$out/bm25/main.blood"
-sed '/name: "sic.bm25"/a\
-    entry: "sic.bm25.main"
-' bm25/package.blood > "$out/bm25/package.blood"
+# Others need this package, so its program can only be started if the whole says so.
+echo 'Package { name: "sic", entry: "sic.bm25.main" }' > "$out/package.blood"
 cd "$out"
 blood build --release sic.bm25.main -o "./${2:-measure}"

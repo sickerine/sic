@@ -282,6 +282,9 @@ pub fn Postings.bitmap(p: Postings, s: Snapshot, w: Window) -> Vec<u64> {
 /// Whether a scan can avoid reopening a large number of lists in the next window.
 pub fn Postings.many(p: Postings, minimum: u64 = 1024) -> bool { p.lists.len() >= minimum }
 
+/// Whether reading a few places means going through a large number of lists, also those behind what's stored about a letter.
+pub fn Postings.spread(p: Postings) -> bool { p.many() || !p.summaries.is_empty() }
+
 /// Whether a large snapshot has enough ordinary extension lists to read in batches.
 pub fn Postings.broad(p: Postings) -> bool { p.pages }
 
@@ -329,7 +332,7 @@ priv fn Postings.rows(p: Postings, s: Snapshot, w: Window, whole: bool, stop: ()
 priv fn Postings.struck(p: Postings, s: Snapshot, piece: u64, start: u32, end: u64, whole: bool, stop: () -> bool, mut result: [u64]) -> bool {
     let (base, lists, n) = (start.to_u64(), p.covering(s, start, end), 0u64)
     let x = s.segment(piece).extent(start, end)
-    x.dead = []
+    x.all = true
     let rows: [u32; 128] = [0; 128]
     while n < lists.len && lists[n].piece == piece {
         lists[n].list.bitmap(x, base, mut rows, mut result, whole)
@@ -343,7 +346,7 @@ priv fn Postings.struck(p: Postings, s: Snapshot, piece: u64, start: u32, end: u
 /// The first segment with lists there, if these are quicker read with its removed rows.
 priv fn Postings.crowded(p: Postings, s: Snapshot, start: u32, end: u64) -> Option<u64> {
     let lists = p.covering(s, start, end)
-    if lists.is_empty() || s.pieces()[lists[0].piece].dead.is_empty() { return .None }
+    if lists.is_empty() || s.pieces()[lists[0].piece].removed == 0 { return .None }
     let piece = lists[0].piece
     let x = s.segment(piece).extent(start, end)
     if x.is_empty() { return .None }
@@ -414,6 +417,19 @@ pub fn Postings.counted(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: 
     let _ = p.chosen(s, w, bits, .Words, { => false }, emit)
 }
 
+/// Whether the lists behind a stored prefix cost less than reading this many
+/// records when the selection can be covered in a single pass over two windows.
+pub fn Postings.short_page(p: Postings, s: Snapshot, n: u64) -> bool {
+    if s.windows() != 2 || n > 2 * MOST_RECORDS || !p.summarized() { return false }
+    // A single short text is cheaper to split again for the price
+    // finalists than to open all spellings across both windows.
+    if s.state.info.mean() <= 128 && s.settings().searchable.len() == 1 { return false }
+    // A row usually takes two or three bytes. More per document means
+    // many spellings can repeat the same work on the selected rows.
+    let bytes = s.beginning(p.prefix).1
+    bytes < n * RECORD_ROWS && bytes <= 3 * p.df()
+}
+
 /// Like counted, but with tag 0 the count only says whether the word is alone in its field: it's 1 or not. With other tags it says
 /// nothing. That's mostly known without reading how many words there are.
 pub fn Postings.alone(p: Postings, s: Snapshot, w: Window, bits: [u64], emit: (u32, u32, u16, u16, u32) -> ()) {
@@ -433,27 +449,51 @@ priv fn Window.covered(w: Window, bits: [u64]) -> Option<Window> {
     .Some(Window { start: start.to_u32(), end })
 }
 
+priv const REPLAY_LIMIT: u64 = 256
+
 priv fn Postings.chosen(p: Postings, s: Snapshot, w: Window, bits: [u64], counted: FieldSize, stop: () -> bool, emit: (u32, u32, u16, u16, u32) -> ()) -> bool {
     let .Some(range) = w.covered(bits) else { return true }
-    let expand = !p.summaries.is_empty() && !p.replay(s, w.start, range.end, bits, 256, emit)
+    // For a page ranked on one word the selected rows are already its matches. In one
+    // window even a few such records can cost more than all the lists.
+    let most = if counted is .Alone && !p.summaries.is_empty() && s.windows() == 1 {
+        std.num.min(REPLAY_LIMIT, s.beginning(p.prefix).1 / RECORD_ROWS)
+    } else { REPLAY_LIMIT }
+    // One page spanning both windows can be scored with a single walk.
+    let both = counted is .Alone && w.end - w.start.to_u64() > 65536 && s.windows() == 2
+    let expand = !p.summaries.is_empty() && (both || !p.replay(s, w.start, range.end, bits, most, emit))
     let steps = Steps {}
     p.scan_until(s, range.start, range.end, expand, w.start.to_u64(), bits, stop, if counted is .Words { .Counts } else { .Ends }) { c, segment =>
         steps.read(c, segment, counted) { field, at, count => emit(c.doc.to_u32(), c.tag, field, at, count) }
     }
 }
 
+// The most records to read for a window, and about how many bytes of rows in lists take as long to go through as one of them.
+priv const MOST_RECORDS: u64 = 64
+priv const RECORD_ROWS: u64 = 10240
+
 // For a selection of at most `most` in each window, read the matching records instead of
 // opening thousands of lists, unless that's done already and they're short. The literal and unsummarized pieces still use their lists.
 priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64], most: u64,
     emit: (u32, u32, u16, u16, u32) -> ()) -> bool {
+    let docs: Vec<u32> = []
+    let .Some(budget) = p.replay_rows(s, start, end, bits, most, mut docs) else { return false }
+    if docs.is_empty() { return true }
+    let read = try s.replay(docs, p.prefix, true, budget) { id, tag, field, at, count =>
+        if tag != 0 { emit(id, tag, field, at, count) }
+    }
+    read is .Ok(true)
+}
+
+// Append the records of this window, returning its byte budget. None means to open the lists.
+priv fn Postings.replay_rows(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u64], most: u64, mut docs: Vec<u32>) -> Option<u64> {
     let ready = Shared.with_mutex(s.opened) { mut all => all.laid.any({ open => Shared.with(open, { o => o.prefix == p.prefix }) }) }
-    if ready && !p.long(s) { return false }
+    if ready && !p.long(s) { return .None }
     let n = (end - start.to_u64() + 63) >> 6
     let windows = (n + 1023) >> 10
     let selected = 0u64
     for i in 0..n {
         selected += bits[i].popcount()
-        if selected > most * windows { return false }
+        if selected > most * windows { return .None }
     }
     let mask = Vec.filled<u64>(n, 0)
     for a in p.summaries { a.bitmap(s.segment(a.piece), start, end, 0, mut mask) }
@@ -461,13 +501,52 @@ priv fn Postings.replay(p: Postings, s: Snapshot, start: u32, end: u64, bits: [u
     for i in 0..n {
         mask[i] &= bits[i]
         hits += mask[i].popcount()
-        if hits > 16 * windows { return false }
+        if hits > MOST_RECORDS * windows { return .None }
     }
-    if hits == 0 { return true }
+    if hits == 0 { return .Some(0) }
+    // More than a few only pay if they cost less than what these windows have of the lists.
+    if hits > 16 * windows && (!p.long(s) || hits * RECORD_ROWS * s.windows() > s.beginning(p.prefix).1 * windows) { return .None }
     // Reading one record costs about as much as going through this many rows of open lists, and opening the lists about three times that again.
-    if p.long(s) && hits * 65536 > p.df() * if ready { 1u64 } else { 4u64 } { return false }
+    if p.long(s) && hits * 65536 > p.df() * if ready { 1u64 } else { 4u64 } { return .None }
+    for i in 0..mask.len() {
+        let bits = mask[i]
+        while bits != 0 {
+            docs.push(start + ((i << 6) + bits.trailing_zeros()).to_u32())
+            bits &= bits - 1
+        }
+    }
     // The lists have to be gone through again for each window, so a few long records are worth more bytes the longer the lists are.
-    (try s.extensions(start, mask, p.prefix, std.num.max(65536, p.df() / 8) * windows, emit)) is .Ok(true)
+    .Some(std.num.max(65536, p.df() / 8) * windows)
+}
+
+/// Ask together for records that filtered will read one window at a time. The numbers are in order.
+/// For a trailing prefix, keep only the documents which still need it.
+pub fn Postings.expect_replay(p: Postings, s: Snapshot, selected: [u32], until: u64, keep: (u32) -> bool) {
+    if p.summaries.is_empty() || selected.len < 2 || !s.missed() || !s.uncapped(p.prefix) { return }
+    // One page of document numbers at most, even if the search expires during the first window.
+    let ids = selected[..std.num.min(selected.len, 1024)]
+    if ids[0] >> 16 == ids[ids.len - 1] >> 16 { return }
+    let docs: Vec<u32> = []
+    let at = 0u64
+    while at < ids.len {
+        if std.perf.now_ns() >= until { return }
+        let w = Window.new(ids[at].to_u64() >> 16)
+        let first = at
+        while at < ids.len && ids[at].to_u64() < w.end { at += 1 }
+        // A partial window could pass a limit that the complete one fails.
+        if at < selected.len && selected[at].to_u64() < w.end { break }
+        let start = ids[first] & ~63u32
+        let end = ids[at - 1].to_u64() + 1
+        let bits = Vec.filled<u64>((end - start.to_u64() + 63) >> 6, 0)
+        for id in ids[first..at] {
+            if !keep(id) { continue }
+            let bit = (id - start).to_u64()
+            bits[bit >> 6] |= 1u64 << (bit & 63)
+        }
+        let _ = p.replay_rows(s, start, end, bits, REPLAY_LIMIT, mut docs)
+    }
+    // A miss is already known. Sampling records here would wait for the very pages we intend to ask for.
+    if docs.len() > 1 { s.leave_word([], docs, false, .Records, until) }
 }
 
 // These probes visit one spelling at a time, avoiding a merge of large unions.
@@ -732,7 +811,7 @@ priv fn Opened.bitmap(open: Opened, s: Segment, start: u32, end: u64, mut result
         for list in open.long { rows += list.df }
         late = rows >= x.plenty()
     }
-    if late { x.dead = [] }
+    if late { x.all = true }
     let rows: [u32; 128] = [0; 128]
     for list in open.long { list.bitmap(x, start.to_u64(), mut rows, mut result, false) }
     if late { x.strike(start.to_u64(), mut result) }
@@ -1028,11 +1107,11 @@ priv fn Cursor.fills(c: Cursor, s: Segment, field: Option<u16>, at: Option<u64>,
     let (inside, placed, whole) = (field is .None, at is .None, false)
     // Where a single match is takes less to find than how many words its field has, and mostly settles it.
     if c.end == c.first + 1 {
-        c.each(s) { f, position =>
-            if field == .Some(f) { inside = true }
-            if at == .Some(position.to_u64()) { placed = true }
-            if !together || inside && placed { whole = s.word_count(c.row, f).to_u64() == count }
-        }
+        let p = FieldPosition {}
+        let position = p.locate(s, c.row, c.first_step(s.words()), false)
+        if field == .Some(p.field) { inside = true }
+        if at == .Some(position.to_u64()) { placed = true }
+        if !together || inside && placed { whole = p.words(s, c.row).to_u64() == count }
         return (inside, placed, whole)
     }
     if !sized && together && !s.layout.single && s.layout.columns == 0 {
@@ -1697,33 +1776,35 @@ pub fn Postings.followed(left: Postings, s: Snapshot, right: Postings, start: u3
     }
 }
 
-// Each row that the lists share, until emit returns false.
+// Each row from `first` to before `end` that the lists share, until emit returns false. It's only false once stop says so, which is
+// asked however few rows they share.
 @inline
-fn Segment.common(s: Segment, a: Cursor, b: Cursor, emit: (mut BlockRows, mut BlockRows) -> bool) {
+fn Segment.common(s: Segment, a: Cursor, b: Cursor, first: u32, end: u32, stop: () -> bool, emit: (mut BlockRows, mut BlockRows) -> bool) -> bool {
     let left = BlockRows { c: a }
     let right = BlockRows { c: b }
     let src = s.words()
-    let target = 0u32
-    while left.seek(src, target) {
+    let target = first
+    let seen = 0u64
+    while target < end && left.seek(src, target) {
+        seen += 1
+        if seen % 64 == 0 && stop() { return false }
         let row = left.ids[left.index]
-        if !right.seek(src, row) { return }
+        if row >= end || !right.seek(src, row) { return true }
         target = right.ids[right.index]
         if target != row { continue }
-        if s.alive(row) && !emit(mut left, mut right) { return }
+        if s.alive(row) && !emit(mut left, mut right) { return true }
         left.index += 1
         right.index += 1
     }
+    true
 }
 
 // Before it goes on from row `first` it calls `reach`, which gives the next such row.
 priv fn Segment.pairs(s: Segment, a: Cursor, b: Cursor, together: Option<Vec<u16>>, limit: u64, mut steps: Vec<u32>, stop: () -> bool, first: u32, reach: (u32) -> u32) -> u64 {
     let next = if first == 0 { reach(0) } else { first }
     let count = 0u64
-    let seen = 0u64
     let src = s.words()
-    s.common(a, b) { left, right =>
-        seen += 1
-        if seen % 64 == 0 && stop() { return false }
+    let _ = s.common(a, b, 0, std.u32.MAX, { => stop() }) { left, right =>
         if left.ids[left.index] >= next { next = reach(left.ids[left.index]) }
         left.pick(src)
         right.pick(src)

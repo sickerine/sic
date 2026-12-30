@@ -1,10 +1,14 @@
 namespace sic.rank
 
-/// The columns as the server has them. With `stuck` nothing is ever equal to a document that others are compared with.
+/// The columns as the server has them. With `stuck` nothing is ever equal to a document that others are compared with. With `late` it's
+/// said that the best values come last or don't, whether that's so or not, as that may only change how long a search takes.
 struct Table {
     sort: sic.filter.Sort
     stuck: bool = false
+    late: Option<bool> = .None
     filter: Option<sic.filter.Finder> = .None
+    // How many documents may be ranked together.
+    batch: u64 = std.u64.MAX
 }
 
 impl Columns for Table {
@@ -18,10 +22,14 @@ impl Columns for Table {
         true
     }
     fn distance(c: Self, s: sic.index.Snapshot, rule: str, doc: u32) -> Option<f64> { c.sort.distance(s, rule, doc) }
+    fn placed(c: Self, s: sic.index.Snapshot, rule: str, doc: u32) -> bool { c.sort.placed(s, rule, doc) }
     fn order(c: Self, s: sic.index.Snapshot, rule: str, a: u32, b: u32) -> Ordering { c.sort.order(s, rule, a, b) }
-    fn ranks(c: Self, s: sic.index.Snapshot, rule: str, docs: [u32]) -> Vec<u64> { c.sort.ranks(s, rule, docs) }
-    fn behind(c: Self, s: sic.index.Snapshot, rule: str, docs: [u32], last: u32) -> Vec<bool> { c.sort.behind(s, rule, docs, last) }
-    fn no_later(c: Self, s: sic.index.Snapshot, rule: str, doc: u32, ties: bool) -> Option<sic.filter.Finder> { c.sort.no_later(s, rule, doc, ties) }
+    fn ranks(c: Self, s: sic.index.Snapshot, rule: str, docs: [u32]) -> Vec<u64> {
+        assert docs.len <= c.batch
+        c.sort.ranks(s, rule, docs)
+    }
+    fn no_later(c: Self, s: sic.index.Snapshot, rule: str, doc: u32, ties: bool, whole: bool) -> Option<sic.filter.Finder> { c.sort.no_later(s, rule, doc, ties, whole) }
+    fn ends_first(c: Self, s: sic.index.Snapshot, rule: str) -> bool { c.late ?? c.sort.ends_first(s, rule) }
     fn sorted(c: Self, s: sic.index.Snapshot, wanted: sic.filter.Page) -> Option<sic.filter.Listed> {
         let list = (c.filter ?? sic.filter.Finder.all(s)).list(s, wanted)
         if c.stuck && wanted.like.is_some() { list.found = .Some(sic.filter.Finder.of(s, [])) }
@@ -408,11 +416,11 @@ test "a deadline selects distinct representatives from all word classes in docum
                 settings.cutoff_ms = if expired { .Some(0) } else { .None }
                 let ids: Vec<u32> = []
                 let want = from_plan(s, settings, q, 4096, prepared(s, settings, parsed, Plan {}), 0).collect(s, settings, q, true) { w, docs => for id in docs { ids.push(id) } }
-                // The joined spelling redblue gives the unexpired search
-                // a second path. Only the deadline can ignore that tie.
+                // The joined spelling redblue gives the search a second path. Once time is
+                // up what counts is gone through once, and nothing else is looked for.
                 let got: Vec<u32> = []
                 let (answer, found) = matching_kept(s, settings, q, parsed, 0) { w, docs => for id in docs { got.push(id) } }
-                if expired || query != "red blue " { assert found.is_some() }
+                if !expired && query != "red blue " { assert found.is_some() }
                 if found is .Some(finder) { finder.each(snapshot) { w, docs => for id in docs { got.push(id) } } }
                 assert answer.degraded == expired
                 assert told(s, answer) == told(s, want)
@@ -685,6 +693,240 @@ test "only what's left without a value on the page counts for how near the words
             assert [h.doc for h in answer.hits] == [4u32, 0, 9, 6, 20, 8, 22]
             let last: view Hit = answer.hits[6]
             assert last.details[2].rule == "proximity" && (last.details[2].rank, last.details[2].maximum) == (5, 7)
+        }
+    }
+}
+
+test "beyond the last match only numbered legacy pages remove duplicate values" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"], filterable: ["g"] })
+        let raw: Vec<u32> = []
+        let first: Vec<u32> = []
+        let groups = Set.new<u64>()
+        for i in 0..10 + r.below(80) {
+            let g = r.below(5)
+            let title = if r.below(3) == 0 { "sea" } else { "sky" }
+            batch.put("{\"id\":$i,\"title\":\"$title\",\"g\":$g}")
+            if title != "sky" { continue }
+            raw.push(i.to_u32())
+            if groups.insert(g) { first.push(i.to_u32()) }
+        }
+        let _ = store.write(batch, 10_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let tokenizer = settings.splitter()
+        let s: Reader<Table> = Reader { snapshot, tokenizer, columns: Table { sort: sic.filter.Sort.prepare(snapshot, []) } }
+        let q = Query { q: "sky ", distinct: .Some("g") }
+        assert legacy_empty(s, settings, q, raw.len(), 1).is_none()
+        for numbered in [false, true] {
+            if numbered { q.page = .Some(raw.len() + 2); q.per_page = .Some(1) }
+            let .Some(list) = legacy_empty(s, settings, q, raw.len() + 1, 1) else { fail std.NotFound {} }
+            let .Some(found) = list.found else { fail std.NotFound {} }
+            let ids: Vec<u32> = []
+            found.each(snapshot) { _, docs => for d in docs { ids.push(d) } }
+            assert ids == (if numbered { first.clone() } else { raw.clone() })
+            assert list.total == ids.len() && list.docs.is_empty()
+        }
+    }
+}
+
+test "if a sort is the first rule those with the same value are ranked by themselves, also if some lack a word" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"], sortable: ["n", "m"] })
+        // Two have a better value than most, and one of these lacks a word. All with both words side by side have the worst. Every third
+        // has another second value.
+        for i in 0..900 { batch.put("{\"id\":$i,\"title\":\"${if i == 5 || i % 7 == 3 { "river" } else if i >= 600 { "river stone" } else if i % 2 == 0 { "river x stone" } else { "stone river" }}\",\"m\":${i % 3 / 2},\"n\":${if i == 5 || i == 6 { 1u64 } else if i < 600 { 2u64 } else { 3u64 }}}") }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.cutoff_ms = .None
+        settings.rules = ["sort", "words", "typo", "proximity", "attributeRank", "wordPosition", "exactness"]
+        let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, ["n:asc", "m:desc"]) } }
+        for by in [["n:asc"].to_vec(), ["n:asc", "m:desc"].to_vec()] {
+            for limit in [3u64, 20, 700] {
+                let q = Query { q: "river stone ", limit, sort: [rule.clone() for rule in by] }
+                let .Some((answer, _)) = by_column(s, settings, q, parse(s.tokenizer, q, settings), 100, 0, false, mut Given {}) else { std.test.fail_msg("not for $limit"); return }
+                assert std.json.encode(answer) == std.json.encode(with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q))
+            }
+        }
+    }
+}
+
+test "large groups of the same value are ranked right by themselves though each has other ways to match than the rest" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let forms: Vec<str> = ["river stone", "river stone", "riverstone", "river", "stone river", "river x stone", "rivers stone", "rivr stone", "riverstone x river stone", "stone", "stream stone", "big stream rock", "river rock"]
+        // Of all the ways to match those with a value have one or two.
+        let own: Vec<Vec<str>> = [[forms[r.below(forms.len())].clone() for _ in 0..r.below(2) + 1] for _ in 0..4]
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], filterable: ["g"], sortable: ["n", "m"] })
+        for i in 0..1600 {
+            let n = r.below(4)
+            let title = own[n][r.below(own[n].len())].clone()
+            let body = ["small", "small", "river", "stone river"][r.below(4)].clone()
+            let group = if r.below(6) == 0 { "" } else { ",\"g\":${r.below(60)}" }
+            batch.put("{\"id\":$i,\"title\":\"${if r.below(3) == 0 { "small $title" } else { title }}\",\"body\":\"$body\",\"n\":$n,\"m\":${r.below(2)}$group}")
+        }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.cutoff_ms = .None
+        if r.below(2) == 0 {
+            settings.synonyms = Synonyms.new([Synonym { words: ["river"], alternatives: [["stream"], ["big", "stream"]] }, Synonym { words: ["stone"], alternatives: [["rock"]] }])
+        }
+        let orders: Vec<Vec<str>> = [
+            ["sort", "words", "typo", "proximity", "attribute", "exactness"],
+            ["sort", "typo", "words", "exactness"],
+            ["sort", "exactness", "words", "proximity"],
+            ["words", "sort", "exactness"],
+            ["words", "sort", "typo", "proximity", "exactness"],
+            ["words", "typo", "sort", "proximity", "attribute", "exactness"],
+            ["typo", "sort", "words", "exactness"],
+            ["words", "typo", "proximity", "attribute", "sort", "exactness"],
+            ["words", "typo", "proximity", "sort", "attribute", "exactness"],
+            ["words", "exactness", "sort", "typo", "proximity"],
+            ["exactness", "sort", "words", "typo", "attribute"]
+        ]
+        for rules in orders {
+            settings.rules = [rule.clone() for rule in rules]
+            for sort in ["n:asc", "n:desc;m:asc"] {
+                let by: Vec<str> = [rule.clone() for rule in sort.split(";")]
+                let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, by) } }
+                for text in ["river stone ", "river stone"] {
+                    let q = Query { q: text.clone(), sort: by.clone(), limit: [5u64, 40, 1000][r.below(3)], strategy: ["last", "all"][r.below(2)].clone() }
+                    if r.below(2) == 0 { q.distinct = .Some("g") }
+                    let want = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+                    let what = "${std.json.encode(settings.rules)} ${std.json.encode(q)}"
+                    // Fewer are ranked at once than have a value.
+                    if by_column(s, settings, q, parse(s.tokenizer, q, settings), 50, 0, false, mut Given {}) is .Some((got, _)) {
+                        if told(s, got) != told(s, want) { std.test.fail_msg("$what: ${first_apart(s, got, want)}") }
+                    }
+                    let got = run(s, settings, q, 50)
+                    if told(s, got) != told(s, want) { std.test.fail_msg("$what, by any way: ${first_apart(s, got, want)}") }
+                }
+            }
+        }
+    }
+}
+
+test "large groups of the same value are ranked right by themselves though others of their tier keep a way that they also match" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let forms: Vec<str> = ["river stone", "riverstone", "riverstone a b c river d e f stone", "stone a b riverstone c d river", "rivr a b c stone d e riverstone", "rivers stone", "rivr stone", "riverstone", "river a b c d stone"]
+        // Of all the ways to match those with a value have one or two.
+        let own: Vec<Vec<str>> = [[forms[r.below(forms.len())].clone() for _ in 0..r.below(2) + 1] for _ in 0..4]
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], filterable: ["g"], sortable: ["n", "m"] })
+        for i in 0..1600 {
+            let n = r.below(4)
+            let title = own[n][r.below(own[n].len())].clone()
+            let body = ["small", "small", "river", "stone river"][r.below(4)].clone()
+            let group = if r.below(6) == 0 { "" } else { ",\"g\":${r.below(60)}" }
+            batch.put("{\"id\":$i,\"title\":\"${if r.below(3) == 0 { "small $title" } else { title }}\",\"body\":\"$body\",\"n\":$n,\"m\":${r.below(2)}$group}")
+        }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.cutoff_ms = .None
+        if r.below(2) == 0 {
+            settings.synonyms = Synonyms.new([Synonym { words: ["river"], alternatives: [["stream"], ["big", "stream"]] }, Synonym { words: ["stone"], alternatives: [["rock"]] }])
+        }
+        let orders: Vec<Vec<str>> = [
+            ["words", "sort", "proximity", "exactness"],
+            ["words", "sort", "attribute", "proximity"],
+            ["words", "typo", "sort", "proximity", "attribute", "exactness"],
+            ["typo", "sort", "proximity", "words"],
+            ["words", "attribute", "sort", "proximity"],
+            ["sort", "words", "proximity", "typo"]
+        ]
+        for rules in orders {
+            settings.rules = [rule.clone() for rule in rules]
+            for sort in ["n:asc", "n:desc;m:asc"] {
+                let by: Vec<str> = [rule.clone() for rule in sort.split(";")]
+                let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, by) } }
+                for text in ["river stone ", "river stone"] {
+                    let q = Query { q: text.clone(), sort: by.clone(), limit: [5u64, 40, 1000][r.below(3)], strategy: ["last", "all"][r.below(2)].clone() }
+                    if r.below(2) == 0 { q.distinct = .Some("g") }
+                    let want = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+                    let what = "${std.json.encode(settings.rules)} ${std.json.encode(q)}"
+                    // Fewer are ranked at once than have a value.
+                    if by_column(s, settings, q, parse(s.tokenizer, q, settings), 50, 0, false, mut Given {}) is .Some((got, _)) {
+                        if told(s, got) != told(s, want) { std.test.fail_msg("$what: ${first_apart(s, got, want)}") }
+                    }
+                    let got = run(s, settings, q, 50)
+                    if told(s, got) != told(s, want) { std.test.fail_msg("$what, by any way: ${first_apart(s, got, want)}") }
+                }
+            }
+        }
+    }
+}
+
+test "large groups of the same value are ranked right by themselves though only others keep one of two ways that they match" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let forms: Vec<str> = ["riverstone a b c wall d river stonewall", "riverstone wall d river a b c stonewall", "riverstone wall", "river stonewall", "riverstone a b wall", "river a b stonewall", "river stone wall"]
+        // Of all the ways to match those with a value have one or two.
+        let own: Vec<Vec<str>> = [[forms[r.below(forms.len())].clone() for _ in 0..r.below(2) + 1] for _ in 0..4]
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"], filterable: ["g"], sortable: ["n", "m"] })
+        for i in 0..1600 {
+            let n = r.below(4)
+            let title = own[n][r.below(own[n].len())].clone()
+            let body = "small"
+            let group = if r.below(6) == 0 { "" } else { ",\"g\":${r.below(60)}" }
+            batch.put("{\"id\":$i,\"title\":\"${if r.below(3) == 0 { "small $title" } else { title }}\",\"body\":\"$body\",\"n\":$n,\"m\":${r.below(2)}$group}")
+        }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.cutoff_ms = .None
+        if r.below(2) == 0 {
+            settings.synonyms = Synonyms.new([Synonym { words: ["river"], alternatives: [["stream"], ["big", "stream"]] }, Synonym { words: ["stone"], alternatives: [["rock"]] }])
+        }
+        let orders: Vec<Vec<str>> = [
+            ["words", "sort", "proximity", "exactness"],
+            ["words", "sort", "attribute", "proximity"],
+            ["words", "typo", "sort", "proximity", "attribute", "exactness"],
+            ["typo", "sort", "proximity", "words"],
+            ["words", "attribute", "sort", "proximity"],
+            ["sort", "words", "proximity", "typo"]
+        ]
+        for rules in orders {
+            settings.rules = [rule.clone() for rule in rules]
+            for sort in ["n:asc", "n:desc;m:asc"] {
+                let by: Vec<str> = [rule.clone() for rule in sort.split(";")]
+                let s: Reader<Table> = Reader { snapshot, tokenizer: settings.splitter(), columns: Table { sort: sic.filter.Sort.prepare(snapshot, by) } }
+                for text in ["river stone wall ", "river stone wall"] {
+                    let q = Query { q: text.clone(), sort: by.clone(), limit: [5u64, 40, 1000][r.below(3)], strategy: ["last", "all"][r.below(2)].clone() }
+                    if r.below(2) == 0 { q.distinct = .Some("g") }
+                    let want = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+                    let what = "${std.json.encode(settings.rules)} ${std.json.encode(q)}"
+                    // Fewer are ranked at once than have a value.
+                    if by_column(s, settings, q, parse(s.tokenizer, q, settings), 50, 0, false, mut Given {}) is .Some((got, _)) {
+                        if told(s, got) != told(s, want) { std.test.fail_msg("$what: ${first_apart(s, got, want)}") }
+                    }
+                    let got = run(s, settings, q, 50)
+                    if told(s, got) != told(s, want) { std.test.fail_msg("$what, by any way: ${first_apart(s, got, want)}") }
+                }
+            }
         }
     }
 }

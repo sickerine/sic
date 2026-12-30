@@ -71,6 +71,74 @@ test "the most frequent adjacent split keeps the earlier boundary on a tie" (see
     }
 }
 
+test "a search that found pages missing cuts a word and splits a join as one that didn't" (seed: u64) {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let hints = std.sync.Channel.new<sic.index.Upcoming>(64)
+        defer std.sync.Channel.release(move hints)
+        let store = sic.index.Store.hinting(move sic.index.Store.open("db")?, hints.sink())
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        let word = "format"
+        let records: Vec<Record> = [Record { title: "other", body: "" }]
+        for i in 1..word.len() {
+            let left = word[0..i]
+            let right = word[i..word.len()]
+            for _ in 0..r.below(4) { records.push(Record { title: "$left $right", body: "" }) }
+            for _ in 0..r.below(8) { records.push(Record { title: "$left", body: "$right" }) }
+        }
+        for i in 0..records.len() { batch.put("{\"id\":$i,\"title\":\"${records[i].title}\",\"body\":\"${records[i].body}\"}") }
+        let _ = store.write(batch, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let s: Reader<Memory> = Reader { snapshot, tokenizer: settings.splitter(), columns: Memory.new([], settings) }
+        let plain = Memory.new(records, Settings {})
+        snapshot.learn(sic.index.Ahead { cold: true })
+        assert snapshot.missed()
+        for original in 0..word.len() {
+            let late = Counts { until: 1 }
+            assert late.cuts(s, word, original, .None).is_empty()
+            let (cold, all) = (Counts {}, Counts {})
+            assert cold.cuts(s, word, original, .None) == all.cuts(plain, word, original, .None)
+        }
+    }
+}
+
+test "the halves of a word are only asked for by one of the two that could" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hints = std.sync.Channel.new<sic.index.Upcoming>(64)
+        defer std.sync.Channel.release(move hints)
+        let store = sic.index.Store.hinting(move sic.index.Store.open("db")?, hints.sink())
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        for i in 0..4 { batch.put("{\"id\":$i,\"title\":\"sun flower\",\"body\":\"sunflower\"}") }
+        let _ = store.write(batch, 1_000_000)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        // By attribute the halves are counted pair by pair, and somebody has to ask for them.
+        for by_attribute in [false, true] {
+            settings.by_attribute = by_attribute
+            snapshot.search_again()
+            snapshot.learn(sic.index.Ahead { cold: true, empty: true })
+            let _ = prepare(s, settings, Query { q: "sunflower" }, Plan {})
+            let (all, pairs) = (0u64, 0u64)
+            while hints.len() != 0 {
+                let h: sic.index.Upcoming = hints.recv()?
+                all += 1
+                if h.pairs { pairs += 1 }
+            }
+            assert all > 0 && (pairs > 0) == by_attribute
+        }
+    }
+}
+
 test "where a word is cut isn't remembered from a search that ran out of time before it knew" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let store = sic.index.Store.open("db")?
@@ -194,7 +262,7 @@ test "broad final prefixes keep joins and tied positions across windows" (seed: 
         for n in 0..snapshot.windows() {
             let w = sic.index.Window.new(n)
             let old = p.members(snapshot, w)
-            let rows = p.batch(snapshot, w, mut suffix, q.strategy, false, .None, false, Found {}) { => checks += 1; checks > 1 }
+            let rows = p.batch(snapshot, w, mut suffix, q.strategy, false, .None, false, Found {}, []) { => checks += 1; checks > 1 }
             assert rows[p.terms.len() - 1].any == old[p.terms.len() - 1].any
         }
         assert checks > 1
@@ -216,10 +284,12 @@ test "an end that's joined to the words before it is read for several windows" {
         let store = sic.index.Store.open("db")?
         defer sic.index.Store.close(move store)
         let batch = sic.index.Batch.new()
-        // 1,200 words begin with pe, in every window but the third.
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        // In the third window only the body has a word beginning with pe.
         for id in 0..327680u64 {
             let title = if id % 65536 >= 1300 || id >> 16 == 2 { "" } else if id % 13 == 0 { "p e$id" } else { "pe${id % 1200}x p" }
-            batch.put("{\"id\":$id,\"title\":\"$title\"}")
+            if id % 65536 == 1300 { batch.put("{\"id\":$id,\"body\":\"peach\"}") }
+            else { batch.put("{\"id\":$id,\"title\":\"$title\"}") }
         }
         let _ = store.write(batch, 512 << 20)?
         let snapshot = store.snapshot()?
@@ -235,14 +305,24 @@ test "an end that's joined to the words before it is read for several windows" {
             x.grows = turn > 1
             assert x.ends.len() == 2 && x.ends[0].slot == x.slot && p.cursors[x.ends[1].slot].many(1024)
             let slot = x.ends[1].slot
+            let title = Query { q: "p e", fields: .Some([settings.fields[0]]) }
+            let y = p.suffix(title, false)
+            y.keeps = x.keeps
+            y.grows = x.grows
+            let counted = Slots.through(p)
             for _ in 0..2 {
                 for n in 0..snapshot.windows() {
                     let w = sic.index.Window.new(n)
                     assert x.read(p, slot, snapshot, w, { => false }) == p.cursors[slot].bitmap(snapshot, w)
+                    let rows = p.batch(snapshot, w, mut y, "all", false, title.fields, false, Found {}, []) { => false }
+                    assert rows[1].any == p.cursors[slot].fields_bitmap(snapshot, w, [settings.fields[0]])
+                    counted.next(n)
+                    assert counted.word(p, snapshot, settings, title, slot, true) == rows[1].any
+                    if n == 2 { assert rows[1].any.all({ bits => bits == 0 }) }
                 }
             }
             // At once unless the first window may be enough.
-            assert x.ends[1].windows == [16u64, 1, 16, 0][turn]
+            assert x.ends[1].windows == [16u64, 1, 16, 0][turn] && y.ends[1].windows == x.ends[1].windows
             assert x.ends[1].kept.len() == if x.keeps { 1u64 } else { 0 }
         }
     }
@@ -298,6 +378,83 @@ test "a last word of one letter gives the same page as looking at every document
                 assert "$asked ${std.json.encode(answer)}" == "$asked ${std.json.encode(expected)}"
             }
         }
+    }
+}
+
+test "a word and a letter that stand further back give the same page as looking at every document, whoever looks" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        let r = std.rand.seeded(seed)
+        // Hardly any title begins with the word, so the first places don't fill the page. The windows have few documents or many, and the
+        // letter is a word by itself in some.
+        let many = [(20 + r.below(600), 1 + r.below(12)) for _ in 0..4]
+        let (alone, beside) = (1 + r.below(8), 1 + r.below(4))
+        let first = r.below(5)
+        // Where few bodies have the word early, the documents looked at first fill the page late, and others before them cost the same.
+        let early = [1u64, 8, 40][r.below(3)]
+        for i in 0..4 * 65536u64 {
+            let (w, at) = (i >> 16, i & 65535)
+            if at >= many[w].0 { batch.put("{\"id\":$i}"); continue }
+            let letter = if r.below(alone) == 0 { "v" } else { "v${r.below(2000)}" }
+            let place = if r.below(40) == 0 { 0 } else { first + r.below(many[w].1) }
+            let words: Vec<str> = ["x" for _ in 0..place]
+            if r.below(3) == 0 { words.push(letter.clone()) }
+            words.push("red")
+            if r.below(beside) != 0 { words.push("x") }
+            words.push(letter)
+            // The body can have the word earlier than the title, or the two side by side where the title doesn't.
+            let body = if r.below(early) == 0 { ["", "red", "x red", "x x red v1", "red x v"][r.below(12) % 5] } else { "" }
+            batch.put("{\"id\":$i,\"title\":\"${std.text.join(words, " ")}\",\"body\":\"$body\"}")
+        }
+        let _ = store.write(batch, 256 << 20)?
+        let snapshot = store.snapshot()?
+        if r.below(4) != 0 { snapshot.long = 1 }
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        let searches = std.sync.Atomic.new(1u64)
+        for limit in [1u64, 2 + r.below(5), 8 + r.below(30)] {
+            settings.sample = [1u64, 2, 16][r.below(3)]
+            // With 0 each row that ties is looked up by itself.
+            settings.room.tied = [0u64, 32][r.below(2)]
+            let q = Query { q: "red v", strategy: ["last", "all"][r.below(2)].clone(), limit, offset: r.below(2) * r.below(5) }
+            let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+            for workers in 1..4u64 {
+                let answer = run_helped(s, settings, q, 32) { x => if workers == 1 { .None } else { .Some(x.spread(searches, workers, 1)) } }
+                assert "$limit $workers ${std.json.encode(answer)}" == "$limit $workers ${std.json.encode(expected)}"
+            }
+        }
+    }
+}
+
+test "a word and a letter at the very start come before a hit whose title has the word later than its body" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        // So many have both words that only the very first place is tried at first. The first document gets there by its body, and fills the page.
+        // One has the letter as a word, as that's what others are ruled out for.
+        for i in 0..65540 {
+            let (title, body) = if i == 0 { ("x red v$i", "red") } else if i == 65539 { ("red v$i", "") } else if i < 30000 { ("red x x v$i", if i == 1 { "v" } else { "" }) } else { ("", "") }
+            batch.put("{\"id\":$i,\"title\":\"$title\",\"body\":\"$body\"}")
+        }
+        let _ = store.write(batch, 128 << 20)?
+        while store.merge(1 << 30)? {}
+        let snapshot = store.snapshot()?
+        snapshot.long = 1
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() == 2 && snapshot.prefix_postings("v").summarized()
+        let settings = Settings.of(snapshot)
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        let q = Query { q: "red v", limit: 1 }
+        let answer = run(s, settings, q, 4096)
+        assert answer.hits[0].doc == 65539
+        let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+        assert std.json.encode(answer) == std.json.encode(expected)
     }
 }
 
@@ -568,6 +725,8 @@ test "a page that the first windows promise is still the right one if the others
         let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
         for limit in [1u64, 4, 10, 20] {
             settings.sample = 1 + r.below(5)
+            settings.maximum = [1000u64, 1 << 30][r.below(2)]
+            settings.counted = [1000u64, 1 + r.below(200)][r.below(2)]
             let q = Query { q: "red v", strategy: ["last", "all"][r.below(2)].clone(), limit, offset: r.below(2) * r.below(10) }
             let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
             let asked = "${q.strategy} ${q.offset} $limit"
@@ -1381,6 +1540,93 @@ test "after a page of literal matches every extra path counts its document once"
                 let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
                 assert std.json.encode(run(s, settings, q, 4096)) == std.json.encode(expected)
             }
+        }
+    }
+}
+
+test "a page of all words in a few documents of many windows has the joined words in its total" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let r = std.rand.seeded(seed)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title"] })
+        // The way that gives up looks at an eighth of the windows and at least at four. Both words may also be together only in later ones.
+        let windows = 5 + r.below(3)
+        let from = if r.below(4) == 0 { r.below(windows) } else { 0 }
+        let often = [2u64, 8, 40][r.below(3)]
+        for i in 0..windows * 65536 {
+            if i % 65536 >= 700 { batch.put("{\"id\":$i}"); continue }
+            let title = if i >> 16 >= from && r.below(700) < often { ["redfox bluebird", "bluebird redfox", "redfox x bluebird"][r.below(3)].clone() }
+                else if r.below(40) == 0 { ["redfoxbluebird", "red fox bluebird", "redfox blue bird", "red fox blue bird"][r.below(4)].clone() }
+                else { ["redfox", "bluebird"][r.below(2)].clone() }
+            batch.put("{\"id\":$i,\"title\":\"$title\"}")
+        }
+        let _ = store.write(batch, 256 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        assert snapshot.windows() >= 5
+        let settings = Settings.of(snapshot)
+        settings.typos = false
+        settings.prefix = false
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        for maximum in [60u64, 300, 1000] {
+            settings.maximum = maximum
+            for limit in [1u64, 5, 20, 50] {
+                let q = Query { q: "redfox bluebird", strategy: "all", limit, offset: r.below(4) }
+                settings.cutoff_ms = .None
+                let want = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+                let took = 0u64
+                for timed in [false, true] {
+                    settings.cutoff_ms = if timed { .Some(60_000) } else { .None }
+                    let begun = std.perf.now_ns()
+                    let got = run(s, settings, q, 4096)
+                    took = std.perf.now_ns() - begun
+                    let asked = "$maximum $limit ${q.offset} $timed, $often from $from of $windows"
+                    assert "$asked ${std.json.encode(got)}" == "$asked ${std.json.encode(want)}"
+                }
+                // Out of time at any moment there are no fewer hits, none twice, and the same total.
+                settings.cutoff_ms = .Some(60_000)
+                for _ in 0..4 {
+                    let hasty = q.clone()
+                    hasty.started = .Some(std.perf.now_ns() - 60_000_000_000 + r.below(took + 1))
+                    let late = search(s, settings, hasty)
+                    let ids = [h.doc for h in late.hits]
+                    ids.sort_unstable()
+                    ids.dedup()
+                    if late.total != want.total || ids.len() != want.hits.len() {
+                        std.test.fail_msg("$maximum $limit ${q.offset}, $often from $from of $windows: ${ids.len()} of ${late.total} instead of ${want.hits.len()} of ${want.total}, cut ${late.degraded}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a page of hits without typos is kept if all spellings were ranked together" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = sic.index.Store.open("db")?
+        defer sic.index.Store.close(move store)
+        let batch = sic.index.Batch.new()
+        batch.settings = .Some(sic.index.Settings { searchable: ["title", "body"] })
+        for i in 0..60u64 { batch.put("{\"id\":$i,\"title\":\"${["red map", "rad map", "red mad"][i % 3]}\"}") }
+        let _ = store.write(batch, 16 << 20)?
+        let snapshot = store.snapshot()?
+        defer sic.index.Snapshot.close(move snapshot)
+        let settings = Settings.of(snapshot)
+        settings.one = 3
+        settings.two = 9
+        settings.rules = ["words", "proximity", "typo", "exactness"]
+        let s: Reader<Plain> = Reader { snapshot, tokenizer: settings.splitter(), columns: Plain {} }
+        for strategy in ["last", "all"] {
+            let q = Query { q: "red map ", strategy: strategy.clone(), limit: 5 }
+            let expected = with_previous(s, settings, q, 4096, Plan {}).evaluate_all(s, settings, q)
+            let known: Option<Plan> = .None
+            let .Some(answer) = bucketed(s, settings, q, parse(s.tokenizer, q, settings), 4, settings.begin(), false, mut known, mut Given {}, nobody) else {
+                std.test.fail_msg("$strategy: the page was thrown away")
+                return
+            }
+            assert std.json.encode(answer) == std.json.encode(expected)
         }
     }
 }

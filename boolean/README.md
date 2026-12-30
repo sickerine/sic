@@ -1,6 +1,6 @@
 # Boolean search
 
-`boolean` is a member of a search, in place of `q`. It says exactly which records to find, as people write searches in databases of literature:
+`boolean` is a member of a search, in place of `q`. Send this example to `POST /indexes/{uid}/search` on an index where `title` is searchable and `publication_year` is filterable.
 
 ```json
 {
@@ -10,12 +10,12 @@
 }
 ```
 
-It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and on [`/ask`](../bm25/README.md), together with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. It can't be used together with a `q`, `hybrid`, `vector`, `media`, `personalize` or `rankingScoreThreshold`. Meilisearch has nothing like it.
+You can also give `boolean` as a parameter of `GET /indexes/{uid}/search`, in a query in `POST /multi-search` or in [`POST /indexes/{uid}/ask`](../bm25/README.md) if you started sic with `--experimental-ask`. It works with `filter`, `sort`, `distinct`, `facets`, `attributesToRetrieve`, `attributesToSearchOn`, highlighting and pages. Leave out `q`, `hybrid`, `vector`, `media`, `personalize`, `rankingScoreThreshold` and `matchingShare`. Meilisearch has nothing like it.
 
 - **The number of records is exact.** `estimatedTotalHits` and `totalHits` aren't cut at `maxTotalHits`. That still limits which hits can be listed, so `totalPages` counts only the pages that can be reached. `"limit": 0` only counts.
-- **Nothing is left out.** `*` stands for all words there are, there are no typos, and no time limit changes the hits or their order.
-- **The best records come first**, by [BM25](../bm25/README.md) over everything in the search that isn't in a `NOT`. `_rankingScore` is that score, which can be above 1. In a `federation` it's multiplied by the search's `weight`, and that decides the order. Hits with the same score are in the order the records came. With `sort`, that alone decides, then the index's ranking rules.
-- **Words are found as they are written**, whatever their capitals and accents. With `"wordForms": true` they find their [other English forms](../bm25/README.md) too, so `trial` also finds `trials`. Words in quotes or with a `*` stay as they are.
+- **Nothing is left out.** A wildcard in a word finds every spelling that fits. A `*` on its own is ignored. There is no typo tolerance or time limit.
+- **The best records come first**, by [BM25](../bm25/README.md) over everything in the search that isn't in a `NOT`. `_rankingScore` is that score, which can be above 1. In a `federation`, each query can set `federationOptions.weight` to multiply its score. Within one index, ties go to the lower [internal document number](../DESIGN.md#documents-and-numbers), which can be reused after a deletion. With `sort`, that alone decides, then the index's ranking rules.
+- **Words are found as they are written**, whatever their capitals and accents. With `"wordForms": true` they find their [other English forms](../bm25/README.md) too, so `trial` also finds `trials`. Words in quotes and words with wildcards get no other forms.
 
 ## The language
 
@@ -23,18 +23,19 @@ It works on `/search` (also as a parameter of its `GET`), in `/multi-search` and
 |---|---|
 | `heart AND lung`, `heart lung` | Records with both. Next to each other means `AND`. |
 | `heart OR lung`, `heart \| lung` | Records with either. |
-| `heart NOT lung`, `heart AND NOT lung`, `NOT lung` | Records without `lung`. |
-| `(heart OR lung) AND care` | Brackets go first, then `NOT`, `AND` and `OR`. So `a OR b c` is `a OR (b AND c)`. |
+| `heart NOT lung`, `heart AND NOT lung` | Records with `heart` and without `lung`. |
+| `NOT lung` | All records without `lung`. |
+| `(heart OR lung) AND care` | Brackets go first, then `NEAR` and its variants, then `NOT`, `AND` and `OR`. So `a OR b c` is `a OR (b AND c)`. |
 | `lung(cancer OR tumour)` | The same as with a space before the bracket. Brackets in a word, as in `tumo(u)r` or `child(ren)`, are an error that says what to write. |
 | `"heart failure"` | These words next to each other. |
 | `cardio*` | Words that begin with `cardio`. A `*` needs three letters before it. |
 | `wom?n`, `behavio*r`, `colo$r` | `?` is one letter, `*` any letters or none, `$` one letter or none. |
-| `"heart fail*"` | Both work in phrases too. |
+| `"heart fail*"` | Wildcards work in phrases too. |
 | `heart NEAR/3 lung` | At most three words between the two, in any order. `W/3` is the same, `PRE/3` wants them in this order, and `ADJ3` allows two words between, as in Ovid. `NEAR` alone is `NEAR/15`. |
 | `"heart lung"~3` | The same as `heart NEAR/3 lung`, as it's written in OpenAlex and Elasticsearch. It takes two words. |
 | `(heart OR "left ventricle") NEAR/3 fail*` | Each side is a word, a phrase or a group with `OR`. |
 | `(trauma* NEAR/5 cardiac) NEAR/2 arrest*` | A side can have a `NEAR` of its own. The third word may stand before, after or between the two others. |
-| `title:heart`, `title:(heart OR lung)` | Only in this attribute, or those below it, as in `authors:`. It has to be one that can be searched. If no record has it yet, it finds nothing. |
+| `title:heart`, `title:(heart OR lung)` | Only in this attribute, or those below it, as in `authors:`. An attribute named explicitly in `searchableAttributes` finds nothing until a record has it. An unknown name is an error. |
 | `title,abstract:(heart OR lung)` | In either of them. |
 
 Words in different attributes are never a phrase or near each other. For `NEAR`, a full stop, a semicolon, a comma before a space or the next value of an attribute counts as seven words, so `NEAR/7` and above can reach over them. Stop words of the index are left out of a search, but keep their place in a phrase. A sign that isn't part of a word parts two of them: `heart/lung` is `heart AND lung`. In quotes, with a `*` or beside `NEAR` such words belong together, so `"covid-19"` and `e-cigarette*` are phrases. An apostrophe, a dot or an underscore doesn't part a word: `alzheimer's` is found as such.
@@ -52,16 +53,18 @@ A search with a mistake is refused with status 400 and the code `invalid_search_
 4. limit 3 to english language
 ```
 
-The reply then says how it was read:
+When both `title` and `abstract` are searchable, the reply includes this field.
 
 ```json
-"booleanRead": {
-  "from": "Ovid",
-  "boolean": "\"Heart Failure\" OR title,abstract:(heart NEAR/2 fail*)",
-  "notes": [
-    "Left out, because it isn't about words. `filter` is for that: `limit 3 to english language`.",
-    "Headings are searched as words of the text, without the narrower headings below them: `Heart Failure`."
-  ]
+{
+  "booleanRead": {
+    "from": "Ovid",
+    "boolean": "\"Heart Failure\" OR title,abstract:(heart NEAR/2 fail*)",
+    "notes": [
+      "Left out, because it isn't about words. `filter` is for that: `limit 3 to english language`.",
+      "Headings are searched as words of the text, without the narrower headings below them: `Heart Failure`."
+    ]
+  }
 }
 ```
 
@@ -70,6 +73,7 @@ The reply then says how it was read:
 - **A search counts as another database's only by signs that our own language can't have**, such as `[tiab]`, `[All: heart]`, `.ti,ab.`, `TITLE-ABS-KEY(`, `TS=`, `/exp` or lines that name each other. Two are needed if one could be chance. `heart and lung` stays what it is above. If a search fits two databases and would find something else in the other, a note says so.
 - **What can't be read is an error** that names the place, as above. That goes for lines without anything that joins them, a line that isn't there, and a bracket that's never closed.
 - **Everything left out or widened has a note.** Limits by year, language or kind of publication are left out, because `filter` is for them. In a `NOT` they take along what stands with them, which would leave out more alone. Headings are searched as a phrase in all attributes, and those about humans and animals are left out. A limit to an attribute that the index doesn't have is left out too. `title`, `abstract` and `keywords` are the names it looks for.
+- **Words without quotes find less than in some databases.** Web of Science, Scopus and the search tab of the Cochrane Library also find their plurals and other forms. Here `"wordForms": true` does that, and a note says so where it matters.
 
 | | Goes first without brackets | Words side by side | `adj3`, `N3`, `NEAR/3` |
 |---|---|---|---|

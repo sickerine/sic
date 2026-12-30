@@ -13,7 +13,7 @@ standard library. The reference process always binds a fresh loopback port
 and uses a disposable database. Run measurements through the lab scheduler.
 
 ```sh
-blood build --release sic.embedders.main -o "$work/sic-vector"
+blood build --release sic.programs.embedders.main -o "$work/sic-vector"
 python3 -B conformance/vector/cases.py "$work/sic-vector" "$meili" "$work"
 python3 -B conformance/vector/provenance.py "$work/sic-vector" "$meili" "$work"
 python3 -B conformance/vector/service.py "$work/sic-vector"
@@ -25,7 +25,7 @@ the two server binaries to check exact and binary retrieval, updates and all
 four source and destination pairs for dumps. The comparison includes the
 sign of zero and the full JSON precision of the returned numbers.
 
-`cases.py` compares the package's answers with Meilisearch 1.60.1 over HTTP.
+`cases.py` compares the package's answers with Meilisearch 1.60.2 over HTTP.
 All 68 cases passed. It checks exact settings or failure code and message,
 document order, returned vector components and regeneration flags, and scores
 within 1e-7. Cases include the similar-document and semantic-only test vectors,
@@ -161,7 +161,7 @@ full-width projection cannot deliver a handful of cold reads at this scale.
 
 ### Two files for Leaf IR
 
-Build the release fixture with `blood build --release sic.embedders.main -o /tmp/vectors`.
+Build the release fixture with `blood build --release sic.programs.embedders.main -o /tmp/vectors`.
 Use `refine.py build /tmp/vectors EMBED OUTPUT`, then
 `refine.py score /tmp/vectors EMBED OUTPUT --rows 196608`. The input
 folder needs the embed benchmark's cached judgments in `data`, the

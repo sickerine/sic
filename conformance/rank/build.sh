@@ -9,7 +9,8 @@ for manifest in */package.blood; do
     cp "$package"/*.blood "$out/$package/"
 done
 cp "conformance/rank/${2:-main}.blood" "$out/rank/main.blood"
-sed 's/^Package {/Package { entry: "sic.rank.main",/' rank/package.blood > "$out/rank/package.blood"
 cp workspace.blood package.lock "$out/"
+# Others need this package, so its program can only be started if the whole says so.
+echo 'Package { name: "sic", entry: "sic.rank.main" }' > "$out/package.blood"
 cd "$out"
 blood build --release sic.rank.main -o ./compare

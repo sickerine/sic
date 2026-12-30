@@ -3,7 +3,7 @@ processor in single precision.
 
     encoder.py PROGRAM MODEL [COUNT]
 
-PROGRAM is the built `sic.embed.main`, MODEL the folder of a model as it is on the Hugging Face Hub. The
+PROGRAM is the built `sic.programs.embed.main`, MODEL the folder of a model as it is on the Hugging Face Hub. The
 texts are abstracts and questions of a judged set, then random ones of every length. Prints the largest
 difference in any number, in vectors made 1 long, and the smallest cosine.
 """

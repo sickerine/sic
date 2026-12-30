@@ -1,0 +1,190 @@
+namespace sic.index
+
+// Fields of long records that are read without the rest of them, against reading all.
+
+priv fn any_letters(mut r: std.rand.Rng, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { out.push_byte(if r.below(6) == 0 { ' ' } else { 'a' + r.below(26).to_u8() }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Documents of which every few are long, with their text before, between or after the other fields. `learned` makes them enough for a model.
+priv fn add_mixed(store: Store, mut r: std.rand.Rng, learned: bool) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let n: u64 = if learned { 600 } else { 9 }
+    let b = Batch.new()
+    for i in 0..n {
+        // One that's too long to be packed.
+        let size: u64 = if i == 5 && r.below(4) == 0 { 6_400_000 } else if i < 9 { r.range_u64(100_000, 500_000) } else { 1000 }
+        let text = "\"text\":\"${any_letters(mut r, size)}\""
+        let few = "\"id\":$i,\"n\":${r.below(1000) * 1_000_003},\"kind\":\"k${r.below(5)}\""
+        b.put(match r.below(4) {
+            0 => "{$text,$few}",
+            1 => "{\"note\":\"${any_letters(mut r, 4000 + r.below(120))}\",$few,$text}",
+            _ => "{$few,$text,\"last\":$i}",
+        })
+    }
+    let _ = store.write(b, 128 << 20)?
+    n
+}
+
+priv fn wanted_fields() -> Vec<Vec<str>> { [["id"], [], ["kind", "id", "n"], ["id", "last"], ["none"], ["n", "text"]] }
+
+/// What's selected of a document, read as a whole.
+priv fn wholly(s: Snapshot, doc: u32, names: [str]) -> str fails { Error } {
+    let pick = Selection.new(names)
+    pick.near = false
+    let out = std.bytes.Bytes.new()
+    assert s.selected(doc, mut pick, mut out)?
+    std.text.from_utf8_lossy(out)
+}
+
+test "fields of a long record are the same when only its start is read" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let n = add_mixed(store, mut r, seed % 2 == 0)?
+        while store.merge(128 << 20)? {}
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        let (near, long) = (0u64, 0u64)
+        for names in wanted_fields() {
+            let page = Selection.new(names)
+            for i in 0..std.num.min(n, 20) {
+                let doc = s.number("$i") ?? fail damaged("number")
+                let want = wholly(s, doc, names)?
+                let out = std.bytes.Bytes.new()
+                assert s.selected(doc, mut page, mut out)? && std.text.from_utf8_lossy(out) == want
+                let one = Selection.new(names)
+                assert s.selected(doc, mut one, mut out)? && std.text.from_utf8_lossy(out) == want
+                let p = s.place(doc) ?? fail damaged("number")
+                if s.state.long_record(p) is .Some(_) {
+                    long += 1
+                    if one.near { near += 1 }
+                }
+            }
+        }
+        assert near > 0 && near < long
+    }
+}
+
+test "no field of a long record comes from damaged bytes" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let (path, n) = {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let n = add_mixed(store, mut r, seed % 2 == 0)?
+            while store.merge(128 << 20)? {}
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            (segment_path("db", s.state.info.pieces[0].id), std.num.min(n, 9))
+        }
+        let original = std.sys.Fs.read(path)?
+        let refused = 0u64
+        for _ in 0..12 {
+            write_part(path, original)?
+            let i = r.below(n)
+            let (doc, wants, record, tables) = {
+                let store = Store.open("db")?
+                defer Store.close(move store)
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                let doc = s.number("$i") ?? fail damaged("number")
+                let p = s.place(doc) ?? fail damaged("number")
+                let wants: Vec<str> = [wholly(s, doc, names)? for names in wanted_fields()]
+                let seg = s.segment(p.piece)
+                let (from, to) = record_span(seg.records(), p.local)?
+                let start = seg.docs_start()
+                (doc, wants, (start + from, start + to), (start + record_table(seg.records())?, seg.columns_start()))
+            }
+            // Either end of the record, anywhere in it, or what says where it is.
+            let (low, high) = match r.below(4) {
+                0 => (record.0, record.0 + 200),
+                1 => (record.1 - 200, record.1),
+                2 => record,
+                _ => (tables.0, std.num.min(tables.1, tables.0 + 40)),
+            }
+            let file = original.clone()
+            for _ in 0..1 + r.below(3) { file[r.range_u64(low, high)] ^= 1u8 << r.below(8).to_u8() }
+            write_part(path, file)?
+            // What opening reads can be damaged as well.
+            let .Ok(store) = try Store.open("db") else { refused += 1; continue }
+            defer Store.close(move store)
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            for k in 0..wants.len() {
+                let pick = Selection.new(wanted_fields()[k])
+                let out = std.bytes.Bytes.new()
+                match try s.selected(doc, mut pick, mut out) {
+                    .Ok(there) => { assert there && std.text.from_utf8_lossy(out) == wants[k] },
+                    .Err(_) => refused += 1,
+                }
+            }
+        }
+        assert refused > 0
+    }
+}
+
+test "a number that goes on after what's read of a long record isn't cut off" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        let b = Batch.new()
+        for i in 0..60 { b.put("{\"id\":$i,\"a\":\"${"x".repeat(4040 + i)}\",\"n\":1234567890,\"text\":\"${"none of it ".repeat(16_000)}\"}") }
+        let _ = store.write(b, 128 << 20)?
+        let s = store.snapshot()?
+        defer Snapshot.close(move s)
+        for i in 0..60 {
+            let pick = Selection.new(["n"])
+            let out = std.bytes.Bytes.new()
+            assert s.selected(s.number("$i") ?? fail damaged("number"), mut pick, mut out)? && std.text.from_utf8_lossy(out) == "{\"n\":1234567890}"
+        }
+    }
+}
+
+test "where a long record is isn't taken from damaged bytes" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // All bytes that say so of the first document.
+        let (path, used) = {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            // So many that opening the index doesn't read what's about the first one, as it does in a small table.
+            let b = Batch.new()
+            for i in 0..40_000 { b.put(if i == 0 { "{\"id\":0,\"text\":\"${any_letters(mut r, 400_000)}\"}" } else { "{\"id\":$i,\"text\":\"${any_letters(mut r, 10 + i % 90)}\"}" }) }
+            let _ = store.write(b, 128 << 20)?
+            while store.merge(128 << 20)? {}
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            let p = s.place(s.number("0") ?? fail damaged("number")) ?? fail damaged("number")
+            assert s.state.long_record(p) is .Some(_)
+            let seg = s.segment(p.piece)
+            let start = seg.docs_start() + record_table(seg.records())?
+            let table = seg.file[start..seg.columns_start() - 8]
+            let lengths = try { sic.documents.Lengths.read(table, seg.docs)? } catch { _ => fail damaged("table") }
+            let bits = try { sic.documents.length_bits(table, p.local)? } catch { _ => fail damaged("table") }
+            let entry = lengths.block(p.local)
+            let used: Vec<(u64, u64)> = [(start, start + 8), (start + entry.0, start + entry.1), (start + bits.0, start + bits.1)]
+            (segment_path("db", s.state.info.pieces[0].id), used)
+        }
+        let original = std.sys.Fs.read(path)?
+        let asked = 0u64
+        for (from, to) in used {
+            for at in from..to {
+                if to - from > 16 && r.below(4) > 0 { continue }
+                let file = original.clone()
+                file[at] ^= 1u8 << r.below(8).to_u8()
+                write_part(path, file)?
+                let .Ok(store) = try Store.open("db") else { continue }
+                defer Store.close(move store)
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                let p = s.place(s.number("0") ?? fail damaged("number")) ?? fail damaged("number")
+                assert s.state.long_record(p) is .None
+                asked += 1
+            }
+        }
+        assert asked > 8
+    }
+}

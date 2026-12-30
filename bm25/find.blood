@@ -114,7 +114,7 @@ priv fn marked(s: sic.index.Snapshot, clause: Clause, least: u64, finder: Option
 }
 
 /// The words that a clause looks up.
-priv fn Clause.words(c: Clause) -> Vec<sic.index.ReadWord> {
+fn Clause.words(c: Clause) -> Vec<sic.index.ReadWord> {
     let out: Vec<sic.index.ReadWord> = []
     c.each_word() { word, prefix, follows => out.push(sic.index.ReadWord { word: word.clone(), prefix, edits: 0, follows }) }
     out
@@ -160,6 +160,7 @@ fn Prepared.new(s: sic.index.Snapshot, clause: Clause, held: Option<view Slots>)
         q.census.leaf = 0
         let b = Builder { segment: i, held }
         b.tree.top = b.add(s.segment(i), clause, held.is_some(), mut q.census)
+        b.tree.keep_overlaps()
         let Builder { tree, work, .. } = move b
         q.trees.push(move tree)
         q.work.push(move work)
@@ -237,7 +238,7 @@ priv fn Asker.start(mut a: Asker, s: sic.index.Snapshot, finder: Option<sic.filt
     for i in 0..whole { a.all[i] = std.u64.MAX }
     for i in whole..1024 { a.all[i] = 0 }
     if whole < 1024 { a.all[whole] = (1u64 << (left & 63)) - 1 }
-    if !dead.is_empty() { leave_out(mut a.all, dead[x.from.to_u64() >> 6..]) }
+    if !dead.is_empty() { dead.with { bits => leave_out(mut a.all, bits[x.from.to_u64() >> 6..]) } }
     if a.before && finder is .Some(f) {
         f.rows(s, segment, x.from, std.num.min(left, 65536).to_u32(), mut a.room, mut a.run)
         for i in 0..1024 { a.all[i] &= if i * 8 < a.run.len() { std.bytes.load_u64_le(a.run, i * 8) } else { 0 } }
@@ -250,15 +251,11 @@ fn Asker.ask(mut a: Asker, s: sic.index.Snapshot, finder: Option<sic.filter.Find
     a.count = 0
     for word in a.bits { a.count += word.popcount() }
     if a.count > 0 && !a.before && finder is .Some(f) {
-        let most = if a.count < MATCHES { MATCHES } else if f.simple(s, segment) is .Some(each) { each * MATCHES } else { std.u64.MAX }
-        a.count = sift(f, s, segment, x.from, std.num.min(65536, x.part.docs - x.from), most, mut a.bits, mut a.room, mut a.rows, mut a.run)
+        a.count = sift(f, s, segment, x.from, std.num.min(65536, x.part.docs - x.from), sic.filter.WHOLE, mut a.bits, mut a.room, mut a.rows, mut a.run)
     }
 }
 
 priv const STEP: u32 = 65536
-/// From so many matches in a stretch on, for each comparison that a simple filter takes, it's quicker to go through its columns than to
-/// ask it about each.
-priv const MATCHES: u64 = 4096
 
 /// Finds what a clause and the filter find, for asking about it in other ways.
 pub fn matches(s: sic.index.Snapshot, clause: Clause, finder: Option<sic.filter.Finder>, searches: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)) -> sic.filter.Finder needs { std.sys.Fs, std.tasks.Tasks } {
@@ -396,9 +393,15 @@ priv struct Share {
 }
 
 struct Outcome {
+    complete: bool = true
     found: Found = Found {}
     marked: Vec<Vec<u64>> = []
 }
+
+/// Looking up in a row where the words of a phrase or a NEAR are takes at least as long as going past so many rows of a list.
+priv const LOOKUP: u64 = 32
+/// Trying one of so many stretches costs little.
+priv const TRIAL: u64 = 32
 
 /// How many threads share the search.
 priv fn Scan.workers(p: Scan, work: [Work], searches: std.sync.Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
@@ -410,7 +413,32 @@ priv fn Scan.workers(p: Scan, work: [Work], searches: std.sync.Atomic<u64>) -> u
         let limit = t.sizes[t.top] * BLOCK
         for set in work[i].sets { cost += std.num.min(limit, set.len()) }
     }
-    sic.index.sharers(searches, cost, p.stretches())
+    let (stretches, all, largest) = (p.stretches(), 0u64, 0u64)
+    for i in 0..stretches.len() {
+        all += stretches[i]
+        if stretches[i] > stretches[largest] { largest = i }
+    }
+    let workers = sic.index.sharers(searches, cost, stretches)
+    if all < TRIAL || !p.trees[largest].checks[p.trees[largest].top] || sic.index.sharers(searches, cost * LOOKUP, stretches) == workers { return workers }
+    // Lists don't tell how many rows have all the words, so one stretch in the middle has to.
+    let looked = p.lookups(work[largest], largest, stretches[largest] / 2)
+    sic.index.sharers(searches, cost + looked * all * LOOKUP, stretches)
+}
+
+/// The trial looks at just one stretch, and a worker's neighbours belong to other workers.
+priv fn Work.one_stretch(mut w: Work) {
+    w.ahead = 1
+    for set in mut w.sets { set.gather_for(w.ahead) }
+}
+
+/// In how many rows of a stretch the search looks up places, to find and to rank. What it finds isn't kept.
+priv fn Scan.lookups(p: Scan, work: Work, i: u64, n: u64) -> u64 {
+    let (h, w) = (Share { rank: Ranker { best: Best { k: p.k } } }, work.clone())
+    w.one_stretch()
+    h.begin(p, i, mut w)
+    h.take(p, i, n, mut w)
+    p.total.store(0, .Relaxed)
+    w.looked
 }
 
 /// How many stretches there are to search in each segment.
@@ -426,7 +454,8 @@ priv const DENSE_MATCHES: u64 = 256
 /// How many matches a segment of `all` stretches has in all, if the others have as many as those `seen`, empty ones included.
 fn expected(matched: u64, seen: u64, all: u64) -> u64 { matched * all / std.num.max(seen, FEW_STRETCHES) }
 
-priv fn Share.begin(mut h: Share, p: Scan, i: u64, w: Work) {
+priv fn Share.begin(mut h: Share, p: Scan, i: u64, mut w: Work) {
+    if p.trees[i].leaves.len() > LONG && p.trees[i].checks[p.trees[i].top] { w.share(p.trees[i], p.snapshot.segment(i).docs.to_u64()) }
     h.ask.begin(p.snapshot, p.finder, p.trees[i])
     h.lengths = if p.sized[i] { sic.index.LengthsAhead.done() } else { sic.index.LengthsAhead.new() }
     h.seen = 0
@@ -510,13 +539,14 @@ priv fn Scan.alone(p: Scan, mut work: Vec<Work>) -> Share {
     for i in 0..p.trees.len {
         let t: view Tree = p.trees[i]
         if t.nodes[t.top] is .Nothing { continue }
-        h.begin(p, i, work[i])
+        h.begin(p, i, mut work[i])
         let n = 0u64
         while h.ask.next(t, mut work[i], p.snapshot.segment(i), n) is .Some(m) {
             h.seen = m + 1
             h.take(p, i, m, mut work[i])
             n = m + 1
         }
+        work[i].marks = []
     }
     h
 }
@@ -528,9 +558,7 @@ priv fn Scan.help(p: Scan, work: [Work], turns: sic.index.Turns, main: bool) -> 
         let i = at.segment
         if at.fresh {
             w = work[i].clone()
-            // The stretches around it are for others.
-            w.ahead = 1
-            h.begin(p, i, w)
+            h.begin(p, i, mut w)
         }
         h.seen += 1
         if h.ask.next(p.trees[i], mut w, p.snapshot.segment(i), at.stretch) == .Some(at.stretch) { h.take(p, i, at.stretch, mut w) }
@@ -552,7 +580,7 @@ priv fn long_points(trees: [Tree], work: [Work], scale: Scale, weights: [f32]) -
     .Some(Points.new(scale, weights))
 }
 
-fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, cold: bool, k: u64, mark: bool, searches: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
+fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filter.Finder>, cold: bool, k: u64, mark: bool, searches: std.sync.Atomic<u64>, distinct: Option<view Distinct> = .None) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
     let Prepared { clause, trees, work, census, times, maximum, first } = move q
     if trees.is_empty() { return Outcome {} }
     if first { ask_rows(trees, mut work, s, finder) }
@@ -577,9 +605,12 @@ fn Prepared.run(move q: Prepared, s: sic.index.Snapshot, finder: Option<sic.filt
     let scale: Option<Scale> = if k > 0 { .Some(Scale.new(tokens, filled, terms)) } else { .None }
     let points: Option<Points> = if scale is .Some(x) { long_points(trees, work, x, weights) } else { .None }
     let p = Scan { snapshot: s, finder, trees, scale, points, weights, sized, k, mark, maximum }
+    if distinct is .Some(d) { return p.representatives(mut work, d) }
     let workers = p.workers(work, searches)
     let turns = sic.index.Turns { stretches: p.stretches(), searches }
     let pieces: Vec<Share> = if workers == 1 { [p.alone(mut work)] } else {
+        // Discard any counts left by the disk pass before copying the readers.
+        for w in mut work { w.one_stretch() }
         std.tasks.run_workers<Share>(workers) { i => p.help(work, turns, i == 0) }
     }
     let out = Outcome {}
@@ -627,4 +658,30 @@ priv fn Known.tell(k: Known, from: u32, rows: [u32], mut counts: Vec<u32>, mut l
         while j < k.rows.len() && k.rows[j] < row { j += 1 }
         counts[i] = if j < k.rows.len() && k.rows[j] == row { k.counts[j] } else { 0 }
     }
+}
+
+/// Score each matching row once. A stretch cannot fill this heap, so neither scorer can cut off a row needed for a
+/// later value. On a tie the document number is global, even across segments.
+priv fn Scan.representatives(p: Scan, mut work: Vec<Work>, d: Distinct) -> Outcome needs { std.sys.Fs } {
+    let h = Share { rank: Ranker { best: Best { k: 65537 } } }
+    let order = Representatives.new(p.snapshot, d)
+    let runs: Vec<std.ReadMap> = Vec.new_linear()
+    defer runs.drain_with { move m => close_run(move m) }
+    for i in 0..p.trees.len {
+        let t: view Tree = p.trees[i]
+        if t.nodes[t.top] is .Nothing { continue }
+        h.begin(p, i, mut work[i])
+        let n = 0u64
+        while h.ask.next(t, mut work[i], p.snapshot.segment(i), n) is .Some(m) {
+            h.seen = m + 1
+            h.take(p, i, m, mut work[i])
+            for hit in h.rank.best.heap {
+                if !order.offer(p.snapshot, hit, d, mut runs) { return Outcome { complete: false } }
+            }
+            h.rank.best.heap.clear()
+            n = m + 1
+        }
+        work[i].marks = []
+    }
+    order.finish(p.snapshot, d, runs)
 }

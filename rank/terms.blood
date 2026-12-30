@@ -24,6 +24,8 @@ struct Term {
     maximum: u64 = 0
     literal_maximum: u64 = 0
     forms: Vec<Form> = []
+    /// Numeric spellings of a join that can rank a hit by field or position but cannot find it.
+    places_only: Vec<u64> = []
     /// Joined words that by field also count as cut in two where no document has both parts.
     cut: bool = false
 }
@@ -38,6 +40,8 @@ struct Plan {
     /// Whether it only has the ways that a group takes, and only their spellings.
     pruned: bool = false
     cursors: Vec<sic.index.Postings> = []
+    /// Where words can come several times, for each the first of the same. Otherwise empty.
+    same: Vec<u64> = []
     groups: Vec<Vec<str>> = []
     names: Map<str, u64> = Map.new<str, u64>()
     words: Vec<str> = []
@@ -50,6 +54,8 @@ struct Plan {
     // Split probes by ordered word pair. Bit zero is unconditional,
     // other bits identify the end of a join the words rule may visit.
     primed: Map<u64, u64> = Map.new<u64, u64>()
+    /// Whether there's such a pair with a word that at most a list of spellings has, so that nobody knows its number.
+    unnamed: bool = false
 }
 
 // A three-word join and a two-word join ending at the same word
@@ -93,7 +99,7 @@ fn Plan.prime<S: ?Discard + Source>(mut p: Plan, s: S, words: [str], mut counts:
     for i in 0..words.len {
         for j in i + 1..std.num.min(i + 3, words.len) {
             // A word that the plan doesn't have is in no pair of it.
-            if p.names.lookup(words[i]) is .Some(a) && p.names.lookup(words[j]) is .Some(b) { p.primed.insert(pair_key(a, b), 1) }
+            if p.names.lookup(words[i]) is .Some(a) && p.names.lookup(words[j]) is .Some(b) { p.primed.insert(pair_key(a, b), 1) } else { p.unnamed = true }
         }
     }
 }
@@ -176,6 +182,11 @@ fn Counts.df<S: ?Discard + Source>(mut counts: Counts, s: S, word: str) -> u64 {
 // For a deferred decision return all cuts that could win. No need
 // to include the original pair, which can only rule out another cut.
 priv fn Counts.count_cuts<S: ?Discard + Source>(mut counts: Counts, s: S, word: str, original: u64, together: Option<Vec<u16>>, defer_count: bool) -> Vec<u64> {
+    if !defer_count && together is .None && Source.disk(s) is .Some(disk) && disk.missed() {
+        let until = counts.until
+        let .Some(at) = disk.widest_cut(word, original, { => passed(until) }) else { return [] }
+        return if at == 0 { [] } else { [at] }
+    }
     let possible: Vec<u64> = []
     let best: u64 = 0
     let frequency: u64 = 0
@@ -285,14 +296,30 @@ fn spell<S: ?Discard + Source>(s: S, settings: Settings, mut p: Plan, mut t: Ter
     t.maximum = std.num.max(1, allowed.to_u64())
     if word.len() > sic.text.MAX_WORD { return }
     let numbers = p.numbers_of(t, word)
-    if numbers && counts.df(s, word) != 0 {
-        t.forms.push(Form { words: [p.intern(word)], exact: t.size == 1 })
+    if counts.df(s, word) != 0 {
+        if numbers { t.forms.push(Form { words: [p.intern(word)], exact: t.size == 1 }) }
+        else { t.places_only.push(p.intern(word)) }
     }
     if prefix {
         let common = indexed_prefix(s, settings, word, t.first)
+        // Selecting fields lets a joined number find hits. It does not create a stored prefix.
+        let numeric_join = t.size > 1 && !settings.numbers && sic.text.number(word)
+        let stored = numeric_join && (common || t.first == 0 && Source.frequent_prefix(s, word, settings))
+        if numeric_join && !stored {
+            // Milli takes the first thousand extensions across both dictionaries. Even a number
+            // that cannot find a document takes one place and can rank an existing hit.
+            let words = match Source.disk(s) {
+                .Some(disk) => disk.prefix(word, true, true)
+                .None => Source.prefix(s, word, true)
+            }
+            for i in 0..std.num.min(1000, words.len()) {
+                let slot = p.intern(words[i])
+                if !numbers && sic.text.number(words[i]) { t.places_only.push(slot) }
+                else { t.forms.push(Form { words: [slot] }) }
+            }
         // A join covering the whole query has no neighbour on its path.
         // Proximity never needs to tell its completions apart.
-        if p.numeric && (common || !p.apart || t.size == p.count) {
+        } else if p.numeric && (common || !p.apart || t.size == p.count) {
             if Source.disk(s) is .Some(disk) {
                 let use: sic.index.Extensions = if t.size != 1 { .Lists }
                     else { disk.prefix_use(word, t.first, { => p.common_opening(disk, counts) }) }
@@ -302,6 +329,21 @@ fn spell<S: ?Discard + Source>(s: S, settings: Settings, mut p: Plan, mut t: Ter
             }
         } else {
             for w in Source.prefix(s, word, numbers) { t.forms.push(Form { words: [p.intern(w)], indexed_prefix: common }) }
+        }
+        // A stored prefix ranks by the union of all its positions, including exact-only numbers.
+        // Keep this cursor separate from the ordinary spellings that can admit a document.
+        if stored && !numbers {
+            match Source.disk(s) {
+                .Some(disk) => {
+                    let cursor = disk.prefix_postings(word, true, .Lists)
+                    cursor.select(1)
+                    p.complete(disk)
+                    t.places_only.push(p.words.len())
+                    p.words.push("")
+                    p.cursors.push(cursor)
+                }
+                .None => { for w in Source.prefix(s, word, true) { if sic.text.number(w) { t.places_only.push(p.intern(w)) } } }
+            }
         }
     }
     p.synonyms(mut t, settings, [word.clone()], Source.splitter(s))
@@ -313,7 +355,10 @@ fn expand<S: ?Discard + Source>(s: S, settings: Settings, mut p: Plan, mut t: Te
     let word = std.text.join(parts, "")
     if word.len() > sic.text.MAX_WORD { return }
     let allowed = allowance(settings, word, t.size - 1)
-    if Source.disk(s) is .Some(disk) { disk.expect_spellings(sic.index.ReadWord { word: word.clone(), prefix, edits: allowed }, !counts.defer_splits) }
+    if Source.disk(s) is .Some(disk) {
+        // Where the halves only have to be next to each other, a search that found pages missing asks for them itself, see `widest_cut`.
+        disk.expect_spellings(sic.index.ReadWord { word: word.clone(), prefix, edits: allowed }, !counts.defer_splits && p.together.is_some())
+    }
     if settings.by_attribute {
         for i in 1..word.len() {
             if !word.is_char_boundary(i) { continue }
@@ -361,14 +406,21 @@ fn Term.same(t: Term, old: Term) -> bool {
 }
 
 // Repeated words in a title can share every spelling cursor.
-fn Plan.repeated(p: Plan, i: u64, mut t: Term) -> bool {
+fn Plan.repeated(mut p: Plan, i: u64, mut t: Term) -> bool {
     if !p.numeric { return false }
     for j in 0..i {
         if !t.same(p.terms[j]) { continue }
         t.maximum = p.terms[j].maximum
         t.literal_maximum = p.terms[j].literal_maximum
         t.forms = p.terms[j].forms.clone()
+        t.places_only = p.terms[j].places_only.clone()
         t.cut = p.terms[j].cut
+        // Asking for either join looks up the same pairs.
+        if t.size > 1 {
+            for (key, probes) in p.primed.clone().entries() {
+                if probes & p.terms[j].join_bit() != 0 { p.primed.insert(key, probes | t.join_bit()) }
+            }
+        }
         return true
     }
     false
@@ -376,12 +428,13 @@ fn Plan.repeated(p: Plan, i: u64, mut t: Term) -> bool {
 
 // Keep the preceding query's spellings for as-you-type batches.
 fn Plan.reuse(mut p: Plan, mut t: Term, previous: Plan) -> bool {
-    if p.languages != previous.languages || !previous.groups.is_empty() { return false }
+    if p.numbers != previous.numbers || p.languages != previous.languages || !previous.groups.is_empty() || !previous.cursors.is_empty() { return false }
     for old in previous.terms {
         if !t.same(old) { continue }
         t.maximum = old.maximum
         t.literal_maximum = old.literal_maximum
         t.cut = old.cut
+        for w in old.places_only { t.places_only.push(p.intern(previous.words[w])) }
         for f in old.forms {
             let ids: Vec<u64> = []
             for id in f.words {
@@ -398,11 +451,11 @@ fn prepare<S: ?Discard + Source>(s: S, settings: Settings, q: Query, previous: P
     prepared(s, settings, parse(Source.splitter(s), q, settings), previous)
 }
 
-fn prepared<S: ?Discard + Source>(s: S, settings: Settings, parsed: Parsed, previous: Plan, numeric: bool = false, apart: bool = false) -> Plan {
+fn prepared<S: ?Discard + Source>(s: S, settings: Settings, parsed: Parsed, previous: Plan, numeric: bool = false, apart: bool = false, members: bool = false) -> Plan {
     let p = skeleton(parsed, numeric)
     p.apart = apart
     let counts = Counts {}
-    p.derive(s, settings, previous, mut counts)
+    p.derive(s, settings, previous, mut counts, .None, members)
     if p.together.is_some() { for part in parsed.struck { p.prime(s, part.words, mut counts) } }
     p
 }
@@ -415,11 +468,11 @@ fn Plan.forms<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, mut t
     expand(s, settings, mut p, mut t, parts, prefix, mut counts, move known)
 }
 
-fn Plan.derive<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, previous: Plan, mut counts: Counts, last_start: Option<u64> = .None) {
+fn Plan.derive<S: ?Discard + Source>(mut p: Plan, s: S, settings: Settings, previous: Plan, mut counts: Counts, last_start: Option<u64> = .None, members: bool = false) {
     for i in 0..p.terms.len() {
         // Only the bitmap reader with optional trailing words can finish
         // membership using just the terms that start at word zero.
-        if p.terms[i].first > 0 && last_start is .Some(start) && settings.over(start) { break }
+        if p.terms[i].first > 0 && (members || last_start is .Some(start) && settings.over(start)) { break }
         if p.terms[i].quoted { continue }
         let t = p.terms[i].clone()
         if !p.repeated(i, mut t) && (settings.by_attribute || !p.reuse(mut t, previous)) {

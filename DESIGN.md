@@ -2,7 +2,7 @@
 
 ## What it has to do
 
-1. **Be a drop-in for Meilisearch 1.60.1.** The same routes, settings, tasks, errors and results, so that its SDKs and its own test suite can't tell the difference.
+1. **Be a drop-in for Meilisearch 1.60.2.** The same routes, settings, tasks, errors and results, so that its SDKs and its own test suite can't tell the difference.
 2. **Be as fast and as small as possible.** Indexing, searching, starting cold and running warm all count, and so does disk space.
 3. **Scale to all of OpenAlex on a modest machine.** That's roughly half a billion records, on something like 4 cores, 8 to 16 GB of memory and an SSD.
 4. **Search by meaning as well as by words**, alone and combined, at that same scale and on that same machine. That takes our own embedding on the processor and nearest neighbours that are read from disk.

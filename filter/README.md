@@ -71,6 +71,9 @@ by their beginning, with typos. Both ask the windows from several threads.
   `next` and `number` in a thread of its own. Until then, and as long as a field has no room, values that are just as frequent go by
   themselves, the greatest first. So do those of fields with more than 1,048,576. Once there are numbers, what counts is what's in
   the documents, and joining segments doesn't change an answer.
+- On fields with too many places to number, a distribution by count keeps a page of winners and one more to detect ties.
+  Above 32 million places the walk uses the counts stored with the values for a whole segment, or counts matching rows again
+  for each stretch of places. The tables then hold at most 32 Mi entries across the columns, plus rounding.
 - `find_values` walks the sorted texts of each column, long ones in parts at once. Once the beginning of a text is too far from the
   query, it goes on with the next letter that could still fit, or after a whole block of characters, such as all Chinese ones.
 - By count it leaves out values too rare to be listed before it puts together what the columns have.

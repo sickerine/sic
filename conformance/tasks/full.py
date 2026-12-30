@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 
-from both import Server
+from both import Server, named_files
 
 BASE, MORE = 20_000, 40_000
 KIB, MIB = 1 << 10, 1 << 20
@@ -152,10 +152,30 @@ class Trial:
             if (index / "manifest").exists():
                 m = json.loads((index / "manifest").read_bytes()[:-8])
                 top = m["next"]
-                named = {p["id"] for p in m["pieces"]} | {x["id"] for x in m["assets"]}
+                named = named_files(m)
                 # Small commits are in the log, and the manifest doesn't know their segments yet.
                 found += [f"{p.relative_to(self.folder)} of {p.stat().st_size} bytes" for p in index.iterdir() if p.stem.isdigit() and int(p.stem) not in named and (int(p.stem) < top or p.stat().st_size > 256 * KIB)]
         return found
+
+    def check_files(self, waiting=False, *, full=False):
+        # A restarted worker can already be joining segments. Give it time to finish its own temporary file.
+        until = time.monotonic() + self.o.patience
+        while left := self.left_over(waiting):
+            if full:
+                # A full disk can leave an empty attempt file. Check it again once there's room.
+                attempt = self.folder / "data/attempt.new"
+                if self.o.ours and "data/attempt.new" in left:
+                    try:
+                        if attempt.stat().st_size == 0:
+                            left.remove("data/attempt.new")
+                    except FileNotFoundError:
+                        left.remove("data/attempt.new")
+                if not left:
+                    return
+            if full or time.monotonic() >= until:
+                self.wrong.append(f"left over: {left[:6]}")
+                return
+            time.sleep(0.05)
 
     def run(self):
         before = self.tasks()
@@ -211,8 +231,7 @@ class Trial:
             done = True
         waiting = uid is not None and there.get(uid, {}).get("status") in ("enqueued", "processing")
         time.sleep(0.1)
-        if left := self.left_over(waiting):
-            self.wrong.append(f"left over: {left[:6]}")
+        self.check_files(waiting, full=True)
         after = self.disk.free()
         if self.stage.name == "joining":
             said = f"{self.pieces()} segments, then "
@@ -252,8 +271,7 @@ class Trial:
         self.server.stop(signal.SIGKILL)
         self.server.start()
         self.look("after a kill")
-        if left := self.left_over(False):
-            self.wrong.append(f"left over in the end: {left[:6]}")
+        self.check_files()
         self.server.stop()
         return said, after
 
@@ -292,13 +310,19 @@ class Trial:
         dropped = self.ask("GET", f"/tasks/{answer['taskUid']}")[1]["status"] if status == 202 else f"{status} {answer['code']}"
         if dropped == "succeeded":
             self.documents.pop("b")
-        if left := self.left_over(True):
-            self.wrong.append(f"left over: {left[:6]}")
+        self.check_files(True, full=True)
         after = self.disk.free()
         self.disk.empty()
         self.server.settle()
         done = self.ended(accepted, True)
+        if self.o.ours and (self.folder / "data/attempt.new").exists():
+            # Only the next batch replaces the attempt file if nothing was waiting for room.
+            status, reply = self.ask("PATCH", f"{A}/settings", {"filterableAttributes": ["id"]})
+            self.server.settle()
+            if status != 202 or self.tasks()[reply["taskUid"]]["status"] != "succeeded":
+                self.wrong.append("the next batch failed with room again")
         self.look("with room again")
+        self.check_files()
         return f"{len(accepted)} accepted, then {refused}; {full}; after a start in {started * 1000:.0f} ms {again}; the index b: {dropped}; with room {done}", after
 
     def ended(self, accepted, last):

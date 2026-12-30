@@ -56,9 +56,12 @@ def main():
         if not os.path.exists(folder):
             load(server, folder, file)
     asked, took, replies = requests(ids), {name: {} for name in servers}, {name: {} for name in servers}
+    version = None
     for i in range(a.rounds):
         for name in sorted(servers, reverse=i % 2 == 1):
             process, client, _ = start(*servers[name])
+            if name == "meilisearch" and i == 0:
+                version = client.ask("GET", "/version")["pkgVersion"]
             for kind, paths in asked.items():
                 # All of it once before, so that everything is in memory.
                 replies[name][kind] = [client.send("GET", path) for path in paths]
@@ -76,7 +79,7 @@ def main():
         kinds[kind] = {"asked": len(paths), "other_replies": other, "other_digits": rounded - other, "reply_bytes": {name: round(statistics.mean(map(len, replies[name][kind]))) for name in servers},
                        **{name: [round(statistics.median(r[p] for r in took[name][kind]), 3) for p in ("p50", "p95")] for name in servers}}
         print(kind, kinds[kind], {name: [r["p50"] for r in took[name][kind]] for name in servers}, flush=True)
-    found = {"sic": a.name, "date": datetime.date.today().isoformat(), "rounds": a.rounds, "documents": len(ids), "input_bytes": os.path.getsize(file), "kinds": kinds}
+    found = {"sic": a.name, "meilisearch": version, "date": datetime.date.today().isoformat(), "rounds": a.rounds, "documents": len(ids), "input_bytes": os.path.getsize(file), "kinds": kinds}
     json.dump(found, open(os.path.join(HERE, "fetch.json"), "w"), indent=1)
 
 

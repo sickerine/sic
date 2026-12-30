@@ -1,5 +1,11 @@
 namespace sic.index
 
+/// Shares work among this many workers.
+priv layer Workers(n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { n }
+    ..
+}
+
 // Several segments whose words are too many for a join with 1 MiB to do in memory. In some the rows lie between each other's.
 priv fn fill_side(store: Store, mut all: std.OrderedMap<str, str>, mut r: std.rand.Rng, fields: u64, mixed: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let parts = 3 + r.below(3)
@@ -146,7 +152,8 @@ test "each write of a join that puts words in a side file may fail, and what the
     let (fields, mixed, start) = (1 + r.below(3), r.below(2) == 0, r.next())
     let disk: Shared<Mutex<Illness>> = Illness.new()
     defer Shared.release_mutex(move disk)
-    provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+    // Each write has its turn, and more workers write more often.
+    provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks, Workers(2) } {
         let never = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move never)
         let want: Vec<u8> = []
@@ -189,30 +196,127 @@ test "each write of a join that puts words in a side file may fail, and what the
     }
 }
 
+// By the time the join syncs its output, it has already given it the segment's final name.
+priv layer RingAtSync(number: u64, bell: Shared<std.sync.WaitFlag>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if (try std.sys.Fs.stat(segment_path("db", number))) is .Ok(file) && file.inode == std.sys.Fs.stat_fd(fd)?.inode {
+            bell.with { f => f.notify_all() }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "cleaning up an interrupted join after its sync spares the write that reused its number" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            let count = 2 + seed % 5
+            for i in 0..count {
+                let b = Batch.new()
+                let json = "{\"id\":$i,\"text\":\"first $seed\"}"
+                b.put(json)
+                all.insert("$i", json)
+                let _ = store.write(b, 1 << 20)?
+            }
+            let number = {
+                let before = store.snapshot()?
+                defer Snapshot.close(move before)
+                before.state.info.next
+            }
+            let path = segment_path("db", number)
+            let bell = Shared.new(std.sync.WaitFlag.new())
+            defer Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+            let files = Abandoned.new()
+            let joined = provide { RingAtSync(number, bell) } {
+                bell.with { f => try store.join_for(1 << 20, f, { _ => true }, mut files, false, true, false, .Never, true, { => false }) }
+            }
+            assert !joined? && bell.with({ f => f.is_set() }) && !files.is_empty()
+            let b = Batch.new()
+            for i in count..count * 2 {
+                let json = "{\"id\":$i,\"text\":\"later $seed\"}"
+                b.put(json)
+                all.insert("$i", json)
+            }
+            let _ = store.write(b, 1 << 20)?
+            assert std.sys.Fs.exists(path)?
+            files.clear()
+            assert std.sys.Fs.exists(path)? && side_files("db")?.is_empty()
+        }
+        let again = Store.open("db")?
+        defer Store.close(move again)
+        assert stored(again, all)?
+    }
+}
+
+// Enough distinct words to put the join's lists and dictionary entries in side files with a MiB of memory.
+priv fn two_halves(store: Store, seed: u64, keys: [str], n: u64, visit: (u64, u64, str) -> ()) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let r = std.rand.seeded(seed)
+    for half in 0..2 {
+        let batch = Batch.new()
+        for i in n * half / 2..n * (half + 1) / 2 {
+            let k = r.below(keys.len())
+            // A literal of another beginning must never enter its extension set.
+            let words = ["${keys[k]}${i + j * n}" for j in 0..14]
+            let title = "${keys[(k + 1) % keys.len()]} ${std.text.join(words, " ")}"
+            let json = "{\"id\":$i,\"title\":\"$title\"}"
+            batch.put(json)
+            visit(i, k, json)
+        }
+        let _ = store.write(batch, 32 << 20)?
+    }
+}
+
+// The next join gets the same segment number. Even a disk that tries the same temporary names each time must let it run.
+test "an interrupted join leaves only its own files for later and can be retried at once" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+        {
+            let store = Store.open("db")?
+            defer Store.close(move store)
+            store.group_after = 0
+            two_halves(store, seed, ["al", "be", "ма", "pe"], 1280) { i, _, json => let _ = all.insert("$i", json.clone()) }?
+            let bell = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move bell)
+            let files = Abandoned.new()
+            assert !store.join_for(1 << 20, bell, { _ => true }, mut files, false, true, false, .Never, true) { =>
+                if (side_files("db") ?? []).len() == 3 { bell.notify_all() }
+                bell.is_set()
+            }?
+            let old = side_files("db")?
+            assert old.len() == 3 && stored(store, all)?
+            assert store.merge_with_room(1 << 20, std.sync.WaitFlag.new(), { _ => true }, false, true, false, .Never)?
+            let left = side_files("db")?
+            assert left.len() == old.len() && old.all({ name => left.contains(name) })
+            assert stored(store, all)?
+            if seed % 3 == 0 {
+                let other = std.sys.AtomicFile.create("db/1.seg", 420)?
+                defer std.sys.AtomicFile.abort(move other)
+                files.clear()
+                assert side_files("db")?.len() == 1 && std.sys.Fs.stat_os(other.temp_path())?.len == 0
+            }
+            // Otherwise the process stops before a worker acts on its notice.
+        }
+        let again = if seed % 3 == 1 { Store.open_logged("db", [])? } else { Store.open("db")? }
+        defer Store.close(move again)
+        assert side_files("db")?.is_empty() && stored(again, all)?
+    }
+}
+
 test "a join through the side file stores the same beginnings and rows as a join in memory" (seed: u64) {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let keys = ["al", "be", "ма", "pe"]
         let n = 1280u64
         let picked: Vec<str> = []
         for memory in [16u64 << 20, 1 << 20] {
-            let r = std.rand.seeded(seed)
             let dir = "db$memory"
             let store = Store.open(dir)?
             defer Store.close(move store)
             store.group_after = 0
             let rows: Vec<u64> = []
-            for half in 0..2 {
-                let batch = Batch.new()
-                for i in n * half / 2..n * (half + 1) / 2 {
-                    let k = r.below(keys.len())
-                    rows.push(k)
-                    // A literal of another beginning must never enter its extension set.
-                    let words = ["${keys[k]}${i + j * n}" for j in 0..14]
-                    let title = "${keys[(k + 1) % keys.len()]} ${std.text.join(words, " ")}"
-                    batch.put("{\"id\":$i,\"title\":\"$title\"}")
-                }
-                let _ = store.write(batch, 32 << 20)?
-            }
+            two_halves(store, seed, keys, n) { _, k, _ => rows.push(k) }?
             let before = store.snapshot()?
             defer Snapshot.close(move before)
             assert before.segments() == 2
@@ -233,5 +337,53 @@ test "a join through the side file stores the same beginnings and rows as a join
             assert !kept.is_empty() && kept.len() < keys.len()
             if picked.is_empty() { picked = move kept } else { assert kept == picked }
         }
+    }
+}
+
+/// Notes each write at some place of a file: which file, and how much.
+priv layer Handing(all: Shared<Mutex<Vec<(u64, u64)>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let file: u64 = std.sys.Fs.stat_fd(fd)?.inode
+        Shared.with_mutex(all) { mut x => x.push((file, bytes.len())) }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "the lists that all workers of a join have in memory don't become more with the workers" (seed: u64) {
+    let all: Shared<Mutex<Vec<(u64, u64)>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move all)
+    let (workers, memory, replaced) = (5 + seed % 12, 4u64 << 20, seed % 2 == 1)
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Workers(workers), Handing(all) } {
+        let r = std.rand.seeded(seed)
+        let store = Store.open("db")?
+        defer Store.close(move store)
+        // Fewer words have more rows each, but too few for a full block.
+        let words = if seed % 3 == 0 { 20000u64 } else { 2000 }
+        // With replaced documents rows lie between those of other segments, and are joined in another way.
+        for part in 0..5 {
+            let b = Batch.new()
+            for i in 0..1500 {
+                let title: Vec<str> = [if r.below(2) == 0 { "the" } else { "w${r.below(words)}" } for _ in 0..60]
+                let id: u64 = if replaced && part > 0 && r.below(3) == 0 { r.below(part * 1500) } else { part * 1500 + i }
+                b.put("{\"id\":$id,\"title\":\"the ${std.text.join(title, " ")}\"}")
+            }
+            let _ = store.write(b, 1 << 30)?
+        }
+        Shared.with_mutex(all) { mut x => x.clear() }
+        let left = 5u64
+        while left == 5 {
+            assert store.merge(memory)?
+            let s = store.snapshot()?
+            defer Snapshot.close(move s)
+            assert s.df("the") == s.len()
+            left = s.segments()
+        }
+        // A segment also has places that are filled later. Its file is still there, and the side file isn't.
+        let kept: Vec<u64> = [std.sys.Fs.stat("db/${f.name}")?.inode for f in std.sys.Fs.list("db")?]
+        let (once, writes) = (0u64, Shared.with_mutex(all) { mut x => x.clone() })
+        for (file, size) in writes { if !kept.contains(file) { once = std.num.max(once, size) } }
+        assert workers * once >= memory / 64
+        assert workers * once <= memory / 16
     }
 }
