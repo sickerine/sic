@@ -418,6 +418,7 @@ def load(a, side, source, info):
         one.result()
     if a.es:
         side.refresh()
+        ask("POST", "/docs/_flush?force=true&wait_if_ongoing=true")  # or its log of writes, up to 10 GB, stays while it merges
         side.settle()  # one segment
     elif a.engine == "sic":
         side.settle()
