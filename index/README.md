@@ -539,16 +539,15 @@ counts per field, or 4,294,967,295 values in a column ([together.blood](together
 
 ## Dictionaries
 
-In each group of 32 spellings the lengths come first, then the letters, then the list headers, as
-[dictionary.blood](dictionary.blood) describes bit by bit.
+The words are a tree, which [table.blood](../spellings/table.blood) describes bit by bit.
 
 Lists of more than 128 rows start with skips. Each skip holds the last row, the ends of the two
 blocks and a byte bounding the word's BM25 score, as described in [lists.blood](lists.blood).
 The rounded lengths and segment totals come just before the count table, as described in
 [word_stats.blood](word_stats.blood).
 
-Damage inside a group shows only when it's read or joined: if its lengths can't be right, a search finds no more
-words in that segment.
+Damage inside a node shows only when it's read or joined: if its sizes can't be right, a search finds no
+words below it.
 
 ## Space on disk
 

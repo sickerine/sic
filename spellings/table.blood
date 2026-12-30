@@ -1,0 +1,761 @@
+namespace sic.spellings
+
+// All words of a segment, sorted by their bytes, as a tree of what they begin with. Words are numbered in this order.
+//
+//   small   eight zeros, and the nodes with up to LARGE bytes below them. A node comes after everything below it and is read from its end:
+//             kids     what's below each byte that can follow: the rest of a word if it's just one, or else a node
+//             pad      a byte if the size would be odd
+//             words    how many are below each byte
+//             places   how large each kid is. If all fit, a byte: below 128 the length of a rest, or else half the size of a node;
+//                      `words` then has a byte for each node only. Or both have a u16 for each kid that counts those before it too,
+//                      places times two, with one more for a node
+//             bytes    those that can follow, sorted
+//             set      three bytes: the letters a to z below, if there are at least SET words. Rare ones share a bit
+//             count    u16, if there are 15 bytes or more
+//             head     a byte: whether a word ends here, whether u16s are used, `pad`, `set`, and in the upper half how many bytes
+//             letters  what all words below go on with, then a byte with how many, then 0. Only if there are any
+//           Between the kids of large nodes stand the headers of BLOCK words at a time, as soon as there's such a place: for each GROUP where its headers
+//           are behind all of these (u16), its rows (u40) and its positions (u40), then the headers
+//   large   the other nodes, the root last, from first to last byte: set, count (u16), whether a word ends here (u8), how many letters all words below
+//           go on with (u8), these, bytes, how many of the numbers at the end belong to the kids before each (u8), where each ends (u40, times eight,
+//           with 1 for a small node, 2 for a large one and 4 if headers stand in front), words (u40), the letters a to z below each (u32), and
+//           numbers (u40): where a large kid is, or where one with headers in front starts. The kids themselves are in `small`, one after the other,
+//           but for the large ones what they consist of. Headers in front of a large one are in front of its first kid
+//   blocks  where each of these starts, and its rows and positions (u64)
+//
+// `large` and `blocks` are the top, which should stay in memory. What the top says is checked once, the rest where it's read: a node that doesn't fill
+// its place exactly counts as an empty one, which is never written.
+//
+// The footer holds where the top starts, where the blocks are in it, the word count and the root, all u64. When the blocks
+// start at zero there are no large nodes. The root then ends at the given byte in small, just before the headers.
+const FRONT: u64 = 8
+const LARGE: u64 = 4096
+const SET: u64 = 4
+const BLOCK: u64 = 1024
+const GROUP: u64 = 64
+/// How many bytes the footer takes.
+pub const FOOTER: u64 = 32
+// What the headers of a block nearly always fit.
+const MOST_HEADERS: u64 = 4096
+/// What each kid of a large node takes there, and five more if it has a number.
+const KID: u64 = 16
+
+const ENDS: u64 = 1
+const WIDE: u64 = 2
+const PADDED: u64 = 4
+const HAS_SET: u64 = 8
+
+/// The words of a segment and where their lists are.
+@derive(Copy)
+pub struct Table {
+    b: [u8]
+    /// What should stay in memory.
+    pub top: [u8]
+    /// Where the top starts.
+    pub end: u64
+    blocks: u64
+    /// How many words there are.
+    pub count: u64
+    root: u64
+}
+
+/// Reads what [[Writer]] wrote, if it's [[sound]]. The top can be a copy, and is then what tells where everything is. Of anything else it's a table
+/// to compare the parts of, but not to look into.
+pub fn Table.new(b: [u8], top: [u8] = []) -> Table {
+    let last = if top.is_empty() { b } else { top }
+    if last.len() < FOOTER { return Table { b, top: b[b.len()..], end: b.len(), blocks: 0, count: 0, root: 0 } }
+    let at = last.len() - FOOTER
+    let end = word64(last, at)
+    Table {
+        b, top: if top.is_empty() { b[std.num.min(end, at)..] } else { top }, end, blocks: word64(last, at + 8), count: word64(last, at + 16)
+        root: word64(last, at + 24)
+    }
+}
+
+/// Whether the parts fit each other and what the top says can be followed.
+pub fn sound(b: [u8]) -> bool {
+    if b.len() < FRONT + FOOTER { return false }
+    let at = b.len() - FOOTER
+    let (end, blocks, count, root) = (word64(b, at), word64(b, at + 8), word64(b, at + 16), word64(b, at + 24))
+    if end < FRONT || end > at || blocks > at - end || count > b.len() || at - end - blocks != (count + BLOCK - 1) / BLOCK * 24 { return false }
+    let top = b[end..]
+    let before = [0u64, 0, 0]
+    for i in 0..(count + BLOCK - 1) / BLOCK {
+        for j in 0..3u64 {
+            let x = word64(top, blocks + 24 * i + 8 * j)
+            if x < before[j] || x > 1 << 48 { return false }
+            before[j] = x
+        }
+        if before[0] + places(count - i * BLOCK) >= end { return false }
+    }
+    if blocks == 0 {
+        if count == 0 { return root == FRONT && end == FRONT }
+        return count <= BLOCK && root >= FRONT + 3 && root == word64(top, 0)
+    }
+    let known: Vec<Seen> = []
+    let from = 0u64
+    while from + 8 <= blocks {
+        let .Some(x) = seen(top, blocks, from, known) else { return false }
+        known.push(x)
+        if from == root { return x.end == blocks && x.size + FRONT <= end && x.words == count }
+        from = x.end
+    }
+    false
+}
+
+// A large node: where it is and ends, what it consists of and how many words it has.
+@derive(Copy)
+priv struct Seen { at: u64, end: u64, size: u64, words: u64 }
+
+priv fn seen(top: [u8], limit: u64, at: u64, known: [Seen]) -> Option<Seen> {
+    let n = word16(top, at + 4)
+    let bytes = at + 8 + top[at + 7].to_u64()
+    let (places, end) = (bytes + 2 * n, bytes + KID * n)
+    if end > limit { return .None }
+    let (size, words) = (0u64, 0u64)
+    for k in 0..n {
+        let (place, sum) = (word40(top, places + 5 * k), word40(top, places + 5 * n + 5 * k))
+        if (k != 0 && top[bytes + k] <= top[bytes + k - 1]) || place >> 3 < size || sum <= words { return .None }
+        if place & 6 != 0 {
+            if place & 7 > 5 || place & 3 == 3 || end + 5 > limit || top[bytes + n + k].to_u64() != (end - bytes - KID * n) / 5 { return .None }
+            let number = word40(top, end)
+            end += 5
+            if place & 2 != 0 {
+                let i = known.binary_search_by({ x => x.at.cmp(number) }) catch { _ => return .None }
+                if known[i].size != (place >> 3) - size || known[i].words != sum - words { return .None }
+            } else if number < size || number > place >> 3 { return .None }
+        }
+        size = place >> 3
+        words = sum
+    }
+    .Some(Seen { at, end, size, words: words + (if top[at + 6] != 0 { 1 } else { 0 }) })
+}
+
+@inline(always)
+fn word64(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+@inline(always)
+fn word40(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) & 0xff_ffff_ffff }
+@inline(always)
+fn word16(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+
+@derive(Copy)
+enum Form { Bytes, Shorts, Large }
+
+@derive(Copy)
+struct Node {
+    form: Form
+    /// Whether a word ends here.
+    ends: bool
+    n: u64
+    bytes: u64
+    places: u64
+    words: u64
+    /// Where the first kid starts. The other places of a large node are in the top.
+    kids: u64
+    /// Letters below, or all if it isn't known.
+    set: u32
+}
+
+// 24 bits for 26 letters: y has the place of q, which goes with j, and z goes with x.
+const LETTER_BITS: [u32; 26] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 512, 131072, 262144, 524288, 1048576, 2097152,
+    4194304, 8388608, 65536, 8388608]
+
+/// The bit of a letter in a set, or 0 for other bytes.
+@inline(always)
+fn letter_bit(c: u8) -> u32 { if c >= 'a' && c <= 'z' { LETTER_BITS[(c - 'a').to_u64()] } else { 0 } }
+
+@derive(Copy)
+enum Kind { Rest, Small, Large }
+
+@derive(Copy)
+struct Kid {
+    kind: Kind
+    /// Its bytes, and for a large one what it consists of.
+    from: u64
+    to: u64
+    /// Where a large one is.
+    at: u64
+}
+
+const BELOW: u64 = 0x7f7f_7f7f_7f7f_7f7f
+const ONES: u64 = 0x0101_0101_0101_0101
+const PAIRS: u64 = 0x00ff_00ff_00ff_00ff
+
+/// The sizes of eight kids, and how many of them are nodes.
+@inline(always)
+@overflow(wrap)
+priv fn eight(x: u64) -> (u64, u64) {
+    let nodes = (x >> 7) & ONES
+    let sizes = x & BELOW
+    let twice = sizes & (nodes * 255)
+    let pairs = (sizes & PAIRS) + ((sizes >> 8) & PAIRS) + (twice & PAIRS) + ((twice >> 8) & PAIRS)
+    ((pairs * 0x0001_0001_0001_0001) >> 48, (nodes * ONES) >> 56)
+}
+
+/// The sizes of the first `n` kids together, and how many of them are nodes.
+@inline(always)
+@overflow(wrap)
+priv fn first_sizes(b: [u8], places: u64, n: u64) -> (u64, u64) {
+    let (size, nodes, at) = (0u64, 0u64, 0u64)
+    while at + 8 <= n {
+        let (a, c) = eight(word64(b, places + at))
+        size += a
+        nodes += c
+        at += 8
+    }
+    if at < n {
+        let (a, c) = eight(word64(b, places + at) & ((1u64 << (8 * (n - at))) - 1))
+        size += a
+        nodes += c
+    }
+    (size, nodes)
+}
+
+// What a node that can't be right is taken for.
+priv fn nothing() -> Node { Node { form: .Bytes, ends: false, n: 0, bytes: 0, places: 0, words: 0, kids: 0, set: 0 } }
+
+// The node that fills these bytes, three at least.
+@inline(always)
+@overflow(wrap)
+priv fn small(b: [u8], start: u64, end: u64) -> Node {
+    let head = b[end - 1].to_u64()
+    let at = end - 1
+    let n = head >> 4
+    if n == 15 {
+        at -= 2
+        n = word16(b, at)
+    }
+    let set = ~0u32
+    if head & HAS_SET != 0 {
+        at -= 3
+        set = std.bytes.load_u32_le(b, at) & 0xff_ffff
+    }
+    let bytes = at - n
+    if head & WIDE != 0 {
+        if n == 0 || start + 5 * n > at { return nothing() }
+        let places = bytes - 2 * n
+        let words = places - 2 * n
+        let kids = words - ((head & PADDED) >> 2) - (word16(b, places + 2 * n - 2) >> 1)
+        return if kids == start { Node { form: .Shorts, ends: head & ENDS != 0, n, bytes, places, words, kids, set } } else { nothing() }
+    }
+    if start + 2 * n > at { return nothing() }
+    let places = bytes - n
+    let (size, nodes) = first_sizes(b, places, n)
+    let words = places - nodes
+    let kids = words - ((head & PADDED) >> 2) - size
+    if kids == start { Node { form: .Bytes, ends: head & ENDS != 0, n, bytes, places, words, kids, set } } else { nothing() }
+}
+
+priv fn Table.large(t: Table, at: u64, kids: u64) -> Node {
+    let n = word16(t.top, at + 4)
+    let bytes = at + 8 + t.top[at + 7].to_u64()
+    let places = bytes + 2 * n
+    Node { form: .Large, ends: t.top[at + 6] != 0, n, bytes, places, words: places + 5 * n, kids, set: std.bytes.load_u32_le(t.top, at) }
+}
+
+fn Table.start(t: Table) -> Node {
+    if t.blocks != 0 { return t.large(t.root, FRONT) }
+    if t.count == 0 { return nothing() }
+    small(t.b, FRONT, t.root)
+}
+
+/// The node of a kid that isn't a rest, and the letters that all its words begin with.
+@inline(always)
+fn Table.open(t: Table, kid: Kid) -> ([u8], Node) {
+    if kid.kind is .Large { return (t.top[kid.at + 8..kid.at + 8 + t.top[kid.at + 7].to_u64()], t.large(kid.at, kid.from)) }
+    let b = t.b
+    let (from, to) = (kid.to, kid.to)
+    if kid.from + 3 > to { return (b[..0], nothing()) }
+    if b[to - 1] == 0 {
+        let n = b[to - 2].to_u64()
+        if kid.from + n + 5 > to { return (b[..0], nothing()) }
+        to -= 2
+        from = to - n
+    }
+    (b[from..to], small(b, kid.from, from))
+}
+
+/// The bytes that this node's places are in.
+@inline(always)
+fn Table.bytes_of(t: Table, x: Node) -> [u8] { if x.form is .Large { t.top } else { t.b } }
+
+@inline(always)
+@overflow(wrap)
+fn Table.kid(t: Table, x: Node, k: u64) -> Kid {
+    let b = t.bytes_of(x)
+    match x.form {
+        .Bytes => {
+            let place = b[x.places + k].to_u64()
+            let from = x.kids + first_sizes(b, x.places, k).0
+            if place < 128 { Kid { kind: .Rest, from, to: from + place, at: 0 } } else { Kid { kind: .Small, from, to: from + (place & 127) * 2, at: 0 } }
+        }
+        .Shorts => {
+            let to = word16(b, x.places + 2 * k)
+            let from = if k == 0 { 0u64 } else { word16(b, x.places + 2 * k - 2) >> 1 }
+            let end = std.num.min(x.kids + (to >> 1), x.words)
+            Kid { kind: if to & 1 == 0 { .Rest } else { .Small }, from: std.num.min(x.kids + from, end), to: end, at: 0 }
+        }
+        .Large => {
+            let to = word40(b, x.places + 5 * k)
+            let from = if k == 0 { 0u64 } else { word40(b, x.places + 5 * k - 5) >> 3 }
+            let number = if to & 6 != 0 { word40(b, x.words + 9 * x.n + 5 * b[x.bytes + x.n + k].to_u64()) } else { 0 }
+            if to & 2 != 0 { return Kid { kind: .Large, from: x.kids + from, to: x.kids + (to >> 3), at: number } }
+            if to & 4 != 0 { from = number }
+            Kid { kind: if to & 1 == 0 { .Rest } else { .Small }, from: x.kids + from, to: x.kids + (to >> 3), at: 0 }
+        }
+    }
+}
+
+/// Which letters a to z the words below a byte of a large node go on with.
+@inline(always)
+fn Node.kid_set(x: Node, b: [u8], k: u64) -> u32 {
+    if x.form is .Large { std.bytes.load_u32_le(b, x.words + 5 * x.n + 4 * k) } else { ~0u32 }
+}
+
+/// How many words are below the first `k` bytes.
+@inline
+@overflow(wrap)
+fn Node.before(x: Node, b: [u8], k: u64) -> u64 {
+    if k == 0 { return 0 }
+    match x.form {
+        .Bytes => {
+            let (_, nodes) = first_sizes(b, x.places, k)
+            let n = k - nodes
+            for i in 0..nodes { n += b[x.words + i].to_u64() }
+            n
+        }
+        .Shorts => word16(b, x.words + 2 * k - 2)
+        .Large => word40(b, x.words + 5 * k - 5)
+    }
+}
+
+/// Which of the bytes this is, or how many there are.
+@inline(always)
+@overflow(wrap)
+fn Node.among(x: Node, b: [u8], byte: u8) -> u64 {
+    let all = std.simd.u8x16.splat(byte)
+    let at = 0u64
+    while at < x.n {
+        let same = (std.simd.u8x16.load(b, x.bytes + at) == all).bitmask().to_u64()
+        if same != 0 { return std.num.min(x.n, at + same.trailing_zeros()) }
+        at += 16
+    }
+    x.n
+}
+
+/// The number of a word, if it's there.
+pub fn Table.number(t: Table, word: [u8]) -> Option<u64> {
+    let x = t.start()
+    let (i, at) = (0u64, 0u64)
+    loop {
+        if at == word.len() { return if x.ends && i < t.count { .Some(i) } else { .None } }
+        let b = t.bytes_of(x)
+        let k = x.among(b, word[at])
+        if k == x.n { return .None }
+        at += 1
+        i += x.before(b, k) + (if x.ends { 1 } else { 0 })
+        let kid = t.kid(x, k)
+        if kid.kind is .Rest { return if i < t.count && std.bytes.eq(word[at..], t.b[kid.from..kid.to]) { .Some(i) } else { .None } }
+        let (letters, below) = t.open(kid)
+        if letters.len() != 0 {
+            if !std.bytes.starts_with(word[at..], letters) { return .None }
+            at += letters.len()
+        }
+        x = below
+    }
+}
+
+/// How many words sort before this one, which doesn't have to be there.
+@overflow(wrap)
+pub fn Table.before(t: Table, word: [u8]) -> u64 {
+    let x = t.start()
+    let (i, at) = (0u64, 0u64)
+    while at < word.len() {
+        let b = t.bytes_of(x)
+        let k = 0u64
+        while k < x.n && b[x.bytes + k] < word[at] { k += 1 }
+        i += x.before(b, k) + (if x.ends { 1 } else { 0 })
+        if k == x.n || b[x.bytes + k] != word[at] { break }
+        at += 1
+        let kid = t.kid(x, k)
+        if kid.kind is .Rest {
+            if std.bytes.cmp(t.b[kid.from..kid.to], word[at..]) == .Less { i += 1 }
+            break
+        }
+        let (letters, below) = t.open(kid)
+        let same = std.bytes.common_prefix_len(letters, word[at..])
+        if same != letters.len() {
+            if at + same < word.len() && letters[same] < word[at + same] { i += x.before(b, k + 1) - x.before(b, k) }
+            break
+        }
+        at += same
+        x = below
+    }
+    std.num.min(i, t.count)
+}
+
+/// The numbers of the words that begin so: the first, and the one behind the last. And whether the first is nothing more.
+@overflow(wrap)
+pub fn Table.range(t: Table, beginning: [u8]) -> (u64, u64, bool) {
+    let x = t.start()
+    let (i, n, at, whole) = (0u64, t.count, 0u64, beginning.len() == 0 && x.ends)
+    while at < beginning.len() {
+        let b = t.bytes_of(x)
+        let k = x.among(b, beginning[at])
+        if k == x.n { return (0, 0, false) }
+        at += 1
+        let before = x.before(b, k)
+        i += before + (if x.ends { 1 } else { 0 })
+        n = x.before(b, k + 1) - before
+        let kid = t.kid(x, k)
+        let left = beginning[at..]
+        if kid.kind is .Rest {
+            let rest = t.b[kid.from..kid.to]
+            if !std.bytes.starts_with(rest, left) { return (0, 0, false) }
+            whole = rest.len() == left.len()
+            break
+        }
+        let (letters, below) = t.open(kid)
+        let same = std.num.min(letters.len(), left.len())
+        if !std.bytes.eq(letters[..same], left[..same]) { return (0, 0, false) }
+        at += same
+        whole = same == letters.len() && below.ends
+        x = below
+    }
+    if n > t.count || i > t.count - n { (0, 0, false) } else { (i, i + n, whole) }
+}
+
+/// What finding a word reads that isn't in the top, or with `beginning` finding all lists of the words that begin so. The top alone tells.
+pub fn Table.reads(t: Table, word: [u8], beginning: bool, emit: (u64, u64) -> ()) {
+    let (kid, i, n) = t.deepest(word)
+    if n == 0 { return }
+    if kid is .Some(k) { emit(k.from, k.to) }
+    for (from, to) in t.header_blocks(i, i + (if beginning || kid is .Some(_) { n } else { 1 })) { emit(from, to) }
+}
+
+/// The bytes that all words lie in that begin so, and maybe some others. The top alone tells.
+pub fn Table.span(t: Table, beginning: [u8]) -> (u64, u64) {
+    if t.blocks == 0 { return (FRONT, t.root) }
+    let x = t.start()
+    let (from, to, at) = (FRONT, t.end, 0u64)
+    while at < beginning.len() {
+        let k = x.among(t.top, beginning[at])
+        if k == x.n { return (from, from) }
+        at += 1
+        let kid = t.kid(x, k)
+        from = kid.from
+        to = kid.to
+        if !(kid.kind is .Large) { break }
+        let (letters, below) = t.open(kid)
+        at += letters.len()
+        x = below
+    }
+    (from, to)
+}
+
+// The first kid on the way to a word that isn't in the top, if there's one, and the numbers of all words that can be there: the first, and how many.
+@overflow(wrap)
+priv fn Table.deepest(t: Table, word: [u8]) -> (Option<Kid>, u64, u64) {
+    if t.blocks == 0 { return (.Some(Kid { kind: .Small, from: FRONT, to: t.root, at: 0 }), 0, t.count) }
+    let x = t.start()
+    let (i, n, at) = (0u64, t.count, 0u64)
+    while at < word.len() {
+        let k = x.among(t.top, word[at])
+        if k == x.n { return (.None, 0, 0) }
+        at += 1
+        let before = x.before(t.top, k)
+        i += before + (if x.ends { 1 } else { 0 })
+        n = x.before(t.top, k + 1) - before
+        let kid = t.kid(x, k)
+        if !(kid.kind is .Large) { return (.Some(kid), i, n) }
+        let (letters, below) = t.open(kid)
+        let same = std.num.min(letters.len(), word.len() - at)
+        if !std.bytes.eq(letters[..same], word[at..at + same]) { return (.None, 0, 0) }
+        at += same
+        x = below
+    }
+    (.None, i, n)
+}
+
+// Where the headers of these words are.
+fn Table.header_blocks(t: Table, from: u64, to: u64) -> Vec<(u64, u64)> requires from < to && to <= t.count {
+    let out: Vec<(u64, u64)> = []
+    for i in from / BLOCK..(to - 1) / BLOCK + 1 {
+        let start = word64(t.top, t.blocks + 24 * i)
+        // The nodes behind them are between it and the next.
+        out.push((start, std.num.min(t.end, start + places(t.count - i * BLOCK) + MOST_HEADERS)))
+    }
+    out
+}
+
+/// Spells words by their numbers. Each has to come after the one before.
+pub struct Speller {
+    path: Vec<Place> = []
+    /// The word it's at.
+    pub word: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// A node on the way to the word, which numbers are below it and how long a word is there.
+@derive(Copy)
+priv struct Place { node: Node, first: u64, end: u64, depth: u64 }
+
+/// Spells the word with this number. False if it can't be read.
+@overflow(wrap)
+pub fn Speller.go(mut s: Speller, t: Table, number: u64) -> bool requires number < t.count {
+    while !s.path.is_empty() && number >= s.path[s.path.len() - 1].end { s.path.truncate(s.path.len() - 1) }
+    if s.path.is_empty() { s.path.push(Place { node: t.start(), first: 0, end: t.count, depth: 0 }) }
+    loop {
+        let last = s.path.len() - 1
+        let x = s.path[last].node
+        let i = number - s.path[last].first
+        s.word.truncate(s.path[last].depth)
+        if x.ends {
+            if i == 0 { return true }
+            i -= 1
+        }
+        let b = t.bytes_of(x)
+        let (k, kid, n) = t.holding(x, mut i)
+        if k == x.n || s.word.len() >= sic.text.MAX_WORD { return false }
+        s.word.push_byte(b[x.bytes + k])
+        if kid.kind is .Rest {
+            s.word.push_bytes(t.b[kid.from..kid.to])
+            return s.word.len() <= sic.text.MAX_WORD
+        }
+        let (letters, node) = t.open(kid)
+        s.word.push_bytes(letters)
+        s.path.push(Place { node, first: number - i, end: number - i + n, depth: s.word.len() })
+    }
+}
+
+/// Which byte the word with this number goes on with, what's below it and how many words. The number is then one among these. After the last if there
+/// aren't that many.
+@inline
+@overflow(wrap)
+fn Table.holding(t: Table, x: Node, mut i: u64) -> (u64, Kid, u64) {
+    let b = t.bytes_of(x)
+    if x.form is .Bytes {
+        let (k, node, from) = (0u64, 0u64, x.kids)
+        while k < x.n {
+            let size = b[x.places + k].to_u64()
+            if size < 128 {
+                if i == 0 { return (k, Kid { kind: .Rest, from, to: from + size, at: 0 }, 1) }
+                i -= 1
+                from += size
+            } else {
+                let to = from + (size & 127) * 2
+                let n = b[x.words + node].to_u64()
+                if i < n { return (k, Kid { kind: .Small, from, to, at: 0 }, n) }
+                i -= n
+                node += 1
+                from = to
+            }
+            k += 1
+        }
+        return (k, Kid { kind: .Rest, from, to: from, at: 0 }, 0)
+    }
+    // The last byte with at most so many words in front of it.
+    let (lo, hi, before, end) = (0u64, x.n, 0u64, 0u64)
+    if x.form is .Large {
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            let words = word40(b, x.words + 5 * mid - 5)
+            if words <= i { lo = mid; before = words } else { hi = mid }
+        }
+        end = word40(b, x.words + 5 * lo)
+    } else {
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            let words = word16(b, x.words + 2 * mid - 2)
+            if words <= i { lo = mid; before = words } else { hi = mid }
+        }
+        end = word16(b, x.words + 2 * lo)
+    }
+    i -= before
+    (lo, t.kid(x, lo), end - before)
+}
+
+/// Where the rows and positions of a word are, and how many rows it has.
+@derive(Copy, Eq, Show)
+pub struct Lists {
+    pub rows: u64
+    pub positions: u64
+    pub rows_end: u64
+    pub positions_end: u64
+    pub df: u64
+    /// Whether the one row is written without its number of rows.
+    pub single: bool
+}
+
+struct Headers { at: u64 = 0, rows: u64 = 0, positions: u64 = 0 }
+
+// How many bytes say where the headers of a block are, with so many words from its first one on.
+@inline(always)
+priv fn places(words: u64) -> u64 { (std.num.min(words, BLOCK) + GROUP - 1) / GROUP * 12 }
+
+fn Table.group(t: Table, group: u64) -> Headers {
+    let block = t.blocks + group / (BLOCK / GROUP) * 24
+    let start = word64(t.top, block)
+    let entry = start + group % (BLOCK / GROUP) * 12
+    let first = group / (BLOCK / GROUP) * BLOCK
+    Headers {
+        at: start + places(t.count - first) + word16(t.b, entry), rows: word64(t.top, block + 8) + (word64(t.b, entry + 2) & 0xff_ffff_ffff)
+        positions: word64(t.top, block + 16) + (word64(t.b, entry + 4) >> 24)
+    }
+}
+
+// Too large for any file if it's damaged, but it can still be added up.
+@inline
+priv fn number(b: [u8], mut at: u64) -> u64 {
+    let (x, shift) = (0u64, 0u64)
+    while b[at] >= 128 && shift < 42 {
+        x |= (b[at] & 127).to_u64() << shift
+        shift += 7
+        at += 1
+    }
+    x |= (b[at] & 127).to_u64() << shift
+    at += 1
+    x
+}
+
+// No rows if they can't be read.
+@inline(always)
+fn Headers.next(mut h: Headers, t: Table) -> Lists {
+    let (b, rows, positions) = (t.b, h.rows, h.positions)
+    // What comes behind is longer than any header.
+    if h.at >= t.end { return Lists { rows, positions, rows_end: rows, positions_end: positions, df: 0, single: false } }
+    let code = b[h.at].to_u64()
+    if code < 128 { h.at += 1 } else { code = number(b, mut h.at) }
+    if code < 26 {
+        h.rows += code / 5 + 1
+        h.positions += code % 5 + 1
+        return Lists { rows, positions, rows_end: h.rows, positions_end: h.positions, df: 1, single: true }
+    }
+    if code & 1 != 0 {
+        let n = b[h.at].to_u64()
+        h.at += 1
+        h.rows += (n >> 4) + 1
+        h.positions += (n & 15) + 1
+    } else {
+        h.rows += number(b, mut h.at)
+        h.positions += number(b, mut h.at)
+    }
+    Lists { rows, positions, rows_end: h.rows, positions_end: h.positions, df: (code - 24) >> 1, single: false }
+}
+
+// Before the lists of this word.
+fn Table.headers_from(t: Table, number: u64) -> Headers {
+    let h = t.group(number / GROUP)
+    for _ in 0..number % GROUP { let _ = h.next(t) }
+    h
+}
+
+/// Goes through the lists of words with one number after the other.
+pub struct Listing { number: u64, headers: Headers }
+
+/// One that begins with this word.
+pub fn Table.listing(t: Table, number: u64) -> Listing requires number < t.count { Listing { number, headers: t.headers_from(number) } }
+
+/// The next lists, which have no rows if they can't be read. There must be such a word.
+@inline(always)
+pub fn Listing.next(mut l: Listing, t: Table) -> Lists requires l.number < t.count {
+    if l.number % BLOCK == 0 { l.headers = t.group(l.number / GROUP) }
+    l.number += 1
+    l.headers.next(t)
+}
+
+/// The lists of the word with this number. No rows if they can't be read.
+pub fn Table.lists(t: Table, number: u64) -> Lists requires number < t.count {
+    let h = t.headers_from(number)
+    h.next(t)
+}
+
+/// Goes through all words.
+pub struct Cursor {
+    path: Vec<Step> = []
+    /// The word it's at.
+    pub word: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Its lists.
+    pub lists: Lists = Lists { rows: 0, positions: 0, rows_end: 0, positions_end: 0, df: 0, single: false }
+    headers: Headers = Headers {}
+    /// How many words it has gone through.
+    pub seen: u64 = 0
+    /// Whether it ended because something couldn't be read.
+    pub broken: bool = false
+}
+
+@derive(Copy)
+priv struct Step { node: Node, k: u64 = 0, depth: u64 }
+
+/// One that goes to the word with this number next.
+pub fn Cursor.from(t: Table, number: u64) -> Cursor requires number <= t.count {
+    let c = Cursor {}
+    if number == 0 { return c }
+    if number < t.count { c.headers = t.headers_from(number) }
+    c.seen = number
+    // Everything up to the word before is behind it.
+    let i = number - 1
+    let x = t.start()
+    loop {
+        if x.ends {
+            if i == 0 { c.path.push(Step { node: x, depth: c.word.len() }); return c }
+            i -= 1
+        }
+        let (k, kid, _) = t.holding(x, mut i)
+        if k == x.n || c.word.len() >= sic.text.MAX_WORD { c.broken = true; return c }
+        c.path.push(Step { node: x, k: k + 1, depth: c.word.len() })
+        if kid.kind is .Rest { return c }
+        c.word.push_byte(t.bytes_of(x)[x.bytes + k])
+        let (letters, node) = t.open(kid)
+        c.word.push_bytes(letters)
+        x = node
+    }
+}
+
+/// Goes to the next word, the first one to begin with unless it's from [[Cursor.from]]. False after the last, or if the next can't be read.
+pub fn Cursor.next(mut c: Cursor, t: Table) -> bool {
+    if c.broken { return false }
+    if c.seen == t.count {
+        // More words than numbers.
+        c.broken = c.step(t)
+        return false
+    }
+    if c.seen % GROUP == 0 {
+        if c.seen == 0 { c.path.push(Step { node: t.start(), depth: 0 }) }
+        if c.seen % BLOCK == 0 { c.headers = t.group(c.seen / GROUP) }
+    }
+    c.lists = c.headers.next(t)
+    c.seen += 1
+    c.broken = c.lists.df == 0 || !c.step(t)
+    !c.broken
+}
+
+priv fn Cursor.step(mut c: Cursor, t: Table) -> bool {
+    while !c.path.is_empty() {
+        let last = c.path.len() - 1
+        let (x, k) = (c.path[last].node, c.path[last].k)
+        if k == x.n {
+            c.path.truncate(last)
+            continue
+        }
+        c.path[last].k = k + 1
+        c.word.truncate(c.path[last].depth)
+        while c.word.len() < sic.text.MAX_WORD {
+            let b = t.bytes_of(x)
+            c.word.push_byte(b[x.bytes + k])
+            let kid = t.kid(x, k)
+            if kid.kind is .Rest {
+                c.word.push_bytes(t.b[kid.from..kid.to])
+                return c.word.len() <= sic.text.MAX_WORD
+            }
+            let (letters, node) = t.open(kid)
+            c.word.push_bytes(letters)
+            if node.n == 0 { return false }
+            x = node
+            c.path.push(Step { node: x, k: if x.ends { 0 } else { 1 }, depth: c.word.len() })
+            if x.ends { return true }
+            k = 0
+        }
+        return false
+    }
+    false
+}

@@ -1,121 +1,93 @@
 namespace sic.index
 
-// Every 32nd spelling is stored whole in the heads, with the three offsets
-// where its group of 32 starts (see heads.blood). A group has three parts,
-// so that a search for typos can pass over the headers of all other words:
-//   lengths   the size of the letters, a byte, or 255 and a u16. Then a byte
-//             per spelling after the first: how many bytes it shares with the
-//             one before and how many are left, four bits each
-//   letters   what is left of each spelling, after a byte for each of its
-//             two lengths that is 15 or more
-//   headers   per spelling, how many documents have it and the sizes of its
-//             lists, or one byte with both sizes for a single occurrence
-//
-// The word section ends with its footer, seven u64: where the counts, lists,
-// positions, groups, heads and anchors start, and the number of spellings.
-const HEAD_WORDS: u64 = 32
-const WORD_FOOTER: u64 = 56
+// The words are a tree of what they begin with, see [[sic.spellings.Table]]. The word section ends with it and its own footer, four u64: where
+// the counts, lists, positions and the tree start.
+const WORD_FOOTER: u64 = 32
+/// Both footers, which tell where everything else is.
+const WORD_END: u64 = WORD_FOOTER + sic.spellings.FOOTER
 
+/// The words of a segment that's being written. They wait as they are, each behind what it shares with the one before, until it's known what
+/// comes in front of them. Then they go into the tree.
 struct Lexicon {
     initial: Beginnings = Beginnings {}
-    entries: std.bytes.Bytes = std.bytes.Bytes.new()
-    // The three parts of the last group until it's complete.
-    sizes: std.bytes.Bytes = std.bytes.Bytes.new()
-    letters: std.bytes.Bytes = std.bytes.Bytes.new()
-    headers: std.bytes.Bytes = std.bytes.Bytes.new()
-    spilled: u64 = 0
-    heads: std.bytes.Bytes = std.bytes.Bytes.new()
-    directory: std.bytes.Bytes = std.bytes.Bytes.new()
-    summaries: Vec<u32> = []
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
     previous: std.bytes.Bytes = std.bytes.Bytes.new()
+    tree: sic.spellings.Writer = sic.spellings.Writer {}
+    /// How many words and which bytes of rows and positions are in the tree.
     words: u64 = 0
+    rows: u64 = 0
+    places: u64 = 0
+    closed: bool = false
+    spilled: u64 = 0
 }
 
-// Add the last group to the entries.
-fn Lexicon.close(mut l: Lexicon) {
-    if l.headers.is_empty() { return }
-    let size = l.letters.len()
-    l.entries.push_byte(std.num.min(size, 255).to_u8())
-    if size >= 255 { l.entries.push_u16_le(size.to_u16()) }
-    l.entries.push_bytes(l.sizes)
-    l.entries.push_bytes(l.letters)
-    l.entries.push_bytes(l.headers)
-    l.sizes.clear()
-    l.letters.clear()
-    l.headers.clear()
+/// Adds a word that sorts after those before it, whose lists come right behind theirs.
+fn Lexicon.add(mut l: Lexicon, word: [u8], df: u64, size: u64, positions: u64, single: bool) {
+    let common = std.bytes.common_prefix_len(l.previous, word)
+    l.waiting.push_byte(common.to_u8())
+    l.waiting.push_byte((word.len() - common).to_u8())
+    l.waiting.push_bytes(word[common..])
+    push_var(mut l.waiting, 2 * df + if single { 1 } else { 0 })
+    push_var(mut l.waiting, size)
+    push_var(mut l.waiting, positions)
+    l.previous.truncate(common)
+    l.previous.push_bytes(word[common..])
 }
 
-priv fn Lexicon.head(mut l: Lexicon, docs: u64, places: u64) {
-    l.close()
-    l.directory.push_u64_le(l.heads.len())
-    l.directory.push_u64_le(l.spilled + l.entries.len())
-    l.directory.push_u64_le(docs)
-    l.directory.push_u64_le(places)
-}
-
-fn Lexicon.add(mut l: Lexicon, word: [u8], docs: u64, places: u64,
-    df: u64, size: u64, positions: u64, single: bool) {
-    if l.words % HEAD_WORDS == 0 {
-        l.head(docs, places)
-        l.heads.push_bytes(word)
-        l.summaries.push(7 << 26)
-    } else {
-        let n = std.num.min(word.len(), l.previous.len())
-        let i: u64 = 0
-        while i < n && l.previous.byte(i) == word[i] { i += 1 }
-        let tail = word.len() - i
-        l.sizes.push_byte(((std.num.min(i, 15) << 4) | std.num.min(tail, 15)).to_u8())
-        if i >= 15 { l.letters.push_byte(i.to_u8()) }
-        if tail >= 15 { l.letters.push_byte(tail.to_u8()) }
-        l.letters.push_bytes(word[i..])
-    }
-    let last = l.summaries.len() - 1
-    l.summaries[last] = include_word(l.summaries[last], word)
-    l.previous.clear()
-    l.previous.push_bytes(word)
-    l.words += 1
-    if single {
-        l.headers.push_byte(((size - 1) * 5 + positions - 1).to_u8())
-    } else if size <= 16 && positions <= 16 {
-        push_var(mut l.headers, 25 + 2 * df)
-        l.headers.push_byte((((size - 1) << 4) | (positions - 1)).to_u8())
-    } else {
-        push_var(mut l.headers, 24 + 2 * df)
-        push_var(mut l.headers, size)
-        push_var(mut l.headers, positions)
+// The rows and positions within a list are relative to it, so only the words have to be written again.
+fn Lexicon.append(mut l: Lexicon, other: Lexicon) {
+    let b = other.waiting.view_of()
+    let word = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < b.len() {
+        let (common, tail) = (b[at].to_u64(), b[at + 1].to_u64())
+        at += 2
+        word.truncate(common)
+        word.push_bytes(b[at..at + tail])
+        at += tail
+        let code = read_var(b, mut at)
+        let (size, positions) = (read_var(b, mut at), read_var(b, mut at))
+        l.initial.include(word, l.words, code >> 1, size)
+        l.tree.add(word, sic.spellings.Lists {
+            rows: l.rows, positions: l.places, rows_end: l.rows + size, positions_end: l.places + positions, df: code >> 1, single: code & 1 != 0
+        })
+        l.words += 1
+        l.rows += size
+        l.places += positions
     }
 }
 
-// During a large merge only the last group needs to stay resident. The
-// caller closes it before the last flush.
+/// Finishes the tree. The end of it stays in memory.
+fn Lexicon.close(mut l: Lexicon) fails { Error } {
+    if l.closed { return }
+    let own = Lexicon { waiting: std.mem.replace(mut l.waiting, std.bytes.Bytes.new()) }
+    l.append(own)
+    if !l.tree.finish() { fail Error { code: "database_size_limit_reached", message: "The spelling tree is too large for one segment." } }
+    l.closed = true
+}
+
+/// What to look words up in once it's closed, with all that was written of the tree before its top.
+fn Lexicon.table(l: Lexicon, nodes: [u8]) -> sic.spellings.Table { sic.spellings.Table.new(nodes, l.tree.top()) }
+
+// During a large merge only what isn't finished needs to stay resident. The caller closes it before the last flush.
 fn Lexicon.flush(mut l: Lexicon, file: std.sys.AtomicFile) needs { std.sys.Fs } fails { Error } {
-    file.write_all(l.entries) catch { e => fail io(e) }
-    l.spilled += l.entries.len()
-    l.entries.clear()
+    file.write_all(l.tree.ready()) catch { e => fail io(e) }
+    l.spilled += l.tree.ready().len()
+    l.tree.taken()
 }
 
-fn Lexicon.finish(mut l: Lexicon, start: u64, lengths: u64, docs: u64, positions: u64, mut out: std.bytes.Bytes) {
+fn Lexicon.finish(mut l: Lexicon, start: u64, lengths: u64, docs: u64, positions: u64, mut out: std.bytes.Bytes) fails { Error } {
     let entries = out.len() - start
-    l.close()
-    out.push_bytes(l.entries)
+    l.close()?
+    out.push_bytes(l.tree.ready())
     l.finish_spilled(lengths - start, docs - start, positions - start, entries, mut out)
 }
 
-// All offsets are relative to the word section. Its groups have already
+// All offsets are relative to the word section. The nodes have already
 // been written, possibly to a different buffer from this trailer.
-fn Lexicon.finish_spilled(mut l: Lexicon, lengths: u64, docs: u64, positions: u64, entries: u64,
-    mut out: std.bytes.Bytes) {
-    l.head(positions - docs, entries - positions)
-    let heads = entries + l.spilled + l.entries.len()
-    let start = out.len()
-    let directory = heads + l.write_heads(wide_heads(docs, positions, entries, heads), mut out)
-    out.push_u64_le(lengths)
-    out.push_u64_le(docs)
-    out.push_u64_le(positions)
-    out.push_u64_le(entries)
-    out.push_u64_le(heads)
-    out.push_u64_le(directory)
-    out.push_u64_le(l.words)
+fn Lexicon.finish_spilled(l: Lexicon, lengths: u64, docs: u64, positions: u64, entries: u64, mut out: std.bytes.Bytes) {
+    out.push_bytes(l.tree.top())
+    for x in [lengths, docs, positions, entries] { out.push_u64_le(x) }
 }
 
 struct Dictionary {
@@ -124,36 +96,32 @@ struct Dictionary {
     docs: u64
     positions: u64
     entries: u64
-    heads: u64
-    directory: u64
     count: u64
-    anchors: [u8]
-    wide: bool
+    words: sic.spellings.Table
 }
 
 @inline
-fn dictionary(b: [u8], anchors: [u8] = []) -> Dictionary {
+fn dictionary(b: [u8], top: [u8] = []) -> Dictionary {
     let at = b.len() - WORD_FOOTER
-    let docs = std.bytes.load_u64_le(b, at + 8)
-    let positions = std.bytes.load_u64_le(b, at + 16)
     let entries = std.bytes.load_u64_le(b, at + 24)
-    let heads = std.bytes.load_u64_le(b, at + 32)
-    let directory = std.bytes.load_u64_le(b, at + 40)
+    let words = sic.spellings.Table.new(b[std.num.min(entries, at)..at], top)
     Dictionary {
-        bytes: b, lengths: std.bytes.load_u64_le(b, at), docs, positions, entries, heads, directory
-        anchors: if anchors.is_empty() && directory <= at { b[directory..at] } else { anchors }
-        wide: wide_heads(docs, positions, entries, heads)
-        count: std.bytes.load_u64_le(b, at + 48)
+        bytes: b, lengths: std.bytes.load_u64_le(b, at), docs: std.bytes.load_u64_le(b, at + 8), positions: std.bytes.load_u64_le(b, at + 16), entries
+        count: words.count, words
     }
 }
 
+/// Where the top of the tree starts, which is behind the section if that can't be.
+fn Dictionary.top(d: Dictionary) -> u64 {
+    if d.entries > d.bytes.len() || d.words.end > d.bytes.len() - d.entries { d.bytes.len() } else { d.entries + d.words.end }
+}
+
 fn check_words(bytes: [u8], rows: u32) -> Option<sic.documents.Lengths> fails { Error } {
-    if bytes.len() < WORD_FOOTER + 24 { fail damaged("word section") }
+    if bytes.len() < WORD_END + 24 { fail damaged("word section") }
     let d = dictionary(bytes)
     let end = bytes.len() - WORD_FOOTER
-    if d.lengths > d.docs || d.docs > d.positions || d.positions > d.entries ||
-       d.entries > d.heads || d.heads > d.directory || d.directory > end - 16 ||
-       d.count > d.entries - d.positions || d.docs - d.lengths < 8 || !d.valid_anchors() {
+    if d.lengths > d.docs || d.docs > d.positions || d.positions > d.entries || d.entries > end ||
+       d.docs - d.lengths < 8 || !sic.spellings.sound(bytes[d.entries..end]) || d.count > d.entries - d.positions {
         fail damaged("word offsets")
     }
     check_prefixes(d, rows)?
@@ -166,7 +134,7 @@ fn check_words(bytes: [u8], rows: u32) -> Option<sic.documents.Lengths> fails { 
 }
 
 @inline
-fn Segment.dictionary(s: Segment) -> Dictionary { dictionary(s.words(), s.anchors) }
+fn Segment.dictionary(s: Segment) -> Dictionary { dictionary(s.words(), s.top) }
 
 @derive(Copy)
 struct List {
@@ -181,389 +149,122 @@ struct List {
     reckoned: u8 = 0
 }
 
-// Walks through the spellings. The header of a list is read when it's asked
-// for. If a group can't be right, the walk ends there and says it's broken.
+/// A list as its header says, and where its rows and positions end. Nothing of the list itself was read.
+@derive(Copy)
+struct Header { list: List, docs: u64, places: u64 }
+
+// None if the list isn't within its parts of the section.
+@inline(always)
+fn Dictionary.header(d: Dictionary, x: sic.spellings.Lists) -> Option<Header> {
+    if x.df == 0 || x.rows_end > d.positions - d.docs || x.positions_end > d.entries - d.positions { return .None }
+    let list = List { docs: d.docs + x.rows, places: d.positions + x.positions, df: x.df, single: x.single }
+    let (size, places) = (x.rows_end - x.rows, x.positions_end - x.positions)
+    if x.df > POSTING_BLOCK {
+        if x.df > size * POSTING_BLOCK { return .None }
+        list.reckoned = skip_bytes(size, places, list.blocks()).to_u8()
+        list.docs += 1
+        if 1 + list.skips() + list.blocks() > size { return .None }
+    }
+    .Some(Header { list, docs: d.docs + x.rows_end, places: d.positions + x.positions_end })
+}
+
+/// The list with its skips.
+@inline
+fn Header.read(h: Header, d: Dictionary) -> Option<List> {
+    let list = h.list
+    if list.open(d.bytes) { .Some(list) } else { .None }
+}
+
+/// What's known of a word's list without reading any of it.
+fn Dictionary.listed(d: Dictionary, word: [u8]) -> Option<Header> {
+    let .Some(i) = d.words.number(word) else { return .None }
+    d.header(d.words.lists(i))
+}
+
+fn Dictionary.find(d: Dictionary, word: [u8]) -> Option<List> {
+    let .Some(h) = d.listed(word) else { return .None }
+    .Some(h.list)
+}
+
+/// Goes through words in their order. If one can't be read, it ends there and says it's broken.
 struct Spelling {
-    i: u64 = 0
-    word: std.bytes.Bytes = std.bytes.Bytes.new()
+    words: sic.spellings.Cursor = sic.spellings.Cursor {}
+    end: u64 = std.u64.MAX
+    header: Header = Header { list: List { docs: 0, places: 0, df: 0, single: false }, docs: 0, places: 0 }
     broken: bool = false
-    // The next lengths, and the letters up to where they end.
-    size: u64 = 0
-    letters: u64 = 0
-    end: u64 = 0
-    // The next header, the spelling it belongs to and where its lists start.
-    at: u64 = 0
-    listed: u64 = 0
-    docs: u64 = 0
-    places: u64 = 0
-    list: List = List { docs: 0, places: 0, df: 0, single: false }
 }
 
-// Sizes too large for any file, or too small for the rows, leave the lists
-// past their end, where sound finds it, but can't overflow.
-@inline(always)
-fn Spelling.read_list(mut r: Spelling, bytes: [u8]) {
-    let code = bytes[r.at].to_u64()
-    if code < 128 { r.at += 1 } else { code = read_var(bytes, mut r.at) }
-    r.listed += 1
-    r.list = List { docs: r.docs, places: r.places, df: 1, single: code < 26 }
-    if code < 26 {
-        r.docs += code / 5 + 1
-        r.places += code % 5 + 1
-        return
-    }
-    r.list.df = (code - 24) >> 1
-    if code & 1 != 0 {
-        let n = bytes[r.at].to_u64()
-        r.at += 1
-        r.docs += (n >> 4) + 1
-        r.places += (n & 15) + 1
-    } else {
-        r.docs += std.num.min(read_var(bytes, mut r.at), 1 << 48)
-        r.places += std.num.min(read_var(bytes, mut r.at), 1 << 48)
-    }
-    if r.list.df > POSTING_BLOCK {
-        // Even a full block of rows takes a byte.
-        if r.list.df > (r.docs - r.list.docs) * POSTING_BLOCK { r.docs += 1 << 48 }
-        r.list.reckoned = skip_bytes(r.docs - r.list.docs, r.places - r.list.places, r.list.blocks()).to_u8()
-        // Behind the byte that has their form.
-        r.list.docs += 1
-    }
+/// From the first word on that doesn't sort before this one.
+fn Dictionary.from(d: Dictionary, word: [u8]) -> Spelling {
+    Spelling { words: sic.spellings.Cursor.from(d.words, d.words.before(word)), end: d.count }
 }
 
-// Whether the header and the list are within their parts of the section, and the skips and a byte for each block within the list.
-@inline(always)
-@overflow(wrap)
-priv fn Spelling.sound(r: Spelling, d: Dictionary) -> bool {
-    ((d.heads - r.at) | (d.positions - r.docs) | (d.entries - r.places)) >> 63 == 0 &&
-        (r.list.reckoned == 0 || r.list.docs + r.list.skips() + r.list.blocks() <= r.docs)
-}
-
-// Reads what's known of the spelling's list, and nothing of the list itself, whose page may be on the disk.
-@inline
-fn Spelling.header(mut r: Spelling, d: Dictionary) -> bool {
-    while r.listed <= r.i && r.at < d.heads { r.read_list(d.bytes) }
-    if r.listed > r.i && r.sound(d) { return true }
-    r.stop(d)
-    false
-}
-
-// The same for whoever goes through the whole list right away.
-@inline
-fn Spelling.read(mut r: Spelling, d: Dictionary) -> bool {
-    if !r.header(d) { return false }
-    if r.list.open(d.bytes) { return true }
-    r.stop(d)
-    false
-}
-
-priv fn Spelling.stop(mut r: Spelling, d: Dictionary) {
-    r.i = d.count
-    r.broken = true
-}
-
-// Start on a group of n spellings, with r.at at its first byte.
-@inline
-fn Spelling.open(mut r: Spelling, b: [u8], n: u64, limit: u64) {
-    let size = b[r.at].to_u64()
-    r.size = r.at + 1
-    if size == 255 {
-        size = std.bytes.load_u16_le(b, r.size).to_u64()
-        r.size += 2
-    }
-    r.letters = r.size + n - 1
-    r.end = r.letters + size
-    r.at = r.end
-    // No spelling can follow the head, and no header be read.
-    if r.end >= limit { r.end = 0; r.at = limit }
+/// Through all that begin so.
+fn Dictionary.with(d: Dictionary, beginning: [u8]) -> Spelling {
+    let (first, end, _) = d.words.range(beginning)
+    Spelling { words: sic.spellings.Cursor.from(d.words, first), end }
 }
 
 @inline
-priv fn Spelling.enter(mut r: Spelling, d: Dictionary, block: u64) {
-    r.i = block * HEAD_WORDS
-    let offsets = d.offsets(block)
-    r.at = offsets[0]
-    r.listed = r.i
-    r.docs = offsets[1]
-    r.places = offsets[2]
-    r.open(d.bytes, std.num.min(HEAD_WORDS, d.count - r.i), d.heads)
+fn Spelling.next(mut r: Spelling, d: Dictionary) -> bool {
+    if r.broken || (r.words.seen >= r.end && r.end < d.count) { return false }
+    if !r.words.next(d.words) { r.broken = r.words.broken; return false }
+    let .Some(h) = d.header(r.words.lists) else { r.broken = true; return false }
+    r.header = h
+    true
 }
 
-// Go to the next spelling of the group: how many bytes it shares with the one
-// before, and how many more it has, which end at r.letters if it's spelled.
-@inline(always)
-priv fn Spelling.advance(mut r: Spelling, b: [u8]) -> (u64, u64) {
-    let code = b[r.size].to_u64()
-    r.size += 1
-    let common = code >> 4
-    let tail = code & 15
-    if common == 15 || tail == 15 {
-        if r.letters + 2 > r.end { return (0, 0) }
-        if common == 15 { common = b[r.letters].to_u64(); r.letters += 1 }
-        if tail == 15 { tail = b[r.letters].to_u64(); r.letters += 1 }
-        if common + tail > sic.text.MAX_WORD { return (0, 0) }
-    }
-    r.letters += tail
-    (common, tail)
-}
+fn Spelling.word(r: Spelling) -> [u8] { r.words.word }
 
-// Whether the letters can be read. No spelling adds none to the one before.
-@inline(always)
-priv fn Spelling.spelled(r: Spelling, tail: u64) -> bool { tail != 0 && r.letters <= r.end }
-
+/// The list of the word it's at, with its skips.
 @inline
-priv fn Spelling.replace(mut r: Spelling, b: [u8], common: u64, tail: u64) {
-    r.word.truncate(common)
-    r.word.push_bytes(b[r.letters - tail..r.letters])
+fn Spelling.read(mut r: Spelling, d: Dictionary) -> Option<List> {
+    let list = r.header.read(d)
+    r.broken = r.broken || list is .None
+    list
 }
 
-priv fn Spelling.restart(mut r: Spelling, d: Dictionary, block: u64) {
-    r.enter(d, block)
-    r.word.clear()
-    r.word.push_bytes(d.head(block))
-}
-
-fn Spelling.next(mut r: Spelling, d: Dictionary) {
-    r.i += 1
-    if r.i >= d.count { return }
-    if r.i % HEAD_WORDS == 0 {
-        r.restart(d, r.i / HEAD_WORDS)
-        return
-    }
-    let (common, tail) = r.advance(d.bytes)
-    if !r.spelled(tail) { r.stop(d); return }
-    r.replace(d.bytes, common, tail)
-}
-
-// Once inside a prefix, the shared length decides when to stop. No need to
-// rebuild the spelling for the next list, even across a run of short tails.
-// `emit` also gets where the list ends, and says whether to go on.
-fn Dictionary.prefix_headers(d: Dictionary, word: [u8], emit: (List, u64, bool) -> bool) {
-    let r = Spelling {}
-    r.seek(d, word)
-    if r.i >= d.count || !std.bytes.starts_with(r.word, word) { return }
-    if !r.header(d) || !emit(r.list, r.docs, r.word.len() == word.len()) { return }
-    while r.i + 1 < d.count {
-        r.i += 1
-        if r.i % HEAD_WORDS == 0 {
-            let block = r.i / HEAD_WORDS
-            if !std.bytes.starts_with(d.head(block), word) { return }
-            r.enter(d, block)
-        } else if word.len() <= 15 {
-            // The letters aren't needed.
-            if (d.bytes[r.size].to_u64() >> 4) < word.len() { return }
-            r.size += 1
-        } else {
-            let (common, _) = r.advance(d.bytes)
-            if common < word.len() { return }
-        }
-        r.read_list(d.bytes)
-        if !r.sound(d) || !emit(r.list, r.docs, false) { return }
+// The headers of all words that begin so, without their letters.
+// `emit` also gets whether it's the beginning itself, and says whether to go on. The lists aren't read, so their skips are still to be found.
+fn Dictionary.prefix_headers(d: Dictionary, word: [u8], emit: (Header, bool) -> bool) {
+    let (first, end, whole) = d.words.range(word)
+    if first == end { return }
+    let listing = d.words.listing(first)
+    for i in first..end {
+        let .Some(h) = d.header(listing.next(d.words)) else { return }
+        if !emit(h, whole && i == first) { return }
     }
 }
 
 fn Dictionary.prefix_lists(d: Dictionary, word: [u8], emit: (List, bool) -> ()) {
-    d.prefix_headers(word) { list, _, same => emit(list, same); true }
-}
-
-// The directory gives the spelling, list and position ranges for the same
-// blocks. Single-letter prefixes use their own summaries.
-fn Dictionary.blocks_for(d: Dictionary, word: [u8], prefix: bool) -> (u64, u64) {
-    let first = d.floor(word)
-    let last = if prefix && !one_letter(word) { d.floor(word, true) } else { first }
-    (first, last + 1)
-}
-
-// Where the words that begin so are, and the heads of their blocks. Going through them reads both. There has to be a word.
-fn Dictionary.words_with(d: Dictionary, word: [u8]) -> Vec<(u64, u64)> {
-    let (first, last) = (d.floor(word), d.floor(word, true))
-    [(d.offsets(first)[0], d.offsets(last + 1)[0]), (d.bounds(first).0, d.bounds(last).1)]
-}
-
-fn Spelling.seek(mut r: Spelling, d: Dictionary, word: [u8]) {
-    if d.count == 0 { r.i = 0; return }
-    r.restart(d, if word.len() == 0 { 0u64 } else { d.floor(word) })
-    while r.i < d.count && std.bytes.cmp(r.word, word) == .Less { r.next(d) }
+    d.prefix_headers(word) { h, same => emit(h.list, same); true }
 }
 
 /// Where the rows and the positions of the words from this one on start in the section.
-fn Dictionary.lists_from(d: Dictionary, word: [u8]) -> (u64, u64) {
-    let r = Spelling {}
-    r.seek(d, word)
-    if r.i < d.count && r.header(d) { (r.list.docs, r.list.places) } else { (d.positions, d.entries) }
+fn Dictionary.lists_from(d: Dictionary, word: [u8]) -> (u64, u64) { d.lists_of(d.words.before(word)) }
+
+/// The same by the word's number, or where the lists end.
+fn Dictionary.lists_of(d: Dictionary, number: u64) -> (u64, u64) {
+    if number < d.count && d.header(d.words.lists(number)) is .Some(h) { (h.list.docs, h.list.places) } else { (d.positions, d.entries) }
 }
 
-// How many rows a word has and the place of its list, without reading any of the list.
-fn Dictionary.listed(d: Dictionary, word: [u8]) -> Option<(u64, u64)> {
-    let r = Spelling {}
-    r.seek(d, word)
-    if r.i < d.count && std.bytes.eq(r.word, word) && r.header(d) { .Some((r.list.df, r.list.docs)) } else { .None }
-}
-
-/// About how many words begin so, and how many bytes the rows in their lists take, without going through them. No letter's own words.
+/// How many words begin so, and how many bytes the rows in their lists take, without going through them.
 fn Dictionary.beginning(d: Dictionary, word: [u8]) -> (u64, u64) {
-    if d.count == 0 || word.len() == 0 || word[word.len() - 1] == 255 { return (0, 0) }
-    let next = word.to_vec()
-    next[word.len() - 1] += 1
-    let (first, last) = d.blocks_for(word, true)
-    let (from, _) = d.lists_from(word)
-    let (to, _) = d.lists_from(next)
-    ((last - first) * HEAD_WORDS, to.saturating_sub(from))
+    let (first, end, _) = d.words.range(word)
+    if first == end { return (0, 0) }
+    (end - first, d.lists_of(end).0.saturating_sub(d.lists_of(first).0))
 }
 
-fn Dictionary.find(d: Dictionary, word: [u8]) -> Option<List> {
-    if d.count == 0 { return .None }
-    let block = d.floor(word)
-    let r = Spelling {}
-    r.enter(d, block)
-    let equal: u64 = 0
-    let suffix = d.head(block)
-    let last = std.num.min(d.count, r.i + HEAD_WORDS) - 1
-    loop {
-        let j: u64 = 0
-        while j < suffix.len() && equal < word.len() && suffix[j] == word[equal] {
-            j += 1
-            equal += 1
-        }
-        if j == suffix.len() {
-            if equal == word.len() { return if r.header(d) { .Some(r.list) } else { .None } }
-        } else if equal == word.len() || suffix[j] > word[equal] { return .None }
-        loop {
-            if r.i == last { return .None }
-            r.i += 1
-            let (common, tail) = r.advance(d.bytes)
-            // A sorted suffix can only repair the first different byte.
-            if common < equal { return .None }
-            if common == equal {
-                if !r.spelled(tail) { return .None }
-                suffix = d.bytes[r.letters - tail..r.letters]
-                break
-            }
-        }
-    }
+/// Where in the section a look-up of this word reads, or with `beginning` one of all words that begin so.
+fn Dictionary.reads(d: Dictionary, word: [u8], beginning: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    d.words.reads(word, beginning) { from, to => out.push((d.entries + from, d.entries + to)) }
+    out
 }
 
 fn Segment.sample_word(s: Segment, i: u64, n: u64) -> std.bytes.Bytes requires i < n && n <= END_DOC {
     let d = s.dictionary()
-    let r = Spelling {}
-    if d.count != 0 {
-        let ordinal = (d.count / n) * i + ((d.count % n) * i) / n
-        r.restart(d, ordinal / HEAD_WORDS)
-        while r.i < ordinal { r.next(d) }
-    }
+    let r = sic.spellings.Speller {}
+    if d.count != 0 { let _ = r.go(d.words, (d.count / n) * i + ((d.count % n) * i) / n) }
     r.word
-}
-
-// Eight length pairs fit in one load. Stop on a wide pair or any
-// prefix short enough for the word to have left the rejected run.
-@inline(always)
-@overflow(wrap)
-priv fn Spelling.jump(mut r: Spelling, b: [u8], need: u64) {
-    let small = 0x0f0f0f0f0f0f0f0fu64
-    let ones = 0x0101010101010101u64
-    let marks = 0x1010101010101010u64
-    let lengths = std.bytes.load_u64_le(b, r.size)
-    let common = (lengths >> 4) & small
-    let tails = lengths & small
-    // Bit four of each byte flags a short prefix, a 15 or an empty tail.
-    let stop = (~(common + (16 - need) * ones) | (common + ones) | (tails + ones) | ~(tails + small)) & marks
-    let n = stop.trailing_zeros() >> 3
-    let bits = if n == 8 { tails } else { tails & ((1u64 << (8 * n)) - 1) }
-    r.i += n
-    r.size += n
-    // The top byte sums the tails. Even 8 * 14 fits without a carry.
-    r.letters += (bits * ones) >> 56
-}
-
-// Discard the run under the rejected prefix. Return the shared length
-// and the length of the next candidate in word.
-@inline(always)
-fn Spelling.reject(mut r: Spelling, d: Dictionary, skip: u64, until: u8, test_word: SpellingTest, mut word: Vec<u8>) -> (u64, u64) {
-    let block = r.i / HEAD_WORDS
-    let end = std.num.min(d.count, (block + 1) * HEAD_WORDS)
-    if skip != 0 && end < d.count &&
-        (r.i + 1 == end || d.bytes[r.size].to_u64() >> 4 >= std.num.min(skip, 15)) &&
-        before_letter(d.head(block + 1), word[..skip], until) {
-        // The last block might also have words beyond the prefix.
-        let last = d.last_before(block + 1, word[..skip], until)
-        end = std.num.min(d.count, (last + 1) * HEAD_WORDS)
-        if test_word.allows(d, last) { r.enter(d, last) }
-        else { r.i = end - 1 }
-    }
-    let need = if until == 0 { skip } else { skip + 1 }
-    while r.i + 1 < end {
-        if need != 0 && need < 16 && r.i + 8 < end && d.bytes[r.size].to_u64() >> 4 >= need {
-            r.jump(d.bytes, need)
-            if r.i + 1 == end { break }
-        }
-        r.i += 1
-        let (common, tail) = r.advance(d.bytes)
-        if skip != 0 && common > skip { continue }
-        if !r.spelled(tail) { r.stop(d); return (0, 0) }
-        if skip != 0 && common == skip && (until == 0 || d.bytes[r.letters - tail] < until) { continue }
-        word.copy_from_slice(common, d.bytes, r.letters - tail, tail)
-        return (common, common + tail)
-    }
-    block = if end < d.count { test_word.next(d, end / HEAD_WORDS, d.blocks()) } else { d.blocks() }
-    if block == d.blocks() || (test_word.edits == 1 && d.head(block)[0] > test_word.first) {
-        r.i = d.count
-        return (0, 0)
-    }
-    r.enter(d, block)
-    let head = d.head(block)
-    word.copy_from_slice(0, head, 0, head.len())
-    (0, head.len())
-}
-
-@inline(always)
-priv fn before_letter(word: [u8], prefix: [u8], until: u8) -> bool {
-    std.bytes.starts_with(word, prefix) && (until == 0 || word.len() == prefix.len() || word[prefix.len()] < until)
-}
-
-// The end of a rejected prefix is usually nearby. Only enter the last
-// block whose head matches, and only rebuild the first spelling beyond it.
-fn Dictionary.last_before(d: Dictionary, block: u64, prefix: [u8], until: u8) -> u64 {
-    let blocks = d.blocks()
-    let lo = block
-    let step = 1u64
-    while lo + step < blocks && before_letter(d.head(lo + step), prefix, until) {
-        lo += step
-        step *= 2
-    }
-    let hi = std.num.min(lo + step, blocks)
-    while lo + 1 < hi {
-        let mid = (lo + hi) >> 1
-        if before_letter(d.head(mid), prefix, until) { lo = mid } else { hi = mid }
-    }
-    lo
-}
-
-// Unaligned range boundaries only require re-encoding the spelling table.
-// Postings within a list use relative offsets and are copied as they stand.
-fn Lexicon.append(mut l: Lexicon, mut other: Lexicon, docs: u64, places: u64) {
-    other.close()
-    let r = Spelling {}
-    let from = 0u64
-    while from < other.words {
-        let entry = from / HEAD_WORDS * 32
-        let n = std.num.min(HEAD_WORDS, other.words - from)
-        let end = if from + n < other.words { std.bytes.load_u64_le(other.directory, entry + 32) } else { other.heads.len() }
-        r.word.clear()
-        r.word.push_bytes(other.heads.view_of()[std.bytes.load_u64_le(other.directory, entry)..end])
-        r.at = std.bytes.load_u64_le(other.directory, entry + 8)
-        r.open(other.entries, n, other.entries.len())
-        for j in 0..n {
-            if j != 0 {
-                let (common, tail) = r.advance(other.entries)
-                r.replace(other.entries, common, tail)
-            }
-            let start = r.docs
-            r.read_list(other.entries)
-            let bytes = r.docs - start
-            l.initial.include(r.word, l.words, r.list.df, bytes)
-            l.add(r.word, docs + start, places + r.list.places, r.list.df, bytes,
-                r.places - r.list.places, r.list.single)
-        }
-        from += n
-    }
 }
