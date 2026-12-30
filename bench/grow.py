@@ -92,7 +92,10 @@ class Run:
         self.state = {"documents": 0, "seconds": 0, "cpu_seconds": 0, "crashes": 0, "most": {}, "sessions": [], "marks": [], "results": []}
         if os.path.exists(self.file):
             with open(self.file) as f:
-                self.state = json.load(f)
+                try:
+                    self.state = json.load(f)
+                except ValueError:
+                    raise SystemExit(f"{self.file} is damaged, so nobody knows what was loaded: begin in a new folder")
         self.lock, self.over, self.high = threading.Lock(), threading.Event(), {}
         self.thread = None
 
