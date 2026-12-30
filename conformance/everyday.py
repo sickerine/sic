@@ -30,7 +30,9 @@ HEADERS = ("content-type", "access-control-allow-origin", "access-control-allow-
 
 def clean(value):
     if isinstance(value, dict):
-        return {k: ("a time" if v is not None else None) if k in TIMES else clean(v) for k, v in value.items() if k not in HIDDEN and k not in ABSENT}
+        # What documents say may have any name.
+        return {k: v if k in ("hits", "facetDistribution", "facetStats", "facetsByIndex", "fieldDistribution") else ("a time" if v is not None else None) if k in TIMES else clean(v)
+                for k, v in value.items() if k not in HIDDEN and k not in ABSENT}
     return [clean(v) for v in value] if isinstance(value, list) else value
 
 
@@ -67,7 +69,8 @@ class Server:
             text = json.loads(text)
         except ValueError:
             text = text.decode(errors="replace")
-        return answer.status, {name: answer.getheader(name) for name in HEADERS if answer.getheader(name)}, text
+        # Meilisearch puts lists in headers in any order, another one after each start.
+        return answer.status, {name: ", ".join(sorted(re.split(", *", answer.getheader(name)), key=str.lower)) for name in HEADERS if answer.getheader(name)}, text
 
     def wait(self, uid):
         until = time.monotonic() + 120
@@ -86,7 +89,7 @@ class Part:
         self.folder = Path(tempfile.mkdtemp())
         self.binaries = [options.meilisearch, options.meilisearch, options.sic]
         self.servers = [Server(b, f"{self.folder}/{n}", key=key) for n, b in zip(("a", "b", "sic"), self.binaries)]
-        self.count, self.found = collections.Counter(), []
+        self.count, self.found, self.steps = collections.Counter(), [], []
 
     def ask(self, method, path, body=None, **more):
         """Compares one answer and gives Meilisearch's."""
@@ -94,8 +97,18 @@ class Part:
         get = lambda s: [clean(x) for x in s.send(method, path, body, **more)]
         real, ours = get(a), get(sic)
         self.count["asked"] += 1
+        self.note(real)
         self.judge(real, ours, lambda: (get(b), get(a)), {"method": method, "path": path, "body": body, **{k: str(v) for k, v in more.items()}})
         return real[2]
+
+    def note(self, real):
+        """Counts what Meilisearch answers, since servers that both find nothing or refuse everything agree too."""
+        status, body = real[0], real[2]
+        if status >= 400:
+            self.count[f"refused with {status}"] += 1
+        elif isinstance(body, dict):
+            hits = [*body.get("hits", []), *(h for x in body.get("results", []) if isinstance(x, dict) for h in x.get("hits", []))]
+            self.count["with hits"] += bool(hits)
 
     def judge(self, real, ours, again, about):
         if isinstance(real, list):
@@ -116,8 +129,9 @@ class Part:
         self.count[kind] += 1
         self.found.append({"part": self.name, "kind": kind, "asked": about, "differ": [[at, str(x)[:300], str(y)[:300]] for at, x, y in differ[:12]], "places": len(differ), "real": str(real)[:6000], "sic": str(ours)[:6000]})
 
-    def write(self, method, path, body=None, wait=True, **more):
-        """Sends a write to all, and compares the task it becomes. Without wait only its number counts."""
+    def write(self, method, path, body=None, wait=True, sure=False, **more):
+        """Sends a write to all, and compares the task it becomes. Without wait only its number counts. If it's sure, Meilisearch has to do it."""
+        self.steps.append((method, path, body, more))
         answers = [s.send(method, path, body, **more) for s in self.servers]
         if wait and all(isinstance(a[2], dict) and "taskUid" in a[2] for a in answers):
             tasks = [clean(s.wait(a[2]["taskUid"])) for s, a in zip(self.servers, answers)]
@@ -125,6 +139,10 @@ class Part:
             tasks = [None] * 3
         real, other, ours = [[a[0], clean(a[1]), clean(a[2]), t] for a, t in zip(answers, tasks)]
         self.count["written"] += 1
+        if tasks[0]:
+            self.count[f"tasks {tasks[0]['status']}"] += 1
+        if sure and (not tasks[0] or tasks[0]["status"] != "succeeded"):
+            raise SystemExit(f"{self.name}: Meilisearch didn't do {method} {path}: {str(real)[:600]}")
         self.judge(real, ours, lambda: (other,), {"method": method, "path": path, "body": str(body)[:1500], **{k: str(v) for k, v in more.items()}})
         return answers[0][2]
 
@@ -147,6 +165,9 @@ class Part:
 
     def end(self):
         for s in self.servers:
+            if broken := s.engine.log().count("\n  #0 "):
+                self.count[f"BREAKDOWNS of {s.binary.name}"] += broken
+                print(s.engine.breakdown()[-5000:], flush=True)
             s.engine.stop()
         shutil.rmtree(self.folder, ignore_errors=True)
 
@@ -277,7 +298,7 @@ def languages(options):
     r.shuffle(documents)
     print("languages:", {k: len(v) for k, v in kept.items()}, flush=True)
     for i in range(0, len(documents), 1000):
-        p.write("POST", "/indexes/world/documents", documents[i:i + 1000])
+        p.write("POST", "/indexes/world/documents", documents[i:i + 1000], sure=True)
     for language, some in kept.items():
         for _ in range(min(200, 20 * len(some))):
             d = r.choice(some)
@@ -306,7 +327,7 @@ def shop(options):
     products = [product(i, r) for i in range(4000)]
     p.write("PATCH", "/indexes/shop/settings", SHOP)
     for i in range(0, len(products), 1000):
-        p.write("POST", "/indexes/shop/documents", products[i:i + 1000])
+        p.write("POST", "/indexes/shop/documents", products[i:i + 1000], sure=True)
     # Another way round: everything as it comes, and the settings when the shop finds that it needs them.
     p.write("POST", "/indexes/late/documents", products[:2000])
     p.write("PUT", "/indexes/late/settings/filterable-attributes", ["brand", "color", "price", "tags", "rating", "categories", "variants", "available", "stock", "sale_price", "_geo"])
@@ -339,7 +360,7 @@ def papers(options):
     p = Part(options, "papers")
     r, some = p.r, works(options, 2500)
     for i in range(0, len(some), 500):
-        p.write("POST", "/indexes/papers/documents", some[i:i + 500])
+        p.write("POST", "/indexes/papers/documents?primaryKey=id", some[i:i + 500], sure=True)
 
     def look(n, more):
         for _ in range(n):
@@ -370,13 +391,13 @@ def fill(p, options):
     people = list({a["author"]["id"].rsplit("/", 1)[-1]: {"key": a["author"]["id"].rsplit("/", 1)[-1], "name": a["author"]["display_name"], "country": (a.get("countries") or [None])[0]} for w in works(options, 1500) for a in w.get("authorships") or [] if (a.get("author") or {}).get("id")}.values())[:4000]
     help_ = [{"slug": f"page-{i}", "title": f"How do I return {t}?", "body": f"Send your {t} back within {i + 7} days. The {b} warranty lasts {i % 5 + 1} years."} for i, (t, b) in enumerate(itertools.product(THINGS, BRANDS[:8]))]
     p.write("PATCH", "/indexes/shop/settings", SHOP)
-    p.write("POST", "/indexes/shop/documents", products)
+    p.write("POST", "/indexes/shop/documents", products, sure=True)
     p.write("POST", "/indexes", {"uid": "articles", "primaryKey": "id"})
     p.write("PATCH", "/indexes/articles/settings", {"filterableAttributes": ["year", "kind", "language"], "sortableAttributes": ["year"]})
-    p.write("POST", "/indexes/articles/documents", some)
-    p.write("POST", "/indexes/people/documents?primaryKey=key", people)
+    p.write("POST", "/indexes/articles/documents", some, sure=True)
+    p.write("POST", "/indexes/people/documents?primaryKey=key", people, sure=True)
     p.write("PATCH", "/indexes/people/settings", {"filterableAttributes": ["country"]})
-    p.write("POST", "/indexes/help/documents", "\n".join(json.dumps(d) for d in help_), kind="application/x-ndjson")
+    p.write("POST", "/indexes/help/documents", "\n".join(json.dumps(d) for d in help_), kind="application/x-ndjson", sure=True)
     texts = {"shop": [x["title"] for x in products], "articles": [x["title"] for x in some], "people": [x["name"] for x in people], "help": [x["title"] for x in help_]}
     return products, texts
 
@@ -413,7 +434,7 @@ def several(options):
     p.write("POST", "/indexes", {"uid": "next", "primaryKey": "id"})
     p.write("POST", "/indexes/next/documents", products[:300])
     p.write("POST", "/swap-indexes", [{"indexes": ["shop", "next"]}])
-    for path in ("/indexes", "/indexes?limit=2&offset=1", "/stats", "/version" if False else "/health"):
+    for path in ("/indexes", "/indexes?limit=2&offset=1", "/stats", "/health"):
         p.ask("GET", path)
     together(p, products, texts, 200)
     p.write("DELETE", "/indexes/next")
@@ -484,40 +505,45 @@ def rush(p, options, rounds):
     return products
 
 
-def loose(p, uid, body):
-    """Compares a search without the order of equally good hits, which goes by how tasks fell into batches."""
-    body = {**body, "showRankingScore": True, "limit": 1000}
-    for name in ("page", "hitsPerPage", "offset"):
-        body.pop(name, None)
-
-    def get(s):
-        status, _, answer = s.send("POST", f"/indexes/{uid}/search", body)
-        answer = clean(answer)
-        if status == 200 and not body.get("sort"):
-            answer["hits"].sort(key=lambda h: (-round(h["_rankingScore"], 9), h["id"]))
-        elif status == 200:
-            answer["hits"].sort(key=lambda h: h["id"])
-        return [status, {}, answer]
-    a, b, sic = p.servers
-    p.count["asked"] += 1
-    p.judge(get(a), get(sic), lambda: (get(b), get(a)), {"method": "POST", "path": f"/indexes/{uid}/search", "body": body, "order": "of equals left out"})
-
-
 def hurry(options):
+    """The same requests go to one more Meilisearch, which gets each only when it's done with the one before. That's what has to come out."""
     p = Part(options, "hurry")
-    for turn in range(5):
-        products = rush(p, options, 60)
-        def all_(s):
-            found = [d for o in range(0, 4000, 1000) for d in s.send("GET", f"/indexes/rush/documents?limit=1000&offset={o}")[2]["results"]]
-            return [sorted(found, key=lambda d: d["id"])]
-        a, b, sic = p.servers
+    calm = Server(options.meilisearch, f"{p.folder}/calm")
+
+    def all_(s):
+        found = [d for o in range(0, 4000, 1000) for d in s.send("GET", f"/indexes/rush/documents?limit=1000&offset={o}")[2]["results"]]
+        return [sorted(found, key=lambda d: d["id"])]
+
+    def both(get, about):
         p.count["asked"] += 1
-        p.judge(all_(a), all_(sic), lambda: (all_(b),), {"what": f"all documents after round {turn}"})
-        p.ask("GET", "/indexes/rush/settings")
-        p.ask("GET", "/indexes/rush/stats")
-        for _ in range(120):
+        right = get(calm)
+        p.count["Meilisearch in a hurry not as when it's waited for"] += bool(differences(right, get(p.servers[0]), 1e-12))
+        p.judge(right, get(p.servers[2]), lambda: (), about)
+
+    def loose(body):
+        """A search without the order of equally good hits, which goes by how tasks fell into batches."""
+        def get(s):
+            status, _, answer = s.send("POST", "/indexes/rush/search", {**body, "showRankingScore": True, "limit": 1000})
+            answer = clean(answer)
+            if status == 200:
+                answer["hits"].sort(key=lambda h: (-round(h["_rankingScore"], 9), h["id"]))
+            return [status, {}, answer]
+        return get
+    for turn in range(6):
+        p.steps = []
+        products = rush(p, options, 50)
+        states = []
+        for method, path, body, more in p.steps:
+            states.append(calm.wait(calm.send(method, path, body, **more)[2]["taskUid"])["status"])
+        both(all_, {"what": f"all documents after round {turn}", "tasks": len(states), "failed": states.count("failed")})
+        both(lambda s: [clean(s.send("GET", f"/tasks?limit={len(states)}")[2]["results"][k]["status"]) for k in range(len(states))], {"what": "how the tasks ended"})
+        for path in ("settings", "stats"):
+            both(lambda s: list(map(clean, s.send("GET", f"/indexes/rush/{path}"))), {"what": path})
+        for _ in range(80):
             body = {k: v for k, v in visit(products, p.r).items() if k in ("q", "facets", "matchingStrategy", "attributesToHighlight", "highlightPreTag", "highlightPostTag")}
-            loose(p, "rush", {**body, **({"filter": p.r.choice(["stock > 50", 'brand = "3M"', "price < 20", "stock = 7"])} if p.r.random() < .5 else {})} | ({"facets": ["brand", "stock"]} if "facets" in body else {}))
+            body = {**body, **({"filter": p.r.choice(["stock > 50", 'brand = "3M"', "price < 20", "stock = 7"])} if p.r.random() < .5 else {}), **({"facets": ["brand", "stock"]} if "facets" in body else {})}
+            both(loose(body), {"body": body})
+    p.servers.append(calm)
     return p
 
 
@@ -578,17 +604,16 @@ def keys(options):
     for i, body in enumerate([
             {"name": "web", "actions": ["search"], "indexes": ["*"], "expiresAt": None}, {"name": "shop only", "actions": ["search", "documents.get"], "indexes": ["shop"], "expiresAt": "2030-01-01"}, {"actions": ["*"], "indexes": ["art*"], "expiresAt": "2031-05-05T10:00:00Z"},
             {"description": "import", "actions": ["documents.*", "tasks.get", "indexes.create"], "indexes": ["shop", "new"], "expiresAt": None}, {"actions": ["settings.get", "stats.get", "version"], "indexes": ["*"], "expiresAt": None}, {"actions": ["search"], "indexes": ["shop"], "expiresAt": "2001-01-01"}, {"actions": ["fly"], "indexes": ["*"], "expiresAt": None}]):
-        answer = p.ask("POST", "/keys", {**body, "uid": f"6062abda-a5aa-4414-ac91-ecd7944c0f8{i}"}) if False else None
         answers = [s.send("POST", "/keys", {**body, "uid": f"6062abda-a5aa-4414-ac91-ecd7944c0f8{i}"}) for s in p.servers]
         p.count["asked"] += 1
         real, other, ours = [[a[0], a[1], clean(a[2])] for a in answers]
         p.judge(real, ours, lambda: (other,), {"what": "a new key", "body": body})
         if answers[0][0] == 201:
             made.append(answers[0][2])
-    paths = [("GET", "/indexes", None), ("GET", "/keys", None), ("GET", "/stats", None), ("GET", "/tasks?limit=3", None), ("GET", "/indexes/shop/documents?limit=2", None), ("GET", "/indexes/articles/settings", None), ("GET", "/version", None), ("GET", "/health", None),
+    paths = [("GET", "/indexes", None), ("GET", "/keys?limit=0", None), ("GET", "/stats", None), ("GET", "/tasks?limit=3", None), ("GET", "/indexes/shop/documents?limit=2", None), ("GET", "/indexes/articles/settings", None), ("GET", "/version", None), ("GET", "/health", None),
              ("POST", "/indexes/shop/search", {"q": "shoes"}), ("GET", "/indexes/articles/search?q=water", None), ("POST", "/indexes/nowhere/search", {"q": ""}), ("POST", "/multi-search", {"queries": [{"indexUid": "shop", "q": "red"}, {"indexUid": "articles", "q": "red"}]}), ("GET", "/indexes/shop/stats", None)]
     rules = [["*"], {"*": {}}, {"shop": {"filter": 'brand = "Nike"'}}, {"shop": {"filter": [["price < 50"], "available = true"]}, "articles": None}, {"*": {"filter": "year > 2015"}}, ["shop", "help"], {"art*": {}}, {}, {"shop": {"filter": "nope ="}}, {"shop": {"filter": "unknown = 1"}}]
-    asked = 0
+
     def round_():
         for key in [*(k["key"] for k in made), "wrong", ""]:
             for method, path, body in paths:
@@ -641,7 +666,10 @@ def moving(options):
     old = p.servers
 
     def made(s, route):
-        return s.wait(s.send("POST", route)[2]["taskUid"])["details"]
+        task = s.wait(s.send("POST", route)[2]["taskUid"])
+        if task["status"] != "succeeded":
+            raise SystemExit(f"{s.binary} {route}: {task}")
+        return task.get("details") or {}
     dumps = {name: f"{s.folder}/dumps/{made(s, '/dumps')['dumpUid']}.dump" for name, s in (("meilisearch", old[0]), ("sic", old[2]))}
     for s in (old[0], old[1], old[2]):
         made(s, "/snapshots")
@@ -730,7 +758,8 @@ def meaning(options):
         s.wait(s.send("PATCH", "/indexes/shop/settings", setting(s, name))[2]["taskUid"])
     for x in products:
         x["_vectors"] = {"own": vector(x["title"])} if x["id"] % 5 else {"own": None}
-    p.write("POST", "/indexes/shop/documents", products)
+    p.write("POST", "/indexes/shop/documents", products, sure=True)
+    read = [dict(Embedder.seen[f"/{n}"]) for n in names]
 
     def look(n):
         for _ in range(n):
@@ -748,11 +777,8 @@ def meaning(options):
     p.write("PUT", "/indexes/shop/documents", [{"id": i, "title": f"{BRANDS[i % 9]} umbrella"} for i in range(0, 100, 7)])
     p.write("POST", "/indexes/shop/documents/delete-batch", list(range(300, 340)))
     look(200)
-    seen = [dict(Embedder.seen[f"/{n}"]) for n in names]
     p.count["asked"] += 1
-    p.judge([sorted(seen[0])], [sorted(seen[2])], lambda: ([sorted(seen[1])],), {"what": "every text that the embedder was asked for"})
-    print("texts asked for, with repeats:", [sum(x.values()) for x in seen], flush=True)
-    p.ask("GET", "/indexes/shop/settings/embedders") if False else None
+    p.judge([sorted(read[0].items())], [sorted(read[2].items())], lambda: ([sorted(read[1].items())],), {"what": "the texts that the embedder got with the documents, and how often"})
     p.ask("GET", "/stats")
     service.shutdown()
     return p
