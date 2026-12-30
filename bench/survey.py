@@ -3,9 +3,9 @@
 
     survey.py WORK BASE NEW STORE QUESTIONS [--small STORE] [--cores N] [--minutes N] [--first N] [--rounds N]
 
-STORE is the folder of a finished load, with data/ and at-rest.json, on a disk of this computer, and both builds have to read it. Or it's the folder where
-candidate.py keeps its stores, on any disk: that of BASE's format is copied to WORK. The papers of --small are fewer, of the same kind: the same searches
-go there too. QUESTIONS is a JSON list of [kind, body], or has a search a line, with its kind or without; kinds that begin with "ask" go to /ask.
+STORE is the folder of a finished load, with data/ and at-rest.json, on a disk of this computer, and both builds have to read it. Or it's a folder with
+several loads, each with its store/, on any disk: the newest in BASE's format is copied to WORK. The papers of --small are fewer, of the same kind: the
+same searches go there too. QUESTIONS is a file as large.py --questions takes it, or has a search a line; kinds that begin with "ask" go to /ask.
 WORK has to be on the disk of the stores, as their segments are linked.
 
 Each core gets its share of the searches, and two servers that take turns. There are two (--rounds) rounds with new servers, and in the second the other build goes first.
@@ -114,30 +114,36 @@ def grew(both):
 
 
 def read(file):
-    """The searches of a file: a list of [kind, body], or one of either a line."""
+    """The searches of a file, each with its kind."""
     text = file.read_text()
     try:
         some = json.loads(text)
     except ValueError:
         some = [json.loads(line) for line in text.splitlines() if line.strip()]
-    some = some if isinstance(some, list) else [some]
+    if isinstance(some, dict):
+        if set(some) - {"searches"} and "searches" in some:
+            raise SystemExit(f"{file} also changes the store, which only large.py does")
+        some = some.get("searches", [some])
     if len(some) == 2 and isinstance(some[0], str):
         some = [some]
     return [one if isinstance(one, list) else [file.stem, one] for one in some]
 
 
-def kept(stores, server, work):
-    """Copies the store of this server's format out of candidate.py's folder."""
-    kind = format_of(server, work)
-    found = stores / kind.replace(" ", "-") / "store"
-    if not (found / "at-rest.json").exists():
-        print(f"NO ANSWER: {stores} has no store of the format {kind}")
-        sys.exit(2)
-    if not (work / "store").exists():
-        shutil.rmtree(work / "store.new", ignore_errors=True)
-        shutil.copytree(found, work / "store.new", copy_function=copy)
-        os.rename(work / "store.new", work / "store")
-    return work / "store"
+def kept(stores, server, place):
+    """Copies the newest store of this server's format to `place`, out of a folder with several loads. Or the folder itself, if it's a store."""
+    if (stores / "at-rest.json").exists():
+        return stores
+    kind = format_of(server, place.parent)
+    found = [f.parent.parent for f in stores.glob("*/store/data/VERSION") if f.read_text().strip() == kind and (f.parent.parent / "at-rest.json").exists()]
+    if not found:
+        print(f"no store of the format {kind} in {stores.name}", flush=True)
+        return None
+    if not place.exists():
+        new = place.with_name(place.name + ".new")
+        shutil.rmtree(new, ignore_errors=True)
+        shutil.copytree(max(found, key=os.path.getmtime), new, copy_function=copy)
+        os.rename(new, place)
+    return place
 
 
 def told(known, asked, abouts, names, missing):
@@ -189,8 +195,11 @@ def main():
     a.work.mkdir(parents=True, exist_ok=True)
     known = [program(name, a.work) for name in (a.base, a.new)]
     servers, names = [path for path, _ in known], [short(about) for _, about in known]
-    if not (a.store / "at-rest.json").exists():
-        a.store = kept(a.store, servers[0], a.work)
+    a.store = kept(a.store, servers[0], a.work / "large")
+    if not a.store:
+        print("NO ANSWER: nothing to search")
+        sys.exit(2)
+    a.small = a.small and kept(a.small, servers[0], a.work / "small")
     stores = {"large": a.store.resolve(), **({"small": a.small.resolve()} if a.small else {})}
     for server, name in zip(servers, names):
         for store in stores.values():
