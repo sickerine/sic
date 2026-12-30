@@ -171,8 +171,8 @@ s.prefix_postings(word: str, numbers: bool = true, how: Extensions = .Stored) ->
 s.opening_minimum() -> u64
 s.prefix_use(word: str, earlier: u64, common: () -> bool) -> Extensions
 s.positions(word: str, doc: u32) -> Vec<Position>
-s.starts(word: str, visit: (Window, [u64], [u64]) -> bool) -> bool
-s.field_starts(word: str) -> Option<FieldStarts>
+s.starts(word: str, finished: bool = false, visit: (Window, [u64], [u64]) -> bool) -> bool
+s.field_starts(word: str, finished: bool = false) -> Option<FieldStarts>
 FieldStarts.bitmap(s: Snapshot, w: Window, whole: bool = false) -> Vec<u64>
 s.replay(docs: [u32], word: str, prefix: bool, budget: u64, emit: (u32, u32, u16, u16, u32) -> ()) -> bool
 
@@ -319,8 +319,8 @@ For some common short words, `starts` gives the documents where the literal occu
 position zero in any field. A second bitmap narrows these to possible whole-field matches.
 Check the field and word count before ranking. Return false from the callback to stop early.
 Segments that lack the maps have few documents with the word, or had no room for them. There its list is read once
-instead, for up to 4,096 documents in all. With more, or if no segment has the maps, `starts` returns false without
-calling the visitor.
+instead, for up to 4,096 documents in all, and for a finished word for up to a sixteenth of its documents. With more, or
+if no segment has the maps, `starts` returns false without calling the visitor.
 For individual windows, `field_starts` checks coverage once and returns the
 list or none. On the same snapshot, `list.bitmap(s, w)` reads starts and
 `list.bitmap(s, w, true)` reads the possible whole-field matches.
