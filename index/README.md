@@ -285,12 +285,15 @@ says that every row has a field of that length.
 
 At 4,096 documents a list has four bytes before the form byte. Subtract
 them before deriving skip widths from the dictionary. The first two
-give the least and greatest positions within a field, both capped at 255.
-A greatest position of 255 allows any higher one. Then come a mask of
+bound the positions within a field. The lower end is capped at 255.
+An upper end of 255 allows any higher position. With one searchable
+field a repeated word leaves this end open, since only the first
+occurrence is stored as a position and the others are gaps. Then come a mask of
 possible field numbers and one of field lengths in words, with bit zero
 for lengths above seven. A zero field mask means the range is unknown.
 
-The writer collects these while checking the blocks on uploads and joins.
+On uploads and joins the writer collects the bounds while checking fields
+or packing the steps and marking repeated occurrences.
 Each column in row order stands for every field and length seen there,
 including when another field is missing. Once fewer than one in eight
 rows so far have the word at a block boundary, tracking ends for that list.
