@@ -4,11 +4,11 @@
     candidate.py WORK BASE NEW PAPERS [--stores FOLDER] [--load] [--cores N] [--minutes N] [--each N] [--records N]
 
 BASE and NEW are server programs, best with their commit as file name. PAPERS has the packed files that openalex.py --sample makes. Everything is
-written to WORK, which has to be on a disk of this computer. FOLDER keeps the store that BASE loaded, so that the next candidate on the same base
-doesn't load it again: only the three newest stay.
+written to WORK, which has to be on a disk of this computer. FOLDER keeps one store for each format, that of the build which
+loaded it first, for all builds that write this format: only the three newest stay. If the files change and their format keeps its name, delete it there.
 
-1. BASE loads the papers, unless FOLDER has its store. NEW searches the same store. It loads its own if it writes another format or can't open that of
-   BASE, and with --load, for a change to loading. The instructions of both loads are compared.
+1. BASE loads the papers, unless FOLDER has a store of its format. NEW searches the same store. It loads its own if it writes another format or can't open
+   that one, and with --load, for a change to loading. Then BASE's own load is needed too, and the instructions of both are compared.
 2. 560 searches of 27 kinds, as large.py asks them, with everything in memory: the lowest count of 3 rounds, and of 6 if something seems dearer.
    All replies are compared whole.
 3. 3 (--each) searches of each kind, each asked of a server that has just started with nothing of the store in memory: bytes, rounds of the disk and the
@@ -84,7 +84,7 @@ def load(server, place, papers, a):
         os.close(whole)
     if code:
         raise SystemExit(f"{server} didn't load the papers")
-    write(place / "load.json", json.dumps({"instructions": count if starts == 1 else None, "processor": processor(), **json.loads((place / "store/at-rest.json").read_text())}))
+    write(place / "load.json", json.dumps({"program": Path(server).name, "instructions": count if starts == 1 else None, "processor": processor(), **json.loads((place / "store/at-rest.json").read_text())}))
 
 
 def fetched(kept, place):
@@ -95,17 +95,18 @@ def fetched(kept, place):
     os.replace(f"{place}.new", place)
 
 
-def keep(place, folder, name):
-    """Puts a store where the next check finds it, and lets go of the oldest."""
-    if (folder / name / "load.json").exists():
-        return os.utime(folder / name)
+def keep(place, kept):
+    """Puts a store where the next check finds it, unless one of its format is there, and lets go of the oldest."""
+    folder = kept.parent
+    if (kept / "load.json").exists():
+        return os.utime(kept)
     folder.mkdir(parents=True, exist_ok=True)
     new = Path(tempfile.mkdtemp(prefix="new-", dir=folder))
     try:
         for part in ("store", "questions.json", "load.txt", "load.json"):
             (shutil.copytree if (place / part).is_dir() else shutil.copy2)(place / part, new / part)
         os.chmod(new, 0o755)
-        os.rename(new, folder / name)
+        os.rename(new, kept)
     except OSError:
         shutil.rmtree(new, ignore_errors=True)  # Another check was faster.
     stores = sorted((f for f in folder.iterdir() if (f / "load.json").exists() and not f.name.startswith("new-")), key=os.path.getmtime)
@@ -243,9 +244,9 @@ def told(state, pair, names):
     asked, (best, kinds, single) = pair["questions"], judged(pair)
     loads, why = state["loads"], []
     out = [f"sic {names[1]} against {names[0]}; {pair['processor']}, {state['cores']} cores"]
-    for name, one in zip(names, loads):
+    for name, one in zip(names if len(loads) == 2 else [f"{loads[0]['program'][:9]}, for both"], loads):
         taken = f"{one['instructions'] / 1e9:,.0f} billion instructions to load" if one["instructions"] else "load not counted, as it was stopped once"
-        out.append(f"store of {name}: {state['formats'][name]}, {one['documents']:,} papers, {one['segments']} segments, {one['bytes']:,} bytes, {taken}")
+        out.append(f"store of {name}: {state['formats'].get(name, state['formats'][names[0]])}, {one['documents']:,} papers, {one['segments']} segments, {one['bytes']:,} bytes, {taken}")
     if len(loads) == 2:
         size = (loads[1]["bytes"] / loads[0]["bytes"] - 1) * 100
         line = f"load: {size:+.2f}% bytes"
@@ -256,7 +257,7 @@ def told(state, pair, names):
                 why.append(f"load {more:+.1f}%")
         out.append(line)
     else:
-        out.append("load: the same store for both, loading not compared")
+        out.append("loading not compared")
     different = {d["question"]: d["what"] for r in pair["rounds"] for d in r["different"]}
     runs = state.get("cold", {})
     for n in state.get("cold_searches", ()):
@@ -319,16 +320,25 @@ def main():
     state = json.loads((work / "state.json").read_text()) if (work / "state.json").exists() else {}
     state |= {"cores": a.cores, "formats": {n: format_of(s, work) for n, s in zip(names, servers)}}
     base, own = work / "base", work / "new"
+    kept = [a.stores / state["formats"][n].replace(" ", "-") if a.stores else None for n in names]
+    apart = a.load or len(set(state["formats"].values())) > 1
     if a.stores:
-        fetched(a.stores / Path(servers[0]).name, base)
+        fetched(kept[0], base)
+        if not apart and (base / "load.json").exists():
+            apart = not opens(servers[1], base / "store/data", work)
+        # A load is compared only with that of BASE itself.
+        if apart and (base / "load.json").exists() and json.loads((base / "load.json").read_text())["program"] != Path(servers[0]).name:
+            shutil.rmtree(base)
     load(servers[0], base, a.papers, a)
     if a.stores:
-        keep(base, a.stores, Path(servers[0]).name)
-    apart = a.load or len(set(state["formats"].values())) > 1 or not opens(servers[1], base / "store/data", work)
+        keep(base, kept[0])
+    apart = apart or not opens(servers[1], base / "store/data", work)
     if apart:
         own.mkdir(exist_ok=True)
         shutil.copy2(base / "questions.json", own / "questions.json")
         load(servers[1], own, a.papers, a)
+        if a.stores:
+            keep(own, kept[1])
     places = [base, own if apart else base]
     state["loads"] = [json.loads((place / "load.json").read_text()) for place in dict.fromkeys(places)]
     pair = warm(work, places, servers, ROUNDS, min(4, a.cores))

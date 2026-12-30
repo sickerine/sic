@@ -255,7 +255,8 @@ def difference(a, b):
 
 
 def compared(servers, stores, work, asked, settings, turn, without=None, fill=True):
-    """One round: what both take for each question, and where they answer differently. `fill` reads the stores into memory first, which has to have room."""
+    """One round: what both take for each question, and where they answer differently. `fill` reads the stores into memory first, which has to have room.
+    Every other round goes backwards: what a server reads once, when a search first needs it, is then paid by another question, and the lowest count is without it."""
     for store in dict.fromkeys(stores if fill else ()):
         for path in glob.glob(store + "/**", recursive=True):
             if os.path.isfile(path):
@@ -263,7 +264,7 @@ def compared(servers, stores, work, asked, settings, turn, without=None, fill=Tr
                     while f.read(8 << 20):
                         pass
     sides, places = [], sorted(os.sched_getaffinity(0))
-    found = {"counts": [], "cycles": [], "faults": [], "ms": [], "different": []}
+    found = {**{name: [None] * len(asked) for name in ("counts", "cycles", "faults", "ms")}, "different": []}
 
     def get(pipe):
         try:
@@ -283,15 +284,15 @@ def compared(servers, stores, work, asked, settings, turn, without=None, fill=Tr
             sides.append((p, here))
         for _, pipe in sides:
             get(pipe)
-        for n, (kind, body) in enumerate(asked):
-            got = [None, None]
+        for n in range(len(asked))[::-1 if turn % 2 else 1]:
+            (kind, body), got = asked[n], [None, None]
             for i in (0, 1) if (n + turn) % 2 == 0 else (1, 0):
                 sides[i][1].send((kind, {k: v for k, v in body.items() if i == 0 or k != without}))
                 got[i] = get(sides[i][1])
-            found["counts"].append([g[0][0] for g in got])
-            found["cycles"].append([g[0][1] for g in got])
-            found["faults"].append([g[1] for g in got])
-            found["ms"].append([round(g[2], 3) for g in got])
+            found["counts"][n] = [g[0][0] for g in got]
+            found["cycles"][n] = [g[0][1] for g in got]
+            found["faults"][n] = [g[1] for g in got]
+            found["ms"][n] = [round(g[2], 3) for g in got]
             if what := difference(got[0][3], got[1][3]):
                 found["different"].append({"question": n, "what": what, "replies": [g[3] for g in got]})
         return found

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Asks a large store some thousand searches with two builds of sic: which cost most, and which got dearer only at this size.
 
-    survey.py WORK BASE NEW STORE QUESTIONS [--small STORE] [--cores N] [--minutes N] [--first N]
+    survey.py WORK BASE NEW STORE QUESTIONS [--small STORE] [--cores N] [--minutes N] [--first N] [--rounds N]
 
-STORE is the folder of a finished load, with data/ and at-rest.json, on a disk of this computer, and both builds have to read it. The papers of
---small are fewer, of the same kind: the same searches go there too. QUESTIONS is a JSON list of [kind, body]; kinds that begin with "ask" go to /ask.
+STORE is the folder of a finished load, with data/ and at-rest.json, on a disk of this computer, and both builds have to read it. Or it's the folder where
+candidate.py keeps its stores, on any disk: that of BASE's format is copied to WORK. The papers of --small are fewer, of the same kind: the same searches
+go there too. QUESTIONS is a JSON list of [kind, body], or has a search a line, with its kind or without; kinds that begin with "ask" go to /ask.
 WORK has to be on the disk of the stores, as their segments are linked.
 
-Each core gets its share of the searches, and two servers that take turns. There are two rounds with new servers, and in the second the other build goes first.
+Each core gets its share of the searches, and two servers that take turns. There are two (--rounds) rounds with new servers, and in the second the other build goes first.
 A search that finds pages missing from memory does more work, so of each round only the build that was asked second counts: the first one has just
 fetched the pages for both. So the store may be larger than the memory. Searches that seem dearer by over 5% get two more rounds, and the
 lowest count without missing pages counts. All replies are compared whole.
@@ -20,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench import start, stop
-from candidate import opens
+from candidate import copy, format_of, opens
 from count import opened
 from grow import processor, write
 from large import NEW, compared, program, short, small
@@ -112,6 +113,33 @@ def grew(both):
     return both[1] - both[0] > LEAST and percent(both) > DEARER
 
 
+def read(file):
+    """The searches of a file: a list of [kind, body], or one of either a line."""
+    text = file.read_text()
+    try:
+        some = json.loads(text)
+    except ValueError:
+        some = [json.loads(line) for line in text.splitlines() if line.strip()]
+    some = some if isinstance(some, list) else [some]
+    if len(some) == 2 and isinstance(some[0], str):
+        some = [some]
+    return [one if isinstance(one, list) else [file.stem, one] for one in some]
+
+
+def kept(stores, server, work):
+    """Copies the store of this server's format out of candidate.py's folder."""
+    kind = format_of(server, work)
+    found = stores / kind.replace(" ", "-") / "store"
+    if not (found / "at-rest.json").exists():
+        print(f"NO ANSWER: {stores} has no store of the format {kind}")
+        sys.exit(2)
+    if not (work / "store").exists():
+        shutil.rmtree(work / "store.new", ignore_errors=True)
+        shutil.copytree(found, work / "store.new", copy_function=copy)
+        os.rename(work / "store.new", work / "store")
+    return work / "store"
+
+
 def told(known, asked, abouts, names, missing):
     big, late = changes(known["large"])
     few, _ = changes(known.get("small", {}))
@@ -129,9 +157,9 @@ def told(known, asked, abouts, names, missing):
     beside = lambda n: f"{percent(big[n]):+.0f}%" + (f", {percent(few[n]):+.0f}% in the small one" if n in few else "")
     out = [f"sic {names[1]} against {names[0]}; {processor()}",
            *(f"{one['documents']:,} papers, {one['segments']} segments, {one['bytes']:,} bytes, written by {one['written by']}" for one in abouts),
-           f"{len(big):,} searches: {percent(total):+.2f}% instructions together, {len(dearer)} dearer by over {DEARER}%, {len(only)} of them only at this size, "
+           f"{len(big):,} searches: {percent(total):+.2f}% instructions together, {len(dearer)} dearer by over {DEARER}%, " + (f"{len(only)} of them only at this size, " if few else "") +
            f"{sum(percent(both) < -DEARER for both in big.values())} cheaper",
-           "replies: " + (f"{len(failed)} DIFFER, {len(also)} in the small store" if failed or also else "all the same in both stores")]
+           "replies: " + (f"{len(failed)} DIFFER" + (f", {len(also)} in the small store" if few else "") if failed or also else "all the same in IDs, order, scores and totals")]
     out += [f"  {asked[n][0]} {small(asked[n][1])}" for n in (failed or also)[:4]]
     if late:
         out.append(f"{late} searches had pages missing in every round: their counts are too high")
@@ -139,8 +167,8 @@ def told(known, asked, abouts, names, missing):
         out.append(f"MISSING: {missing} searches, time was up" + (f"; {len(known['broken'])} parts broke off: {known['broken'][0][3][:90]}" if known.get("broken") else ""))
     order = sorted(kinds, key=lambda k: -percent(kinds[k]))
     out += ["kinds dearer by over 1%: " + (", ".join(f"{k} {percent(kinds[k]):+.1f}%" for k in order if percent(kinds[k]) > 1) or "none"),
-            "", "dearer only at this size, billions of instructions:"]
-    out += [f"{row(n)} ({beside(n)}) {asked[n][0]} {small(asked[n][1])}" for n in only[:12]] or ["  none"]
+            "", "dearer only at this size, billions of instructions:" if few else f"dearer by over {DEARER}%, billions of instructions:"]
+    out += [f"{row(n)} ({beside(n)}) {asked[n][0]} {small(asked[n][1])}" for n in (only[:12] if few else dearer[:20])] or ["  none"]
     out += ["", "the dearest searches with the new build, billions of instructions:"]
     out += [f"{row(n)} ({beside(n)}) {asked[n][0]} {small(asked[n][1])}" for n in dearest[:LINES - len(out)]]
     table = lambda some: "kind\tbillions before\tnow\tchange %\tchange % in the small store\tsearch\n" + "".join(
@@ -151,7 +179,7 @@ def told(known, asked, abouts, names, missing):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("work", type=Path), p.add_argument("base"), p.add_argument("new"), p.add_argument("store", type=Path), p.add_argument("questions", type=Path)
-    p.add_argument("--small", type=Path), p.add_argument("--cores", type=int, default=8), p.add_argument("--minutes", type=float, default=60), p.add_argument("--first", type=int)
+    p.add_argument("--small", type=Path), p.add_argument("--cores", type=int, default=8), p.add_argument("--minutes", type=float, default=60), p.add_argument("--first", type=int), p.add_argument("--rounds", type=int, default=2)
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside; the same command goes on"))
     until = time.time() + a.minutes * 60
@@ -161,24 +189,26 @@ def main():
     a.work.mkdir(parents=True, exist_ok=True)
     known = [program(name, a.work) for name in (a.base, a.new)]
     servers, names = [path for path, _ in known], [short(about) for _, about in known]
+    if not (a.store / "at-rest.json").exists():
+        a.store = kept(a.store, servers[0], a.work)
     stores = {"large": a.store.resolve(), **({"small": a.small.resolve()} if a.small else {})}
     for server, name in zip(servers, names):
         for store in stores.values():
             if not opens(server, store / "data", a.work):
                 print(f"NO ANSWER: {name} doesn't read the store with {json.loads((store / 'at-rest.json').read_text())['documents']:,} papers. It needs a store of its own format")
                 sys.exit(2)
-    asked = json.loads(a.questions.read_text())[:a.first]
+    asked = read(a.questions)[:a.first]
     saved = a.work / "counts.json"
     state = json.loads(saved.read_text()) if saved.exists() else {}
     save = lambda: write(saved, json.dumps(state, ensure_ascii=False))
     every = range(len(asked))
     for name in ("small", "large"):
         if name in stores:
-            rounds(state, name, (0, 1), every, servers, str(stores[name] / "data"), a, asked, until, save)
+            rounds(state, name, range(a.rounds), every, servers, str(stores[name] / "data"), a, asked, until, save)
             best, _ = changes(state[name])
-            rounds(state, name, (2, 3), sorted(n for n in best if grew(best[n])), servers, str(stores[name] / "data"), a, asked, until, save)
+            rounds(state, name, range(a.rounds, a.rounds + 2), sorted(n for n in best if grew(best[n])), servers, str(stores[name] / "data"), a, asked, until, save)
     save()
-    missing = sum(len(state[name].get(str(n), {})) < 2 for name in stores for n in every)
+    missing = sum(len(state[name].get(str(n), {})) < a.rounds for name in stores for n in every)
     lines, dearest, dearer, wrong = told(state, asked, [json.loads((s / "at-rest.json").read_text()) for s in stores.values()], names, missing)
     for file, text in (("result.txt", "\n".join(lines) + "\n"), ("dearest.tsv", dearest), ("dearer.tsv", dearer)):
         write(a.work / file, text)
