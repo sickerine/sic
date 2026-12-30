@@ -243,10 +243,13 @@ def main():
         for file in a.sorted.glob("*.ndjson") if a.sorted else ():
             shutil.copy(file, sample)
         # The group that's loaded, those that wait and the one before, which is being deleted, are there at once. The store has --room besides if it's on that disk.
-        sizes = [0 if (papers / f"{i:04}").exists() else sum(n for f in group for _, _, n in f["pieces"]) if a.sorted else packed(group) for i, group in enumerate(whole)]
-        most = max(sum(sizes[i:i + a.ahead + 2]) for i in range(max(0, state["loaded"] - 1), len(whole))) + (a.room * 1e9 if papers.stat().st_dev == store.stat().st_dev else 0)
-        if shutil.disk_usage(papers).free < most:
-            raise SystemExit(f"{papers} has {shutil.disk_usage(papers).free / 1e9:.1f} GB free, and the papers of {a.ahead + 2} groups need {most / 1e9:.1f} GB with --room")
+        # Once there is one, only `coming` looks there: sic has to run before what a join left that was killed is gone.
+        beside = papers.stat().st_dev == store.stat().st_dev
+        if state["loaded"] < len(whole) and not (beside and (store / "data").exists()):
+            sizes = [0 if (papers / f"{i:04}").exists() else sum(n for f in group for _, _, n in f["pieces"]) if a.sorted else packed(group) for i, group in enumerate(whole)]
+            most = max(sum(sizes[i:i + a.ahead + 2]) for i in range(max(0, state["loaded"] - 1), len(whole))) + beside * a.room * 1e9
+            if shutil.disk_usage(papers).free < most:
+                raise SystemExit(f"{papers} has {shutil.disk_usage(papers).free / 1e9:.1f} GB free, and the papers of {a.ahead + 2} groups need {most / 1e9:.1f} GB with --room")
         todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
         fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample, a.sorted and str(a.sorted.resolve())))
         # Besides itself it ends what it began, for which it has a group of its own.
