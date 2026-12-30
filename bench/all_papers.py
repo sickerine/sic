@@ -38,7 +38,7 @@ each group as they were sent, for all_searches.py. large.py compares versions in
 
 It needs the internet, Linux and Python 3.8. All 465 million papers are 675 GB to download.
 """
-import argparse, calendar, contextlib, glob, gzip, hashlib, http.client, json, multiprocessing, os, random, shutil, signal, sys, threading, time, urllib.request
+import argparse, calendar, contextlib, glob, gzip, hashlib, http.client, json, multiprocessing, os, random, resource, shutil, signal, sys, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -212,6 +212,11 @@ def main():
              [f"{i:04}-{n:04}.ndjson.gz" for n in range(max(1, counted(group) // 100_000))] for i, group in enumerate(whole)]
     print(f"snapshot of {listed['date']}: {sum(map(len, whole)):,} files, {sum(map(counted, whole)):,} records, "
           f"{sum(map(packed, whole)) / 1e9:.1f} GB packed, {len(whole)} groups", flush=True)
+    # A group has all its files open while it's put together.
+    may_open = min(65536, resource.getrlimit(resource.RLIMIT_NOFILE)[1])
+    resource.setrlimit(resource.RLIMIT_NOFILE, (may_open, may_open))
+    if may_open < max(map(len, names)) + a.fetchers + 100:
+        raise SystemExit(f"only {may_open} files may be open at once, too few for a group of {max(map(len, names))}")
     # A store tells its uploads apart by their numbers only. Those of another plan would count as sent.
     plan = f"{expected:,} papers in {sum(map(len, names)):,} uploads, {hashlib.sha256(json.dumps([rules(listed), names, whole]).encode()).hexdigest()[:16]}"
     run = Run(str(store))
