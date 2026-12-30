@@ -32,6 +32,14 @@ def cases(seeds):
     ], [{"q": "seas flower mad reds "}]
     for seed in range(seeds):
         r = random.Random(seed)
+        # The left has two one-edit spellings. There is only one at two
+        # edits on the right. Does an unseen synonym change the second hit?
+        x, y = r.sample(["pant", "pains", "paints", "pint", "point"], 2)
+        last = r.choice(["brass", "brand", "brake"])
+        right = {"bravo": ["cheers"]} if seed % 2 else {}
+        order = dict(small, synonyms=right, rankingRules=["p:asc", "typo", "proximity"], sortableAttributes=["p"])
+        yield f"pair{seed}", order, [(x + " " + last, "", 0), (y + " " + last, "", 1)], [
+            {"q": "paint bravo ", "matchingStrategy": "all"}]
         a, b = r.choice([("map", "mad"), ("sea", "seas"), ("red", "reds")])
         syn = {a: [b, "sky sea"]} if seed % 2 else {}
         rules = r.choice([near, ["words", "proximity", "typo"], ["p:asc", "typo", "proximity"]])
