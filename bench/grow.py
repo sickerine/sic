@@ -194,8 +194,9 @@ def taken(client, limit=1000000):
     return {t["customMetadata"]: t for t in reversed(tasks) if t.get("customMetadata")}
 
 
-def load(process, client, files, tasks=None):
-    """Sends what sic doesn't have yet and waits until all of it can be searched."""
+def load(process, client, files, tasks=None, done=lambda name: None):
+    """Sends what sic doesn't have yet and waits until all of it can be searched. Each file is only asked for when it's its turn, so those that follow
+    may still be on their way. `done` hears the name of each once sic has it."""
     def patiently(what, *given):
         """After a crash sic starts its worker again, which goes on with its tasks. Asks until it's there."""
         end = clock() + 600
@@ -214,6 +215,7 @@ def load(process, client, files, tasks=None):
                 task = tasks[name] = patiently(client.ask, "GET", f"/tasks/{pending[name]}")
                 if task["status"] == "succeeded":
                     del pending[name]
+                    done(name)
                 elif task["status"] not in ("processing", "enqueued"):
                     raise SystemExit(f"{name}: {task['status']} {task.get('error')}")
             if not drain and all(tasks[name]["status"] == "processing" for name in pending):
@@ -223,23 +225,25 @@ def load(process, client, files, tasks=None):
 
     if tasks is None:
         tasks = patiently(taken, client)
-    names = {os.path.basename(f): f for f in files}
-    if len(names) != len(files):
-        raise SystemExit("each upload needs a different file name")
-    pending, left = {}, []
-    for name in names:
+    pending, names, sent_now = {}, set(), 0
+    for file in files:
+        name = os.path.basename(file)
+        if name in names:
+            raise SystemExit("each upload needs a different file name")
+        names.add(name)
         task = tasks.get(name)
-        if not task or task["status"] in ("failed", "canceled"):
-            left.append(name)
-        elif task["status"] != "succeeded":
+        if task and task["status"] == "succeeded":
+            done(name)
+            continue
+        if task and task["status"] not in ("failed", "canceled"):
             pending[name] = task["uid"]
-    print(f"{len(files)} files, {len(left)} to send", flush=True)
-    for name in left:
+            continue
         follow()
+        sent_now += 1
         end = clock() + 600
         while True:
             try:
-                with open(names[name], "rb") as body:
+                with open(file, "rb") as body:
                     sent = client.ask("POST", f"/indexes/docs/documents?customMetadata={name}", body, "application/x-ndjson",
                                       {".gz": "gzip", ".zst": "zstd"}.get(os.path.splitext(name)[1]))
                 pending[name] = sent["taskUid"]
@@ -255,6 +259,7 @@ def load(process, client, files, tasks=None):
                     raise
                 time.sleep(0.5)
     follow(True)
+    print(f"{len(names)} files, {sent_now} of them sent now", flush=True)
 
 
 def ask(port, bodies, seconds, gate, results, place):

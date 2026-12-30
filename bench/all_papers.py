@@ -17,6 +17,9 @@ Each file is sent alone, for how many papers an upload has decides how much sic 
 After each group it notes how many papers are in segments of 1.5 million and more, and how many of them sic learned from: that should be all. It stops
 when sic broke down, since it doesn't learn again before it's started anew.
 
+sic is only started once the papers of a group and of the next one are there, and gets the first of a group while it works on the last of the one before.
+In a pause it would join all it has and learn from that, whatever subjects it is.
+
 If the disk has less than --room (60) GB left, it stops before taking another group. If it's stopped, the same command
 goes on: what was downloaded stays, and what sic has taken isn't sent again. Each file of the snapshot has to have as many
 records as its manifest says, or it's fetched again, and in the end the store has to have as many papers as all these files together.
@@ -27,7 +30,7 @@ each group as they were sent, for all_searches.py. large.py compares versions in
 
 It needs the internet, Linux and Python 3.8. All 465 million papers are 675 GB to download.
 """
-import argparse, glob, gzip, json, os, random, shutil, signal, sys, time, urllib.request
+import argparse, glob, gzip, json, multiprocessing, os, random, shutil, signal, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -108,6 +111,9 @@ def fetch(todo, papers, processes, ahead, kept, keep, sample, arranged):
     """Fills the folder `papers` with one folder for each group, never more than `ahead` besides the one that's being loaded, and `sample` with some of each,
     unless they're sorted: sort.py keeps some of them itself."""
     os.setsid()
+    # Whoever started this ends it by its group, which it only has from now on.
+    if not multiprocessing.parent_process().is_alive():
+        return
     os.nice(10)
     for i, group in todo:
         place, coming = papers / f"{i:04}", papers / f"{i:04}.new"
@@ -200,64 +206,86 @@ def main():
                 shutil.rmtree(path)
         todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
         fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample, a.sorted and str(a.sorted.resolve())))
-        process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores))
-        guards = [tied(process.pid)]
-        try:
-            fetching.start()
-            guards.append(tied(-fetching.pid))
-            configure(client, OPENALEX)
-            # Opening the store reclaims an interrupted join's files before the space check.
-            to_merge(client)
-            run.watch(process, client.port, sys.maxsize)
-            tasks = taken(client)
-            check_uploads(tasks, names[:state["loaded"]])
+        fetching.start()
+        fetched = tied(-fetching.pid)
+
+        def arrived(i):
+            """The files of a group, once it's here."""
+            here = papers / f"{i:04}"
+            while not here.exists():
+                if fetching.exitcode is not None and not here.exists():
+                    raise SystemExit("the papers didn't come: the same command tries again")
+                time.sleep(0.2)
+            dealt_out = sorted(map(str, here.iterdir()), key=numbered)
+            if list(map(os.path.basename, dealt_out)) != names[i]:
+                raise SystemExit(f"group {i} has the wrong files")
+            if a.sorted:
+                for path, given in zip(dealt_out, whole[i]):
+                    if os.path.getsize(path) != sum(size for _, _, size in given["pieces"]):
+                        raise SystemExit(f"{path} doesn't match the sorted plan")
+            return dealt_out
+
+        def coming():
             for i in range(state["loaded"], len(whole)):
                 if shutil.disk_usage(work).free < a.room * 1e9:
-                    raise SystemExit(f"less than {a.room:.0f} GB left: {i} of {len(whole)} groups are loaded")
+                    return
+                yield from arrived(i)
+
+        left = [set(group) for group in names]
+
+        def done(name):
+            """Notes each group that sic has all of. By then it works on the next one."""
+            left[int(name.split("-")[0])].remove(name)
+            while state["loaded"] < len(whole) and not left[state["loaded"]]:
+                i = state["loaded"]
                 here = papers / f"{i:04}"
-                while not here.exists():
-                    if fetching.exitcode is not None and not here.exists():
-                        raise SystemExit("the papers didn't come: the same command tries again")
-                    time.sleep(0.2)
-                dealt_out = sorted(map(str, here.iterdir()), key=numbered)
-                if list(map(os.path.basename, dealt_out)) != names[i]:
-                    raise SystemExit(f"group {i} has the wrong files")
-                if a.sorted:
-                    for path, given in zip(dealt_out, whole[i]):
-                        if os.path.getsize(path) != sum(size for _, _, size in given["pieces"]):
-                            raise SystemExit(f"{path} doesn't match the sorted plan")
-                load(process, client, dealt_out, tasks)
                 with run.lock:
-                    state["loaded"], state["files"] = i + 1, state["files"] + len(dealt_out)
-                    state["packed"] += sum(map(os.path.getsize, dealt_out))
+                    state["loaded"], state["files"] = i + 1, state["files"] + len(names[i])
+                    state["packed"] += sum(f.stat().st_size for f in here.iterdir())
                     run.save()
                 shutil.rmtree(here)
-                done = [f for g in whole[:i + 1] for f in g]
-                run.note(f"{packed(done) / 1e9:.1f} GB of files", of_all=share(done), **learned(store))
+                so_far = [f for g in whole[:i + 1] for f in g]
+                run.note(f"{packed(so_far) / 1e9:.1f} GB of files", of_all=share(so_far), **learned(store))
                 # Then sic packs all that comes like what it knows, until it's started anew.
                 if run.crashed or "Merging segments:" in (store / "log").read_text(errors="replace"):
                     raise SystemExit("sic broke down or couldn't join, and may have stopped learning: the same command goes on. WORK/store/log says more until then")
-            check_uploads(taken(client), names)
-            run.note("all can be searched")
-            guards.pop().communicate()
-            fetching.join()
-            for path in papers.iterdir():
-                shutil.rmtree(path)
-            count = run.rest(process, client, expected)
-            if "Merging segments:" in (store / "log").read_text(errors="replace"):
-                raise SystemExit("a join failed during the final wait")
-            found = {"written by": short(known), "documents": count, "bytes": disk(str(store)), "succeeded": sum(map(len, names)),
-                     "segments": len(glob.glob(f"{store}/data/indexes/*/*.seg")), "records": expected, **learned(store)}
-            of_all = share([f for g in whole[:state["loaded"]] for f in g])
+
+        try:
+            # Whenever sic has nothing to do it joins what it has, however much that is, and learns from it. So it only starts once nothing keeps it waiting:
+            # of the first group little may be left to send.
+            for i in range(state["loaded"], min(state["loaded"] + 1 + min(a.ahead, 1), len(whole))):
+                arrived(i)
+            process, client, _ = start(server, str(store), "--max-indexing-memory", a.memory, "--max-indexing-threads", str(cores))
+            guard = tied(process.pid)
+            try:
+                configure(client, OPENALEX)
+                # Opening the store reclaims an interrupted join's files before the space check.
+                to_merge(client)
+                run.watch(process, client.port, sys.maxsize)
+                tasks = taken(client)
+                check_uploads(tasks, names[:state["loaded"]])
+                load(process, client, coming(), tasks, done)
+                if state["loaded"] < len(whole):
+                    raise SystemExit(f"less than {a.room:.0f} GB left: {state['loaded']} of {len(whole)} groups are loaded")
+                check_uploads(taken(client), names)
+                run.note("all can be searched")
+                count = run.rest(process, client, expected)
+                if "Merging segments:" in (store / "log").read_text(errors="replace"):
+                    raise SystemExit("a join failed during the final wait")
+                found = {"written by": short(known), "documents": count, "bytes": disk(str(store)), "succeeded": sum(map(len, names)),
+                         "segments": len(glob.glob(f"{store}/data/indexes/*/*.seg")), "records": expected, **learned(store)}
+                of_all = share([f for g in whole for f in g])
+            finally:
+                run.end()
+                for name, n in written(process).items():
+                    state[name] = state.get(name, 0) + n
+                run.save()
+                guard.kill(), guard.communicate()
+                stop(process)
         finally:
-            run.end()
-            for name, n in written(process).items():
-                state[name] = state.get(name, 0) + n
-            run.save()
-            for guard in guards[1:]:
-                guard.communicate()
-            guards[0].kill(), guards[0].communicate()
-            stop(process)
+            fetched.communicate()
+            fetching.kill()
+            fetching.join()
         write(work / "load.txt", told_load(found, state, state["files"], state["packed"], cores) + f"\n\nat rest, for the whole snapshot by the bytes of its files: {found['bytes'] * of_all / 1e9:.0f} GB\n"
             f"learned from {found['learned_from'] / 1e6:.1f} of {found['in_large'] / 1e6:.1f} million papers in large segments, {found['models']} models\n"
             f"all {found['succeeded']:,} uploads succeeded, {count:,} papers as expected, no join pending\n")
