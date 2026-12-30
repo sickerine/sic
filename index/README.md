@@ -514,7 +514,8 @@ Vectors of clients pass from file to file a megabyte at a time, and aren't count
 them are the lists beside them. So with 1 GB of memory, a million vectors of 384 numbers settle in one segment.
 
 Use `store.merge_with_room(memory, bell) { bytes => ... }?` to check disk space
-before writing. Returning false postpones the job. The estimate covers the larger
+before writing. After a no it asks for a smaller group, and if there's none left
+the job waits. The estimate covers the larger
 of the output with a new manifest and the unfinished segment with its temporary
 streams. Training uses the size of the new model. Both include a 10% allowance.
 Compression and other writers can still change what fits. A failed write or
