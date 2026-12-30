@@ -483,7 +483,8 @@ def words_with_costs(folder, archive, language, foreign, many):
     p.add("list_of", bytes(x for page in distinct for x in page))
     assert max(map(len, category_lists)) <= 3
     p.add("lists", bytes(x for l in category_lists for x in [len(l)] + [category[n] for n in l] + [0] * (3 - len(l))))
-    p.add("categories", b"".join(bytes([always | group << 1]) + wide_numbers([place[unknown[name]]], 3) for name, always, group in names))
+    # One more byte, since four are read for a number of three.
+    p.add("categories", b"".join(bytes([always | group << 1]) + wide_numbers([place[unknown[name]]], 3) for name, always, group in names) + bytes(1))
     print(f"  {len(rows)} rows, {len(entries)} entries in {len(different)} lists, {len(kinds)} kinds")
     print(f"  {len(sums.data)} bytes: {', '.join(sums.places)}")
     what = f"the {language.capitalize()} dictionary"
