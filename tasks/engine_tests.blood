@@ -991,7 +991,11 @@ test "an index that's opened wakes a worker that sleeps, and no other" {
             defer Engine.close(move again)
             let bell = Shared.with_mutex(again.ledger.queue) { mut q => q.bell.share() }
             defer Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
-            if asleep { assert Shared.with_mutex(again.shelf) { mut s => s.fall_asleep(0) } }
+            if asleep {
+                assert Shared.with_mutex(again.shelf) { mut s => s.fall_asleep(0) }
+                // As it does before its long sleep.
+                assert !again.looks_again()
+            }
             for _ in 0..2 { Reader.close(move again.read("films")?) }
             assert bell.with { f => f.is_set() } == asleep
             assert !(Shared.with_mutex(again.shelf) { mut s => s.fall_asleep(0) })
@@ -3546,6 +3550,12 @@ test "a small index is put into one segment, but only once nothing came for long
         let quiet = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move quiet)
         e.tidy_up(quiet, { _ => true })
+        // One that was opened since that pass is looked at before the long wait begins.
+        close_index(e, (e.entry("a") ?? fail index_missing("a")).dir)
+        assert segments(e, "a")? == 2
+        let opened: Option<u64> = .Some(std.sys.Clock.now())
+        assert e.sleep(quiet, { _ => true }, opened) == opened && segments(e, "a")? == 2
+        e.tidy_up(quiet, { _ => true })
         // It can take long until it's time for that, so the statistics don't tell of it.
         assert e.index_stats("a", false, true)?.contains("\"segmentsToMerge\":0}")
         let now: Option<u64> = .Some(std.sys.Clock.now())
@@ -5616,5 +5626,155 @@ test "an update that mustn't create documents creates none after a dump either" 
         defer Engine.close(move e)
         while e.step()? { }
         assert here == 1 && contents(e, "films")?.len() == 1
+    }
+}
+
+test "an index that's deleted no longer waits for anything or has a warning kept, and one that's renamed still does" {
+    let lines: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move lines)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), LogKept(lines) } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        for i in 0..2u64 {
+            send(e, "films", i, "red")?
+            assert e.step()?
+        }
+        let bell = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move bell)
+        // There's no room to merge its segments.
+        e.rest(bell) { _ => false }
+        let told: u64 = Shared.with_mutex(lines) { mut l => l.len() }
+        assert told == 1
+        let dir: u32 = (e.entry("films") ?? fail internal("no index")).dir
+        let other: u32 = dir + 1000
+        let later: u64 = std.sys.Clock.now() + AGAIN
+        // Whatever one can wait for, for this one and another.
+        Shared.with_mutex(e.busy) { mut b =>
+            assert b.crammed.len() == 1 && b.no_room.all.len() == 1
+            b.crammed.push((other, "another"))
+            b.no_room.all.push((other, later))
+            for d in [dir, other] {
+                b.unlearned.all.push((d, later))
+                b.due.push((d, 1))
+            }
+        }
+        let _ = e.enqueue(.UpdateIndex { index: "films", primary: .None, name: .Some("movies") }, .None)?
+        while e.step()? { }
+        assert (e.entry("movies") ?? fail internal("no index")).dir == dir
+        assert e.lacks_room(.Some(dir)) && e.waits_of(dir) == 4 && e.waits_of(other) == 4
+        let _ = e.enqueue(.DropIndex { index: "movies" }, .None)?
+        while e.step()? { }
+        assert e.entry("movies") is .None
+        assert !e.lacks_room(.Some(dir)) && e.waits_of(dir) == 0 && e.waits_of(other) == 4
+    }
+}
+
+/// In how many places something is kept that an index waits for.
+priv fn Engine.waits_of(e: Engine, dir: u32) -> u64 {
+    Shared.with_mutex(e.busy) { mut b =>
+        let n: u64 = 0
+        for x in b.crammed { if x.0 == dir { n += 1 } }
+        for x in b.no_room.all { if x.0 == dir { n += 1 } }
+        for x in b.unlearned.all { if x.0 == dir { n += 1 } }
+        for x in b.due { if x.0 == dir { n += 1 } }
+        n
+    }
+}
+
+/// Searches many indexes in turns on a thread of its own, with so many nanoseconds between two, until `small` is in one segment or
+/// it has been long enough. Notes which, and stops the worker.
+priv linear struct Rounds { engine: Engine, joined: Shared<Mutex<bool>>, gap: u64 }
+
+priv fn Rounds.close(move r: Rounds) needs { std.sys.Fs } {
+    let Rounds { engine, joined, .. } = move r
+    Engine.close(move engine)
+    Shared.release_mutex(move joined)
+}
+
+priv fn Rounds.run(move r: Rounds) needs { std.sys.Fs, std.sys.Clock } {
+    let began: u64 = std.sys.Clock.now()
+    let joined: bool = false
+    while !joined && std.sys.Clock.now() < began + 7_000_000_000 {
+        for i in 0..79u64 {
+            let _ = try segments(r.engine, "n$i")
+            if r.gap > 0 { std.sys.Clock.sleep(std.time.nanos(r.gap)) }
+        }
+        joined = (try segments(r.engine, "small")) is .Ok(n) && n == 1
+    }
+    Shared.with_mutex(r.joined) { mut j => j = joined }
+    r.engine.stop()
+    Rounds.close(move r)
+}
+
+/// How many nanoseconds the thread that asks has used a processor, or 0 where the system doesn't tell.
+priv fn used_by_thread() -> u64 needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read("/proc/thread-self/schedstat") else { return 0 }
+    std.num.parse_u64((std.text.from_utf8_slice(bytes) ?? "").split(" ")[0]) ?? 0
+}
+
+test "a small index is put into one segment while searches go round more indexes than stay open, and the worker rests meanwhile" {
+    let wrong: str = ""
+    for gap in [0u64, 20_000_000] {
+        let joined: Shared<Mutex<bool>> = Shared.new_mutex(false)
+        defer Shared.release_mutex(move joined)
+        provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let e = Engine.open(Options { dir: dir.join("db")? })?
+            defer Engine.close(move e)
+            for i in 0..79u64 { send(e, "n$i", i, "word")? }
+            while e.step()? { }
+            uneven_segments(e, "small", 7)?
+            assert segments(e, "small")? == 2
+            let (began, before) = (std.sys.Clock.now(), used_by_thread())
+            match move std.sys.Thread.spawn(Rounds { engine: e.share(), joined: joined.share(), gap }, std.sys.Thread.Options {}, { move r => Rounds.run(move r) }) {
+                .Ok(t) => {
+                    e.work() { _ => true }
+                    std.sys.Thread.join(move t)
+                }
+                .Err(x) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move x
+                    Rounds.close(move arg)
+                    std.test.fail_msg("no thread")
+                }
+            }
+            let (took, used) = (std.sys.Clock.now() - began, used_by_thread() - before)
+            let done: bool = Shared.with_mutex(joined) { mut j => j }
+            if !done || used * 5 > took { wrong.push("A search every ${gap / 1_000_000} ms: joined $done, the worker used ${used / 1_000_000} of ${took / 1_000_000} ms. ") }
+        }
+    }
+    if wrong != "" { std.test.fail_msg(wrong) }
+}
+
+/// Closes the index `a` and opens it again, and tells whether that rings for the worker.
+priv fn rings(e: Engine, dir: u32) -> bool needs { std.sys.Fs } fails { Error } {
+    let bell: Shared<std.sync.WaitFlag> = Shared.with_mutex(e.ledger.queue) { mut q => q.bell.share() }
+    defer Shared.release_with(move bell) { move f => std.sync.WaitFlag.close(move f) }
+    close_index(e, dir)
+    assert segments(e, "a")? == 1
+    bell.with { f => f.is_set() }
+}
+
+test "an index that's opened rings for the worker in its long sleep only, and doesn't make a pause begin again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/db" })?
+        defer Engine.close(move e)
+        send(e, "a", 1, "word")?
+        while e.step()? { }
+        let dir: u32 = (e.entry("a") ?? fail index_missing("a")).dir
+        let quiet = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move quiet)
+        e.tidy_up(quiet, { _ => true })
+        assert !e.looks_again() && rings(e, dir)? && !rings(e, dir)?
+        // One that was opened since the last pass has its turn first.
+        assert e.looks_again() && !rings(e, dir)?
+        e.tidy_up(quiet, { _ => true })
+        assert !e.looks_again() && rings(e, dir)?
+        e.leave_the_disk()
+        assert !e.looks_again() && !rings(e, dir)?
+        let rung = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move rung)
+        rung.notify_all()
+        assert e.sleep(rung, { _ => true }, .Some(5)) == .Some(5)
     }
 }

@@ -32,7 +32,7 @@ map of embedder names. Errors carry `code` and `why`, before any index prefix.
   fragment. The deadline is an optional absolute monotonic time in nanoseconds.
   Batches contain up to ten inputs for repeated templates, one otherwise.
   Up to forty requests share a rate limit decision per indexing call.
-  `endpoint.embed_with(inputs, deadline, tally)?` also counts requests and
+  `endpoint.embed_with(inputs, deadline, tally, loading)?` also counts requests and
   failures in a `Tally`, which a batch shows as its `embedderRequests`, and
   gives up once too many are turned away.
   A text that OpenAI finds too long is sent again cut to 32,764 bytes, then
@@ -90,9 +90,14 @@ again.
 
 On Linux x86-64 the release carries a second build of the encoder for processors
 with x86-64-v4 and AVX-512 VNNI. The server starts it on the first question
-or document of up to 2,048 bytes, including any prefix. Longer texts run in
-the server so a slow calculation does not have to start over after a timeout.
-It starts in a private directory under `/tmp` and removes the program
+of up to 2,048 bytes including any prefix, or the first document being loaded.
+Longer questions run in the server so a slow calculation does not have to
+start over after a timeout. For longer documents during loading, the server
+sends only the pieces the model reads. A document with many pieces takes
+more of the available streams' memory allowance and has longer to finish.
+When a multilingual batch includes a document over 2,048 bytes, at most
+twelve documents from that batch run at once to bound peak memory.
+The encoder starts in a private directory under `/tmp` and removes the program
 and socket names once connected. No shell or second installation is needed.
 The encoder maps the same files as the server and releases them when it exits
 after a minute idle. Moving the data to a different processor needs no change.

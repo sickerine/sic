@@ -7,6 +7,12 @@ pub const WIDTH: u64 = 384
 /// long multilingual questions cannot make both processes do the same expensive work.
 pub const MOST_TEXT: u64 = 2048
 
+/// Scratch space for this many pieces takes one stream's share.
+const PIECES_PER_SLOT: u64 = 2048
+
+/// The high bit of the path length marks a list of little-endian piece numbers.
+pub const PIECES: u32 = 0x8000_0000
+
 /// Maximum payload including the model path.
 pub const MOST_BYTES: u64 = 65536
 
@@ -20,7 +26,7 @@ pub const WORKER: str = "SIC_INTERNAL_ENCODER"
 /// keeping the deadline until the stream comes back, even while all callers are blocked.
 pub enum Notice {
     Stop { signal: std.sys.Signal }
-    Ask { reply: std.sync.Sink<std.os.Fd>, budget: u64 }
+    Ask { reply: std.sync.Sink<std.os.Fd>, budget: u64, slots: u64 }
     Back { fd: std.os.Fd, good: bool }
 }
 
@@ -42,23 +48,23 @@ pub fn post(s: std.sync.Sink<Notice>, move n: Notice) needs { std.sys.Fs } {
     }
 }
 
-priv fn stream(s: std.sync.Sink<Notice>, budget: u64) -> Option<std.os.Fd> needs { std.sys.Fs } {
+priv fn stream(s: std.sync.Sink<Notice>, budget: u64, slots: u64) -> Option<std.os.Fd> needs { std.sys.Fs } {
     let answer = std.sync.Channel.new<std.os.Fd>(1)
     // If the send beat our timeout by a moment, the loan already exists. Return it unused.
     defer std.sync.Channel.close_drain(move answer) { move fd => post(s, .Back { fd: move fd, good: true }) }
-    post(s, .Ask { reply: answer.sink(), budget })
+    post(s, .Ask { reply: answer.sink(), budget, slots })
     match answer.recv_timeout(250_000_000) {
         .Ok(found) => .Some(move found)
         .Err(_) => .None
     }
 }
 
-priv fn request(fd: std.os.Fd, name: str, text: str) -> Option<Vec<f32>> needs { std.sys.Fs } {
+priv fn request(fd: std.os.Fd, name: str, text: [u8], kind: u32) -> Option<Vec<f32>> needs { std.sys.Fs } {
     let packet = std.bytes.Bytes.with_capacity(8 + name.len() + text.len())
     packet.push_u32_le((name.len() + text.len()).to_u32())
-    packet.push_u32_le(name.len().to_u32())
+    packet.push_u32_le(name.len().to_u32() | kind)
     packet.push_str(name)
-    packet.push_str(text)
+    packet.push_bytes(text)
     if (try std.sys.Fs.write_all(fd, packet)).is_err() { return .None }
     let bytes = std.bytes.Bytes.with_capacity(WIDTH * 4)
     while bytes.len() < WIDTH * 4 {
@@ -77,12 +83,29 @@ priv fn sender(key: u64) -> Option<std.sync.Sink<Notice>> {
     .None
 }
 
-fn accelerated(key: u64, name: str, text: str) -> Option<Vec<f32>> needs { std.sys.Fs } {
-    if key == 0 || text.len() > MOST_TEXT || name.len() + text.len() > MOST_BYTES { return .None }
+fn accelerated(key: u64, name: str, text: str, model: sic.embed.Encoder, loading: bool) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if key == 0 { return .None }
+    if text.len() <= MOST_TEXT {
+        return send_text(key, name, std.bytes.of_str(text), 0, if text.len() < 256 { 250_000_000 } else { 2_000_000_000 }, 1)
+    }
+    if !loading { return .None }
+    // Tokenize before borrowing a stream. Neither the unused tail nor the
+    // tokenizer's scratch buffers travel to the other process.
+    let ids = model.document_ids(std.bytes.of_str(text))
+    let bytes = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    for id in ids { bytes.push_u32_le(id) }
+    let slots = 1 + ids.len().saturating_sub(1) / PIECES_PER_SLOT
+    // The longest multilingual documents took about 0.12 ms per piece.
+    // Give them ten times that in addition to the ordinary document deadline.
+    send_text(key, name, bytes, PIECES, 2_000_000_000 + ids.len() * 1_200_000, slots)
+}
+
+priv fn send_text(key: u64, name: str, text: [u8], kind: u32, budget: u64, slots: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if name.len() + text.len() > MOST_BYTES { return .None }
     let .Some(s) = sender(key) else { return .None }
     defer std.sync.Sink.release(move s)
-    let .Some(fd) = stream(s, if text.len() < 256 { 250_000_000 } else { 2_000_000_000 }) else { return .None }
-    let reply = request(fd, name, text)
+    let .Some(fd) = stream(s, budget, slots) else { return .None }
+    let reply = request(fd, name, text, kind)
     post(s, .Back { fd: move fd, good: reply is .Some(_) })
     reply
 }
@@ -97,7 +120,7 @@ test "a short answer from the encoder gives the text back to the server, a compl
             defer std.sys.Fs.close_quiet(move encoder)
             std.sys.Fs.write_all(encoder, packet.view_range(0, n))?
             std.sys.Net.shutdown_write(encoder)?
-            let result = request(server, "model", "an example")
+            let result = request(server, "model", std.bytes.of_str("an example"), 0)
             if n != packet.len() { assert result is .None; continue }
             let .Some(row) = result else { assert false; return }
             assert row.len() == WIDTH

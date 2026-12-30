@@ -11,8 +11,9 @@ is written if one is missing, or if sic was a trial build. sic here is the progr
 `--lto thin` as its `--version` says, while tests, daily work and count.py use the usual build, and no comparison has both.
 A sic from before they had names goes by its commit. The numbers in
 elasticsearch.json and engines.json are copied from elasticsearch.md and engines.md, each a typical and a slow time.
-facet_search.json is written by hand from a race of its own.
-boolean.json is written by boolean/race.py, retrieval.json by retrieval.py, load.json by load.py and fetch.json by fetch.py.
+facet_search.json is written by hand from a race of its own, large_load.json from one large load and the jobs after it.
+boolean.json is written by boolean/race.py, retrieval.json by retrieval.py, load.json by load.py, fetch.json by fetch.py and
+languages.json by languages.py.
 """
 import argparse, datetime, json, os, re, statistics, subprocess, sys, tempfile
 from bench import named
@@ -127,9 +128,9 @@ def folded(title, *tables):
     return f"<details>\n<summary>{title}</summary>\n\n" + "\n\n".join(tables) + "\n\n</details>"
 
 
-def pairs(first, other, rows, more=False):
+def pairs(first, other, rows, more=False, typical="typical"):
     """Typical and slow times of `other` and sic. A row has a name and for both a typical and a slow time."""
-    return table([first, f"{other}, typical", "sic, typical", f"{other}, slow", "sic, slow"],
+    return table([first, f"{other}, {typical}", f"sic, {typical}", f"{other}, slow", "sic, slow"],
                  [[name, number(o[0]), ours(m[0], [o[0]]), number(o[1]), ours(m[1], [o[1]])] for name, o, m in rows])
 
 
@@ -181,6 +182,10 @@ def fetch():
         pairs("milliseconds", "Meilisearch", [(text, kinds[k]["meilisearch"], kinds[k]["sic"]) for k, text in rows.items()])])
 
 
+# The nightly whose program was weighed for load.json, after its other numbers.
+SIZED = "nightly.30"
+
+
 def short():
     """The few numbers at the top of the README: many clients and rest from load.json, loads from meilisearch.json and elasticsearch.json."""
     many, papers, large = (json.load(open(kept(name))) for name in ("load", "meilisearch", "elasticsearch"))
@@ -200,7 +205,7 @@ def short():
         out.append([text, than(small["sic"][k], small["meilisearch"][k], WORDS[name]), than(m, o, WORDS[name])])
     return "\n\n".join([
         table(["sic against", *(ENGINES[e] for e in engines)], out),
-        f"<sub>[Titles](bench/load.md): {versions(many, 'sic', *engines)}. Papers: {versions(papers, 'sic', 'meilisearch')} ([numbers](bench/meilisearch.md)), "
+        f"<sub>[Titles](bench/load.md): {versions(many, 'sic', *engines)}, the size of the program from sic {SIZED}. Papers: {versions(papers, 'sic', 'meilisearch')} ([numbers](bench/meilisearch.md)), "
         f"{versions({'versions': large['versions']['loads']}, 'sic', 'elasticsearch')} ([numbers](bench/elasticsearch.md#five-runs-in-turns)).</sub>"])
 
 
@@ -232,14 +237,54 @@ def few_boolean():
 
 
 def meaning():
-    """How good the answers to questions are, for the README. retrieval.md has the rest."""
-    all = json.load(open(kept("retrieval")))
-    names = {e: ENGINES[e] for e in ("sic", "meilisearch", "elasticsearch")}
-    ways = {"words": "questions", "meaning": "meaning", "words and meaning": "mixed"}
+    """How much of the nearest papers engines find by meaning, and how fast, for the README. vectors.md has the rest."""
+    all = json.load(open(kept("vectors")))
+    engines = ("sic", "meilisearch", "elasticsearch")
+    steady = [all["sustained"]["papers"]["summary"][e] for e in engines]
+
+    def reached(goal, clients="1", value="p50_ms"):
+        """What was measured in the setting with the least work that finds so many, the time of a search with one client by default."""
+        return [next(s[clients][value] for s in all["searches"] if s["store"].startswith(e + "-") and s["mode"] == "vector" and goal in s["goals"]) for e in engines]
+
+    def row(name, values, more, unit=""):
+        mine, *others = values
+        return [name, ours(mine, others, more, unit), *(number(x) + unit for x in others)]
+    public = [all["sustained"]["nyt"]["summary"][e] for e in engines]
     return "\n\n".join([
-        table(["how good the answers are", *names.values()], [[text, *judged(all, (way,) * 3, lambda r: r["mean"][0], names)] for text, way in ways.items()]),
-        f"<sub>nDCG@10, from 0 to 100: the mean of {len(all['sets'])} public sets of questions with judged documents. Each engine was set up for questions, sic with its experimental `/ask`, and all got the same vectors. "
-        f"With its own model instead sic gets {next(r['mean'][0] for r in all['rows'] if r['way'] == 'built-in meaning'):.1f} by meaning and {next(r['mean'][0] for r in all['rows'] if r['way'] == 'built-in mixed'):.1f} with both. {versions(all, *names)}.</sub>"])
+        table(["by meaning, 1 million papers", *(ENGINES[e] for e in engines)],
+              [row("right results, with the defaults", [s["equal_question_percent"] for s in steady], True, "%"), row("a search, with the defaults", reached("default"), False, " ms"),
+               row("searches a second, 16 clients", [s["qps"] for s in steady], True), row("a search that finds at least 90%", reached("90"), False, " ms"),
+               row("searches a second at 90%, 16 clients", reached("90", "16", "qps"), True)]),
+        f"<sub>Right results: how many of the 20 nearest papers are among the first 20 hits. {versions(all, *engines)}, all with the same vectors and files in memory, without the time to make a question's vector. The searches a second at 90% come from short batches, those with the defaults from runs of ten seconds. On the public NYTimes set they find "
+        + ", ".join(f"{number(s['equal_question_percent'])}%" for s in public) + " with " + ", ".join(number(s["qps"]) for s in public) + " searches a second. [Everything measured](bench/vectors.md)</sub>"])
+
+
+LANGUAGES = {"en": "English", "de": "German", "th": "Thai", "zh": "Chinese", "ja": "Japanese", "ko": "Korean", "ja, said": "Japanese, set", "de, said": "German, set"}
+
+
+def languages():
+    """Loading and searching texts in six languages, in instructions."""
+    all = json.load(open(kept("languages")))
+    every = {text: all["languages"][k] for k, text in LANGUAGES.items()}
+    six = {text: l for text, l in every.items() if "set" not in text}
+    less, english = ("less", "more"), every["English"]
+    kinds = {"title": "a title", "typing": "while typing", "words": "three words", "often": "a common word"}
+    more = {**kinds, "misspelled": "a misspelled title", "phrase": "a phrase of three words", "marks": "a title, with marks in the hits"}
+    asked, others = (sum(l[k] for l in six.values()) for k in ("asked", "other"))
+    said = every["German, set"]
+    return "\n\n".join([
+        f"{versions(all, 'sic', 'meilisearch')}, {all['date']}, {english['articles']:,} articles in each language. The cheaper of {all['rounds']} rounds in turns.",
+        table(["to load 1 MB of text", "Meilisearch", "sic", "sic takes", "sic, English = 1"],
+              [[text, number(o["load"]), ours(m["load"], [o["load"]]), than(m["load"], o["load"], less), f"{m['load'] / english['sic']['load']:.1f}"] for text, l in six.items() for o, m in [(l["meilisearch"], l["sic"])]]),
+        table(["to answer, sic takes", *kinds.values()], [[text, *(than(l["sic"][k][1], l["meilisearch"][k][1], less) for k in kinds)] for text, l in six.items()]),
+        "Millions of instructions, and the mean of all searches of a kind. The common word that sic needs most for:",
+        table(["", "word", "Meilisearch", "sic"], [[text, word, f"{o:,}", f"{m:,}"] for text, l in six.items() for word, m, o in [l["dearest"]]]),
+        f"{others or 'None'} of these {asked:,} searches had another answer. With the language set to German it was {said['other']} of {said['asked']}, and loading 1 MB took sic {number(said['sic']['load'])}.",
+        folded("All searches in millions of instructions, disk and memory",
+               *(pairs(kind, "Meilisearch", [(text, l["meilisearch"][k][1:], l["sic"][k][1:]) for text, l in every.items()], typical="mean") for k, kind in more.items()),
+               table(["megabytes", "Meilisearch, on disk", "sic, on disk", "Meilisearch, most memory", "sic, most memory"],
+                     [[f"{text}, {number(l['megabytes'])} MB of text", *(cell for k, by in (("disk", l["megabytes"]), ("memory", 1)) for o, m in [(l["meilisearch"][k] * by, l["sic"][k] * by)] for cell in (number(o), ours(m, [o])))]
+                      for text, l in every.items()]))])
 
 
 WAYS = {"warm": "files in memory", "cold": "nothing in memory", "clients": "16 at once"}
@@ -334,6 +379,73 @@ def judged(all, ways, get, engines):
     return [bold(f"{mine:.1f}", mine >= max(others) - 1), *(f"{x:.1f}" for x in others)]
 
 
+def vectors():
+    """Use the long runs for defaults at 16 clients, and equal batches for the higher targets."""
+    data = json.load(open(kept("vectors")))
+    engines = ("sic", "meilisearch", "elasticsearch")
+    heads = [ENGINES[e] for e in engines]
+
+    def row(label, values, digits=2, unit="", lower=False):
+        measured = [v for v in values if v is not None]
+        best = (min if lower else max)(measured)
+        return [label, *("missed" if v is None else bold(f"{v:,.{digits}f}" + unit, i == 0 and v == best) for i, v in enumerate(values))]
+
+    def defaults(dataset):
+        return [data["sustained"][dataset]["summary"][e] for e in engines]
+
+    def comparison(mode, goals):
+        rows = []
+        for goal in goals:
+            found, latency, rates = [], [], []
+            for e, steady in zip(engines, defaults("papers")):
+                choices = [s for s in data["searches"] if s["store"].startswith(e + "-") and s["mode"] == mode and goal in s["goals"]]
+                if not choices:
+                    found.append(None)
+                    latency.append(None)
+                    rates.append(None)
+                    continue
+                case, = choices
+                found.append(steady["equal_question_percent"] if goal == "default" else case["1"]["percent"])
+                latency.append(case["1"]["p50_ms"])
+                rates.append(steady["qps"] if goal == "default" else case["16"]["qps"])
+            label = "Default" if goal == "default" else goal + "%"
+            rows.extend([[label, *row("Found" if mode == "vector" else "Nearest neighbours kept", found, unit="%")],
+                         [label, *row("1 client", latency, unit=" ms", lower=True)],
+                         [label, *row("16 clients, searches/s", rates, 0)]])
+        return table(["Goal", "By meaning" if mode == "vector" else "Words and meaning", *heads], rows)
+
+    reference = data["nytimes"]["plain_hnsw_check"]
+    stores = data["stores"]
+    es = data["checks"]["elasticsearch-default"]
+    meili = stores["meilisearch-default"]
+    stored = [data["stored_papers"]["engines"][e]["21"]["recall"] for e in engines]
+    return "\n\n".join([
+        versions(data, *engines) + ". " + data["date"] + ".",
+        comparison("vector", ["default", "90", "95"]),
+        "## When a paper is the question",
+        "The questions account for part of the gap. We used 200 of the indexed papers as queries, requested 21 hits and left the paper itself out of the answers and the exact search.",
+        table(["Default settings", *heads], [row("Found", stored, unit="%")]),
+        f"On a separate check with {es['searches']['default']['n']} questions, Elasticsearch found {es['searches']['default']['recall']:.2f}% at its defaults. "
+        f"Asking for 200 candidates raised that to {es['searches']['200']['recall']:.2f}%. Merging the {len(es['segments'])} segments into one and asking for 200 gave {es['searches']['merged 200']['recall']:.2f}%.",
+        "## With words as well",
+        "A good match on words can displace a nearer paper. This counts how many of the nearest 20 remain. For how useful the answers are, see [the questions with human judgments](retrieval.md).",
+        comparison("hybrid", ["90", "95"]),
+        "## A public set",
+        "On [NYTimes](https://ann-benchmarks.com/nytimes-256-angular_10_angular.html) we used the supplied questions and checked their nearest neighbours by cosine. "
+        f"We omitted 239 zero vectors and 9 zero queries because their angle is undefined. That leaves {data['nytimes']['rows']:,} documents with {data['nytimes']['dimensions']} numbers each. Elasticsearch chose `int8_hnsw` here.",
+        table(["NYTimes, defaults", *heads], [row("Found", [s["equal_question_percent"] for s in defaults("nyt")], unit="%"),
+                                             row("16 clients, searches/s", [s["qps"] for s in defaults("nyt")], 0)]),
+        "As a separate check we ran plain HNSW on Elasticsearch with 16 links, 500 candidates at construction and 200 at search. "
+        f"It found {reference['percent_ann']:.2f}% of the nearest ten across all 9,991 nonzero queries using the ANN-Benchmarks tolerance. "
+        f"The closest comparison we found is hnswlib at {reference['baseline']['published_percent']:.2f}%. We inferred its search setting from the [published list]({reference['baseline']['settings']}).",
+        "## Space on disk, including the text",
+        table(["OpenAlex, defaults", *heads], [row("After loading", [stores[e + "-default"]["load"]["disk"] / 1e9 for e in engines], unit=" GB", lower=True)]),
+        f"Meilisearch’s own compaction command took {meili['compaction_seconds']:.0f} seconds and brought its store down to {meili['compacted_disk_bytes'] / 1e9:.2f} GB. We timed it on that smaller store.",
+        "## What the clients used",
+        "The 16 HTTP clients shared the server’s 16 logical CPUs. These are the CPU seconds they used per second of the sustained run, including sending and receiving. They parsed the answers afterwards.",
+        table(["Client CPU, defaults", *heads], [[label, *(f"{s['client_cores']:.2f}" for s in defaults(dataset))] for label, dataset in [("OpenAlex", "papers"), ("NYTimes", "nyt")]])])
+
+
 def retrieval():
     """How good the answers of three engines are in four ways of asking, over all sets and in each."""
     all = json.load(open(kept("retrieval")))
@@ -384,8 +496,25 @@ def load():
     def numbers(first, rows):
         return table([first, *(ENGINES[e] for e in names)],
                      [[name, *(shown(get(e), unit) for e in names[:-1]), ours(get("sic"), [get(e) for e in names[:-1]], more, unit)] for name, get, unit, _, more in rows])
-    return "\n\n".join([versions(all, "sic", "meilisearch", "elasticsearch") + f", {all['date']}.", compared("sic takes", rows), compared("sic answers a second", asked),
+    return "\n\n".join([versions(all, "sic", "meilisearch", "elasticsearch") + f", {all['date']}. The size of the program is that of sic {SIZED}.", compared("sic takes", rows), compared("sic answers a second", asked),
                         folded("All numbers", numbers("", rows), numbers("answers a second", asked), numbers("a slow answer, ms", waits))])
+
+
+def large_load():
+    """Loading 93 million papers, joining their segments with more or less memory, and what each of these costs a search."""
+    all = json.load(open(kept("large_load")))
+    load, seconds, gigabytes = all["load"], lambda x: f"{x:,.0f} s", lambda x: f"{x / 1e9:.1f} GB"
+    return "\n\n".join([
+        f"{versions(all, 'sic')}, {all['date']}.",
+        table([f"{all['documents']:,} papers", "sic"],
+              [["ready to search", seconds(load["load_seconds"])], ["of these it had nothing to do", seconds(load["idle_seconds"])], ["processor time", seconds(load["load_cpu_seconds"])],
+               ["most memory", number(load["load_memory_bytes"] / 1e6) + " MB"], ["most on disk while loading", gigabytes(load["most_disk_bytes"])],
+               ["on disk", gigabytes(load["disk_bytes"])], ["on disk per paper", f"{load['disk_bytes'] / all['documents']:.0f} bytes"], ["segments", str(load["segments"])]]),
+        table(["joined with", "segments", "it took", "most memory", "most on disk"],
+              [[j["with"], str(j["segments"]), seconds(j["seconds"]), number(j["memory_bytes"] / 1e6) + " MB", gigabytes(j["most_disk_bytes"])] for j in all["joined"]]),
+        table(["a typical search in", "nothing in memory", "read from the disk", "files in memory", "over 1.5 s"],
+              [[f"{n} segments", number(s["nothing in memory"]) + " ms", number(s["read_bytes"] / 1e6) + " MB", number(s["files in memory"]) + " ms", f"{s['over 1.5 s']} of {s['asked']}"]
+               for n, s in all["searches"].items()])])
 
 
 def write():
@@ -394,7 +523,9 @@ def write():
               "elasticsearch.md": {"elasticsearch": elasticsearch},
               "boolean.md": {"boolean": boolean},
               "engines.md": {"engines": engines},
-              "load.md": {"load": load},
+              "languages.md": {"languages": languages},
+              "load.md": {"load": load, "large_load": large_load},
+              "vectors.md": {"vectors": vectors},
               "retrieval.md": {"retrieval": retrieval, "every": every}}
     for file, parts in blocks.items():
         text = open(os.path.join(HERE, file)).read()
