@@ -14,8 +14,11 @@ Files of the snapshot that are in the FOLDER of --files aren't downloaded; with 
 --sorted loads the papers as subject_order/sort.py left them in a FOLDER, in the order it gave them, and downloads nothing. That has to be done with the same --every.
 Each file is sent alone, for how many papers an upload has decides how much sic joins after it.
 
-Each time sic starts, and after each group, it notes how many papers are in segments of 1.5 million and more, how many of them sic learned from, and how many
-models the segments have. Of sorted papers sic should only learn from those that come first, and have one model from then on. `starts` is how often it was
+Each time sic starts, and after each group, it notes what the store's manifest says. `trained_for` is how many papers there were when sic last took a new
+model: with sorted papers that should stay below how many come first, and `models` should be 1 from then on. Both are needed, for a model can have come and
+gone since the last note, and an old one can stay for a while. `tried` of the papers `in_large` segments, of 1.5 million and more, sic at least learned from
+before it joined them, and mostly it kept the model it had. The manifest may be some uploads behind: `as_of` is how many papers it knows. What was learned
+since then isn't in it, nor is what sic learned and gave up when an upload came. `without_model` papers aren't packed at all yet. `starts` is how often sic was
 started so far, and `gathered_seconds` how long the papers took before that. `idle_seconds` is how long sic had nothing to do since the last note, and
 `longest_idle` the most of it at once: from the end of the last upload that was there, or from its start, until the next one was there whole. What it joined
 in that time counts too, for that's when it learns. A stop ends a pause as well, but one by `kill -9` leaves no note, so what sic waited before that is
@@ -148,11 +151,21 @@ def some(file, count, chance):
     return b"".join(chance.sample(lines, min(count, len(lines))))
 
 
-def learned(store):
-    """How many papers are in large segments, how many of them a join learned from before it packed them, and how many models there are."""
-    pieces = [p for path in store.glob("data/indexes/*/manifest") for p in json.loads(path.read_bytes()[:-8])["pieces"]]
-    large = [p for p in pieces if p["docs"] >= LARGE]
-    return {"in_large": sum(p["docs"] for p in large), "learned_from": sum(p["docs"] for p in large if p["fitted"]), "models": len({p["model"] for p in pieces})}
+def in_manifest(store):
+    """What the manifest on the disk says, which may be some uploads behind: of how many papers, how many models their segments have and how many papers are in
+    segments without any, how many papers there were when sic last took a new model, and how many are in large segments. Of these `tried` are at least so
+    many as sic learned from before a join, whether or not it took the model then."""
+    out, models = {"as_of": 0, "models": 0, "without_model": 0, "trained_for": 0, "in_large": 0, "tried": 0}, set()
+    for path in store.glob("data/indexes/*/manifest"):
+        found = json.loads(path.read_bytes()[:-8])
+        pieces, large = found["pieces"], [p for p in found["pieces"] if p["docs"] >= LARGE]
+        models |= {(path, p["model"]) for p in pieces if p["model"]}
+        out["as_of"] += found["docs"]
+        out["without_model"] += sum(p["docs"] for p in pieces if not p["model"])
+        out["trained_for"] = max(out["trained_for"], found["trained_for"])
+        out["in_large"] += sum(p["docs"] for p in large)
+        out["tried"] += sum(min(p["docs"], p["fitted"]) for p in large)
+    return {**out, "models": len(models)}
 
 
 def moment(text):
@@ -253,7 +266,7 @@ def main():
         left, waits, free = [set(group) for group in names], [], 0.0
 
         def note(what, **more):
-            run.note(what, starts=state["starts"], idle_seconds=round(sum(waits), 1), longest_idle=round(max(waits, default=0), 1), **learned(store), **more)
+            run.note(what, starts=state["starts"], idle_seconds=round(sum(waits), 1), longest_idle=round(max(waits, default=0), 1), **in_manifest(store), **more)
             waits.clear()
 
         def done(name):
@@ -315,7 +328,7 @@ def main():
                 if "Merging segments:" in (store / "log").read_text(errors="replace"):
                     raise SystemExit("a join failed during the final wait")
                 found = {"written by": short(known), "documents": count, "bytes": disk(str(store)), "succeeded": sum(map(len, names)),
-                         "segments": len(glob.glob(f"{store}/data/indexes/*/*.seg")), "records": expected, **learned(store)}
+                         "segments": len(glob.glob(f"{store}/data/indexes/*/*.seg")), "records": expected, **in_manifest(store)}
                 of_all = share([f for g in whole for f in g])
             finally:
                 run.end()
@@ -330,7 +343,7 @@ def main():
                 fetching.kill()
                 fetching.join()
         write(work / "load.txt", told_load(found, state, state["files"], state["packed"], cores) + f"\n\nat rest, for the whole snapshot by the bytes of its files: {found['bytes'] * of_all / 1e9:.0f} GB\n"
-            f"learned from {found['learned_from'] / 1e6:.1f} of {found['in_large'] / 1e6:.1f} million papers in large segments, {found['models']} models\n"
+            f"{found['models']} models, the last one taken when there were {found['trained_for'] / 1e6:.2f} million papers\n"
             f"nothing to do for {sum(m.get('idle_seconds', 0) for m in state['marks']):.1f} s while loading, at most {max(m.get('longest_idle', 0) for m in state['marks']):.1f} s at once\n"
             f"all {found['succeeded']:,} uploads succeeded, {count:,} papers as expected, no join pending\n")
         write(rested, json.dumps(found))
