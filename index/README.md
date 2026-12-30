@@ -220,8 +220,9 @@ it only requires both words to occur in one field. Counting stops at `limit`.
 
 A short beginning can have so many words that looking into each of their lists takes most of a search. In a segment where those are
 more than 3 MB they're laid out by document once for all searches that run at the moment ([commons.blood](commons.blood)). The first one that
-needs them does it, and the last one lets go of them. All indexes together have an eighth of `--max-indexing-memory` for that, and no more than
-128 MB. Where there's no room each search goes on by itself.
+needs them does it, and the last one lets go of them. All indexes together have an eighth of `--max-indexing-memory` for that,
+and no more than 128 MB. What takes more than a quarter of it is laid out in a compact form ([compact.blood](compact.blood)), where a hit has
+to read a little again. Where there's no room for that either each search goes on by itself.
 
 Typo expansion excludes zero edits. Its maximum is 0, 1 or 2 as decided by the caller.
 A change to the first character costs an additional edit. At most 150 one-edit and 50 two-edit
