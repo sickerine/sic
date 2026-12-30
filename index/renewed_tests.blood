@@ -46,6 +46,10 @@ priv fn is_in_order(c: Column) -> bool {
 priv fn agrees(store: Store, model: std.OrderedMap<u64, Shown>) -> bool needs { std.sys.Fs } fails { Error } {
     let s = store.snapshot()?
     defer Snapshot.close(move s)
+    s.agrees(model)?
+}
+
+priv fn Snapshot.agrees(s: Snapshot, model: std.OrderedMap<u64, Shown>) -> bool fails { Error } {
     if s.len() != model.len() { return false }
     let red = 0u64
     let docs: Vec<(u32, Shown)> = []
@@ -1555,13 +1559,14 @@ test "several large columns that are made in parts at once are what each would b
             let at: Vec<u32> = [0, 1000, (GROUPS_AT_ONCE * GROUP - 1).to_u32(), (GROUPS_AT_ONCE * GROUP).to_u32(), (has - 1).to_u32()]
             all.push(NewNumbers { piece, field: s.field(name) ?? 0, numbers: [NewNumber { x: 0.5 + row.to_f64() } for row in at], rows: move at })
         }
-        let made: Vec<std.bytes.Bytes> = []
-        s.state.new_columns(all, mut made)
+        let (swaps, made): (Vec<Swap>, Vec<std.bytes.Bytes>) = ([], [])
+        s.state.new_columns(all, mut swaps, mut made)
         assert made.len() == 3
         for k in 0..3u64 {
             let alone = s.state.new_column(all[k])
+            let old = Column.open(s.state.segment(0).column_bytes(all[k].field) ?? [])
             // With so few kinds, documents without one have an entry too.
-            assert Column.open(made[k]).renumber_parts().len() == [3u64, 2, 3][k] && std.bytes.eq(made[k], alone)
+            assert old.renumber_parts(old.renumber(all[k].rows, [n.x for n in all[k].numbers])).len() == [3u64, 2, 3][k] && std.bytes.eq(made[k], alone)
         }
     }
 }
@@ -1699,6 +1704,236 @@ test "searches that begin and end while an index is made safe leave none of its 
             let used = Shared.with_mutex(all) { mut h => h.used }
             if used != 0 { std.test.fail_msg("round $round: $used bytes are still taken") }
             assert files_of("/data/db", ".part")? == 1
+        }
+    }
+}
+
+test "stock that moves between products keeps its column, for whoever began before, after any cut and when a value comes or goes" (seed: u64) {
+    let (at, edges, kept, made) = (0u64, 0u64, 0u64, 0u64)
+    // The first pass only counts the writes. Each of the others ends at one of them.
+    while at <= edges {
+        let rng = std.rand.seeded(seed)
+        let disk: Shared<Mutex<Illness>> = Illness.new(0, true)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, Ill(disk), std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/data")?
+            if rng.below(3) > 0 { std.sys.Fs.make_dir_all("/dev/shm")? }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            let model: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
+            let log: Vec<std.bytes.Bytes> = []
+            let store = Store.open_logged("/data/db", [])?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"], sortable: ["price"] })
+            for id in 0..300u64 {
+                let d = Shown { text: "red", tag: "\"${"some words that make it longer ".repeat(20)}\"", numbers: ["${rng.below(8)}", if rng.below(2) == 0 { "true" } else { "false" }] }
+                b.put(d.json(id))
+                model.insert(id, d)
+            }
+            let _ = store.write(b, ROOM)?
+            log.append_move(store.records())
+            store.accept()
+            let first = store.snapshot()?
+            defer Snapshot.close(move first)
+            let before = model.clone()
+            let start = requests_of(disk)
+            fail_after(disk, at)
+            let rows: Vec<u64> = [rng.below(300) for _ in 0..12]
+            let whole = true
+            for turn in 0..6 {
+                // The same rows twice, others, then a value comes, goes again, and only one product is left with one.
+                if turn == 2 { rows = [rng.below(300) for _ in 0..1 + rng.below(30)] }
+                let after = model.clone()
+                let c = Batch.new()
+                let some: Vec<u64> = if turn == 4 { [7] } else { rows.clone() }
+                for id in some {
+                    let d: Shown = after.get_cloned(id) ?? fail damaged("model")
+                    d.numbers = [match turn { 3 => if id == rows[0] { "99" } else { "${rng.below(8)}" }, _ => "${rng.below(8)}" }, if rng.below(2) == 0 { "true" } else { "false" }]
+                    c.update("{\"id\":$id,\"price\":${d.numbers[0]},\"stock\":${d.numbers[1]}}")
+                    after.insert(id, d)
+                }
+                {
+                    let s = store.snapshot()?
+                    defer Snapshot.close(move s)
+                    let field = s.field("price") ?? 0
+                    let changed: Vec<(u32, f64)> = []
+                    for (id, d) in after.entries() {
+                        if (model.get_cloned(id) ?? fail damaged("model")).numbers[0] == d.numbers[0] { continue }
+                        let p = s.state.place(s.number("$id") ?? 0) ?? fail damaged("place")
+                        if p.piece == 0 { changed.push((p.local, (std.num.parse_u64(d.numbers[0]) ?? 0).to_f64())) }
+                    }
+                    changed.sort_unstable_by { a, b => a.0.cmp(b.0) }
+                    let old = Column.open(s.segment(0).column_bytes(field) ?? [])
+                    if old.swapped([x.0 for x in changed], [x.1 for x in changed]) is .Some(_) { kept += 1 } else { made += 1 }
+                }
+                if (try store.write(c, ROOM)) is .Err(_) { whole = false; break }
+                log.append_move(store.records())
+                store.accept()
+                model = move after
+                assert agrees(store, model)?
+            }
+            if at == 0 { edges = requests_of(disk) - start }
+            assert first.agrees(before)?
+            if whole && (try store.settle()) is .Ok(_) && rng.below(2) == 0 { log.clear() }
+            cut_power(disk, rng.next())?
+            let next = match try Store.open_logged("/data/db", log) { .Ok(s) => move s, .Err(x) => { std.test.fail_msg("write $at of $edges: ${x.message}"); return } }
+            defer Store.close(move next)
+            if !agrees(next, model)? { std.test.fail_msg("write $at of $edges: other documents or numbers") }
+        }
+        at += 1
+    }
+    assert kept > 0 && made > 0
+}
+
+/// What decides where few changes go: the bytes of the first segment's new columns and of each field's column, which of them are new, and
+/// the bytes and documents of all segments.
+priv struct Sizes { id: u64, renewed: u64, columns: Vec<u64>, new: Vec<bool>, pieces: Vec<(u64, u64, u64)> }
+
+priv fn sizes_of(store: Store) -> Sizes needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let first = s.segment(0)
+    let of = [s.field(name) ?? 0 for name in FIELDS]
+    Sizes {
+        id: s.state.info.pieces[0].id, renewed: if s.state.files[0].renewed is .Some(k) { s.state.info.assets[k].bytes } else { 0 }
+        columns: [(first.column_bytes(f) ?? []).len() for f in of], new: [first.is_renewed() && first.new_column(f) is .Some(_) for f in of]
+        pieces: [(p.id, p.bytes, p.docs.to_u64()) for p in s.state.info.pieces]
+    }
+}
+
+priv fn pages(bytes: u64) -> u64 { (bytes + 4095) / 4096 * 4096 }
+
+/// Whether a document is still in the first segment.
+priv fn has_stayed(store: Store, id: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let s = store.snapshot()?
+    defer Snapshot.close(move s)
+    let p = s.state.place(s.number("$id") ?? 0) ?? fail damaged("place")
+    p.piece == 0
+}
+
+test "few changes are written with their documents until these have taken what the columns would, and then into the columns in memory" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    // With most prices the same, a load writes them in layers, where no entry can change by itself.
+    for (uneven, shared, room) in [(false, rng.below(3) > 0, rng.below(4) > 0), (true, true, true)] { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/data")?
+        if shared { std.sys.Fs.make_dir_all("/dev/shm")? }
+        let model: std.OrderedMap<u64, Shown> = std.OrderedMap.new()
+        let log: Vec<std.bytes.Bytes> = []
+        let (next, held, stayed, written, joined, first) = (0u64, false, 0u64, 0u64, 0u64, 0u64)
+        for life in 0..2 {
+            // Only the columns are left of the last one, if the log still has their numbers.
+            let (spent, moved, known): (u64, u64, Vec<u64>) = (0, 0, [])
+            let store = Store.open_logged("/data/db", log, false, .None, true, Holding.new(if room { HOLDING } else { 0 }))?
+            defer Store.close(move store)
+            if life == 0 {
+                let b = Batch.new()
+                b.settings = .Some(Settings { searchable: ["text"], filterable: ["price", "stock"] })
+                for id in 0..20_000u64 {
+                    let d = Shown { text: "red", tag: "", numbers: ["${if !uneven { id % 40 } else if id % 8 == 0 { id / 8 % 40 } else { 1 }}", "${id % 7}"] }
+                    b.put(d.json(id))
+                    model.insert(id, d)
+                }
+                let _ = store.write(b, 256 << 20)?
+                store.accept()
+                store.settle()?
+                let s = store.snapshot()?
+                defer Snapshot.close(move s)
+                assert Column.open(s.segment(0).column_bytes(s.field("price") ?? 0) ?? []).is_flat() != uneven
+            }
+            for _ in 0..40 {
+                // Joins of small segments, which write such documents once more.
+                if rng.below(6) == 0 {
+                    if store.merge_with_room(256 << 20, std.sync.WaitFlag.new(), { _ => true }, false, false, false, .First, false)? { joined += 1 }
+                    log.append_move(store.records())
+                }
+                let before = sizes_of(store)?
+                assert before.id == first || first == 0
+                first = before.id
+                for (id, bytes, docs) in before.pieces {
+                    if moved != 0 && !known.contains(id) { spent += (pages(bytes) + if bytes <= 256 << 10 { 2 * bytes } else { 0 }) * std.num.min(docs, moved) / docs }
+                }
+                // One or two documents, each with one of the fields or both, now and then with a value that nobody has. Sometimes ten more
+                // with new prices, which are worth a column in any case.
+                let c = Batch.new()
+                let (some, all, fresh): (Vec<(u64, u64)>, u64, u64) = ([], 0, 0)
+                let (few, best) = (1 + rng.below(2), if rng.below(8) == 0 { 1u64 } else { 0 })
+                for k in 0..few + 10 * best {
+                    let (d, fields) = (model.get_cloned(next) ?? fail damaged("model"), if k < few { 1 + rng.below(3) } else { 1 })
+                    let parts = ""
+                    for f in 0..2u64 {
+                        if fields & (1u64 << f) == 0 { continue }
+                        let many = [40u64, 7][f]
+                        let new = rng.below(12) == 0
+                        d.numbers[f] = if new { "${1000 + next}" } else { "${((std.num.parse_u64(d.numbers[f]) ?? 0) + 1 + rng.below(many - 1)) % many}" }
+                        if new { fresh |= 1u64 << f }
+                        parts = "$parts,\"${FIELDS[f]}\":${d.numbers[f]}"
+                    }
+                    c.update("{\"id\":$next$parts}")
+                    model.insert(next, d)
+                    some.push((next, fields))
+                    all |= fields
+                    next += 1
+                }
+                if rng.below(4) == 0 {
+                    let d = Shown { text: "blue ".repeat(rng.below(300)), tag: "", numbers: ["1", "2"] }
+                    c.put(d.json(100_000 + next))
+                    model.insert(100_000 + next, d)
+                }
+                let _ = store.write(c, 256 << 20)?
+                log.append_move(store.records())
+                store.accept()
+                // The file is as long as the columns that it has, and it's written again unless it still waits in memory.
+                let due = if held || best != 0 { 0 } else { before.renewed }
+                for f in 0..2u64 { if all & ~best & (1u64 << f) != 0 && !before.new[f] { due += before.columns[f] } }
+                let (stay, go, swapped) = (0u64, 0u64, 0u64)
+                for (id, fields) in some {
+                    let more = fields & ~best
+                    let expected = more == 0 || room && spent >= due && more & fresh == 0
+                    if has_stayed(store, id)? != expected { std.test.fail_msg("document $id changed $fields, new values in $fresh, $spent spent of $due: expected to stay $expected") }
+                    if expected { stay += 1 } else { go += 1 }
+                    if expected && more != 0 { swapped += 1 }
+                }
+                let (bytes, docs) = (0u64, 0u64)
+                let after = sizes_of(store)?
+                for (id, size, n) in after.pieces { if !before.pieces.any({ x => x.0 == id }) { bytes += pages(size) + 2 * size; docs += n } }
+                known = [x.0 for x in after.pieces]
+                spent = if stay > 0 { 0 } else { spent + go * bytes / docs }
+                moved = if stay > 0 { 0 } else { moved + go }
+                held = stay > 0 && shared && room || stay == 0 && held
+                stayed += swapped
+                written += go
+                if rng.below(15) == 0 {
+                    store.settle()?
+                    log.clear()
+                    held = false
+                }
+            }
+            assert agrees(store, model)?
+        }
+        assert written > 0 && joined > 0 && (stayed > 0) == room
+    } }
+}
+
+test "few changes stay with their documents where there's no room or a column has so many values that swapping them is more work" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/dev/shm")?
+        for (changed, most, expected) in [(1u64, HOLDING, false), (8, HOLDING, true), (8, 0, false)] {
+            let store = Store.open_logged("/data/db$changed$most", [], false, .None, true, Holding.new(most))?
+            defer Store.close(move store)
+            let b = Batch.new()
+            b.settings = .Some(Settings { searchable: ["text"], filterable: ["price"] })
+            for id in 0..30_000u64 { b.put("{\"id\":$id,\"price\":${id % 10_000}}") }
+            let _ = store.write(b, 256 << 20)?
+            store.accept()
+            let stayed = false
+            for turn in 0..150u64 {
+                let c = Batch.new()
+                for id in turn * changed..(turn + 1) * changed { c.update("{\"id\":$id,\"price\":${(id + 3000) % 10_000}}") }
+                let _ = store.write(c, 256 << 20)?
+                store.accept()
+                if has_stayed(store, turn * changed)? { stayed = true; break }
+            }
+            if stayed != expected { std.test.fail_msg("$changed at a time, room for $most: stayed $stayed") }
         }
     }
 }
