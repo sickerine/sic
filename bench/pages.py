@@ -3,27 +3,31 @@
 
     pages.py prepare WORK COUNT SAMPLE FILE... [--vectors ROWS.f16]
     pages.py load WORK ENGINE [--tuned]
+    pages.py tune WORK ENGINE [--hnsw]
     pages.py run WORK ENGINE ROUND [--tuned] [--cold] [--profile]
     pages.py report WORK [WORK...]
 
 Use an empty WORK for each collection. ENGINE is sic, meilisearch or elasticsearch.
 SIC and MEILISEARCH name executables, ENGINES the folder from engines/setup.sh.
-MEMORY (bytes) includes the file cache. Requires cgroup v2, numpy and orjson.
+MEMORY (bytes) includes the file cache. crawl.c is the client. Requires cgroup v2, a C compiler, numpy and orjson.
 """
-import argparse, datetime, hashlib, http.client, io, select, math, multiprocessing, os, random, signal, statistics, subprocess, sys, time
+import argparse, concurrent.futures, datetime, hashlib, http.client, io, math, os, random, signal, statistics, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 import numpy as np
 import orjson
 from bench import to_merge
 from fetch import FIELDS, same
-from load import connect, whole, wire
+from load import wire
 from nearest import WANTED, WIDTH
 sys.path.insert(0, str(Path(__file__).resolve().parent / "engines"))
 import engines, machine, race
 
 KINDS = ("paper", "references", "similar", "page")
 NAMES = ("sic", "meilisearch", "elasticsearch")
+WHOLE = ("sic", "elasticsearch", "elasticsearch-compressed")  # for whole records, whose stores differ most in size
 CLIENTS = (1, 16, 64, 256)
+GOAL = .95  # of the twenty nearest, for the settings that `tune` looks for
+TUNING = 400  # questions that only `tune` asks
 INDEX = "/indexes/docs"
 now = machine.now
 
@@ -121,13 +125,13 @@ def prepare(a):
             names = [ids[j + (j >= i)].decode() for j in rng.sample(range(a.count - 1), WANTED)]
         questions.append([key, names])
     info = dict(count=a.count, fields=fields, with_references=present, links=edges,
-                mapped=bool(linked), sample=a.sample, lists=sum(bool(q[1]) for q in questions), vectors=bool(a.vectors))
+                mapped=bool(linked), sample=a.sample, exact=a.exact if a.vectors else 0, lists=sum(bool(q[1]) for q in questions), vectors=bool(a.vectors))
     print(info, flush=True)
     if a.vectors:
         # The compact input uses its row numbers as keys, even if uploaded out of order.
         if a.short and not np.array_equal(np.sort(ids.astype("i8")), np.arange(a.count)):
             raise ValueError("vector keys are not the row numbers")
-        row = [int(q[0]) for q in questions] if a.short else selected
+        row = ([int(q[0]) for q in questions] if a.short else selected)[:a.exact]
         vectors = np.memmap(a.vectors, "<f2", "r", shape=(a.count, WIDTH))
         np.save(a.work / "rows", np.array([int(k) for k in keys]) if a.short else order)
         limits = truth(vectors, np.array(row))
@@ -203,7 +207,7 @@ class Papers:
         return int((scores >= threshold[0] - 1e-6).sum())
 
 
-def requests(papers, kind, q, es, tuned, limit):
+def requests(papers, kind, q, es, more, limit):
     """A page waits for its paper, then asks for both lists. The vector is already known to the client."""
     key, refs = q[:2]
     fields = papers.plan["fields"]
@@ -221,9 +225,7 @@ def requests(papers, kind, q, es, tuned, limit):
         vector = papers.vector(key).astype("f4").tolist()
         if es:
             path = "/docs/_search?request_cache=false"
-            knn = {"field": "v", "query_vector": vector, "k": limit}
-            if tuned:
-                knn["num_candidates"] = 10000
+            knn = {"field": "v", "query_vector": vector, "k": limit, **more}
             body = {"size": limit, "_source": fields, "track_total_hits": False, "knn": knn}
         else:
             path = INDEX + "/search"
@@ -248,161 +250,93 @@ class Reply:
         return response.read()
 
 
-def transfer(port, clients, batches, pipe, es):
-    """One or two persistent connections per page. No retries or parsing of documents on the clock."""
-    waiting, answers, active = iter(batches), [], {}
-    connections = 2 if len(batches[0]) > 2 else 1
-    sockets = connect(port, clients * connections)
-    groups = [sockets[i:i + connections] for i in range(0, len(sockets), connections)]
-    poll = select.epoll()
+class Crawl:
+    """The compiled client for one kind of page and one number of clients. All replies are checked after the clock has stopped."""
 
-    def send(sock, request, page):
-        kind, packet = request
-        if sock.send(packet) != len(packet):
-            raise ConnectionError("short write")
-        active[sock.fileno()] = [sock, kind, page, b""]
+    def __init__(self, a, side, papers, kind, clients, queries):
+        self.a, self.side, self.papers, self.kind, self.queries = a, side, papers, kind, queries
+        self.folder = tempfile.TemporaryDirectory(dir="/dev/shm")  # in memory, so that nothing of ours is on the disk while it's timed
+        self.names = []
+        with open(self.folder.name + "/questions", "wb") as f:
+            f.write(struct.pack("<I", len(queries)))
+            for q in queries:
+                parts = requests(papers, kind, q, a.es, a.more, a.limit)
+                self.names.append([name for name, _ in parts])
+                f.write(struct.pack("<I", len(parts)) + b"".join(struct.pack("<I", len(packet)) + packet for _, packet in parts))
+        self.command = [program(), str(side.port), str(clients), ",".join(map(str, a.client)), *(f"{self.folder.name}/{x}" for x in ("questions", "pages", "replies"))]
 
-    def start(group):
-        item = next(waiting, None)
-        if item:
-            q, first, *rest = item
-            send(group[0], first, (group, now(), q, rest, []))
+    def __enter__(self):
+        self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.line("ready")
+        return self
 
-    def drive():
-        while active:
-            events = poll.poll(120)
-            if not events:
-                raise TimeoutError("no replies for two minutes")
-            for fd, _ in events:
-                sock, kind, page, previous = active[fd]
-                part = sock.recv(1 << 18)
-                if not part:
-                    raise ConnectionError("server closed a persistent connection")
-                data = previous + part
-                code = whole(data)
-                if code is None:
-                    active[fd][3] = data
-                    continue
-                end = now()
-                del active[fd]
-                if not page:
-                    if code != 200:
-                        raise ValueError(("connect", code, data[:250]))
-                    continue
-                group, began, q, rest, replies = page
-                replies.append((kind, code, data))
-                if rest and code == 200:
-                    for handle, request in zip(group, rest):
-                        send(handle, request, page)
-                    rest.clear()
-                elif not any(h.fileno() in active for h in group):
-                    answers.append((q, end - began, replies))
-                    start(group)
+    def __exit__(self, *_):
+        self.process.stdin.close()
+        try:
+            self.process.wait(10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.folder.cleanup()
 
-    try:
-        health = wire("GET", "/" if es else "/health")
-        for sock in sockets:
-            poll.register(sock.fileno(), select.EPOLLIN)
-            send(sock, ("connect", health), None)
-        drive()
-        pipe.send("ready")
-        pipe.recv()
-        cpu, began = time.process_time(), now()
-        for group in groups:
-            start(group)
-        drive()
-        pipe.send((began, now(), time.process_time() - cpu))
-        pipe.recv()
-        return answers
-    finally:
-        poll.close()
-        for sock in sockets:
-            sock.close()
+    def line(self, word):
+        got = self.process.stdout.readline().split()
+        if not got or got[0] != word:
+            raise RuntimeError(f"the client stopped: {got}")
+        return [float(x) for x in got[1:]]
 
+    def order(self, text, ramp=0, seconds=0):
+        """One timed stretch. The server's processor time is read at its start and its end."""
+        group = self.side.group
+        cpu, faults = group.cpu(), group.faults()
+        self.process.stdin.write(text + "\n")
+        self.process.stdin.flush()
+        began, = self.line("began")
+        if seconds:
+            time.sleep(max(0, began + ramp - now()))
+            cpu, faults, first = group.cpu(), group.faults(), now()
+            time.sleep(max(0, began + ramp + seconds - now()))
+            cpu, faults, last = group.cpu() - cpu, group.faults() - faults, now()
+            cpu *= seconds / (last - first)
+        start, end, count, busy = self.line("done")
+        if not seconds:
+            cpu, faults = group.cpu() - cpu, group.faults() - faults
+        return dict(seconds=end - start, completed=int(count), busy=busy, cpu=cpu, faults=faults, memory=int(group.text("memory.current")))
 
-def worker(pipe, core, port, count, papers, kind, queries, es, tuned, limit):
-    try:
-        os.sched_setaffinity(0, [core])
-        batches = [(q, *requests(papers, kind, q, es, tuned, limit)) for q in queries]
-        answers = transfer(port, count, batches, pipe, es)
-        times, sizes, found, lists, failed, total = [], [], 0, 0, [], 0
-        for q, seconds, replies in answers:
-            total += len(replies)
-            replies = [(part, code, Reply(raw).body()) for part, code, raw in replies]
-            errors = [str(code) for _, code, _ in replies if code != 200]
-            hits = 0
-            for part, code, data in replies:
-                if code == 200:
-                    hits += papers.check(part, q, data, es, limit)
-            if errors:
-                failed.extend(errors)
-                continue
-            if len(replies) != (2 + bool(q[1]) if kind == "page" else 1):
-                raise ValueError("missing reply")
-            times.append(1000 * seconds)
-            sizes.append(sum(len(data) for _, _, data in replies))
-            lists += any(part == "references" for part, _, _ in replies)
-            found += hits
-        pipe.send((times, sizes, found, lists, failed, total, len(answers)))
-    except BaseException as error:
-        pipe.send(error)
-        raise
+    def times(self):
+        """Which page, and the milliseconds it took."""
+        rows = np.fromfile(self.folder.name + "/pages", dtype=[("page", "<u4"), ("took", "<f8")])
+        return rows["page"], 1000 * rows["took"]
+
+    def check(self):
+        """Reads the first replies to every page that was asked for. Returns the pages, reply bytes per page and neighbours found."""
+        data = memoryview(open(self.folder.name + "/replies", "rb").read())
+        at, sizes, seen, found = 0, {}, {}, 0
+        while at < len(data):
+            page, part, size = struct.unpack_from("<III", data, at)
+            body = Reply(bytes(data[at + 12:at + 12 + size])).body()
+            at += 12 + size
+            found += self.papers.check(self.names[page][part], self.queries[page], body, self.a.es, self.a.limit)
+            sizes[page] = sizes.get(page, 0) + len(body)
+            seen.setdefault(page, set()).add(part)
+        if any(len(parts) != len(self.names[page]) for page, parts in seen.items()):
+            raise ValueError("missing reply")
+        return seen.keys(), statistics.mean(sizes.values()), found
 
 
-def receive(pipe):
-    value = pipe.recv()
-    if isinstance(value, BaseException):
-        raise value
-    return value
-
-
-def wave(a, side, papers, kind, clients, queries):
-    """Warm runs are closed loop. Cold runs send exactly one page per client after eviction."""
-    context = multiprocessing.get_context("fork")
-    n = min(len(a.client), clients)
-    pipes, jobs = [], []
-    try:
-        for i in range(n):
-            here, there = context.Pipe()
-            count = len(range(i, clients, n))
-            args = (there, a.client[i], side.port, count, papers, kind, queries[i::n], a.es, a.tuned, a.limit)
-            job = context.Process(target=worker, args=args)
-            job.start()
-            there.close()
-            jobs.append(job)
-            pipes.append(here)
-        for pipe in pipes:
-            if receive(pipe) != "ready":
-                raise RuntimeError("no connection")
-        left = side.evict() if a.cold else None
-        group = side.group
-        faults, cpu = group.faults(), group.cpu()
-        for pipe in pipes:
-            pipe.send(True)
-        spans = [receive(pipe) for pipe in pipes]
-        cpu, faults = group.cpu() - cpu, group.faults() - faults
-        memory = int(group.text("memory.current"))
-        for pipe in pipes:
-            pipe.send(True)
-        checked = [receive(pipe) for pipe in pipes]
-        times, sizes, found, lists, failures, requests, pages = zip(*checked)
-        if sum(pages) != len(queries):
-            raise ValueError("lost a page")
-        starts, ends, costs = zip(*spans)
-        return dict(seconds=max(ends) - min(starts), cpu=cpu, memory=memory, faults=faults, left=left,
-                    client=sum(costs), busy=max(c / (y - x) for c, x, y in zip(costs, starts, ends)),
-                    times=sum(times, []), sizes=sum(sizes, []), found=sum(found), lists=sum(lists),
-                    requests=sum(requests), failed=sum(failures, []))
-    finally:
-        for job in jobs:
-            job.join(0.1)
-            if job.is_alive():
-                job.terminate()
-                job.join()
+def program():
+    """crawl.c, compiled anew when it changed."""
+    source = Path(__file__).with_name("crawl.c")
+    built = Path(tempfile.gettempdir()) / f"crawl-{hashlib.sha256(source.read_bytes()).hexdigest()[:16]}"
+    if not built.exists():
+        part = built.with_suffix(f".{os.getpid()}")
+        subprocess.run(["cc", "-O2", "-Wall", "-pthread", "-o", part, source], check=True)
+        part.replace(built)
+    return str(built)
 
 
 def server(a):
-    folder = a.work / (a.engine + ("-hnsw" if a.es and a.tuned else ""))
+    folder = a.work / (a.engine + ("-hnsw" if a.hnsw else "-compressed" if a.compressed else ""))
     if a.action == "load":
         folder.mkdir()
     elif not (folder / "data").is_dir():
@@ -425,12 +359,14 @@ def server(a):
 def load(a, side, source, info):
     ask = side.http.ask
     if a.es:
-        properties = {"title": {"type": "text"}, info["fields"][-1]: {"type": "integer"}}
+        year = info["fields"][-1]
+        properties = {"title": {"type": "text"}, "text" if year == "year" else "abstract": {"type": "text"}, year: {"type": "integer"}}
         if info["vectors"]:
             properties["v"] = {"type": "dense_vector", "dims": WIDTH}
-            if a.tuned:
+            if a.hnsw:
                 properties["v"]["index_options"] = {"type": "hnsw", "m": 32, "ef_construction": 200}
-        ask("PUT", "/docs", {"settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1"},
+        ask("PUT", "/docs", {"settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1",
+                                          "codec": "best_compression" if a.compressed else "default"},
                              "mappings": {"dynamic": False, "properties": properties}})
     else:
         side.wait(ask("POST", "/indexes", {"uid": "docs", "primaryKey": "id"}))
@@ -441,14 +377,28 @@ def load(a, side, source, info):
 
     def send(batch):
         if a.es:
-            reply = ask("POST", "/docs/_bulk?filter_path=errors,items.*.error", bytes(batch), "application/x-ndjson")
+            http = engines.Http(side.port)
+            reply = http.ask("POST", "/docs/_bulk?filter_path=errors,items.*.error", batch, "application/x-ndjson")
+            http.connection.close()
             if reply["errors"]:
                 raise ValueError(str(reply)[:500])
         else:
-            side.wait(ask("POST", INDEX + "/documents", bytes(batch), "application/x-ndjson"))
+            side.wait(ask("POST", INDEX + "/documents", batch, "application/x-ndjson"))
 
     if info["vectors"]:
         vectors = np.memmap(source["vectors"], "<f2", "r", shape=(info["count"], WIDTH))
+    # Elasticsearch indexes each request with one thread, the others take a batch with all of theirs.
+    pool, waiting, size = concurrent.futures.ThreadPoolExecutor(8), set(), (8 if a.es else 64) << 20
+
+    def later(batch):
+        nonlocal waiting
+        if not a.es:
+            return send(batch)
+        done, waiting = concurrent.futures.wait(waiting, return_when="FIRST_COMPLETED") if len(waiting) >= 8 else ((), waiting)
+        for one in done:
+            one.result()
+        waiting.add(pool.submit(send, batch))
+
     batch = bytearray()
     for i, line in enumerate(records(source["files"])):
         doc = orjson.loads(line)
@@ -459,14 +409,16 @@ def load(a, side, source, info):
         if a.es:
             batch.extend(orjson.dumps({"index": {"_id": doc["id"]}}) + b"\n")
         batch.extend(orjson.dumps(doc, option=orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_APPEND_NEWLINE))
-        if len(batch) >= 64 << 20:
-            send(batch)
+        if len(batch) >= size:
+            later(bytes(batch))
             batch.clear()
     if batch:
-        send(batch)
+        later(bytes(batch))
+    for one in waiting:
+        one.result()
     if a.es:
         side.refresh()
-        side.settle()
+        side.settle()  # one segment
     elif a.engine == "sic":
         side.settle()
 
@@ -476,19 +428,20 @@ def ready(a, side, info):
     if a.es:
         settings = {"index.refresh_interval": "-1"}
         if info["vectors"]:
-            settings["index.dense_vector.hnsw_enable_early_termination"] = not a.tuned
+            settings["index.dense_vector.hnsw_enable_early_termination"] = not a.hnsw
         ask("PUT", "/docs/_settings", settings)
         side.refresh()
+        parts = ask("GET", "/_cat/segments/docs?format=json&h=segment,docs.count,size")
+        print("segments", len(parts), "codec", ask("GET", "/docs/_settings?include_defaults=true&flat_settings=true")["docs"]["defaults"].get("index.codec"), flush=True)
         count = ask("GET", "/docs/_count")["count"]
         if info["vectors"]:
             mapping = ask("GET", "/docs/_mapping/field/v?include_defaults=true")["docs"]["mappings"]["v"]["mapping"]["v"]
             print("vector mapping", mapping, flush=True)
-            if a.tuned and mapping["index_options"]["type"] != "hnsw":
+            if a.hnsw and mapping["index_options"]["type"] != "hnsw":
                 raise ValueError("expected the unquantized HNSW index")
     else:
         if a.engine == "meilisearch" and info["vectors"]:
-            hits = a.meili_hits if a.action == "run" and a.tuned else WANTED + 1
-            pagination = {"maxTotalHits": hits} if hits > 1000 else None
+            pagination = {"maxTotalHits": a.limit} if a.limit > 1000 else None
             side.wait(ask("PATCH", INDEX + "/settings", {"pagination": pagination, "searchCutoffMs": None}))
         stats = ask("GET", INDEX + "/stats")
         if stats["isIndexing"] or (a.engine == "sic" and to_merge(side.http)):
@@ -502,7 +455,7 @@ def ready(a, side, info):
 
 
 def warm(side):
-    """Charge the file reads to this server's memory budget. Reject unsupported cache measurements."""
+    """Charge the file reads to this server's memory budget. Returns the share of the store that stayed."""
     subprocess.run([sys.executable, "-c", """
 import os, sys
 for path, _, files in os.walk(sys.argv[1]):
@@ -517,85 +470,97 @@ for path, _, files in os.walk(sys.argv[1]):
 def cached(side):
     files = machine.files(side.data)
     size = sum(machine.sizes(files).values())
-    have = sum(machine.cached_by_kind(side.data).values())
-    if have < 0.99 * size:
-        raise ValueError(f"only {have:,} of {size:,} bytes cached")
-    return have
+    return sum(machine.cached_by_kind(side.data).values()) / size
 
 
 def measure(a, side, papers, kind, clients, queries):
+    """Warm, every client asks again and again for a fixed time. Cold, each asks once after an eviction, until all pages are used."""
     def cache():
         stats = side.http.ask("GET", "/docs/_stats/refresh,request_cache,query_cache")["_all"]["primaries"]
         return [stats["refresh"]["total"], stats["request_cache"]["hit_count"], stats["query_cache"]["hit_count"]]
 
     before = cache() if a.es else None
-    size = clients if a.cold else len(queries)
-    waves = [wave(a, side, papers, kind, clients, queries[i:i + size]) for i in range(0, len(queries), size)]
-    times = sorted(t for w in waves for t in w["times"])
-    n = len(times)
-    failures = [error for w in waves for error in w["failed"]]
-    if not n:
-        raise ValueError(f"every page failed, {len(failures)} errors: {set(failures)}")
-    total = lambda field: sum(w[field] for w in waves)
+    left = []
+    with Crawl(a, side, papers, kind, clients, queries) as crawl:
+        if a.cold:
+            stretches = []
+            for _ in range(len(queries) // clients):
+                left.append(side.evict())
+                stretches.append(crawl.order(f"once {clients}"))
+        else:
+            stretches = [crawl.order(f"run {a.ramp} {a.seconds}", a.ramp, a.seconds)]
+        pages, times = crawl.times()
+        checked, size, found = crawl.check()
+        n = len(times)
+        if n != sum(s["completed"] for s in stretches) or not n or not set(pages.tolist()) <= checked or (a.cold and n != len(queries)):
+            raise ValueError(f"{n} pages, {len(checked)} of them checked")
+        asked = sum(len(crawl.names[page]) for page in pages.tolist())
+    times.sort()
+    total = lambda field: sum(s[field] for s in stretches)
     seconds = total("seconds")
-    row = dict(engine=a.engine, version=side.version, clients=clients, kind=kind, cold=a.cold, round=a.round,
-               tuned=a.tuned, limit=a.limit, count=len(papers.keys), asked=len(queries), completed=n,
-               requests=total("requests"), failed={code: failures.count(code) for code in set(failures)},
-               draw=hashlib.sha256(orjson.dumps(queries)).hexdigest(), utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-               seconds=seconds, rate=n / seconds, median_ms=statistics.median(times), p95_ms=times[math.ceil(n * .95) - 1],
-               cpu_ms=1000 * total("cpu") / n, memory=max(w["memory"] for w in waves),
-               lists=total("lists"), bytes=sum(sum(w["sizes"]) for w in waves) / n, faults=total("faults"),
-               client_cpu=total("client") / seconds, busiest=max(w["busy"] for w in waves),
-               left=max(w["left"] for w in waves) if a.cold else None,
-               cached=None if a.cold else cached(side), server_threads=len(a.server), client_threads=len(a.client), budget=machine.MEMORY, disk=sum(machine.sizes(machine.files(side.data)).values()))
+    row = dict(engine=a.engine + ("-compressed" if a.compressed else ""), version=side.version, clients=clients, kind=kind, cold=a.cold, round=a.round,
+               tuned=a.tuned, more=a.more, limit=a.limit, hnsw=a.hnsw, count=len(papers.keys), completed=n, distinct=len(checked), requests=asked,
+               draw=draw(queries), utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+               seconds=seconds, rate=n / seconds, median_ms=float(np.median(times)), p95_ms=float(times[math.ceil(n * .95) - 1]),
+               cpu_ms=1000 * total("cpu") / n, memory=max(s["memory"] for s in stretches), bytes=size, faults=total("faults"),
+               busiest=max(s["busy"] for s in stretches), left=max(left) if a.cold else None, cached=None if a.cold else cached(side),
+               server_threads=len(a.server), client_threads=len(a.client), budget=machine.MEMORY, disk=sum(machine.sizes(machine.files(side.data)).values()))
     if a.es:
         row["refreshes"], row["request_hits"], row["query_hits"] = [y - x for x, y in zip(before, cache())]
     if kind in ("similar", "page"):
-        row["found"] = total("found") / (WANTED * n)
+        row["found"] = found / (WANTED * len(checked))
     print(orjson.dumps(row).decode(), flush=True)
     return row
 
 
+def draw(queries):
+    return hashlib.sha256(orjson.dumps(queries)).hexdigest()
+
+
+def pool(a, papers, kind):
+    """What this kind of page is drawn from: papers with known neighbours only where they're needed, and none that `tune` asked."""
+    exact = papers.plan["exact"]
+    if kind == "references":
+        some = papers.references or [q for q in papers.questions if q[1]]
+    elif kind == "paper":
+        some = papers.questions[exact:]
+    else:
+        some = papers.questions[TUNING:exact][("similar", "page").index(kind)::2]
+    some = some.copy()
+    random.Random(100 + 2 * a.round + a.cold).shuffle(some)
+    return some
+
+
 def run(a, side, papers):
-    questions = papers.questions.copy()
-    random.Random(100 + 2 * a.round + a.cold).shuffle(questions)
-    kinds = a.kinds or (KINDS if papers.plan["vectors"] else KINDS[:2])
     if not a.cold:
-        warm(side)
-    for kind in kinds:
-        # Disjoint draws for the full record, neighbours and whole page on one server.
-        if kind == "references":
-            usable = (papers.references or [q for q in questions if q[1]]).copy()
-            random.Random(200 + 2 * a.round + a.cold).shuffle(usable)
-        elif papers.plan["vectors"] and not a.profile:
-            usable = questions[("paper", "similar", "page").index(kind)::3]
-        else:
-            usable = questions
-        if len(usable) < max(a.clients) + a.prime:
-            raise ValueError(f"only {len(usable)} usable {kind} questions, increase the sample")
-        if a.prime:
-            prime = wave(a, side, papers, kind, min(a.prime, 16), usable[:a.prime])
-            if prime["failed"]:
-                raise ValueError(f"warm-up failed: {prime['failed']}")
-        at = a.prime
+        print("share of the store in memory", warm(side), flush=True)
+    for kind in a.kinds or (KINDS if papers.plan["vectors"] else KINDS[:2]):
+        some, at, warmed = pool(a, papers, kind), a.pages, False
         for clients in a.clients:
-            count = (max(1, math.ceil(a.pages / clients)) * clients if a.cold else max(clients, a.pages))
-            if at + count > len(usable):
-                raise ValueError(f"need at least {at + count} {kind} questions")
-            part = usable[at:at + count]
-            at += count
+            if a.cold:
+                # Every page once, at least two groups of requests.
+                count = max(2, math.ceil(a.waves / clients)) * clients
+                part, at = some[at:at + count], at + count
+                if len(part) < count:
+                    raise ValueError(f"too few {kind} questions, increase the sample")
+            else:
+                part = some[:a.pages]
             out = a.work / ("profiles" if a.profile else "runs")
             out.mkdir(exist_ok=True)
-            label = f"{a.engine}-{a.tuned}-{a.cold}-{a.round}-{kind}-{clients}"
+            label = f"{a.engine}{'-compressed' if a.compressed else ''}-{a.tuned}-{a.cold}-{a.round}-{kind}-{clients}"
             file = out / (label + ".json")
             if file.exists():
                 old = orjson.loads(file.read_bytes())
-                if (old["draw"] != hashlib.sha256(orjson.dumps(part)).hexdigest() or old["version"] != side.version
-                        or old["budget"] != machine.MEMORY or old["server_threads"] != len(a.server)
-                        or old["client_threads"] != len(a.client) or old["limit"] != a.limit):
+                if [old[k] for k in ("draw", "version", "budget", "server_threads", "client_threads", "limit", "more")] != [
+                        draw(part), side.version, machine.MEMORY, len(a.server), len(a.client), a.limit, a.more]:
                     raise ValueError(f"settings changed for {label}")
                 print("already measured", label, flush=True)
                 continue
+            if not warmed:
+                # Java compiles what runs often, so every engine first answers this kind of page for a while.
+                with Crawl(a, side, papers, kind, 16, some[:a.pages]) as crawl:
+                    crawl.order(f"run 0 {a.warm}", 0, a.warm)
+                warmed = True
             if a.profile:
                 data = out / (label + ".perf")
                 proc = subprocess.Popen([os.environ.get("PERF", "perf"), "record", "-o", str(data), "-e", "cpu-clock:u",
@@ -611,17 +576,67 @@ def run(a, side, papers):
             save(file, row)
 
 
+def ladder(a):
+    """What to try, from little work to much: groups of settings, each until one of them finds enough. Elasticsearch looks at more
+    candidates and, in its default index, compares more of them by their whole vectors. For Meilisearch a longer list is all there is."""
+    counts = [50, 100, 200, 400, 800, 1600, 3200, 10000]
+    if a.engine == "meilisearch":
+        return [[({}, n) for n in [WANTED + 1, *counts[:-1]]]]
+    if not a.es:
+        return [[({}, WANTED + 1)]]
+    if a.hnsw:
+        return [[({"num_candidates": n}, WANTED + 1) for n in counts]]
+    return [[({}, WANTED + 1)]] + [[({"num_candidates": n, "rescore_vector": {"oversample": over}}, WANTED + 1) for n in counts if n >= over * (WANTED + 1)]
+                                   for over in (3, 6, 12, 25, 50)]
+
+
+def tune(a, side, papers):
+    """Tries the settings on questions of its own. A `--tuned` run takes the fastest that finds GOAL of the neighbours."""
+    warm(side)
+    some, tried = papers.questions[:TUNING], []
+    for group in ladder(a):
+        for a.more, a.limit in group:
+            if a.engine == "meilisearch":
+                ready(a, side, papers.plan)
+            with Crawl(a, side, papers, "similar", 16, some) as crawl:
+                seconds = a.warm if tried else 10
+                crawl.order(f"run {seconds} 1", seconds, 1)
+                rate = crawl.order(f"once {len(some)}")
+                found = crawl.check()[2] / (WANTED * len(some))
+            tried.append(dict(more=a.more, limit=a.limit, hnsw=a.hnsw, rate=rate["completed"] / rate["seconds"], found=found))
+            print(tried[-1], flush=True)
+            if found >= GOAL:
+                break
+    file = a.work / "tuned.json"
+    known = orjson.loads(file.read_bytes()) if file.exists() else {}
+    known[a.engine] = [t for t in known.get(a.engine, []) if t["hnsw"] != a.hnsw] + tried
+    save(file, known)
+
+
+def settings(a):
+    """What a `--tuned` run asks for: the fastest of the settings that `tune` found good enough."""
+    a.more, a.limit = {}, WANTED + 1
+    if a.tuned:
+        good = [t for t in orjson.loads((a.work / "tuned.json").read_bytes())[a.engine] if t["found"] >= GOAL]
+        if not good:
+            raise ValueError(f"nothing found {GOAL:.0%}")
+        best = max(good, key=lambda t: t["rate"])
+        a.more, a.limit, a.hnsw = best["more"], best["limit"], best["hnsw"]
+        if not (a.more or a.hnsw or a.limit > WANTED + 1):
+            sys.exit(print(a.engine, "gets there with its defaults"))
+
+
 def report(folders):
     """Only combine measurements of the same draws, versions and resource limits."""
     collections, versions, dates = [], {}, []
     for folder in folders:
         plan = orjson.loads((folder / "plan.json").read_bytes())
         rows = [orjson.loads(f.read_bytes()) for f in sorted((folder / "runs").glob("*.json"))]
-        names = NAMES if plan["vectors"] else ("sic", "elasticsearch")
+        names = NAMES if plan["vectors"] else WHOLE
         limits, draws, groups = set(), {}, {}
         for row in rows:
             engine = row["engine"]
-            if versions.setdefault(engine, row["version"]) != row["version"] or plan["count"] != row["count"]:
+            if versions.setdefault(engine.split("-")[0], row["version"]) != row["version"] or plan["count"] != row["count"]:
                 raise ValueError("different builds or collections")
             limits.add((row["budget"], row["server_threads"], row["client_threads"]))
             case = row["kind"], row["clients"], row["cold"], row["round"]
@@ -629,11 +644,11 @@ def report(folders):
                 raise ValueError(f"different questions for {case}")
             if row.get("request_hits") or row.get("query_hits") or row.get("refreshes"):
                 raise ValueError(f"check refreshes and cache hits for {engine} {case}")
-            if not row["cold"] and row["faults"]:
+            if not row["cold"] and row["cached"] > .99 and row["faults"] > .001 * row["completed"]:
                 raise ValueError(f"check major faults for {engine} {case}")
             if row["cold"] and row["left"] > machine.FEW:
                 raise ValueError(f"cold files still in memory for {engine} {case}")
-            if row["busiest"] >= .9:
+            if row["busiest"] >= .8:
                 raise ValueError(f"repeat {engine} {case} with more client CPUs")
             dates.append(row["utc"][:16].replace("T", " "))
             groups.setdefault((engine, row["tuned"], *case[:3]), []).append(row["round"])
@@ -664,21 +679,26 @@ def main():
     prep.add_argument("files", nargs="+")
     prep.add_argument("--short", action="store_true", help="compact records keyed by vector row")
     prep.add_argument("--vectors")
+    prep.add_argument("--exact", type=int, default=6000, help="how many of the sample get their true neighbours")
     prep.add_argument("--references", help="JSON mapping of compact keys to references in the same collection")
-    for action in ("load", "run"):
+    for action in ("load", "tune", "run"):
         cmd = commands.add_parser(action)
         cmd.add_argument("work", type=Path)
         cmd.add_argument("engine", choices=NAMES)
-        cmd.add_argument("--tuned", action="store_true")
+        cmd.add_argument("--hnsw", action="store_true", help="Elasticsearch's index with whole vectors and 32 links")
+        cmd.add_argument("--compressed", action="store_true", help="Elasticsearch's index with best_compression")
         cmd.add_argument("--client-threads", type=int, default=4)
+        cmd.add_argument("--warm", type=float, default=2 if action == "tune" else 10, help="seconds that nobody counts, before each kind of page or setting")
     cmd.add_argument("round", type=int)
-    cmd.add_argument("--pages", type=int, default=1024, help="per kind and client count")
+    cmd.add_argument("--tuned", action="store_true", help="with the settings that `tune` found")
+    cmd.add_argument("--seconds", type=float, default=2)
+    cmd.add_argument("--ramp", type=float, default=.5, help="seconds before those")
+    cmd.add_argument("--pages", type=int, default=2000, help="different pages that warm clients go round and round")
+    cmd.add_argument("--waves", type=int, default=64, help="cold pages at least")
     cmd.add_argument("--clients", type=int, nargs="+", default=CLIENTS)
     cmd.add_argument("--kinds", choices=KINDS, nargs="+")
-    cmd.add_argument("--prime", type=int, default=256)
     cmd.add_argument("--cold", action="store_true")
     cmd.add_argument("--profile", action="store_true")
-    cmd.add_argument("--meili-hits", type=int, default=WANTED + 1)
     a = p.parse_args()
     if a.action == "report":
         return report(a.folders)
@@ -695,6 +715,10 @@ def main():
     a.es = a.engine == "elasticsearch"
     info = orjson.loads((a.work / "plan.json").read_bytes())
     source = orjson.loads((a.work / "input.json").read_bytes())
+    a.tuned = getattr(a, "tuned", False)
+    if (a.hnsw or a.compressed) and not a.es:
+        raise ValueError("only Elasticsearch has these indexes")
+    settings(a)
     side = server(a)
     try:
         side.start()
@@ -704,10 +728,9 @@ def main():
         if a.action == "load":
             load(a, side, source, info)
         ready(a, side, info)
-        if a.action == "run":
+        if a.action != "load":
             os.sched_setaffinity(0, a.client)
-            a.limit = a.meili_hits if a.tuned and a.engine == "meilisearch" else WANTED + 1
-            run(a, side, Papers(a.work))
+            (run if a.action == "run" else tune)(a, side, Papers(a.work))
     finally:
         side.stop()
 

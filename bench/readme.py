@@ -487,8 +487,9 @@ def pages():
     data = json.load(open(kept("pages")))
     if not data["collections"]:
         return "No timed rounds yet."
-    engines = ["sic", "elasticsearch", "meilisearch"]
-    text = [versions(data, *engines) + ".", f"{data['start']} to {data['end']} UTC. Five rounds in turns."]
+    engines = ["sic", "elasticsearch", "elasticsearch-compressed", "meilisearch"]
+    called = {**ENGINES, "elasticsearch-compressed": "Elasticsearch, best_compression"}
+    text = [versions(data, "sic", "elasticsearch", "meilisearch") + ".", f"{data['start']} to {data['end']} UTC. Five rounds in turns."]
     for collection in data["collections"]:
         plan, rows = collection["plan"], collection["rows"]
         names = [n for n in engines if any(row["engine"] == n for row in rows)]
@@ -505,6 +506,9 @@ def pages():
         first = rows[0]
         text.append(f"Each engine had {first['server_threads']} logical CPUs and {first['budget'] / 2**30:g} GiB including files. "
                     f"Clients used {first['client_threads']} other logical CPUs.")
+        kept_part = {n: statistics.median(r["cached"] for r in rows if r["engine"] == n and not r["cold"]) for n in names}
+        if min(kept_part.values()) < .99:
+            text.append("Not every store fits. When warm this much of it was in memory: " + ", ".join(f"{called[n]} {100 * share:.0f}%" for n, share in kept_part.items()) + ".")
         for kind, title in (("paper", "The whole record"), ("references", "References"), ("similar", "Similar papers"), ("page", "The whole page")):
             meaning = kind in ("similar", "page")
             if meaning and not plan["vectors"]:
@@ -513,7 +517,7 @@ def pages():
             for cold in (False, True):
                 state = "Cold" if cold else "Warm"
                 for tuned in ([False, True] if meaning else [False]):
-                    label = state + (", at least 90% found" if tuned else ", defaults" if meaning else "")
+                    label = state + (", at least 95% found" if tuned else ", defaults" if meaning else "")
                     main, detail = [], []
                     for clients in (1, 16, 64, 256):
                         group = [r for r in rows if r["kind"] == kind and r["clients"] == clients and r["cold"] == cold]
@@ -528,15 +532,14 @@ def pages():
                         def values(key, fmt=number):
                             return [fmt(statistics.median(x[key] for x in runs)) for runs in samples]
                         found = [sum(r["found"] * r["completed"] for r in runs) / sum(r["completed"] for r in runs) for runs in samples] if meaning else []
-                        qualify = [f >= .9 for f in found] if tuned else [True] * len(names)
+                        qualify = [f >= .95 for f in found] if tuned else [True] * len(names)
                         main.append([str(clients), "pages/s"] + [rate if ok else "missed" for rate, ok in zip(values("rate"), qualify)])
                         if meaning:
                             main.append([str(clients), "found"] + [f"{100 * f:.2f}%" for f in found])
-                        detail.append([str(clients), "failed requests"] + [f"{sum(sum(x['failed'].values()) for x in runs):,}" for runs in samples])
                         for key, unit in (("median_ms", "typical ms"), ("p95_ms", "p95 ms"), ("cpu_ms", "CPU ms"), ("memory", "MiB"), ("bytes", "bytes")):
                             numbers = values(key, lambda v: number(v / 2**20) if key == "memory" else f"{v:.3f}" if v < 1 else number(v))
                             detail.append([str(clients), unit] + [v if ok else "–" for v, ok in zip(numbers, qualify)])
-                    headings = ["Clients", label] + [ENGINES[n] for n in names]
+                    headings = ["Clients", label] + [called[n] for n in names]
                     text.extend([table(headings, main), folded("Time, memory and reply size", table(["Clients", "Measure", *headings[2:]], detail))])
     return "\n\n".join(text)
 
