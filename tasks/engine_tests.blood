@@ -4660,3 +4660,329 @@ test "a paused search never gets documents written under another name or with la
         assert !writer.step()? && read_marks("/data/reading")?.0.is_empty()
     }
 }
+
+/// The log takes the first end of a batch, says that the disk is full and refuses all further writes, even clearing that end.
+priv layer RefusedEnd(inode: u64, taken: Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode {
+            if !(Shared.with(taken) { x => x.load(.SeqCst) }) {
+                let n = std.sys.Fs.write_at(fd, at, bytes)?
+                if bytes.len() <= HEAD || bytes[HEAD] != BATCH { return n }
+                Shared.with(taken) { x => x.store(true, .SeqCst) }
+            }
+            fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "/data/log" }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// So many words that the log names the file they're in instead of keeping them.
+priv fn many_words(mut rng: std.rand.Rng) -> str {
+    let out: str = ""
+    for _ in 0..40_000 { out.push("${rng.next()} ") }
+    out
+}
+
+test "the end of a batch that the log refused but has nevertheless never outlives the files of the batch" {
+    let rng = std.rand.seeded(42)
+    let words: str = many_words(mut rng)
+    // A search opens the index while the disk still refuses everything, or once it's good again, or the server goes on after that.
+    for way in 0..3 {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data" }
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 0, "first")?
+                assert e.step()?
+                send(e, "films", 1, words)?
+                let taken: Shared<std.sync.Atomic<bool>> = Shared.new(std.sync.Atomic.new(false))
+                defer Shared.release(move taken)
+                let inode = std.sys.Fs.stat("/data/log")?.inode
+                provide { RefusedEnd(inode, taken) } {
+                    assert (try e.step()) is .Err(_)
+                    if way == 0 { assert all_texts(e, "films")?.len() == 1 }
+                }
+                assert Shared.with(taken) { x => x.load(.SeqCst) }
+                if way > 0 { assert all_texts(e, "films")?.len() == 1 }
+                if way == 2 { assert work_off(e) == "" }
+            }
+            let again = Engine.open(options)?
+            defer Engine.close(move again)
+            if way == 0 { assert again.task(1, Access {})?.contains("\"status\":\"succeeded\"") }
+            assert work_off(again) == ""
+            let status: str = if way == 2 { "failed" } else { "succeeded" }
+            assert again.task(1, Access {})?.contains("\"status\":\"$status\"")
+            assert all_texts(again, "films")?.len() == (if way == 2 { 1 } else { 2 })
+        }
+    }
+}
+
+/// The first writes of the ends of batches reach the disk before the log says that it's full. After them it refuses everything.
+priv layer Landing(inode: u64, left: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode {
+            let more: u64 = Shared.with_mutex(left) { mut n => n }
+            let ends: bool = bytes.len() > HEAD && bytes[HEAD] == BATCH
+            if more > 0 {
+                let n = std.sys.Fs.write_at(fd, at, bytes)?
+                if !ends { return n }
+                std.sys.Fs.sync(fd, .Stable)?
+                Shared.with_mutex(left) { mut n => n -= 1 }
+            }
+            fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "/data/log" }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "no power cut brings back the end of a batch that was refused, once the files of the batch are gone" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words: str = many_words(mut rng)
+    for _ in 0..8 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let options = Options { dir: "/data" }
+            {
+                let e = Engine.open(options)?
+                defer Engine.close(move e)
+                send(e, "films", 0, "first")?
+                assert e.step()?
+                send(e, "films", 1, words)?
+                // It's written twice, and twice again with fewer bytes of commits. What fails then is that the batch failed.
+                let left: Shared<Mutex<u64>> = Shared.new_mutex(4)
+                defer Shared.release_mutex(move left)
+                let inode = std.sys.Fs.stat("/data/log")?.inode
+                provide { Landing(inode, left) } { assert (try e.step()) is .Err(_) }
+                assert Shared.with_mutex(left) { mut n => n } == 0
+                assert all_texts(e, "films")?.len() == 1
+            }
+            std.sim.Disk.crash(rng.next())
+            let again = Engine.open(options)?
+            defer Engine.close(move again)
+            assert work_off(again) == "" && again.task(1, Access {})?.contains("\"status\":\"succeeded\"")
+            assert all_texts(again, "films")?.len() == 2
+        }
+    }
+}
+
+test "many small deletions on a full disk leave the next index free to be dropped" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send(e, "books", 1, "one")?
+        while e.step()? { }
+        // One sync for the whole queue. Even the errors alone wouldn't fit the log's remaining room.
+        let first = e.next_uid()
+        let written = Shared.with_mutex(e.ledger.queue) { mut q =>
+            for i in 0..5200u32 {
+                q.add(first + i, .Do { work: .Delete { index: "missing", keys: ["$i"] } }, .None, 1)?
+            }
+            q.written
+        }
+        e.ledger.settle(written)?
+        let used: u64 = 0
+        for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 })
+        let drop = e.next_uid()
+        let _ = e.enqueue(.DropIndex { index: "books" }, .None)?
+        assert work_off(e) == "" && e.entry("books") is .None
+        assert e.task(drop, Access {})?.contains("\"status\":\"succeeded\"")
+        let failed = e.task(first, Access {})?
+        assert failed.contains("\"status\":\"failed\"") && failed.contains("\"deletedDocuments\":0")
+        assert (try e.ledger.rewrite()) is .Err(_) && !std.sys.Fs.exists("/data/log.new")?
+        assert e.task(first, Access {})? == failed
+    }
+}
+
+/// Fills the disk before this task is done, whose failure alone is more than the log keeps free. `at` tells how far it got.
+priv fn oversized(work: Work, words: [str], mut at: str) needs { std.sim.Disk, std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error } {
+    // A finish time of zero means the batch is still running.
+    std.sys.Clock.sleep(std.time.seconds(1))
+    let options = Options { dir: "/data" }
+    let used: u64 = 0
+    let failed: str = ""
+    let batch: str = ""
+    {
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        at = "send"
+        send(e, "books", 1, "one")?
+        while e.step()? { }
+        at = "enqueue"
+        let _ = e.enqueue(work, .Some("large"))?
+        let _ = e.enqueue(.DropIndex { index: "books" }, .None)?
+        for bytes in (whole_tree("/data") catch { x => fail from_io(x) }).values() { used += bytes.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 })
+        assert work_off(e) == "" && e.entry("books") is .None
+        at = "deletion"
+        assert e.task(2, Access {})?.contains("\"status\":\"succeeded\"")
+        at = "task"
+        failed = e.task(1, Access {})?
+        assert failed.contains("\"status\":\"failed\"") && failed.contains(words[0]) && failed.contains(words[words.len() - 1])
+        at = "batch"
+        batch = e.batch(1, Access {})?
+        at = "refused rewrite"
+        assert (try e.ledger.rewrite()) is .Err(_) && !(std.sys.Fs.exists("/data/log.new") ?? true)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    }
+    at = "open"
+    let again = Engine.open(options)?
+    defer Engine.close(move again)
+    for turn in ["start", "rewrite"] {
+        at = "task after $turn"
+        assert again.task(1, Access {})? == failed && again.entry("books") is .None
+        at = "batch after $turn"
+        assert again.batch(1, Access {})? == batch
+        // A batch that's about more than one index isn't found by their names.
+        let of_index: str = again.batches(Query { indexes: .Some(["films"]) }, Access {})?
+        assert of_index.contains("\"uid\":1,") == (work is .Configure { .. })
+        at = "rewrite after $turn"
+        again.ledger.rewrite()?
+    }
+}
+
+test "on a full disk settings or names of indexes larger than what the log keeps free fail and let a deletion through" {
+    let words: Vec<str> = ["word${i}x${"z".repeat(280)}" for i in 0..8192]
+    let settings = object_of([("stopWords", texts(words))])
+    assert settings.encode().len() > 2 << 20
+    let pairs: Vec<Exchange> = [Exchange { a: words[2 * i].clone(), b: words[2 * i + 1].clone() } for i in 0..words.len() / 2]
+    for work in [Work.Configure { index: "films", settings, reset: false, new_index: true }, Work.Swap { swaps: pairs }] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let at: str = "open"
+            if (try oversized(work, words, mut at)) is .Err(x) { std.test.fail_msg("${work.kind().name()}, $at: ${x.code}, ${x.message}") }
+        }
+    }
+}
+
+/// The first ends of batches reach the disk before the log says that it's full. Those after them are refused before anything of
+/// them is written. All else can still be written, so what was refused is cleared, but nobody syncs that.
+priv layer LandingCleared(inode: u64, left: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode && bytes.len() > HEAD && bytes[HEAD] == BATCH {
+            if (Shared.with_mutex(left) { mut n => n }) > 0 {
+                let _ = std.sys.Fs.write_at(fd, at, bytes)?
+                std.sys.Fs.sync(fd, .Stable)?
+                Shared.with_mutex(left) { mut n => n -= 1 }
+            }
+            fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "/data/log" }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// The first sync of the log fails, and what it should have written is dropped. The next ones say that all is well, but only what's
+/// written again since then gets to the disk. `state` is 0 before the failure, 1 after it and 2 once something was written again.
+priv layer DroppedOnce(inode: u64, state: Shared<Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > 0 && std.sys.Fs.stat_fd(fd)?.inode == inode { Shared.with_mutex(state) { mut s => if s == 1 { s = 2 } } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode {
+            let before: u64 = Shared.with_mutex(state) { mut s =>
+                let was: u64 = s
+                if s == 0 { s = 1 }
+                was
+            }
+            if before == 0 { fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "/data/log" } }
+            if before == 1 { return }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+/// Leaves a refused end of a batch on the disk that only memory says is cleared, opens the indexes in one of two ways and cuts the
+/// power. Tells what the task says then, and how many documents are missing. If the index is `fresh`, the batch makes it.
+priv fn after_refused_end(restart: bool, fresh: bool, words: str, cut: u64) -> (bool, u64) needs { std.sim.Disk, std.sys.Fs, http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, std.test.Asserts } fails { Error } {
+    let options = Options { dir: "/data" }
+    {
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        send(e, "books", 0, "other")?
+        if !fresh { send(e, "films", 1, "first")? }
+        assert work_off(e) == ""
+        // As after a pause. An index with commits in the log is doubted after a kill, and then none of its files is removed anyway.
+        for n in Shared.with_mutex(e.shelf, { mut s => s.numbers() }) { e.settle_index(n)? }
+    }
+    let inode = (std.sys.Fs.stat("/data/log") catch { x => fail from_io(x) }).inode
+    {
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        send(e, "films", 2, words)?
+        let left: Shared<Mutex<u64>> = Shared.new_mutex(4)
+        defer Shared.release_mutex(move left)
+        provide { LandingCleared(inode, left) } { assert (try e.step()) is .Err(_) }
+        assert Shared.with_mutex(left) { mut n => n } == 0
+        if !restart {
+            // Opening the first index meets the sync that fails, opening the second one the next.
+            let state: Shared<Mutex<u64>> = Shared.new_mutex(0)
+            defer Shared.release_mutex(move state)
+            provide { DroppedOnce(inode, state) } { assert all_texts(e, "books")?.len() == 1 && all_texts(e, "films")?.len() == 1 }
+            assert Shared.with_mutex(state) { mut s => s } > 0
+        }
+    }
+    if restart {
+        let e = Engine.open(options)?
+        defer Engine.close(move e)
+        if !fresh { assert all_texts(e, "films")?.len() == 1 }
+    }
+    std.sim.Disk.crash(cut)
+    let again = Engine.open(options)?
+    defer Engine.close(move again)
+    let told: str = work_off(again)
+    if told != "" { std.test.fail_msg("restart $restart, fresh $fresh: $told") }
+    let there: u64 = match try all_texts(again, "films") { .Ok(all) => all.len(), .Err(_) => 0 }
+    let (uid, sent): (u32, u64) = if fresh { (1, 1) } else { (2, 2) }
+    (again.task(uid, Access {})?.contains("\"status\":\"succeeded\""), sent.saturating_sub(there))
+}
+
+test "the end of a batch that was refused and cleared without a sync stays away, whether a sync fails or the server starts again" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words: str = many_words(mut rng)
+    let wrong: str = ""
+    for (restart, fresh) in [(false, false), (true, false), (true, true)] {
+        let lost: u64 = 0
+        for _ in 0..8 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+                let (succeeded, missing) = after_refused_end(restart, fresh, words, rng.next())?
+                if succeeded != (missing == 0) { lost += 1 }
+            }
+        }
+        if lost > 0 { wrong.push("${if fresh { "started again without the new index" } else if restart { "started again" } else { "a failed sync" }}: $lost of 8 power cuts left a task that succeeded without its documents. ") }
+    }
+    if wrong != "" { std.test.fail_msg(wrong) }
+}
+
+test "a task that comes before a refused end is cleared isn't lost if the sync for that fails" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..8 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                let _ = l.add(.Some("<first>"), []) { _, _ => Job.Do { work: .Dump } }?
+                sync_dir("/log")?
+                let (uid, n, _, _) = l.propose(.Some("<second>"), []) { _, _ => Job.Do { work: .Dump } }?
+                let inode = (std.sys.Fs.stat("/log") catch { x => fail from_io(x) }).inode
+                let state: Shared<Mutex<u64>> = Shared.new_mutex(0)
+                defer Shared.release_mutex(move state)
+                provide { DroppedOnce(inode, state) } {
+                    let cleared = Shared.with_mutex(l.queue) { mut q =>
+                        q.log.left = true
+                        try q.log.clear()
+                    }
+                    assert cleared is .Err(_)
+                    l.confirm(uid, n)?
+                }
+            }
+            std.sim.Disk.crash(rng.next())
+            let l = Ledger.open("/log")?
+            defer Ledger.close(move l)
+            assert Shared.with_mutex(l.queue) { mut q => q.next_uid() } == 2
+        }
+    }
+}
