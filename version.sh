@@ -21,6 +21,11 @@ name() {
 # Puts the way it's built, a name, its commit and that one's time into the source, or takes them out again.
 write() { lto="$1" at="$2" sha="${3:-\$Format:%H\$}" seconds="${4:-\$Format:%ct\$}" perl -pi -e 's/ LTO: str = "\K[^"]*/$ENV{lto}/; s/ NAME: str = "\K[^"]*/$ENV{at}/; s/ COMMIT: str = r#"\K[^"]*/$ENV{sha}/; s/ SECONDS: str = r#"\K[^"]*/$ENV{seconds}/' "$file"; }
 
+# The server and its encoder may use different instructions on the very same processor.
+tile() {
+  how="$1" perl -pi -e 's/^(priv const BUILT_FOR: .*? = ).*/$1$ENV{how}/' "$(dirname "$0")/embed/rounded.blood"
+}
+
 # Blood takes just one CPU flag. Its native probe can resolve a CPU and features together.
 # Ask clang for exactly what has_avx512_vnni checks, irrespective of the build machine.
 encoder() {
@@ -34,7 +39,8 @@ if [ "$1" = -march=native ]; then
 fi
 exec "$SIC_CLANG" "$@"
 SH
-  chmod +x "$tmp/clang" &&
+  tile '.Some(.Wide)' &&
+    chmod +x "$tmp/clang" &&
     SIC_CLANG="${BLOOD_CC:-clang}" BLOOD_CC="$tmp/clang" BLOOD_CPU=native blood build --release $lto sic.programs.worker.main -o "$tmp/encoder" &&
     test -f "$tmp/probed" &&
     base64 -w0 "$tmp/encoder" > "$tmp/bytes" &&
@@ -42,6 +48,7 @@ SH
 }
 
 clean() {
+  tile .None
   write
   if [ -n "$tmp" ]; then
     perl -pi -e 's/^const ENCODER: str = ".*"/const ENCODER: str = ""/' "$file"
@@ -59,6 +66,12 @@ case $1 in
   case "$(uname -sm) $* " in
     "Linux x86_64 blood build"*" --release "*"sic.server.main "*) encoder || exit 1;;
   esac
+  case "${BLOOD_CPU:-default} $(uname -sm) $* " in
+    *" --target"*) tile .None;;
+    "default Linux x86_64 blood build "*) tile '.Some(.Pairs)';;
+    "default Linux aarch64 blood build "*|"default Darwin arm64 blood build "*) tile '.Some(.Arm)';;
+    *) tile .None;;
+  esac || exit 1
   "$@";;
 next) echo "v$next-nightly.$(($(git tag -l "v$next-nightly.*" | sed 's/.*\.//' | sort -n | tail -1) + 1))";;
 list) TZ=UTC git for-each-ref --sort=-v:refname 'refs/tags/v*-nightly.*' --format='%(refname:short)  %(if)%(*objectname)%(then)%(*objectname:short=7)%(else)%(objectname:short=7)%(end)  %(creatordate:format-local:%Y-%m-%d %H:%M)  %(contents:subject)';;
