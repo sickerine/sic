@@ -136,6 +136,8 @@ only the points that weren't there for the one before, of the others all. A poin
 - When searches go round more indexes than stay open, 64 of them, the server no longer works between the searches since 0.1.0-nightly.30. Before, each opening made it look through all open indexes again (fd6895e45).
 - A backup is taken whatever the name of its file ends in since 0.1.0-nightly.30 (8d762d44f).
 - Long Boolean searches with many ordered neighbours (`PRE/0`) among alternatives take far less work since 0.1.0-nightly.30, as searches for systematic reviews have. Two lists of alternatives joined by `AND`, with 60, 100 and 150 terms together, need 5.6, 8.5 and 12.0 billion processor instructions instead of 25.4, 55.1 and 92.4 among 10.3 million papers. The answers are the same (5273f171c against 4f2bb6b34). suzuya1331's side found it.
+- Making a field filterable or sortable in a large index takes less memory since 0.1.0-nightly.30: a new column over 128 MiB is made by way of files instead of in memory, or several at once in memory where they fit. In a test with 160,000 documents a column of 193 MiB took 9.8 seconds instead of 11.6. Meanwhile it takes room on the disk, at most 940 MB in that test, and if the disk gets full the change fails and the index stays as it was (cc808b87b against 6f53fbf19).
+- Very large indexes end up in fewer files since 0.1.0-nightly.30: if five large segments don't fit into memory together, as many as do are joined, once. Up to 50 million papers nothing changes. For 465 million we reckon with 7 to 10 segments instead of 10 to 23, which nobody has loaded yet (6cbcbd371).
 
 ## What got slower
 
