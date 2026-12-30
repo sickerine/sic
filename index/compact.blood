@@ -115,10 +115,110 @@ priv fn Opened.take_words(mut open: Opened, s: Segment, prefix: str, stop: () ->
     }
 }
 
-/// A cursor at the occurrences in a row, like `at_use` for what a search has for itself.
-fn Opened.at_row(open: Opened, s: Segment, use: u64, tag: u32) -> Cursor {
-    let (b, row) = (s.words(), (use >> 32).to_u32())
-    let c = open.compact.list(use & 0xffff_ffff).cursor(open.piece, tag)
+// Visits the blocks that can have rows from `x.first` until before `x.limit`, as long as it's told to go on: the first row of the page, and
+// where the block starts and ends. False if it wasn't. A page's last block comes first.
+@inline(always)
+priv fn Opened.each_block(open: Opened, x: Extent, visit: (u32, u64, u64) -> bool) -> bool {
+    for page in (x.first >> 16)..((x.limit - 1) >> 16) + 1 {
+        let end = open.ends[page.to_u64()]
+        while end != 0 {
+            let from = (end - 1) & ~(BLOCK_ROWS - 1)
+            if !visit(page << 16, from, end) { return false }
+            end = open.compact.before[from / BLOCK_ROWS].to_u64() * BLOCK_ROWS
+        }
+    }
+    true
+}
+
+// Which rows of a block count, as bits: those from `x.first` until before `x.limit` whose documents are chosen. A search for a few documents
+// goes through millions of rows here.
+@overflow(wrap)
+priv fn Extent.chosen(x: Extent, page: u32, rows: [u16], base: u64, bits: [u64]) -> u64 {
+    let out = 0u64
+    if x.dense && bits.len != 0 {
+        // A row before the first one wraps around and is past the limit too.
+        let (skipped, wanted) = (x.first - page, x.limit - x.first)
+        let start = x.segment.first.to_u64() + page.to_u64() - base
+        for i in 0..rows.len {
+            let row = rows[i].to_u32()
+            if row - skipped >= wanted { continue }
+            let bit = start + row.to_u64()
+            out |= ((bits[bit >> 6] >> (bit & 63)) & 1) << i
+        }
+        return out
+    }
+    for i in 0..rows.len {
+        let row = page | rows[i].to_u32()
+        if row >= x.first && row < x.limit && selected(bits, x.segment.global(row).to_u64() - base) { out |= 1u64 << i }
+    }
+    out
+}
+
+/// Sets the bit of each document that's laid out, of which `start` has the first.
+fn Opened.mark_rows(open: Opened, s: Segment, x: Extent, start: u32, mut result: [u64]) {
+    let _ = open.each_block(x) { page, from, end =>
+        for low in open.compact.rows[from..end] {
+            let row = page | low.to_u32()
+            if row < x.first || row >= x.limit || !s.alive(row) { continue }
+            let bit = (s.global(row) - start).to_u64()
+            result[bit >> 6] |= 1u64 << (bit & 63)
+        }
+        true
+    }
+}
+
+/// The numbers of the lists that have one of the chosen documents, or those until it was stopped.
+fn Opened.lists_of(open: Opened, x: Extent, base: u64, bits: [u64], stop: () -> bool) -> Vec<u64> {
+    let (out, passed): (Vec<u64>, u64) = ([], 0)
+    let _ = open.each_block(x) { page, from, end =>
+        if passed >= ROWS_A_LOOK { passed = 0; if stop() { return false } }
+        passed += end - from
+        let left = x.chosen(page, open.compact.rows[from..end], base, bits)
+        while left != 0 {
+            out.push(open.compact.word(from + left.trailing_zeros()))
+            left &= left - 1
+        }
+        true
+    }
+    out
+}
+
+/// What `Opened.scan` does, for all lists that are laid out here. So many `rows` are wanted.
+fn Opened.scan_compact(open: Opened, disk: Snapshot, s: Segment, x: Extent, base: u64, bits: [u64], filled: [u64], rows: u64,
+    mut work: [u32; 128], stop: () -> bool, hit: (Cursor, Segment) -> ()) -> bool {
+    if !pays(open.compact.lists.len(), open.held, s, rows) {
+        for i in 0..open.compact.lists.len() {
+            if i % LISTS_A_LOOK == 0 && stop() { return false }
+            let c = open.compact.lists[i].whole().cursor(open.piece, 1)
+            c.scan(x, base, bits, filled, mut work, hit)
+        }
+        return true
+    }
+    if bits.len() != 0 && disk.ahead().cold { open.expect(disk, s, x, base, bits, { => stop() }) }
+    // A hit takes as long as going past thousands of rows, so it counts as many until the next look at the time.
+    let passed = 0u64
+    open.each_block(x) { page, from, end =>
+        if passed >= ROWS_A_LOOK { passed = 0; if stop() { return false } }
+        passed += end - from
+        let left = x.chosen(page, open.compact.rows[from..end], base, bits)
+        while left != 0 {
+            let i = from + left.trailing_zeros()
+            left &= left - 1
+            let row = page | open.compact.rows[i].to_u32()
+            if !s.alive(row) { continue }
+            passed += ROWS_A_LOOK / LISTS_A_LOOK
+            let c = open.at_row(s, row, i, 1)
+            c.doc = s.global(row).to_u64()
+            hit(c, s)
+        }
+        true
+    }
+}
+
+// A cursor at the occurrences in a row, like `at_use` for what a search has for itself.
+priv fn Opened.at_row(open: Opened, s: Segment, row: u32, i: u64, tag: u32) -> Cursor {
+    let b = s.words()
+    let c = open.compact.list(i).cursor(open.piece, tag)
     if c.list.single { c.end = 1 }
     else {
         c.next = c.list.jump(b, 0, row) * POSTING_BLOCK
@@ -129,14 +229,4 @@ fn Opened.at_row(open: Opened, s: Segment, use: u64, tag: u32) -> Cursor {
     }
     c.row = row
     c
-}
-
-/// Goes through the rows of a window list by list, for a search that wants most of them.
-fn Opened.scan_lists(open: Opened, x: Extent, base: u64, bits: [u64], filled: [u64], mut work: [u32; 128], stop: () -> bool, hit: (Cursor, Segment) -> ()) -> bool {
-    for i in 0..open.compact.lists.len() {
-        if i % LISTS_A_LOOK == 0 && stop() { return false }
-        let c = open.compact.lists[i].whole().cursor(open.piece, 1)
-        c.scan(x, base, bits, filled, mut work, hit)
-    }
-    true
 }
