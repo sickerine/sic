@@ -18,7 +18,8 @@ Each time sic starts, and after each group, it notes how many papers are in segm
 models the segments have. Of sorted papers sic should only learn from those that come first, and have one model from then on. `starts` is how often it was
 started so far, and `gathered_seconds` how long the papers took before that. `idle_seconds` is how long sic had nothing to do since the last note, and
 `longest_idle` the most of it at once: from the end of the last upload that was there, or from its start, until the next one was there whole. What it joined
-in that time counts too, for that's when it learns. It stops when sic broke down, since it doesn't learn again before it's started anew.
+in that time counts too, for that's when it learns. A stop ends a pause as well, but one by `kill -9` leaves no note, so what sic waited before that is
+missing. It stops when sic broke down, since it doesn't learn again before it's started anew.
 
 sic is only started once the papers of a group and of the next one are there, and gets the first of a group while it works on the last of the one before.
 In a pause it would join all it has and learn from that, whatever subjects it is.
@@ -34,7 +35,7 @@ each group as they were sent, for all_searches.py. large.py compares versions in
 
 It needs the internet, Linux and Python 3.8. All 465 million papers are 675 GB to download.
 """
-import argparse, calendar, glob, gzip, hashlib, json, multiprocessing, os, random, shutil, signal, sys, time, urllib.request
+import argparse, calendar, contextlib, glob, gzip, hashlib, http.client, json, multiprocessing, os, random, shutil, signal, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -292,7 +293,15 @@ def main():
                 tasks = taken(client)
                 check_uploads(tasks, names[:state["loaded"]])
                 note("started", gathered_seconds=gathered)
-                load(process, client, coming(), tasks, done)
+                try:
+                    load(process, client, coming(), tasks, done)
+                except BaseException:
+                    # No upload will end the pause that sic may be in. If its newest task is over, it has nothing to do.
+                    with contextlib.suppress(OSError, http.client.HTTPException, SystemExit):
+                        last = client.ask("GET", "/tasks?limit=1")["results"][0]["finishedAt"]
+                        waits.append(max(0, time.time() - moment(last)) if last else 0)
+                        note("stopped")
+                    raise
                 if state["loaded"] < len(whole):
                     raise SystemExit(f"less than {a.room:.0f} GB left: {state['loaded']} of {len(whole)} groups are loaded")
                 check_uploads(taken(client), names)
