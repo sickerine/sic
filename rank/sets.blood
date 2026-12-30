@@ -688,6 +688,22 @@ priv fn Plan.look<S: ?Discard + Source>(p: Plan, s: S, disk: sic.index.Snapshot,
     x
 }
 
+// A short prefix at the end of a query can have thousands of spellings. When few documents are left,
+// read their selected fields once. Replay declines a capped prefix, or records that exceed the budget.
+priv fn Term.in_fields(t: Term, f: Form, cursor: sic.index.Postings, disk: sic.index.Snapshot, w: sic.index.Window, fields: [u16], bits: [u64]) -> Vec<u64> {
+    if fields.len == 1 && f.indexed_prefix && t.prefix && t.parts.len() == 1 && t.first != 0 && !bits.is_empty() &&
+        !cursor.has_field_set() && cursor.spread() && row_count(bits) <= 64 {
+        let matches = Vec.filled<u64>(bits.len, 0)
+        let ids = ids_of(w, bits)
+        let read = try disk.replay(ids, t.parts[0], true, 1 << 20, { id, tag, _, _, _ =>
+            let at = (id - w.start).to_u64()
+            if tag != 0 { matches[at >> 6] |= 1u64 << (at & 63) }
+        }, fields)
+        if read is .Ok(true) { return matches }
+    }
+    cursor.fields_bitmap(disk, w, fields, bits)
+}
+
 // Which of these rows have a word as it was typed, anywhere or in some of the fields. `endings` has the words that begin with the last one.
 priv fn Plan.typed_rows(p: Plan, term: u64, endings: Option<sic.index.Postings>, mut suffix: Suffix, disk: sic.index.Snapshot, w: sic.index.Window, bits: [u64], fields: Option<Vec<u16>>, stop: () -> bool) -> Vec<u64> {
     let forms = p.terms[term].forms.view_of()
@@ -697,7 +713,7 @@ priv fn Plan.typed_rows(p: Plan, term: u64, endings: Option<sic.index.Postings>,
         let slot = forms[1].words[0]
         let more = if fields is .Some(some) {
             let left = [bits[j] & ~hits[j] for j in 0..bits.len]
-            if endings is .Some(all) { all.fields_bitmap(disk, w, some, left) } else { p.cursors[slot].fields_bitmap(disk, w, some, left) }
+            if endings is .Some(all) { all.fields_bitmap(disk, w, some, left) } else { p.terms[term].in_fields(forms[1], p.cursors[slot], disk, w, some, left) }
         } else if endings is .Some(all) { all.bitmap(disk, w) } else { suffix.read(p, slot, disk, w, stop) }
         unite(mut hits, more)
     }
@@ -855,8 +871,9 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
     let last = strategy == "last"
     let ordered = last || strategy == "all"
     let slots = Vec.filled<Vec<u64>>(p.cursors.len(), [])
-    // A join can lead to a repeated word past its first place, so then its list is read for all rows, as at the first word.
-    let joined = p.terms.any({ t => t.size != 1 && !t.forms.is_empty() })
+    // A spelling read here can occur again after a join that skipped this word.
+    let joined = fields.is_some() && ordered && p.terms.any({ t => t.size != 1 && !t.forms.is_empty() })
+    let (at, possible) = (0u64, Vec.new<u64>())
     let terms: Vec<Membership> = []
     let any = false
     // The rows with a path up to each word, empty without any. The lists of the words behind it aren't needed then.
@@ -870,6 +887,12 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
         if ordered && t.first != 0 && open[t.first].is_empty() {
             terms.push(Membership { any: Vec.filled<u64>(width, 0) })
             continue
+        }
+        if joined && at != t.first {
+            at = t.first
+            // Every path still open reaches this word or has already passed it.
+            possible = open[at].clone()
+            for j in at + 1..p.count { unite(mut possible, open[j]) }
         }
         if !ids.is_empty() && disk.missed() {
             let next: Vec<u64> = []
@@ -902,7 +925,8 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
                 }
                 // A joined ending is read for all rows, so the same fields apply to the windows ahead as well.
                 slots[i] = if fields is .Some(ids) && (t.size == 1 || !p.begins(f)) {
-                    p.cursors[i].fields_bitmap(disk, w, ids, open[if joined || !ordered { 0 } else { t.first }])
+                    let rows: [u64] = if joined && at != 0 { possible } else { open[if ordered { t.first } else { 0 }] }
+                    if p.begins(f) { t.in_fields(f, p.cursors[i], disk, w, ids, rows) } else { p.cursors[i].fields_bitmap(disk, w, ids, rows) }
                 } else { suffix.read(p, i, disk, w, stop, fields) }
             }
         }
@@ -1392,14 +1416,20 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         // reading every matching document, just as when the bucket overflows.
         let one = facets && i == 0 && !together && leading && q.fields.is_none() && selection is .All &&
             job.plan.count == 1 && job.plan.terms[0].prefix && disk.windows() == 1
-        if q.strategy == "last" && (job.plan.count > 1 || one) && k <= 64 && i % COSTS == 0 &&
+        if q.strategy == "last" && (job.plan.count > 1 || one) && k <= 64 &&
+            (i % COSTS == 0 || q.fields.is_some() && i >= COSTS && !together && typos_first) &&
             choices[i / COSTS] == 1 && buckets[i].count > std.num.max(256, 12 * k) {
             let kept = job.plan.count - i / COSTS
-            let ready = 0u64
+            // After dropping a suffix a page can still have a fixed spelling cost on every word.
+            // With the cheapest spelling of each, wide need not read the discarded words at all.
+            let (ready, cost) = (0u64, 0u64)
             for t in job.plan.terms {
-                if t.size == 1 && t.first < kept && !t.forms.is_empty() && t.forms[0].edits == 0 { ready += 1 }
+                if t.size != 1 || t.first >= kept || t.forms.is_empty() { continue }
+                if i % COSTS != 0 && t.forms.any({ f => f.phrase && f.edits == t.forms[0].edits }) { continue }
+                cost += t.forms[0].edits.to_u64()
+                ready += 1
             }
-            prefer_wide = ready == kept
+            prefer_wide = ready == kept && cost == i % COSTS
             // A prefix with thousands of lists costs more to reopen
             // in each window than to score the saved ids together.
             let ids = buckets[i].ids.view_of()
@@ -1490,7 +1520,8 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             let x = Single.new(first, settings, k)
             x.literal.costs[0] = dropped.to_u32()
             x.prefix.costs[0] = dropped.to_u32()
-            let top = if q.fields.is_some() { Top {} } else { x.early(first, s, disk, settings, first.anchors[0]) }
+            let top = if q.fields.is_some() { x.opening(first, s, disk, settings, first.anchors[0], 0, .None, q.fields) }
+                      else { x.early(first, s, disk, settings, first.anchors[0]) }
             if top.best.len() < k { top = x.range(first, s, settings, 0, disk.windows(), 1, [], .None, q.fields) }
             for c in top.best {
                 if selected.contains(c.doc) { continue }
@@ -1607,8 +1638,10 @@ fn Plan.these_or_all(p: Plan, only: [u64]) -> Vec<u64> { if only.len == 0 { [i f
 // None if time ran out.
 fn Search.pooled(job: Search, disk: sic.index.Snapshot, settings: Settings, q: Query, some: [u32], complete: u64, only: [u64] = []) -> Option<Pool> {
     let pool = Pool {}
-    let bulk = false
     let words = job.plan.these_or_all(only)
+    // With chosen fields the spellings have separate lists for proximity. Read the
+    // lists once instead of seeking each one anew for every document on a long page.
+    let bulk = q.fields.is_some() && some.len >= 128 && words.len() >= 4
     for i in words {
         // Seek through the heap for sparse matches. With many complete
         // matches a scan can amortize opening even the shorter lists.
