@@ -56,6 +56,13 @@ if [ ! -x "$sic" ]; then
   mv "$TMPDIR/sic" "$sic"; rm -rf "$TMPDIR/cache"
 fi
 
+if [ -n "${PAPERS:-}" ]; then
+  # Meilisearch reads some numbers of 16 or 17 digits with a mistake in the last one, see not-tested.md.
+  python3 -c 'import json, sys
+for line in sys.stdin: print(json.dumps(json.loads(line, parse_float=lambda n: float(f"{float(n):.14g}")), ensure_ascii=False))' < "$PAPERS" > "$TMPDIR/papers"
+  PAPERS=$TMPDIR/papers
+fi
+
 "$sic" --version > /dev/null || { echo "$sic doesn't start here" >&2; exit 2; }
 
 # Notes each second in $1 that it still goes on, and in $1.held if there was a gap.
