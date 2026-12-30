@@ -1,6 +1,6 @@
 # A big shop
 
-Prices and stock change all the time while many people search: sic, Meilisearch 1.60.1 and Elasticsearch 9.5.5 side by side.
+Prices and stock change all the time while many people search: sic, Meilisearch 1.60.2 and Elasticsearch 9.5.5 side by side.
 
 ## Data
 

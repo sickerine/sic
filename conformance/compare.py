@@ -4,7 +4,7 @@
     compare.py PATH_TO_BINARY [--seconds 60 | --cases N] [--seed TEXT] [--documents FILE [--whole]]
     compare.py PATH_TO_BINARY --replay FAILURE.json
 
-$MEILISEARCH_BINARY (or --real) is the Meilisearch 1.60.1 to compare with. Each case makes an index
+$MEILISEARCH_BINARY (or --real) is the Meilisearch 1.60.2 to compare with. Each case makes an index
 or two with random settings and documents, asks random questions, changes something and asks again.
 A case that differs is made as small as it gets and written to a file that --replay runs again.
 With --documents, a JSON or NDJSON file such as movies.json, cases use a few hundred of its
@@ -863,7 +863,7 @@ def main():
     parser.add_argument("--out", type=Path, help="where to write failures")
     options = parser.parse_args()
     if not options.real:
-        sys.exit("say where Meilisearch 1.60.1 is with --real or $MEILISEARCH_BINARY")
+        sys.exit("say where Meilisearch 1.60.2 is with --real or $MEILISEARCH_BINARY")
     options.binary, options.real = program(options.binary), program(options.real)
     options.shrink = options.shrink or (300 if options.large else 30)
     if options.case is not None:

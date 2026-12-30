@@ -175,7 +175,7 @@ def fetch():
     other, rounded = (sum(k[x] for k in kinds.values()) for x in ("other_replies", "other_digits"))
     return "\n\n".join([
         f"Returning stored documents over HTTP, on one local connection and one request at a time: {records:,} papers with {all['input_bytes'] / records:,.0f} bytes of JSON each on average. sic {all['sic']} and "
-        f"Meilisearch 1.60.1, {all['date']}, on 4 cores with 8 GB of memory, files in memory. Medians of {all['rounds']} rounds in turns. " +
+        f"Meilisearch {all.get('meilisearch', '1.60.1')}, {all['date']}, on 4 cores with 8 GB of memory, files in memory. Medians of {all['rounds']} rounds in turns. " +
         (f"{other} of {sum(k['asked'] for k in kinds.values())} replies differ." if other else "Both give the same documents" +
          (", but Meilisearch changes the last digit of some long numbers." if rounded else ".")),
         pairs("milliseconds", "Meilisearch", [(text, kinds[k]["meilisearch"], kinds[k]["sic"]) for k, text in rows.items()])])

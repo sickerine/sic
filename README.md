@@ -6,7 +6,7 @@ An experimental search engine written from scratch in [Blood](https://github.com
 
 **Don't use it for real work yet.** The format of its files changes, and a new version needn't open the folder of an older one. [Download sic and try a search](#running-it).
 
-**[Moving from Meilisearch 1.60.1](server/README.md#moving-from-meilisearch)** requires a dump. Pause writes before making it and resume them only after the switch. sic can't read Meilisearch's own files.
+**[Moving from Meilisearch 1.60.2](server/README.md#moving-from-meilisearch)** requires a dump. Pause writes before making it and resume them only after the switch. sic can't read Meilisearch's own files.
 Indexes, documents, settings, keys, tasks, webhooks, chats and search rules come along, and a dump of sic goes back into Meilisearch the same way, apart from [one case](conformance/not-tested.md#4-where-sic-differs-on-purpose).
 A dump of 1 million papers took sic 25 s, 0.4 GB of memory of its own and at most 1.3 GB of disk, and Meilisearch 187 s, 5.3 GB and 24 GB (medians of three).
 

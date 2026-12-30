@@ -1,6 +1,6 @@
 # Comparing keyword searches
 
-Use a disposable Meilisearch 1.60.1 on loopback. Each script creates a new index with a
+Use a disposable Meilisearch 1.60.2 on loopback. Each script creates a new index with a
 random name and deletes it on exit. Supply an empty scratch directory outside this checkout
 and the port of the running server.
 
