@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Copies a store that somebody else keeps to a disk of this computer, and only reads it there. No server of sic may write to it meanwhile.
 
-    bring.py STORE TARGET [--link]
+    bring.py STORE TARGET [--link] [--minutes N] [--servers N]
 
 STORE is a folder with data/, from a finished load or from one that still has segments to join. It ends with 1, and leaves nothing, if there isn't room for
 10 GB more than it has, or if a file of it changed while it was copied. TARGET/at-rest.json says what's in it, which other scripts here read.
+Large files are copied in pieces, eight at a time. If it would take more than --minutes, it ends after the first one. --servers is how many servers will have
+copies of the small files at once, for which there has to be room too.
 With --link the segments are linked instead, which takes seconds and no room, on the same disk: a state that stays while the store goes on and joins them.
 """
-import argparse, json, os, shutil, sys, time
-from concurrent.futures import ThreadPoolExecutor
+import argparse, json, os, shutil, signal, sys, threading, time
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
+
+PIECE, READ, SPARE = 256 << 20, 8 << 20, 10e9
+JUDGED = 60  # seconds after which the speed is known
 
 
 def held(store):
@@ -23,35 +28,81 @@ def listed(store):
     return {str(f.relative_to(store)): (s.st_size, s.st_mtime_ns) for f in (store / "data").rglob("*") if f.is_file() for s in [f.stat()]}
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("store", type=Path), p.add_argument("target", type=Path), p.add_argument("--link", action="store_true")
-    a = p.parse_args()
-    if a.target.exists():
-        raise SystemExit(f"{a.target.name} is there already")
-    files, about, began = listed(a.store), held(a.store), time.time()
-    size, new = sum(size for size, _ in files.values()), a.target.with_name(a.target.name + ".new")
-    a.target.parent.mkdir(parents=True, exist_ok=True)
-    if not a.link and size + 10e9 > (free := shutil.disk_usage(a.target.parent).free):
-        raise SystemExit(f"STORE TOO LARGE: it has {size / 1e9:.1f} GB, and {free / 1e9:.1f} GB are free. Nothing was copied")
+def bring(store, target, link=False, minutes=None, servers=0):
+    """What main() does, for other scripts. It returns what's in the store, or raises OSError and leaves nothing. If it would take longer than so many
+    minutes, it says so after the first. `servers` is how many copies of the small files the disk has to hold at once besides, as each server has its own."""
+    files, about, began = listed(store), held(store), time.time()
+    # Segments and models never change. The rest does, so it has to be a copy.
+    lasting = {f for f in files if f.endswith((".seg", ".part"))}
+    size, own = sum(size for size, _ in files.values()), sum(files[f][0] for f in files if f not in lasting)
+    linked, new = lasting if link else set(), target.with_name(target.name + ".new")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    needed, free = sum(files[f][0] for f in files if f not in linked) + own * servers, shutil.disk_usage(target.parent).free
+    if needed + (0 if link else SPARE) > free:
+        raise OSError(f"STORE TOO LARGE: {needed / 1e9:.1f} GB and {SPARE / 1e9:.0f} GB more are needed, and {free / 1e9:.1f} GB are free. Nothing was copied")
     shutil.rmtree(new, ignore_errors=True)
     for place in {Path(f).parent for f in files}:
         (new / place).mkdir(parents=True, exist_ok=True)
-    # Segments and models never change. The rest does, so it has to be a copy.
-    bring = lambda f: os.link(a.store / f, new / f) if a.link and f.endswith((".seg", ".part")) else shutil.copyfile(a.store / f, new / f)
+    done, todo, over = [], [], threading.Event()
+
+    def part(f, at, end):
+        with open(store / f, "rb", buffering=0) as source, open(new / f, "r+b", buffering=0) as copy:
+            while at < end and not over.is_set():
+                some = os.pread(source.fileno(), min(READ, end - at), at)
+                if not some:
+                    raise OSError(f"{f} became shorter")
+                written = os.pwrite(copy.fileno(), some, at)
+                at += written
+                done.append(written)
+
     try:
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(bring, files))
-        if listed(a.store) != files or {f: size for f, (size, _) in listed(new).items()} != {f: size for f, (size, _) in files.items()}:
+        for f, (long, _) in files.items():
+            if f in linked:
+                os.link(store / f, new / f)
+            else:
+                with open(new / f, "wb") as copy:
+                    copy.truncate(long)
+                todo += [(f, at, min(at + PIECE, long)) for at in range(0, long, PIECE)]
+        whole, pool = sum(end - at for _, at, end in todo), ThreadPoolExecutor(8)
+        try:
+            waiting, started, judged = {pool.submit(part, *one) for one in todo}, time.time(), False
+            while waiting:
+                ended, waiting = wait(waiting, 1, FIRST_EXCEPTION)
+                [one.result() for one in ended]
+                took = time.time() - started
+                if minutes and not judged and took > JUDGED:
+                    judged, speed = True, max(1, sum(done)) / took
+                    print(f"{speed / 1e6:.0f} MB/s: {whole / 1e9:.1f} GB take some {whole / speed / 60:.0f} minutes", flush=True)
+                    if whole / speed > minutes * 60:
+                        raise OSError(f"TOO SLOW: that's more than the {minutes:g} minutes there are")
+        finally:
+            over.set()
+            pool.shutdown(cancel_futures=True)
+        if listed(store) != files or {f: size for f, (size, _) in listed(new).items()} != {f: size for f, (size, _) in files.items()}:
             raise OSError("the store changed while it was copied: a server still writes to it")
-    except OSError as error:
+    except BaseException:
         shutil.rmtree(new, ignore_errors=True)
-        raise SystemExit(f"NOT COPIED: {error}")
-    rested = a.store / "at-rest.json"
+        raise
+    rested = store / "at-rest.json"
     by = json.loads(rested.read_text()).get("written by", "?") if rested.exists() else "?"
     (new / "at-rest.json").write_text(json.dumps({**about, "bytes": size, "written by": by}))
-    os.rename(new, a.target)
-    print(f"{about['documents']:,} papers, {about['segments']} segments, {size / 1e9:.1f} GB, format {about['format']}, {'linked' if a.link else 'copied'} in {time.time() - began:.0f} s")
+    os.rename(new, target)
+    print(f"{about['documents']:,} papers, {about['segments']} segments, {size / 1e9:.1f} GB, format {about['format']}, {'linked' if link else 'copied'} in {time.time() - began:.0f} s", flush=True)
+    return about
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("store", type=Path), p.add_argument("target", type=Path), p.add_argument("--link", action="store_true")
+    p.add_argument("--minutes", type=float), p.add_argument("--servers", type=int, default=0)
+    a = p.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside"))
+    if a.target.exists():
+        raise SystemExit(f"{a.target.name} is there already")
+    try:
+        bring(a.store, a.target, a.link, a.minutes, a.servers)
+    except OSError as error:
+        raise SystemExit(f"NOT {'LINKED' if a.link else 'COPIED'}: {error}")
 
 
 if __name__ == "__main__":
