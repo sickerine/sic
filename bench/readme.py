@@ -498,18 +498,13 @@ def pages():
             one = next(c for c in data["collections"] if c["plan"]["count"] == 1_000_000)
             disk = statistics.median(r["disk"] for r in one["rows"] if r["engine"] == "meilisearch")
             text.append(f"Meilisearch not run: it needs more disk than we had. Its million-paper store used {disk / 1e9:.2f} GB.")
-        if plan["with_references"]:
-            text.append(f"Of {plan['sample']:,} sampled papers, {plan['lists']:,} had references in the index. "
-                        "We kept the first 20 distinct references present, in citation order. Pages without any skip that request.")
-        else:
-            text.append("These records have no reference IDs. Each paper gets 20 other papers drawn uniformly without replacement.")
         first = rows[0]
         text.append(f"Each engine had {first['server_threads']} logical CPUs and {first['budget'] / 2**30:g} GiB including files. "
                     f"Clients used {first['client_threads']} other logical CPUs.")
         kept_part = {n: statistics.median(r["cached"] for r in rows if r["engine"] == n and not r["cold"]) for n in names}
         if min(kept_part.values()) < .99:
             text.append("Not every store fits. When warm this much of it was in memory: " + ", ".join(f"{called[n]} {100 * share:.0f}%" for n, share in kept_part.items()) + ".")
-        for kind, title in (("paper", "The whole record"), ("references", "References"), ("similar", "Similar papers"), ("page", "The whole page")):
+        for kind, title in (("paper", "The whole record"), ("references", "20 papers by ID"), ("similar", "Similar papers"), ("page", "The whole page")):
             meaning = kind in ("similar", "page")
             if meaning and not plan["vectors"]:
                 continue

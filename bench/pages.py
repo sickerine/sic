@@ -86,10 +86,6 @@ def prepare(a):
     ids = np.empty(a.count, dtype="S24")
     cards = np.empty(a.count, dtype="V16")
     fields = ["id", "title", "year"] if a.short else FIELDS
-    refs, present, edges = {}, 0, 0
-    linked = orjson.loads(Path(a.references).read_bytes()) if a.references else {}
-    if a.references and not linked:
-        raise ValueError("the supplied reference map is empty")
     with open(a.work / "sample", "wb") as out:
         for i, line in enumerate(records(a.files)):
             doc = orjson.loads(line)
@@ -97,11 +93,7 @@ def prepare(a):
             if len(key) > ids.itemsize or not key.isalnum() or not key.isascii():
                 raise ValueError(key)
             ids[i], cards[i] = key, card(doc, fields)
-            links = linked.get(key, doc.get("referenced_works")) or []
-            present += bool(links)
-            edges += len(links)
             if i in positions:
-                refs[i] = list(dict.fromkeys(v.rsplit("/", 1)[-1] for v in links))
                 out.write(line.rstrip(b"\n") + b"\n")
     if i + 1 != a.count:
         raise ValueError(f"expected {a.count} papers, read {i + 1}")
@@ -111,21 +103,8 @@ def prepare(a):
         raise ValueError("duplicate paper IDs")
     np.save(a.work / "keys", keys)
     np.save(a.work / "cards", cards[order])
-    questions = []
-    if linked:
-        save(a.work / "references.json", [[key, list(dict.fromkeys(values))[:WANTED]] for key, values in linked.items() if values])
-    for i in selected:
-        key = ids[i].decode()
-        if present:
-            wanted = np.asarray(refs[i], dtype=keys.dtype)
-            at = np.searchsorted(keys, wanted)
-            hits = keys[np.minimum(at, len(keys) - 1)] == wanted
-            names = [k.decode() for k in wanted[hits][:WANTED]]
-        else:
-            names = [ids[j + (j >= i)].decode() for j in rng.sample(range(a.count - 1), WANTED)]
-        questions.append([key, names])
-    info = dict(count=a.count, fields=fields, with_references=present, links=edges,
-                mapped=bool(linked), sample=a.sample, exact=a.exact if a.vectors else 0, lists=sum(bool(q[1]) for q in questions), vectors=bool(a.vectors))
+    questions = [[ids[i].decode()] for i in selected]
+    info = dict(count=a.count, fields=fields, sample=a.sample, exact=a.exact if a.vectors else 0, vectors=bool(a.vectors))
     print(info, flush=True)
     if a.vectors:
         # The compact input uses its row numbers as keys, even if uploaded out of order.
@@ -148,8 +127,11 @@ class Papers:
         self.plan = orjson.loads((work / "plan.json").read_bytes())
         self.source = orjson.loads((work / "input.json").read_bytes())
         self.questions = orjson.loads((work / "questions.json").read_bytes())
-        self.references = orjson.loads((work / "references.json").read_bytes()) if self.plan["mapped"] else None
         self.keys, self.cards = (np.load(work / f"{name}.npy", mmap_mode="r") for name in ("keys", "cards"))
+        # Most references of a paper aren't in a part of OpenAlex, so its list is as many other papers from all over the store.
+        for q in self.questions:
+            some = random.Random(q[0]).sample(range(len(self.keys)), WANTED + 1)
+            q.insert(1, [key for at in some if (key := self.keys[at].decode()) != q[0]][:WANTED])
         if self.source["vectors"]:
             self.rows = np.load(work / "rows.npy", mmap_mode="r")
             self.vectors = np.memmap(self.source["vectors"], "<f2", "r", shape=(len(self.keys), WIDTH))
@@ -215,7 +197,7 @@ def requests(papers, kind, q, es, more, limit):
     if kind in ("paper", "page"):
         path = f"/docs/_source/{key}?realtime=false" if es else f"{INDEX}/documents/{key}"
         out.append(("paper", path, None))
-    if kind in ("references", "page") and refs:
+    if kind in ("references", "page"):
         path = "/docs/_mget?realtime=false&_source_includes=" + ",".join(fields) if es else INDEX + "/documents/fetch"
         body = {"ids": refs}
         if not es:
@@ -521,10 +503,8 @@ def draw(queries):
 def pool(a, papers, kind):
     """What this kind of page is drawn from: papers with known neighbours only where they're needed, and none that `tune` asked."""
     exact = papers.plan["exact"]
-    if kind == "references":
-        some = papers.references or [q for q in papers.questions if q[1]]
-    elif kind == "paper":
-        some = papers.questions[exact:]
+    if kind in ("paper", "references"):
+        some = papers.questions[exact:][("paper", "references").index(kind)::2]
     else:
         some = papers.questions[TUNING:exact][("similar", "page").index(kind)::2]
     some = some.copy()
@@ -681,7 +661,6 @@ def main():
     prep.add_argument("--short", action="store_true", help="compact records keyed by vector row")
     prep.add_argument("--vectors")
     prep.add_argument("--exact", type=int, default=6000, help="how many of the sample get their true neighbours")
-    prep.add_argument("--references", help="JSON mapping of compact keys to references in the same collection")
     for action in ("load", "tune", "run"):
         cmd = commands.add_parser(action)
         cmd.add_argument("work", type=Path)
