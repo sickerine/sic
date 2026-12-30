@@ -13,7 +13,7 @@ standard library. The reference process always binds a fresh loopback port
 and uses a disposable database. Run measurements through the lab scheduler.
 
 ```sh
-blood build --release sic.embedders.main -o "$work/sic-vector"
+blood build --release sic.programs.embedders.main -o "$work/sic-vector"
 python3 -B conformance/vector/cases.py "$work/sic-vector" "$meili" "$work"
 python3 -B conformance/vector/provenance.py "$work/sic-vector" "$meili" "$work"
 python3 -B conformance/vector/service.py "$work/sic-vector"
@@ -154,7 +154,7 @@ full-width projection cannot deliver a handful of cold reads at this scale.
 
 ### Two files for Leaf IR
 
-Build the release fixture with `blood build --release sic.embedders.main -o /tmp/vectors`.
+Build the release fixture with `blood build --release sic.programs.embedders.main -o /tmp/vectors`.
 Use `refine.py build /tmp/vectors EMBED OUTPUT`, then
 `refine.py score /tmp/vectors EMBED OUTPUT --rows 196608`. The input
 folder needs the embed benchmark's cached judgments in `data`, the
