@@ -108,8 +108,8 @@ enough to find the index or the task. `authorize` looks a key up in memory.
 | `importing` | there while a start makes all this from a dump or a snapshot, so that the next one begins anew if that was cut short, or refuses to start if it isn't told to import |
 
 Only the log is synced for a small task: once when it's enqueued, with its documents if they are at most 1 MiB, and once
-when its batch ends, with what the index committed if that's at most 1 MiB. A join goes there only up to
-256 KiB, as the log would grow with the same records again and again. At most 64 MiB of documents wait in the log
+when its batch ends, with what the index committed if that's at most 1 MiB. Documents of 256 bytes or more are packed if that saves an
+eighth. A join goes there only up to 256 KiB, as the log would grow with the same records again and again. At most 64 MiB of documents, packed ones as they are, wait in the log
 for their batch, and those that come then are files, so that the log stays small however much is sent. After a start,
 whatever the disk lacks is written again from the log. Larger documents and commits are files that are synced themselves
 before the log names them.
