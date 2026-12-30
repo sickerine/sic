@@ -2,10 +2,10 @@ namespace sic.tasks
 
 /// How often each task that's open was begun in vain, as this process knows it.
 priv fn begun_in_vain(e: Engine, uid: u32) -> u64 {
-    Shared.with_mutex(e.busy) { mut b =>
+    Shared.with_mutex(e.ledger.queue) { mut q =>
         let times: u64 = 0
         // Never in two of them.
-        for x in b.attempt.begun { if in_runs(x.tasks, uid) { assert times == 0; times = x.times } }
+        for x in q.tried.begun { if in_runs(x.tasks, uid) { assert times == 0; times = x.times } }
         times
     }
 }
@@ -83,13 +83,17 @@ test "only tasks begun in vain through their own fault fail, and none for an end
                 if broken == g.uids { apart.append_copy(g.uids) }
                 broken = g.uids.clone()
             }
+            // The log may be written anew meanwhile.
+            if rng.below(3) == 0 { e.rewrite_log(0, if rng.below(2) == 0 { next_mark() } else { .None })? }
             next_life(mut e, how == 1, broke && how != 1)?
+            // The next server may be killed before it begins anything.
+            if rng.below(3) == 0 { next_life(mut e, false)? }
             for u in 0..vain.len() { if Shared.with_mutex(e.ledger.queue, { mut q => q.open.contains(u.to_u32()) }) { assert begun_in_vain(e, u.to_u32()) == vain[u] } else { assert begun_in_vain(e, u.to_u32()) == 0 } }
         }
         Shared.with_mutex(e.ledger.queue) { mut q => for r in q.rows { assert r.status == (if breaks[r.uid] || kills[r.uid] { Status.Failed } else { .Succeeded }) } }
-        // What's over isn't in the file any more.
+        // Of what's over nothing is kept.
         e.stop()
-        assert e.options.last_attempt()?.begun.is_empty()
+        assert Shared.with_mutex(e.ledger.queue) { mut q => q.tried.is_blank() }
     }
 }
 
@@ -196,7 +200,7 @@ priv fn seen_since(seen: Shared<Mutex<[u64; 2]>>) -> str {
     }
 }
 
-test "what was begun in vain costs nothing: a batch writes the file once and syncs nothing for it, however often it was begun, and an end writes it once" {
+test "what was begun in vain costs next to nothing: a batch writes one record and syncs nothing for it, however often it was begun, and an end writes the file once" {
     let seen: Shared<Mutex<[u64; 2]>> = Shared.new_mutex([0, 0])
     defer Shared.release_mutex(move seen)
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, Counting(seen) } {
@@ -210,15 +214,20 @@ test "what was begun in vain costs nothing: a batch writes the file once and syn
                 let g = e.next_group()? ?? fail internal("no group")
                 let _ = seen_since(seen)
                 // A batch that's given up and done again by the same server counts once.
-                for _ in 0..3 { assert e.note(g.uids)? is .None }
-                assert seen_since(seen) == "3 writes, 0 syncs"
+                let sizes: Vec<u64> = [e.ledger.size().0]
+                for _ in 0..3 {
+                    assert e.note(g.uids)? is .None
+                    sizes.push(e.ledger.size().0)
+                }
+                assert sizes[1] > sizes[0] && sizes[1] <= sizes[0] + 64 && sizes[3] == sizes[1]
+                assert seen_since(seen) == "0 writes, 0 syncs"
                 next_life(mut e, false)?
                 assert seen_since(seen).starts_with("1 writes")
             }
             assert begun_in_vain(e, lives.to_u32() + 1) == lives
             let _ = seen_since(seen)
             assert e.step()?
-            assert seen_since(seen).starts_with("1 writes")
+            assert seen_since(seen).starts_with("0 writes")
         }
         e.stop()
         assert seen_since(seen) == "1 writes, 0 syncs"
@@ -307,5 +316,71 @@ test "how far a batch begun in vain has come is in a real file: how much of all 
             }
             assert told == [1, 1, 2, 9, 16, 17, 17] && read_marks(path)?.0.is_empty()
         }
+    }
+}
+
+test "a note of what was begun is read as it was written, and refused if a count can't fit or anything is missing or left" {
+    let t = Tried { doing: [0, 3], deaths: 1, far: 2, begun: [Begun { tasks: [0, 3], times: 1, apart: true }] }
+    let whole: Vec<u8> = t.record().view_of().to_vec()
+    assert tried_of(whole)? == t
+    // How many tasks, how many parts, and how many tasks a part has.
+    for at in [9u64, 21, 30] {
+        let bad = whole.clone()
+        for i in at..at + 4 { bad[i] = 255 }
+        assert (try tried_of(bad)) is .Err(x) && x.code == "invalid_store_file"
+    }
+    for n in 0..whole.len() { assert (try tried_of(whole[..n])) is .Err(_) }
+    let longer = whole.clone()
+    longer.push(0)
+    assert (try tried_of(longer)) is .Err(_)
+}
+
+test "on a full disk a note of many tasks doesn't take the room that's kept for deleting an index" {
+    for count in [1u32, 25_000] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+            let e = Engine.open(Options { dir: "/data" })?
+            defer Engine.close(move e)
+            send(e, "films", 1, "word")?
+            while e.step()? { }
+            let used: u64 = 0
+            for bytes in whole_tree("/data")?.values() { used += bytes.len() }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 1 })
+            // Until only what's kept is left.
+            for keys in [500u64, 10, 1] { while (try e.enqueue(.Configure { index: "films", settings: object_of([("stopWords", texts(["word$i" for i in 0..keys]))]), reset: false, new_index: true }, .None)) is .Ok(_) { } }
+            let before: u64 = Shared.with_mutex(e.ledger.queue) { mut q => q.log.filled - q.log.end }
+            assert before >= KEPT && before < KEPT + 4096
+            // Tasks for two indexes that come in turns are a batch with every second number.
+            assert e.note([2 * i + 100_000 for i in 0..count])? is .None
+            let left: u64 = Shared.with_mutex(e.ledger.queue) { mut q => q.log.filled - q.log.end }
+            if left < KEPT_LAST { std.test.fail_msg("$count tasks: $left of $before bytes are left") }
+            assert (try e.enqueue(.DropIndex { index: "films" }, .None)) is .Ok(_)
+        }
+    }
+}
+
+/// Notes whether the server could be told to stop while something was written.
+priv layer Stoppable(busy: Shared<Mutex<Busy>>, free: Shared<Mutex<Vec<bool>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let now: bool = Shared.try_with_mutex(busy, { mut _ => true }) ?? false
+        Shared.with_mutex(free) { mut f => f.push(now) }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "an end in order waits until it's written down what a batch is begun with, and takes it back" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.tasks.PoolTasks, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.empty()), http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        let e = Engine.open(Options { dir: "/data" })?
+        defer Engine.close(move e)
+        send(e, "films", 1, "word")?
+        let free: Shared<Mutex<Vec<bool>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move free)
+        provide { Stoppable(e.busy, free) } { assert e.note([0])? is .None }
+        Shared.with_mutex(free) { mut f => assert !f.is_empty() && !f.contains(true) }
+        assert begun_in_vain(e, 0) == 1
+        e.stop()
+        assert begun_in_vain(e, 0) == 0
+        assert (try e.note([0])) is .Err(x) && x.code == "aborted"
+        assert begun_in_vain(e, 0) == 0
     }
 }

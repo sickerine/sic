@@ -273,7 +273,7 @@ test "after the directory sync of a rewrite failed, an upload survives a power c
                 settle("/data/log")?
                 let _ = l.propose(.None, []) { _, _ => Job.Do { work: .Dump } }?
                 Shared.with_mutex(names) { mut n => n.refuses = true }
-                provide { Upload(l.queue, sent, round % 4 > 1) } { assert (try l.rewrite()) is .Err(_) }
+                provide { Upload(l.queue, sent, round % 4 > 1) } { assert (try l.rewrite(0, if round % 2 == 0 { .Some(9) } else { .None })) is .Err(_) }
                 let p = (Shared.with_mutex(sent) { mut p => p.clone() }) ?? fail internal("no upload during the rewrite")
                 if refuses {
                     // The second caller mustn't be told that the first one's failed sync made the upload safe.
@@ -293,7 +293,7 @@ test "after the directory sync of a rewrite failed, an upload survives a power c
             } else {
                 assert Shared.with_mutex(l.queue) { mut q =>
                     let .Some(i) = q.find(uid) else { return false }
-                    std.bytes.eq(q.body(q.rows[i])?, std.bytes.of_str("{\"id\":7}\n"))
+                    std.bytes.eq(q.body(q.rows[i])?.open()?, std.bytes.of_str("{\"id\":7}\n"))
                 }
             }
         }
@@ -405,7 +405,7 @@ test "a record that's whole in the file but was refused for what has to be left 
     }
 }
 
-test "a start keeps the room that the log had behind its end, and drops what isn't zeros there" {
+test "a start keeps the room that the log had behind its end, and clears what isn't zeros there" {
     provide { std.sys.MemFs } {
         let l = Log.open("/log")?
         defer Log.close(move l)
@@ -419,7 +419,7 @@ test "a start keeps the room that the log had behind its end, and drops what isn
             let blank: bool = next.is_blank(end)?
             assert blank == (rest == 0)
             next.go_on_from(end, blank, 0)?
-            assert next.end == end && next.filled == (if rest == 0 { filled } else { end })
+            assert next.end == end && next.filled == filled && next.is_blank(end)?
             assert std.sys.Fs.stat("/log")?.len == next.filled
             // What isn't there is no reason to wait for it.
             assert next.read(end - 1, filled)?.len() == next.filled - (end - 1)
@@ -620,5 +620,424 @@ test "the end of a batch that was refused doesn't come back if a failed sync dro
                 assert bytes[0] != BATCH
             }?
         }
+    }
+}
+
+/// A record of the `turn`th use of a file. All are as long as each other, so those from before begin where the next one is looked for.
+priv fn use_record(turn: u64, i: u64) -> std.bytes.Bytes {
+    // There's no such index, so it changes nothing.
+    change_record(.Drop { uid: "use ${100 + turn} record ${100 + i}" })
+}
+
+priv fn used_again(path: str, mark: u64) -> Log needs { std.sys.Fs } fails { Error } { Log.open_again(path, mark)? ?? fail internal("a log of ours can't be used again") }
+
+priv fn safe_until(end: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(SAFE)
+    b.push_u64_le(end)
+    b
+}
+
+priv fn can_be_used(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    match move Log.open_again(path, 7)? {
+        .Some(l) => {
+            Log.close(move l)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// A log whose file was used once, with records behind the end of the next that each say more was safe than that one will have.
+priv fn use_once(path: str) needs { std.sys.Fs } fails { Error } {
+    let l = Log.open(path)?
+    defer Log.close(move l)
+    for i in 0..60 {
+        let _ = l.append(use_record(0, i))?
+        let _ = l.append(safe_until(l.end))?
+    }
+}
+
+test "of a log's file that's used again a start finds only what this use has written, however many there were" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        for turn in 0..6u64 {
+            let mark: u64 = if turn == 0 { 1 } else { rng.next() }
+            let l = if turn == 0 { Log.open("/log")? } else { used_again("/log", mark)? }
+            defer Log.close(move l)
+            assert l.mark == mark && found("/log")?.is_empty()
+            let want: Vec<str> = []
+            // A log that nothing was written to has no title yet, and isn't kept.
+            for i in 0..1 + rng.below(40) {
+                let _ = l.append(use_record(turn, i))?
+                want.push(std.text.from_utf8_lossy(use_record(turn, i)))
+            }
+            assert found("/log")? == want
+            // Nothing says that something behind it was safe.
+            assert !l.is_damaged(l.end)?
+        }
+    }
+}
+
+test "whole records that a client has put into a document don't count when the log's file is used again, whatever they contain" {
+    // With this word at its end the hash is the same whatever its seed is, so a secret seed would keep nobody out.
+    let forgets = bytes_of("planted ")
+    forgets.push_u64_le(0xe703_7ed1_a0b4_28db)
+    assert std.hash.wyhash(forgets, 1) == std.hash.wyhash(forgets, 2)
+    for planted in [bytes_of("planted"), forgets] {
+        provide { std.sys.MemFs } {
+            let document = std.bytes.Bytes.new()
+            document.push_bytes(Vec.filled<u8>(100, 'x'))
+            let before: u64 = document.len()
+            for _ in 0..3 { push_frame(mut document, planted) }
+            let at: u64 = {
+                let l = Log.open("/log")?
+                defer Log.close(move l)
+                l.append(document)? + before
+            }
+            // The new log ends just where they begin.
+            let l = used_again("/log", 0x1234_5678_9abc_def0)?
+            defer Log.close(move l)
+            let mine: Vec<u8> = Vec.filled<u8>(at - l.end - HEAD, 'm')
+            let _ = l.append(mine)?
+            assert l.end == at
+            let bytes: std.bytes.Bytes = l.read(at, HEAD + planted.len())?
+            let next: u64 = 0
+            assert next_record(bytes, mut next) is .Some(_)
+            assert found("/log")? == [std.text.from_utf8_lossy(mine)]
+        }
+    }
+}
+
+test "marks of logs can't be told in advance" {
+    provide { std.sys.Random.Live } { assert new_mark()? != new_mark()? && next_mark() is .Some(_) }
+}
+
+test "a torn end of the log in front of old records is cut off, and what was whole behind it doesn't come back" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for whole in 0..8u64 {
+        provide { std.sys.MemFs } {
+            use_once("/log")?
+            let torn = 0u64
+            {
+                let l = used_again("/log", 77)?
+                defer Log.close(move l)
+                for i in 0..whole { let _ = l.append(use_record(1, i))? }
+                torn = l.end
+                // The disk has written these in any order, and nobody was told that they're safe.
+                for i in 0..3 { let _ = l.append(use_record(1, 100 + i))? }
+                write_all_at(l.fd, torn + rng.below(HEAD + use_record(1, 0).len()), [0xff])?
+            }
+            let (q, _) = replay("/log")?
+            defer Queue.close(move q)
+            assert q.log.end == torn && q.log.filled > torn && q.log.is_blank(torn)?
+            let _ = q.log.append(use_record(1, whole))?
+            assert found("/log")?.len() == whole + 1
+        }
+    }
+}
+
+/// What was written to a file since its last sync, and what it had then.
+priv struct Unsaved { safe: Vec<u8> = [], writes: Vec<(u64, Vec<u8>)> = [] }
+
+/// Notes the writes to the only file that's written to.
+priv layer Noting(notes: Shared<Mutex<Unsaved>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n: u64 = std.sys.Fs.write_at(fd, at, bytes)?
+        Shared.with_mutex(notes) { mut x => x.writes.push((at, bytes[0..n].to_vec())) }
+        n
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        let now: Vec<u8> = std.sys.Fs.read("/log")?
+        Shared.with_mutex(notes) { mut x => x = Unsaved { safe: now } }
+    }
+    ..
+}
+
+test "whatever a power cut leaves of the writes to the log after a start, what the start has cleared doesn't come back" {
+    provide { std.sys.MemFs } {
+        use_once("/log")?
+        {
+            let l = used_again("/log", 77)?
+            defer Log.close(move l)
+            for i in 0..6 { let _ = l.append(use_record(1, i))? }
+            // The third is torn, those behind it are whole.
+            write_all_at(l.fd, l.start + 2 * (HEAD + use_record(1, 0).len()) + HEAD + 2, [0xff])?
+        }
+        let notes: Shared<Mutex<Unsaved>> = Shared.new_mutex(Unsaved { safe: std.sys.Fs.read("/log")? })
+        defer Shared.release_mutex(move notes)
+        provide { Noting(notes) } {
+            let (q, _) = replay("/log")?
+            defer Queue.close(move q)
+            // It's as long as the torn one, so the next of the old ones would follow it.
+            let _ = q.log.append(use_record(1, 50))?
+        }
+        let (safe, writes) = Shared.with_mutex(notes) { mut x => (x.safe.clone(), x.writes.clone()) }
+        assert writes.len() > 0 && writes.len() < 10
+        for which in 0..1u64 << writes.len() {
+            let bytes: Vec<u8> = safe.clone()
+            for i in 0..writes.len() {
+                if which >> i & 1 == 0 { continue }
+                let (at, new) = writes[i]
+                while bytes.len() < at + new.len() { bytes.push(0) }
+                for j in 0..new.len() { bytes[at + j] = new[j] }
+            }
+            std.sys.Fs.write("/after", bytes)?
+            for x in found("/after")? { for i in 3..6 { assert x != std.text.from_utf8_lossy(use_record(1, i)) } }
+        }
+    }
+}
+
+test "commits that were taken back from the log don't come back behind a shorter record, wherever the disk stopped writing" {
+    provide { std.sys.MemFs } {
+        use_once("/log")?
+        let l = used_again("/log", 77)?
+        defer Log.close(move l)
+        let _ = l.append(use_record(1, 0))?
+        let before: u64 = l.end
+        // Whole records are in them too, but none that has this mark.
+        let commits = std.bytes.Bytes.new()
+        commits.push_bytes([COMMITS, 0, 3, 0, 0, 0, 200, 0, 0, 0])
+        for _ in 0..5 { push_frame(mut commits, use_record(1, 9)) }
+        commits.resize(210, 0)
+        let _ = l.append(commits)?
+        let old: Vec<u8> = std.sys.Fs.read("/log")?
+        l.rewind(before)
+        let _ = l.append(use_record(1, 1))?
+        let new: Vec<u8> = std.sys.Fs.read("/log")?
+        for cut in before..before + 300 {
+            let bytes: Vec<u8> = new[0..cut].to_vec()
+            bytes.append_move(old[cut..].to_vec())
+            std.sys.Fs.write("/after", bytes)?
+            let (q, _) = replay("/after")?
+            defer Queue.close(move q)
+            assert q.commits.size() == 0 && (q.log.end == before || q.log.end == l.end)
+        }
+    }
+}
+
+test "damage of the log in front of a record of this use that says it was safe is told, also with old records behind" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for said in [false, true] {
+        provide { std.sys.MemFs } {
+            use_once("/log")?
+            {
+                let l = used_again("/log", 77)?
+                defer Log.close(move l)
+                let hurt: u64 = l.start + rng.below(4) * (HEAD + use_record(1, 0).len())
+                for i in 0..4 { let _ = l.append(use_record(1, i))? }
+                if said { let _ = l.append(safe_until(l.end))? }
+                write_all_at(l.fd, hurt + rng.below(HEAD + use_record(1, 0).len()), [0xff])?
+            }
+            let result = try replay("/log")
+            match move result {
+                .Ok((q, _)) => {
+                    Queue.close(move q)
+                    assert !said
+                },
+                .Err(x) => { assert said && x.message.contains("damaged") },
+            }
+        }
+    }
+}
+
+test "the title of a log's file that's used again is refused if anything in it is wrong, and no file without one is used" {
+    provide { std.sys.MemFs } {
+        for at in 0..START {
+            let _ = try std.sys.Fs.remove("/log")
+            {
+                let l = Log.open("/log")?
+                defer Log.close(move l)
+                let _ = l.append(bytes_of("first"))?
+            }
+            {
+                let l = used_again("/log", 77)?
+                defer Log.close(move l)
+                assert l.start == START
+                // Another byte than the one that's there, whatever that is.
+                write_all_at(l.fd, at, [title_of(77).view_of()[at] ^ 0xff])?
+            }
+            match move (try Log.open("/log")) {
+                .Ok(l) => {
+                    Log.close(move l)
+                    std.test.fail_msg("a wrong title was taken")
+                },
+                .Err(_) => (),
+            }
+            assert !can_be_used("/log")?
+        }
+        let old = std.bytes.Bytes.new()
+        push_frame(mut old, bytes_of("a record from before there were titles"))
+        std.sys.Fs.write("/older", old.view_of().to_vec())?
+        assert !can_be_used("/older")?
+    }
+}
+
+test "however often the log goes into the file before, a kill or a power cut at any write loses nothing that was safe" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (last, finished) = (0u64, 0u64)
+    let at: u64 = 1 + rng.below(4)
+    loop {
+        let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(rng.below(3), rng.below(3) > 0)
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            let safe: Vec<str> = []
+            std.sys.Fs.make_dir_all("/data/sic")?
+            provide { sic.index.Ill(disk) } {
+                {
+                    let l = Ledger.open("/data/sic/log")?
+                    defer Ledger.close(move l)
+                    settle("/data/sic/log")?
+                    let _ = l.add(.Some("<first>"), []) { _, _ => Job.Do { work: .Dump } }?
+                    sic.index.fail_after(disk, at)
+                    for i in 0..12 {
+                        if i % 3 == 2 { let _ = try l.rewrite(0, .Some(1 + i + rng.below(1 << 40))) }
+                        let task = "<$i>"
+                        if (try l.add(.Some(task.clone()), Vec.filled<u8>(rng.below(3000), 'x')) { _, _ => Job.Do { work: .Dump } }) is .Ok(_) { safe.push(task) }
+                    }
+                }
+                last = sic.index.requests_of(disk)
+            }
+            // The power fails too, or only the process was killed.
+            if rng.below(3) > 0 { sic.index.cut_power(disk, rng.next())? } else { sic.index.heal(disk) }
+            // There's no moment without a log.
+            assert is_there("/data/sic/log")?
+            for round in 0..3u64 {
+                let l = Ledger.open("/data/sic/log")?
+                defer Ledger.close(move l)
+                settle("/data/sic/log")?
+                let there: str = everything(l)?
+                assert there.contains("<first>")
+                for x in safe { assert there.contains(x) }
+                let _ = l.add(.Some("<later $round>"), []) { _, _ => Job.Do { work: .Dump } }?
+                safe.push("<later $round>")
+                l.rewrite(0, .Some(1 + round))?
+                let now: str = everything(l)?
+                for x in safe { assert now.contains(x) }
+            }
+        }
+        finished += 1
+        if at > last { break }
+        at += 1 + rng.below(4)
+    }
+    assert finished > 10
+}
+
+test "once the disk has refused to make the name of the log safe, every new log has a file of its own" {
+    let refused = 0u64
+    for at in 1..60u64 {
+        let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new()
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            provide { sic.index.Ill(disk) } {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                settle("/log")?
+                let _ = l.add(.Some("<one>"), []) { _, _ => Job.Do { work: .Dump } }?
+                l.rewrite(0, .Some(1))?
+                assert l.has_old()
+                sic.index.fail_after(disk, at)
+                let end = try l.rewrite(0, .Some(2))
+                sic.index.fail_after(disk, 0)
+                // It has the name, but that isn't known to be safe.
+                let doubted: bool = end is .Err(_) && l.turn() == 2
+                let _ = l.add(.Some("<two>"), []) { _, _ => Job.Do { work: .Dump } }?
+                l.rewrite(0, .Some(3))?
+                if doubted {
+                    refused += 1
+                    assert !l.has_old()
+                }
+                let now: str = everything(l)?
+                assert now.contains("<one>") && now.contains("<two>")
+            }
+        }
+    }
+    assert refused > 0
+}
+
+test "while the name of a new log isn't safe, the log before stays whatever else fails, and a power cut leaves one of them whole" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let doubted = 0u64
+    for at in 1..60u64 {
+        let disk: Shared<Mutex<sic.index.Illness>> = sic.index.Illness.new(rng.below(6))
+        defer Shared.release_mutex(move disk)
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+            provide { sic.index.Ill(disk) } {
+                {
+                    let l = Ledger.open("/log")?
+                    defer Ledger.close(move l)
+                    settle("/log")?
+                    let _ = l.add(.Some("<one>"), []) { _, _ => Job.Do { work: .Dump } }?
+                    l.rewrite(0, .Some(1))?
+                    sic.index.fail_after(disk, at)
+                    let unsafe_name: bool = false
+                    for i in 2..5u64 {
+                        let turn: u64 = l.turn()
+                        let _ = try l.rewrite(0, .Some(i))
+                        if l.turn() == turn && !unsafe_name { continue }
+                        unsafe_name = !is_settled("/log")
+                        // Not every disk keeps the order of new names and removed ones, as this one does.
+                        if unsafe_name { doubted += 1; assert l.has_old() }
+                    }
+                }
+                sic.index.cut_power(disk, rng.next())?
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                assert everything(l)?.contains("<one>")
+            }
+        }
+    }
+    assert doubted > 0
+}
+
+/// A file system that answers a swap of two names with this error.
+priv layer Swapless(code: i32): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io_of(code, from) }
+    ..
+}
+
+test "a disk that fails while names are swapped isn't taken for one that can't, and the log stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        let _ = l.add(.Some("<one>"), []) { _, _ => Job.Do { work: .Dump } }?
+        let before: Vec<u8> = std.sys.Fs.read("/log")?
+        assert (provide { Swapless(std.os.EIO) } { try l.rewrite(0, .Some(1)) }) is .Err(_)
+        assert std.sys.Fs.read("/log")? == before && !l.has_old()
+        l.rewrite(0, .Some(2))?
+        assert l.has_old() && everything(l)?.contains("<one>")
+    }
+}
+
+test "where names can't be swapped the log is written anew all the same, and no file is kept" {
+    for code in [std.os.EINVAL, std.os.ENOSYS, std.os.ENOTSUP] {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            provide { Swapless(code) } {
+                let l = Ledger.open("/log")?
+                defer Ledger.close(move l)
+                for i in 0..3u64 {
+                    let _ = l.add(.Some("<$i>"), []) { _, _ => Job.Do { work: .Dump } }?
+                    l.rewrite(0, .Some(1 + i))?
+                    assert !l.has_old() && everything(l)?.contains("<$i>")
+                }
+            }
+        }
+    }
+}
+
+test "a task that has no room on a full disk takes that of the file that was the log before" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let l = Ledger.open("/log")?
+        defer Ledger.close(move l)
+        let _ = l.add(.None, Vec.filled<u8>(3 << 20, 'x')) { _, _ => Job.Do { work: .Dump } }?
+        l.rewrite(0, .Some(5))?
+        assert l.has_old()
+        let there: u64 = std.sys.Fs.stat("/log")?.len + std.sys.Fs.stat("/log.new")?.len
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: there + 1 })
+        let _ = l.add(.Some("<large>"), Vec.filled<u8>(3 << 20, 'x')) { _, _ => Job.Do { work: .Dump } }?
+        assert !l.has_old() && everything(l)?.contains("<large>")
+        assert (try l.add(.Some("<refused>"), Vec.filled<u8>(3 << 20, 'x')) { _, _ => Job.Do { work: .Dump } }) is .Err(_)
+        assert !everything(l)?.contains("<refused>")
     }
 }

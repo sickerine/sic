@@ -4,7 +4,8 @@ namespace sic.tasks
 // the rest in the log. Three records are its own:
 //
 //   TASK     u32 uid, u8 kind, i64 enqueued, text index, text new name, u8 whether there's metadata,
-//            text metadata, text job as JSON, text the task's documents if they aren't many
+//            text metadata, text job as JSON, u32 length of the task's documents if they aren't many,
+//            with `PACKED` added if they're packed and u32 how long they're unpacked, the documents
 //   PAST     what TASK has but no documents, then u8 status, u32 canceled by, i64 started, i64 finished, u32 batch,
 //            text details, text error: a task that was over when this was written
 //   BATCH    u32 uid, i64 started, i64 finished, i64 first and last enqueued, u32 kinds, u8 statuses,
@@ -23,6 +24,7 @@ const BATCH: u8 = 2
 const PAST: u8 = 4
 const NONE: u32 = 0xffff_ffff
 priv const AMENDED: u8 = 128
+priv const PACKED: u32 = 1 << 31
 
 /// What there is to know about a task without reading the log.
 @derive(Copy)
@@ -46,8 +48,9 @@ struct Row {
     done: u64 = 0
     /// How far that is into its record.
     done_in: u32 = 0
-    /// How many bytes of documents follow the task in the log.
+    /// How many bytes of documents follow the task in the log, and whether they're packed.
     body: u32 = 0
+    packed: bool = false
 }
 
 fn Row.is_over(r: Row) -> bool { r.status is .Succeeded | .Failed | .Canceled }
@@ -138,6 +141,10 @@ linear struct Queue {
     written: u64
     /// How the current batch ended, if that's written but wasn't published yet: what `finish` told.
     ended: Option<(std.bytes.Bytes, u64)> = .None
+    /// What the server has died with, and what it's at.
+    tried: Tried = Tried {}
+    /// How many of the last parts of that are of a batch that this process has begun.
+    began: u64 = 0
     /// Tasks that the disk refused. Their uids aren't given to others before the next start.
     refused: Vec<u32> = []
     /// Set at the next change, then replaced.
@@ -228,13 +235,13 @@ fn Queue.check_numbers(q: Queue, uid: u32, deletion: bool) fails { Error } {
 }
 
 /// Adds a task. It counts as enqueued at once, and survives a crash after the next sync, as does the `body` with its
-/// documents if it's given.
-fn Queue.add(mut q: Queue, uid: u32, job: Job, metadata: Option<str>, enqueued: i64, body: [u8] = []) needs { std.sys.Fs } fails { Error } {
+/// documents if it's given. If they're packed they're `plain` bytes long unpacked.
+fn Queue.add(mut q: Queue, uid: u32, job: Job, metadata: Option<str>, enqueued: i64, body: [u8] = [], plain: u32 = 0) needs { std.sys.Fs } fails { Error } {
     let b = std.bytes.Bytes.new()
     // What can't be read again would stop all tasks behind it.
     let told: str = log_text(job, job.is_free())?
     push_task(mut b, TASK, Row { uid, kind: job.kind(), enqueued, noted: metadata is .Some(_) }, job.index() ?? "", job.new_name() ?? "", metadata ?? "", told)
-    push_body(mut b, body)
+    push_body(mut b, body, plain)
     let at: u64 = q.append(b, job.leaves())?
     q.take_task(b, at)?
     q.open.push(uid)
@@ -295,13 +302,22 @@ priv fn push_task(mut b: std.bytes.Bytes, tag: u8, r: Row, index: str, other: st
     push_text(mut b, job)
 }
 
-priv fn push_body(mut b: std.bytes.Bytes, body: [u8]) {
-    b.push_u32_le(body.len().to_u32())
+priv fn push_body(mut b: std.bytes.Bytes, body: [u8], plain: u32) {
+    b.push_u32_le(body.len().to_u32() + if plain > 0 { PACKED } else { 0 })
+    if plain > 0 { b.push_u32_le(plain) }
     b.push_bytes(body)
 }
 
-/// The documents that the log has with a task.
-fn Queue.body(q: Queue, r: Row) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } { q.log.read_all(r.at + r.size.to_u64() + 4, r.body.to_u64())? }
+/// The documents that the log has with a task, as they are there. Nobody should hold the queue to unpack them.
+fn Queue.body(q: Queue, r: Row) -> Bundle needs { std.sys.Fs } fails { Error } {
+    let from: u64 = r.at + r.size.to_u64() + 4
+    Bundle { bytes: q.log.read_all(from + if r.packed { 4 } else { 0 }, r.body.to_u64())?, plain: if r.packed { q.plain_size(r)?.to_u32() } else { 0 } }
+}
+
+/// How many bytes they're unpacked.
+fn Queue.plain_size(q: Queue, r: Row) -> u64 needs { std.sys.Fs } fails { Error } {
+    if r.packed { std.bytes.load_u32_le(q.log.read_all(r.at + r.size.to_u64() + 4, 4)?, 0).to_u64() } else { r.body.to_u64() }
+}
 
 priv fn push_past(mut b: std.bytes.Bytes, r: Row, details: str, error: str) {
     b.push_byte(r.status.number().to_u8())
@@ -345,8 +361,11 @@ fn Queue.take_task(mut q: Queue, record: [u8], at: u64) fails { Error } {
         f.skip_text()?
         f.skip_text()?
     } else {
-        row.body = f.count(1)?
-        let _ = f.r.skip(row.body.to_u64())
+        let n: u32 = f.r.u32_le() ?? fail bad_record()
+        row.packed = n >= PACKED
+        row.body = n % PACKED
+        if row.packed { let _ = f.r.u32_le() ?? fail bad_record() }
+        let _ = f.r.take(row.body.to_u64()) ?? fail bad_record()
     }
     if f.r.remaining() != 0 { fail bad_record() }
     q.pointed += row.bytes()
@@ -489,6 +508,10 @@ priv fn Queue.close_tasks(mut q: Queue, over: [u32]) {
 /// over by that.
 fn Queue.take(mut q: Queue, mut c: Catalog, record: [u8], at: u64) -> Vec<u32> fails { Error } {
     if record[0] == SAFE || record[0] == VOID { return [] }
+    if record[0] == TRIED {
+        q.tried = tried_of(record)?
+        return []
+    }
     // What a batch committed counts only with the batch.
     if record[0] == BATCH { q.commits.accept() } else { q.commits.awaiting.clear() }
     match record[0] {
@@ -524,12 +547,18 @@ fn Queue.follow(mut q: Queue, mut c: Catalog, from: Log, at: u64, to: u64, often
     if end < to { fail lost() }
 }
 
+/// Whether the file of the log is kept for a later one when the next takes its place, for which a `mark` is needed.
+fn Queue.stays(q: Queue, mark: Option<u64>) -> bool { mark is .Some(_) && q.log.start > 0 && q.log.filled <= MOST_OLD }
+
 /// Takes the place of another queue, whose records it has, with what of that one is only in memory.
 fn Queue.replace(mut q: Queue, mut old: Queue) {
     q.refused = old.refused.clone()
+    q.tried = old.tried.clone()
+    q.began = old.began
     q.resume(old)
     q.changes = old.changes
     q.written = old.written
+    q.log.turn = old.log.turn + 1
     // An index may be gone since the log told of its commits.
     for dir in q.commits.logged.keys() { if !old.commits.logged.contains(dir) { q.commits.drop(dir) } }
     q.commits.batch = old.commits.batch
@@ -780,7 +809,10 @@ fn Queue.write_to(q: Queue, mut log: Log, known: |u64| -> bool fails E) needs { 
             if from != r.at && !known(from)? && sound.insert(from) { let _ = q.sound(from)? }
             let (details, error) = q.ending_text(r)?
             push_past(mut b, r, details, error)
-        } else { push_body(mut b, q.body(r)?) }
+        } else {
+            let kept = q.body(r)?
+            push_body(mut b, kept.bytes, kept.plain)
+        }
         let _ = log.append(b)?
         log.sync_much()?
     }
@@ -799,6 +831,9 @@ fn Queue.write_to(q: Queue, mut log: Log, known: |u64| -> bool fails E) needs { 
         let _ = log.append(b)?
         log.sync_much()?
     }
+    let t: Tried = q.tried.clone()
+    t.trim([r.uid for r in q.rows if !r.is_over()])
+    if !t.is_blank() { let _ = log.append(t.record())? }
 }
 
 /// Adds a batch that's over, whose tasks were or will be added as such.

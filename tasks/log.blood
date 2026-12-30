@@ -9,9 +9,13 @@ namespace sic.tasks
 //            length in front as u32
 //
 // The file begins with `TITLE`, by which a snapshot of another version is known too.
-// The mark is a random number that a log keeps when it's written anew. Without it somebody could send a document with the
-// bytes of a frame in it, which would count as one if a crash tears the record that the document is in.
+// The mark is a random number. Without it somebody could send a document with the bytes of a frame in it, which would count as one
+// if a crash tears the record that the document is in. As the seed of the hash it wouldn't help, for there are bytes that make the
+// hash forget its seed.
 // The title is safe before the first frame is written. So if it isn't whole, there was nothing yet or the file is damaged.
+//
+// A file that was the log before is used again for a later one, so that its blocks don't have to be written with zeros first. What
+// it had stays there behind the end. So that nobody takes it for new, each use has another mark.
 //
 // What a crash left at the end without being whole is cut off when the file is opened, and so are the zeros
 // that the file has behind the last record while it's in use. Only what was never synced may be cut, so syncs
@@ -45,7 +49,8 @@ linear struct Log {
     start: u64
     /// Where the next frame goes.
     end: u64
-    /// Up to where the file has blocks. Behind the last frame there's nothing but zeros in them, or a start could read what's there.
+    /// Up to where the file has blocks. Behind the last frame there are only zeros in them, and records of earlier uses in a file
+    /// that's used again. Otherwise a start could read what's there.
     priv filled: u64
     /// Unless that's behind `end`: up to here there may be bytes of frames that were taken back. The next write clears them.
     priv stale: u64 = 0
@@ -65,6 +70,8 @@ linear struct Log {
     left: bool = false
     /// The last sync failed.
     failed: bool = false
+    /// How many logs this process had before this one. The file can't tell, as two of them take turns.
+    turn: u64 = 0
 }
 
 /// The file grows by this much. A record in blocks that are there already is on disk in half the time, for the
@@ -81,6 +88,9 @@ const KEPT_END: u64 = 64 << 10
 
 /// How data of the log is made safe. What `.Ordered` does is enough on Linux, where it leaves out the time of the change.
 priv const HOW: std.os.SyncMode = if std.os.linux() { .Ordered } else { .Stable }
+
+/// The same for a file that was the log before. None if the system has no random numbers, and then no file is used again.
+fn next_mark() -> Option<u64> needs { std.sys.Random } { match try new_mark() { .Ok(m) => .Some(m), .Err(_) => .None } }
 
 /// A mark for a new log that nobody can guess.
 fn new_mark() -> u64 needs { std.sys.Random } fails { Error } {
@@ -125,6 +135,20 @@ fn Log.create(path: str, mark: u64) -> Log needs { std.sys.Fs } fails { Error } 
     errdefer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.truncate(fd, 0) catch { e => fail from_io(e) }
     Log { fd, mark, start: 0, end: 0, filled: 0 }
+}
+
+/// Opens a file that was the log before as an empty one with a new `mark`, unless it isn't one of ours.
+fn Log.open_again(path: str, mark: u64) -> Option<Log> needs { std.sys.Fs } fails { Error } {
+    let l = match move (try Log.open(path)) { .Ok(l) => move l, .Err(_) => return .None }
+    errdefer Log.close(move l)
+    if l.start == 0 {
+        Log.close(move l)
+        return .None
+    }
+    l.mark = mark
+    write_all_at(l.fd, 0, title_of(mark))?
+    l.end = l.start
+    .Some(move l)
 }
 
 priv fn first_of(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
@@ -221,6 +245,14 @@ fn Log.clear(mut l: Log) needs { std.sys.Fs } fails { Error } {
     } }
     l.stale = 0
     l.left = false
+}
+
+/// Gives back what the file has behind the room for the next records.
+fn Log.trim(mut l: Log) needs { std.sys.Fs } {
+    let to: u64 = l.end + FILL
+    if to >= l.filled || (try std.sys.Fs.truncate(l.fd, to)) is .Err(_) { return }
+    l.filled = to
+    l.stale = std.num.min(l.stale, to)
 }
 
 /// Takes back everything from a point on that was written since the last sync.
@@ -351,8 +383,19 @@ fn Log.is_blank(l: Log, at: u64) -> bool needs { std.sys.Fs } fails { Error } {
 fn Log.go_on_from(mut l: Log, at: u64, blank: bool, sure: u64) needs { std.sys.Fs } fails { Error } {
     l.found = at
     l.sure = std.num.min(sure, at)
-    if !blank { return l.cut(at)? }
+    if blank { l.end = at } else if (try l.blank_from(at)) is .Err(_) { l.cut(at)? }
+}
+
+/// Puts zeros behind a point, as many as the file grows by, and drops the rest. Some of what a crash left there may be whole
+/// and have this mark, so no record may come before it until that's gone from the disk too.
+priv fn Log.blank_from(mut l: Log, at: u64) needs { std.sys.Fs } fails { Error } {
+    let to: u64 = std.num.min(l.filled, at + FILL)
+    write_all_at(l.fd, at, Vec.filled<u8>(to - at, 0))?
+    std.sys.Fs.truncate(l.fd, to) catch { e => fail from_io(e) }
+    l.sync()?
     l.end = at
+    l.filled = to
+    l.stale = 0
 }
 
 /// Keeps the last record, which starts at `at`, as if it had been written just now. Its loss alone is no loss.
@@ -523,6 +566,8 @@ linear struct Flusher {
     /// Whether what isn't safe has to be written again first, and whether the name of the file has to be made safe.
     priv lost: bool = false
     priv moved: bool = false
+    /// Whether the next log must have a file of its own.
+    plain: bool = false
 }
 
 /// `found` tells if the log has records of another process. A sync may have failed there, and then the next one says nothing
@@ -550,10 +595,7 @@ fn Flusher.reach(mut f: Flusher, n: u64, queue: Shared<Mutex<Queue>>, name: bool
 }
 
 priv fn Flusher.sync(mut f: Flusher, queue: Shared<Mutex<Queue>>) needs { std.sys.Fs } fails { Error } {
-    if f.moved {
-        settle_name(f.path)?
-        f.moved = false
-    }
+    if f.moved { f.settle()? }
     let (all, end): (u64, u64) = Shared.with_mutex(queue) { mut q =>
         if f.lost || q.log.failed { q.log.write_again()? }
         (q.written, q.log.end)
@@ -567,6 +609,16 @@ priv fn Flusher.sync(mut f: Flusher, queue: Shared<Mutex<Queue>>) needs { std.sy
         // If there's more by now, the next sync says so for all of it, unless that's much already.
         if q.log.end == end || end >= q.log.vouched + UNSAID { q.log.vouch(end) }
     }
+}
+
+/// Makes the name of the log safe. A disk that refuses that may still have the file before for the log, and may call the next
+/// try a success all the same. So from then on no file is used again.
+fn Flusher.settle(mut f: Flusher) needs { std.sys.Fs } fails { Error } {
+    if (try settle_name(f.path)) is .Err(x) {
+        f.plain = true
+        fail x
+    }
+    f.moved = false
 }
 
 /// Makes a folder that a power cut may take, with those above it. One that's to last is for `keep_dir`.
@@ -622,9 +674,25 @@ fn write_quickly(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
 
 /// Puts a log that was written anew in its place. That it's there isn't safe before `settle`, and a file next to it says
 /// so to the next start, which would add to this log without knowing that a power cut can still take it away.
-fn put_log(from: str, path: str) needs { std.sys.Fs } fails { Error } {
+fn put_log(from: str, path: str, swap: bool = false) -> bool needs { std.sys.Fs } fails { Error } {
     note_move(path)?
+    take_name(from, path, swap)?
+}
+
+/// Gives a file the name of another. With `swap` that one gets the name that this one had, and this tells whether it did, for not
+/// every file system can do that.
+fn take_name(from: str, path: str, swap: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if swap {
+        match try std.sys.Fs.exchange(from, path) {
+            .Ok(_) => return true,
+            .Err(e) => {
+                let unable: bool = [std.os.EINVAL, std.os.ENOSYS, std.os.ENOTSUP].any({ c => e.kind == std.sys.io_of(c, "").kind })
+                if !unable { fail from_io(e) }
+            },
+        }
+    }
     move_file(from, path)?
+    false
 }
 
 fn note_move(path: str) needs { std.sys.Fs } fails { Error } { std.sys.Fs.write("$path.moved", []) catch { e => fail from_io(e) } }
