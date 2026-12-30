@@ -225,8 +225,7 @@ def main():
             shutil.copy(file, sample)
         todo = [(i, group) for i, group in enumerate(whole) if i >= state["loaded"] and not (papers / f"{i:04}").exists()]
         fetching = NEW.Process(target=fetch, args=(todo, papers, a.fetchers, a.ahead, a.files and str(a.files.resolve()), a.keep, sample, a.sorted and str(a.sorted.resolve())))
-        fetching.start()
-        guards = [tied(-fetching.pid)]
+        guards = []
 
         def arrived(i):
             """The files of a group, once it's here."""
@@ -277,6 +276,8 @@ def main():
                     raise SystemExit("sic broke down or couldn't join, and may have stopped learning: the same command goes on. WORK/store/log says more until then")
 
         try:
+            fetching.start()
+            guards.append(tied(-fetching.pid))
             # Whenever sic has nothing to do it joins what it has, however much that is, and learns from it. So it only starts once nothing keeps it waiting:
             # of the first group little may be left to send.
             began = clock()
@@ -325,8 +326,9 @@ def main():
         finally:
             for guard in guards:
                 guard.communicate()
-            fetching.kill()
-            fetching.join()
+            if fetching.pid:
+                fetching.kill()
+                fetching.join()
         write(work / "load.txt", told_load(found, state, state["files"], state["packed"], cores) + f"\n\nat rest, for the whole snapshot by the bytes of its files: {found['bytes'] * of_all / 1e9:.0f} GB\n"
             f"learned from {found['learned_from'] / 1e6:.1f} of {found['in_large'] / 1e6:.1f} million papers in large segments, {found['models']} models\n"
             f"nothing to do for {sum(m.get('idle_seconds', 0) for m in state['marks']):.1f} s while loading, at most {max(m.get('longest_idle', 0) for m in state['marks']):.1f} s at once\n"
