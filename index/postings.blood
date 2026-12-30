@@ -135,6 +135,8 @@ priv const MOST_GROUPS: u64 = 2
 struct Opened {
     piece: u64
     prefix: str
+    // Whether all searches share it. What only one has gets no list more once it holds `MOST_HELD` rows.
+    common: bool = false
     // Lists of at most one block, and how many rows they hold between them.
     short: Vec<List> = []
     held: u64 = 0
@@ -145,7 +147,7 @@ struct Opened {
     ends: Vec<u64> = []
 }
 
-// The most rows to keep of one prefix in one segment, eight bytes each.
+// The most rows of one prefix in one segment that a search keeps for itself, eight bytes each.
 priv const MOST_HELD: u64 = 1 << 20
 
 // A word's list in one segment. A union reports the tag with what it finds there.
@@ -316,7 +318,7 @@ priv fn Postings.rows(p: Postings, s: Snapshot, w: Window, whole: bool, stop: ()
     if end <= base { return [] }
     let result = Vec.filled<u64>((end - base + 63) / 64, 0)
     if p.pages && !whole {
-        if p.grouped(s, w.start, end) is .Some(open) {
+        if p.grouped(s, w.start, end, stop) is .Some(open) {
             if stop() { Shared.release(move open); return [] }
             s.mark_laid(move open, w.start, end, mut result)
             return result
@@ -569,7 +571,7 @@ priv fn Postings.scan_until(p: Postings, s: Snapshot, start: u32, end: u64, expa
     let filled: Vec<u64> = if p.lists.len() >= WALKED_LISTS { filled_words(bits) } else { [] }
     if !bits.is_empty() && s.ahead().cold && !s.rows_asked() { p.expect_places(s, start, end, base, bits, fields) }
     if p.pages {
-        if p.grouped(s, start, end) is .Some(open) {
+        if p.grouped(s, start, end, stop) is .Some(open) {
             if stop() { Shared.release(move open); return false }
             return s.scan_laid(move open, start, end, base, bits, filled, mut rows, stop, hit)
         }
@@ -631,20 +633,27 @@ priv fn Snapshot.laid(s: Snapshot, piece: u64, prefix: str) -> Option<Shared<Ope
 // would take them just as long. None too if it was stopped.
 priv fn Snapshot.laid_out(s: Snapshot, piece: u64, prefix: str, rows: u64, stop: () -> bool) -> Option<Shared<Opened>> {
     if s.laid(piece, prefix) is .Some(open) { return .Some(move open) }
-    Shared.with_mutex(s.opening) { mut _ =>
-        if s.laid(piece, prefix) is .Some(open) { return .Some(move open) }
-        let seg = s.segment(piece)
-        let open = s.take_opened(piece, prefix) ?? (seg.open(s, piece, prefix, s.closed(), { => stop() }) ?? return .None)
-        let work: [u32; 128] = [0; 128]
-        if !open.pays(seg, rows) || !open.lay_out(seg, mut work, { => stop() }) {
-            Shared.with_mutex(s.opened) { mut all => all.letters.push(move open) }
-            return .None
-        }
-        let whole = Shared.new(move open)
-        let own = whole.share()
-        Shared.with_mutex(s.opened) { mut all => all.laid.push_linear(move whole) }
-        .Some(move own)
+    Shared.with_mutex(s.opening) { mut _ => s.first_laid(piece, prefix, rows, stop) }
+}
+
+priv fn Snapshot.first_laid(s: Snapshot, piece: u64, prefix: str, rows: u64, stop: () -> bool) -> Option<Shared<Opened>> {
+    if s.laid(piece, prefix) is .Some(open) { return .Some(move open) }
+    let seg = s.segment(piece)
+    let known = s.take_opened(piece, prefix)
+    let paid = match known { .Some(own) => pays(own.short.len(), own.held, seg, rows), .None => true }
+    if paid && seg.dictionary().many(prefix) * std.mem.size_of<List>() > s.alone {
+        if s.common(piece, prefix, rows, stop) is .Some(open) { return .Some(move open) }
     }
+    let open = match move known { .Some(own) => move own, .None => seg.open(s, piece, prefix, s.closed(), stop) ?? return .None }
+    let work: [u32; 128] = [0; 128]
+    if !pays(open.short.len(), open.held, seg, rows) || !open.lay_out(seg, mut work, stop) {
+        Shared.with_mutex(s.opened) { mut all => all.letters.push(move open) }
+        return .None
+    }
+    let whole = Shared.new(move open)
+    let own = whole.share()
+    Shared.with_mutex(s.opened) { mut all => all.laid.push_linear(move whole) }
+    .Some(move own)
 }
 
 // Taken out while in use, so that what a hit leads to can read the same prefix.
@@ -657,6 +666,11 @@ priv fn Snapshot.take_opened(s: Snapshot, piece: u64, prefix: str) -> Option<Ope
         }
         .None
     }
+}
+
+// From now on no visit is enough.
+priv fn Snapshot.visit_no_more(s: Snapshot, piece: u64, prefix: str) {
+    Shared.with_mutex(s.opened) { mut all => for v in mut all.visits { if v.piece == piece && v.prefix == prefix { v.left = std.u64.MAX } } }
 }
 
 // Counts a visit to a prefix in a segment. True once there were as many as `needed`.
@@ -693,8 +707,9 @@ priv fn Snapshot.keep_group(s: Snapshot, move open: Opened) -> Shared<Opened> {
     own
 }
 
+@inline
 fn Opened.hold(mut out: Opened, list: List) -> bool {
-    if list.df > POSTING_BLOCK || out.held >= MOST_HELD { return false }
+    if list.df > POSTING_BLOCK || out.held >= MOST_HELD && !out.common { return false }
     out.short.push(list)
     out.held += list.df
     true
@@ -768,13 +783,13 @@ priv fn visits(lists: [Listed], docs: u64) -> u64 {
         if c.list.df <= POSTING_BLOCK { short += 1; held += c.list.df }
     }
     let pages = (docs + 65535) >> 16
-    if 16 * held + std.mem.size_of<List>() * lists.len + 8 * (pages + 1) > MOST_OPENED { return std.u64.MAX }
     let read = (2 * held + pages - 1) / pages
     if read >= short { return std.u64.MAX }
     held / (short - read)
 }
 
-priv fn Postings.grouped(p: Postings, s: Snapshot, start: u32, end: u64) -> Option<Shared<Opened>> {
+// The lists of the only segment there laid out, once that pays. None too if it was stopped.
+priv fn Postings.grouped(p: Postings, s: Snapshot, start: u32, end: u64, stop: () -> bool) -> Option<Shared<Opened>> {
     if end > start.to_u64() + 65536 { return .None }
     let lists = p.covering(s, start, end)
     if lists.len < 512 || lists[0].piece != lists[lists.len - 1].piece { return .None }
@@ -782,20 +797,27 @@ priv fn Postings.grouped(p: Postings, s: Snapshot, start: u32, end: u64) -> Opti
     let seg = s.segment(piece)
     if seg.docs.to_u64() <= s.group_after { return .None }
     if s.laid(piece, p.prefix) is .Some(open) { return .Some(move open) }
-    if !s.often_visited(piece, p.prefix, { => visits(lists, seg.docs.to_u64()) }) { return .None }
-    Shared.with_mutex(s.opening) { mut _ =>
-        if s.laid(piece, p.prefix) is .Some(open) { return .Some(move open) }
-        let open = Opened { piece, prefix: p.prefix.clone() }
-        // Reserve from empty buffers so the limit includes spare capacity.
-        let short = 0u64
-        for c in lists { if c.list.df <= POSTING_BLOCK { short += 1 } }
-        open.short.reserve(short)
-        open.long.reserve(lists.len - short)
-        for c in lists { if !open.hold(c.list) { open.long.push(c.list) } }
-        let work: [u32; 128] = [0; 128]
-        let _ = open.lay_out(seg, mut work) { => false }
-        .Some(s.keep_group(move open))
+    if !s.has_common(piece, p.prefix) && !s.often_visited(piece, p.prefix, { => visits(lists, seg.docs.to_u64()) }) { return .None }
+    Shared.with_mutex(s.opening) { mut _ => p.first_grouped(s, seg, lists, stop) }
+}
+
+priv fn Postings.first_grouped(p: Postings, s: Snapshot, seg: Segment, lists: [Listed], stop: () -> bool) -> Option<Shared<Opened>> {
+    let piece = lists[0].piece
+    if s.laid(piece, p.prefix) is .Some(open) { return .Some(move open) }
+    let size = Size { lists: lists.len, pages: seg.pages() }
+    for c in lists { size.add(c.list) }
+    if size.bytes() > s.alone {
+        if s.common(piece, p.prefix, 0, stop) is .Some(open) { return .Some(move open) }
+        s.visit_no_more(piece, p.prefix)
+        return .None
     }
+    let open = Opened.sized(size)
+    open.piece = piece
+    open.prefix = p.prefix.clone()
+    for c in lists { if !open.hold(c.list) { open.long.push(c.list) } }
+    let work: [u32; 128] = [0; 128]
+    if !open.lay_out(seg, mut work, stop) { return .None }
+    .Some(s.keep_group(move open))
 }
 
 fn Opened.pages(open: Opened, first: u64, last: u64) -> [u64] from { open } {
@@ -862,16 +884,16 @@ priv fn selected_rows(s: Segment, start: u32, end: u64, bits: [u64]) -> u64 {
     rows
 }
 
-// Whether so few rows are wanted that it pays to have the lists laid out. Decoding a block again for each hit has to cost less than
-// looking into every list.
-priv fn Opened.pays(open: Opened, s: Segment, rows: u64) -> bool { open.held * rows < 4 * open.short.len() * s.docs.to_u64() }
+// Whether so few rows are wanted that it pays to have lists that hold so many laid out. Decoding a block again for each hit has to cost
+// less than looking into every list.
+fn pays(lists: u64, held: u64, s: Segment, rows: u64) -> bool { held * rows < 4 * lists * s.docs.to_u64() }
 
 priv fn Opened.scan(open: Opened, disk: Snapshot, s: Segment, start: u32, end: u64, base: u64, bits: [u64], filled: [u64],
     mut work: [u32; 128], stop: () -> bool, hit: (Cursor, Segment) -> ()) -> bool {
     let x = s.extent(start, end)
     if x.is_empty() { return true }
     let (first, limit) = (x.first, x.limit)
-    if !open.ends.is_empty() && open.pays(s, selected_rows(s, start, end, bits)) {
+    if !open.ends.is_empty() && pays(open.short.len(), open.held, s, selected_rows(s, start, end, bits)) {
         if bits.len() != 0 && disk.ahead().cold { open.expect(disk, s, first, limit, base, bits) }
         let hits = 0u64
         for use in open.pages((first >> 16).to_u64(), ((limit - 1) >> 16).to_u64()) {
@@ -938,7 +960,7 @@ fn Opened.lay_out(mut open: Opened, s: Segment, mut gaps: [u32; 128], stop: () -
             uses.push((row << 32) | list | n)
         }
     }
-    open.ends = sort_by_page(mut uses, ((s.docs.to_u64() + 65535) >> 16) + 1)
+    open.ends = sort_by_page(mut uses, s.pages() + 1)
     open.uses = move uses
     true
 }
