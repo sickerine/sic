@@ -385,7 +385,15 @@ priv fn Search.by_sets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.
     let rarest = GAP
     for i in 0..p.terms.len() { rarest = std.num.min(rarest, p.rows_of(i)) }
     // Few documents are read faster than the sets of all.
-    if rarest < disk.len() / 128 || p.cursors.any({ c => c.many() }) || !p.cursors.any({ c => c.has_sets(disk) }) { return .None }
+    if rarest < disk.len() / 128 || p.cursors.any({ c => c.many() }) { return .None }
+    // If most have all the words in the first field there's little to leave out.
+    let rare = false
+    for t in p.terms {
+        let (first, all) = (0u64, 0u64)
+        for f in t.forms { let (a, b) = p.cursors[f.words[0]].leading_rows(disk); first += a; all += b }
+        if 2 * all > p.rows_of(t.first) && 4 * first < all { rare = true }
+    }
+    if !rare { return .None }
     let fields = settings.fields.slice(0, std.num.min(3, settings.fields.len()))
     if fields.any({ f => f >= 8 }) { return .None }
     let worth: [u64; 4] = [0; 4]
@@ -393,16 +401,20 @@ priv fn Search.by_sets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.
     for i in 1..settings.fields.len() { if settings.weight(i) < settings.weight(i - 1) { return .None } }
     // The bits of what each document costs at the least, and whether it matches.
     let sums: [Vec<u64>; 4] = [[], [], [], []]
-    let counts: [u64; 8] = [0; 8]
     let next = 0u64
+    let matches = 0u64
+    // Those with the most documents come first. Of the others only what's left is looked up.
+    let order = [(p.rows_of(i), i) for i in 0..p.terms.len()]
+    order.sort_unstable()
     for n in 0..disk.windows() {
         let w = sic.index.Window.new(n)
         let open = open_rows(s, w, selected, [], mut next)
         let (low, middle, high) = (Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0), Vec.filled<u64>(1024, 0))
-        for t in p.terms {
+        for j in 0..order.len() {
+            let t: view Term = p.terms[order[order.len() - 1 - j].1]
             let all = Vec.filled<u64>(1024, 0)
             let within: Vec<Vec<u64>> = [Vec.filled<u64>(1024, 0) for _ in 0..fields.len()]
-            for f in t.forms { p.cursors[f.words[0]].add_by_field(disk, w, fields, mut all, mut within) }
+            for f in t.forms { p.cursors[f.words[0]].add_by_field(disk, w, fields, open, mut all, mut within) }
             for i in 0..1024 {
                 let left = all[i] & open[i]
                 open[i] = left
@@ -426,37 +438,44 @@ priv fn Search.by_sets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.
                 high[i] |= over
             }
         }
-        for i in 0..1024 {
-            for v in 0..DEAR_FIELDS {
-                counts[v] += costing(open[i], low[i], middle[i], high[i], v).popcount()
-            }
-        }
+        matches += row_count(open)
         sums[0].append_copy(open)
         sums[1].append_copy(low)
         sums[2].append_copy(middle)
         sums[3].append_copy(high)
     }
-    // As many as fill the page if each has its words side by side, and more if the first ones show that few have.
-    let (needed, tries) = (k, 0u64)
-    while tries < 2 && !settings.over(job.start) {
-        let (most, rows) = (0u64, counts[0])
-        while rows < needed && most + 1 < DEAR_FIELDS { most += 1; rows += counts[most] }
-        if rows < needed || rows > rarest / 4 { return .None }
+    let count = { cost: u64 =>
+        let rows = 0u64
+        for i in 0..sums[0].len() { rows += costing(sums[0][i], sums[1][i], sums[2][i], sums[3][i], cost).popcount() }
+        rows
+    }
+    // As many as fill the page if each has its words side by side, and more if the first ones show that few have. The hits so far stay,
+    // and only what wasn't read yet is. A page by a sort isn't put together from two, so there all are read again.
+    let (from, most, needed, rows) = (0u64, 0u64, k, count(0))
+    let page = Top {}
+    while !settings.over(job.start) {
+        while rows < needed && most + 1 < DEAR_FIELDS { most += 1; rows += count(most) }
+        let rest = rows < needed || rows > matches / 3
+        if rest && (from == 0 || sort != MOST_RULES) { return .None }
         let ids: Vec<u32> = []
         for i in 0..sums[0].len() {
-            let bits = 0u64
-            for v in 0..most + 1 { bits |= costing(sums[0][i], sums[1][i], sums[2][i], sums[3][i], v) }
+            let bits = if rest { sums[0][i] } else { 0 }
+            if rest { for v in 0..from { bits &= ~costing(sums[0][i], sums[1][i], sums[2][i], sums[3][i], v) } }
+            else { for v in from..most + 1 { bits |= costing(sums[0][i], sums[1][i], sums[2][i], sums[3][i], v) } }
             while bits != 0 {
                 ids.push((64 * i + bits.trailing_zeros()).to_u32())
                 bits &= bits - 1
             }
         }
-        let top = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, straight, help, ids).0
+        if ids.is_empty() { return .Some(move page) }
+        let found = job.contenders(s, disk, settings, q, p, graph, base, sort, begin, selected, k, GAP, straight, help, ids, 0, false, false, page.best).0
+        // The mark of a hit further on can cost it its place to one that's only worse by the last rule.
+        if !page.best.is_empty() { found.best = merged(as_reached(found.best, job.order.len() - 1, GAP), page.best, k) }
         let beside = 0u64
-        for c in top.best { if c.costs[begin] == 0 && c.costs[begin + 1].to_u64() <= most { beside += 1 } }
-        if beside == k { return .Some(move top) }
-        needed = std.num.max(rows + 1, k * rows / (beside + 1))
-        tries += 1
+        for c in found.best { if c.costs[begin] == 0 && c.costs[begin + 1].to_u64() <= most { beside += 1 } }
+        if rest || beside == k { return .Some(move found) }
+        needed = rows + (k - beside) * rows / (beside + 1) + 1
+        if sort == MOST_RULES { page = move found; from = most + 1 } else { from = 0 }
     }
     .None
 }
