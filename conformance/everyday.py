@@ -95,6 +95,7 @@ class Part:
         self.count, self.found, self.steps = collections.Counter(), [], []
         # How far scores may be apart: those of vectors are sums of 32-bit numbers, which each processor adds in an order of its own.
         self.near = 0
+        self.new = (None, [])
 
     def ask(self, method, path, body=None, **more):
         """Compares one answer and gives Meilisearch's."""
@@ -103,7 +104,8 @@ class Part:
         real, ours = get(a), get(sic)
         self.count["asked"] += 1
         self.note(real)
-        self.judge(real, ours, lambda: (get(b), get(a)), {"method": method, "path": path, "body": body, **{k: str(v) for k, v in more.items()}})
+        alone = re.fullmatch(r"/indexes/(\w+)/search", path) if method == "POST" and not self.near else None
+        self.judge(real, ours, lambda: (get(b), get(a)), renewed=lambda: [get(s) for s in self.renewed(alone[1], a)] if alone else [], about={"method": method, "path": path, "body": body, **{k: str(v) for k, v in more.items()}})
         return real[2]
 
     def note(self, real):
@@ -115,7 +117,27 @@ class Part:
             hits = [*body.get("hits", []), *(h for x in body.get("results", []) if isinstance(x, dict) for h in x.get("hits", []))]
             self.count["with hits"] += bool(hits)
 
-    def judge(self, real, ours, again, about):
+    def renewed(self, uid, source):
+        """A new Meilisearch and a new sic with the settings and documents that this index has now."""
+        state = (uid, len(self.steps), id(source))
+        if self.new[0] != state:
+            for s in self.new[1]:
+                s.engine.stop()
+            settings, documents = source.send("GET", f"/indexes/{uid}/settings")[2], []
+            while len(more := source.send("GET", f"/indexes/{uid}/documents?limit=500&offset={len(documents)}")[2]["results"]) == 500:
+                documents += more
+            documents += more
+            key = source.send("GET", f"/indexes/{uid}")[2]["primaryKey"]
+            servers = [Server(b, f"{self.folder}/new-{uid}-{len(self.steps)}-{i}", key=source.key) for i, b in enumerate(self.binaries[1:])]
+            for s in servers:
+                for method, path, body in (("PATCH", f"/indexes/{uid}/settings", settings), ("POST", f"/indexes/{uid}/documents?primaryKey={key}", documents)):
+                    task = s.wait(s.send(method, path, body)[2]["taskUid"])
+                    if task["status"] != "succeeded":
+                        raise SystemExit(f"a new index refuses the same: {str(task)[:600]}")
+            self.new = (state, servers)
+        return self.new[1]
+
+    def judge(self, real, ours, again, about, renewed=lambda: []):
         if isinstance(real, list):
             ours = [*ours[:2], untie(real[2], ours[2])] if len(real) == 3 else ours
         differ = differences(real, ours, 1e-12)
@@ -128,14 +150,18 @@ class Part:
         if all(digit(x, y) for _, x, y in differ):
             self.count["last digit of a number"] += 1
             return
-        others = again()
+        others, new = again(), []
         if any(differences(real, other, 1e-12) for other in others):
             kind = "Meilisearch wavers"
+        elif (new := renewed()) and not differences(new[0], ours, 1e-12):
+            # It keeps some of what words once began with, see not-tested.md.
+            kind = "Meilisearch right only in a new index"
         else:
             kind = "DIFFERENT"
         differ = [d for d in differ if not digit(d[1], d[2])]
         self.count[kind] += 1
-        self.found.append({"part": self.name, "kind": kind, "asked": about, "differ": [[at, str(x)[:300], str(y)[:300]] for at, x, y in differ[:12]], "places": len(differ), "real": str(real)[:6000], "sic": str(ours)[:6000]})
+        self.found.append({"part": self.name, "kind": kind, "asked": about, "differ": [[at, str(x)[:300], str(y)[:300]] for at, x, y in differ[:12]], "places": len(differ), "real": str(real)[:6000], "sic": str(ours)[:6000],
+                           **({"a new sic says the same": not differences(ours, new[1], 1e-12), "a new Meilisearch and a new sic": [[at, str(x)[:200], str(y)[:200]] for at, x, y in differences(new[0], new[1], 1e-12)[:6]]} if new else {})})
 
     def write(self, method, path, body=None, wait=True, sure=False, **more):
         """Sends a write to all, and compares the task it becomes. Without wait only its number counts. If it's sure, Meilisearch has to do it."""
@@ -172,7 +198,7 @@ class Part:
             self.ask("GET", f"/indexes/{uid}/{path}".rstrip("/"))
 
     def end(self):
-        for s in self.servers:
+        for s in [*self.servers, *self.new[1]]:
             if broken := s.engine.log().count("\n  #0 "):
                 self.count[f"BREAKDOWNS of {s.binary.name}"] += broken
                 print(s.engine.breakdown()[-5000:], flush=True)
@@ -515,7 +541,7 @@ def rush(p, options, rounds):
 
 def hurry(options):
     """The same requests go to one more Meilisearch, which gets each only when it's done with the one before. That's what has to come out.
-    It still keeps some of what words once began with, see not-tested.md, so where it differs from sic a new one with the same documents is asked."""
+    It still keeps some of what words once began with, see not-tested.md, so a new one with the same documents is asked where it differs from sic."""
     p = Part(options, "hurry")
     calm = Server(options.meilisearch, f"{p.folder}/calm")
 
@@ -527,41 +553,31 @@ def hurry(options):
         p.count["asked"] += 1
         right = get(calm)
         p.count["Meilisearch in a hurry not as when it's waited for"] += bool(differences(right, get(p.servers[0]), 1e-12))
-        ours = get(p.servers[2])
-        if "body" in about and differences(right, ours, 1e-12):
-            if not differences(get(renewed()), ours, 1e-12):
-                p.count["Meilisearch right only in a new index"] += 1
-                return
-        p.judge(right, ours, lambda: (), about)
-
-    def renewed():
-        if not new:
-            new.append(Server(options.meilisearch, f"{p.folder}/new-{turn}"))
-            settings = calm.send("GET", "/indexes/rush/settings")[2]
-            for method, path, body in (("PATCH", "/indexes/rush/settings", settings), ("POST", "/indexes/rush/documents?primaryKey=id", all_(calm)[0])):
-                if new[0].wait(new[0].send(method, path, body)[2]["taskUid"])["status"] != "succeeded":
-                    raise SystemExit("a new index refuses the same documents")
-        return new[0]
+        p.judge(right, get(p.servers[2]), lambda: (), about, renewed=lambda: [get(s) for s in p.renewed("rush", calm)] if "body" in about else [])
 
     def loose(body):
         """A search without the order of equally good hits, which goes by how tasks fell into batches."""
         def get(s):
             status, _, answer = s.send("POST", "/indexes/rush/search", {**body, "showRankingScore": True, "limit": 1000})
             answer = clean(answer)
+            if status == 200 and distinct:
+                # Which one of a group is shown goes by the order of the documents, too.
+                answer = {"hits": [{"id": h.get(distinct, h["id"]), "_rankingScore": h["_rankingScore"]} for h in answer["hits"]], "estimatedTotalHits": answer["estimatedTotalHits"]}
             if status == 200:
                 hits = answer["hits"]
                 if len(hits) == 1000:
                     # Of the last ones there may be more that are as good.
                     hits = [h for h in hits if h["_rankingScore"] > hits[-1]["_rankingScore"] + 1e-9]
-                answer["hits"] = sorted(hits, key=lambda h: (-round(h["_rankingScore"], 9), h["id"]))
+                answer["hits"] = sorted(hits, key=lambda h: (-round(h["_rankingScore"], 9), str(h["id"])))
             return [status, {}, answer]
         return get
     for turn in range(6):
-        p.steps, new = [], []
+        p.steps = []
         products = rush(p, options, 50)
         states = []
         for method, path, body, more in p.steps:
             states.append(calm.wait(calm.send(method, path, body, **more)[2]["taskUid"])["status"])
+        distinct = calm.send("GET", "/indexes/rush/settings/distinct-attribute")[2]
         both(all_, {"what": f"all documents after round {turn}", "tasks": len(states), "failed": states.count("failed")})
         both(lambda s: [clean(s.send("GET", f"/tasks?limit={len(states)}")[2]["results"][k]["status"]) for k in range(len(states))], {"what": "how the tasks ended"})
         for path in ("settings", "stats"):
@@ -570,8 +586,6 @@ def hurry(options):
             body = {k: v for k, v in visit(products, p.r).items() if k in ("q", "facets", "matchingStrategy", "attributesToHighlight", "highlightPreTag", "highlightPostTag")}
             body = {**body, **({"filter": p.r.choice(["stock > 50", 'brand = "3M"', "price < 20", "stock = 7"])} if p.r.random() < .5 else {}), **({"facets": ["brand", "stock"]} if "facets" in body else {})}
             both(loose(body), {"body": body})
-        for s in new:
-            s.engine.stop()
     p.servers.append(calm)
     return p
 
