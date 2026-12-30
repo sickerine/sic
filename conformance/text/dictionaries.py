@@ -34,11 +34,6 @@ def original(folder, name):
     return data
 
 
-def packed(flags):
-    """Bits, seven in a byte. More bytes follow, so that eight can be read at once."""
-    return bytes(sum(1 << j for j, f in enumerate(flags[i:i + 7]) if f) for i in range(0, len(flags), 7)) + bytes(16)
-
-
 def numbers(values, width):
     """Whole numbers of `width` bytes each, seven bits in a byte, lowest first."""
     out = bytearray()
@@ -49,18 +44,24 @@ def numbers(values, width):
     return bytes(out)
 
 
-def bits(flags):
-    """Bits in blocks of 224: how many are set before the block in 4 bytes, and the bits in 32.
-    After the last block, how many there are in all."""
-    out = bytearray()
-    before = 0
-    for at in range(0, len(flags) + 1, 224):
-        block = flags[at:at + 224]
-        out += numbers([before], 4)
-        for i in range(0, 224, 7):
-            out.append(sum(1 << j for j, f in enumerate(block[i:i + 7]) if f))
-        before += sum(block)
-    return bytes(out + numbers([before], 4))
+def wide_numbers(values, width):
+    """Whole numbers of `width` bytes each, with all eight bits, lowest first."""
+    return b"".join(int(v).to_bytes(width, "little") for v in values)
+
+
+def packed(values, width):
+    """Numbers of `width` bits, one right after the other. More bytes follow, so that 32 can be read wherever a
+    number starts."""
+    out, have, n = bytearray(), 0, 0
+    for v in values:
+        assert 0 <= v < 1 << width, v
+        have |= int(v) << n
+        n += width
+        while n >= 8:
+            out.append(have & 255)
+            have >>= 8
+            n -= 8
+    return bytes(out) + bytes([have]) + bytes(32)
 
 
 class Parts:
@@ -75,9 +76,58 @@ class Parts:
         self.data += data
 
 
-def add_words(p, words):
-    """Adds a tree of the words. Returns them in the order in which the tree numbers them."""
-    # Characters that start a word come first, so that they are the numbers of the root's children.
+class Pieces:
+    """What is kept of a language: the fields of one value of the type `kind`, each a constant of its own."""
+
+    def __init__(self, name, kind):
+        self.name, self.kind, self.fields, self.constants = name, kind, [], []
+
+    def add(self, name, data):
+        """Bytes, a number, or other pieces."""
+        if isinstance(data, Pieces):
+            self.constants += data.constants
+            data = data.value()
+        elif isinstance(data, bytes):
+            constant = f"{self.name}_{name}".upper()
+            self.constants.append((constant, data))
+            data = constant
+        self.fields.append(f"{name}: {data}")
+
+    def value(self):
+        return f"{self.kind} {{ {', '.join(self.fields)} }}"
+
+
+def lists_of(words):
+    """The words as lists of nodes, from the end of the words to their beginnings, so that those of the root are the
+    last. A node is a character's number, what a word is that ends there, or None, and the place of the list that
+    comes after it, or None. Lists that are the same are there once."""
+    lists, places, open, prev = [], {}, [[]], ()
+
+    def close(depth):
+        while len(open) > depth + 1:
+            nodes = tuple(open.pop())
+            if nodes and nodes not in places:
+                places[nodes] = len(lists)
+                lists.append(nodes)
+            open[-1][-1] = (*open[-1][-1], places.get(nodes))
+
+    for word, what in sorted(words):
+        same = 0
+        while same < min(len(word), len(prev)) and word[same] == prev[same]:
+            same += 1
+        close(same)
+        for i in range(same, len(word)):
+            open[-1].append((word[i], what if i + 1 == len(word) else None))
+            open.append([])
+        prev = word
+    close(0)
+    return lists + [tuple(open[0])]
+
+
+def graph(name, words):
+    """The graph of the words, which are given with what each is, as pieces. Also returns what the words are that end
+    at its nodes, in order, and the characters by their numbers less one."""
+    # Characters that start a word come first, so that they are the numbers of the root's nodes.
     first = sorted({w[0] for w in words})
     letters = first + sorted({c for w in words for c in w} - set(first))
     number = {c: i + 1 for i, c in enumerate(letters)}
@@ -87,47 +137,84 @@ def add_words(p, words):
     of_page = [0] * (max(pages) + 1)
     for i, k in enumerate(sorted(pages)):
         of_page[k] = i + 1
-    p.places["page_count"] = len(of_page)
-    p.add("pages", numbers(of_page, 2))
-    p.add("letters", numbers([x for k in sorted(pages) for x in pages[k]], 2))
-    # Nodes level by level, the children of a node next to each other and in order.
-    level = sorted([number[c] for c in w] for w in words)
-    level = [(level, 0)]
-    labels, inner, last, ends, order = [0], [], [1], [], []
-    while level:
-        following = []
-        for group, depth in level:
-            ends.append(len(group[0]) == depth)
-            if ends[-1]:
-                order.append("".join(letters[i - 1] for i in group[0]))
-                group = group[1:]
-            inner.append(bool(group))
-            at = 0
-            while at < len(group):
-                to = at
-                while to < len(group) and group[to][depth] == group[at][depth]:
-                    to += 1
-                labels.append(group[at][depth])
-                last.append(to == len(group))
-                following.append((group[at:to], depth + 1))
-                at = to
-        level = following
-    wide = len(letters) > 127
-    p.places["wide"] = wide
-    p.add("labels", numbers(labels, 2 if wide else 1))
-    p.add("inner", bits(inner))
-    p.add("last", packed(last))
-    # Where the children of every 8th node that has any start.
-    starts = [i + 1 for i, x in enumerate(last) if x][:sum(inner)]
-    p.add("starts", numbers(starts[::8], 3))
-    p.add("ends", bits(ends))
-    print(f"  {len(words)} words, {len(letters)} letters, {len(labels)} nodes, {len(p.data)} bytes")
-    return order
+    lists = lists_of([(tuple(number[c] for c in w), what) for w, what in words.items()])
+    # Lists in the order in which nodes first lead to them.
+    order, places = [len(lists) - 1], {}
+    labels, ends, has_list, is_far, last, far, starts = [0], [None], [True], [False], [True], [], []
+    for at in order:
+        starts.append(len(labels))
+        for i, (letter, what, then) in enumerate(lists[at]):
+            labels.append(letter)
+            ends.append(what)
+            has_list.append(then is not None)
+            is_far.append(then in places)
+            last.append(i + 1 == len(lists[at]))
+            if then in places:
+                far.append(places[then])
+            elif then is not None:
+                places[then] = len(order)
+                order.append(then)
+    marks, kinds, before = bytearray(), [[x is not None for x in ends], has_list, is_far], [0, 0, 0]
+    for at in range(0, len(labels), 256):
+        marks += wide_numbers(before, 3)
+        for k, flags in enumerate(kinds):
+            block = flags[at:at + 256]
+            marks += sum(1 << i for i, x in enumerate(block) if x).to_bytes(32, "little")
+            before[k] += sum(block)
+    high_bits, far_bits = max(0, len(letters).bit_length() - 8), len(order).bit_length()
+    p = Pieces(name, "Words")
+    p.add("pages", wide_numbers(of_page, 2))
+    p.add("letters", wide_numbers([x for k in sorted(pages) for x in pages[k]], 2))
+    # 32 of these are looked at at once.
+    p.add("labels", bytes(x & 255 for x in labels) + bytes(32))
+    p.add("highs", packed([x >> 8 for x in labels], high_bits) if high_bits else b"")
+    p.add("high_bits", high_bits)
+    p.add("marks", bytes(marks) + bytes(8))
+    p.add("last", packed(last, 1))
+    p.add("starts", wide_numbers(starts[::8], 3) + bytes(1))
+    p.add("far", packed(far, far_bits))
+    p.add("far_bits", far_bits)
+    print(f"  {len(words)} words, {len(letters)} letters, {len(labels)} nodes, {len(lists)} lists, {len(far)} far")
+    return p, [x for x in ends if x is not None], letters
+
+
+def small_numbers(name, values):
+    """Numbers of which most are small: see `Numbers`."""
+    p, out, starts = Pieces(name, "Numbers"), [], []
+    for i, v in enumerate(values):
+        if i % 32 == 0:
+            starts.append(len(out))
+        while v >= 8:
+            out.append(v & 7)
+            v >>= 3
+        out.append(v | 8)
+    p.add("data", packed(out, 4))
+    p.add("starts", wide_numbers(starts, 3) + bytes(1))
+    return p
 
 
 def literal(data):
     out = bytes(data).replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"$", b"$$")
     return out.replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+
+
+SHOWN = [chr(i) if 32 <= i < 127 and i not in b'"\\' else f"\\x{i:02x}" for i in range(256)]
+
+
+def write_pieces(language, p, files):
+    """Writes the constants, those whose names contain the first of a pair in `files` into the file of the second, and
+    the function that hands them out."""
+    text = {name: "namespace sic.dictionaries\n\n// Written by conformance/text/dictionaries.py.\n" for _, name in files}
+    for name, data in p.constants:
+        # Blood takes no longer ones.
+        assert len(data) <= 1 << 20, (name, len(data))
+        text[next(x for part, x in files if part in name)] += f'\nconst {name}: [u8; {len(data)}] = b"{"".join(SHOWN[x] for x in data)}"\n'
+    text[language] += f"\n/// Calls `then` with the {language.capitalize()} dictionary.\n"
+    text[language] += f"pub fn {language}<T>(then: {p.kind} -> T) -> T {{\n    then({p.value()})\n}}\n"
+    for name, x in text.items():
+        (OUT / f"{name}.blood").write_text(x, newline="\n")
+        print(f"{name}: {len(x)} bytes")
+    print(f"{language}: {sum(len(x) for _, x in p.constants)} bytes in {', '.join(f'{n} {len(x)}' for n, x in p.constants)}")
 
 
 def show(v):
@@ -150,9 +237,7 @@ def write(name, what, kind, value):
 
 def plain_words(language, words):
     # A letter alone is a token whether it's in the list or not.
-    p = Parts()
-    add_words(p, sorted({w for w in words if len(w) > 1}))
-    write(language, f"The words of the {language.capitalize()} dictionary.", "Tree", value("Tree", p))
+    write_pieces(language, graph(language, {w: True for w in words if len(w) > 1})[0], [("", language)])
 
 
 def thai(folder):
@@ -177,14 +262,15 @@ def chinese(folder):
     uses = {x.split()[0]: int(x.split()[1]) for x in lines if x.strip()}
     total = math.log(sum(uses.values()))
     weight = {w: math.log(n) - total for w, n in uses.items() if all(map(is_chinese, w))}
-    words, p = Parts(), Parts()
-    order = add_words(words, sorted(weight))
-    weights = sorted(set(weight.values()))
+    words, ends, _ = graph("chinese_words", weight)
+    weights = [x for x, _ in collections.Counter(ends).most_common()]
     kind = {x: i for i, x in enumerate(weights)}
-    p.places["other"] = 0.0 - total
-    p.add("kinds", numbers([kind[weight[w]] for w in order], 2))
-    p.add("weights", numbers([struct.unpack("<Q", struct.pack("<d", x))[0] for x in weights], 10))
-    write("chinese", "The words of the Chinese dictionary.", "Weighted", value("Weighted", p, [("words", value("Tree", words))]))
+    p = Pieces("chinese", "Weighted")
+    p.add("words", words)
+    p.add("weight_of", small_numbers("chinese_weight_of", [kind[x] for x in ends]))
+    p.add("weights", struct.pack(f"<{len(weights)}d", *weights))
+    p.add("other", 0.0 - total)
+    write_pieces("chinese", p, [("", "chinese")])
 
 
 def files(folder, name):
@@ -314,6 +400,8 @@ def words_with_costs(folder, archive, language, foreign, many):
     """Words as MeCab's dictionaries have them. `foreign` is what the names of letters start with that
     charabia never puts next to those of the language."""
     of = files(folder, archive)
+    from hopeless import without_hopeless
+
     table, left_class, right_class = costs(of.pop("matrix.def"))
     check_costs(language, table)
     rows = []
@@ -336,56 +424,39 @@ def words_with_costs(folder, archive, language, foreign, many):
     unknown = collections.defaultdict(list)
     for r in csv.reader(io.StringIO(of["unk.def"], newline="")):
         unknown[r[0]].append((left_class[int(r[1])], right_class[int(r[2])], int(r[3])))
-    # A kind is the two classes and a cost that is added to the entry's own, so that that is small.
-    uses = collections.Counter()
-    for entries in words.values():
-        for (left, right), cost in entries.items():
-            uses[left, right, cost >> 13] += 1
-    for entries in unknown.values():
-        for left, right, cost in entries:
-            uses[left, right, cost >> 13] += 1
-    lowest = {}
-    for left, right, step in sorted(uses):
-        # Entries in neighbouring steps can share a kind.
-        if lowest.get((left, right), [None])[-1] != step - 1:
-            lowest.setdefault((left, right), []).append(step)
-    kinds = [(left, right, step) for (left, right), steps in lowest.items() for step in steps]
-    kind_of = {k: i for i, k in enumerate(kinds)}
+    words = without_hopeless(words, unknown, table)
+    words, unknown, table, right_class = only_used(words, unknown, table, right_class)
+    # What follows from the last character isn't kept: Korean has classes that only say whether it's closed.
+    closed_of, open_of = closed_classes(of["right-id.def"], right_class)
+    is_closed = lambda c: 0xAC00 <= ord(c) <= 0xD7A3 and (ord(c) - 0xAC00) % 28 > 0
 
-    def entry(left, right, cost, last):
-        step = cost >> 13
-        step = step if (left, right, step) in kind_of else step - 1
-        return numbers([kind_of[left, right, step] << 1 | last, cost - (step << 13)], 2)
+    def either(right, c):
+        """The class after a word that ends with an open character and with a closed one."""
+        if is_closed(c):
+            return (open_of[right], right) if right in open_of else (right, right)
+        return (right, closed_of[right]) if right in closed_of else (right, right)
 
-    # A source file has to stay below 8 MB.
-    apart = language == "japanese"
-    tree, p, sums = Parts(), Parts(), Parts()
-    order = add_words(tree, sorted(words))
-    # Many words have the same entries. They are kept once, those of most words first.
-    lists = [tuple(((left, right), cost) for (left, right), cost in list(words[word].items())[::-1]) for word in order]
-    number = {x: i for i, (x, _) in enumerate(collections.Counter(lists).most_common())}
-    out, starts = bytearray(), []
-    for i, entries in enumerate(number):
-        if i % 16 == 0:
-            starts.append(len(out) // 4)
-        for j, ((left, right), cost) in enumerate(entries):
-            out += entry(left, right, cost, j == len(entries) - 1)
-    p.add("entries", bytes(out))
-    p.add("starts", numbers(starts, 4))
-    # Each word's number among them: six bits in a byte, lowest first, and 64 more in the last one.
-    out, starts = bytearray(), []
-    for i, entries in enumerate(lists):
-        if i % 16 == 0:
-            starts.append(len(out))
-        x = number[entries]
-        while x >= 64:
-            out.append(x & 63)
-            x >>= 6
-        out.append(x | 64)
-    # As many as 16 words take can be looked at at once.
-    p.add("lists_of", bytes(out) + bytes(64))
-    p.add("lists_at", numbers(starts, 3))
-    p.add("kinds", numbers([x for left, right, step in kinds for x in (left, right, step + 1)], 2))
+    # What a word can be, from the last to the first.
+    lists = {w: tuple((left, *either(right, w[-1]), cost) for (left, right), cost in list(x.items())[::-1]) for w, x in words.items()}
+    unknown = {c: tuple((left, right, right, cost) for left, right, cost in x) for c, x in unknown.items()}
+    p = Pieces(language, "Costed")
+    known, ends, letters = graph(f"{language}_words", lists)
+    p.add("words", known)
+    p.add("costs", f"{language.upper()}_COSTS")
+    # A kind is the classes and a cost that is added to the entry's own, so that that is small.
+    different = list(dict.fromkeys([x for x, _ in collections.Counter(ends).most_common()] + list(unknown.values())))
+    uses = collections.Counter((left, open, closed, cost >> 13) for x in different for left, open, closed, cost in x)
+    kinds = [x for x, _ in uses.most_common()]
+    kind_of = {x: i for i, x in enumerate(kinds)}
+    entries, place = [], {}
+    for x in different:
+        place[x] = len(entries)
+        entries += [kind_of[left, open, closed, cost >> 13] << 14 | (i + 1 == len(x)) << 13 | cost & 0x1FFF for i, (left, open, closed, cost) in enumerate(x)]
+    p.add("entry_of", small_numbers(f"{language}_entry_of", [place[x] for x in ends]))
+    p.add("entries", packed(entries, 27))
+    p.add("kinds", wide_numbers([x for left, open, closed, step in kinds for x in (left, open, closed, step + 1)], 2))
+    p.add("closed", packed([0] + [is_closed(c) for c in letters], 1))
+    sums = Parts()
     sums.places["language"] = f".{language.capitalize()}"
     shared = add_costs(sums, table, many)
     # Characters have categories, one or more, and unknown words are made of characters of the same one.
@@ -408,26 +479,61 @@ def words_with_costs(folder, archive, language, foreign, many):
             of_character[c] = category_lists.index(have)
     pages = [tuple(of_character[i:i + 64]) for i in range(0, 0x10000, 64)]
     distinct = list(dict.fromkeys(pages))
-    p.add("list_pages", numbers([distinct.index(x) for x in pages], 1))
-    p.add("list_of", numbers([x for page in distinct for x in page], 1))
+    p.add("list_pages", bytes(distinct.index(x) for x in pages))
+    p.add("list_of", bytes(x for page in distinct for x in page))
     assert max(map(len, category_lists)) <= 3
-    p.add("lists", numbers([x for l in category_lists for x in [len(l)] + [category[n] for n in l] + [0] * (3 - len(l))], 1))
-    made, categories = bytearray(), []
-    for name, always, group in names:
-        categories += [always | group << 1, len(made) // 4]
-        for j, e in enumerate(unknown[name]):
-            made += entry(*e, j == len(unknown[name]) - 1)
-    p.add("unknown", bytes(made))
-    p.add("categories", numbers(categories, 1))
-    print(f"  {len(rows)} rows, {sum(map(len, number))} entries in {len(number)} lists, {len(kinds)} kinds")
-    for x in (tree, p, sums):
-        print(f"  {len(x.data)} bytes: {', '.join(x.places)}")
+    p.add("lists", bytes(x for l in category_lists for x in [len(l)] + [category[n] for n in l] + [0] * (3 - len(l))))
+    p.add("categories", b"".join(bytes([always | group << 1]) + wide_numbers([place[unknown[name]]], 3) for name, always, group in names))
+    print(f"  {len(rows)} rows, {len(entries)} entries in {len(different)} lists, {len(kinds)} kinds")
+    print(f"  {len(sums.data)} bytes: {', '.join(sums.places)}")
     what = f"the {language.capitalize()} dictionary"
     write_numbers(f"{language}_shared", f"The rows and columns that the costs of {what} share.", shared, 18)
-    if apart:
-        write(f"{language}_costs", f"The costs of {what}.", "Costs", value("Costs", sums))
-    inside = [("words", value("Tree", tree)), ("costs", f"{language.upper()}_COSTS".encode() if apart else value("Costs", sums))]
-    write(language, f"The words of {what}.", "Costed", value("Costed", p, inside))
+    write(f"{language}_costs", f"The costs of {what}.", "Costs", value("Costs", sums))
+    write_pieces(language, p, [("_WORDS_", f"{language}_words"), ("", language)])
+
+
+def only_used(words, unknown, table, right_class):
+    """Without the classes that no word has any more, and then once more without rows and columns that are the same."""
+    import numpy as np
+
+    used = [{0}, {0}]
+    for x in list(words.values()) + [[k[:2] for k in x] for x in unknown.values()]:
+        for k in x:
+            used[0].add(k[0])
+            used[1].add(k[1])
+    of = []
+    for side in used:
+        kept = sorted(side)
+        _, first, same = np.unique(table[kept], axis=0, return_index=True, return_inverse=True)
+        place = np.argsort(np.argsort(first))
+        of.append({c: int(place[i]) for c, i in zip(kept, same.ravel())})
+        table = table[np.array(kept)[np.sort(first)]].T.copy()
+    after, before = of
+    # Of two that have the same classes now, the cheaper one counts, and the later one of two as cheap.
+    fewer = {}
+    for w, x in words.items():
+        fewer[w] = {}
+        for (left, right), cost in x.items():
+            key = after[left], before[right]
+            if key not in fewer[w] or cost <= fewer[w][key]:
+                fewer[w].pop(key, None)
+                fewer[w][key] = cost
+    unknown = {c: [(after[left], before[right], cost) for left, right, cost in x] for c, x in unknown.items()}
+    print(f"  {table.shape[0]} and {table.shape[1]} classes are used")
+    return fewer, unknown, table, [before.get(c, 0) for c in right_class]
+
+
+def closed_classes(features, class_of):
+    """Classes that only differ by whether a word's last character is closed, which is T or F for true or false in the
+    third feature: from the open one to the closed one, and back."""
+    of = collections.defaultdict(dict)
+    for line in features.splitlines():
+        i, x = line.split(" ", 1)
+        x = x.split(",")
+        if x[2] in ("T", "F"):
+            of[tuple(x[:2] + x[3:])].setdefault(x[2], class_of[int(i)])
+    pairs = [(x["F"], x["T"]) for x in of.values() if len(x) == 2 and x["F"] != x["T"]]
+    return {a: b for a, b in pairs[::-1]}, {b: a for a, b in pairs[::-1]}
 
 
 def japanese(folder):
