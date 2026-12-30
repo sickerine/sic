@@ -1,0 +1,130 @@
+namespace sic.index
+
+// The rows of the words that many documents have, by field. Without them the field of a word is only known once its places are read.
+// Computed once per mapping while trying them without changing the file.
+struct FieldSets {
+    // Where each list starts, in order.
+    lists: Vec<u64> = []
+    // For each list where the rows with the word in each field start, after those that have it at all. 0 if there are none.
+    starts: Vec<[u32; 9]> = []
+    bits: Vec<u64> = []
+    words: u64 = 0
+}
+
+priv const SET_FIELDS: u64 = 8
+/// A word gets its sets if more than one of so many rows have it.
+const SET_SHARE: u64 = 32
+
+fn Segment.field_sets(s: Segment) -> FieldSets {
+    let x = FieldSets { words: (s.docs.to_u64() + 63) >> 6 }
+    let found: Vec<(u64, [u32; 9])> = []
+    let rows: [u32; 128] = [0; 128]
+    let b = s.words()
+    // Position 0 stands for no set.
+    x.bits.push(0)
+    s.each_word([]) { _, r =>
+        if r.len() * SET_SHARE <= s.docs.to_u64() { return }
+        let starts: [u32; 9] = [0; 9]
+        starts[0] = x.bits.len().to_u32()
+        for _ in 0..x.words { x.bits.push(0) }
+        let c = r.list.cursor(0)
+        let steps = Steps {}
+        for j in 0..r.list.blocks() {
+            let n = c.read_rows(b, j, mut rows)
+            for i in 0..n {
+                c.row = rows[i]
+                c.select(b, i)
+                let (at, mask) = (c.row.to_u64() >> 6, 1u64 << (c.row.to_u64() & 63))
+                x.bits[starts[0].to_u64() + at] |= mask
+                steps.read(c, s, .Words) { field, _, _ =>
+                    let f = field.to_u64() + 1
+                    if f > SET_FIELDS { return }
+                    if starts[f] == 0 {
+                        starts[f] = x.bits.len().to_u32()
+                        for _ in 0..x.words { x.bits.push(0) }
+                    }
+                    x.bits[starts[f].to_u64() + at] |= mask
+                }
+            }
+        }
+        found.push((r.place(), starts))
+    }
+    found.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    for (place, starts) in found {
+        x.lists.push(place)
+        x.starts.push(starts)
+    }
+    x
+}
+
+priv fn FieldSets.find(x: FieldSets, place: u64) -> Option<u64> {
+    let (lo, hi) = (0u64, x.lists.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if x.lists[mid] < place { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < x.lists.len() && x.lists[lo] == place { .Some(lo) } else { .None }
+}
+
+/// Whether a word that many documents have is among those with sets.
+pub fn Postings.has_sets(p: Postings, s: Snapshot) -> bool {
+    p.lists.any({ c => s.state.files[c.piece].sets.find(c.list.docs).is_some() })
+}
+
+// Sets the bits of the rows in a stored set, without the removed ones. The bits are the documents from `base` on.
+priv fn Extent.spread(x: Extent, rows: [u64], base: u64, mut result: [u64]) {
+    let s: view Segment = x.segment
+    let row = x.first.to_u64() & ~63
+    x.segment.removed().with { dead =>
+        while row < x.limit.to_u64() {
+            let bits = x.rows(row, rows[row >> 6])
+            if row >> 6 < dead.len() { bits &= ~dead[row >> 6] }
+            let from = std.num.max(row, x.first.to_u64())
+            if bits == 0 { row += 64; continue }
+            if s.together(from.to_u32(), std.num.min(row + 63, s.docs.to_u64() - 1).to_u32()) {
+                mask_chunk(mut result, s.global(from.to_u32()).to_u64() - base, bits >> (from - row))
+            } else {
+                while bits != 0 {
+                    let at = s.global((row + bits.trailing_zeros()).to_u32()).to_u64() - base
+                    result[at >> 6] |= 1u64 << (at & 63)
+                    bits &= bits - 1
+                }
+            }
+            row += 64
+        }
+    }
+}
+
+/// Adds the documents of the window that match at all, and those that match in each of the fields. Where that isn't known without
+/// reading places, a document counts as one with a match in the first field.
+pub fn Postings.add_by_field(p: Postings, s: Snapshot, w: Window, fields: [u16], mut all: [u64], mut within: [Vec<u64>]) requires fields.len == within.len && fields.len != 0 {
+    let base = w.start.to_u64()
+    let end = std.num.min(END_DOC, w.end)
+    if end <= base { return }
+    let rows: [u32; 128] = [0; 128]
+    let unsure = Vec.filled<u64>(all.len, 0)
+    let _ = p.lists_in(s, w.start, end, { => false }) { c, x =>
+        let sets: view FieldSets = s.state.files[c.piece].sets
+        let found: Option<u64> = if c.list.df * SET_SHARE > x.segment.docs.to_u64() { sets.find(c.list.docs) } else { .None }
+        if found is .Some(i) {
+            let starts = sets.starts[i]
+            x.spread(sets.bits[starts[0].to_u64()..starts[0].to_u64() + sets.words], base, mut all)
+            for f in 0..fields.len {
+                let at = starts[fields[f].to_u64() + 1].to_u64()
+                if at != 0 { x.spread(sets.bits[at..at + sets.words], base, mut within[f]) }
+            }
+        } else { c.list.bitmap(x, base, mut rows, mut unsure, false) }
+    }
+    for a in p.summaries {
+        let segment = s.segment(a.piece)
+        if a.membership_only() || a.field != fields[0] { a.bitmap(segment, w.start, end, 0, mut unsure); continue }
+        a.bitmap(segment, w.start, end, 0, mut all)
+        a.bitmap(segment, w.start, end, 2, mut within[0])
+        // Those without it in the first field count as if they had it in the second.
+        if fields.len > 1 { a.bitmap(segment, w.start, end, 0, mut within[1]) }
+    }
+    for i in 0..all.len {
+        all[i] |= unsure[i]
+        within[0][i] |= unsure[i]
+    }
+}
