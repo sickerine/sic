@@ -22,6 +22,7 @@ defer sic.tasks.Engine.close(move e)
   own handle. It needs `Net` and `std.Log` as well. `room` tells whether the disk has room for so many bytes, for which there's
   `e.has_room(bytes)`. If there's none for a merge, a smaller one is made, and if there's none for any, it's tried again every minute.
   So is one that ran out of room because somebody else took it meanwhile. The log says so once, and again when another size is needed.
+  After a no `has_room` remembers how much there was until the next batch, for a minute at most: on ext4 a no takes all the room for a moment.
 - `e.stop()` gives up the current batch, which is done again after the next start.
 
 No call waits for a task, and none but `work` and `Engine.open` needs `Tasks`. Reads take a lock only long
