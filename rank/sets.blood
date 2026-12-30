@@ -104,8 +104,6 @@ fn quick<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parse
 // When words and typo come first, a full bucket of unedited matches
 // determines both the page and the capped total before any split or edit. If synonyms or the order rule this out, `known` gets the plan.
 fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Parsed, capacity: u64, start: u64, apart: bool, mut known: Option<Plan>, mut given: Given, help: (LongSearch) -> Option<(Vec<Candidate>, u64)>, early: bool = false) -> Option<Answer> {
-    // With typos off in some fields only words as typed can share one set of fields.
-    // As soon as edits or joins can matter, leave them to the levels.
     let order = eligible(settings, q, parsed, true, true)
     let .Some(disk) = Source.disk(s) else { return .None }
     if early && parsed.parts.len() < 2 { return .None }
@@ -136,7 +134,9 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
             order.view_of() == ["typo", "proximity", "attributeRank", "wordPosition", "exactness", "exactWords"] && Source.selection(s) is .All
         if settings.over(start) || (!all && q.strategy != "last") ||
             !p.settled(s, disk, settings, k, start, mut counts, mut seen, capacity, all, count_rest, q.fields, q.again) {
-            if early || settings.limits_typos() { return .None }
+            if early { return .None }
+            // The sparse and dense walks below can check edits separately when the first word leads.
+            if settings.limits_typos() && (q.strategy != "last" || q.fields.is_some() || k == 0 || !(Source.selection(s) is .All) || settings.over(start)) { return .None }
             if settings.cutoff_ms.is_some() && !seen.full.ids.is_empty() { seen.known.push((0, std.mem.replace(mut seen.full.ids, []))) }
             // Every path starts with the first word. Unless that alone reaches the cap, all of its spellings
             // have to be counted, and then the walk below is faster. So it is where all words are needed without a filter.
@@ -144,8 +144,12 @@ fn bucketed<S: ?Discard + Source>(s: S, settings: Settings, q: Query, parsed: Pa
                 if all { Source.selection(s) is .Filter(_) } else { q.strategy == "last" && Source.selection(s) is .All && disk.reaches(p.terms[0].parts[0], settings.maximum) } {
                 let kept = std.mem.replace(mut seen.kept, .None)
                 if p.lookups(s, disk, settings, q, k, start, move counts, capacity, move kept, mut seen) is .Some(found) {
+                    // A candidate the lookup calls sure can still have an edit in the wrong field. Even after
+                    // a deadline only the buckets below, which check that field, may put it on the page.
+                    if settings.limits_typos() { found.known.clear() }
                     return bucket_plan(s, disk, settings, q, move p, order, capacity, start).buckets(s, disk, settings, q, false, mut given, help, { _, _, _ => () }, apart, false, move found)
                 }
+                if settings.limits_typos() { return .None }
                 p = skeleton(parsed, true)
                 counts = Counts {}
             }
@@ -767,8 +771,26 @@ priv fn Term.possible(t: Term, width: u64, slots: [Vec<u64>]) -> Membership {
     m
 }
 
+// Splits cost an edit but their parts count in the same fields as the words as typed.
+priv fn Form.derived(f: Form, t: Term) -> bool { !f.phrase && (t.size > 1 || f.edits > 0) }
+
+// A spelling can also be another term's literal or part of a split. Keep its ordinary set intact.
+priv fn edited(cursor: sic.index.Postings, disk: sic.index.Snapshot, w: sic.index.Window, ids: [u32], fields: [u16], within: [u64]) -> Vec<u64> {
+    if ids.is_empty() { return cursor.fields_bitmap(disk, w, fields, within) }
+    let bits = Vec.filled<u64>(mask_width(ids), 0)
+    let seek = cursor.clone()
+    let positions: Vec<sic.index.Position> = []
+    for i in 0..ids.len {
+        if within.len != 0 && (within[i >> 6] & (1u64 << (i & 63))) == 0 { continue }
+        if seek.seek(disk, ids[i]) != .Some(ids[i]) { continue }
+        seek.positions(disk, mut positions)
+        if positions.any({ pos => fields.any({ field => field == pos.field }) }) { bits[i >> 6] |= 1u64 << (i & 63) }
+    }
+    bits
+}
+
 // One membership set per term. A split's two halves must also be adjacent.
-fn Term.members(t: Term, ids: [u32], p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, slots: [Vec<u64>], earlier: [Membership], later: [Membership] = []) -> Membership {
+fn Term.members(t: Term, ids: [u32], p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, slots: [Vec<u64>], earlier: [Membership], later: [Membership] = [], tolerant: Option<Vec<u16>> = .None, within: [u64] = []) -> Membership {
     let width = mask_width(ids)
     let result = Membership { any: Vec.filled<u64>(width, 0) }
     for f in t.forms {
@@ -777,7 +799,9 @@ fn Term.members(t: Term, ids: [u32], p: Plan, disk: sic.index.Snapshot, w: sic.i
         if f.edits == 2 && result.two.is_empty() { result.two = Vec.filled<u64>(width, 0) }
         if !f.phrase || f.words.len() == 1 {
             // Forms are in edit order. Every bit enters at its cheapest cost.
-            let hits = slots[i][..width]
+            let restricted: Vec<u64> = []
+            if tolerant is .Some(fields) && f.derived(t) { restricted = edited(p.cursors[i], disk, w, ids, fields, within) }
+            let hits = if restricted.is_empty() { slots[i][..width] } else { restricted.view_of() }
             // Most misspellings are in none of a window's documents.
             let some = 0u64
             for x in hits { some |= x }
@@ -865,7 +889,7 @@ fn Plan.members(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, fields: 
 // first term alone is also a valid path. No suffix can add a document
 // to this union, so check it before looking up the remaining spellings.
 // In chosen fields `within` limits the rows to read, except for joined endings shared across windows.
-fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix: Suffix, strategy: str, expired: bool, fields: Option<Vec<u16>>, need_next: bool, found: Found, within: [u64], stop: () -> bool) -> Vec<Membership> {
+fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix: Suffix, strategy: str, expired: bool, fields: Option<Vec<u16>>, need_next: bool, found: Found, within: [u64], stop: () -> bool, tolerant: Option<Vec<u16>> = .None) -> Vec<Membership> {
     let ids = found.ids.view_of()
     let width = mask_width(ids)
     let last = strategy == "last"
@@ -900,6 +924,7 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
             if !next.is_empty() { let _ = disk.expect_lists(p.cursors, next, ids, false, false, true) }
         }
         for f in t.forms {
+            if tolerant.is_some() && f.derived(t) { continue }
             for i in f.words {
                 if !slots[i].is_empty() { continue }
                 if i == suffix.slot && t.size == 1 && t.first + 1 == p.count {
@@ -931,7 +956,7 @@ fn Plan.batch(p: Plan, disk: sic.index.Snapshot, w: sic.index.Window, mut suffix
             }
         }
         let m = if need_next && terms.is_empty() { t.possible(width, slots) }
-                else { t.members(ids, p, disk, w, slots, terms[0..if ordered { terms.len() } else { 0 }]) }
+                else { t.members(ids, p, disk, w, slots, terms[0..if ordered { terms.len() } else { 0 }], [], tolerant, open[t.first]) }
         if last && !any {
             for bits in m.any { if bits != 0 { any = true; break } }
         }
@@ -1125,6 +1150,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     let buckets = Vec.filled<Bucket>(job.plan.count * COSTS, Bucket {})
     let spellings = Vec.filled<Graph>(COSTS, Graph {})
     let choices: [u64; 10] = [0; 10]
+    let tolerant: Option<Vec<u16>> = if settings.limits_typos() && job.plan.terms.any({ t => t.forms.any({ f => f.derived(t) }) }) { counted_fields(settings, q, true) } else { .None }
     let paths = job.reachable(q)
     for path in paths { choices[path.dropped] += 1 }
     let wins = Vec.filled<bool>(paths.len(), false)
@@ -1157,6 +1183,12 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     let need_next = split && q.strategy == "all"
     let selection = Source.selection(s)
     let follows = seen.windows == 0 && seen.candidates.is_none() && q.fields.is_none() && (q.strategy == "last" || q.strategy == "all")
+    // Without a page of the first word as typed a large tie can require an edit. Go straight to the levels
+    // rather than opening every list of a frequent ending twice.
+    if tolerant.is_some() && follows && job.plan.rarest(job.plan.terms[0], true) < k &&
+        job.plan.terms[job.plan.terms.len() - 1].forms.any({ f => f.indexed_prefix }) {
+        return job.by_level(s, disk, settings, q, move suffix, apart)
+    }
     let drivers = job.plan.drivers(disk, follows && (!facets || selection is .Filter(_)))
     // Then the levels have to do it in the end. A list to follow is still faster, and for facets everything is gone through anyway.
     if drivers.slots.is_empty() && !facets && !together && !apart && seen.windows == 0 && seen.candidates.is_none() && job.cornered(k, disk.len()) {
@@ -1249,8 +1281,8 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
             if facets { emit(w, [], []) }
             continue
         }
-        let members = if closer is .Some(p) { p.batch(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed) { => !facets && settings.over(job.start) } }
-                      else { job.plan.batch(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed) { => !facets && settings.over(job.start) } }
+        let members = if closer is .Some(p) { p.batch(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant) }
+                      else { job.plan.batch(disk, w, mut suffix, q.strategy, count_only, q.fields, need_next, found, allowed, { => !facets && settings.over(job.start) }, tolerant) }
         if members.is_empty() || (sparse.is_empty() && !early && allowed.is_empty() && !(selection is .All) && !Source.allows(s, w, mut allowed)) {
             if facets { emit(w, [], []) }
             continue
@@ -1328,7 +1360,7 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
                 } else { buckets[first].add(mask, start, job.capacity, sparse) }
             }
         }
-        if split && last && !facets && !count_only && !together && total >= settings.maximum {
+        if split && last && tolerant.is_none() && !facets && !count_only && !together && total >= settings.maximum {
             let drop = job.plan.count - 1
             need_next = covered >= k || (choices[drop] == 1 && covered + buckets[drop * COSTS].count >= k)
         }
@@ -1352,6 +1384,9 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
         }
         for cost in 0..COSTS { spelled[cost] = cost == 0 || spellings[cost].paths.len() > SPELLINGS || spellings[cost].paths.len() == spreads[cost] }
     }
+    // Lookups stopped when enough candidates had the words in any field. Without the same proof after
+    // checking the fields, shorter paths (including rows taken out of the literal tie) may still matter.
+    if tolerant.is_some() && seen.candidates is .Some(some) && total < (if seen.tie.is_some() { some.ids.len() } else { k }) { return .None }
     let alone = cleans && clean.count >= k && k != 0
     if alone {
         buckets[0] = std.mem.replace(mut clean, Bucket {})
@@ -1461,6 +1496,8 @@ fn Search.buckets<S: ?Discard + Source>(job: Search, s: S, disk: sic.index.Snaps
     if wide != GAP && !page.full(q) {
         let dropped = wide / COSTS
         let edits = wide % COSTS
+        // The wide walk can use the unedited tie. A choice of edits or joins needs the field checks in levels.
+        if tolerant.is_some() && (edits != 0 || choices[dropped] != 1) { return .None }
         // A deep page can outlast an overflowing words tie. The
         // general walk also visits the paths that drop more words.
         if k > job.capacity && dropped + 1 < job.plan.count {
